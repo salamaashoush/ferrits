@@ -40,6 +40,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_bigint_pow", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_bigint_neg", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_bigint_cmp", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_bigint_cmp_f64", "i32", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_bigint_and", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_bigint_or", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_bigint_xor", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),

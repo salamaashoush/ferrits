@@ -2130,7 +2130,8 @@ impl<'a> Infer<'a> {
             Expression::StaticMemberExpression(m) => match self.module_of(&m.object) {
                 Some(Dep::File(file)) => self.exports[file as usize]
                     .get(m.property.name.as_str()).is_some_and(|e| e.var.is_some()),
-                None => !matches!(&m.object, Expression::Identifier(id) if self.sym_of(id).is_none()),
+                None => !matches!(&m.object, Expression::Identifier(id) if self.sym_of(id).is_none())
+                    && self.namespace_of(&m.object).is_none(),
                 _ => false,
             },
             _ => true,
@@ -5352,6 +5353,19 @@ impl<'a> Infer<'a> {
                 return (entry.ret)(&Ty::Void);
             }
             match g.as_str() {
+                "globalThis" | "global" if crate::api::find("globalThis", &prop).is_none() => {
+                    if prop == "Array" {
+                        self.err(c.span, "call `Array.from(...)` rather than `Array(...)`");
+                        return Ty::Error;
+                    }
+                    if let Some(t) = self.tc_global_fn_call(&prop, c) {
+                        return t;
+                    }
+                    return self.tc_surface_call("globalThis", &prop, c, m.span);
+                }
+                "global" => {
+                    return self.tc_surface_call("globalThis", &prop, c, m.span);
+                }
                 // `Object.assign(C.prototype, proto)`, which is how a
                 // program writes members onto a class after declaring
                 // it: each enumerable property of the source becomes a
@@ -7484,47 +7498,8 @@ impl<'a> Infer<'a> {
                 return Ty::Error;
             }
             if self.sym_of(id).is_none() {
-                if let Some(entry) = crate::api::find("", &name)
-                    && let Some(why) = entry.lower.unbuilt_global(&name)
-                {
-                    self.err(c.span, why);
-                    return (entry.ret)(&Ty::Void);
-                }
-                if let Some(sg) = self.api_callable("", &name, c.span) {
-                    let n = c.arguments.len();
-                    if n < sg.min || (!sg.variadic && n > sg.params.len()) {
-                        self.err(c.span, format!("`{name}` takes {}..{} argument(s)", sg.min, sg.params.len()));
-                    }
-                    for (arg, want) in c.arguments.iter().zip(&sg.params) {
-                        if let Some(e) = arg.as_expression() {
-                            // A `_` parameter is the table saying it has
-                            // nothing true to write in that position, so what
-                            // checks the argument is the member's own rule.
-                            // The method path already read it this way and
-                            // this one did not, which made `_` mean `void`
-                            // here and refuse everything.
-                            if *want == Ty::Void {
-                                self.tc_expr(e, None);
-                                continue;
-                            }
-                            // `String(x)` accepts anything printable.
-                            let hint = if name == "String" { None } else { Some(want) };
-                            let got = self.tc_expr(e, hint);
-                            if name != "String" {
-                                self.check_assign(e.span(), &got, want);
-                            }
-                        }
-                    }
-                    // A member whose result its receiver cannot describe, of
-                    // which `fetch` is the one here. The rule is what checks
-                    // the options object, so leaving it out was both a wrong
-                    // result type and a check that never ran.
-                    if let Some(entry) = crate::api::find("", &name)
-                        && let Some(t) = self.ret_rule(entry, c)
-                    {
-                        return t;
-                    }
-                    return sg.ret;
+                if let Some(t) = self.tc_global_fn_call(&name, c) {
+                    return t;
                 }
             }
             if let Some(sym) = self.sym_of(id)
@@ -7603,6 +7578,42 @@ impl<'a> Infer<'a> {
         }
         // Anything else must evaluate to a function value.
         self.tc_value_call(c, hint)
+    }
+
+    /// A call to a global function declared under surface `""`, reached either
+    /// directly (`String(x)`, `parseInt(s)`) or through `globalThis`/`global`.
+    fn tc_global_fn_call(&mut self, name: &str, c: &'a CallExpression<'a>) -> Option<Ty> {
+        if let Some(entry) = crate::api::find("", name)
+            && let Some(why) = entry.lower.unbuilt_global(name)
+        {
+            self.err(c.span, why);
+            return Some((entry.ret)(&Ty::Void));
+        }
+        let sg = self.api_callable("", name, c.span)?;
+        let n = c.arguments.len();
+        if n < sg.min || (!sg.variadic && n > sg.params.len()) {
+            self.err(c.span, format!("`{name}` takes {}..{} argument(s)", sg.min, sg.params.len()));
+        }
+        for (arg, want) in c.arguments.iter().zip(&sg.params) {
+            if let Some(e) = arg.as_expression() {
+                if *want == Ty::Void {
+                    self.tc_expr(e, None);
+                    continue;
+                }
+                // `String(x)` accepts anything printable.
+                let hint = if name == "String" { None } else { Some(want) };
+                let got = self.tc_expr(e, hint);
+                if name != "String" {
+                    self.check_assign(e.span(), &got, want);
+                }
+            }
+        }
+        if let Some(entry) = crate::api::find("", name)
+            && let Some(t) = self.ret_rule(entry, c)
+        {
+            return Some(t);
+        }
+        Some(sg.ret)
     }
 
     /// The class whose prototype the call's first argument names,
@@ -8960,11 +8971,13 @@ pub(super) fn intl_type(name: &str) -> Option<Ty> {
         "Locale" => Ty::Locale,
         "NumberFormat" => Ty::NumberFormat,
         "DateTimeFormat" => Ty::DateTimeFormat,
+        "DurationFormat" => Ty::DurationFormat,
         "Collator" => Ty::Collator,
         "PluralRules" => Ty::PluralRules,
         "ListFormat" => Ty::ListFormat,
         "RelativeTimeFormat" => Ty::RelativeFormat,
         "DisplayNames" => Ty::DisplayNames,
+        "UnicodeBCP47LocaleIdentifier" | "BCP47LanguageTag" => Ty::Str,
         _ => return None,
     })
 }

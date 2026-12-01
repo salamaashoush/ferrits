@@ -3172,9 +3172,18 @@ pub fn plain_index(e: &oxc_ast::ast::Expression<'_>) -> bool {
 }
 
 /// All non-nullish values, the domain of `NonNullable<unknown>` and `{}`.
+///
+/// Returned in canonical sorted order matching `SumTy::members`, so direct
+/// slice comparisons against interned sums agree without re-sorting.
 pub fn non_nullish_members() -> Vec<Ty> {
-    unknown_members().into_iter().filter(|m| !matches!(m, Ty::Null))
-        .chain([Ty::Described]).collect()
+    let mut members: Vec<Ty> = unknown_members()
+        .into_iter()
+        .filter(|m| !matches!(m, Ty::Null))
+        .chain([Ty::Described])
+        .collect();
+    members.sort();
+    members.dedup();
+    members
 }
 
 /// Whether a tagged type's array tag stands for any array, its record tag for

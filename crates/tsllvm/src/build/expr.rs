@@ -3733,6 +3733,140 @@ impl<'a> Builder<'a> {
         Ok((rv, Ty::BigInt, Repr::F64))
     }
 
+    /// Compare two concrete numeric operands (`number` or `bigint`) under an
+    /// ordering or equality operator without rounding either side.
+    fn compare_numeric_operands(
+        &mut self,
+        l: Operand,
+        lt: &Ty,
+        lr: Repr,
+        r: Operand,
+        rt: &Ty,
+        rr: Repr,
+        op: BinaryOperator,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        use BinaryOperator as B;
+        if *lt == Ty::BigInt && *rt == Ty::BigInt {
+            let c = self.rt_call("ts_bigint_cmp", vec![l, r], Ty::Num, Repr::Int);
+            let c = self.into_temp(c, Ty::Num, Repr::Int);
+            let bin = match op {
+                B::LessThan => BinOp::Lt,
+                B::LessEqualThan => BinOp::Le,
+                B::GreaterThan => BinOp::Gt,
+                B::GreaterEqualThan => BinOp::Ge,
+                B::Equality | B::StrictEquality => BinOp::Eq,
+                _ => BinOp::Ne,
+            };
+            return Ok((RValue::Binary(bin, c, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int));
+        }
+        if lt.is_num() && rt.is_num() {
+            let want_repr = lr.join(rr);
+            let (lrv, ltt, lrr) = self.convert(RValue::Use(l), lt.clone(), lr, &Ty::Num, want_repr);
+            let l = self.materialise(lrv, ltt, lrr);
+            let (rrv, rtt, rrr) = self.convert(RValue::Use(r), rt.clone(), rr, &Ty::Num, want_repr);
+            let r = self.materialise(rrv, rtt, rrr);
+            let bin = match op {
+                B::LessThan => BinOp::Lt,
+                B::LessEqualThan => BinOp::Le,
+                B::GreaterThan => BinOp::Gt,
+                B::GreaterEqualThan => BinOp::Ge,
+                B::Equality | B::StrictEquality => BinOp::Eq,
+                _ => BinOp::Ne,
+            };
+            return Ok((RValue::Binary(bin, l, r), Ty::Bool, Repr::Int));
+        }
+        let left_is_bigint = *lt == Ty::BigInt;
+        let (big, num) = if left_is_bigint {
+            let (rrv, rtt, rrr) = self.convert(RValue::Use(r), rt.clone(), rr, &Ty::Num, Repr::F64);
+            (l, self.materialise(rrv, rtt, rrr))
+        } else {
+            let (lrv, ltt, lrr) = self.convert(RValue::Use(l), lt.clone(), lr, &Ty::Num, Repr::F64);
+            (r, self.materialise(lrv, ltt, lrr))
+        };
+        let eff_op = if left_is_bigint {
+            op
+        } else {
+            match op {
+                B::LessThan => B::GreaterThan,
+                B::LessEqualThan => B::GreaterEqualThan,
+                B::GreaterThan => B::LessThan,
+                B::GreaterEqualThan => B::LessEqualThan,
+                other => other,
+            }
+        };
+        match eff_op {
+            B::StrictEquality => {
+                return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+            }
+            B::StrictInequality => {
+                return Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int));
+            }
+            _ => {}
+        }
+        let c = self.rt_call("ts_bigint_cmp_f64", vec![big, num], Ty::Num, Repr::Int);
+        let c = self.into_temp(c, Ty::Num, Repr::Int);
+        let rv = match eff_op {
+            B::LessThan => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(-1))),
+            B::LessEqualThan => RValue::Binary(BinOp::Le, c, Operand::Const(Const::Int(0))),
+            B::GreaterThan => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(1))),
+            B::GreaterEqualThan => {
+                let eq0 = self.into_temp(
+                    RValue::Binary(BinOp::Eq, c.clone(), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let eq1 = self.into_temp(
+                    RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(1))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                RValue::Binary(BinOp::BitOr, eq0, eq1)
+            }
+            B::Equality => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(0))),
+            B::Inequality => RValue::Binary(BinOp::Ne, c, Operand::Const(Const::Int(0))),
+            other => {
+                return err(
+                    self.file,
+                    span,
+                    format!("`{}` cannot mix `bigint` and `number`", other.as_str()),
+                );
+            }
+        };
+        Ok((rv, Ty::Bool, Repr::Int))
+    }
+
+    /// Comparison between a `bigint`, a `number`, or a `number | bigint` union
+    /// on either side, preserving left-to-right operand evaluation order.
+    fn bigint_num_compare(
+        &mut self,
+        b: &'a BinaryExpression<'a>,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (lrv, lt, lr) = self.expr(&b.left)?;
+        let l = self.materialise(lrv, lt.clone(), lr);
+        let (rrv, rt, rr) = self.expr(&b.right)?;
+        let r = self.materialise(rrv, rt.clone(), rr);
+        let op = b.operator;
+        let span = b.span;
+        if matches!(lt, Ty::Sum(_)) {
+            self.dispatch_members(l, &lt, Ty::Bool, Repr::Int, span, move |this, lv, lmem| {
+                if matches!(rt, Ty::Sum(_)) {
+                    this.dispatch_members(r.clone(), &rt, Ty::Bool, Repr::Int, span, move |this, rv, rmem| {
+                        this.compare_numeric_operands(lv.clone(), &lmem, Repr::F64, rv, &rmem, Repr::F64, op, span)
+                    })
+                } else {
+                    this.compare_numeric_operands(lv, &lmem, Repr::F64, r.clone(), &rt, rr, op, span)
+                }
+            })
+        } else if matches!(rt, Ty::Sum(_)) {
+            self.dispatch_members(r, &rt, Ty::Bool, Repr::Int, span, move |this, rv, rmem| {
+                this.compare_numeric_operands(l.clone(), &lt, lr, rv, &rmem, Repr::F64, op, span)
+            })
+        } else {
+            self.compare_numeric_operands(l, &lt, lr, r, &rt, rr, op, span)
+        }
+    }
+
     /// The same eleven helpers for `x op= y`, which is `x = x op y` and so is
     /// the same call with the target read first.
     pub(in crate::build) fn bigint_assign(
@@ -3782,9 +3916,41 @@ impl<'a> Builder<'a> {
         }
 
         // Decided by the operands rather than by the result, a comparison of
-        // two `bigint`s answering a `boolean`.
-        if self.node_ty_opt(b.left.node_id()).map(|t| t.inner().clone()) == Some(Ty::BigInt) {
+        // two `bigint`s or a `bigint` / `number` / `number | bigint` union
+        // answering a `boolean`.
+        let lt_bin = self.node_ty_opt(b.left.node_id());
+        let rt_bin = self.node_ty_opt(b.right.node_id());
+        let is_big_sum = |t: &Ty| -> bool {
+            matches!(t, Ty::Sum(i) if {
+                let ms = &self.a.sums[*i as usize].members;
+                !ms.is_empty() && ms.contains(&Ty::BigInt) && ms.iter().all(|m| m.is_num() || *m == Ty::BigInt)
+            })
+        };
+        let l_big = lt_bin.as_ref().is_some_and(|t| !t.is_opt() && *t.inner() == Ty::BigInt);
+        let r_big = rt_bin.as_ref().is_some_and(|t| !t.is_opt() && *t.inner() == Ty::BigInt);
+        let l_num = lt_bin.as_ref().is_some_and(|t| !t.is_opt() && t.is_num());
+        let r_num = rt_bin.as_ref().is_some_and(|t| !t.is_opt() && t.is_num());
+        let l_big_sum = lt_bin.as_ref().is_some_and(|t| !t.is_opt() && is_big_sum(t));
+        let r_big_sum = rt_bin.as_ref().is_some_and(|t| !t.is_opt() && is_big_sum(t));
+        if l_big && r_big {
             return self.bigint_binary(b);
+        }
+        if ((l_big || l_big_sum) && (r_num || r_big || r_big_sum))
+            || ((l_num || l_big || l_big_sum) && (r_big || r_big_sum))
+        {
+            if matches!(
+                b.operator,
+                BinaryOperator::LessThan
+                    | BinaryOperator::LessEqualThan
+                    | BinaryOperator::GreaterThan
+                    | BinaryOperator::GreaterEqualThan
+                    | BinaryOperator::Equality
+                    | BinaryOperator::Inequality
+                    | BinaryOperator::StrictEquality
+                    | BinaryOperator::StrictInequality
+            ) {
+                return self.bigint_num_compare(b);
+            }
         }
 
         // `+` on strings concatenates and allocates; it is not the same
@@ -4214,6 +4380,40 @@ impl<'a> Builder<'a> {
         let l = self.materialise(lrv, lt.clone(), lr);
         let (rrv, rt, rr) = self.expr(&b.right)?;
         let r = self.materialise(rrv, rt.clone(), rr);
+
+        // Booleans order as `false < true` (0 < 1). Lower directly with
+        // boolean algebra so we never emit signed `i1` comparisons.
+        if lt.is_bool()
+            && rt.is_bool()
+            && !lt.is_opt()
+            && !rt.is_opt()
+            && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+        {
+            let (lrv, ltt, lrr) = self.convert(RValue::Use(l), lt, lr, &Ty::Bool, Repr::Int);
+            let l = self.materialise(lrv, ltt, lrr);
+            let (rrv, rtt, rrr) = self.convert(RValue::Use(r), rt, rr, &Ty::Bool, Repr::Int);
+            let r = self.materialise(rrv, rtt, rrr);
+            let rv = match op {
+                BinOp::Lt => {
+                    let nl = self.into_temp(RValue::Unary(UnOp::Not, l), Ty::Bool, Repr::Int);
+                    RValue::Binary(BinOp::BitAnd, nl, r)
+                }
+                BinOp::Le => {
+                    let nl = self.into_temp(RValue::Unary(UnOp::Not, l), Ty::Bool, Repr::Int);
+                    RValue::Binary(BinOp::BitOr, nl, r)
+                }
+                BinOp::Gt => {
+                    let nr = self.into_temp(RValue::Unary(UnOp::Not, r), Ty::Bool, Repr::Int);
+                    RValue::Binary(BinOp::BitAnd, l, nr)
+                }
+                BinOp::Ge => {
+                    let nr = self.into_temp(RValue::Unary(UnOp::Not, r), Ty::Bool, Repr::Int);
+                    RValue::Binary(BinOp::BitOr, l, nr)
+                }
+                _ => unreachable!(),
+            };
+            return Ok((rv, Ty::Bool, Repr::Int));
+        }
 
         // Strings order by content. Comparing the pointers would order them by
         // where they happen to sit in memory.

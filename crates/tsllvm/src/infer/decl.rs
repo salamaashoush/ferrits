@@ -930,6 +930,23 @@ impl<'a> Infer<'a> {
                 Some(local.to_string())
             }
             Expression::StaticMemberExpression(m) => {
+                // `new globalThis.Error(...)`, `new globalThis.WebSocket(...)`, etc.
+                // `globalThis` and `global` name the global object, so reaching a
+                // global constructor through them resolves the bare global name
+                // regardless of any local binding shadowing it.
+                if let Expression::Identifier(g) = m.object.without_parentheses()
+                    && matches!(g.name.as_str(), "globalThis" | "global")
+                    && self.sym_of(g).is_none()
+                {
+                    let prop = m.property.name.as_str();
+                    if crate::api::globalthis::NODE_GLOBALS.contains(&prop)
+                        || crate::api::libs::global_name(prop).is_some()
+                    {
+                        return Some(prop.to_string());
+                    }
+                    self.err(span, format!("`{prop}` is not a class"));
+                    return None;
+                }
                 // `new m.Name(...)` over a builtin module's class, before the
                 // dotted lookup below reads `m.Name.prototype` as a surface
                 // under that name.
@@ -937,6 +954,14 @@ impl<'a> Infer<'a> {
                     && crate::api::module_with_class(m.property.name.as_str()) == Some(module)
                 {
                     return Some(m.property.name.to_string());
+                }
+                // `new Intl.NumberFormat(...)` and `new globalThis.Intl.NumberFormat(...)`,
+                // where the class is a surface the table holds under a dotted name.
+                if let Some(ns) = self.namespace_of(&m.object) {
+                    let dotted = format!("{ns}.{}", m.property.name);
+                    if crate::api::has_surface(&dotted) && !matches!(self.module_of(&m.object), Some(Dep::File(_))) {
+                        return Some(dotted);
+                    }
                 }
                 // `new Intl.NumberFormat(...)`, where the class is a surface
                 // the table holds under a dotted name rather than something a
@@ -7001,6 +7026,15 @@ impl<'a> Infer<'a> {
                     return self.nodejs_type(span, targs, q.right.name.as_str());
                 }
                 if ns.name == "Intl" && self.sym_of(ns).is_none() {
+                    if q.right.name == "LocalesArgument" {
+                        let single = Ty::Sum(self.intern_sum(vec![Ty::Str, Ty::Locale]));
+                        return Ty::Sum(self.intern_sum(vec![
+                            Ty::Str,
+                            Ty::Locale,
+                            Ty::Array(Arc::new(single)),
+                        ]))
+                        .opt();
+                    }
                     if let Some(t) = crate::infer::call::intl_type(&q.right.name) {
                         return t;
                     }
@@ -7480,13 +7514,16 @@ impl<'a> Infer<'a> {
                     // A construct already refused answers itself, so `keyof`
                     // of one is not a second thing to say about it.
                     Ty::Error => Ty::Error,
-                    // `keyof unknown` and `keyof object` are `never`, which is
-                    // `tsc`'s own answer: neither names a property. That is
-                    // what an erased type parameter reaches, `[K in keyof T]`
-                    // over one being how a library writes a mapped type it
-                    // means to hold nothing, and it was a refusal here.
+                    // `keyof unknown`, `keyof object`, and `keyof {}` are
+                    // `never`, which is `tsc`'s own answer: none names a
+                    // property. That is what an erased type parameter reaches,
+                    // `[K in keyof T]` over one being how a library writes a
+                    // mapped type it means to hold nothing.
                     Ty::Unknown | Ty::Never | Ty::Fn(_) => Ty::Never,
-                    Ty::Sum(i) if crate::ty::object_members() == self.a.sums[*i as usize].members => {
+                    Ty::Sum(i)
+                        if crate::ty::object_members() == self.a.sums[*i as usize].members
+                            || crate::ty::non_nullish_members() == self.a.sums[*i as usize].members =>
+                    {
                         Ty::Never
                     }
                     // `keyof (A | B)` is the keys every member has, which is

@@ -2,7 +2,23 @@
 
 use std::sync::Arc;
 use super::super::*;
-use super::Cx;
+use super::{Args, Cx, Passed};
+
+/// `Array.isArray(x)` lowered via `Args`, serving first-class `Array.isArray`
+/// function values as well as table dispatch.
+pub fn is_array<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(arg) = cx.at(0) else {
+        return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+    };
+    let (val, ty) = match arg {
+        Passed::Written(e) => {
+            let (rv, t, r) = b.expr(e)?;
+            (b.materialise(rv, t.clone(), r), t)
+        }
+        Passed::Held(v, t, _) => (v.clone(), t.clone()),
+    };
+    b.is_array_value(val, &ty)
+}
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn array_method(

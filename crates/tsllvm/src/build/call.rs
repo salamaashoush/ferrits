@@ -2595,6 +2595,15 @@ impl<'a> Builder<'a> {
                 return Ok((rv, ty, repr));
             }
             match as_ns.as_str() {
+                "globalThis" | "global" if crate::api::find("globalThis", &prop).is_none() => {
+                    if let Some(v) = self.global_fn(&prop, c, ty.clone(), repr)? {
+                        return Ok(v);
+                    }
+                    return self.static_table_call(c, "globalThis", &prop, ty, repr);
+                }
+                "global" => {
+                    return self.static_table_call(c, "globalThis", &prop, ty, repr);
+                }
                 // Every `console` member, reached the same way whether
                 // it came from the global or from `node:console`.
                 "console" if crate::api::find("console", &prop).is_some() => {
@@ -2680,53 +2689,7 @@ impl<'a> Builder<'a> {
                     };
                     let (rv, at, ar) = self.expr(e)?;
                     let o = self.materialise(rv, at.clone(), ar);
-                    if self.a.tagged_members(at.inner()).is_some() {
-                        let tag =
-                            self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
-                        // A tagged type has at most one array member, because
-                        // two would be two shapes a narrowing could not tell
-                        // apart, but a tuple is an array to node and sits
-                        // under a tag of its own beside it.
-                        let members =
-                            self.a.tagged_members(at.inner()).unwrap_or_default();
-                        let of = at.inner().clone();
-                        let tags: Vec<u8> = members
-                            .iter()
-                            .filter(|t| matches!(t, Ty::Array(_) | Ty::Tuple(_)))
-                            .filter_map(|t| self.a.slot_of(&of, t))
-                            .map(|(_, t)| t)
-                            .collect();
-                        let mut rv = RValue::Use(Operand::Const(Const::Bool(false)));
-                        for w in tags {
-                            let is = RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(w))));
-                            rv = match rv {
-                                RValue::Use(Operand::Const(Const::Bool(false))) => is,
-                                held => {
-                                    let held = self.into_temp(held, Ty::Bool, Repr::Int);
-                                    let is = self.into_temp(is, Ty::Bool, Repr::Int);
-                                    RValue::Binary(BinOp::BitOr, held, is)
-                                }
-                            };
-                        }
-                        // A match is an array that went in as the type it is.
-                        if members.contains(&Ty::Described) && self.a.described.contains(&Ty::MatchResult) {
-                            let array = self.into_temp(rv, Ty::Bool, Repr::Int);
-                            let test = RValue::DescIs { value: o, ask: crate::mir::DescAsk::Exact(Ty::MatchResult), tag: self.desc_tag(&of) };
-                            let matched = self.into_temp(test, Ty::Bool, Repr::Int);
-                            return Ok((RValue::Binary(BinOp::BitOr, array, matched), Ty::Bool, Repr::Int));
-                        }
-                        return Ok((rv, Ty::Bool, Repr::Int));
-                    }
-                    let yes = matches!(at.inner(), Ty::Array(_) | Ty::Tuple(_));
-                    if yes && at.nullish().is_some() {
-                        let absent = self.is_nullish(o, &at);
-                        return Ok((RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int));
-                    }
-                    return Ok((
-                        RValue::Use(Operand::Const(Const::Bool(yes))),
-                        Ty::Bool,
-                        Repr::Int,
-                    ));
+                    return self.is_array_value(o, &at);
                 }
                 "Array" if prop == "of" => {
                     let Some(elem) = ty.inner().clone().into_elem() else {
@@ -2776,6 +2739,56 @@ impl<'a> Builder<'a> {
             }
         }
         self.method_call(c, m, ty, repr)
+    }
+
+    /// Runtime/static `Array.isArray(x)` test for an already-evaluated operand,
+    /// shared between direct `Array.isArray(x)` calls and the first-class value
+    /// thunk generated for `Array.isArray`.
+    pub(in crate::build) fn is_array_value(
+        &mut self,
+        o: Operand,
+        at: &Ty,
+    ) -> R<(RValue, Ty, Repr)> {
+        if self.a.tagged_members(at.inner()).is_some() {
+            let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+            let members = self.a.tagged_members(at.inner()).unwrap_or_default();
+            let of = at.inner().clone();
+            let tags: Vec<u8> = members
+                .iter()
+                .filter(|t| matches!(t, Ty::Array(_) | Ty::Tuple(_)))
+                .filter_map(|t| self.a.slot_of(&of, t))
+                .map(|(_, t)| t)
+                .collect();
+            let mut rv = RValue::Use(Operand::Const(Const::Bool(false)));
+            for w in tags {
+                let is = RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(w))));
+                rv = match rv {
+                    RValue::Use(Operand::Const(Const::Bool(false))) => is,
+                    held => {
+                        let held = self.into_temp(held, Ty::Bool, Repr::Int);
+                        let is = self.into_temp(is, Ty::Bool, Repr::Int);
+                        RValue::Binary(BinOp::BitOr, held, is)
+                    }
+                };
+            }
+            if members.contains(&Ty::Described) && self.a.described.contains(&Ty::MatchResult) {
+                let array = self.into_temp(rv, Ty::Bool, Repr::Int);
+                let test = RValue::DescIs {
+                    value: o,
+                    ask: crate::mir::DescAsk::Exact(Ty::MatchResult),
+                    tag: self.desc_tag(&of),
+                };
+                let matched = self.into_temp(test, Ty::Bool, Repr::Int);
+                return Ok((RValue::Binary(BinOp::BitOr, array, matched), Ty::Bool, Repr::Int));
+            }
+            return Ok((rv, Ty::Bool, Repr::Int));
+        }
+        let yes = matches!(at.inner(), Ty::Array(_) | Ty::Tuple(_));
+        if yes && at.nullish().is_some() {
+            let absent = self.is_nullish(o, at);
+            return Ok((RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int));
+        }
+        Ok((RValue::Use(Operand::Const(Const::Bool(yes))), Ty::Bool, Repr::Int))
     }
 
     /// `c.m!(x)` or `(c.m as F)(x)`, the method call they are once the types

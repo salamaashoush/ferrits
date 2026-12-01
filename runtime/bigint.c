@@ -785,6 +785,74 @@ int32_t ts_bigint_cmp(TsBigInt *a, TsBigInt *b) {
   return (int32_t)(a->sign < 0 ? -c : c);
 }
 
+// Exact three-way comparison of a bigint `a` against an IEEE-754 double `b`.
+// Returns -1 (`a < b`), 0 (`a == b`), 1 (`a > b`), or 2 when `b` is NaN.
+int32_t ts_bigint_cmp_f64(TsBigInt *a, double b) {
+  if (isnan(b)) return 2;
+  if (isinf(b)) return b > 0.0 ? -1 : 1;
+  if (is_inline(a)) {
+    int64_t x = inline_value(a);
+    if (b < -9223372036854775808.0) return 1;
+    if (b >= 9223372036854775808.0) return -1;
+    double f = floor(b);
+    int64_t fi = (int64_t)f;
+    if (x < fi) return -1;
+    if (x > fi) return 1;
+    return b > f ? -1 : 0;
+  }
+  int b_sign = b == 0.0 ? 0 : (b < 0.0 ? -1 : 1);
+  if (a->sign != b_sign) return a->sign < b_sign ? -1 : 1;
+  if (a->sign == 0) return 0;
+  int32_t s = a->sign;
+  double mag = b < 0.0 ? -b : b;
+  if (mag < 1.0) return s > 0 ? 1 : -1;
+  int e = 0;
+  double m = frexp(mag, &e);
+  uint32_t top = a->limbs[a->nlimbs - 1];
+  int a_bits = (a->nlimbs - 1) * 32 + (32 - __builtin_clz(top));
+  if (a_bits < e) return s > 0 ? -1 : 1;
+  if (a_bits > e) return s > 0 ? 1 : -1;
+  uint64_t b_mant = (uint64_t)ldexp(m, 53);
+  int cmp = 0;
+  if (e <= 53) {
+    uint64_t a_u = a->limbs[0] | (a->nlimbs > 1 ? ((uint64_t)a->limbs[1] << 32) : 0);
+    uint64_t a_scaled = a_u << (53 - e);
+    cmp = a_scaled < b_mant ? -1 : (a_scaled > b_mant ? 1 : 0);
+  } else {
+    int shift = e - 53;
+    int limb_lo = shift / 32;
+    int bit_lo = shift % 32;
+    uint64_t a_top = 0;
+    if (limb_lo < a->nlimbs) a_top |= (uint64_t)(a->limbs[limb_lo] >> bit_lo);
+    if (limb_lo + 1 < a->nlimbs) {
+      a_top |= (uint64_t)a->limbs[limb_lo + 1] << (32 - bit_lo);
+    }
+    if (bit_lo > 11 && limb_lo + 2 < a->nlimbs) {
+      a_top |= (uint64_t)a->limbs[limb_lo + 2] << (64 - bit_lo);
+    }
+    if (a_top < b_mant) {
+      cmp = -1;
+    } else if (a_top > b_mant) {
+      cmp = 1;
+    } else {
+      int has_low = 0;
+      if (bit_lo > 0 && limb_lo < a->nlimbs &&
+          (a->limbs[limb_lo] & (((uint32_t)1u << bit_lo) - 1u)) != 0) {
+        has_low = 1;
+      } else {
+        for (int i = 0; i < limb_lo; i++) {
+          if (a->limbs[i] != 0) {
+            has_low = 1;
+            break;
+          }
+        }
+      }
+      cmp = has_low ? 1 : 0;
+    }
+  }
+  return s > 0 ? cmp : -cmp;
+}
+
 // A value's hash, for a map keyed by a sum that can hold one.
 //
 // The digits and nothing else, because two bigints of one value are two

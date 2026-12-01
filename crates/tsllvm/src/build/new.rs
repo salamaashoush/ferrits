@@ -601,6 +601,15 @@ impl<'a> Builder<'a> {
                         .or_else(|| Some(local.to_string())),
                 }
             }
+            Expression::StaticMemberExpression(m)
+                if matches!(m.object.without_parentheses(), Expression::Identifier(g)
+                    if matches!(g.name.as_str(), "globalThis" | "global") && self.sym_of_ref(g).is_none()) =>
+            {
+                let prop = m.property.name.as_str();
+                (crate::api::globalthis::NODE_GLOBALS.contains(&prop)
+                    || crate::api::libs::global_name(prop).is_some())
+                .then(|| prop.to_string())
+            }
             Expression::StaticMemberExpression(m) => match self.module_of(&m.object) {
                 Some(Dep::File(f)) => self.a.exports[f as usize]
                     .get(m.property.name.as_str())
@@ -612,16 +621,19 @@ impl<'a> Builder<'a> {
                 {
                     Some(m.property.name.to_string())
                 }
-                // `new Intl.NumberFormat(...)`, whose class is a surface the
-                // table holds under a dotted name. The checker resolves it the
-                // same way; see `new_target`.
-                _ => match &m.object {
-                    Expression::Identifier(ns) => {
-                        let dotted = format!("{}.{}", ns.name, m.property.name);
-                        crate::api::has_surface(&dotted).then_some(dotted)
-                    }
-                    _ => None,
-                },
+                // `new Intl.NumberFormat(...)` and `new globalThis.Intl.NumberFormat(...)`,
+                // whose class is a surface the table holds under a dotted name.
+                _ => self
+                    .namespace_of(&m.object)
+                    .map(|ns| format!("{ns}.{}", m.property.name))
+                    .filter(|dotted| crate::api::has_surface(dotted))
+                    .or_else(|| match &m.object {
+                        Expression::Identifier(ns) => {
+                            let dotted = format!("{}.{}", ns.name, m.property.name);
+                            crate::api::has_surface(&dotted).then_some(dotted)
+                        }
+                        _ => None,
+                    }),
             },
             _ => None,
         };

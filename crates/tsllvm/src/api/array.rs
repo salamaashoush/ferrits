@@ -34,6 +34,7 @@ members! {
     // the caller: the member answers a promise from synchronous code, so
     // inlining the `for await` would move every wait into the caller's turn.
     "Array" {
+        fn isArray(Unknown) -> Bool = Lower::Args(crate::build::lower::array::is_array);
         opt1 fromAsync(_, _) -> _ from from_async_ty =
             Lower::Custom(crate::build::lower::array::from_async);
     }

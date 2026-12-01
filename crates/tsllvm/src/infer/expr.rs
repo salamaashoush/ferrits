@@ -3795,9 +3795,20 @@ impl<'a> Infer<'a> {
                 // Two numbers order against each other whichever sets of
                 // literal types they were declared with: what a set says is
                 // which values may be written, and every one of them is a
-                // number that compares like any other.
-                let both_num = l.is_num() && r.is_num();
-                if !both_num && (l != r || !(l == Ty::Str || l == Ty::BigInt)) {
+                // number that compares like any other. A `bigint`, a `number`,
+                // and a `number | bigint` union also order directly against
+                // each other without rounding either operand.
+                let numeric_orderable = |t: &Ty| -> bool {
+                    t.is_num()
+                        || *t == Ty::BigInt
+                        || matches!(t, Ty::Sum(i) if {
+                            let ms = &self.a.sums[*i as usize].members;
+                            !ms.is_empty() && ms.iter().all(|m| m.is_num() || *m == Ty::BigInt)
+                        })
+                };
+                let both_numeric = numeric_orderable(&l) && numeric_orderable(&r);
+                let both_bool = l.is_bool() && r.is_bool();
+                if !both_numeric && !both_bool && (l != r || !(l == Ty::Str || l == Ty::BigInt)) {
                     self.err(b.span, format!("cannot compare `{}` with `{}`", self.a.show(&l), self.a.show(&r)));
                 }
                 Ty::Bool

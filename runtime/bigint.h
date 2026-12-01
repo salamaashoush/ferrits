@@ -107,6 +107,9 @@ TsBigInt *ts_bigint_neg(TsBigInt *a);
 
 // -1, 0 or 1, which every comparison operator is a test of.
 int32_t ts_bigint_cmp(TsBigInt *a, TsBigInt *b);
+// -1, 0, 1, or 2 when `b` is NaN; compares an arbitrary-precision bigint with
+// an IEEE-754 double without rounding either operand.
+int32_t ts_bigint_cmp_f64(TsBigInt *a, double b);
 
 // The hash of a value, which two equal bigints share whatever they cost to
 // allocate.
