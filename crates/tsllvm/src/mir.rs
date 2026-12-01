@@ -555,6 +555,8 @@ pub struct ReachInput<'a> {
     pub dispatch: &'a dyn Fn(&str, &str, u32) -> Option<String>,
     pub derives: &'a dyn Fn(&str, &str) -> bool,
     pub collect_builtins: &'a dyn Fn(&Ty, &mut HashSet<Ty>),
+    pub field_ty: &'a dyn Fn(&FieldOwner, u32) -> Option<&'a Ty>,
+    pub collect_rt_builtins: &'a dyn Fn(&str, &mut HashSet<Ty>),
 }
 
 type PureLocalCheck<'a> = dyn Fn(LocalId, &mut Vec<(BlockId, usize)>) -> bool + 'a;
@@ -587,19 +589,43 @@ fn is_pure_global_rhs(
     }
 }
 
-fn operand_ty_of<'a>(body: &'a Body, op: &Operand, global_tys: &'a HashMap<String, Ty>) -> Option<&'a Ty> {
+fn operand_ty_of<'a, 'b: 'a>(
+    body: &'a Body,
+    op: &Operand,
+    global_tys: &'b HashMap<String, Ty>,
+    field_ty: &dyn Fn(&FieldOwner, u32) -> Option<&'b Ty>,
+) -> Option<&'a Ty> {
     match op {
-        Operand::Copy(p) | Operand::Move(p) => place_ty_of(body, p, global_tys),
+        Operand::Copy(p) | Operand::Move(p) => place_ty_of(body, p, global_tys, field_ty),
         Operand::Const(Const::Str(_)) => None,
         _ => None,
     }
 }
 
-fn place_ty_of<'a>(body: &'a Body, place: &Place, global_tys: &'a HashMap<String, Ty>) -> Option<&'a Ty> {
+fn place_ty_of<'a, 'b: 'a>(
+    body: &'a Body,
+    place: &Place,
+    global_tys: &'b HashMap<String, Ty>,
+    field_ty: &dyn Fn(&FieldOwner, u32) -> Option<&'b Ty>,
+) -> Option<&'a Ty> {
     match place {
-        Place::Local(l) => body.locals.get(*l as usize).map(|d| &d.ty),
+        Place::Local(l) | Place::Cell(l) => body.locals.get(*l as usize).map(|d| &d.ty),
         Place::Global(g) => global_tys.get(g),
-        _ => None,
+        Place::Field { owner, index, .. } => field_ty(owner, *index),
+        Place::Index { base, .. } => match body.locals.get(*base as usize).map(|d| d.ty.inner()) {
+            Some(Ty::Array(e) | Ty::Dict(e)) => Some(e.as_ref()),
+            _ => None,
+        },
+    }
+}
+
+fn ty_may_hide_builtin(ty: &Ty) -> bool {
+    match ty.inner() {
+        Ty::Unknown | Ty::Any => true,
+        Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Iter(e) | Ty::AsyncGen(e) => {
+            ty_may_hide_builtin(e)
+        }
+        _ => false,
     }
 }
 
@@ -643,7 +669,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     let mut deferred_stmts: HashMap<(usize, BlockId, usize), String> = HashMap::default();
     let mut skip_old_reads: HashSet<(usize, BlockId, usize)> = HashSet::default();
     for (bi, body) in bodies.iter().enumerate() {
-        if !(body.is_entry || body.is_worker || body.lazy_init) {
+        if body.is_teardown || !(body.is_entry || body.is_worker || body.lazy_init) {
             continue;
         }
         let mut use_count: Vec<u32> = vec![0; body.locals.len()];
@@ -961,7 +987,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                 }
             }
             Callee::Bound { witness, slot } => {
-                let view = operand_ty_of(body, witness, input.global_tys)
+                let view = operand_ty_of(body, witness, input.global_tys, input.field_ty)
                     .and_then(|t| match t.inner() { Ty::Iface(v) => Some(*v), _ => None });
                 if live_bound_slots.insert((view, *slot)) {
                     if let Some(v) = view {
@@ -1032,7 +1058,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         }
                         if matches!(function_kind, crate::ty::FunctionKind::Ordinary)
                             && let Some(p) = dest
-                            && let Some(pt) = place_ty_of(body, p, input.global_tys)
+                            && let Some(pt) = place_ty_of(body, p, input.global_tys, input.field_ty)
                         {
                             mark_desc_ty(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                         }
@@ -1042,7 +1068,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         scan_operand_meta(of, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                         if matches!(function_kind, crate::ty::FunctionKind::Ordinary)
                             && let Some(p) = dest
-                            && let Some(pt) = place_ty_of(body, p, input.global_tys)
+                            && let Some(pt) = place_ty_of(body, p, input.global_tys, input.field_ty)
                         {
                             mark_desc_ty(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                         }
@@ -1052,7 +1078,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                             scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                         }
                         if let Some(p) = dest
-                            && let Some(pt) = place_ty_of(body, p, input.global_tys)
+                            && let Some(pt) = place_ty_of(body, p, input.global_tys, input.field_ty)
                         {
                             mark_container_descs(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                         }
@@ -1071,14 +1097,19 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         for o in args {
                             scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                         }
-                        if matches!(func, Callee::Runtime(_) | Callee::Foreign { .. })
-                            && let Some(p) = dest
-                            && let Some(pt) = place_ty_of(body, p, input.global_tys)
-                        {
-                            (input.collect_builtins)(pt, &mut builtins);
-                            mark_container_descs(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
-                            if *pt.inner() == Ty::BigInt {
-                                mark_desc_ty(&Ty::BigInt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                        if matches!(func, Callee::Runtime(_) | Callee::Foreign { .. }) {
+                            let pt = dest.as_ref().and_then(|p| place_ty_of(body, p, input.global_tys, input.field_ty));
+                            if let Some(pt) = pt {
+                                (input.collect_builtins)(pt, &mut builtins);
+                                mark_container_descs(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                                if *pt.inner() == Ty::BigInt {
+                                    mark_desc_ty(&Ty::BigInt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                                }
+                            }
+                            if let Callee::Runtime(rt_name) = func
+                                && pt.is_none_or(ty_may_hide_builtin)
+                            {
+                                (input.collect_rt_builtins)(rt_name, &mut builtins);
                             }
                         }
                     }
@@ -1222,14 +1253,20 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         if let Some(p) = dest {
                             place_names(p, &mut names);
                             place_global_reads(p, false, &mut greads);
-                            if matches!(func, Callee::Runtime(_) | Callee::Foreign { .. })
-                                && let Some(pt) = place_ty_of(body, p, input.global_tys)
-                            {
+                        }
+                        if matches!(func, Callee::Runtime(_) | Callee::Foreign { .. }) {
+                            let pt = dest.as_ref().and_then(|p| place_ty_of(body, p, input.global_tys, input.field_ty));
+                            if let Some(pt) = pt {
                                 (input.collect_builtins)(pt, &mut builtins);
                                 mark_container_descs(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                                 if *pt.inner() == Ty::BigInt {
                                     mark_desc_ty(&Ty::BigInt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                                 }
+                            }
+                            if let Callee::Runtime(rt_name) = func
+                                && pt.is_none_or(ty_may_hide_builtin)
+                            {
+                                (input.collect_rt_builtins)(rt_name, &mut builtins);
                             }
                         }
                     }
@@ -1257,7 +1294,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                     operand_names(o, &mut names);
                     operand_global_reads(o, &mut greads);
                     scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
-                    if let Some(ot) = operand_ty_of(body, o, input.global_tys) {
+                    if let Some(ot) = operand_ty_of(body, o, input.global_tys, input.field_ty) {
                         mark_desc_ty(ot, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                     }
                 }
@@ -1556,7 +1593,7 @@ pub fn prune_dead_guards(
         // Identify dead pure local chains feeding unread globals in entry/worker/
         // lazy_init bodies (before RC inserts Dup/Drop) as well as bare static closures.
         let mut dead_stmts: HashSet<(BlockId, usize)> = HashSet::default();
-        if body.is_entry || body.is_worker || body.lazy_init {
+        if !body.is_teardown && (body.is_entry || body.is_worker || body.lazy_init) {
             let mut use_count: Vec<u32> = vec![0; body.locals.len()];
             let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; body.locals.len()];
             let mut def_count: Vec<u32> = vec![0; body.locals.len()];

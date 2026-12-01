@@ -1162,10 +1162,11 @@ fn dump_repr(a: &infer::Analysis, graph: &loader::Graph<'_>) {
 fn prune_unreachable(
     bodies: &mut Vec<mir::Body>,
     b: &mut build::Builder<'_>,
+    frames: &[Vec<mir::FrameSlot>],
     analysis: &infer::Analysis,
     phase: bool,
     label: &str,
-) -> mir::Reached {
+) -> (mir::Reached, HashSet<crate::ty::Ty>) {
     let tp = std::time::Instant::now();
     let mut roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for body in bodies.iter() {
@@ -1214,17 +1215,17 @@ fn prune_unreachable(
             edges.push(dst.trim_start_matches('@').to_string());
         }
     }
-    let described = analysis.described_ids();
+    let described = emit::described_types(bodies, analysis);
     let desc_ids: rustc_hash::FxHashMap<crate::ty::Ty, i64> = described
         .iter()
         .enumerate()
         .map(|(i, ty)| (ty.clone(), i as i64))
         .collect();
     let desc_classes: rustc_hash::FxHashMap<i64, String> = described
-        .into_iter()
+        .iter()
         .enumerate()
         .filter_map(|(i, ty)| match ty {
-            crate::ty::Ty::Class(c) => Some((i as i64, c)),
+            crate::ty::Ty::Class(c) => Some((i as i64, c.clone())),
             _ => None,
         })
         .collect();
@@ -1351,6 +1352,28 @@ fn prune_unreachable(
         analysis.slot_impl(concrete, m)
     };
     let derives = |sub: &str, base: &str| crate::infer::Infer::derives_from(analysis, sub, base);
+    let field_ty = |owner: &mir::FieldOwner, index: u32| -> Option<&crate::ty::Ty> {
+        let i = index as usize;
+        match owner {
+            mir::FieldOwner::Class(c) => analysis.classes.get(c)?.fields.get(i).map(|f| &f.ty),
+            mir::FieldOwner::Shape(s) | mir::FieldOwner::Tuple(s) => {
+                analysis.shapes.get(*s as usize)?.fields.get(i).map(|f| &f.ty)
+            }
+            mir::FieldOwner::Env(e) => b.envs.get(*e as usize)?.get(i).map(|s| &s.ty),
+            mir::FieldOwner::Frame(f) => frames.get(*f as usize)?.get(i).map(|s| &s.ty),
+            _ => None,
+        }
+    };
+    let collect_rt_builtins = |rt_name: &str, out: &mut HashSet<crate::ty::Ty>| {
+        for m in crate::api::all() {
+            if let crate::api::Lower::Rt(func, _) = m.lower
+                && func == rt_name
+            {
+                let ret = (m.ret)(&crate::ty::Ty::Void);
+                collect_builtins(&ret, out);
+            }
+        }
+    };
     let reach_in = mir::ReachInput {
         roots: &roots,
         class_roots: &class_roots,
@@ -1363,6 +1386,8 @@ fn prune_unreachable(
         dispatch: &dispatch,
         derives: &derives,
         collect_builtins: &collect_builtins,
+        field_ty: &field_ty,
+        collect_rt_builtins: &collect_rt_builtins,
     };
     let live = mir::reachable_bodies(bodies, &reach_in);
     let before = bodies.len();
@@ -1396,7 +1421,12 @@ fn prune_unreachable(
             analysis.class_order.len()
         );
     }
-    live
+    let live_descs: HashSet<crate::ty::Ty> = live
+        .descs
+        .iter()
+        .filter_map(|&id| described.get(id as usize).cloned())
+        .collect();
+    (live, live_descs)
 }
 
 fn build_via_mir(
@@ -1422,7 +1452,7 @@ fn build_via_mir(
     // initialisers BEFORE devirtualisation, storage planning, inlining and
     // counting: dead closures must not become speculative targets in `devirt`,
     // and dead library code need not be analysed or optimised.
-    let _ = prune_unreachable(&mut bodies, &mut b, analysis, phase, "reach(pre)");
+    let _ = prune_unreachable(&mut bodies, &mut b, &[], analysis, phase, "reach(pre)");
     // What every `tsllvm:parallel` body touches, followed through the calls it
     // makes. Here rather than at the call it was lowered from, because that is
     // where the whole program is in hand: a recursive `join` is the shape the
@@ -1558,7 +1588,7 @@ fn build_via_mir(
     // The roots are the whole of the correctness argument: they are the
     // symbols the module names from outside a body, and the module is what the
     // linker resolves. Everything else is found from them by the walk.
-    let live = prune_unreachable(&mut bodies, &mut b, analysis, phase, "reach");
+    let (live, live_descs) = prune_unreachable(&mut bodies, &mut b, &frames, analysis, phase, "reach");
 
     let te = std::time::Instant::now();
     let strings = b.strings.clone();
@@ -1577,7 +1607,7 @@ fn build_via_mir(
     e.used_str_index = b.str_index_used;
     e.live_bodies = live.bodies;
     e.live_builtins = Some(live.builtins);
-    e.live_descs = Some(live.descs);
+    e.live_descs = Some(live_descs);
     e.fast_math = fast_math;
     e.rc_check = rc_check;
     let tc = std::time::Instant::now();

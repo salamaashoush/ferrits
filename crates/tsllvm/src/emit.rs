@@ -203,9 +203,9 @@ pub struct Emitter<'a> {
     /// Live opaque builtin types constructed anywhere in reachable code;
     /// retain/release of unconstructed builtins is a no-op (always null).
     pub live_builtins: Option<rustc_hash::FxHashSet<Ty>>,
-    /// Live descriptor ids that can be boxed in reachable code; dead ids omit
+    /// Live descriptor types that can be boxed in reachable code; dead types omit
     /// `eops` entries and `desc_let_go` / `desc_is` switch arms.
-    pub live_descs: Option<rustc_hash::FxHashSet<i64>>,
+    pub live_descs: Option<rustc_hash::FxHashSet<Ty>>,
     /// Emit compact single-call releases instead of multi-block inline RC fast
     /// paths while inside cold/small bodies, drop helpers, and unwind pads.
     compact_rc: bool,
@@ -655,9 +655,9 @@ impl<'a> Emitter<'a> {
             matches!(n, "ts_port_receive_num" | "ts_port_receive_ptr" | "ts_port_has_message")
         });
         self.starts_worker_by_value = reaches_helper(bodies, |n| n == "ts_worker_new_at");
-        let desc_ops: Vec<_> = self.desc_types.clone().iter().enumerate()
-            .map(|(i, ty)| {
-                if self.desc_live(i as i64) {
+        let desc_ops: Vec<_> = self.desc_types.clone().iter()
+            .map(|ty| {
+                if self.desc_live(ty) {
                     format!("ptr {}", self.elem_ops_symbol(ty))
                 } else {
                     "ptr null".to_string()
@@ -862,11 +862,13 @@ impl<'a> Emitter<'a> {
         // runtime's, which this tails into.
         if self.used_str_index {
             self.rt_used("ts_str_index");
+            self.intrinsics.insert("declare i64 @llvm.fptosi.sat.i64.f64(double)".into());
             m.push_str("\n@tsi_ascii_strs = external global [128 x %TsString]\n");
             m.push_str(&str_index_thunk());
         }
         if self.used_str_char_code_at {
             self.rt_used("ts_str_char_code_at");
+            self.intrinsics.insert("declare i64 @llvm.fptosi.sat.i64.f64(double)".into());
             m.push_str(&str_char_code_at_thunk());
         }
 
@@ -4177,8 +4179,8 @@ impl<'a> Emitter<'a> {
     /// A base-class operand still owns the derived allocation. Resolve its
     /// descriptor from the shared layout number before either emitted code or
     /// a runtime helper boxes it. Non-class descriptors never inspect a header.
-    fn desc_live(&self, id: i64) -> bool {
-        self.live_descs.as_ref().is_none_or(|live| live.contains(&id))
+    fn desc_live(&self, ty: &Ty) -> bool {
+        self.live_descs.as_ref().is_none_or(|live| live.contains(ty))
     }
 
     fn desc_resolve_body(&self) -> String {
@@ -4186,7 +4188,7 @@ impl<'a> Emitter<'a> {
         let mut layouts = Vec::new();
         let mut results = String::new();
         for (id, ty) in self.desc_types.iter().enumerate() {
-            if !self.desc_live(id as i64) { continue; }
+            if !self.desc_live(ty) { continue; }
             let Ty::Class(class) = ty else { continue };
             if self.a.classes.get(class).is_some_and(|c| c.polymorphic) {
                 input.push(format!("i64 {id}, label %class"));
@@ -4209,7 +4211,7 @@ impl<'a> Emitter<'a> {
         let mut cases = Vec::new();
         let mut bodies = String::new();
         for (id, ty) in self.desc_types.clone().iter().enumerate() {
-            if !self.desc_live(id as i64) { continue; }
+            if !self.desc_live(ty) { continue; }
             let helper = match ty {
                 Ty::Fn(_) => "ts_closure_identity",
                 Ty::Iface(_) => "ts_iface_identity",
@@ -4290,7 +4292,7 @@ impl<'a> Emitter<'a> {
             .desc_types
             .iter()
             .enumerate()
-            .filter(|(i, t)| self.desc_live(*i as i64) && match ask {
+            .filter(|(_, t)| self.desc_live(t) && match ask {
                 crate::mir::DescAsk::Class(class) => match t {
                     Ty::Class(c) => crate::infer::Infer::derives_from(self.a, c, class),
                     _ => false,
@@ -4367,7 +4369,7 @@ impl<'a> Emitter<'a> {
             .iter()
             .cloned()
             .enumerate()
-            .filter(|(i, t)| self.desc_live(*i as i64) && crate::mir::rc_managed(t))
+            .filter(|(_, t)| self.desc_live(t) && crate::mir::rc_managed(t))
             .collect();
         if !live.is_empty() {
             let id = self.t();
@@ -6778,6 +6780,22 @@ impl<'a> Emitter<'a> {
             _ => None,
         };
         let check = base.as_ref().unwrap_or(inner);
+        // Core runtime primitives (`ts_str_drop`, `ts_array_drop`, `ts_region_free`,
+        // `ts_bigint_drop`, `ts_symbol_drop`) can be constructed by MIR ops
+        // (`RValue::Array`, `RValue::RegionNew`, constants) rather than runtime
+        // constructor calls, and carry zero extra code-size overhead.
+        if matches!(
+            check,
+            Ty::RawJson
+                | Ty::Arguments
+                | Ty::DataView
+                | Ty::Region
+                | Ty::BigInt
+                | Ty::Symbol
+                | Ty::UniqueSym(_)
+        ) {
+            return false;
+        }
         let Some(info) = crate::ty::builtin(check) else { return false };
         if live.contains(check) {
             return false;
@@ -10624,7 +10642,7 @@ fn loop_blocks(b: &Body) -> (Vec<bool>, bool) {
     (in_loop, true)
 }
 
-fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
+pub(crate) fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
     // The checker's set as well as the emitted widenings. The two differ over
     // a value that reaches a box without a `SumNew` writing it, which is what
     // a caught exception is: it travels as the value and its counting
@@ -10979,7 +10997,7 @@ fn str_index_thunk() -> String {
      %d = sitofp i64 %k to double\n  \
      %r = call ptr @ts_str_index(ptr %s, double %d)\n  ret ptr %r\n}\n";
     let double_form = "\ndefine internal ptr @ts.str.index(ptr noundef %s, double %i) #0 {\nentry:\n  \
-     %k = fptosi double %i to i64\n  \
+     %k = call i64 @llvm.fptosi.sat.i64.f64(double %i)\n  \
      %back = sitofp i64 %k to double\n  \
      %whole = fcmp oeq double %back, %i\n  \
      %lenp = getelementptr inbounds %TsString, ptr %s, i32 0, i32 2\n  \
@@ -11032,7 +11050,7 @@ fn str_char_code_at_thunk() -> String {
      %fd = sitofp i64 %k to double\n  \
      %r = call double @ts_str_char_code_at(ptr %s, double %fd)\n  ret double %r\n}\n";
     let double_form = "\ndefine internal double @ts.str.char_code_at(ptr noundef %s, double %i) #0 {\nentry:\n  \
-     %k = fptosi double %i to i64\n  \
+     %k = call i64 @llvm.fptosi.sat.i64.f64(double %i)\n  \
      %back = sitofp i64 %k to double\n  \
      %whole = fcmp oeq double %back, %i\n  \
      %lenp = getelementptr inbounds %TsString, ptr %s, i32 0, i32 2\n  \
