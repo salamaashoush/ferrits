@@ -15,7 +15,7 @@ use oxc_allocator::Allocator;
 use crate::cache::{cache_root, drop_scratch, scratch_dir, sweep_paced};
 use crate::runtime::objects::{
     base_cflags, icu_data_object, program_objects, program_objects_llvm, runtime_objects,
-    shard_count, IcuSlice, PrebuiltRuntime,
+    shard_count, shard_count_llvm, IcuSlice, PrebuiltRuntime,
 };
 use crate::toolchain::Toolchain;
 use crate::{build, coro, devirt, emit, fail, icu, infer, loader, mir, shard, verify, wasm};
@@ -541,9 +541,10 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // Import small callees for optimization while emitting each symbol once;
     // splitting must not hide their bodies from pre-link vectorization.
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
-    let chunks = shard::split(ir, shard_count(ir));
-    let t_cg = std::time::Instant::now();
     let direct_cg = direct_llvm_opts(opt, lto, sanitize, debug_symbols, cflags_user, tc);
+    let n_shards = if direct_cg.is_some() { shard_count_llvm(ir) } else { shard_count(ir) };
+    let chunks = shard::split(ir, n_shards);
+    let t_cg = std::time::Instant::now();
     let mut objects = if let Some(ref cg_opts) = direct_cg {
         program_objects_llvm(&chunks, cg_opts)
     } else {
@@ -1714,49 +1715,122 @@ fn build_via_mir(
         bodies.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
     let mut program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &bodies, mutable_fields);
-    let mut broke_trust = false;
-    for body in &mut bodies {
-        if let Err(problems) = verify::verify(body) {
-            for p in &problems {
-                eprintln!("tsllvm: malformed MIR: {p}");
+    let rc_threads = if bodies.len() >= 128 {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        (bodies.len() / 64).min(cores).clamp(1, 16)
+    } else {
+        1
+    };
+    let mut broke_trust = if rc_threads <= 1 {
+        let mut bt = false;
+        for body in &mut bodies {
+            if let Err(problems) = verify::verify(body) {
+                for p in &problems {
+                    eprintln!("tsllvm: malformed MIR: {p}");
+                }
+                std::process::exit(1);
             }
-            std::process::exit(1);
+            crate::facts::hoist_stable_loads(body, &program.facts);
+            crate::facts::apply_frozen_facts(body, &program.facts);
+            bt |= program.prepare_body(body);
         }
-        // The same order and for the same reason: a bounds check this folds
-        // away takes an arm with it, and the counting pass reads the graph
-        // that is left rather than one with a branch nothing reaches. The
-        // hoist comes first, so the facts are marked on the read at entry.
-        crate::facts::hoist_stable_loads(body, &program.facts);
-        crate::facts::apply_frozen_facts(body, &program.facts);
-        broke_trust |= program.prepare_body(body);
-    }
+        bt
+    } else {
+        let chunk_len = bodies.len().div_ceil(rc_threads);
+        let prog_ref = &program;
+        let results: Vec<(bool, Option<Vec<verify::Problem>>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = bodies
+                .chunks_mut(chunk_len)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut bt = false;
+                        for body in chunk {
+                            if let Err(problems) = verify::verify(body) {
+                                return (bt, Some(problems));
+                            }
+                            crate::facts::hoist_stable_loads(body, &prog_ref.facts);
+                            crate::facts::apply_frozen_facts(body, &prog_ref.facts);
+                            bt |= prog_ref.prepare_body(body);
+                        }
+                        (bt, None)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("rc prepare worker panicked")).collect()
+        });
+        let mut bt = false;
+        for (chunk_bt, err) in results {
+            if let Some(problems) = err {
+                for p in &problems {
+                    eprintln!("tsllvm: malformed MIR: {p}");
+                }
+                std::process::exit(1);
+            }
+            bt |= chunk_bt;
+        }
+        bt
+    };
     let indirect = crate::own::count::indirect_entries(analysis, &bodies, &b.witnesses);
     program.infer_answers(&bodies, &indirect);
     program.infer_owned_params(&bodies, &indirect);
     let unwinding = may_unwind(analysis, &bodies);
-    let unwinds = |c: &Callee| unwinding.may_unwind(c);
-    for (i, body) in bodies.iter_mut().enumerate() {
-        crate::own::unwind::prune_non_unwinding(body, &unwinds);
-        let r = crate::own::count::count_prepared(body, &program);
-        broke_trust |= r.broke_trust;
-        // Which unwind edges earned a landing pad is only answerable once the
-        // releases are placed, so it is decided here rather than in the
-        // builder, and the verifier below sees the graph that gets emitted.
-        crate::own::unwind::finish_unwind_edges(body);
-        crate::own::unwind::pin_handler_doubles(body, &unwinds);
-        if std::env::var_os("TSLLVM_RC_STATS").is_some() {
-            eprintln!(
-                "rc {}: {} dup, {} drop, {} cancelled, {} devirtualised",
-                body.name, r.dups, r.drops, r.cancelled, direct.get(i).copied().unwrap_or(0)
-            );
-        }
-        // A pass that produces a malformed graph is caught here rather than at
-        // run time, which is the whole reason the verifier exists.
-        if let Err(problems) = verify::verify(body) {
-            for p in &problems {
-                eprintln!("tsllvm: reference counting produced malformed MIR: {p}");
+    let rc_stats = std::env::var_os("TSLLVM_RC_STATS").is_some();
+    if rc_threads <= 1 || rc_stats {
+        let unwinds = |c: &Callee| unwinding.may_unwind(c);
+        for (i, body) in bodies.iter_mut().enumerate() {
+            crate::own::unwind::prune_non_unwinding(body, &unwinds);
+            let r = crate::own::count::count_prepared(body, &program);
+            broke_trust |= r.broke_trust;
+            crate::own::unwind::finish_unwind_edges(body);
+            crate::own::unwind::pin_handler_doubles(body, &unwinds);
+            if rc_stats {
+                eprintln!(
+                    "rc {}: {} dup, {} drop, {} cancelled, {} devirtualised",
+                    body.name, r.dups, r.drops, r.cancelled, direct.get(i).copied().unwrap_or(0)
+                );
             }
-            std::process::exit(1);
+            if let Err(problems) = verify::verify(body) {
+                for p in &problems {
+                    eprintln!("tsllvm: reference counting produced malformed MIR: {p}");
+                }
+                std::process::exit(1);
+            }
+        }
+    } else {
+        let chunk_len = bodies.len().div_ceil(rc_threads);
+        let prog_ref = &program;
+        let unwind_ref = &unwinding;
+        let results: Vec<(bool, Option<Vec<verify::Problem>>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = bodies
+                .chunks_mut(chunk_len)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let unwinds = |c: &Callee| unwind_ref.may_unwind(c);
+                        let mut bt = false;
+                        for body in chunk {
+                            crate::own::unwind::prune_non_unwinding(body, &unwinds);
+                            let r = crate::own::count::count_prepared(body, prog_ref);
+                            bt |= r.broke_trust;
+                            crate::own::unwind::finish_unwind_edges(body);
+                            crate::own::unwind::pin_handler_doubles(body, &unwinds);
+                            if let Err(problems) = verify::verify(body) {
+                                return (bt, Some(problems));
+                            }
+                        }
+                        (bt, None)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("rc count worker panicked")).collect()
+        });
+        for (chunk_bt, err) in results {
+            if let Some(problems) = err {
+                for p in &problems {
+                    eprintln!("tsllvm: reference counting produced malformed MIR: {p}");
+                }
+                std::process::exit(1);
+            }
+            broke_trust |= chunk_bt;
         }
     }
     if broke_trust {

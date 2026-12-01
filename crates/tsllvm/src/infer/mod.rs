@@ -5229,15 +5229,44 @@ pub struct Options {
 /// layout two layouts, which refused more of Effect than it allowed.
 pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<Error>> {
     crate::own::table::set_native_classes(HashMap::default());
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let mut carry = Carry::default();
-    let mut found = Carry::default();
     let mut decided_under: Option<Widened> = None;
-    let mut result = analyze_once(graph, opts, &carry, &mut found);
-    // A refinement follows the value one declaration further each reading,
-    // a constructor's parameter, then the field it is stored in, then the
-    // getter answering the field, so a chain costs a reading a link. Only a
-    // program that has one reads again.
-    for _ in 0..5 {
+    let mut pass_a_ms: u128 = 0;
+    let mut rounds: usize = 0;
+
+    let mut settled_inf: Option<Infer<'a>> = None;
+    let mut last_err: Option<Vec<Error>> = None;
+
+    for round in 0..6 {
+        rounds = round + 1;
+        let ta = std::time::Instant::now();
+        let mut found = Carry::default();
+        let inf = match typed(graph, opts, &carry, false) {
+            Ok(inf) => {
+                found.rebound = inf.rebinds_found();
+                found.widened = inf.widenings_found();
+                found.refined = inf.refinements_found();
+                found.refused = inf.refusals_found();
+                found.absent = inf.absent_found.clone();
+                found.described = inf.boxed_types();
+                if !inf.errors.is_empty() {
+                    last_err = Some(inf.errors);
+                    None
+                } else {
+                    last_err = None;
+                    Some(inf)
+                }
+            }
+            Err(failed) => {
+                let (errors, c) = *failed;
+                found = c;
+                last_err = Some(errors);
+                None
+            }
+        };
+        pass_a_ms += ta.elapsed().as_millis();
+
         let fresh = decided_under.as_ref() != Some(&carry.widened) && !found.described.is_empty();
         let described = if carry.described.is_empty() || fresh {
             decided_under = Some(carry.widened.clone());
@@ -5250,8 +5279,16 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         let refined_new = found.refined.iter().any(|(at, ty)| carry.refined.get(at) != Some(ty));
         let refused_new = found.refused.iter().any(|at| !carry.refused.contains(at));
         let absent_new = found.absent.iter().any(|at| !carry.absent.contains(at));
-        if described == carry.described && !rebound_new && !widened_new && !refined_new && !refused_new && !absent_new {
-            return result;
+        let converged = described == carry.described
+            && !rebound_new
+            && !widened_new
+            && !refined_new
+            && !refused_new
+            && !absent_new;
+
+        if converged || round == 5 {
+            settled_inf = inf;
+            break;
         }
         carry.described = described;
         carry.rebound.extend(std::mem::take(&mut found.rebound));
@@ -5260,10 +5297,22 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         carry.refused.extend(std::mem::take(&mut found.refused));
         carry.absent.extend(std::mem::take(&mut found.absent));
         carry.refined.retain(|at, _| !carry.refused.contains(at));
-        found = Carry::default();
-        result = analyze_once(graph, opts, &carry, &mut found);
     }
-    result
+
+    let Some(inf) = settled_inf else {
+        return Err(last_err.unwrap_or_default());
+    };
+    let tb = std::time::Instant::now();
+    let res = finish_analyze(inf, opts.strict_f64);
+    if phase {
+        eprintln!(
+            "  infer breakdown: {} round(s), pass_a={} ms, pass_b={} ms",
+            rounds,
+            pass_a_ms,
+            tb.elapsed().as_millis(),
+        );
+    }
+    res
 }
 
 /// A generic class, by its declaration, and the class instance an open
@@ -5920,32 +5969,7 @@ pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) 
     }
 }
 
-fn analyze_once<'a>(
-    graph: &'a Graph<'a>,
-    opts: Options,
-    carry: &Carry,
-    out: &mut Carry,
-) -> Result<Analysis, Vec<Error>> {
-
-    let strict_f64 = opts.strict_f64;
-    let mut inf = match typed(graph, opts, carry, false) {
-        Ok(inf) => inf,
-        Err(failed) => {
-            let (errors, carry) = *failed;
-            *out = carry;
-            return Err(errors);
-        }
-    };
-    out.rebound = inf.rebinds_found();
-    out.widened = inf.widenings_found();
-    out.refined = inf.refinements_found();
-    out.refused = inf.refusals_found();
-    out.absent = inf.absent_found.clone();
-    if !inf.errors.is_empty() {
-        out.described = inf.boxed_types();
-        return Err(inf.errors);
-    }
-
+fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, Vec<Error>> {
     // Structural fields have a uniform floating representation. Establish it
     // before inferring their readers; changing it only in finish_layouts leaves
     // interface reads annotated as integers and truncates fractional values.
@@ -6018,7 +6042,6 @@ fn analyze_once<'a>(
     // one handed out earlier would collide with a shape interned after it.
     inf.a.number_union_classes();
 
-    out.described = inf.boxed_types();
     inf.a.layout_twins = inf.type_relation().layout_twins();
     inf.a.widened = inf.widened_closed();
     inf.admit_deletions();

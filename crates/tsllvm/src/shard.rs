@@ -83,7 +83,14 @@ pub fn split(module: &str, n: usize) -> Vec<String> {
         for &index in &plan.wanted { escaping.insert(items[index].name); }
     }
 
-    let mut out = vec![preamble.clone(); n];
+    let per_chunk = preamble.len() + module.len() / n + 4096;
+    let mut out: Vec<String> = std::iter::repeat_with(|| {
+        let mut s = String::with_capacity(per_chunk);
+        s.push_str(&preamble);
+        s
+    })
+    .take(n)
+    .collect();
     for (k, piece) in out.iter_mut().enumerate() {
         for it in items.iter().filter(|it| it.chunk == k) {
             piece.push_str(&promote(it.text, escaping.contains(it.name)));

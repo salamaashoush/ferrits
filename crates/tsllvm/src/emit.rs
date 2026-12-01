@@ -599,7 +599,15 @@ impl<'a> Emitter<'a> {
     }
 
     fn line(&mut self, s: impl AsRef<str>) {
-        let _ = writeln!(self.body, "  {}", s.as_ref());
+        self.body.push_str("  ");
+        self.body.push_str(s.as_ref());
+        self.body.push('\n');
+    }
+
+    fn line_fmt(&mut self, args: std::fmt::Arguments<'_>) {
+        self.body.push_str("  ");
+        let _ = std::fmt::Write::write_fmt(&mut self.body, args);
+        self.body.push('\n');
     }
 
     fn cont_label(&mut self) -> String {
@@ -612,9 +620,9 @@ impl<'a> Emitter<'a> {
     /// in the block it returns to, and that label is opened here.
     fn call_line(&mut self, head: &str, tail: &str) {
         match self.invoke.take() {
-            None => self.line(format!("{head}call {tail}")),
+            None => self.line_fmt(format_args!("{head}call {tail}")),
             Some((cont, pad)) => {
-                self.line(format!("{head}invoke {tail} to label %{cont} unwind label %{pad}"));
+                self.line_fmt(format_args!("{head}invoke {tail} to label %{cont} unwind label %{pad}"));
                 let _ = writeln!(self.body, "{cont}:");
             }
         }
@@ -1786,7 +1794,7 @@ impl<'a> Emitter<'a> {
                 // about the unwinder's exception object and has no meaning for
                 // a throw that never made one.
                 if fast {
-                    self.line(format!("br label %{}.body", label(id)));
+                    self.line_fmt(format_args!("br label %{}.body", label(id)));
                     let _ = writeln!(self.body, "{}.body:", label(id));
                 }
             }
@@ -2077,13 +2085,13 @@ impl<'a> Emitter<'a> {
         }
         vals.push(format!("ptr {flag}"));
         let v = self.t();
-        self.line(format!("{v} = call {} @{twin}({})", sig.ret, vals.join(", ")));
+        self.line_fmt(format_args!("{v} = call {} @{twin}({})", sig.ret, vals.join(", ")));
         let bad = self.t();
-        self.line(format!("{bad} = load i32, ptr {flag}"));
+        self.line_fmt(format_args!("{bad} = load i32, ptr {flag}"));
         let cond = self.t();
-        self.line(format!("{cond} = icmp ne i32 {bad}, 0"));
+        self.line_fmt(format_args!("{cond} = icmp ne i32 {bad}, 0"));
         let ok = self.cont_label();
-        self.line(format!(
+        self.line_fmt(format_args!(
             "br i1 {cond}, label %{}.body, label %{ok}",
             label(pad)
         ));
@@ -2095,7 +2103,7 @@ impl<'a> Emitter<'a> {
             let coerced = self.coerce(&v, sig.ret, &w);
             self.store(b, d, &coerced, &w);
         }
-        self.line(format!("br label %{}", label(ret)));
+        self.line_fmt(format_args!("br label %{}", label(ret)));
     }
 
     /// The instruction that opens a block the unwinder enters.
@@ -2111,13 +2119,13 @@ impl<'a> Emitter<'a> {
         } else {
             let lp = self.t();
             let clause = if catches { "catch ptr null" } else { "cleanup" };
-            self.line(format!("{lp} = landingpad {{ ptr, i32 }} {clause}"));
-            self.line(format!("store {{ ptr, i32 }} {lp}, ptr {EH_SLOT}"));
+            self.line_fmt(format_args!("{lp} = landingpad {{ ptr, i32 }} {clause}"));
+            self.line_fmt(format_args!("store {{ ptr, i32 }} {lp}, ptr {EH_SLOT}"));
             if !catches {
                 return;
             }
             let exc = self.t();
-            self.line(format!("{exc} = extractvalue {{ ptr, i32 }} {lp}, 0"));
+            self.line_fmt(format_args!("{exc} = extractvalue {{ ptr, i32 }} {lp}, 0"));
             exc
         };
         if !catches {
@@ -2130,7 +2138,7 @@ impl<'a> Emitter<'a> {
         // arrives while one is still marked as being handled.
         // `runtime/probes/nested_foreign_catch.sh` measures it.
         self.rt_used("ts_exc_release");
-        self.line(format!("call void @ts_exc_release(ptr {exc})"));
+        self.line_fmt(format_args!("call void @ts_exc_release(ptr {exc})"));
     }
 
     /// The WebAssembly shape of a pad, which is the same pad under the
@@ -2151,16 +2159,16 @@ impl<'a> Emitter<'a> {
     fn wasm_pad(&mut self, id: BlockId) -> String {
         let l = label(id);
         let cs = self.t();
-        self.line(format!("{cs} = catchswitch within none [label %{l}.catch] unwind to caller"));
+        self.line_fmt(format_args!("{cs} = catchswitch within none [label %{l}.catch] unwind to caller"));
         let _ = writeln!(self.body, "{l}.catch:");
         let cp = self.t();
-        self.line(format!("{cp} = catchpad within {cs} [ptr null]"));
+        self.line_fmt(format_args!("{cp} = catchpad within {cs} [ptr null]"));
         let exc = self.t();
-        self.line(format!("{exc} = call ptr @llvm.wasm.get.exception(token {cp})"));
+        self.line_fmt(format_args!("{exc} = call ptr @llvm.wasm.get.exception(token {cp})"));
         let pair = self.t();
-        self.line(format!("{pair} = insertvalue {{ ptr, i32 }} {{ ptr null, i32 1 }}, ptr {exc}, 0"));
-        self.line(format!("store {{ ptr, i32 }} {pair}, ptr {EH_SLOT}"));
-        self.line(format!("catchret from {cp} to label %{l}.pad"));
+        self.line_fmt(format_args!("{pair} = insertvalue {{ ptr, i32 }} {{ ptr null, i32 1 }}, ptr {exc}, 0"));
+        self.line_fmt(format_args!("store {{ ptr, i32 }} {pair}, ptr {EH_SLOT}"));
+        self.line_fmt(format_args!("catchret from {cp} to label %{l}.pad"));
         let _ = writeln!(self.body, "{l}.pad:");
         exc
     }
@@ -2231,7 +2239,7 @@ impl<'a> Emitter<'a> {
                 // the same local and only the place tells them apart.
                 if names_local(b, o, |d| d.cell) {
                     self.rt_used("ts_obj_dup");
-                    self.line(format!("call void @ts_obj_dup(ptr {v})"));
+                    self.line_fmt(format_args!("call void @ts_obj_dup(ptr {v})"));
                     return;
                 }
                 // Everything the compiler lays out shares one increment: the
@@ -2244,10 +2252,10 @@ impl<'a> Emitter<'a> {
                     let (f, _) = self.operand(b, &Operand::Copy(Place::Local(flag)));
                     let id = self.label_id();
                     let (go, skip) = (format!("df{id}.go"), format!("df{id}.skip"));
-                    self.line(format!("br i1 {f}, label %{go}, label %{skip}"));
+                    self.line_fmt(format_args!("br i1 {f}, label %{go}, label %{skip}"));
                     let _ = writeln!(self.body, "{go}:");
                     self.emit_drop(b, o);
-                    self.line(format!("br label %{skip}"));
+                    self.line_fmt(format_args!("br label %{skip}"));
                     let _ = writeln!(self.body, "{skip}:");
                     return;
                 }
@@ -2282,7 +2290,7 @@ impl<'a> Emitter<'a> {
             {
                 let (v, _) = self.operand(b, o);
                 self.rt_used("ts_array_frame_release");
-                self.line(format!("call void @ts_array_frame_release(ptr {v})"));
+                self.line_fmt(format_args!("call void @ts_array_frame_release(ptr {v})"));
                 return;
             }
             // A described box in the frame: what it holds goes where its
@@ -2297,16 +2305,16 @@ impl<'a> Emitter<'a> {
                 let (v, _) = self.operand(b, o);
                 let n = self.tmp;
                 let z = self.t();
-                self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
                 let t = self.t();
-                self.line(format!("{t} = and i64 {z}, 7"));
+                self.line_fmt(format_args!("{t} = and i64 {z}, 7"));
                 let held = self.t();
-                self.line(format!("{held} = icmp eq i64 {t}, {tag}"));
-                self.line(format!("br i1 {held}, label %fbr{n}, label %fbd{n}"));
+                self.line_fmt(format_args!("{held} = icmp eq i64 {t}, {tag}"));
+                self.line_fmt(format_args!("br i1 {held}, label %fbr{n}, label %fbd{n}"));
                 let _ = writeln!(self.body, "fbr{n}:");
                 let bare = self.untag(&v);
-                self.line(format!("call void @ts.desc.let_go(ptr {bare})"));
-                self.line(format!("br label %fbd{n}"));
+                self.line_fmt(format_args!("call void @ts.desc.let_go(ptr {bare})"));
+                self.line_fmt(format_args!("br label %fbd{n}"));
                 let _ = writeln!(self.body, "fbd{n}:");
                 return;
             }
@@ -2321,20 +2329,20 @@ impl<'a> Emitter<'a> {
             // every path built it the pointer is an alloca and the test folds.
             let n = self.tmp;
             let none = self.t();
-            self.line(format!("{none} = icmp eq ptr {v}, null"));
-            self.line(format!("br i1 {none}, label %fgd{n}, label %fgr{n}"));
+            self.line_fmt(format_args!("{none} = icmp eq ptr {v}, null"));
+            self.line_fmt(format_args!("br i1 {none}, label %fgd{n}, label %fgr{n}"));
             let _ = writeln!(self.body, "fgr{n}:");
             for (i, fty, cell) in fields {
                 let fp = self.field_ptr(&v, i, &owner);
                 let fv = self.t();
-                self.line(format!("{fv} = load ptr, ptr {fp}"));
+                self.line_fmt(format_args!("{fv} = load ptr, ptr {fp}"));
                 if cell {
                     self.emit_cell_release(&fv, &fty);
                 } else {
                     self.emit_release(&fv, &fty);
                 }
             }
-            self.line(format!("br label %fgd{n}"));
+            self.line_fmt(format_args!("br label %fgd{n}"));
             let _ = writeln!(self.body, "fgd{n}:");
             return;
         }
@@ -2925,7 +2933,7 @@ impl<'a> Emitter<'a> {
                 "{p} = getelementptr inbounds [{n} x ptr], ptr {v}, i64 0, i64 {i}"
             );
             self.line(line);
-            self.line(format!("store ptr {a}, ptr {p}"));
+            self.line_fmt(format_args!("store ptr {a}, ptr {p}"));
         }
         format!("ptr {v}")
     }
@@ -4330,14 +4338,14 @@ impl<'a> Emitter<'a> {
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
         self.rt_used("ts_obj_release");
         let dead = self.t();
-        self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
+        self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr %p)"));
         let last = self.t();
-        self.line(format!("{last} = icmp ne i32 {dead}, 0"));
+        self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
         self.rt_used("tsi_traceable");
         self.rt_used("tsi_cycle_candidate");
         self.rt_used("tsi_cycle_free");
         self.line("%header = getelementptr inbounds i8, ptr %p, i64 -8");
-        self.line(format!("br i1 {last}, label %free, label %alive"));
+        self.line_fmt(format_args!("br i1 {last}, label %free, label %alive"));
         self.body.push_str("alive:\n");
         self.line("%traced = call i32 @tsi_traceable(ptr %header)");
         self.line("%candidate = icmp ne i32 %traced, 0");
@@ -4373,15 +4381,15 @@ impl<'a> Emitter<'a> {
             .collect();
         if !live.is_empty() {
             let id = self.t();
-            self.line(format!("{id} = load i64, ptr %p"));
+            self.line_fmt(format_args!("{id} = load i64, ptr %p"));
             let arms: Vec<String> = live.iter().map(|(i, _)| format!("i64 {i}, label %held{i}")).collect();
-            self.line(format!("switch i64 {id}, label %done [ {} ]", arms.join(" ")));
+            self.line_fmt(format_args!("switch i64 {id}, label %done [ {} ]", arms.join(" ")));
             for (i, t) in &live {
                 let _ = writeln!(self.body, "held{i}:");
                 let slot = self.t();
-                self.line(format!("{slot} = getelementptr inbounds i8, ptr %p, i64 8"));
+                self.line_fmt(format_args!("{slot} = getelementptr inbounds i8, ptr %p, i64 8"));
                 let v = self.t();
-                self.line(format!("{v} = load ptr, ptr {slot}"));
+                self.line_fmt(format_args!("{v} = load ptr, ptr {slot}"));
                 self.emit_release(&v, t);
                 self.line("br label %done");
             }
@@ -4594,12 +4602,12 @@ impl<'a> Emitter<'a> {
     fn region_alloc(&mut self, region: &str, size: u64, owner: &FieldOwner) -> String {
         self.rt_used("ts_region_alloc");
         let obj = self.t();
-        self.line(format!("{obj} = call ptr @ts_region_alloc(ptr {region}, i64 {size})"));
+        self.line_fmt(format_args!("{obj} = call ptr @ts_region_alloc(ptr {region}, i64 {size})"));
         if !self.region_closed
             && let Some(fin) = self.region_finalize(owner)
         {
             self.rt_used("ts_region_adopt");
-            self.line(format!("call void @ts_region_adopt(ptr {region}, ptr {obj}, ptr @{fin})"));
+            self.line_fmt(format_args!("call void @ts_region_adopt(ptr {region}, ptr {obj}, ptr @{fin})"));
         }
         obj
     }
@@ -4643,7 +4651,7 @@ impl<'a> Emitter<'a> {
         for (i, ty, cell) in fields {
             let fp = self.field_ptr("%p", i, owner);
             let v = self.t();
-            self.line(format!("{v} = load ptr, ptr {fp}"));
+            self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
             if cell {
                 self.emit_cell_release(&v, &ty);
             } else {
@@ -4652,7 +4660,7 @@ impl<'a> Emitter<'a> {
         }
         if !in_region {
             self.rt_used("ts_free");
-            self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
+            self.line_fmt(format_args!("call void @ts_free(ptr %p, i64 {size})"));
         }
         self.line("ret void");
 
@@ -4706,22 +4714,22 @@ impl<'a> Emitter<'a> {
             // Bits 8 to 26 are the number, and `TS_ID_MASK` in
             // `runtime/rt.h` is what takes the collector's marks off it.
             let null = self.t();
-            self.line(format!("{null} = icmp eq ptr %p, null"));
-            self.line(format!("br i1 {null}, label %done, label %which"));
+            self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
+            self.line_fmt(format_args!("br i1 {null}, label %done, label %which"));
             self.body.push_str("which:\n");
             let kp = self.t();
-            self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
             let kind = self.t();
-            self.line(format!("{kind} = load i32, ptr {kp}"));
+            self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
             let shifted = self.t();
-            self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+            self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
             let tag = self.t();
-            self.line(format!("{tag} = and i32 {shifted}, 524287"));
+            self.line_fmt(format_args!("{tag} = and i32 {shifted}, 524287"));
             let arms: Vec<String> = wider.iter().map(|(w, _)| format!("i32 {w}, label %w{w}")).collect();
-            self.line(format!("switch i32 {tag}, label %own [ {} ]", arms.join(" ")));
+            self.line_fmt(format_args!("switch i32 {tag}, label %own [ {} ]", arms.join(" ")));
             for (w, d) in &wider {
                 let _ = writeln!(self.body, "w{w}:");
-                self.line(format!("call void @{d}(ptr %p)"));
+                self.line_fmt(format_args!("call void @{d}(ptr %p)"));
                 self.line("br label %done");
             }
             self.body.push_str("own:\n");
@@ -4736,34 +4744,34 @@ impl<'a> Emitter<'a> {
             && self.a.classes.get(c).is_some_and(|i| i.polymorphic)
         {
             let null = self.t();
-            self.line(format!("{null} = icmp eq ptr %p, null"));
-            self.line(format!("br i1 {null}, label %done, label %counted"));
+            self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
+            self.line_fmt(format_args!("br i1 {null}, label %done, label %counted"));
             // The `null` singleton and a frame's object read as persistent and
             // carry no vtable worth the name, so the count is asked first.
             self.body.push_str("counted:\n");
             let h = self.t();
-            self.line(format!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+            self.line_fmt(format_args!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
             let rc = self.t();
-            self.line(format!("{rc} = load atomic i32, ptr {h} monotonic, align 4"));
+            self.line_fmt(format_args!("{rc} = load atomic i32, ptr {h} monotonic, align 4"));
             let persistent = self.t();
-            self.line(format!("{persistent} = icmp eq i32 {rc}, 0"));
-            self.line(format!("br i1 {persistent}, label %done, label %asserted"));
+            self.line_fmt(format_args!("{persistent} = icmp eq i32 {rc}, 0"));
+            self.line_fmt(format_args!("br i1 {persistent}, label %done, label %asserted"));
             self.body.push_str("asserted:\n");
             let vp = self.t();
-            self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
+            self.line_fmt(format_args!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
             let vt = self.t();
-            self.line(format!("{vt} = load ptr, ptr {vp}"));
+            self.line_fmt(format_args!("{vt} = load ptr, ptr {vp}"));
             let own = self.t();
             if self.live(c) {
-                self.line(format!("{own} = icmp eq ptr {vt}, @vt.{c}"));
+                self.line_fmt(format_args!("{own} = icmp eq ptr {vt}, @vt.{c}"));
             } else {
-                self.line(format!("{own} = icmp eq ptr {vt}, null"));
+                self.line_fmt(format_args!("{own} = icmp eq ptr {vt}, null"));
             }
-            self.line(format!("br i1 {own}, label %as_self, label %as_other"));
+            self.line_fmt(format_args!("br i1 {own}, label %as_self, label %as_other"));
             self.body.push_str("as_other:\n");
             let f = self.t();
-            self.line(format!("{f} = load ptr, ptr {vt}"));
-            self.line(format!("call void {f}(ptr %p)"));
+            self.line_fmt(format_args!("{f} = load ptr, ptr {vt}"));
+            self.line_fmt(format_args!("call void {f}(ptr %p)"));
             self.line("br label %done");
             self.body.push_str("as_self:\n");
         }
@@ -4785,31 +4793,31 @@ impl<'a> Emitter<'a> {
                 .map(|d| { let drop = self.layout_drop(&FieldOwner::Class(d.clone())); (d, drop) })
                 .collect();
             let null = self.t();
-            self.line(format!("{null} = icmp eq ptr %p, null"));
-            self.line(format!("br i1 {null}, label %done, label %exact"));
+            self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
+            self.line_fmt(format_args!("br i1 {null}, label %done, label %exact"));
             self.body.push_str("exact:\n");
             // A persistent block has nothing to release and may not be an
             // instance at all: `null` in a slot typed `Error | null` is the
             // null block, whose first word is not a vtable.
             let h = self.t();
-            self.line(format!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+            self.line_fmt(format_args!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
             let rc = self.t();
-            self.line(format!("{rc} = load i32, ptr {h}"));
+            self.line_fmt(format_args!("{rc} = load i32, ptr {h}"));
             let persistent = self.t();
-            self.line(format!("{persistent} = icmp eq i32 {rc}, 0"));
-            self.line(format!("br i1 {persistent}, label %done, label %dispatch"));
+            self.line_fmt(format_args!("{persistent} = icmp eq i32 {rc}, 0"));
+            self.line_fmt(format_args!("br i1 {persistent}, label %done, label %dispatch"));
             self.body.push_str("dispatch:\n");
             let vp = self.t();
-            self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
+            self.line_fmt(format_args!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
             let vt = self.t();
-            self.line(format!("{vt} = load ptr, ptr {vp}"));
+            self.line_fmt(format_args!("{vt} = load ptr, ptr {vp}"));
             if derived.len() <= 3 {
                 for (i, (d, drop)) in derived.iter().enumerate() {
                     let eq = self.t();
-                    self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
-                    self.line(format!("br i1 {eq}, label %is{i}, label %not{i}"));
+                    self.line_fmt(format_args!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
+                    self.line_fmt(format_args!("br i1 {eq}, label %is{i}, label %not{i}"));
                     let _ = writeln!(self.body, "is{i}:");
-                    self.line(format!("call void @{drop}(ptr %p)"));
+                    self.line_fmt(format_args!("call void @{drop}(ptr %p)"));
                     self.line("br label %done");
                     let _ = writeln!(self.body, "not{i}:");
                 }
@@ -4824,58 +4832,58 @@ impl<'a> Emitter<'a> {
                 // A class nothing makes has no vtable of its own to compare.
                 let own = self.t();
                 if self.live(c) {
-                    self.line(format!("{own} = icmp eq ptr {vt}, @vt.{c}"));
+                    self.line_fmt(format_args!("{own} = icmp eq ptr {vt}, @vt.{c}"));
                 } else {
-                    self.line(format!("{own} = icmp eq ptr {vt}, null"));
+                    self.line_fmt(format_args!("{own} = icmp eq ptr {vt}, null"));
                 }
                 self.line("br i1 {o}, label %self, label %other".replace("{o}", &own));
                 self.body.push_str("other:\n");
                 let f = self.t();
-                self.line(format!("{f} = load ptr, ptr {vt}"));
-                self.line(format!("call void {f}(ptr %p)"));
+                self.line_fmt(format_args!("{f} = load ptr, ptr {vt}"));
+                self.line_fmt(format_args!("call void {f}(ptr %p)"));
                 self.line("br label %done");
                 self.body.push_str("self:\n");
             }
         }
         let dead = self.t();
-        self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
+        self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr %p)"));
         let last = self.t();
-        self.line(format!("{last} = icmp ne i32 {dead}, 0"));
+        self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
         // A release that did not reach zero is the only way a value whose
         // layout can reach itself becomes garbage, so that is where the
         // collector is offered one. Only the layouts `src/cycle.rs` named as
         // candidates have this arm at all; every other release is what it was.
         let keep = if self.cyclic.is_candidate(owner) { "keep" } else { "done" };
-        self.line(format!("br i1 {last}, label %free, label %{keep}"));
+        self.line_fmt(format_args!("br i1 {last}, label %free, label %{keep}"));
         if keep == "keep" {
             self.body.push_str("keep:\n");
             let null = self.t();
-            self.line(format!("{null} = icmp eq ptr %p, null"));
+            self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
             self.line("br i1 {n}, label %done, label %live".replace("{n}", &null));
             self.body.push_str("live:\n");
             let h = self.t();
-            self.line(format!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+            self.line_fmt(format_args!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
             // Already a candidate, or a count no buffer takes: both read off
             // the header here, the sign bit of the kind word being the
             // buffered flag. Most releases of a node in a tree are of one
             // already waiting, and each was a call doing only this test.
             let kp = self.t();
-            self.line(format!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
+            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
             let kind = self.t();
-            self.line(format!("{kind} = load i32, ptr {kp}"));
+            self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
             let buffered = self.t();
-            self.line(format!("{buffered} = icmp slt i32 {kind}, 0"));
+            self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
             let rc = self.t();
-            self.line(format!("{rc} = load i32, ptr {h}"));
+            self.line_fmt(format_args!("{rc} = load i32, ptr {h}"));
             let counted = self.t();
-            self.line(format!("{counted} = icmp sgt i32 {rc}, 0"));
+            self.line_fmt(format_args!("{counted} = icmp sgt i32 {rc}, 0"));
             let not_buffered = self.t();
-            self.line(format!("{not_buffered} = xor i1 {buffered}, true"));
+            self.line_fmt(format_args!("{not_buffered} = xor i1 {buffered}, true"));
             let offer = self.t();
-            self.line(format!("{offer} = and i1 {counted}, {not_buffered}"));
-            self.line(format!("br i1 {offer}, label %offer, label %done"));
+            self.line_fmt(format_args!("{offer} = and i1 {counted}, {not_buffered}"));
+            self.line_fmt(format_args!("br i1 {offer}, label %offer, label %done"));
             self.body.push_str("offer:\n");
-            self.line(format!("call void @tsi_cycle_candidate(ptr {h})"));
+            self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {h})"));
             self.line("br label %done");
         }
         self.body.push_str("free:\n");
@@ -4884,7 +4892,7 @@ impl<'a> Emitter<'a> {
         for (i, ty, cell) in fields {
             let fp = self.field_ptr("%p", i, owner);
             let v = self.t();
-            self.line(format!("{v} = load ptr, ptr {fp}"));
+            self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
             if cell {
                 self.emit_cell_release(&v, &ty);
             } else {
@@ -4908,30 +4916,30 @@ impl<'a> Emitter<'a> {
             let release = self.layout_drop(&FieldOwner::Env(shape));
             let fp = self.field_ptr("%p", slot, owner);
             let v = self.t();
-            self.line(format!("{v} = load ptr, ptr {fp}"));
-            self.line(format!("call void @{release}(ptr {v})"));
+            self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
+            self.line_fmt(format_args!("call void @{release}(ptr {v})"));
         }
         if keep == "keep" {
             // The block only goes back where the collector is not holding it,
             // which the header says. One it is not holding is nearly every
             // one, and its size is this layout's, so it goes straight back.
             let h = self.t();
-            self.line(format!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+            self.line_fmt(format_args!("{h} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
             let kp = self.t();
-            self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
             let kind = self.t();
-            self.line(format!("{kind} = load i32, ptr {kp}"));
+            self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
             let held = self.t();
-            self.line(format!("{held} = icmp slt i32 {kind}, 0"));
+            self.line_fmt(format_args!("{held} = icmp slt i32 {kind}, 0"));
             self.line("br i1 %HELD, label %buffered, label %unbuffered".replace("%HELD", &held));
             self.body.push_str("buffered:\n");
-            self.line(format!("call void @tsi_cycle_free(ptr {h})"));
+            self.line_fmt(format_args!("call void @tsi_cycle_free(ptr {h})"));
             self.line("br label %done");
             self.body.push_str("unbuffered:\n");
             self.rt_used("ts_free");
-            self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
+            self.line_fmt(format_args!("call void @ts_free(ptr %p, i64 {size})"));
         } else {
-            self.line(format!("call void @ts_free(ptr %p, i64 {size})"));
+            self.line_fmt(format_args!("call void @ts_free(ptr %p, i64 {size})"));
         }
         self.line("br label %done");
         self.body.push_str("done:\n");
@@ -5113,18 +5121,18 @@ impl<'a> Emitter<'a> {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
         let undef = self.t();
-        self.line(format!("{undef} = icmp eq ptr %p, null"));
-        self.line(format!("br i1 {undef}, label %done, label %notundef"));
+        self.line_fmt(format_args!("{undef} = icmp eq ptr %p, null"));
+        self.line_fmt(format_args!("br i1 {undef}, label %done, label %notundef"));
         self.body.push_str("notundef:\n");
         let isnull = self.t();
-        self.line(format!("{isnull} = icmp eq ptr %p, {NULL_VALUE}"));
-        self.line(format!("br i1 {isnull}, label %done, label %live"));
+        self.line_fmt(format_args!("{isnull} = icmp eq ptr %p, {NULL_VALUE}"));
+        self.line_fmt(format_args!("br i1 {isnull}, label %done, label %live"));
         self.body.push_str("live:\n");
         match ty {
             Ty::Array(e) => {
                 let f = self.share_symbol(e);
                 self.rt_used("ts_share_elems");
-                self.line(format!("call void @ts_share_elems(ptr %p, ptr {f})"));
+                self.line_fmt(format_args!("call void @ts_share_elems(ptr %p, ptr {f})"));
                 self.line("br label %done");
             }
             other => match self.layout_of(other) {
@@ -5132,10 +5140,10 @@ impl<'a> Emitter<'a> {
                     let (fields, _) = self.layout_fields(&owner);
                     self.rt_used("ts_share_mark");
                     let was = self.t();
-                    self.line(format!("{was} = call i32 @ts_share_mark(ptr %p)"));
+                    self.line_fmt(format_args!("{was} = call i32 @ts_share_mark(ptr %p)"));
                     let stop = self.t();
-                    self.line(format!("{stop} = icmp ne i32 {was}, 0"));
-                    self.line(format!("br i1 {stop}, label %done, label %fields"));
+                    self.line_fmt(format_args!("{stop} = icmp ne i32 {was}, 0"));
+                    self.line_fmt(format_args!("br i1 {stop}, label %done, label %fields"));
                     self.body.push_str("fields:\n");
                     for (i, fty, _) in fields {
                         let f = self.share_symbol(&fty);
@@ -5144,8 +5152,8 @@ impl<'a> Emitter<'a> {
                         }
                         let fp = self.field_ptr("%p", i, &owner);
                         let v = self.t();
-                        self.line(format!("{v} = load ptr, ptr {fp}"));
-                        self.line(format!("call void {f}(ptr {v})"));
+                        self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
+                        self.line_fmt(format_args!("call void {f}(ptr {v})"));
                     }
                     self.line("br label %done");
                 }
@@ -5231,12 +5239,12 @@ impl<'a> Emitter<'a> {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
         let undef = self.t();
-        self.line(format!("{undef} = icmp eq ptr %p, null"));
-        self.line(format!("br i1 {undef}, label %done, label %notundef"));
+        self.line_fmt(format_args!("{undef} = icmp eq ptr %p, null"));
+        self.line_fmt(format_args!("br i1 {undef}, label %done, label %notundef"));
         self.body.push_str("notundef:\n");
         let isnull = self.t();
-        self.line(format!("{isnull} = icmp eq ptr %p, {NULL_VALUE}"));
-        self.line(format!("br i1 {isnull}, label %done, label %live"));
+        self.line_fmt(format_args!("{isnull} = icmp eq ptr %p, {NULL_VALUE}"));
+        self.line_fmt(format_args!("br i1 {isnull}, label %done, label %live"));
         self.body.push_str("live:\n");
         match ty {
             // An optional boolean's cell, a block with a header and one word.
@@ -5247,26 +5255,26 @@ impl<'a> Emitter<'a> {
             Ty::Array(e) => {
                 let f = self.publish_symbol(e);
                 self.rt_used("ts_publish_elems");
-                self.line(format!("call void @ts_publish_elems(ptr %p, ptr {f})"));
+                self.line_fmt(format_args!("call void @ts_publish_elems(ptr %p, ptr {f})"));
                 self.line("br label %done");
             }
             Ty::Map(k, v) => {
                 let (fk, fv) = (self.publish_symbol(k), self.publish_symbol(v));
                 self.rt_used("ts_publish_map");
-                self.line(format!("call void @ts_publish_map(ptr %p, ptr {fk}, ptr {fv})"));
+                self.line_fmt(format_args!("call void @ts_publish_map(ptr %p, ptr {fk}, ptr {fv})"));
                 self.line("br label %done");
             }
             Ty::Dict(v) => {
                 let fv = self.publish_symbol(v);
                 self.rt_used("ts_publish_map");
                 self.rt_used("ts_publish_str");
-                self.line(format!("call void @ts_publish_map(ptr %p, ptr @ts_publish_str, ptr {fv})"));
+                self.line_fmt(format_args!("call void @ts_publish_map(ptr %p, ptr @ts_publish_str, ptr {fv})"));
                 self.line("br label %done");
             }
             Ty::Set(k) => {
                 let fk = self.publish_symbol(k);
                 self.rt_used("ts_publish_set");
-                self.line(format!("call void @ts_publish_set(ptr %p, ptr {fk})"));
+                self.line_fmt(format_args!("call void @ts_publish_set(ptr %p, ptr {fk})"));
                 self.line("br label %done");
             }
             other => match self.layout_of(other) {
@@ -5289,19 +5297,19 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     let kp = self.t();
-                    self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
                     let kind = self.t();
-                    self.line(format!("{kind} = load i32, ptr {kp}"));
+                    self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
                     let shifted = self.t();
-                    self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+                    self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
                     let tag = self.t();
-                    self.line(format!("{tag} = and i32 {shifted}, 524287"));
+                    self.line_fmt(format_args!("{tag} = and i32 {shifted}, 524287"));
                     let targets: Vec<String> = arms.iter().map(|(id, _)| format!("i32 {id}, label %pm{id}")).collect();
-                    self.line(format!("switch i32 {tag}, label %done [ {} ]", targets.join(" ")));
+                    self.line_fmt(format_args!("switch i32 {tag}, label %done [ {} ]", targets.join(" ")));
                     for (id, t) in arms {
                         let _ = writeln!(self.body, "pm{id}:");
                         let f = self.publish_symbol(&t);
-                        self.line(format!("call void {f}(ptr %p)"));
+                        self.line_fmt(format_args!("call void {f}(ptr %p)"));
                         self.line("br label %done");
                     }
                 }
@@ -5318,11 +5326,11 @@ impl<'a> Emitter<'a> {
                         })
                         .collect();
                     let z = self.t();
-                    self.line(format!("{z} = ptrtoint ptr %p to i64"));
+                    self.line_fmt(format_args!("{z} = ptrtoint ptr %p to i64"));
                     let tag = self.t();
-                    self.line(format!("{tag} = and i64 {z}, 7"));
+                    self.line_fmt(format_args!("{tag} = and i64 {z}, 7"));
                     let targets: Vec<String> = held.iter().map(|(_, _, t)| format!("i64 {t}, label %ps{t}")).collect();
-                    self.line(format!("switch i64 {tag}, label %done [ {} ]", targets.join(" ")));
+                    self.line_fmt(format_args!("switch i64 {tag}, label %done [ {} ]", targets.join(" ")));
                     for (m, slot, t) in held {
                         let _ = writeln!(self.body, "ps{t}:");
                         let bare = self.untag("%p");
@@ -5330,17 +5338,17 @@ impl<'a> Emitter<'a> {
                             // One held in the word has no block to hand over.
                             if self.num_inline() {
                                 let pz = self.t();
-                                self.line(format!("{pz} = ptrtoint ptr %p to i64"));
+                                self.line_fmt(format_args!("{pz} = ptrtoint ptr %p to i64"));
                                 let cell = self.t();
-                                self.line(format!("{cell} = icmp sge i64 {pz}, 0"));
-                                self.line(format!("br i1 {cell}, label %pc{t}, label %done"));
+                                self.line_fmt(format_args!("{cell} = icmp sge i64 {pz}, 0"));
+                                self.line_fmt(format_args!("br i1 {cell}, label %pc{t}, label %done"));
                                 let _ = writeln!(self.body, "pc{t}:");
                             }
                             self.rt_used("ts_publish_mark");
-                            self.line(format!("call i32 @ts_publish_mark(ptr {bare})"));
+                            self.line_fmt(format_args!("call i32 @ts_publish_mark(ptr {bare})"));
                         } else {
                             let f = self.publish_symbol(&m);
-                            self.line(format!("call void {f}(ptr {bare})"));
+                            self.line_fmt(format_args!("call void {f}(ptr {bare})"));
                         }
                         self.line("br label %done");
                     }
@@ -5363,25 +5371,25 @@ impl<'a> Emitter<'a> {
                         // zero and the white colour, as `ts_published` reads
                         // them.
                         let hp = self.t();
-                        self.line(format!("{hp} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
+                        self.line_fmt(format_args!("{hp} = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}"));
                         let word = self.t();
-                        self.line(format!("{word} = load i64, ptr {hp}"));
+                        self.line_fmt(format_args!("{word} = load i64, ptr {hp}"));
                         let masked = self.t();
-                        self.line(format!("{masked} = and i64 {word}, {}", 0x3000_0000_FFFF_FFFFu64));
+                        self.line_fmt(format_args!("{masked} = and i64 {word}, {}", 0x3000_0000_FFFF_FFFFu64));
                         let marked = self.t();
-                        self.line(format!("{marked} = icmp eq i64 {masked}, {}", 0x2000_0000_0000_0000u64));
-                        self.line(format!("br i1 {marked}, label %done, label %unmarked"));
+                        self.line_fmt(format_args!("{marked} = icmp eq i64 {masked}, {}", 0x2000_0000_0000_0000u64));
+                        self.line_fmt(format_args!("br i1 {marked}, label %done, label %unmarked"));
                         self.body.push_str("unmarked:\n");
                         let vp = self.t();
-                        self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
+                        self.line_fmt(format_args!("{vp} = getelementptr inbounds %C.{c}, ptr %p, i32 0, i32 0"));
                         let vt = self.t();
-                        self.line(format!("{vt} = load ptr, ptr {vp}"));
+                        self.line_fmt(format_args!("{vt} = load ptr, ptr {vp}"));
                         if slotted {
                             let wp = self.t();
-                            self.line(format!("{wp} = getelementptr inbounds ptr, ptr {vt}, i64 -1"));
+                            self.line_fmt(format_args!("{wp} = getelementptr inbounds ptr, ptr {vt}, i64 -1"));
                             let walk = self.t();
-                            self.line(format!("{walk} = load ptr, ptr {wp}"));
-                            self.line(format!("call void {walk}(ptr %p)"));
+                            self.line_fmt(format_args!("{walk} = load ptr, ptr {wp}"));
+                            self.line_fmt(format_args!("call void {walk}(ptr %p)"));
                             self.line("br label %done");
                         }
                         for (i, d) in kin.iter().enumerate().filter(|_| !slotted) {
@@ -5391,12 +5399,12 @@ impl<'a> Emitter<'a> {
                             let miss = format!("pk{}_{i}", self.tmp);
                             if !last {
                                 let eq = self.t();
-                                self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
+                                self.line_fmt(format_args!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
                                 let hit = format!("ph{}_{i}", self.tmp);
-                                self.line(format!("br i1 {eq}, label %{hit}, label %{miss}"));
+                                self.line_fmt(format_args!("br i1 {eq}, label %{hit}, label %{miss}"));
                                 let _ = writeln!(self.body, "{hit}:");
                             }
-                            self.line(format!("call void @{sym}(ptr %p)"));
+                            self.line_fmt(format_args!("call void @{sym}(ptr %p)"));
                             self.line("br label %done");
                             if !last {
                                 let _ = writeln!(self.body, "{miss}:");
@@ -5406,10 +5414,10 @@ impl<'a> Emitter<'a> {
                         let (fields, _) = self.layout_fields(&owner);
                         self.rt_used("ts_publish_mark");
                         let was = self.t();
-                        self.line(format!("{was} = call i32 @ts_publish_mark(ptr %p)"));
+                        self.line_fmt(format_args!("{was} = call i32 @ts_publish_mark(ptr %p)"));
                         let stop = self.t();
-                        self.line(format!("{stop} = icmp ne i32 {was}, 0"));
-                        self.line(format!("br i1 {stop}, label %done, label %fields"));
+                        self.line_fmt(format_args!("{stop} = icmp ne i32 {was}, 0"));
+                        self.line_fmt(format_args!("br i1 {stop}, label %done, label %fields"));
                         self.body.push_str("fields:\n");
                         for (i, fty, _) in fields {
                             let f = self.publish_symbol(&fty);
@@ -5418,8 +5426,8 @@ impl<'a> Emitter<'a> {
                             }
                             let fp = self.field_ptr("%p", i, &owner);
                             let v = self.t();
-                            self.line(format!("{v} = load ptr, ptr {fp}"));
-                            self.line(format!("call void {f}(ptr {v})"));
+                            self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
+                            self.line_fmt(format_args!("call void {f}(ptr {v})"));
                         }
                         self.line("br label %done");
                     }
@@ -5454,12 +5462,12 @@ impl<'a> Emitter<'a> {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
         let undef = self.t();
-        self.line(format!("{undef} = icmp eq ptr %p, null"));
-        self.line(format!("br i1 {undef}, label %same, label %notundef"));
+        self.line_fmt(format_args!("{undef} = icmp eq ptr %p, null"));
+        self.line_fmt(format_args!("br i1 {undef}, label %same, label %notundef"));
         self.body.push_str("notundef:\n");
         let isnull = self.t();
-        self.line(format!("{isnull} = icmp eq ptr %p, {NULL_VALUE}"));
-        self.line(format!("br i1 {isnull}, label %same, label %live"));
+        self.line_fmt(format_args!("{isnull} = icmp eq ptr %p, {NULL_VALUE}"));
+        self.line_fmt(format_args!("br i1 {isnull}, label %same, label %live"));
         self.body.push_str("live:\n");
         match ty {
             // An array whose elements are cloned one at a time. The loop is
@@ -5469,10 +5477,10 @@ impl<'a> Emitter<'a> {
                 let f = self.clone_symbol(e);
                 self.rt_used("ts_clone_elems");
                 let out = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{out} = call ptr @ts_clone_elems(ptr %p, ptr %memo, ptr {f})"
                 ));
-                self.line(format!("ret ptr {out}"));
+                self.line_fmt(format_args!("ret ptr {out}"));
             }
             // A table, whose key and value each name a walk or name none: a
             // number is its own word and there is nothing to call for it.
@@ -5481,29 +5489,29 @@ impl<'a> Emitter<'a> {
                 let vf = self.counted_clone(v);
                 self.rt_used("ts_clone_map");
                 let out = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{out} = call ptr @ts_clone_map(ptr %p, ptr %memo, ptr {kf}, ptr {vf})"
                 ));
-                self.line(format!("ret ptr {out}"));
+                self.line_fmt(format_args!("ret ptr {out}"));
             }
             Ty::Dict(v) => {
                 self.rt_used("ts_clone_str");
                 let vf = self.counted_clone(v);
                 self.rt_used("ts_clone_map");
                 let out = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{out} = call ptr @ts_clone_map(ptr %p, ptr %memo, ptr @ts_clone_str, ptr {vf})"
                 ));
-                self.line(format!("ret ptr {out}"));
+                self.line_fmt(format_args!("ret ptr {out}"));
             }
             Ty::Set(k) => {
                 let kf = self.counted_clone(k);
                 self.rt_used("ts_clone_set");
                 let out = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{out} = call ptr @ts_clone_set(ptr %p, ptr %memo, ptr {kf})"
                 ));
-                self.line(format!("ret ptr {out}"));
+                self.line_fmt(format_args!("ret ptr {out}"));
             }
             other => match self.layout_of(other) {
                 Some(FieldOwner::Union(u)) => {
@@ -5552,17 +5560,17 @@ impl<'a> Emitter<'a> {
             return;
         }
         let hp = self.t();
-        self.line(format!("{hp} = getelementptr inbounds i8, ptr %p, i64 -8"));
+        self.line_fmt(format_args!("{hp} = getelementptr inbounds i8, ptr %p, i64 -8"));
         let h = self.t();
-        self.line(format!("{h} = load i64, ptr {hp}"));
+        self.line_fmt(format_args!("{h} = load i64, ptr {hp}"));
         let masked = self.t();
         // The count is the low word and the colour bits 28 and 29 of the
         // `kind` word above it: zero and white.
-        self.line(format!("{masked} = and i64 {h}, {}", 0x3000_0000_FFFF_FFFFu64));
+        self.line_fmt(format_args!("{masked} = and i64 {h}, {}", 0x3000_0000_FFFF_FFFFu64));
         let published = self.t();
-        self.line(format!("{published} = icmp eq i64 {masked}, {}", 0x2000_0000_0000_0000u64));
+        self.line_fmt(format_args!("{published} = icmp eq i64 {masked}, {}", 0x2000_0000_0000_0000u64));
         let copy = format!("cp{}", self.tmp);
-        self.line(format!("br i1 {published}, label %same, label %{copy}"));
+        self.line_fmt(format_args!("br i1 {published}, label %same, label %{copy}"));
         let _ = writeln!(self.body, "{copy}:");
     }
 
@@ -5788,9 +5796,9 @@ impl<'a> Emitter<'a> {
     /// made once and under the layout that was actually copied.
     fn hierarchy_clone(&mut self, class: &str, kin: &[String]) {
         let vp = self.t();
-        self.line(format!("{vp} = getelementptr inbounds %C.{class}, ptr %p, i32 0, i32 0"));
+        self.line_fmt(format_args!("{vp} = getelementptr inbounds %C.{class}, ptr %p, i32 0, i32 0"));
         let vt = self.t();
-        self.line(format!("{vt} = load ptr, ptr {vp}"));
+        self.line_fmt(format_args!("{vt} = load ptr, ptr {vp}"));
         for (i, d) in kin.iter().enumerate() {
             let sym = clone_exact_symbol_of(d);
             self.clone_exacts.insert(sym.clone(), d.clone());
@@ -5798,14 +5806,14 @@ impl<'a> Emitter<'a> {
             let miss = format!("cm{}_{i}", self.tmp);
             if !last {
                 let eq = self.t();
-                self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
+                self.line_fmt(format_args!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
                 let hit = format!("ch{}_{i}", self.tmp);
-                self.line(format!("br i1 {eq}, label %{hit}, label %{miss}"));
+                self.line_fmt(format_args!("br i1 {eq}, label %{hit}, label %{miss}"));
                 let _ = writeln!(self.body, "{hit}:");
             }
             let out = self.t();
-            self.line(format!("{out} = call ptr @{sym}(ptr %p, ptr %memo)"));
-            self.line(format!("ret ptr {out}"));
+            self.line_fmt(format_args!("{out} = call ptr @{sym}(ptr %p, ptr %memo)"));
+            self.line_fmt(format_args!("ret ptr {out}"));
             if !last {
                 let _ = writeln!(self.body, "{miss}:");
             }
@@ -5837,28 +5845,28 @@ impl<'a> Emitter<'a> {
             }
         }
         let kp = self.t();
-        self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
         let kind = self.t();
-        self.line(format!("{kind} = load i32, ptr {kp}"));
+        self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
         let shifted = self.t();
-        self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+        self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
         // The top bits of the word are the collector's.
         let tag = self.t();
-        self.line(format!("{tag} = and i32 {shifted}, 524287"));
+        self.line_fmt(format_args!("{tag} = and i32 {shifted}, 524287"));
         let targets: Vec<String> = arms.iter().map(|(id, _)| format!("i32 {id}, label %um{id}")).collect();
         // The default is unreachable: the number was written by the
         // allocation of a member and nothing else can be here. It answers
         // `undefined` rather than the pointer it was handed, which would be
         // one object on two threads.
-        self.line(format!("switch i32 {tag}, label %umiss [ {} ]", targets.join(" ")));
+        self.line_fmt(format_args!("switch i32 {tag}, label %umiss [ {} ]", targets.join(" ")));
         self.body.push_str("umiss:\n");
         self.line("ret ptr null");
         for (id, ty) in arms {
             let _ = writeln!(self.body, "um{id}:");
             let f = self.clone_symbol(&ty);
             let out = self.t();
-            self.line(format!("{out} = call ptr {f}(ptr %p, ptr %memo)"));
-            self.line(format!("ret ptr {out}"));
+            self.line_fmt(format_args!("{out} = call ptr {f}(ptr %p, ptr %memo)"));
+            self.line_fmt(format_args!("ret ptr {out}"));
         }
     }
 
@@ -5880,11 +5888,11 @@ impl<'a> Emitter<'a> {
             })
             .collect();
         let z = self.t();
-        self.line(format!("{z} = ptrtoint ptr %p to i64"));
+        self.line_fmt(format_args!("{z} = ptrtoint ptr %p to i64"));
         let tag = self.t();
-        self.line(format!("{tag} = and i64 {z}, 7"));
+        self.line_fmt(format_args!("{tag} = and i64 {z}, 7"));
         let targets: Vec<String> = held.iter().map(|(_, _, t)| format!("i64 {t}, label %sm{t}")).collect();
-        self.line(format!("switch i64 {tag}, label %same [ {} ]", targets.join(" ")));
+        self.line_fmt(format_args!("switch i64 {tag}, label %same [ {} ]", targets.join(" ")));
         for (m, slot, t) in held {
             let _ = writeln!(self.body, "sm{t}:");
             let bare = self.untag("%p");
@@ -5892,25 +5900,25 @@ impl<'a> Emitter<'a> {
                 // A copy of its own, which for a number held in the word is
                 // the word again.
                 let pz = self.t();
-                self.line(format!("{pz} = ptrtoint ptr %p to i64"));
+                self.line_fmt(format_args!("{pz} = ptrtoint ptr %p to i64"));
                 let v = self.num_of_word(&pz);
                 let w = self.num_word(&v);
                 let cell = self.t();
-                self.line(format!("{cell} = inttoptr i64 {w} to ptr"));
+                self.line_fmt(format_args!("{cell} = inttoptr i64 {w} to ptr"));
                 cell
             } else {
                 let f = self.clone_symbol(&m);
                 let c = self.t();
-                self.line(format!("{c} = call ptr {f}(ptr {bare}, ptr %memo)"));
+                self.line_fmt(format_args!("{c} = call ptr {f}(ptr {bare}, ptr %memo)"));
                 c
             };
             let word = self.t();
-            self.line(format!("{word} = ptrtoint ptr {copy} to i64"));
+            self.line_fmt(format_args!("{word} = ptrtoint ptr {copy} to i64"));
             let tagged = self.t();
-            self.line(format!("{tagged} = or i64 {word}, {t}"));
+            self.line_fmt(format_args!("{tagged} = or i64 {word}, {t}"));
             let out = self.t();
-            self.line(format!("{out} = inttoptr i64 {tagged} to ptr"));
-            self.line(format!("ret ptr {out}"));
+            self.line_fmt(format_args!("{out} = inttoptr i64 {tagged} to ptr"));
+            self.line_fmt(format_args!("ret ptr {out}"));
         }
     }
 
@@ -5932,27 +5940,27 @@ impl<'a> Emitter<'a> {
             self.rt_used("ts_clone_find");
             self.rt_used("ts_clone_add");
             let hit = self.t();
-            self.line(format!("{hit} = call ptr @ts_clone_find(ptr %memo, ptr %p)"));
+            self.line_fmt(format_args!("{hit} = call ptr @ts_clone_find(ptr %memo, ptr %p)"));
             let seen = self.t();
-            self.line(format!("{seen} = icmp ne ptr {hit}, null"));
-            self.line(format!("br i1 {seen}, label %again, label %fresh"));
+            self.line_fmt(format_args!("{seen} = icmp ne ptr {hit}, null"));
+            self.line_fmt(format_args!("br i1 {seen}, label %again, label %fresh"));
             // A second reference to one object is a second reference to one
             // copy, so the count goes up exactly as it would have on the
             // original.
             self.body.push_str("again:\n");
             self.emit_retain(&hit, ty);
-            self.line(format!("ret ptr {hit}"));
+            self.line_fmt(format_args!("ret ptr {hit}"));
             self.body.push_str("fresh:\n");
         }
         let dst = self.t();
         self.rt_used("ts_alloc");
-        self.line(format!("{dst} = call ptr @ts_alloc(i64 {size})"));
+        self.line_fmt(format_args!("{dst} = call ptr @ts_alloc(i64 {size})"));
         if let Some(k) = self.kind_word(owner) {
             let kp = self.t();
-            self.line(format!("{kp} = getelementptr inbounds i8, ptr {dst}, i64 -4"));
-            self.line(format!("store i32 {k}, ptr {kp}"));
+            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {dst}, i64 -4"));
+            self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
         }
-        self.line(format!(
+        self.line_fmt(format_args!(
             "call void @llvm.memcpy.p0.p0.i64(ptr align 8 {dst}, ptr align 8 %p, i64 {size}, i1 false)"
         ));
         self.intrinsics.insert(
@@ -5962,7 +5970,7 @@ impl<'a> Emitter<'a> {
         // Before the fields, so a value that reaches itself finds the copy
         // half built rather than making a second one for ever.
         if memo {
-            self.line(format!("call void @ts_clone_add(ptr %memo, ptr %p, ptr {dst})"));
+            self.line_fmt(format_args!("call void @ts_clone_add(ptr %memo, ptr %p, ptr {dst})"));
         }
         for (i, ty, cell) in fields {
             // A cell is a box the closure conversion made, which nothing
@@ -5971,14 +5979,14 @@ impl<'a> Emitter<'a> {
             debug_assert!(!cell, "a crossable layout has no cells in it");
             let src = self.field_ptr("%p", i, owner);
             let v = self.t();
-            self.line(format!("{v} = load ptr, ptr {src}"));
+            self.line_fmt(format_args!("{v} = load ptr, ptr {src}"));
             let f = self.clone_symbol(&ty);
             let c = self.t();
-            self.line(format!("{c} = call ptr {f}(ptr {v}, ptr %memo)"));
+            self.line_fmt(format_args!("{c} = call ptr {f}(ptr {v}, ptr %memo)"));
             let dp = self.field_ptr(&dst, i, owner);
-            self.line(format!("store ptr {c}, ptr {dp}"));
+            self.line_fmt(format_args!("store ptr {c}, ptr {dp}"));
         }
-        self.line(format!("ret ptr {dst}"));
+        self.line_fmt(format_args!("ret ptr {dst}"));
     }
 
     /// The `kind` word a closure of this lambda is allocated with: the
@@ -6047,7 +6055,7 @@ impl<'a> Emitter<'a> {
         let sym = crelease_symbol(&FieldOwner::Closure);
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
-        self.line(format!("%object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
+        self.line_fmt(format_args!("%object = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
         self.rt_used("ts_function_property_release_white");
         self.line("call void @ts_function_property_release_white(ptr %object)");
         self.line("ret void");
@@ -6080,7 +6088,7 @@ impl<'a> Emitter<'a> {
 
         self.rt_used("ts_free");
         let obj = self.t();
-        self.line(format!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
+        self.line_fmt(format_args!("{obj} = getelementptr inbounds i8, ptr %h, i64 {TS_HDR}"));
         for (i, ty, cell) in fields {
             let followed = self.cyclic.followed_child(owner, i, &ty, cell).is_some();
             if !cell && followed {
@@ -6093,7 +6101,7 @@ impl<'a> Emitter<'a> {
                 // reason.
                 let fp = self.field_ptr(&obj, i, owner);
                 let v = self.t();
-                self.line(format!("{v} = load ptr, ptr {fp}"));
+                self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
                 self.release_unless_doomed(&v, &ty, false);
                 continue;
             }
@@ -6102,13 +6110,13 @@ impl<'a> Emitter<'a> {
             if cell && followed {
                 let fp = self.field_ptr(&obj, i, owner);
                 let v = self.t();
-                self.line(format!("{v} = load ptr, ptr {fp}"));
+                self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
                 self.release_unless_doomed(&v, &ty, true);
                 continue;
             }
             let fp = self.field_ptr(&obj, i, owner);
             let v = self.t();
-            self.line(format!("{v} = load ptr, ptr {fp}"));
+            self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
             if cell {
                 self.emit_cell_release(&v, &ty);
             } else {
@@ -6130,39 +6138,39 @@ impl<'a> Emitter<'a> {
         if child == crate::own::cycles::CHILD_HEAD { return value.to_string(); }
         if child == crate::own::cycles::CHILD_OBJECT {
             let header = self.t();
-            self.line(format!("{header} = getelementptr inbounds i8, ptr {value}, i64 -{TS_HDR}"));
+            self.line_fmt(format_args!("{header} = getelementptr inbounds i8, ptr {value}, i64 -{TS_HDR}"));
             return header;
         }
         let word = self.t();
-        self.line(format!("{word} = ptrtoint ptr {value} to i64"));
+        self.line_fmt(format_args!("{word} = ptrtoint ptr {value} to i64"));
         let tag = self.t();
-        self.line(format!("{tag} = and i64 {word}, 7"));
+        self.line_fmt(format_args!("{tag} = and i64 {word}, 7"));
         let twice = self.t();
-        self.line(format!("{twice} = shl i64 {tag}, 1"));
+        self.line_fmt(format_args!("{twice} = shl i64 {tag}, 1"));
         let shift = self.t();
-        self.line(format!("{shift} = add i64 {twice}, 2"));
+        self.line_fmt(format_args!("{shift} = add i64 {twice}, 2"));
         let shifted = self.t();
-        self.line(format!("{shifted} = lshr i64 {child}, {shift}"));
+        self.line_fmt(format_args!("{shifted} = lshr i64 {child}, {shift}"));
         let kind = self.t();
-        self.line(format!("{kind} = and i64 {shifted}, 3"));
+        self.line_fmt(format_args!("{kind} = and i64 {shifted}, 3"));
         let bare = self.t();
-        self.line(format!("{bare} = and i64 {word}, -8"));
+        self.line_fmt(format_args!("{bare} = and i64 {word}, -8"));
         let object = self.t();
-        self.line(format!("{object} = icmp eq i64 {kind}, 1"));
+        self.line_fmt(format_args!("{object} = icmp eq i64 {kind}, 1"));
         let offset = self.t();
-        self.line(format!("{offset} = select i1 {object}, i64 {TS_HDR}, i64 0"));
+        self.line_fmt(format_args!("{offset} = select i1 {object}, i64 {TS_HDR}, i64 0"));
         let address = self.t();
-        self.line(format!("{address} = sub i64 {bare}, {offset}"));
+        self.line_fmt(format_args!("{address} = sub i64 {bare}, {offset}"));
         let pointer = self.t();
-        self.line(format!("{pointer} = inttoptr i64 {address} to ptr"));
+        self.line_fmt(format_args!("{pointer} = inttoptr i64 {address} to ptr"));
         let present = self.t();
-        self.line(format!("{present} = icmp ne i64 {bare}, 0"));
+        self.line_fmt(format_args!("{present} = icmp ne i64 {bare}, 0"));
         let counted = self.t();
-        self.line(format!("{counted} = icmp ne i64 {kind}, 0"));
+        self.line_fmt(format_args!("{counted} = icmp ne i64 {kind}, 0"));
         let active = self.t();
-        self.line(format!("{active} = and i1 {present}, {counted}"));
+        self.line_fmt(format_args!("{active} = and i1 {present}, {counted}"));
         let header = self.t();
-        self.line(format!("{header} = select i1 {active}, ptr {pointer}, ptr null"));
+        self.line_fmt(format_args!("{header} = select i1 {active}, ptr {pointer}, ptr null"));
         header
     }
 
@@ -6170,13 +6178,13 @@ impl<'a> Emitter<'a> {
     /// which its colour answers. A cell is released as one.
     fn release_unless_doomed(&mut self, v: &str, ty: &Ty, cell: bool) {
         let null = self.t();
-        self.line(format!("{null} = icmp eq ptr {v}, null"));
+        self.line_fmt(format_args!("{null} = icmp eq ptr {v}, null"));
         let n = self.tmp;
-        self.line(format!("br i1 {null}, label %cs{n}, label %ca{n}"));
+        self.line_fmt(format_args!("br i1 {null}, label %cs{n}, label %ca{n}"));
         let _ = writeln!(self.body, "ca{n}:");
         let (hdr, tagged) = if cell {
             let h = self.t();
-            self.line(format!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+            self.line_fmt(format_args!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
             (h, false)
         } else {
             let child = self.cyclic.traced_child(ty).expect("a potentially traced child");
@@ -6184,28 +6192,28 @@ impl<'a> Emitter<'a> {
         };
         if tagged {
             let none = self.t();
-            self.line(format!("{none} = icmp eq ptr {hdr}, null"));
-            self.line(format!("br i1 {none}, label %cr{n}, label %ck{n}"));
+            self.line_fmt(format_args!("{none} = icmp eq ptr {hdr}, null"));
+            self.line_fmt(format_args!("br i1 {none}, label %cr{n}, label %ck{n}"));
             let _ = writeln!(self.body, "ck{n}:");
         }
         // Doomed is gray, a colour only a value the running collection
         // walked carries, so the header answers without a call.
         let kp = self.t();
-        self.line(format!("{kp} = getelementptr inbounds i8, ptr {hdr}, i64 4"));
+        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {hdr}, i64 4"));
         let kind = self.t();
-        self.line(format!("{kind} = load i32, ptr {kp}"));
+        self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
         let colour = self.t();
-        self.line(format!("{colour} = and i32 {kind}, {}", TS_COLOUR_MASK as i32));
+        self.line_fmt(format_args!("{colour} = and i32 {kind}, {}", TS_COLOUR_MASK as i32));
         let gray = self.t();
-        self.line(format!("{gray} = icmp eq i32 {colour}, {}", TS_GRAY as i32));
-        self.line(format!("br i1 {gray}, label %cs{n}, label %cr{n}"));
+        self.line_fmt(format_args!("{gray} = icmp eq i32 {colour}, {}", TS_GRAY as i32));
+        self.line_fmt(format_args!("br i1 {gray}, label %cs{n}, label %cr{n}"));
         let _ = writeln!(self.body, "cr{n}:");
         if cell {
             self.emit_cell_release(v, ty);
         } else {
             self.emit_release(v, ty);
         }
-        self.line(format!("br label %cs{n}"));
+        self.line_fmt(format_args!("br label %cs{n}"));
         let _ = writeln!(self.body, "cs{n}:");
     }
 
@@ -6347,33 +6355,33 @@ impl<'a> Emitter<'a> {
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
 
         let null = self.t();
-        self.line(format!("{null} = icmp eq ptr %p, null"));
-        self.line(format!("br i1 {null}, label %done, label %live"));
+        self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
+        self.line_fmt(format_args!("br i1 {null}, label %done, label %live"));
         self.body.push_str("live:\n");
         let kp = self.t();
-        self.line(format!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
         let kind = self.t();
-        self.line(format!("{kind} = load i32, ptr {kp}"));
+        self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
         // The number alone: a member the cycle collector walks carries a flag
         // above it, and read with that the switch finds no arm and lets go of
         // nothing.
         let shifted = self.t();
-        self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+        self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
         let tag = self.t();
-        self.line(format!("{tag} = and i32 {shifted}, 524287"));
+        self.line_fmt(format_args!("{tag} = and i32 {shifted}, 524287"));
         let arms: Vec<String> = drops
             .iter()
             .map(|(m, _)| format!("i32 {m}, label %m{m}"))
             .collect();
         // The default is unreachable: the tag was written by the allocation of
         // a member and nothing else can be here.
-        self.line(format!(
+        self.line_fmt(format_args!(
             "switch i32 {tag}, label %done [ {} ]",
             arms.join(" ")
         ));
         for (m, d) in &drops {
             let _ = writeln!(self.body, "m{m}:");
-            self.line(format!("call void @{d}(ptr %p)"));
+            self.line_fmt(format_args!("call void @{d}(ptr %p)"));
             self.line("br label %done");
         }
         self.body.push_str("done:\n");
@@ -6441,37 +6449,37 @@ impl<'a> Emitter<'a> {
             });
 
         let z = self.t();
-        self.line(format!("{z} = ptrtoint ptr %p to i64"));
+        self.line_fmt(format_args!("{z} = ptrtoint ptr %p to i64"));
         let tag = self.t();
-        self.line(format!("{tag} = and i64 {z}, 7"));
+        self.line_fmt(format_args!("{tag} = and i64 {z}, 7"));
         let bare = self.t();
-        self.line(format!("{bare} = and i64 {z}, -8"));
+        self.line_fmt(format_args!("{bare} = and i64 {z}, -8"));
         // `undefined` is the null pointer, and a member that is a pointer is
         // allowed to be one, so this is the test every `dup` in the runtime
         // begins with.
         let nn = self.t();
-        self.line(format!("{nn} = icmp ne i64 {bare}, 0"));
+        self.line_fmt(format_args!("{nn} = icmp ne i64 {bare}, 0"));
         // A number held in the word is the one word with the top bit set, and
         // has no count to take.
         let nn = if self.num_inline() && all.iter().any(|(_, slot, _)| *slot == crate::ty::SumSlot::Box) {
             let cell = self.t();
-            self.line(format!("{cell} = icmp sge i64 {z}, 0"));
+            self.line_fmt(format_args!("{cell} = icmp sge i64 {z}, 0"));
             let both = self.t();
-            self.line(format!("{both} = and i1 {nn}, {cell}"));
+            self.line_fmt(format_args!("{both} = and i1 {nn}, {cell}"));
             both
         } else {
             nn
         };
         let ok = if ask {
             let isc = self.t();
-            self.line(format!("{isc} = icmp uge i64 {tag}, {counted}"));
+            self.line_fmt(format_args!("{isc} = icmp uge i64 {tag}, {counted}"));
             let both = self.t();
-            self.line(format!("{both} = and i1 {isc}, {nn}"));
+            self.line_fmt(format_args!("{both} = and i1 {isc}, {nn}"));
             both
         } else {
             nn
         };
-        self.line(format!("br i1 {ok}, label %live, label %done"));
+        self.line_fmt(format_args!("br i1 {ok}, label %live, label %done"));
 
         self.body.push_str("live:\n");
         // And the same for where the count sits. Where every counted member
@@ -6480,44 +6488,44 @@ impl<'a> Emitter<'a> {
             bare
         } else if before == counted {
             let at = self.t();
-            self.line(format!("{at} = add i64 {bare}, -{TS_HDR}"));
+            self.line_fmt(format_args!("{at} = add i64 {bare}, -{TS_HDR}"));
             at
         } else {
             let ish = self.t();
-            self.line(format!("{ish} = icmp uge i64 {tag}, {before}"));
+            self.line_fmt(format_args!("{ish} = icmp uge i64 {tag}, {before}"));
             let off = self.t();
-            self.line(format!("{off} = select i1 {ish}, i64 -{TS_HDR}, i64 0"));
+            self.line_fmt(format_args!("{off} = select i1 {ish}, i64 -{TS_HDR}, i64 0"));
             let at = self.t();
-            self.line(format!("{at} = add i64 {bare}, {off}"));
+            self.line_fmt(format_args!("{at} = add i64 {bare}, {off}"));
             at
         };
         let rcp = self.t();
-        self.line(format!("{rcp} = inttoptr i64 {at} to ptr"));
+        self.line_fmt(format_args!("{rcp} = inttoptr i64 {at} to ptr"));
         let rc = self.t();
-        self.line(format!("{rc} = load i32, ptr {rcp}"));
+        self.line_fmt(format_args!("{rc} = load i32, ptr {rcp}"));
         // Zero is `TS_RC_PERSISTENT`, which is what a static and a value the
         // escape analysis left on the frame both carry, and neither is counted.
         let pers = self.t();
-        self.line(format!("{pers} = icmp eq i32 {rc}, 0"));
-        self.line(format!("br i1 {pers}, label %done, label %counted"));
+        self.line_fmt(format_args!("{pers} = icmp eq i32 {rc}, 0"));
+        self.line_fmt(format_args!("br i1 {pers}, label %done, label %counted"));
 
         // A count below zero is one two threads share, held as its negation
         // and taken atomically, as `tsi_rc_dup_read` does: a string a
         // message carried to a worker is one. Adding to it released it.
         self.body.push_str("counted:\n");
         let own = self.t();
-        self.line(format!("{own} = icmp sgt i32 {rc}, 0"));
-        self.line(format!("br i1 {own}, label %bump, label %shared"));
+        self.line_fmt(format_args!("{own} = icmp sgt i32 {rc}, 0"));
+        self.line_fmt(format_args!("br i1 {own}, label %bump, label %shared"));
 
         self.body.push_str("bump:\n");
         let next = self.t();
-        self.line(format!("{next} = add i32 {rc}, 1"));
-        self.line(format!("store i32 {next}, ptr {rcp}"));
+        self.line_fmt(format_args!("{next} = add i32 {rc}, 1"));
+        self.line_fmt(format_args!("store i32 {next}, ptr {rcp}"));
         self.line("br label %done");
 
         self.body.push_str("shared:\n");
         let was = self.t();
-        self.line(format!("{was} = atomicrmw sub ptr {rcp}, i32 1 monotonic"));
+        self.line_fmt(format_args!("{was} = atomicrmw sub ptr {rcp}, i32 1 monotonic"));
         self.line("br label %done");
 
         self.body.push_str("done:\n");
@@ -6564,19 +6572,19 @@ impl<'a> Emitter<'a> {
         }
 
         let null = self.t();
-        self.line(format!("{null} = icmp eq ptr %p, null"));
-        self.line(format!("br i1 {null}, label %done, label %live"));
+        self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
+        self.line_fmt(format_args!("br i1 {null}, label %done, label %live"));
         self.body.push_str("live:\n");
         if live.is_empty() {
             self.line("br label %done");
         } else {
             let z = self.t();
-            self.line(format!("{z} = ptrtoint ptr %p to i64"));
+            self.line_fmt(format_args!("{z} = ptrtoint ptr %p to i64"));
             let tag = self.t();
-            self.line(format!("{tag} = and i64 {z}, 7"));
+            self.line_fmt(format_args!("{tag} = and i64 {z}, 7"));
             let arms: Vec<String> =
                 live.iter().map(|(t, _, _)| format!("i64 {t}, label %held{t}")).collect();
-            self.line(format!("switch i64 {tag}, label %done [ {} ]", arms.join(" ")));
+            self.line_fmt(format_args!("switch i64 {tag}, label %done [ {} ]", arms.join(" ")));
             for (t, slot, m) in &live {
                 let _ = writeln!(self.body, "held{t}:");
                 let bare = self.untag("%p");
@@ -6584,26 +6592,26 @@ impl<'a> Emitter<'a> {
                     // A number held in the word has no cell to count.
                     if self.num_inline() {
                         let cell = self.t();
-                        self.line(format!("{cell} = icmp sge i64 {z}, 0"));
-                        self.line(format!("br i1 {cell}, label %cell{t}, label %done"));
+                        self.line_fmt(format_args!("{cell} = icmp sge i64 {z}, 0"));
+                        self.line_fmt(format_args!("br i1 {cell}, label %cell{t}, label %done"));
                         let _ = writeln!(self.body, "cell{t}:");
                     }
                     // The cell holds a `number`, which is not counted; what has
                     // to go back is the eight bytes.
                     if retain {
                         self.rt_used("ts_obj_dup");
-                        self.line(format!("call void @ts_obj_dup(ptr {bare})"));
+                        self.line_fmt(format_args!("call void @ts_obj_dup(ptr {bare})"));
                     } else {
                         self.rt_used("ts_obj_release");
                         self.rt_used("ts_free");
                         let dead = self.t();
-                        self.line(format!("{dead} = call i32 @ts_obj_release(ptr {bare})"));
+                        self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr {bare})"));
                         let last = self.t();
-                        self.line(format!("{last} = icmp ne i32 {dead}, 0"));
+                        self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
                         let keep = format!("keep{t}");
-                        self.line(format!("br i1 {last}, label %free{t}, label %{keep}"));
+                        self.line_fmt(format_args!("br i1 {last}, label %free{t}, label %{keep}"));
                         let _ = writeln!(self.body, "free{t}:");
-                        self.line(format!("call void @ts_free(ptr {bare}, i64 8)"));
+                        self.line_fmt(format_args!("call void @ts_free(ptr {bare}, i64 8)"));
                         self.line("br label %done");
                         let _ = writeln!(self.body, "{keep}:");
                     }
@@ -6614,9 +6622,9 @@ impl<'a> Emitter<'a> {
                     // question and is answered by the id it carries.
                     if retain {
                         self.rt_used("ts_obj_dup");
-                        self.line(format!("call void @ts_obj_dup(ptr {bare})"));
+                        self.line_fmt(format_args!("call void @ts_obj_dup(ptr {bare})"));
                     } else {
-                        self.line(format!("call void @ts.desc.drop(ptr {bare})"));
+                        self.line_fmt(format_args!("call void @ts.desc.drop(ptr {bare})"));
                     }
                 } else if retain {
                     self.emit_retain(&bare, m);
@@ -6734,14 +6742,14 @@ impl<'a> Emitter<'a> {
         self.rt_used("ts_obj_release");
         self.rt_used("ts_free");
         let dead = self.t();
-        self.line(format!("{dead} = call i32 @ts_obj_release(ptr %p)"));
+        self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr %p)"));
         let last = self.t();
-        self.line(format!("{last} = icmp ne i32 {dead}, 0"));
-        self.line(format!("br i1 {last}, label %free, label %done"));
+        self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
+        self.line_fmt(format_args!("br i1 {last}, label %free, label %done"));
         self.body.push_str("free:\n");
         if crate::own::table::runtime_counts(inner) {
             let v = self.t();
-            self.line(format!("{v} = load ptr, ptr %p"));
+            self.line_fmt(format_args!("{v} = load ptr, ptr %p"));
             self.emit_release(&v, inner);
         }
         self.line("call void @ts_free(ptr %p, i64 8)");
@@ -6762,12 +6770,12 @@ impl<'a> Emitter<'a> {
     fn emit_cell_release(&mut self, v: &str, inner: &Ty) {
         if self.cyclic.traced_cell(inner) {
             let sym = self.layout_drop(&FieldOwner::Cell(inner.clone()));
-            self.line(format!("call void @{sym}(ptr {v})"));
+            self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
             return;
         }
         let sym = format!("ts.drop.Cell.{}", sanitise_ty(&format!("{inner}")));
         self.cells.insert(sym.clone(), inner.clone());
-        self.line(format!("call void @{sym}(ptr {v})"));
+        self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
     }
 
     /// Whether `ty` is an opaque runtime builtin type that no reachable code
@@ -6816,17 +6824,17 @@ impl<'a> Emitter<'a> {
             return;
         }
         if let Some(sym) = self.tagged_retain(ty) {
-            self.line(format!("call void @{sym}(ptr {v})"));
+            self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
             return;
         }
         match crate::own::table::counting_ops(ty) {
             Some((dup, _)) => {
                 self.rt_used(dup);
-                self.line(format!("call void @{dup}(ptr {v})"));
+                self.line_fmt(format_args!("call void @{dup}(ptr {v})"));
             }
             None => {
                 self.rt_used("ts_obj_dup");
-                self.line(format!("call void @ts_obj_dup(ptr {v})"));
+                self.line_fmt(format_args!("call void @ts_obj_dup(ptr {v})"));
             }
         }
     }
@@ -6891,9 +6899,9 @@ impl<'a> Emitter<'a> {
                 format!("sn{n}_{}", i - 1)
             } else {
                 let eq = self.t();
-                self.line(format!("{eq} = icmp eq ptr {f}, @{sym}"));
+                self.line_fmt(format_args!("{eq} = icmp eq ptr {f}, @{sym}"));
                 let taken = format!("sd{n}_{i}");
-                self.line(format!("br i1 {eq}, label %{taken}, label %sn{n}_{i}"));
+                self.line_fmt(format_args!("br i1 {eq}, label %{taken}, label %sn{n}_{i}"));
                 let _ = writeln!(self.body, "{taken}:");
                 taken
             };
@@ -6901,13 +6909,13 @@ impl<'a> Emitter<'a> {
             match &inv {
                 None => {
                     if void {
-                        self.line(format!("call void @{sym}({args})"));
+                        self.line_fmt(format_args!("call void @{sym}({args})"));
                     } else {
                         let t = self.t();
-                        self.line(format!("{t} = call {ret_ll} @{sym}({args})"));
+                        self.line_fmt(format_args!("{t} = call {ret_ll} @{sym}({args})"));
                         arms.push((t, here));
                     }
-                    self.line(format!("br label %{join}"));
+                    self.line_fmt(format_args!("br label %{join}"));
                 }
                 Some((_, pad)) => {
                     let head = if void {
@@ -6917,7 +6925,7 @@ impl<'a> Emitter<'a> {
                         arms.push((t.clone(), here));
                         format!("{t} = ")
                     };
-                    self.line(format!(
+                    self.line_fmt(format_args!(
                         "{head}invoke {ret_ll} @{sym}({args}) to label %{join} unwind label %{pad}"
                     ));
                 }
@@ -6933,11 +6941,11 @@ impl<'a> Emitter<'a> {
             let t = self.t();
             let phi: Vec<String> =
                 arms.iter().map(|(v, l)| format!("[ {v}, %{l} ]")).collect();
-            self.line(format!("{t} = phi {ret_ll} {}", phi.join(", ")));
+            self.line_fmt(format_args!("{t} = phi {ret_ll} {}", phi.join(", ")));
             t
         };
         if let Some((cont, _)) = inv {
-            self.line(format!("br label %{cont}"));
+            self.line_fmt(format_args!("br label %{cont}"));
             let _ = writeln!(self.body, "{cont}:");
         }
         (out, if void { "void".into() } else { ret_ll.into() })
@@ -6950,7 +6958,7 @@ impl<'a> Emitter<'a> {
         if drop_is(ty, "ts_closure_drop") && !self.rc_check {
             if self.compact_rc {
                 self.rt_used("ts_closure_drop");
-                self.line(format!("call void @ts_closure_drop(ptr {v})"));
+                self.line_fmt(format_args!("call void @ts_closure_drop(ptr {v})"));
                 return;
             }
             return self.emit_closure_release(v);
@@ -6958,7 +6966,7 @@ impl<'a> Emitter<'a> {
         if let Some((_, drop)) = crate::own::table::counting_ops(ty) {
             self.rt_used(drop);
             if self.compact_rc {
-                self.line(format!("call void @{drop}(ptr {v})"));
+                self.line_fmt(format_args!("call void @{drop}(ptr {v})"));
                 return;
             }
             // An empty slot is the null pointer, and every one of these takes
@@ -6969,11 +6977,11 @@ impl<'a> Emitter<'a> {
             let n = self.tmp;
             let (call, done) = (format!("rn{n}"), format!("rz{n}"));
             let null = self.t();
-            self.line(format!("{null} = icmp eq ptr {v}, null"));
-            self.line(format!("br i1 {null}, label %{done}, label %{call}"));
+            self.line_fmt(format_args!("{null} = icmp eq ptr {v}, null"));
+            self.line_fmt(format_args!("br i1 {null}, label %{done}, label %{call}"));
             let _ = writeln!(self.body, "{call}:");
-            self.line(format!("call void @{drop}(ptr {v})"));
-            self.line(format!("br label %{done}"));
+            self.line_fmt(format_args!("call void @{drop}(ptr {v})"));
+            self.line_fmt(format_args!("br label %{done}"));
             let _ = writeln!(self.body, "{done}:");
             return;
         }
@@ -6995,7 +7003,7 @@ impl<'a> Emitter<'a> {
             {
                 if self.compact_rc {
                     self.vdrops.insert(c.clone());
-                    self.line(format!("call void @ts.vdrop.C.{c}(ptr {v})"));
+                    self.line_fmt(format_args!("call void @ts.vdrop.C.{c}(ptr {v})"));
                     return;
                 }
                 // The decrement first, and inline. It is the same instruction
@@ -7012,17 +7020,17 @@ impl<'a> Emitter<'a> {
                 // neither reaches the load below.
                 self.rt_used("ts_obj_release");
                 let dead = self.t();
-                self.line(format!("{dead} = call i32 @ts_obj_release(ptr {v})"));
+                self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr {v})"));
                 let last = self.t();
-                self.line(format!("{last} = icmp ne i32 {dead}, 0"));
+                self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
                 let live = format!("vd{}", self.tmp);
                 let after = format!("vda{}", self.tmp);
-                self.line(format!("br i1 {last}, label %{live}, label %{after}"));
+                self.line_fmt(format_args!("br i1 {last}, label %{live}, label %{after}"));
                 let _ = writeln!(self.body, "{live}:");
                 let vp = self.t();
-                self.line(format!("{vp} = getelementptr inbounds %C.{c}, ptr {v}, i32 0, i32 0"));
+                self.line_fmt(format_args!("{vp} = getelementptr inbounds %C.{c}, ptr {v}, i32 0, i32 0"));
                 let vt = self.t();
-                self.line(format!("{vt} = load ptr, ptr {vp}"));
+                self.line_fmt(format_args!("{vt} = load ptr, ptr {vp}"));
                 // Which class this is, by its vtable, when there are few
                 // enough to name. The finaliser is small and per-class, so a
                 // direct call inlines it and the free folds into the caller;
@@ -7034,27 +7042,27 @@ impl<'a> Emitter<'a> {
                     for (i, d) in kin.iter().enumerate() {
                         let fin = self.layout_finalize(&FieldOwner::Class(d.clone()));
                         if i + 1 == kin.len() {
-                            self.line(format!("call void @{fin}(ptr {v})"));
+                            self.line_fmt(format_args!("call void @{fin}(ptr {v})"));
                             break;
                         }
                         let eq = self.t();
-                        self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
+                        self.line_fmt(format_args!("{eq} = icmp eq ptr {vt}, @vt.{d}"));
                         let hit = format!("fd{}_{i}", self.tmp);
                         let miss = format!("fn{}_{i}", self.tmp);
-                        self.line(format!("br i1 {eq}, label %{hit}, label %{miss}"));
+                        self.line_fmt(format_args!("br i1 {eq}, label %{hit}, label %{miss}"));
                         let _ = writeln!(self.body, "{hit}:");
-                        self.line(format!("call void @{fin}(ptr {v})"));
-                        self.line(format!("br label %{after}"));
+                        self.line_fmt(format_args!("call void @{fin}(ptr {v})"));
+                        self.line_fmt(format_args!("br label %{after}"));
                         let _ = writeln!(self.body, "{miss}:");
                     }
                 } else {
                     let fp = self.t();
-                    self.line(format!("{fp} = getelementptr inbounds ptr, ptr {vt}, i64 1"));
+                    self.line_fmt(format_args!("{fp} = getelementptr inbounds ptr, ptr {vt}, i64 1"));
                     let f = self.t();
-                    self.line(format!("{f} = load ptr, ptr {fp}"));
-                    self.line(format!("call void {f}(ptr {v})"));
+                    self.line_fmt(format_args!("{f} = load ptr, ptr {fp}"));
+                    self.line_fmt(format_args!("call void {f}(ptr {v})"));
                 }
-                self.line(format!("br label %{after}"));
+                self.line_fmt(format_args!("br label %{after}"));
                 let _ = writeln!(self.body, "{after}:");
                 return;
             }
@@ -7071,45 +7079,45 @@ impl<'a> Emitter<'a> {
             let (check, fast, offer, slow, done) =
                 (format!("rc{n}"), format!("rf{n}"), format!("ro{n}"), format!("rs{n}"), format!("rd{n}"));
             let null = self.t();
-            self.line(format!("{null} = icmp eq ptr {v}, null"));
-            self.line(format!("br i1 {null}, label %{done}, label %{check}"));
+            self.line_fmt(format_args!("{null} = icmp eq ptr {v}, null"));
+            self.line_fmt(format_args!("br i1 {null}, label %{done}, label %{check}"));
             let _ = writeln!(self.body, "{check}:");
             let h = self.t();
-            self.line(format!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+            self.line_fmt(format_args!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
             let rc = self.t();
-            self.line(format!("{rc} = load i32, ptr {h}"));
+            self.line_fmt(format_args!("{rc} = load i32, ptr {h}"));
             // Persistent is nothing to do at all, and a published tree is
             // persistent in every node of it.
             let persistent = self.t();
-            self.line(format!("{persistent} = icmp eq i32 {rc}, 0"));
+            self.line_fmt(format_args!("{persistent} = icmp eq i32 {rc}, 0"));
             let counted = format!("rk{n}");
-            self.line(format!("br i1 {persistent}, label %{done}, label %{counted}"));
+            self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}"));
             let _ = writeln!(self.body, "{counted}:");
             let many = self.t();
-            self.line(format!("{many} = icmp sgt i32 {rc}, 1"));
-            self.line(format!("br i1 {many}, label %{fast}, label %{slow}"));
+            self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
+            self.line_fmt(format_args!("br i1 {many}, label %{fast}, label %{slow}"));
             let _ = writeln!(self.body, "{fast}:");
             let less = self.t();
-            self.line(format!("{less} = sub i32 {rc}, 1"));
-            self.line(format!("store i32 {less}, ptr {h}"));
+            self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
+            self.line_fmt(format_args!("store i32 {less}, ptr {h}"));
             let kp = self.t();
-            self.line(format!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
+            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
             let kind = self.t();
-            self.line(format!("{kind} = load i32, ptr {kp}"));
+            self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
             let buffered = self.t();
-            self.line(format!("{buffered} = icmp slt i32 {kind}, 0"));
-            self.line(format!("br i1 {buffered}, label %{done}, label %{offer}"));
+            self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
+            self.line_fmt(format_args!("br i1 {buffered}, label %{done}, label %{offer}"));
             let _ = writeln!(self.body, "{offer}:");
             self.rt_used("tsi_cycle_candidate");
-            self.line(format!("call void @tsi_cycle_candidate(ptr {h})"));
-            self.line(format!("br label %{done}"));
+            self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {h})"));
+            self.line_fmt(format_args!("br label %{done}"));
             let _ = writeln!(self.body, "{slow}:");
-            self.line(format!("call void @{sym}(ptr {v})"));
-            self.line(format!("br label %{done}"));
+            self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
+            self.line_fmt(format_args!("br label %{done}"));
             let _ = writeln!(self.body, "{done}:");
             return;
         }
-        self.line(format!("call void @{sym}(ptr {v})"));
+        self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
     }
 
     /// A function's release, inline up to the last one. Most releases of a
@@ -7123,42 +7131,42 @@ impl<'a> Emitter<'a> {
         let (check, counted, fast, offer, slow, done) =
             (format!("cc{n}"), format!("ck{n}"), format!("cf{n}"), format!("co{n}"), format!("cs{n}"), format!("cd{n}"));
         let null = self.t();
-        self.line(format!("{null} = icmp eq ptr {v}, null"));
-        self.line(format!("br i1 {null}, label %{done}, label %{check}"));
+        self.line_fmt(format_args!("{null} = icmp eq ptr {v}, null"));
+        self.line_fmt(format_args!("br i1 {null}, label %{done}, label %{check}"));
         let _ = writeln!(self.body, "{check}:");
         let h = self.t();
-        self.line(format!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+        self.line_fmt(format_args!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
         let rc = self.t();
-        self.line(format!("{rc} = load i32, ptr {h}"));
+        self.line_fmt(format_args!("{rc} = load i32, ptr {h}"));
         let persistent = self.t();
-        self.line(format!("{persistent} = icmp eq i32 {rc}, 0"));
-        self.line(format!("br i1 {persistent}, label %{done}, label %{counted}"));
+        self.line_fmt(format_args!("{persistent} = icmp eq i32 {rc}, 0"));
+        self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}"));
         let _ = writeln!(self.body, "{counted}:");
         let many = self.t();
-        self.line(format!("{many} = icmp sgt i32 {rc}, 1"));
-        self.line(format!("br i1 {many}, label %{fast}, label %{slow}"));
+        self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
+        self.line_fmt(format_args!("br i1 {many}, label %{fast}, label %{slow}"));
         let _ = writeln!(self.body, "{fast}:");
         let less = self.t();
-        self.line(format!("{less} = sub i32 {rc}, 1"));
-        self.line(format!("store i32 {less}, ptr {h}"));
+        self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
+        self.line_fmt(format_args!("store i32 {less}, ptr {h}"));
         let kp = self.t();
-        self.line(format!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
+        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
         let kind = self.t();
-        self.line(format!("{kind} = load i32, ptr {kp}"));
+        self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
         // Offered only where the closure is one the collector traces and is
         // not already waiting in its buffer, the sign bit.
         let watched = self.t();
-        self.line(format!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
+        self.line_fmt(format_args!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
         let offered = self.t();
-        self.line(format!("{offered} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
-        self.line(format!("br i1 {offered}, label %{offer}, label %{done}"));
+        self.line_fmt(format_args!("{offered} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
+        self.line_fmt(format_args!("br i1 {offered}, label %{offer}, label %{done}"));
         let _ = writeln!(self.body, "{offer}:");
         self.rt_used("tsi_cycle_candidate");
-        self.line(format!("call void @tsi_cycle_candidate(ptr {h})"));
-        self.line(format!("br label %{done}"));
+        self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {h})"));
+        self.line_fmt(format_args!("br label %{done}"));
         let _ = writeln!(self.body, "{slow}:");
-        self.line(format!("call void @ts_closure_drop(ptr {v})"));
-        self.line(format!("br label %{done}"));
+        self.line_fmt(format_args!("call void @ts_closure_drop(ptr {v})"));
+        self.line_fmt(format_args!("br label %{done}"));
         let _ = writeln!(self.body, "{done}:");
     }
 
@@ -7241,13 +7249,13 @@ impl<'a> Emitter<'a> {
             Place::Local(l) => {
                 if let Some(width) = self.integer_storage[*l as usize] {
                     let v = self.integer_resize(v.to_string(), 64, width.bits as u32, false);
-                    self.line(format!("store i{} {v}, ptr {}", width.bits, slot(*l)));
-                } else { self.line(format!("store {ll} {v}, ptr {}", slot(*l))); }
+                    self.line_fmt(format_args!("store i{} {v}, ptr {}", width.bits, slot(*l)));
+                } else { self.line_fmt(format_args!("store {ll} {v}, ptr {}", slot(*l))); }
             }
             Place::Cell(l) => {
                 let cell = self.t();
-                self.line(format!("{cell} = load ptr, ptr {}", slot(*l)));
-                self.line(format!("store {ll} {v}, ptr {cell}"));
+                self.line_fmt(format_args!("{cell} = load ptr, ptr {}", slot(*l)));
+                self.line_fmt(format_args!("store {ll} {v}, ptr {cell}"));
             }
             Place::Field { base, index, owner } => {
                 let obj = self.load_base(b, *base);
@@ -7256,9 +7264,9 @@ impl<'a> Emitter<'a> {
                 let tag = self.field_tbaa(owner, *index);
                 if self.narrow_field(owner, *index) {
                     let w = self.integer_resize(v.to_string(), 64, 32, true);
-                    self.line(format!("store i32 {w}, ptr {p}{tag}"));
+                    self.line_fmt(format_args!("store i32 {w}, ptr {p}{tag}"));
                 } else {
-                    self.line(format!("store {ll} {v}, ptr {p}{tag}"));
+                    self.line_fmt(format_args!("store {ll} {v}, ptr {p}{tag}"));
                 }
                 // Writing a property is what makes it one. Doing it here
                 // rather than at each of the places that store a field is what
@@ -7273,12 +7281,12 @@ impl<'a> Emitter<'a> {
                 {
                     let length_ptr = self.field_ptr(&obj, fields as u32, owner);
                     let old = self.t();
-                    self.line(format!("{old} = load i64, ptr {length_ptr}"));
+                    self.line_fmt(format_args!("{old} = load i64, ptr {length_ptr}"));
                     let grows = self.t();
-                    self.line(format!("{grows} = icmp ult i64 {old}, {}", index + 1));
+                    self.line_fmt(format_args!("{grows} = icmp ult i64 {old}, {}", index + 1));
                     let length = self.t();
-                    self.line(format!("{length} = select i1 {grows}, i64 {}, i64 {old}", index + 1));
-                    self.line(format!("store i64 {length}, ptr {length_ptr}"));
+                    self.line_fmt(format_args!("{length} = select i1 {grows}, i64 {}, i64 {old}", index + 1));
+                    self.line_fmt(format_args!("store i64 {length}, ptr {length_ptr}"));
                 }
             }
             Place::Index { base, index } => {
@@ -7292,11 +7300,11 @@ impl<'a> Emitter<'a> {
                 let p = self.elem_ptr_of(b, *base, &arr, &idx, sll);
                 let tag = self.elem_tbaa(b, *base);
                 let v = self.narrow(v, ll, sll, self.elem_prim(b, *base));
-                self.line(format!("store {sll} {v}, ptr {p}{tag}"));
+                self.line_fmt(format_args!("store {sll} {v}, ptr {p}{tag}"));
             }
             Place::Global(g) => {
                 let p = self.global_addr(g);
-                self.line(format!("store {ll} {v}, ptr {p}"));
+                self.line_fmt(format_args!("store {ll} {v}, ptr {p}"));
             }
         }
     }
@@ -7311,7 +7319,7 @@ impl<'a> Emitter<'a> {
         }
         self.intrinsics.insert("declare ptr @llvm.threadlocal.address.p0(ptr)".into());
         let t = self.t();
-        self.line(format!("{t} = call ptr @llvm.threadlocal.address.p0(ptr @{g})"));
+        self.line_fmt(format_args!("{t} = call ptr @llvm.threadlocal.address.p0(ptr @{g})"));
         t
     }
 
@@ -7330,14 +7338,14 @@ impl<'a> Emitter<'a> {
             return v;
         }
         let t = self.t();
-        self.line(format!("{t} = load ptr, ptr {v}"));
+        self.line_fmt(format_args!("{t} = load ptr, ptr {v}"));
         t
     }
 
     fn load_local(&mut self, b: &Body, l: LocalId) -> String {
         if let Some(width) = self.integer_storage[l as usize] {
             let t = self.t();
-            self.line(format!("{t} = load i{}, ptr {}", width.bits, slot(l)));
+            self.line_fmt(format_args!("{t} = load i{}, ptr {}", width.bits, slot(l)));
             return self.integer_resize(t, width.bits as u32, 64, width.signed);
         }
         let ll = if b.locals[l as usize].boxed {
@@ -7347,7 +7355,7 @@ impl<'a> Emitter<'a> {
         };
         let t = self.t();
         let volatile = if b.locals[l as usize].pinned { "volatile " } else { "" };
-        self.line(format!("{t} = load {volatile}{ll}, ptr {}", slot(l)));
+        self.line_fmt(format_args!("{t} = load {volatile}{ll}, ptr {}", slot(l)));
         t
     }
 
@@ -7357,19 +7365,19 @@ impl<'a> Emitter<'a> {
     fn elem_ptr(&mut self, arr: &str, idx: &str, ll: &str) -> String {
         let data = self.payload_ptr(arr);
         let p = self.t();
-        self.line(format!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
+        self.line_fmt(format_args!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
         p
     }
 
     /// An array's payload pointer, read out of its header.
     fn payload_ptr(&mut self, arr: &str) -> String {
         let dp = self.t();
-        self.line(format!("{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"));
+        self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"));
         let tag = self.tbaa("ts.array.header");
         let data = self.t();
         // The payload is never null: an empty array still has a buffer, which
         // is what lets the bounds check fold rather than testing the pointer.
-        self.line(format!("{data} = load ptr, ptr {dp}{tag}, !nonnull !{MD_EMPTY}"));
+        self.line_fmt(format_args!("{data} = load ptr, ptr {dp}{tag}, !nonnull !{MD_EMPTY}"));
         data
     }
 
@@ -7384,7 +7392,7 @@ impl<'a> Emitter<'a> {
             self.frame_allocas.push(format!("{slot} = alloca ptr"));
         }
         let data = self.payload_ptr(arr);
-        self.line(format!("store ptr {data}, ptr {slot}"));
+        self.line_fmt(format_args!("store ptr {data}, ptr {slot}"));
     }
 
     /// The element pointer for an index through a local, which for one that
@@ -7395,9 +7403,9 @@ impl<'a> Emitter<'a> {
         };
         assert!(self.frozen_payloads.contains(global), "a frozen payload is read before the binding it belongs to");
         let data = self.t();
-        self.line(format!("{data} = load ptr, ptr {}, !nonnull !{MD_EMPTY}", frozen_payload_slot(global)));
+        self.line_fmt(format_args!("{data} = load ptr, ptr {}, !nonnull !{MD_EMPTY}", frozen_payload_slot(global)));
         let p = self.t();
-        self.line(format!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
+        self.line_fmt(format_args!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
         p
     }
 
@@ -7411,10 +7419,10 @@ impl<'a> Emitter<'a> {
             return obj.to_string();
         }
         let at = self.t();
-        self.line(format!("{at} = getelementptr inbounds i8, ptr {obj}, i64 8"));
+        self.line_fmt(format_args!("{at} = getelementptr inbounds i8, ptr {obj}, i64 8"));
         let tag = self.tbaa("ts.native.ext");
         let block = self.t();
-        self.line(format!("{block} = load ptr, ptr {at}{tag}, !nonnull !{MD_EMPTY}"));
+        self.line_fmt(format_args!("{block} = load ptr, ptr {at}{tag}, !nonnull !{MD_EMPTY}"));
         block
     }
 
@@ -7429,7 +7437,7 @@ impl<'a> Emitter<'a> {
             _ => index + self.field_bias(owner),
         };
         let p = self.t();
-        self.line(format!(
+        self.line_fmt(format_args!(
             "{p} = getelementptr inbounds {ty}, ptr {obj}, i32 0, i32 {index}"
         ));
         p
@@ -7600,25 +7608,25 @@ impl<'a> Emitter<'a> {
             return self.mark_present_at(obj, index, owner);
         }
         let kp = self.t();
-        self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
         let kind = self.t();
-        self.line(format!("{kind} = load i32, ptr {kp}"));
+        self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
         let shifted = self.t();
-        self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+        self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
         let which = self.t();
-        self.line(format!("{which} = and i32 {shifted}, 524287"));
+        self.line_fmt(format_args!("{which} = and i32 {shifted}, 524287"));
         let labels: Vec<String> = wider.iter().map(|_| self.cont_label()).collect();
         let (own, done) = (self.cont_label(), self.cont_label());
         let arms: Vec<String> = wider.iter().zip(&labels).map(|(w, label)| format!("i32 {w}, label %{label}")).collect();
-        self.line(format!("switch i32 {which}, label %{own} [ {} ]", arms.join(" ")));
+        self.line_fmt(format_args!("switch i32 {which}, label %{own} [ {} ]", arms.join(" ")));
         for (w, label) in wider.iter().zip(&labels) {
             let _ = writeln!(self.body, "{label}:");
             self.mark_present_at(obj, index, &FieldOwner::Shape(*w));
-            self.line(format!("br label %{done}"));
+            self.line_fmt(format_args!("br label %{done}"));
         }
         let _ = writeln!(self.body, "{own}:");
         self.mark_present_at(obj, index, owner);
-        self.line(format!("br label %{done}"));
+        self.line_fmt(format_args!("br label %{done}"));
         let _ = writeln!(self.body, "{done}:");
     }
 
@@ -7651,9 +7659,9 @@ impl<'a> Emitter<'a> {
     fn rest_pointer(&mut self, obj: &str, shape: u32) -> Option<String> {
         let rest = crate::infer::shape_rest_slot(self.a, shape)?;
         let rp = self.t();
-        self.line(format!("{rp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {rest}"));
+        self.line_fmt(format_args!("{rp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {rest}"));
         let held = self.t();
-        self.line(format!("{held} = load ptr, ptr {rp}"));
+        self.line_fmt(format_args!("{held} = load ptr, ptr {rp}"));
         Some(held)
     }
 
@@ -7665,14 +7673,14 @@ impl<'a> Emitter<'a> {
         }
         let name = self.layout_name(owner);
         let pp = self.t();
-        self.line(format!(
+        self.line_fmt(format_args!(
             "{pp} = getelementptr inbounds {name}, ptr {obj}, i32 0, i32 {slot}"
         ));
         let cur = self.t();
-        self.line(format!("{cur} = load i32, ptr {pp}"));
+        self.line_fmt(format_args!("{cur} = load i32, ptr {pp}"));
         let set = self.t();
-        self.line(format!("{set} = or i32 {cur}, {}", 1u32 << (index % 32)));
-        self.line(format!("store i32 {set}, ptr {pp}"));
+        self.line_fmt(format_args!("{set} = or i32 {cur}, {}", 1u32 << (index % 32)));
+        self.line_fmt(format_args!("store i32 {set}, ptr {pp}"));
         // A property written for the first time goes to the end of the
         // order, which is the whole of what the list is for: the literal's
         // order cannot say where a later one goes.
@@ -7680,25 +7688,25 @@ impl<'a> Emitter<'a> {
             && let Some((slot, words)) = crate::infer::shape_log(self.a, *shape)
         {
             let was = self.t();
-            self.line(format!("{was} = and i32 {cur}, {}", 1u32 << (index % 32)));
+            self.line_fmt(format_args!("{was} = and i32 {cur}, {}", 1u32 << (index % 32)));
             let fresh = self.t();
-            self.line(format!("{fresh} = icmp eq i32 {was}, 0"));
+            self.line_fmt(format_args!("{fresh} = icmp eq i32 {was}, 0"));
             let (add, done) = (self.cont_label(), self.cont_label());
-            self.line(format!("br i1 {fresh}, label %{add}, label %{done}"));
+            self.line_fmt(format_args!("br i1 {fresh}, label %{add}, label %{done}"));
             let _ = writeln!(self.body, "{add}:");
             let log = self.t();
-            self.line(format!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
+            self.line_fmt(format_args!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
             self.rt_used("ts_order_add");
-            self.line(format!("call void @ts_order_add(ptr {log}, i32 {}, i32 {})", words * 4, index + 1));
+            self.line_fmt(format_args!("call void @ts_order_add(ptr {log}, i32 {}, i32 {})", words * 4, index + 1));
             // And to the end of the record, where the value keeps one: its
             // order is the record's then, the properties its type does not
             // declare standing among the ones it does.
             if let Some(rest) = self.rest_pointer(obj, *shape) {
                 let (names, size) = self.rest_names(*shape);
                 self.rt_used("ts_rest_note");
-                self.line(format!("call void @ts_rest_note(ptr {rest}, ptr {names}, i32 {size}, i32 {index})"));
+                self.line_fmt(format_args!("call void @ts_rest_note(ptr {rest}, ptr {names}, i32 {size}, i32 {index})"));
             }
-            self.line(format!("br label %{done}"));
+            self.line_fmt(format_args!("br label %{done}"));
             let _ = writeln!(self.body, "{done}:");
         }
     }
@@ -7753,31 +7761,31 @@ impl<'a> Emitter<'a> {
             let at = (4 * w) as usize;
             let word = u32::from_le_bytes([known[at], known[at + 1], known[at + 2], known[at + 3]]);
             let pp = self.t();
-            self.line(format!("{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {}", slot + w));
-            self.line(format!("store i32 {}, ptr {pp}", word as i32));
+            self.line_fmt(format_args!("{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {}", slot + w));
+            self.line_fmt(format_args!("store i32 {}, ptr {pp}", word as i32));
         }
         if rest.is_empty() {
             return;
         }
         let log = self.t();
-        self.line(format!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
+        self.line_fmt(format_args!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
         for step in rest {
             match step {
                 LogStep::Key(k) => {
                     self.rt_used("ts_order_add");
-                    self.line(format!("call void @ts_order_add(ptr {log}, i32 {cap}, i32 {})", k + 1));
+                    self.line_fmt(format_args!("call void @ts_order_add(ptr {log}, i32 {cap}, i32 {})", k + 1));
                 }
                 LogStep::Carried { word, bit, field } => {
                     let (wv, wll) = self.operand(b, &spread[*word as usize].0);
                     let wv = self.coerce(&wv, &wll, "i32");
                     let one = self.t();
-                    self.line(format!("{one} = lshr i32 {wv}, {bit}"));
+                    self.line_fmt(format_args!("{one} = lshr i32 {wv}, {bit}"));
                     let has = self.t();
-                    self.line(format!("{has} = and i32 {one}, 1"));
+                    self.line_fmt(format_args!("{has} = and i32 {one}, 1"));
                     let entry = self.t();
-                    self.line(format!("{entry} = mul i32 {has}, {}", field + 1));
+                    self.line_fmt(format_args!("{entry} = mul i32 {has}, {}", field + 1));
                     self.rt_used("ts_order_add");
-                    self.line(format!("call void @ts_order_add(ptr {log}, i32 {cap}, i32 {entry})"));
+                    self.line_fmt(format_args!("call void @ts_order_add(ptr {log}, i32 {cap}, i32 {entry})"));
                 }
                 LogStep::Log { first, words: n, map } => {
                     let from = self.t();
@@ -7786,8 +7794,8 @@ impl<'a> Emitter<'a> {
                         let (wv, wll) = self.operand(b, &spread[(first + j) as usize].0);
                         let wv = self.coerce(&wv, &wll, "i32");
                         let pp = self.t();
-                        self.line(format!("{pp} = getelementptr inbounds [{n} x i32], ptr {from}, i32 0, i32 {j}"));
-                        self.line(format!("store i32 {wv}, ptr {pp}"));
+                        self.line_fmt(format_args!("{pp} = getelementptr inbounds [{n} x i32], ptr {from}, i32 0, i32 {j}"));
+                        self.line_fmt(format_args!("store i32 {wv}, ptr {pp}"));
                     }
                     let name = match self.order_maps.get(map) {
                         Some(name) => name.clone(),
@@ -7803,7 +7811,7 @@ impl<'a> Emitter<'a> {
                         }
                     };
                     self.rt_used("ts_order_copy");
-                    self.line(format!(
+                    self.line_fmt(format_args!(
                         "call void @ts_order_copy(ptr {log}, i32 {cap}, ptr {from}, i32 {}, ptr {name})",
                         n * 4
                     ));
@@ -7832,17 +7840,17 @@ impl<'a> Emitter<'a> {
             .fold(0u32, |mask, (i, _)| mask | (1u32 << (i % 32)));
         let bits = self.coerce(v, ll, "i32");
         let absent = self.t();
-        self.line(format!("{absent} = xor i32 {bits}, -1"));
+        self.line_fmt(format_args!("{absent} = xor i32 {bits}, -1"));
         let mask = self.t();
-        self.line(format!("{mask} = and i32 {absent}, {}", optional as i32));
+        self.line_fmt(format_args!("{mask} = and i32 {absent}, {}", optional as i32));
         let log = self.t();
-        self.line(format!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
+        self.line_fmt(format_args!("{log} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
         self.rt_used("ts_order_forget");
-        self.line(format!("call void @ts_order_forget(ptr {log}, i32 {}, i32 {}, i32 {mask})", words * 4, 32 * word));
+        self.line_fmt(format_args!("call void @ts_order_forget(ptr {log}, i32 {}, i32 {}, i32 {mask})", words * 4, 32 * word));
         if let Some(rest) = self.rest_pointer(obj, *shape) {
             let (names, size) = self.rest_names(*shape);
             self.rt_used("ts_rest_forget");
-            self.line(format!("call void @ts_rest_forget(ptr {rest}, ptr {names}, i32 {size}, i32 {}, i32 {mask})", 32 * word));
+            self.line_fmt(format_args!("call void @ts_rest_forget(ptr {rest}, ptr {names}, i32 {size}, i32 {}, i32 {mask})", 32 * word));
         }
     }
 
@@ -7890,7 +7898,7 @@ impl<'a> Emitter<'a> {
         if from == to { return value; }
         let op = if from > to { "trunc" } else if signed { "sext" } else { "zext" };
         let out = self.t();
-        self.line(format!("{out} = {op} i{from} {value} to i{to}"));
+        self.line_fmt(format_args!("{out} = {op} i{from} {value} to i{to}"));
         out
     }
 
@@ -7905,9 +7913,9 @@ impl<'a> Emitter<'a> {
                 if let Some(high) = high {
                     let high = self.integer_resize(args[*high].clone(), 64, width, false);
                     let shifted = self.t();
-                    self.line(format!("{shifted} = shl i{width} {high}, 64"));
+                    self.line_fmt(format_args!("{shifted} = shl i{width} {high}, 64"));
                     let out = self.t();
-                    self.line(format!("{out} = or i{width} {low}, {shifted}"));
+                    self.line_fmt(format_args!("{out} = or i{width} {low}, {shifted}"));
                     out
                 } else { low }
             }
@@ -7924,7 +7932,7 @@ impl<'a> Emitter<'a> {
                     _ => unreachable!("non-modular integer operation"),
                 };
                 let out = self.t();
-                self.line(format!("{out} = {op} i{width} {a}, {b}"));
+                self.line_fmt(format_args!("{out} = {op} i{width} {a}, {b}"));
                 if op.starts_with("icmp ") { self.integer_resize(out, 1, width, false) } else { out }
             }
             IntegerOp::UnsignedDivision { remainder, dividend, divisor } => {
@@ -7932,7 +7940,7 @@ impl<'a> Emitter<'a> {
                 let divisor = self.integer_expr(divisor, args);
                 let out = self.t();
                 let op = if *remainder { "urem" } else { "udiv" };
-                self.line(format!("{out} = {op} i{width} {dividend}, {divisor}"));
+                self.line_fmt(format_args!("{out} = {op} i{width} {dividend}, {divisor}"));
                 out
             }
             IntegerOp::WordDivision { signed, remainder, dividend, divisor } => {
@@ -7942,7 +7950,7 @@ impl<'a> Emitter<'a> {
                 let value = self.integer_expr(value, args);
                 let out = self.t();
                 let operation = if *negate { format!("sub i{width} 0, {value}") } else { format!("xor i{width} {value}, -1") };
-                self.line(format!("{out} = {operation}"));
+                self.line_fmt(format_args!("{out} = {operation}"));
                 out
             }
             IntegerOp::Shift { right, value } => {
@@ -7952,7 +7960,7 @@ impl<'a> Emitter<'a> {
                 if count >= u64::from(from) { return "0".into(); }
                 let out = self.t();
                 let op = if *right >= 0 { "lshr" } else { "shl" };
-                self.line(format!("{out} = {op} i{from} {value}, {count}"));
+                self.line_fmt(format_args!("{out} = {op} i{from} {value}, {count}"));
                 self.integer_resize(out, from, width, false)
             }
             IntegerOp::DynamicShift { right, value, count } => {
@@ -7962,31 +7970,31 @@ impl<'a> Emitter<'a> {
                 let count = self.integer_expr(count, args);
                 let count = self.integer_resize(count, source_width, count_width, true);
                 let negative = self.t();
-                self.line(format!("{negative} = icmp slt i{count_width} {count}, 0"));
+                self.line_fmt(format_args!("{negative} = icmp slt i{count_width} {count}, 0"));
                 let negated = self.t();
-                self.line(format!("{negated} = sub i{count_width} 0, {count}"));
+                self.line_fmt(format_args!("{negated} = sub i{count_width} 0, {count}"));
                 let magnitude = self.t();
-                self.line(format!("{magnitude} = select i1 {negative}, i{count_width} {negated}, i{count_width} {count}"));
+                self.line_fmt(format_args!("{magnitude} = select i1 {negative}, i{count_width} {negated}, i{count_width} {count}"));
                 let in_range = self.t();
-                self.line(format!("{in_range} = icmp ult i{count_width} {magnitude}, {width}"));
+                self.line_fmt(format_args!("{in_range} = icmp ult i{count_width} {magnitude}, {width}"));
                 let clamped = self.t();
-                self.line(format!("{clamped} = select i1 {in_range}, i{count_width} {magnitude}, i{count_width} {}", width - 1));
+                self.line_fmt(format_args!("{clamped} = select i1 {in_range}, i{count_width} {magnitude}, i{count_width} {}", width - 1));
                 let clamped = self.integer_resize(clamped, count_width, width, false);
                 let left = self.t();
-                self.line(format!("{left} = shl i{width} {value}, {clamped}"));
+                self.line_fmt(format_args!("{left} = shl i{width} {value}, {clamped}"));
                 let left_result = self.t();
-                self.line(format!("{left_result} = select i1 {in_range}, i{width} {left}, i{width} 0"));
+                self.line_fmt(format_args!("{left_result} = select i1 {in_range}, i{width} {left}, i{width} 0"));
                 let right_result = self.t();
-                self.line(format!("{right_result} = ashr i{width} {value}, {clamped}"));
+                self.line_fmt(format_args!("{right_result} = ashr i{width} {value}, {clamped}"));
                 let (negative_result, positive_result) = if *right { (left_result, right_result) } else { (right_result, left_result) };
                 let out = self.t();
-                self.line(format!("{out} = select i1 {negative}, i{width} {negative_result}, i{width} {positive_result}"));
+                self.line_fmt(format_args!("{out} = select i1 {negative}, i{width} {negative_result}, i{width} {positive_result}"));
                 out
             }
             IntegerOp::ArithmeticShift { right, value } => {
                 let value = self.integer_expr(value, args);
                 let out = self.t();
-                self.line(format!("{out} = ashr i{width} {value}, {right}"));
+                self.line_fmt(format_args!("{out} = ashr i{width} {value}, {right}"));
                 out
             }
             IntegerOp::Truncate(value) => {
@@ -8046,7 +8054,7 @@ impl<'a> Emitter<'a> {
             }
             RValue::NapiExports(a) => {
                 let v = self.t();
-                self.line(format!("{v} = load ptr, ptr @ts.napi.{a}.exports"));
+                self.line_fmt(format_args!("{v} = load ptr, ptr @ts.napi.{a}.exports"));
                 (v, "ptr".to_string())
             }
             RValue::NapiNew(x) => {
@@ -8090,40 +8098,40 @@ impl<'a> Emitter<'a> {
             RValue::UnionIndex(value) => {
                 let (obj, _) = self.operand(b, value);
                 let hdr = self.t();
-                self.line(format!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                self.line_fmt(format_args!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
                 let kind = self.t();
-                self.line(format!("{kind} = load i32, ptr {hdr}"));
+                self.line_fmt(format_args!("{kind} = load i32, ptr {hdr}"));
                 let shifted = self.t();
-                self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+                self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
                 // The top four bits of the word are the collector's, so the
                 // layout number is masked out of it rather than shifted out.
                 let idx = self.t();
-                self.line(format!("{idx} = and i32 {shifted}, 524287"));
+                self.line_fmt(format_args!("{idx} = and i32 {shifted}, 524287"));
                 let wide = self.t();
-                self.line(format!("{wide} = zext i32 {idx} to i64"));
+                self.line_fmt(format_args!("{wide} = zext i32 {idx} to i64"));
                 (wide, "i64".into())
             }
             RValue::UnionTag { value, union } => {
                 let (obj, _) = self.operand(b, value);
                 let sym = self.union_tag_table(*union);
                 let hdr = self.t();
-                self.line(format!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                self.line_fmt(format_args!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
                 let kind = self.t();
-                self.line(format!("{kind} = load i32, ptr {hdr}"));
+                self.line_fmt(format_args!("{kind} = load i32, ptr {hdr}"));
                 let shifted = self.t();
-                self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+                self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
                 // The top four bits of the word are the collector's, so the
                 // layout number is masked out of it rather than shifted out.
                 let idx = self.t();
-                self.line(format!("{idx} = and i32 {shifted}, 524287"));
+                self.line_fmt(format_args!("{idx} = and i32 {shifted}, 524287"));
                 let wide = self.t();
-                self.line(format!("{wide} = zext i32 {idx} to i64"));
+                self.line_fmt(format_args!("{wide} = zext i32 {idx} to i64"));
                 let slot = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{slot} = getelementptr inbounds ptr, ptr {sym}, i64 {wide}"
                 ));
                 let out = self.t();
-                self.line(format!("{out} = load ptr, ptr {slot}"));
+                self.line_fmt(format_args!("{out} = load ptr, ptr {slot}"));
                 (out, "ptr".into())
             }
             RValue::IsExactClass { value, base, class } => {
@@ -8133,13 +8141,13 @@ impl<'a> Emitter<'a> {
                 let (obj, _) = self.operand(b, value);
                 let tag = self.tbaa(&format!("ts.vtable.{base}"));
                 let vp = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{vp} = getelementptr inbounds %C.{base}, ptr {obj}, i32 0, i32 0"
                 ));
                 let vt = self.t();
-                self.line(format!("{vt} = load ptr, ptr {vp}{tag}"));
+                self.line_fmt(format_args!("{vt} = load ptr, ptr {vp}{tag}"));
                 let eq = self.t();
-                self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{class}"));
+                self.line_fmt(format_args!("{eq} = icmp eq ptr {vt}, @vt.{class}"));
                 (eq, "i1".into())
             }
             RValue::IsInstance { value, base, class } => {
@@ -8153,17 +8161,17 @@ impl<'a> Emitter<'a> {
                     && let Some((lo, hi)) = self.a.class_id_range(class)
                 {
                     let hdr = self.t();
-                    self.line(format!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                    self.line_fmt(format_args!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
                     let kind = self.t();
-                    self.line(format!("{kind} = load i32, ptr {hdr}"));
+                    self.line_fmt(format_args!("{kind} = load i32, ptr {hdr}"));
                     let shifted = self.t();
-                    self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+                    self.line_fmt(format_args!("{shifted} = lshr i32 {kind}, 8"));
                     let id = self.t();
-                    self.line(format!("{id} = and i32 {shifted}, 524287"));
+                    self.line_fmt(format_args!("{id} = and i32 {shifted}, 524287"));
                     let delta = self.t();
-                    self.line(format!("{delta} = sub i32 {id}, {lo}"));
+                    self.line_fmt(format_args!("{delta} = sub i32 {id}, {lo}"));
                     let ok = self.t();
-                    self.line(format!("{ok} = icmp ule i32 {delta}, {}", hi - lo));
+                    self.line_fmt(format_args!("{ok} = icmp ule i32 {delta}, {}", hi - lo));
                     return (ok, "i1".into());
                 }
                 let tag = self.tbaa(&format!("ts.vtable.{base}"));
@@ -8173,41 +8181,41 @@ impl<'a> Emitter<'a> {
                     // vtable, and is an instance of no program class: a null
                     // block reads as a vtable that matches none of them.
                     let at = self.t();
-                    self.line(format!("{at} = getelementptr inbounds i8, ptr {obj}, i64 8"));
+                    self.line_fmt(format_args!("{at} = getelementptr inbounds i8, ptr {obj}, i64 8"));
                     let ext = self.tbaa("ts.native.ext");
                     let block = self.t();
-                    self.line(format!("{block} = load ptr, ptr {at}{ext}"));
+                    self.line_fmt(format_args!("{block} = load ptr, ptr {at}{ext}"));
                     let has = self.t();
-                    self.line(format!("{has} = icmp ne ptr {block}, null"));
+                    self.line_fmt(format_args!("{has} = icmp ne ptr {block}, null"));
                     let n = self.tmp;
                     let (read, none, join) = (format!("ni{n}"), format!("nn{n}"), format!("nj{n}"));
-                    self.line(format!("br i1 {has}, label %{read}, label %{none}"));
+                    self.line_fmt(format_args!("br i1 {has}, label %{read}, label %{none}"));
                     let _ = writeln!(self.body, "{none}:");
-                    self.line(format!("br label %{join}"));
+                    self.line_fmt(format_args!("br label %{join}"));
                     let _ = writeln!(self.body, "{read}:");
                     let loaded = self.t();
-                    self.line(format!("{loaded} = load ptr, ptr {block}{tag}"));
-                    self.line(format!("br label %{join}"));
+                    self.line_fmt(format_args!("{loaded} = load ptr, ptr {block}{tag}"));
+                    self.line_fmt(format_args!("br label %{join}"));
                     let _ = writeln!(self.body, "{join}:");
-                    self.line(format!("{vt} = phi ptr [ null, %{none} ], [ {loaded}, %{read} ]"));
+                    self.line_fmt(format_args!("{vt} = phi ptr [ null, %{none} ], [ {loaded}, %{read} ]"));
                 } else {
                     let vp = self.t();
-                    self.line(format!(
+                    self.line_fmt(format_args!(
                         "{vp} = getelementptr inbounds %C.{base}, ptr {obj}, i32 0, i32 0"
                     ));
-                    self.line(format!("{vt} = load ptr, ptr {vp}{tag}"));
+                    self.line_fmt(format_args!("{vt} = load ptr, ptr {vp}{tag}"));
                 }
                 // Every class that answers yes is known here, so this is an
                 // identity test against their vtables rather than a walk.
                 let mut acc: Option<String> = None;
                 for c in desc {
                     let eq = self.t();
-                    self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{c}"));
+                    self.line_fmt(format_args!("{eq} = icmp eq ptr {vt}, @vt.{c}"));
                     acc = Some(match acc {
                         None => eq,
                         Some(prev) => {
                             let o = self.t();
-                            self.line(format!("{o} = or i1 {prev}, {eq}"));
+                            self.line_fmt(format_args!("{o} = or i1 {prev}, {eq}"));
                             o
                         }
                     });
@@ -8217,12 +8225,12 @@ impl<'a> Emitter<'a> {
             RValue::Len(o) => {
                 let (v, _) = self.operand(b, o);
                 let p = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{p} = getelementptr inbounds %TsArray, ptr {v}, i32 0, i32 2"
                 ));
                 let tag = self.tbaa("ts.array.header");
                 let t = self.t();
-                self.line(format!("{t} = load i64, ptr {p}{tag}, !range !{MD_RANGE}"));
+                self.line_fmt(format_args!("{t} = load i64, ptr {p}{tag}, !range !{MD_RANGE}"));
                 (t, "i64".into())
             }
             RValue::Cast { op, val } => {
@@ -8230,11 +8238,11 @@ impl<'a> Emitter<'a> {
                 let t = self.t();
                 match op {
                     CastOp::IntToF64 => {
-                        self.line(format!("{t} = sitofp i64 {v} to double"));
+                        self.line_fmt(format_args!("{t} = sitofp i64 {v} to double"));
                         (t, "double".into())
                     }
                     CastOp::F64ToInt => {
-                        self.line(format!("{t} = fptosi double {v} to i64"));
+                        self.line_fmt(format_args!("{t} = fptosi double {v} to i64"));
                         (t, "i64".into())
                     }
                 }
@@ -8245,20 +8253,20 @@ impl<'a> Emitter<'a> {
                 match op {
                     UnOp::Neg if ll == "double" => {
                         let ff = self.ffast();
-                        self.line(format!("{t} = fneg {ff}double {v}"))
+                        self.line_fmt(format_args!("{t} = fneg {ff}double {v}"))
                     }
-                    UnOp::Neg => self.line(format!("{t} = sub nsw i64 0, {v}")),
-                    UnOp::Not => self.line(format!("{t} = xor i1 {v}, true")),
-                    UnOp::BitNot => self.line(format!("{t} = xor i64 {v}, -1")),
+                    UnOp::Neg => self.line_fmt(format_args!("{t} = sub nsw i64 0, {v}")),
+                    UnOp::Not => self.line_fmt(format_args!("{t} = xor i1 {v}, true")),
+                    UnOp::BitNot => self.line_fmt(format_args!("{t} = xor i64 {v}, -1")),
                     UnOp::Trunc32 => {
                         let n = self.t();
-                        self.line(format!("{n} = trunc i64 {v} to i32"));
-                        self.line(format!("{t} = sext i32 {n} to i64"));
+                        self.line_fmt(format_args!("{n} = trunc i64 {v} to i32"));
+                        self.line_fmt(format_args!("{t} = sext i32 {n} to i64"));
                     }
                     UnOp::ToUint32 => {
                         let n = self.t();
-                        self.line(format!("{n} = trunc i64 {v} to i32"));
-                        self.line(format!("{t} = zext i32 {n} to i64"));
+                        self.line_fmt(format_args!("{n} = trunc i64 {v} to i32"));
+                        self.line_fmt(format_args!("{t} = zext i32 {n} to i64"));
                     }
                 }
                 let out = if matches!(op, UnOp::Not) { "i1".into() } else { ll };
@@ -8282,12 +8290,12 @@ impl<'a> Emitter<'a> {
                 };
                 self.rt_used(blank);
                 let value = self.t();
-                self.line(format!("{value} = call ptr @{blank}()"));
+                self.line_fmt(format_args!("{value} = call ptr @{blank}()"));
                 // The block is what `new` of the class makes, vtable and all,
                 // and the value takes the reference that made it.
                 let (block, _) = self.new_object(b, class, &[], false, false);
                 self.rt_used("ts_native_attach");
-                self.line(format!("call void @ts_native_attach(ptr {value}, ptr {block})"));
+                self.line_fmt(format_args!("call void @ts_native_attach(ptr {value}, ptr {block})"));
                 (value, "ptr".into())
             }
             RValue::Closure { func, env, env_shape, kind, function_kind } => {
@@ -8305,9 +8313,9 @@ impl<'a> Emitter<'a> {
                     }
                     self.intrinsics.insert("declare ptr @llvm.threadlocal.address.p0(ptr)".into());
                     let at = self.t();
-                    self.line(format!("{at} = call ptr @llvm.threadlocal.address.p0(ptr @{sym}.value)"));
+                    self.line_fmt(format_args!("{at} = call ptr @llvm.threadlocal.address.p0(ptr @{sym}.value)"));
                     let value = self.t();
-                    self.line(format!("{value} = getelementptr inbounds {{ i32, i32, %TsClosure }}, ptr {at}, i32 0, i32 2"));
+                    self.line_fmt(format_args!("{value} = getelementptr inbounds {{ i32, i32, %TsClosure }}, ptr {at}, i32 0, i32 2"));
                     return (value, "ptr".into());
                 }
                 let region = self.into_region.take();
@@ -8317,36 +8325,36 @@ impl<'a> Emitter<'a> {
                     None => {
                         self.rt_used("ts_alloc");
                         let envp = self.t();
-                        self.line(format!("{envp} = call ptr @ts_alloc(i64 {n})"));
+                        self.line_fmt(format_args!("{envp} = call ptr @ts_alloc(i64 {n})"));
                         envp
                     }
                 };
                 if let Some(k) = self.kind_word(&FieldOwner::Env(*env_shape)) {
                     let kp = self.t();
-                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {envp}, i64 -4"));
-                    self.line(format!("store i32 {k}, ptr {kp}"));
+                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {envp}, i64 -4"));
+                    self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
                 }
                 for (i, e) in env.iter().enumerate() {
                     let (v, ll) = self.operand(b, e);
                     let want = self.field_ll(&FieldOwner::Env(*env_shape), i as u32);
                     let v = self.coerce(&v, &ll, &want);
                     let p = self.t();
-                    self.line(format!(
+                    self.line_fmt(format_args!(
                         "{p} = getelementptr inbounds %Env.{env_shape}, ptr {envp}, i32 0, i32 {i}"
                     ));
-                    self.line(format!("store {want} {v}, ptr {p}"));
+                    self.line_fmt(format_args!("store {want} {v}, ptr {p}"));
                 }
                 let clo_size = self.layout_size(&FieldOwner::Closure);
                 let clo = match &region {
                     Some(r) => {
                         self.rt_used("ts_region_alloc");
                         let clo = self.t();
-                        self.line(format!("{clo} = call ptr @ts_region_alloc(ptr {r}, i64 {clo_size})"));
+                        self.line_fmt(format_args!("{clo} = call ptr @ts_region_alloc(ptr {r}, i64 {clo_size})"));
                         clo
                     }
                     None => {
                         let clo = self.t();
-                        self.line(format!("{clo} = call ptr @ts_alloc(i64 {clo_size})"));
+                        self.line_fmt(format_args!("{clo} = call ptr @ts_alloc(i64 {clo_size})"));
                         clo
                     }
                 };
@@ -8356,22 +8364,22 @@ impl<'a> Emitter<'a> {
                 // what makes it the case the release above has to ask about.
                 if let Some(k) = self.closure_kind_word(func) {
                     let kp = self.t();
-                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {clo}, i64 -4"));
-                    self.line(format!("store i32 {k}, ptr {kp}"));
+                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {clo}, i64 -4"));
+                    self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
                 }
                 let sym = func.trim_start_matches('@');
-                self.line(format!("store ptr @{sym}, ptr {clo}"));
+                self.line_fmt(format_args!("store ptr @{sym}, ptr {clo}"));
                 let pe = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{pe} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 1"
                 ));
-                self.line(format!("store ptr {envp}, ptr {pe}"));
+                self.line_fmt(format_args!("store ptr {envp}, ptr {pe}"));
                 // The function type says nothing about what was captured, so
                 // the closure carries its environment's release rather than
                 // the release being chosen from the type.
                 let ed = self.layout_drop(&FieldOwner::Env(*env_shape));
                 let pd = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{pd} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 2"
                 ));
                 if *kind == ClosureKind::Founder {
@@ -8381,39 +8389,39 @@ impl<'a> Emitter<'a> {
                     // runtime's, which is how the runtime knows one and
                     // takes it out of its slot before it goes.
                     self.rt_used("ts_family_env_drop");
-                    self.line(format!("store ptr @{ed}, ptr {envp}"));
+                    self.line_fmt(format_args!("store ptr @{ed}, ptr {envp}"));
                     let slot = self.t();
-                    self.line(format!(
+                    self.line_fmt(format_args!(
                         "{slot} = getelementptr inbounds ptr, ptr {envp}, i64 {}",
                         crate::mir::FAMILY_HEAD
                     ));
-                    self.line(format!("store ptr {clo}, ptr {slot}"));
-                    self.line(format!("store ptr @ts_family_env_drop, ptr {pd}"));
+                    self.line_fmt(format_args!("store ptr {clo}, ptr {slot}"));
+                    self.line_fmt(format_args!("store ptr @ts_family_env_drop, ptr {pd}"));
                 } else {
-                    self.line(format!("store ptr @{ed}, ptr {pd}"));
+                    self.line_fmt(format_args!("store ptr @{ed}, ptr {pd}"));
                 }
                 let identity = if *kind == ClosureKind::Adapter {
                     let original = env.first().expect("an adapter captures its original closure");
                     let (original, _) = self.operand(b, original);
                     self.rt_used("ts_closure_identity");
                     let canonical = self.t();
-                    self.line(format!("{canonical} = call ptr @ts_closure_identity(ptr {original})"));
+                    self.line_fmt(format_args!("{canonical} = call ptr @ts_closure_identity(ptr {original})"));
                     canonical
                 } else {
                     "null".to_string()
                 };
                 let pi = self.t();
-                self.line(format!("{pi} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 3"));
-                self.line(format!("store ptr {identity}, ptr {pi}"));
+                self.line_fmt(format_args!("{pi} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 3"));
+                self.line_fmt(format_args!("store ptr {identity}, ptr {pi}"));
                 let properties = self.t();
-                self.line(format!("{properties} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 4"));
-                self.line(format!("store ptr null, ptr {properties}"));
+                self.line_fmt(format_args!("{properties} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 4"));
+                self.line_fmt(format_args!("store ptr null, ptr {properties}"));
                 let prototype_at = self.t();
-                self.line(format!("{prototype_at} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 5"));
-                self.line(format!("store i64 {prototype}, ptr {prototype_at}"));
+                self.line_fmt(format_args!("{prototype_at} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 5"));
+                self.line_fmt(format_args!("store i64 {prototype}, ptr {prototype_at}"));
                 if *kind == ClosureKind::Class {
                     assert!(!env.is_empty(), "a class environment reserves its self slot");
-                    self.line(format!("store ptr {clo}, ptr {envp}"));
+                    self.line_fmt(format_args!("store ptr {clo}, ptr {envp}"));
                 }
                 (clo, "ptr".into())
             }
@@ -8426,9 +8434,9 @@ impl<'a> Emitter<'a> {
                 let (held, _) = self.operand(b, of);
                 let envp = if *through {
                     let at = self.t();
-                    self.line(format!("{at} = getelementptr inbounds %TsClosure, ptr {held}, i32 0, i32 1"));
+                    self.line_fmt(format_args!("{at} = getelementptr inbounds %TsClosure, ptr {held}, i32 0, i32 1"));
                     let envp = self.t();
-                    self.line(format!("{envp} = load ptr, ptr {at}"));
+                    self.line_fmt(format_args!("{envp} = load ptr, ptr {at}"));
                     envp
                 } else {
                     held
@@ -8440,7 +8448,7 @@ impl<'a> Emitter<'a> {
                 let sym = func.trim_start_matches('@');
                 self.rt_used("ts_closure_member");
                 let clo = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{clo} = call ptr @ts_closure_member(ptr {envp}, i32 {slot}, ptr @{sym}, i64 {prototype}, i32 {kind})"
                 ));
                 (clo, "ptr".into())
@@ -8453,31 +8461,31 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_alloc");
                 let w = self.t();
                 let iface_size = self.iface_size();
-                self.line(format!("{w} = call ptr @ts_alloc(i64 {iface_size})"));
-                self.line(format!("store ptr {v}, ptr {w}"));
+                self.line_fmt(format_args!("{w} = call ptr @ts_alloc(i64 {iface_size})"));
+                self.line_fmt(format_args!("store ptr {v}, ptr {w}"));
                 let tp = self.t();
-                self.line(format!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
-                self.line(format!("store ptr @{vtable}, ptr {tp}"));
+                self.line_fmt(format_args!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
+                self.line_fmt(format_args!("store ptr @{vtable}, ptr {tp}"));
                 // The header says it is a witness and of which view, for a
                 // method that reads `this` through another view to find
                 // its table from.
                 if let Some(view) = self.witnesses.get(vtable).and_then(|t| t.view) {
                     let kp = self.t();
-                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
-                    self.line(format!("store i32 {}, ptr {kp}", TS_OBJ_IFACE | (view << 8)));
+                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
+                    self.line_fmt(format_args!("store i32 {}, ptr {kp}", TS_OBJ_IFACE | (view << 8)));
                 }
                 (w, "ptr".into())
             }
             RValue::ViewOf { value, view } => {
                 let (v, _) = self.operand(b, value);
                 let w = self.t();
-                self.line(format!("{w} = call ptr @ts.view.{view}(ptr {v})"));
+                self.line_fmt(format_args!("{w} = call ptr @ts.view.{view}(ptr {v})"));
                 (w, "ptr".into())
             }
             RValue::Recast { value, from, to } => {
                 let (v, _) = self.operand(b, value);
                 let w = self.t();
-                self.line(format!("{w} = call ptr @ts.recast.{from}.{to}(ptr {v})"));
+                self.line_fmt(format_args!("{w} = call ptr @ts.recast.{from}.{to}(ptr {v})"));
                 (w, "ptr".into())
             }
             // A witness that is not there carries nothing, so the read is a
@@ -8487,7 +8495,7 @@ impl<'a> Emitter<'a> {
                 let (v, _) = self.operand(b, o);
                 self.rt_used("ts_iface_identity");
                 let t = self.t();
-                self.line(format!("{t} = call ptr @ts_iface_identity(ptr {v})"));
+                self.line_fmt(format_args!("{t} = call ptr @ts_iface_identity(ptr {v})"));
                 (t, "ptr".into())
             }
             // The same walk `Callee::Bound` makes, stopping at the entry
@@ -8502,29 +8510,29 @@ impl<'a> Emitter<'a> {
                     let ty = format!("{{ [8 x i8], %T.{shape} }}");
                     self.frame_allocas.push(format!("{raw} = alloca {ty}, align 16"));
                     self.frame_allocas.push(format!("store [8 x i8] zeroinitializer, ptr {raw}"));
-                    self.line(format!("{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"));
+                    self.line_fmt(format_args!("{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"));
                 } else {
                     let size = self.layout_size(&FieldOwner::Tuple(*shape));
                     self.rt_used("ts_alloc");
-                    self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                    self.line_fmt(format_args!("{obj} = call ptr @ts_alloc(i64 {size})"));
                 }
                 if let Some(k) = self.kind_word(&FieldOwner::Tuple(*shape)) {
                     let kp = self.t();
-                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
-                    self.line(format!("store i32 {k}, ptr {kp}"));
+                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                    self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
                 }
                 for (i, f) in items.iter().enumerate() {
                     let (v, ll) = self.operand(b, f);
                     let p = self.t();
-                    self.line(format!(
+                    self.line_fmt(format_args!(
                         "{p} = getelementptr inbounds %T.{shape}, ptr {obj}, i32 0, i32 {i}"
                     ));
-                    self.line(format!("store {ll} {v}, ptr {p}"));
+                    self.line_fmt(format_args!("store {ll} {v}, ptr {p}"));
                 }
                 let (len, _) = self.operand(b, length);
                 let p = self.t();
-                self.line(format!("{p} = getelementptr inbounds %T.{shape}, ptr {obj}, i32 0, i32 {}", items.len()));
-                self.line(format!("store i64 {len}, ptr {p}"));
+                self.line_fmt(format_args!("{p} = getelementptr inbounds %T.{shape}, ptr {obj}, i32 0, i32 {}", items.len()));
+                self.line_fmt(format_args!("store i64 {len}, ptr {p}"));
                 (obj, "ptr".into())
             }
             RValue::Object { shape, fields, present, spread, on_stack } => {
@@ -8538,28 +8546,28 @@ impl<'a> Emitter<'a> {
                     let ty = format!("{{ [8 x i8], %S.{shape} }}");
                     self.frame_allocas.push(format!("{raw} = alloca {ty}, align 16"));
                     self.frame_allocas.push(format!("store [8 x i8] zeroinitializer, ptr {raw}"));
-                    self.line(format!("{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"));
+                    self.line_fmt(format_args!("{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"));
                 } else if let Some(region) = self.into_region.take() {
                     let made = self.region_alloc(&region, size, &FieldOwner::Shape(*shape));
-                    self.line(format!("{obj} = getelementptr inbounds i8, ptr {made}, i64 0"));
+                    self.line_fmt(format_args!("{obj} = getelementptr inbounds i8, ptr {made}, i64 0"));
                 } else {
                     self.rt_used("ts_alloc");
-                    self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                    self.line_fmt(format_args!("{obj} = call ptr @ts_alloc(i64 {size})"));
                 }
                 if let Some(k) = self.kind_word(&FieldOwner::Shape(*shape)) {
                     let kp = self.t();
-                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
-                    self.line(format!("store i32 {k}, ptr {kp}"));
+                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                    self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
                 }
                 for (i, f) in fields.iter().enumerate() {
                     let (v, ll) = self.operand(b, f);
                     let want = self.field_ll(&FieldOwner::Shape(*shape), i as u32);
                     let v = self.coerce(&v, &ll, &want);
                     let p = self.t();
-                    self.line(format!(
+                    self.line_fmt(format_args!(
                         "{p} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {i}"
                     ));
-                    self.line(format!("store {want} {v}, ptr {p}"));
+                    self.line_fmt(format_args!("store {want} {v}, ptr {p}"));
                 }
                 // The presence words, after the fields. What the literal wrote
                 // outright is a constant; what a spread carried over is the
@@ -8579,28 +8587,28 @@ impl<'a> Emitter<'a> {
                         for (sw, carried) in &sources {
                             for (from, to) in carried.iter().filter(|(_, to)| to / 32 == w) {
                                 let one = self.t();
-                                self.line(format!("{one} = lshr i32 {sw}, {from}"));
+                                self.line_fmt(format_args!("{one} = lshr i32 {sw}, {from}"));
                                 let bit = self.t();
-                                self.line(format!("{bit} = and i32 {one}, 1"));
+                                self.line_fmt(format_args!("{bit} = and i32 {one}, 1"));
                                 let at = self.t();
-                                self.line(format!("{at} = shl i32 {bit}, {}", to % 32));
+                                self.line_fmt(format_args!("{at} = shl i32 {bit}, {}", to % 32));
                                 let acc = self.t();
-                                self.line(format!("{acc} = or i32 {bits}, {at}"));
+                                self.line_fmt(format_args!("{acc} = or i32 {bits}, {at}"));
                                 bits = acc;
                             }
                         }
                         let pp = self.t();
-                        self.line(format!(
+                        self.line_fmt(format_args!(
                             "{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {}",
                             slot + w
                         ));
-                        self.line(format!("store i32 {bits}, ptr {pp}"));
+                        self.line_fmt(format_args!("store i32 {bits}, ptr {pp}"));
                     }
                 }
                 if let Some(slot) = crate::infer::shape_order_slot(self.a, *shape) {
                     let pp = self.t();
-                    self.line(format!("{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
-                    self.line(format!("store i32 {}, ptr {pp}", present.order));
+                    self.line_fmt(format_args!("{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {slot}"));
+                    self.line_fmt(format_args!("store i32 {}, ptr {pp}", present.order));
                 }
                 if crate::infer::shape_log(self.a, *shape).is_some() {
                     let steps = match &present.log {
@@ -8613,8 +8621,8 @@ impl<'a> Emitter<'a> {
                 // block is zeroed and says so already; the frame's is not.
                 if let Some(rest) = crate::infer::shape_rest_slot(self.a, *shape).filter(|_| *on_stack) {
                     let pp = self.t();
-                    self.line(format!("{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {rest}"));
-                    self.line(format!("store ptr null, ptr {pp}"));
+                    self.line_fmt(format_args!("{pp} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {rest}"));
+                    self.line_fmt(format_args!("store ptr null, ptr {pp}"));
                 }
                 (obj, "ptr".into())
             }
@@ -8622,17 +8630,17 @@ impl<'a> Emitter<'a> {
                 let (v, ll) = self.operand(b, o);
                 self.rt_used("ts_alloc");
                 let p = self.t();
-                self.line(format!("{p} = call ptr @ts_alloc(i64 8)"));
+                self.line_fmt(format_args!("{p} = call ptr @ts_alloc(i64 8)"));
                 // A cell the collector walks says so, and which layout it is,
                 // the way any traced block does.
                 if let Some((held, _)) = &want
                     && let Some(k) = self.kind_word(&FieldOwner::Cell(held.clone()))
                 {
                     let kp = self.t();
-                    self.line(format!("{kp} = getelementptr inbounds i8, ptr {p}, i64 -4"));
-                    self.line(format!("store i32 {k}, ptr {kp}"));
+                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {p}, i64 -4"));
+                    self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
                 }
-                self.line(format!("store {ll} {v}, ptr {p}"));
+                self.line_fmt(format_args!("store {ll} {v}, ptr {p}"));
                 (p, "ptr".into())
             }
             RValue::Box(o, ty) => {
@@ -8645,9 +8653,9 @@ impl<'a> Emitter<'a> {
                 // the count before it, as an allocated box keeps them.
                 if ty.is_bool() {
                     let w = self.t();
-                    self.line(format!("{w} = zext i1 {v} to i64"));
+                    self.line_fmt(format_args!("{w} = zext i1 {v} to i64"));
                     let p = self.t();
-                    self.line(format!(
+                    self.line_fmt(format_args!(
                         "{p} = getelementptr inbounds [2 x {{ i32, i32, i64 }}], ptr @ts.bool.box, i64 0, i64 {w}, i32 2"
                     ));
                     return (p, "ptr".into());
@@ -8655,17 +8663,17 @@ impl<'a> Emitter<'a> {
                 let (v, ll) = (self.coerce(&v, &ll, "double"), "double".to_string());
                 self.rt_used("ts_alloc");
                 let p = self.t();
-                self.line(format!("{p} = call ptr @ts_alloc(i64 8)"));
-                self.line(format!("store {ll} {v}, ptr {p}"));
+                self.line_fmt(format_args!("{p} = call ptr @ts_alloc(i64 8)"));
+                self.line_fmt(format_args!("store {ll} {v}, ptr {p}"));
                 (p, "ptr".into())
             }
             RValue::ToBits(o) => {
                 let (v, ll) = self.operand(b, o);
                 let t = self.t();
                 match ll.as_str() {
-                    "double" => self.line(format!("{t} = bitcast double {v} to i64")),
-                    "ptr" => self.line(format!("{t} = ptrtoint ptr {v} to i64")),
-                    "i1" => self.line(format!("{t} = zext i1 {v} to i64")),
+                    "double" => self.line_fmt(format_args!("{t} = bitcast double {v} to i64")),
+                    "ptr" => self.line_fmt(format_args!("{t} = ptrtoint ptr {v} to i64")),
+                    "i1" => self.line_fmt(format_args!("{t} = zext i1 {v} to i64")),
                     _ => return (v, "i64".into()),
                 }
                 (t, "i64".into())
@@ -8675,9 +8683,9 @@ impl<'a> Emitter<'a> {
                 let ll = want.ll_repr(Repr::F64);
                 let t = self.t();
                 match ll {
-                    "double" => self.line(format!("{t} = bitcast i64 {v} to double")),
-                    "ptr" => self.line(format!("{t} = inttoptr i64 {v} to ptr")),
-                    "i1" => self.line(format!("{t} = icmp ne i64 {v}, 0")),
+                    "double" => self.line_fmt(format_args!("{t} = bitcast i64 {v} to double")),
+                    "ptr" => self.line_fmt(format_args!("{t} = inttoptr i64 {v} to ptr")),
+                    "i1" => self.line_fmt(format_args!("{t} = icmp ne i64 {v}, 0")),
                     _ => return (v, "i64".into()),
                 }
                 (t, ll.into())
@@ -8689,13 +8697,13 @@ impl<'a> Emitter<'a> {
                 }
                 if ty.is_bool() {
                     let w = self.t();
-                    self.line(format!("{w} = load i64, ptr {v}"));
+                    self.line_fmt(format_args!("{w} = load i64, ptr {v}"));
                     let t = self.t();
-                    self.line(format!("{t} = trunc i64 {w} to i1"));
+                    self.line_fmt(format_args!("{t} = trunc i64 {w} to i1"));
                     return (t, "i1".into());
                 }
                 let t = self.t();
-                self.line(format!("{t} = load double, ptr {v}"));
+                self.line_fmt(format_args!("{t} = load double, ptr {v}"));
                 (t, "double".into())
             }
             // Eight bytes and a tag. `ts_alloc` writes the header, so the
@@ -8716,11 +8724,11 @@ impl<'a> Emitter<'a> {
                     crate::ty::SumSlot::Null => return (NULL_VALUE.to_string(), "ptr".into()),
                     crate::ty::SumSlot::Bool => {
                         let p = self.t();
-                        self.line(format!(
+                        self.line_fmt(format_args!(
                             "{p} = select i1 {v}, ptr {TRUE_VALUE}, ptr {FALSE_VALUE}"
                         ));
                         let z = self.t();
-                        self.line(format!("{z} = ptrtoint ptr {p} to i64"));
+                        self.line_fmt(format_args!("{z} = ptrtoint ptr {p} to i64"));
                         z
                     }
                     crate::ty::SumSlot::Ptr => {
@@ -8731,13 +8739,13 @@ impl<'a> Emitter<'a> {
                         let v = if value.local().is_some_and(|l| matches!(b.ty_of(l).inner(), Ty::BigInt)) {
                             self.rt_used("ts_bigint_heap");
                             let h = self.t();
-                            self.line(format!("{h} = call ptr @ts_bigint_heap(ptr {v})"));
+                            self.line_fmt(format_args!("{h} = call ptr @ts_bigint_heap(ptr {v})"));
                             h
                         } else {
                             v
                         };
                         let z = self.t();
-                        self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                        self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
                         z
                     }
                     crate::ty::SumSlot::Box => {
@@ -8751,7 +8759,7 @@ impl<'a> Emitter<'a> {
                         let id = desc.as_ref().map_or(-1, |t| self.desc_id(t));
                         let id = if matches!(desc, Some(Ty::Class(c)) if self.a.classes.get(c).is_some_and(|c| c.polymorphic)) {
                             let actual = self.t();
-                            self.line(format!("{actual} = call i64 @tsi_desc_resolve(ptr {v}, i64 {id})"));
+                            self.line_fmt(format_args!("{actual} = call i64 @tsi_desc_resolve(ptr {v}, i64 {id})"));
                             actual
                         } else {
                             id.to_string()
@@ -8767,36 +8775,36 @@ impl<'a> Emitter<'a> {
                             let kp = self.t();
                             self.frame_allocas.push(format!("{kp} = getelementptr inbounds i8, ptr {raw}, i64 4"));
                             self.frame_allocas.push(format!("store i32 {TS_OBJ_DESC}, ptr {kp}"));
-                            self.line(format!("{p} = getelementptr inbounds i8, ptr {raw}, i64 8"));
+                            self.line_fmt(format_args!("{p} = getelementptr inbounds i8, ptr {raw}, i64 8"));
                         } else {
                             self.rt_used("ts_alloc_raw");
-                            self.line(format!(
+                            self.line_fmt(format_args!(
                                 "{p} = call ptr @ts_alloc_raw(i64 16, i32 {TS_OBJ_DESC})"
                             ));
                         }
-                        self.line(format!("store i64 {id}, ptr {p}"));
+                        self.line_fmt(format_args!("store i64 {id}, ptr {p}"));
                         let slot = self.t();
-                        self.line(format!(
+                        self.line_fmt(format_args!(
                             "{slot} = getelementptr inbounds i8, ptr {p}, i64 8"
                         ));
-                        self.line(format!("store ptr {v}, ptr {slot}"));
+                        self.line_fmt(format_args!("store ptr {v}, ptr {slot}"));
                         let z = self.t();
-                        self.line(format!("{z} = ptrtoint ptr {p} to i64"));
+                        self.line_fmt(format_args!("{z} = ptrtoint ptr {p} to i64"));
                         z
                     }
                 };
                 let tagged = self.t();
-                self.line(format!("{tagged} = or i64 {word}, {t}"));
+                self.line_fmt(format_args!("{tagged} = or i64 {word}, {t}"));
                 let out = self.t();
-                self.line(format!("{out} = inttoptr i64 {tagged} to ptr"));
+                self.line_fmt(format_args!("{out} = inttoptr i64 {tagged} to ptr"));
                 (out, "ptr".into())
             }
             RValue::SumTag(o) => {
                 let (v, _) = self.operand(b, o);
                 let z = self.t();
-                self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
                 let t = self.t();
-                self.line(format!("{t} = and i64 {z}, 7"));
+                self.line_fmt(format_args!("{t} = and i64 {z}, 7"));
                 (t, "i64".into())
             }
             RValue::SumGet { value, ty, slot } => {
@@ -8806,11 +8814,11 @@ impl<'a> Emitter<'a> {
                     crate::ty::SumSlot::Null => (NULL_VALUE.to_string(), "ptr".into()),
                     crate::ty::SumSlot::Bool => {
                         let z = self.t();
-                        self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                        self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
                         let m = self.t();
-                        self.line(format!("{m} = and i64 {z}, -8"));
+                        self.line_fmt(format_args!("{m} = and i64 {z}, -8"));
                         let t = self.t();
-                        self.line(format!(
+                        self.line_fmt(format_args!(
                             "{t} = icmp eq i64 {m}, ptrtoint (ptr {TRUE_VALUE} to i64)"
                         ));
                         (t, "i1".into())
@@ -8821,7 +8829,7 @@ impl<'a> Emitter<'a> {
                     }
                     crate::ty::SumSlot::Box => {
                         let z = self.t();
-                        self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                        self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
                         let t = self.num_of_word(&z);
                         (t, "double".into())
                     }
@@ -8830,11 +8838,11 @@ impl<'a> Emitter<'a> {
                     crate::ty::SumSlot::Desc => {
                         let bare = self.untag(&v);
                         let slot = self.t();
-                        self.line(format!(
+                        self.line_fmt(format_args!(
                             "{slot} = getelementptr inbounds i8, ptr {bare}, i64 8"
                         ));
                         let t = self.t();
-                        self.line(format!("{t} = load ptr, ptr {slot}"));
+                        self.line_fmt(format_args!("{t} = load ptr, ptr {slot}"));
                         (t, "ptr".into())
                     }
                 }
@@ -8844,20 +8852,20 @@ impl<'a> Emitter<'a> {
                 self.desc_tests.insert((ask.clone(), *tag));
                 let sym = desc_is_symbol(ask, *tag);
                 let t = self.t();
-                self.line(format!("{t} = call i1 @{sym}(ptr {v})"));
+                self.line_fmt(format_args!("{t} = call i1 @{sym}(ptr {v})"));
                 (t, "i1".into())
             }
             RValue::DescId(value) => {
                 let (v, _) = self.operand(b, value);
                 let bare = self.untag(&v);
                 let t = self.t();
-                self.line(format!("{t} = load i64, ptr {bare}"));
+                self.line_fmt(format_args!("{t} = load i64, ptr {bare}"));
                 (t, "i64".into())
             }
             RValue::DescWord(value) => {
                 let (v, _) = self.operand(b, value);
                 let t = self.t();
-                self.line(format!("{t} = call ptr @ts.desc.word(ptr {v})"));
+                self.line_fmt(format_args!("{t} = call ptr @ts.desc.word(ptr {v})"));
                 (t, "ptr".into())
             }
             // The same value under another sum's tags. Only the number naming
@@ -8865,23 +8873,23 @@ impl<'a> Emitter<'a> {
             RValue::SumRetag { value, arms } => {
                 let (v, _) = self.operand(b, value);
                 let z = self.t();
-                self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+                self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
                 let bare = self.t();
-                self.line(format!("{bare} = and i64 {z}, -8"));
+                self.line_fmt(format_args!("{bare} = and i64 {z}, -8"));
                 let cur = self.t();
-                self.line(format!("{cur} = and i64 {z}, 7"));
+                self.line_fmt(format_args!("{cur} = and i64 {z}, 7"));
                 let mut acc = cur.clone();
                 for (from, to) in arms {
                     let is = self.t();
-                    self.line(format!("{is} = icmp eq i64 {cur}, {from}"));
+                    self.line_fmt(format_args!("{is} = icmp eq i64 {cur}, {from}"));
                     let next = self.t();
-                    self.line(format!("{next} = select i1 {is}, i64 {to}, i64 {acc}"));
+                    self.line_fmt(format_args!("{next} = select i1 {is}, i64 {to}, i64 {acc}"));
                     acc = next;
                 }
                 let joined = self.t();
-                self.line(format!("{joined} = or i64 {bare}, {acc}"));
+                self.line_fmt(format_args!("{joined} = or i64 {bare}, {acc}"));
                 let out = self.t();
-                self.line(format!("{out} = inttoptr i64 {joined} to ptr"));
+                self.line_fmt(format_args!("{out} = inttoptr i64 {joined} to ptr"));
                 (out, "ptr".into())
             }
         }
@@ -8890,11 +8898,11 @@ impl<'a> Emitter<'a> {
     /// A tagged sum with its tag taken off, as the pointer it holds.
     fn untag(&mut self, v: &str) -> String {
         let z = self.t();
-        self.line(format!("{z} = ptrtoint ptr {v} to i64"));
+        self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
         let m = self.t();
-        self.line(format!("{m} = and i64 {z}, -8"));
+        self.line_fmt(format_args!("{m} = and i64 {z}, -8"));
         let p = self.t();
-        self.line(format!("{p} = inttoptr i64 {m} to ptr"));
+        self.line_fmt(format_args!("{p} = inttoptr i64 {m} to ptr"));
         p
     }
 
@@ -8922,50 +8930,50 @@ impl<'a> Emitter<'a> {
         self.intrinsics.insert("declare i64 @llvm.fptosi.sat.i64.f64(double)".into());
         let k = self.label_id();
         let i = self.t();
-        self.line(format!("{i} = call i64 @llvm.fptosi.sat.i64.f64(double {v})"));
+        self.line_fmt(format_args!("{i} = call i64 @llvm.fptosi.sat.i64.f64(double {v})"));
         let back = self.t();
-        self.line(format!("{back} = sitofp i64 {i} to double"));
+        self.line_fmt(format_args!("{back} = sitofp i64 {i} to double"));
         let exact = self.t();
-        self.line(format!("{exact} = fcmp oeq double {back}, {v}"));
+        self.line_fmt(format_args!("{exact} = fcmp oeq double {back}, {v}"));
         let lo = self.t();
-        self.line(format!("{lo} = icmp sgt i64 {i}, -4503599627370496"));
+        self.line_fmt(format_args!("{lo} = icmp sgt i64 {i}, -4503599627370496"));
         let hi = self.t();
-        self.line(format!("{hi} = icmp slt i64 {i}, 4503599627370496"));
+        self.line_fmt(format_args!("{hi} = icmp slt i64 {i}, 4503599627370496"));
         let bits = self.t();
-        self.line(format!("{bits} = bitcast double {v} to i64"));
+        self.line_fmt(format_args!("{bits} = bitcast double {v} to i64"));
         let signed_zero = self.t();
-        self.line(format!("{signed_zero} = icmp ne i64 {bits}, -9223372036854775808"));
+        self.line_fmt(format_args!("{signed_zero} = icmp ne i64 {bits}, -9223372036854775808"));
         let a = self.t();
-        self.line(format!("{a} = and i1 {exact}, {lo}"));
+        self.line_fmt(format_args!("{a} = and i1 {exact}, {lo}"));
         let b = self.t();
-        self.line(format!("{b} = and i1 {a}, {hi}"));
+        self.line_fmt(format_args!("{b} = and i1 {a}, {hi}"));
         let ok = self.t();
-        self.line(format!("{ok} = and i1 {b}, {signed_zero}"));
-        self.line(format!("br i1 {ok}, label %nw{k}i, label %nw{k}c"));
+        self.line_fmt(format_args!("{ok} = and i1 {b}, {signed_zero}"));
+        self.line_fmt(format_args!("br i1 {ok}, label %nw{k}i, label %nw{k}c"));
         let _ = writeln!(self.body, "nw{k}i:");
         let sh = self.t();
-        self.line(format!("{sh} = shl i64 {i}, 3"));
+        self.line_fmt(format_args!("{sh} = shl i64 {i}, 3"));
         let held = self.t();
-        self.line(format!("{held} = and i64 {sh}, 9223372036854775800"));
+        self.line_fmt(format_args!("{held} = and i64 {sh}, 9223372036854775800"));
         let word = self.t();
-        self.line(format!("{word} = or i64 {held}, -9223372036854775808"));
-        self.line(format!("br label %nw{k}j"));
+        self.line_fmt(format_args!("{word} = or i64 {held}, -9223372036854775808"));
+        self.line_fmt(format_args!("br label %nw{k}j"));
         let _ = writeln!(self.body, "nw{k}c:");
         let cell = self.num_cell(v);
-        self.line(format!("br label %nw{k}j"));
+        self.line_fmt(format_args!("br label %nw{k}j"));
         let _ = writeln!(self.body, "nw{k}j:");
         let out = self.t();
-        self.line(format!("{out} = phi i64 [ {word}, %nw{k}i ], [ {cell}, %nw{k}c ]"));
+        self.line_fmt(format_args!("{out} = phi i64 [ {word}, %nw{k}i ], [ {cell}, %nw{k}c ]"));
         out
     }
 
     fn num_cell(&mut self, v: &str) -> String {
         self.rt_used("ts_alloc_raw");
         let p = self.t();
-        self.line(format!("{p} = call ptr @ts_alloc_raw(i64 8, i32 {TS_OBJ_PLAIN})"));
-        self.line(format!("store double {v}, ptr {p}"));
+        self.line_fmt(format_args!("{p} = call ptr @ts_alloc_raw(i64 8, i32 {TS_OBJ_PLAIN})"));
+        self.line_fmt(format_args!("store double {v}, ptr {p}"));
         let z = self.t();
-        self.line(format!("{z} = ptrtoint ptr {p} to i64"));
+        self.line_fmt(format_args!("{z} = ptrtoint ptr {p} to i64"));
         z
     }
 
@@ -8973,36 +8981,36 @@ impl<'a> Emitter<'a> {
     fn num_of_word(&mut self, z: &str) -> String {
         if !self.num_inline() {
             let m = self.t();
-            self.line(format!("{m} = and i64 {z}, -8"));
+            self.line_fmt(format_args!("{m} = and i64 {z}, -8"));
             let p = self.t();
-            self.line(format!("{p} = inttoptr i64 {m} to ptr"));
+            self.line_fmt(format_args!("{p} = inttoptr i64 {m} to ptr"));
             let d = self.t();
-            self.line(format!("{d} = load double, ptr {p}"));
+            self.line_fmt(format_args!("{d} = load double, ptr {p}"));
             return d;
         }
         let k = self.label_id();
         let inline = self.t();
-        self.line(format!("{inline} = icmp slt i64 {z}, 0"));
-        self.line(format!("br i1 {inline}, label %nr{k}i, label %nr{k}c"));
+        self.line_fmt(format_args!("{inline} = icmp slt i64 {z}, 0"));
+        self.line_fmt(format_args!("br i1 {inline}, label %nr{k}i, label %nr{k}c"));
         let _ = writeln!(self.body, "nr{k}i:");
         let up = self.t();
-        self.line(format!("{up} = shl i64 {z}, 1"));
+        self.line_fmt(format_args!("{up} = shl i64 {z}, 1"));
         let down = self.t();
-        self.line(format!("{down} = ashr i64 {up}, 4"));
+        self.line_fmt(format_args!("{down} = ashr i64 {up}, 4"));
         let held = self.t();
-        self.line(format!("{held} = sitofp i64 {down} to double"));
-        self.line(format!("br label %nr{k}j"));
+        self.line_fmt(format_args!("{held} = sitofp i64 {down} to double"));
+        self.line_fmt(format_args!("br label %nr{k}j"));
         let _ = writeln!(self.body, "nr{k}c:");
         let m = self.t();
-        self.line(format!("{m} = and i64 {z}, -8"));
+        self.line_fmt(format_args!("{m} = and i64 {z}, -8"));
         let p = self.t();
-        self.line(format!("{p} = inttoptr i64 {m} to ptr"));
+        self.line_fmt(format_args!("{p} = inttoptr i64 {m} to ptr"));
         let celled = self.t();
-        self.line(format!("{celled} = load double, ptr {p}"));
-        self.line(format!("br label %nr{k}j"));
+        self.line_fmt(format_args!("{celled} = load double, ptr {p}"));
+        self.line_fmt(format_args!("br label %nr{k}j"));
         let _ = writeln!(self.body, "nr{k}j:");
         let out = self.t();
-        self.line(format!("{out} = phi double [ {held}, %nr{k}i ], [ {celled}, %nr{k}c ]"));
+        self.line_fmt(format_args!("{out} = phi double [ {held}, %nr{k}i ], [ {celled}, %nr{k}c ]"));
         out
     }
 
@@ -9028,9 +9036,9 @@ impl<'a> Emitter<'a> {
                 }
                 let ll = b.locals[*l as usize].ty.ll_repr(b.repr_of(*l));
                 let cell = self.t();
-                self.line(format!("{cell} = load ptr, ptr {}", slot(*l)));
+                self.line_fmt(format_args!("{cell} = load ptr, ptr {}", slot(*l)));
                 let t = self.t();
-                self.line(format!("{t} = load {ll}, ptr {cell}"));
+                self.line_fmt(format_args!("{t} = load {ll}, ptr {cell}"));
                 (t, ll.into())
             }
             Place::Field { base, index, owner } => {
@@ -9041,10 +9049,10 @@ impl<'a> Emitter<'a> {
                 let tag = self.field_tbaa(owner, *index);
                 let t = self.t();
                 if self.narrow_field(owner, *index) {
-                    self.line(format!("{t} = load i32, ptr {fp}{tag}"));
+                    self.line_fmt(format_args!("{t} = load i32, ptr {fp}{tag}"));
                     return (self.integer_resize(t, 32, 64, true), ll);
                 }
-                self.line(format!("{t} = load {ll}, ptr {fp}{tag}"));
+                self.line_fmt(format_args!("{t} = load {ll}, ptr {fp}{tag}"));
                 (t, ll)
             }
             Place::Index { base, index } => {
@@ -9068,7 +9076,7 @@ impl<'a> Emitter<'a> {
                     String::new()
                 };
                 let t = self.t();
-                self.line(format!("{t} = load {sll}, ptr {ep}{tag}{nn}"));
+                self.line_fmt(format_args!("{t} = load {sll}, ptr {ep}{tag}{nn}"));
                 if sll == ll {
                     return (t, ll.into());
                 }
@@ -9086,14 +9094,14 @@ impl<'a> Emitter<'a> {
                     _ => "zext",
                 };
                 let w = self.t();
-                self.line(format!("{w} = {how} {sll} {t} to {ll}"));
+                self.line_fmt(format_args!("{w} = {how} {sll} {t} to {ll}"));
                 (w, ll.into())
             }
             Place::Global(g) => {
                 let ll = self.global_ll.get(g.as_str()).copied().unwrap_or("ptr");
                 let p = self.global_addr(g);
                 let t = self.t();
-                self.line(format!("{t} = load {ll}, ptr {p}"));
+                self.line_fmt(format_args!("{t} = load {ll}, ptr {p}"));
                 (t, ll.into())
             }
         }
@@ -9164,13 +9172,13 @@ impl<'a> Emitter<'a> {
     fn to_bits(&mut self, v: &str, ll: &str) -> String {
         let bits = self.t();
         match ll {
-            "double" => self.line(format!("{bits} = bitcast double {v} to i64")),
-            "ptr" => self.line(format!("{bits} = ptrtoint ptr {v} to i64")),
-            "i1" => self.line(format!("{bits} = zext i1 {v} to i64")),
+            "double" => self.line_fmt(format_args!("{bits} = bitcast double {v} to i64")),
+            "ptr" => self.line_fmt(format_args!("{bits} = ptrtoint ptr {v} to i64")),
+            "i1" => self.line_fmt(format_args!("{bits} = zext i1 {v} to i64")),
             _ => {
                 let d = self.t();
-                self.line(format!("{d} = sitofp i64 {v} to double"));
-                self.line(format!("{bits} = bitcast double {d} to i64"));
+                self.line_fmt(format_args!("{d} = sitofp i64 {v} to double"));
+                self.line_fmt(format_args!("{bits} = bitcast double {d} to i64"));
             }
         }
         bits
@@ -9181,7 +9189,7 @@ impl<'a> Emitter<'a> {
             return v.to_string();
         }
         let t = self.t();
-        self.line(format!("{t} = fptosi double {v} to i64"));
+        self.line_fmt(format_args!("{t} = fptosi double {v} to i64"));
         t
     }
 
@@ -9265,16 +9273,16 @@ impl<'a> Emitter<'a> {
                 arr.clone()
             } else {
                 let p = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{p} = getelementptr inbounds [{n} x ptr], ptr {arr}, i64 0, i64 {i}"
                 ));
                 p
             };
-            self.line(format!("store ptr {v}, ptr {slot}, align 8"));
+            self.line_fmt(format_args!("store ptr {v}, ptr {slot}, align 8"));
         }
         self.rt_used(helper);
         let t = self.t();
-        self.line(format!("{t} = call ptr @{helper}(ptr {arr}, i64 {n})"));
+        self.line_fmt(format_args!("{t} = call ptr @{helper}(ptr {arr}, i64 {n})"));
         (t, "ptr".into())
     }
 
@@ -9291,7 +9299,7 @@ impl<'a> Emitter<'a> {
             return format!("0x{:016X}", (n as f64).to_bits());
         }
         let t = self.t();
-        self.line(format!("{t} = sitofp {ll} {v} to double"));
+        self.line_fmt(format_args!("{t} = sitofp {ll} {v} to double"));
         t
     }
 
@@ -9301,7 +9309,7 @@ impl<'a> Emitter<'a> {
             let (c, _) = self.operand(b, y);
             self.rt_used("ts_str_concat");
             let t = self.t();
-            self.line(format!("{t} = call ptr @ts_str_concat(ptr {a}, ptr {c})"));
+            self.line_fmt(format_args!("{t} = call ptr @ts_str_concat(ptr {a}, ptr {c})"));
             return (t, "ptr".into());
         }
         let (a, all) = self.operand(b, x);
@@ -9328,10 +9336,10 @@ impl<'a> Emitter<'a> {
             };
             if let Some((val, bits)) = pair {
                 let raw = self.t();
-                self.line(format!("{raw} = bitcast double {val} to i64"));
+                self.line_fmt(format_args!("{raw} = bitcast double {val} to i64"));
                 let t = self.t();
                 let how = if op == BinOp::Eq { "eq" } else { "ne" };
-                self.line(format!("{t} = icmp {how} i64 {raw}, {bits}"));
+                self.line_fmt(format_args!("{t} = icmp {how} i64 {raw}, {bits}"));
                 return (t, "i1".into());
             }
         }
@@ -9420,11 +9428,11 @@ impl<'a> Emitter<'a> {
                 } else {
                     "i64"
                 };
-                self.line(format!("{t} = {pred} {opnd_ll} {a}, {c}"));
+                self.line_fmt(format_args!("{t} = {pred} {opnd_ll} {a}, {c}"));
                 return (t, "i1".into());
             }
         };
-        self.line(format!("{t} = {instr}"));
+        self.line_fmt(format_args!("{t} = {instr}"));
         (t, ll.into())
     }
 
@@ -9465,40 +9473,40 @@ impl<'a> Emitter<'a> {
             }
         } else if let Some(region) = self.into_region.take() {
             self.rt_used("ts_array_new_in");
-            self.line(format!(
+            self.line_fmt(format_args!(
                 "{arr} = call ptr @ts_array_new_in(ptr {region}, i64 {size}, i64 {}, ptr {eops}, i32 {})",
                 items.len(),
                 i32::from(self.region_closed)
             ));
             if !items.is_empty() {
                 let dp = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"
                 ));
-                self.line(format!("{data} = load ptr, ptr {dp}"));
+                self.line_fmt(format_args!("{data} = load ptr, ptr {dp}"));
             }
         } else {
             self.rt_used("ts_array_new");
-            self.line(format!(
+            self.line_fmt(format_args!(
                 "{arr} = call ptr @ts_array_new(i64 {size}, i64 {}, ptr {eops})",
                 items.len()
             ));
             if !items.is_empty() {
                 let dp = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"
                 ));
-                self.line(format!("{data} = load ptr, ptr {dp}"));
+                self.line_fmt(format_args!("{data} = load ptr, ptr {dp}"));
             }
         }
         for (i, it) in items.iter().enumerate() {
             let (v, _) = self.operand(b, it);
             let v = if *elem == Ty::Void { "0" } else { &v };
             let p = self.t();
-            self.line(format!(
+            self.line_fmt(format_args!(
                 "{p} = getelementptr inbounds {ll}, ptr {data}, i64 {i}"
             ));
-            self.line(format!("store {ll} {v}, ptr {p}"));
+            self.line_fmt(format_args!("store {ll} {v}, ptr {p}"));
         }
         (arr, "ptr".into())
     }
@@ -9527,41 +9535,41 @@ impl<'a> Emitter<'a> {
             // and anything that did would find a count it must leave alone
             // rather than a stack address to hand the allocator.
             self.frame_allocas.push(format!("store [8 x i8] zeroinitializer, ptr {raw}"));
-            self.line(format!(
+            self.line_fmt(format_args!(
                 "{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"
             ));
-            self.line(format!("store %C.{class} zeroinitializer, ptr {obj}"));
+            self.line_fmt(format_args!("store %C.{class} zeroinitializer, ptr {obj}"));
             // The layout number goes in the header of a frame object too:
             // a union member is told apart by it wherever it is, and a
             // count of zero already says the frame owns it.
             if let Some(k) = self.kind_word(&FieldOwner::Class(class.to_string())) {
                 let kp = self.t();
-                self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
-                self.line(format!("store i32 {k}, ptr {kp}"));
+                self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
             }
         } else {
             match self.into_region.take() {
                 Some(region) => {
                     let made = self.region_alloc(&region, size, &FieldOwner::Class(class.to_string()));
-                    self.line(format!("{obj} = getelementptr inbounds i8, ptr {made}, i64 0"));
+                    self.line_fmt(format_args!("{obj} = getelementptr inbounds i8, ptr {made}, i64 0"));
                 }
                 None => {
                     self.rt_used("ts_alloc");
-                    self.line(format!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                    self.line_fmt(format_args!("{obj} = call ptr @ts_alloc(i64 {size})"));
                 }
             }
             if let Some(k) = self.kind_word(&FieldOwner::Class(class.to_string())) {
                 let kp = self.t();
-                self.line(format!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
-                self.line(format!("store i32 {k}, ptr {kp}"));
+                self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
             }
         }
         if info.as_ref().is_some_and(|i| i.polymorphic) {
             let vp = self.t();
-            self.line(format!(
+            self.line_fmt(format_args!(
                 "{vp} = getelementptr inbounds %C.{class}, ptr {obj}, i32 0, i32 0"
             ));
-            self.line(format!("store ptr @vt.{class}, ptr {vp}"));
+            self.line_fmt(format_args!("store ptr @vt.{class}, ptr {vp}"));
         }
         // Zero is `absent` for a pointer and for the cell a boxed optional
         // holds, which is why the allocation above states most of them. An
@@ -9587,7 +9595,7 @@ impl<'a> Emitter<'a> {
             .unwrap_or_default();
         for (idx, bits) in absent {
             let p = self.field_ptr(&obj, idx, &FieldOwner::Class(class.to_string()));
-            self.line(format!("store double 0x{bits:X}, ptr {p}"));
+            self.line_fmt(format_args!("store double 0x{bits:X}, ptr {p}"));
         }
         if crate::infer::Infer::runs_ctor(self.a, class, ctor) {
             let mut parts = vec![format!("ptr {obj}")];
@@ -9595,7 +9603,7 @@ impl<'a> Emitter<'a> {
                 let (v, ll) = self.operand(b, a);
                 parts.push(format!("{ll} {v}"));
             }
-            self.line(format!("call void @ts.{class}.ctor({})", parts.join(", ")));
+            self.line_fmt(format_args!("call void @ts.{class}.ctor({})", parts.join(", ")));
         }
         (obj, "ptr".into())
     }
@@ -9696,7 +9704,7 @@ impl<'a> Emitter<'a> {
                 // The runtime speaks i32 for booleans; the compiler speaks i1.
                 if sig.ret == "i32" && want.as_ref().is_some_and(|(t, _)| *t == Ty::Bool) {
                     let c = self.t();
-                    self.line(format!("{c} = icmp ne i32 {t}, 0"));
+                    self.line_fmt(format_args!("{c} = icmp ne i32 {t}, 0"));
                     return (c, "i1".into());
                 }
                 (t, sig.ret.into())
@@ -9722,15 +9730,15 @@ impl<'a> Emitter<'a> {
                 let (obj, _) = self.operand(b, recv);
                 let obj = self.block_of(&obj, &FieldOwner::Class(class.clone()));
                 let vp = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{vp} = getelementptr inbounds %C.{class}, ptr {obj}, i32 0, i32 0"
                 ));
                 let vt = self.t();
-                self.line(format!("{vt} = load ptr, ptr {vp}"));
+                self.line_fmt(format_args!("{vt} = load ptr, ptr {vp}"));
                 let ep = self.t();
-                self.line(format!("{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {slot}"));
+                self.line_fmt(format_args!("{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {slot}"));
                 let f = self.t();
-                self.line(format!("{f} = load ptr, ptr {ep}"));
+                self.line_fmt(format_args!("{f} = load ptr, ptr {ep}"));
                 let ret_ll = self.result_ll(&want);
                 let ret_ll = ret_ll.as_str();
                 let mut parts = Vec::new();
@@ -9774,20 +9782,20 @@ impl<'a> Emitter<'a> {
             Callee::Bound { witness, slot } => {
                 let (w, _) = self.operand(b, witness);
                 let dp = self.t();
-                self.line(format!("{dp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 0"));
+                self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 0"));
                 let data = self.t();
-                self.line(format!("{data} = load ptr, ptr {dp}"));
+                self.line_fmt(format_args!("{data} = load ptr, ptr {dp}"));
                 let tp = self.t();
-                self.line(format!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
+                self.line_fmt(format_args!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
                 let vt = self.t();
-                self.line(format!("{vt} = load ptr, ptr {tp}"));
+                self.line_fmt(format_args!("{vt} = load ptr, ptr {tp}"));
                 let ep = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
                     slot + WitnessTable::HEADER_SLOTS
                 ));
                 let f = self.t();
-                self.line(format!("{f} = load ptr, ptr {ep}"));
+                self.line_fmt(format_args!("{f} = load ptr, ptr {ep}"));
                 let ret_ll = self.result_ll(&want);
                 let ret_ll = ret_ll.as_str();
                 let mut parts = vec![format!("ptr {data}")];
@@ -9856,7 +9864,7 @@ impl<'a> Emitter<'a> {
                 self.intrinsics.insert(format!("declare {ret} @{name}({})",
                     vec![*ret; parts.len()].join(", ")));
                 let t = self.t();
-                self.line(format!("{t} = call {ret} @{name}({})", parts.join(", ")));
+                self.line_fmt(format_args!("{t} = call {ret} @{name}({})", parts.join(", ")));
                 (t, (*ret).into())
             }
             Callee::Closure(_) | Callee::Lambda { .. } => {
@@ -9870,16 +9878,16 @@ impl<'a> Emitter<'a> {
                     Some(name) => format!("@{}", name.trim_start_matches('@')),
                     None => {
                         let c = self.t();
-                        self.line(format!("{c} = load ptr, ptr {clo}"));
+                        self.line_fmt(format_args!("{c} = load ptr, ptr {clo}"));
                         c
                     }
                 };
                 let pe = self.t();
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "{pe} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 1"
                 ));
                 let env = self.t();
-                self.line(format!("{env} = load ptr, ptr {pe}"));
+                self.line_fmt(format_args!("{env} = load ptr, ptr {pe}"));
                 let mut parts = vec![format!("ptr {env}")];
                 let last = args.len().saturating_sub(1);
                 for (i, a) in args.iter().enumerate() {
@@ -9919,41 +9927,41 @@ impl<'a> Emitter<'a> {
         // Wasm's vector-half legalization can give __extendhfsf2 an i64
         // argument where its ABI requires i32. Decode before vectorization.
         let bits = self.t();
-        self.line(format!("{bits} = bitcast half {value} to i16"));
+        self.line_fmt(format_args!("{bits} = bitcast half {value} to i16"));
         let word = self.t();
-        self.line(format!("{word} = zext i16 {bits} to i32"));
+        self.line_fmt(format_args!("{word} = zext i16 {bits} to i32"));
         let sign = self.t();
-        self.line(format!("{sign} = and i32 {word}, 32768"));
+        self.line_fmt(format_args!("{sign} = and i32 {word}, 32768"));
         let sign_bits = self.t();
-        self.line(format!("{sign_bits} = shl i32 {sign}, 16"));
+        self.line_fmt(format_args!("{sign_bits} = shl i32 {sign}, 16"));
         let magnitude = self.t();
-        self.line(format!("{magnitude} = and i32 {word}, 32767"));
+        self.line_fmt(format_args!("{magnitude} = and i32 {word}, 32767"));
         let shifted = self.t();
-        self.line(format!("{shifted} = shl i32 {magnitude}, 13"));
+        self.line_fmt(format_args!("{shifted} = shl i32 {magnitude}, 13"));
         let normal = self.t();
-        self.line(format!("{normal} = add i32 {shifted}, 939524096"));
+        self.line_fmt(format_args!("{normal} = add i32 {shifted}, 939524096"));
         let exceptional = self.t();
-        self.line(format!("{exceptional} = or i32 {shifted}, 2139095040"));
+        self.line_fmt(format_args!("{exceptional} = or i32 {shifted}, 2139095040"));
         let is_exceptional = self.t();
-        self.line(format!("{is_exceptional} = icmp uge i32 {magnitude}, 31744"));
+        self.line_fmt(format_args!("{is_exceptional} = icmp uge i32 {magnitude}, 31744"));
         let biased = self.t();
-        self.line(format!("{biased} = select i1 {is_exceptional}, i32 {exceptional}, i32 {normal}"));
+        self.line_fmt(format_args!("{biased} = select i1 {is_exceptional}, i32 {exceptional}, i32 {normal}"));
         let subnormal = self.t();
-        self.line(format!("{subnormal} = icmp ult i32 {magnitude}, 1024"));
+        self.line_fmt(format_args!("{subnormal} = icmp ult i32 {magnitude}, 1024"));
         let integer = self.t();
-        self.line(format!("{integer} = uitofp i32 {magnitude} to float"));
+        self.line_fmt(format_args!("{integer} = uitofp i32 {magnitude} to float"));
         let scaled = self.t();
-        self.line(format!("{scaled} = fmul float {integer}, 0x3E70000000000000"));
+        self.line_fmt(format_args!("{scaled} = fmul float {integer}, 0x3E70000000000000"));
         let subnormal_bits = self.t();
-        self.line(format!("{subnormal_bits} = bitcast float {scaled} to i32"));
+        self.line_fmt(format_args!("{subnormal_bits} = bitcast float {scaled} to i32"));
         let unsigned = self.t();
-        self.line(format!("{unsigned} = select i1 {subnormal}, i32 {subnormal_bits}, i32 {biased}"));
+        self.line_fmt(format_args!("{unsigned} = select i1 {subnormal}, i32 {subnormal_bits}, i32 {biased}"));
         let signed = self.t();
-        self.line(format!("{signed} = or i32 {unsigned}, {sign_bits}"));
+        self.line_fmt(format_args!("{signed} = or i32 {unsigned}, {sign_bits}"));
         let single = self.t();
-        self.line(format!("{single} = bitcast i32 {signed} to float"));
+        self.line_fmt(format_args!("{single} = bitcast i32 {signed} to float"));
         let result = self.t();
-        self.line(format!("{result} = fpext float {single} to double"));
+        self.line_fmt(format_args!("{result} = fpext float {single} to double"));
         result
     }
 
@@ -9974,7 +9982,7 @@ impl<'a> Emitter<'a> {
         if p.is_some_and(|p| p.is_big()) {
             self.rt_used("ts_bigint_to_i64_wrap");
             let t = self.t();
-            self.line(format!("{t} = call i64 @ts_bigint_to_i64_wrap(ptr {v})"));
+            self.line_fmt(format_args!("{t} = call i64 @ts_bigint_to_i64_wrap(ptr {v})"));
             return t;
         }
         if p == Some(crate::ty::Prim::U8C) {
@@ -9985,9 +9993,9 @@ impl<'a> Emitter<'a> {
         }
         let t = self.t();
         match (from, to) {
-            ("i64", "i8" | "i16" | "i32") => self.line(format!("{t} = trunc i64 {v} to {to}")),
+            ("i64", "i8" | "i16" | "i32") => self.line_fmt(format_args!("{t} = trunc i64 {v} to {to}")),
             ("double", "float" | "half") => {
-                self.line(format!("{t} = fptrunc double {v} to {to}"));
+                self.line_fmt(format_args!("{t} = fptrunc double {v} to {to}"));
             }
             // Every pair a width can present is above. A store of the wrong
             // shape reads back as garbage and nothing else would report it, so
@@ -10008,17 +10016,17 @@ impl<'a> Emitter<'a> {
         let d = self.coerce(v, from, "double");
         self.intrinsics.insert("declare double @llvm.rint.f64(double)".into());
         let r = self.t();
-        self.line(format!("{r} = call double @llvm.rint.f64(double {d})"));
+        self.line_fmt(format_args!("{r} = call double @llvm.rint.f64(double {d})"));
         let lo = self.t();
-        self.line(format!("{lo} = fcmp ogt double {r}, 0.0"));
+        self.line_fmt(format_args!("{lo} = fcmp ogt double {r}, 0.0"));
         let above = self.t();
-        self.line(format!("{above} = select i1 {lo}, double {r}, double 0.0"));
+        self.line_fmt(format_args!("{above} = select i1 {lo}, double {r}, double 0.0"));
         let hi = self.t();
-        self.line(format!("{hi} = fcmp olt double {above}, 255.0"));
+        self.line_fmt(format_args!("{hi} = fcmp olt double {above}, 255.0"));
         let bounded = self.t();
-        self.line(format!("{bounded} = select i1 {hi}, double {above}, double 255.0"));
+        self.line_fmt(format_args!("{bounded} = select i1 {hi}, double {above}, double 255.0"));
         let out = self.t();
-        self.line(format!("{out} = fptoui double {bounded} to i8"));
+        self.line_fmt(format_args!("{out} = fptoui double {bounded} to i8"));
         out
     }
 
@@ -10035,36 +10043,36 @@ impl<'a> Emitter<'a> {
         }
         let t = self.t();
         match (from, to) {
-            ("i1", "i32") => self.line(format!("{t} = zext i1 {v} to i32")),
-            ("i32", "i1") => self.line(format!("{t} = icmp ne i32 {v}, 0")),
-            ("i64", "double") => self.line(format!("{t} = sitofp i64 {v} to double")),
-            ("double", "i64") => self.line(format!("{t} = fptosi double {v} to i64")),
-            ("i1", "i64") => self.line(format!("{t} = zext i1 {v} to i64")),
-            ("i64", "i32") => self.line(format!("{t} = trunc i64 {v} to i32")),
-            ("i32", "i64") => self.line(format!("{t} = sext i32 {v} to i64")),
-            ("i32", "double") => self.line(format!("{t} = sitofp i32 {v} to double")),
-            ("double", "i32") => self.line(format!("{t} = fptosi double {v} to i32")),
-            ("i1", "double") => self.line(format!("{t} = uitofp i1 {v} to double")),
+            ("i1", "i32") => self.line_fmt(format_args!("{t} = zext i1 {v} to i32")),
+            ("i32", "i1") => self.line_fmt(format_args!("{t} = icmp ne i32 {v}, 0")),
+            ("i64", "double") => self.line_fmt(format_args!("{t} = sitofp i64 {v} to double")),
+            ("double", "i64") => self.line_fmt(format_args!("{t} = fptosi double {v} to i64")),
+            ("i1", "i64") => self.line_fmt(format_args!("{t} = zext i1 {v} to i64")),
+            ("i64", "i32") => self.line_fmt(format_args!("{t} = trunc i64 {v} to i32")),
+            ("i32", "i64") => self.line_fmt(format_args!("{t} = sext i32 {v} to i64")),
+            ("i32", "double") => self.line_fmt(format_args!("{t} = sitofp i32 {v} to double")),
+            ("double", "i32") => self.line_fmt(format_args!("{t} = fptosi double {v} to i32")),
+            ("i1", "double") => self.line_fmt(format_args!("{t} = uitofp i1 {v} to double")),
             // The narrow C widths and the single-precision float, which only a
             // foreign call reaches: nothing this compiler holds is an `i8`, an
             // `i16` or a `float`, so these exist to put a `number` into one and
             // take it back out. The signed forms, because `uint8` and the rest
             // are the same bits and what a program does with them is its own.
-            ("i1", "i8") => self.line(format!("{t} = zext i1 {v} to i8")),
-            ("i8", "i1") => self.line(format!("{t} = icmp ne i8 {v}, 0")),
-            ("i64", "i8") => self.line(format!("{t} = trunc i64 {v} to i8")),
-            ("i64", "i16") => self.line(format!("{t} = trunc i64 {v} to i16")),
-            ("i8", "i64") => self.line(format!("{t} = sext i8 {v} to i64")),
-            ("i16", "i64") => self.line(format!("{t} = sext i16 {v} to i64")),
-            ("double", "i8") => self.line(format!("{t} = fptosi double {v} to i8")),
-            ("double", "i16") => self.line(format!("{t} = fptosi double {v} to i16")),
-            ("i8", "double") => self.line(format!("{t} = sitofp i8 {v} to double")),
-            ("i16", "double") => self.line(format!("{t} = sitofp i16 {v} to double")),
-            ("double", "float") => self.line(format!("{t} = fptrunc double {v} to float")),
-            ("float", "double") => self.line(format!("{t} = fpext float {v} to double")),
-            ("i64", "float") => self.line(format!("{t} = sitofp i64 {v} to float")),
-            ("float", "i64") => self.line(format!("{t} = fptosi float {v} to i64")),
-            ("i1", "float") => self.line(format!("{t} = uitofp i1 {v} to float")),
+            ("i1", "i8") => self.line_fmt(format_args!("{t} = zext i1 {v} to i8")),
+            ("i8", "i1") => self.line_fmt(format_args!("{t} = icmp ne i8 {v}, 0")),
+            ("i64", "i8") => self.line_fmt(format_args!("{t} = trunc i64 {v} to i8")),
+            ("i64", "i16") => self.line_fmt(format_args!("{t} = trunc i64 {v} to i16")),
+            ("i8", "i64") => self.line_fmt(format_args!("{t} = sext i8 {v} to i64")),
+            ("i16", "i64") => self.line_fmt(format_args!("{t} = sext i16 {v} to i64")),
+            ("double", "i8") => self.line_fmt(format_args!("{t} = fptosi double {v} to i8")),
+            ("double", "i16") => self.line_fmt(format_args!("{t} = fptosi double {v} to i16")),
+            ("i8", "double") => self.line_fmt(format_args!("{t} = sitofp i8 {v} to double")),
+            ("i16", "double") => self.line_fmt(format_args!("{t} = sitofp i16 {v} to double")),
+            ("double", "float") => self.line_fmt(format_args!("{t} = fptrunc double {v} to float")),
+            ("float", "double") => self.line_fmt(format_args!("{t} = fpext float {v} to double")),
+            ("i64", "float") => self.line_fmt(format_args!("{t} = sitofp i64 {v} to float")),
+            ("float", "i64") => self.line_fmt(format_args!("{t} = fptosi float {v} to i64")),
+            ("i1", "float") => self.line_fmt(format_args!("{t} = uitofp i1 {v} to float")),
             // Anything else is either a pointer, which needs no conversion
             // under opaque pointers, or void, which is not a value. A scalar
             // pair with no rule is a hole: returning the value unchanged there
@@ -10086,7 +10094,7 @@ impl<'a> Emitter<'a> {
 
     fn terminator(&mut self, b: &Body, t: &Term) {
         match t {
-            Term::Goto(x) => self.line(format!("br label %{}", label(*x))),
+            Term::Goto(x) => self.line_fmt(format_args!("br label %{}", label(*x))),
             Term::If { cond, then, else_ } => {
                 let (v, ll) = self.operand(b, cond);
                 let v = self.coerce(&v, &ll, "i1");
@@ -10095,7 +10103,7 @@ impl<'a> Emitter<'a> {
                     (false, true) => format!(", !prof !{MD_WARM}"),
                     _ => String::new(),
                 };
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "br i1 {v}, label %{}, label %{}{weights}",
                     label(*then),
                     label(*else_)
@@ -10121,7 +10129,7 @@ impl<'a> Emitter<'a> {
                 let bits = self.to_bits(&v, &ll);
                 let ops = self.value_ops_symbol(&b.ret.0);
                 self.rt_used("ts_gen_return");
-                self.line(format!("call void @ts_gen_return(i64 {bits}, ptr {ops})"));
+                self.line_fmt(format_args!("call void @ts_gen_return(i64 {bits}, ptr {ops})"));
                 self.line("ret void");
             }
             Term::Return(None) if b.coroutine.is_some() => {
@@ -10134,7 +10142,7 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_task_resolve");
                 // The promise carries the value as raw bits, whatever it is.
                 let bits = self.to_bits(&v, &ll);
-                self.line(format!("call void @ts_task_resolve(i64 {bits})"));
+                self.line_fmt(format_args!("call void @ts_task_resolve(i64 {bits})"));
                 self.line("ret void");
             }
             Term::Return(None) => {
@@ -10152,15 +10160,15 @@ impl<'a> Emitter<'a> {
                     if self.sets_exit_code {
                         self.rt_used("ts_exit_status");
                         let s = self.t();
-                        self.line(format!("{s} = call i32 @ts_exit_status()"));
-                        self.line(format!("ret i32 {s}"));
+                        self.line_fmt(format_args!("{s} = call i32 @ts_exit_status()"));
+                        self.line_fmt(format_args!("ret i32 {s}"));
                     } else {
                         self.line("ret i32 0");
                     }
                 } else if matches!(b.ret.0, Ty::Void | Ty::Never) {
                     self.line("ret void");
                 } else {
-                    self.line(format!("ret {} zeroinitializer", b.ret.0.ll_repr(b.ret.1)));
+                    self.line_fmt(format_args!("ret {} zeroinitializer", b.ret.0.ll_repr(b.ret.1)));
                 }
             }
             // A `void` return carries no operand whatever the builder put
@@ -10178,7 +10186,7 @@ impl<'a> Emitter<'a> {
             Term::Return(Some(o)) if b.returns_bits => {
                 let (v, ll) = self.operand(b, o);
                 let bits = self.to_bits(&v, &ll);
-                self.line(format!("ret i64 {bits}"));
+                self.line_fmt(format_args!("ret i64 {bits}"));
             }
             Term::Return(Some(o)) => {
                 let (v, ll) = self.operand(b, o);
@@ -10188,7 +10196,7 @@ impl<'a> Emitter<'a> {
                     b.ret.0.ll_repr(b.ret.1)
                 };
                 let v = self.coerce(&v, &ll, want);
-                self.line(format!("ret {want} {v}"));
+                self.line_fmt(format_args!("ret {want} {v}"));
             }
             Term::Unreachable => self.line("unreachable"),
             Term::Switch { scrutinee, arms, default } => {
@@ -10198,7 +10206,7 @@ impl<'a> Emitter<'a> {
                     let cv = self.constant(c);
                     let _ = write!(cases, " {ll} {cv}, label %{}", label(*target));
                 }
-                self.line(format!(
+                self.line_fmt(format_args!(
                     "switch {ll} {v}, label %{} [{cases} ]",
                     label(*default)
                 ));
@@ -10233,8 +10241,8 @@ impl<'a> Emitter<'a> {
                 // and `_Unwind_Find_FDE` becomes two stores and a jump.
                 if let Some(u) = unwind.filter(|u| self.fast_pads.contains(u)) {
                     self.direct_throw_used = true;
-                    self.line(format!("store ptr {v}, ptr @tsi_exc"));
-                    self.line(format!("store ptr {ops}, ptr @tsi_exc_ops"));
+                    self.line_fmt(format_args!("store ptr {v}, ptr @tsi_exc"));
+                    self.line_fmt(format_args!("store ptr {ops}, ptr @tsi_exc_ops"));
                     // The handler written out here rather than jumped to, with
                     // the value and its operations in hand.
                     //
@@ -10263,19 +10271,19 @@ impl<'a> Emitter<'a> {
                         self.exc_known = None;
                         return;
                     }
-                    self.line(format!("br label %{}.body", label(u)));
+                    self.line_fmt(format_args!("br label %{}.body", label(u)));
                     return;
                 }
                 self.rt_used("ts_throw");
                 if let Some(u) = unwind {
                     let cont = self.cont_label();
-                    self.line(format!(
+                    self.line_fmt(format_args!(
                         "invoke void @ts_throw(ptr {v}, ptr {ops}) to label %{cont} unwind label %{}",
                         label(*u)
                     ));
                     let _ = writeln!(self.body, "{cont}:");
                 } else {
-                    self.line(format!("call void @ts_throw(ptr {v}, ptr {ops})"));
+                    self.line_fmt(format_args!("call void @ts_throw(ptr {v}, ptr {ops})"));
                 }
                 self.line("unreachable");
             }
@@ -10284,18 +10292,18 @@ impl<'a> Emitter<'a> {
             // which the pad parked in this function's slot.
             Term::Resume => {
                 let r = self.t();
-                self.line(format!("{r} = load {{ ptr, i32 }}, ptr {EH_SLOT}"));
+                self.line_fmt(format_args!("{r} = load {{ ptr, i32 }}, ptr {EH_SLOT}"));
                 if self.a.target.wasm {
                     // There is no unwind in progress to continue: the pad
                     // caught the exception outright, so this raises the
                     // same object again. `wasm_pad` is why.
                     let e = self.t();
-                    self.line(format!("{e} = extractvalue {{ ptr, i32 }} {r}, 0"));
+                    self.line_fmt(format_args!("{e} = extractvalue {{ ptr, i32 }} {r}, 0"));
                     self.rt_used("ts_exc_rethrow");
-                    self.line(format!("call void @ts_exc_rethrow(ptr {e})"));
+                    self.line_fmt(format_args!("call void @ts_exc_rethrow(ptr {e})"));
                     self.line("unreachable");
                 } else {
-                    self.line(format!("resume {{ ptr, i32 }} {r}"));
+                    self.line_fmt(format_args!("resume {{ ptr, i32 }} {r}"));
                 }
             }
             Term::Call { func, args, dest, ret, unwind } => {
@@ -10329,7 +10337,7 @@ impl<'a> Emitter<'a> {
                     let v = self.coerce(&v, &ll, &w);
                     self.store(b, d, &v, &w);
                 }
-                self.line(format!("br label %{}", label(*ret)));
+                self.line_fmt(format_args!("br label %{}", label(*ret)));
             }
             other => panic!("internal: terminator `{other}` reached the emitter"),
         }

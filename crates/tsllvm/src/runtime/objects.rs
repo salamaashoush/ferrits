@@ -529,6 +529,20 @@ pub fn shard_count(ir: &str) -> usize {
     (ir.len() / (FLOOR / 2)).min(cores).clamp(1, 8)
 }
 
+/// Shard count for in-process `llvm-backend` threads.
+///
+/// In-process workers share address space with zero subprocess spawn overhead
+/// and therefore scale cleanly past 8 on large modules (`upm`, `tsc-ts`).
+pub fn shard_count_llvm(ir: &str) -> usize {
+    const FLOOR: usize = 256 * 1024;
+    if ir.len() < FLOOR {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let max_shards = if ir.len() >= 2 * 1024 * 1024 { 16 } else { 8 };
+    (ir.len() / (FLOOR / 2)).min(cores).clamp(1, max_shards)
+}
+
 /// What one piece of a module is keyed on: the piece, the flags that reach the
 /// assembly, and which compiler is doing it.
 fn module_key(text: &str, flags: &[String], tc: &Toolchain) -> String {
