@@ -165,7 +165,7 @@ export class OutgoingMessage extends Stream {
   // The socket this message is written to, once it has one.
   #socket: Socket | null = null;
   #corked = 0;
-  #chunked: { chunk: string | Uint8Array; encoding: BufferEncoding | undefined; callback: Callback }[] = [];
+  #chunked: { chunk: string | Uint8Array; encoding: BufferEncoding | undefined; callback: Callback }[] | null = null;
   #chunkedLength = 0;
   #headers: Map<string, OutHeader> | null = null;
   #errored: Error | null = null;
@@ -179,6 +179,16 @@ export class OutgoingMessage extends Stream {
   #rejectNonStandardBodyWrites = false;
   // What the server's request accounting hears as data waits on a socket.
   _onPendingData: (n: number) => void = nop;
+  // Server finish hook invoked before emitting `"finish"`, avoiding a per-request
+  // EventEmitter Map/Slot allocation and `res -> listener -> res` self-cycle.
+  _onServerFinish: ((msg: OutgoingMessage) => void) | null = null;
+
+  _resetServerHooks(): void {
+    this._onPendingData = nop;
+    this._onServerFinish = null;
+  }
+
+  _emitClose(): void {}
 
   constructor(options?: { highWaterMark?: number; rejectNonStandardBodyWrites?: boolean }) {
     super();
@@ -274,10 +284,10 @@ export class OutgoingMessage extends Stream {
   uncork(): void {
     this.#corked--;
     const socket = this.#socket;
-    if (!this.#corked && this.#chunked.length !== 0) {
+    if (!this.#corked && this.#chunked !== null && this.#chunked.length !== 0) {
       const buf = this.#chunked;
       const len = this.#chunkedLength;
-      this.#chunked = [];
+      this.#chunked = null;
       this.#chunkedLength = 0;
       if (this.destroyed || socket?.destroyed) {
         const error = this.#errored || socket?.errored || new NodeError("ERR_STREAM_DESTROYED", "Cannot call write after a stream was destroyed");
@@ -314,7 +324,8 @@ export class OutgoingMessage extends Stream {
     if (this.#destroyed) return this;
     this.#destroyed = true;
     this.#errored = error ?? null;
-    if (this.#chunked.length !== 0) {
+    this._resetServerHooks();
+    if (this.#chunked !== null && this.#chunked.length !== 0) {
       this.#corked = 1;
       this.uncork();
     }
@@ -657,7 +668,7 @@ export class OutgoingMessage extends Stream {
     if (this.chunkedEncoding && chunk.length !== 0) {
       len ??= byteLength(chunk, encoding);
       if (this.#corked) {
-        this.#chunked.push({ chunk, encoding, callback: cb });
+        (this.#chunked ??= []).push({ chunk, encoding, callback: cb });
         this.#chunkedLength += len;
         return this.writableLength < this.writableHighWaterMark;
       }
@@ -666,7 +677,7 @@ export class OutgoingMessage extends Stream {
       this._send(chunk, encoding, null, len);
       return this._send(crlf, "latin1", cb);
     }
-    if (this.chunkedEncoding && this.#corked && this.#chunked.length !== 0) {
+    if (this.chunkedEncoding && this.#corked && this.#chunked !== null && this.#chunked.length !== 0) {
       this.#chunked.push({ chunk, encoding, callback: cb });
       return this.writableLength < this.writableHighWaterMark;
     }
@@ -739,7 +750,7 @@ export class OutgoingMessage extends Stream {
     if (this.#strict() && this.#bytesWritten !== this._contentLength) {
       throw new NodeError("ERR_HTTP_CONTENT_LENGTH_MISMATCH", `Response body's content-length of ${this.#bytesWritten} byte(s) does not match the content-length of ${this._contentLength} byte(s) set in header`);
     }
-    if (this.#chunked.length !== 0) {
+    if (this.#chunked !== null && this.#chunked.length !== 0) {
       this.#socket?.cork();
       this.#corked = 1;
       this.uncork();
@@ -795,6 +806,11 @@ export class OutgoingMessage extends Stream {
     }
     this.#writableFinished = true;
     this.#flushEndCallbacks(null);
+    const hook = this._onServerFinish;
+    if (hook !== null) {
+      this._onServerFinish = null;
+      hook(this);
+    }
     this.emit("finish");
   }
 

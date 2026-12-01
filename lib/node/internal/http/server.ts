@@ -58,7 +58,7 @@ export class ServerResponse extends OutgoingMessage {
     return this.statusCode;
   }
 
-  _emitClose(): void {
+  override _emitClose(): void {
     if (this.#closed) return;
     this.#closed = true;
     this.emit("close");
@@ -68,19 +68,33 @@ export class ServerResponse extends OutgoingMessage {
     return this.#closed;
   }
 
-  #onSocketClose = (): void => this._emitClose();
+  #onSocketClose: (() => void) | null = null;
+
+  _assignServerSocket(socket: Socket): void {
+    if (socket._httpMessage) throw new NodeError("ERR_HTTP_SOCKET_ASSIGNED", "ServerResponse has an already assigned socket");
+    socket._httpMessage = this;
+    this.socket = socket;
+    this.emit("socket", socket);
+    this._flush();
+  }
 
   assignSocket(socket: Socket): void {
     if (socket._httpMessage) throw new NodeError("ERR_HTTP_SOCKET_ASSIGNED", "ServerResponse has an already assigned socket");
     socket._httpMessage = this;
-    socket.on("close", this.#onSocketClose);
+    const onClose = (): void => this._emitClose();
+    this.#onSocketClose = onClose;
+    socket.on("close", onClose);
     this.socket = socket;
     this.emit("socket", socket);
     this._flush();
   }
 
   detachSocket(socket: Socket): void {
-    socket.removeListener("close", this.#onSocketClose);
+    const onClose = this.#onSocketClose;
+    if (onClose !== null) {
+      this.#onSocketClose = null;
+      socket.removeListener("close", onClose);
+    }
     socket._httpMessage = null;
     this.socket = null;
   }
@@ -208,6 +222,9 @@ interface ConnectionState {
   onEnd: () => void;
   onClose: () => void;
   onDrain: () => void;
+  onPendingData: (delta: number) => void;
+  onResFinish: (msg: OutgoingMessage) => void;
+  responseOptions: { highWaterMark: number; rejectNonStandardBodyWrites: boolean };
   // When this connection's current request began, which the headers and
   // request timeouts are measured from; zero while it is idle.
   headersStarted: number;
@@ -378,6 +395,15 @@ export class HttpServerCore {
       onEnd: () => this.#socketOnEnd(socket, parser, state),
       onClose: () => this.#socketOnClose(socket, state),
       onDrain: () => socketOnDrain(socket, state),
+      onPendingData: (delta: number) => {
+        state.outgoingData += delta;
+        socketOnDrain(socket, state);
+      },
+      onResFinish: (msg: OutgoingMessage) => this.#resOnFinish(msg as ServerResponse, socket, state),
+      responseOptions: {
+        highWaterMark: socket.writableHighWaterMark,
+        rejectNonStandardBodyWrites: s.rejectNonStandardBodyWrites,
+      },
       headersStarted: 0,
       headersDone: false,
     };
@@ -448,11 +474,13 @@ export class HttpServerCore {
   }
 
   #socketOnClose(socket: Socket, state: ConnectionState): void {
+    const activeRes = socket._httpMessage;
     this.#connections.delete(socket);
     this.#states.delete(socket);
     freeParser(socket.parser, null, socket);
     while (state.incoming.length) state.incoming.shift()!.destroy(connReset("aborted"));
     while (state.outgoing.length) state.outgoing.shift()!.destroy(connReset("aborted"));
+    if (activeRes) activeRes._emitClose();
   }
 
   #socketOnError(socket: Socket, e: Error): void {
@@ -496,18 +524,15 @@ export class HttpServerCore {
         socket.pause();
       }
     }
-    const res = new ServerResponse(req, { highWaterMark: socket.writableHighWaterMark, rejectNonStandardBodyWrites: this.#settings.rejectNonStandardBodyWrites });
+    const res = new ServerResponse(req, state.responseOptions);
     res._keepAliveTimeout = this.#settings.keepAliveTimeout;
     res._maxRequestsPerSocket = this.#settings.maxRequestsPerSocket;
-    res._onPendingData = (delta) => {
-      state.outgoingData += delta;
-      socketOnDrain(socket, state);
-    };
+    res._onPendingData = state.onPendingData;
     res.shouldKeepAlive = keepAlive;
     res._setUniqueHeaders(this.#uniqueHeaders);
     if (socket._httpMessage) state.outgoing.push(res);
-    else res.assignSocket(socket);
-    res.on("finish", () => this.#resOnFinish(req, res, socket, state));
+    else res._assignServerSocket(socket);
+    res._onServerFinish = state.onResFinish;
     let handled = false;
     if (req.httpVersionMajor === 1 && req.httpVersionMinor === 1) {
       if (this.#settings.requireHostHeader && !req._hasHeader("host")) {
@@ -547,10 +572,11 @@ export class HttpServerCore {
     return 0;
   }
 
-  #resOnFinish(req: IncomingMessage, res: ServerResponse, socket: Socket, state: ConnectionState): void {
-    state.incoming.shift();
+  #resOnFinish(res: ServerResponse, socket: Socket, state: ConnectionState): void {
+    const req = state.incoming.shift() ?? res.req;
     state.headersStarted = 0;
     if (!req._consuming && !req._readableState.resumeScheduled) req._dump();
+    res._resetServerHooks();
     res.detachSocket(socket);
     clearIncoming(req);
     process.nextTick(() => res._emitClose());
@@ -565,7 +591,7 @@ export class HttpServerCore {
       }
     } else {
       const m = state.outgoing.shift();
-      if (m) m.assignSocket(socket);
+      if (m) m._assignServerSocket(socket);
     }
   }
 }
