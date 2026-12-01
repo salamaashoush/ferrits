@@ -726,8 +726,34 @@ fails on the baseline too.
     - A hand-off to a body with no variant is answered as a value, so the body
       keeps its slot for what it builds; and heap propagation in
       `frames::mark` settles before a local is judged frame-only.
+12. Subsequent `work/rc` passes (`e9340439`..`ea85fa82`) finished the HTTP
+    request/response path, loop regions, binary size, real-world TS
+    compatibility, and compile speed:
+    - Eliminated per-request closures, self-cycles, timers, and header
+      allocations in `lib/node/http.ts`, added C-table header validation,
+      ASCII `byte_decode`, interned HTTP tokens, inline ASCII `charCodeAt`,
+      and coalesced direct socket writes: `benchmarks/server/node_http.ts`
+      dropped from 52.9k to **15,827 instr/req** (**5,929 cyc/req**,
+      **1,063 KiB** binary, flat **12.5 MB** peak RSS at 1x and 3x).
+    - MLKit-style resettable loop regions (`ts_region_reset`, `878fda9b`) and
+      fast region array growth (`9904b841`): `benchmarks/heap` now measures
+      trees **142.7M**, parents **56.7M**, emitter **982.4M**, passing
+      **14.7M**, strings **712.2M**, `allocation_rc` **56.85M** (down from
+      106.0M).
+    - Structural RC helper deduplication (`ts.drop.*`, `ts.fin.*`,
+      `ts.crel.*`), O(1) DFS pre-order `instanceof` range checks, `optsize`
+      cold helpers, and lazy `lib/node/` inits + live builtin/descriptor
+      pruning: `tsc-ts` binary dropped from 25.3 MB to **17.03 MB** (-32.7%).
+    - Bottom-up Tarjan SCC storage fixpoint, incremental RPO `Walk`, bitset
+      liveness, and O(1) cycle graph closure: `tsc-ts` front-to-IR compile
+      time dropped to **22.0 s** (`cycles` on `upm` 971 ms -> 101 ms;
+      `storage` on `tsc-ts` 8.33 s -> 2.69 s).
+    - `unjs/upm` (`cli.ts`) compiles with **0 refusals** (down from 13) and
+      runs natively; `sanitize` 1,083/1,083, `rc` 1,233/1,233, `leaks`
+      103/103, `types` 546/546, `ir` 84/84, `tsan` 52/52, `verify` 33/33,
+      `runtime` 15/15, `testrunner` 15/15 all green.
 
-Measured against the old compiler on the final state, instructions: trees
+Measured against the old compiler on the earlier state, instructions: trees
 142.7M against 274.5M, parents 63.6M against 575.0M, emitter 1,069.4M against
 2,879.4M, passing 14.7M against 90.5M, strings 711.6M against 720.9M, written
 200.3M against 235.3M, temporal 2,782.1M against 2,811.7M, map_dynamic,
