@@ -76,6 +76,7 @@ pub static NODE_OVERLAYS: &[(&str, &str)] = &[
     ("util", "lib/node/util.ts"),
     ("os", "lib/node/os.ts"),
     ("dns/promises", "lib/node/dns/promises.ts"),
+    ("perf_hooks", "lib/node/perf_hooks.ts"),
 ];
 
 pub fn node_overlay(module: &str) -> Option<&'static str> {

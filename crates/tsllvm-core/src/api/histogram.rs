@@ -57,9 +57,11 @@ members! {
         prop maxBigInt() -> BigInt = Lower::Rt("ts_histogram_max_big", &[Recv]);
         fn percentileBigInt(Num) -> BigInt =
             Lower::Rt("ts_histogram_percentile_big", &[Recv, At(0)]);
-        prop percentilesBigInt() -> _ = Lower::Todo;
+        prop percentilesBigInt() -> (Map<Num, BigInt>) =
+            Lower::Rt("ts_histogram_percentiles_big", &[Recv]);
 
-        fn toJSON() -> _ = Lower::Todo;
+        fn toJSON() -> _ from histogram_json_ty =
+            Lower::Rt("ts_histogram_to_json", &[Recv, Ops]);
         prop skewness() -> Num = Lower::Todo;
         prop kurtosis() -> Num = Lower::Todo;
         prop ewmaMean() -> Num = Lower::Todo;
@@ -82,4 +84,8 @@ members! {
         fn cohensD(IntervalHistogram) -> Num = Lower::Todo;
         fn cliffsD(IntervalHistogram) -> Num = Lower::Todo;
     }
+}
+
+fn histogram_json_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "HistogramJson")
 }

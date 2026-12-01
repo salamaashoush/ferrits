@@ -79,16 +79,9 @@ members! {
             Lower::Rt("ts_event_stop_propagation", &[Recv]);
         fn stopImmediatePropagation() -> Void =
             Lower::Rt("ts_event_stop_immediate", &[Recv]);
-        // What the event fired on, and what is currently running its
-        // listeners. Both are an `EventTarget` in node, and here one event
-        // object serves every emitter: a socket's `open` fired on a
-        // `WebSocket` and a dispatched one on an `EventTarget`, so answering
-        // either means a union over every emitter this compiler has.
-        prop target() -> Void = Lower::Todo;
-        prop currentTarget() -> Void = Lower::Todo;
-        // The tree walk, and there is no tree: an event here is delivered to
-        // one object's listeners and to nothing else.
-        fn composedPath() -> Void = Lower::Todo;
+        prop target() -> (Null<EventTarget>) = Lower::Rt("ts_event_target", &[Recv]);
+        prop currentTarget() -> (Null<EventTarget>) = Lower::Rt("ts_event_current_target", &[Recv]);
+        fn composedPath() -> [EventTarget] = Lower::Rt("ts_event_composed_path", &[Recv]);
     }
 
     "MessageEvent.prototype" {
@@ -99,10 +92,8 @@ members! {
         // server named. The second is `EventSource`'s and is empty here.
         prop origin() -> Str = Lower::Rt("ts_event_origin", &[Recv]);
         prop lastEventId() -> Str = Lower::Rt("ts_event_last_id", &[Recv]);
-        // The port a message came through and the ports it carries, both of
-        // which are `MessagePort`, which `ROADMAP.md`'s parallelism item is.
-        prop source() -> Void = Lower::Todo;
-        prop ports() -> Void = Lower::Todo;
+        prop source() -> (Null<EventTarget>) = Lower::Rt("ts_event_source", &[Recv]);
+        prop ports() -> [EventTarget] = Lower::Rt("ts_event_ports", &[Recv]);
     }
 
     "CloseEvent.prototype" {

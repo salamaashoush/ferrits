@@ -738,3 +738,88 @@ TsArray *ts_os_network_interfaces(const TsElemOps *ops) {
 #endif
   return out;
 }
+
+// -------------------------------------------------------- `process.report`
+
+static int32_t report_compact = 0;
+static int32_t report_on_fatal = 0;
+static int32_t report_on_signal = 0;
+static int32_t report_on_uncaught = 0;
+static int32_t report_exclude_network = 0;
+static int32_t report_exclude_env = 0;
+static char report_directory[1024] = "";
+static char report_filename[1024] = "";
+static char report_signal[64] = "SIGUSR2";
+static int report_seq = 0;
+
+int32_t ts_report_compact(void) { return report_compact; }
+void ts_report_set_compact(int32_t v) { report_compact = v ? 1 : 0; }
+int32_t ts_report_on_fatal(void) { return report_on_fatal; }
+void ts_report_set_on_fatal(int32_t v) { report_on_fatal = v ? 1 : 0; }
+int32_t ts_report_on_signal(void) { return report_on_signal; }
+void ts_report_set_on_signal(int32_t v) { report_on_signal = v ? 1 : 0; }
+int32_t ts_report_on_uncaught(void) { return report_on_uncaught; }
+void ts_report_set_on_uncaught(int32_t v) { report_on_uncaught = v ? 1 : 0; }
+int32_t ts_report_exclude_network(void) { return report_exclude_network; }
+void ts_report_set_exclude_network(int32_t v) { report_exclude_network = v ? 1 : 0; }
+int32_t ts_report_exclude_env(void) { return report_exclude_env; }
+void ts_report_set_exclude_env(int32_t v) { report_exclude_env = v ? 1 : 0; }
+
+TsString *ts_report_directory(void) { return ts_str_new_lit(report_directory); }
+void ts_report_set_directory(TsString *s) {
+  const char *c = s ? tsi_cstr(s) : "";
+  snprintf(report_directory, sizeof report_directory, "%s", c);
+}
+TsString *ts_report_filename(void) { return ts_str_new_lit(report_filename); }
+void ts_report_set_filename(TsString *s) {
+  const char *c = s ? tsi_cstr(s) : "";
+  snprintf(report_filename, sizeof report_filename, "%s", c);
+}
+TsString *ts_report_signal(void) { return ts_str_new_lit(report_signal); }
+void ts_report_set_signal(TsString *s) {
+  const char *c = s ? tsi_cstr(s) : "SIGUSR2";
+  snprintf(report_signal, sizeof report_signal, "%s", c);
+}
+
+TsString *ts_process_write_report(TsString *filename, void *err) {
+  (void)err;
+  char path[2048];
+  const char *given = (filename && filename->len > 0) ? tsi_cstr(filename) : NULL;
+  if (!given && report_filename[0] != '\0') given = report_filename;
+  if (given) {
+    if (report_directory[0] != '\0' && given[0] != '/') {
+      snprintf(path, sizeof path, "%s/%s", report_directory, given);
+    } else {
+      snprintf(path, sizeof path, "%s", given);
+    }
+  } else {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    struct tm t;
+    gmtime_r(&now.tv_sec, &t);
+    int seq = ++report_seq;
+    char auto_name[128];
+    snprintf(auto_name, sizeof auto_name,
+             "report.%04d%02d%02d.%02d%02d%02d.%d.0.%03d.json",
+             t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+             t.tm_hour, t.tm_min, t.tm_sec, (int)ts_pid(), seq);
+    if (report_directory[0] != '\0') {
+      snprintf(path, sizeof path, "%s/%s", report_directory, auto_name);
+    } else {
+      snprintf(path, sizeof path, "%s", auto_name);
+    }
+  }
+  FILE *fp = fopen(path, "w");
+  if (!fp) {
+    char msg[256];
+    snprintf(msg, sizeof msg, "Failed to write diagnostic report to %s", path);
+    tsi_throw_named("Error", msg);
+  }
+  const char *nl = report_compact ? "" : "\n";
+  const char *sp = report_compact ? "" : "  ";
+  fprintf(fp, "{%s%s\"header\": {%s%s%s\"event\": \"JavaScript API\",%s%s%s\"trigger\": \"GetReport\",%s%s%s\"filename\": \"%s\",%s%s%s\"processId\": %d,%s%s%s\"platform\": \"%s\",%s%s%s\"arch\": \"%s\"%s%s}%s}%s",
+          nl, sp, nl, sp, sp, nl, sp, sp, nl, sp, sp, path, nl, sp, sp, (int)ts_pid(),
+          nl, sp, sp, tsi_cstr(ts_platform()), nl, sp, sp, tsi_cstr(ts_os_arch()), nl, sp, nl, nl);
+  fclose(fp);
+  return ts_str_new_lit(path);
+}

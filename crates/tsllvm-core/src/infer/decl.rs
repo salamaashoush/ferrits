@@ -1029,7 +1029,7 @@ impl<'a> Infer<'a> {
                 self.module_member_ty(Dep::File(f), prop, span, node)
             }
             Dep::Builtin(m) => match crate::infer::port_property(&self.a, self.file, m, prop)
-                .or_else(|| crate::api::property(m, prop))
+                .or_else(|| self.api_property_ty(m, prop))
                 .or_else(|| crate::api::find(m, prop).and_then(|member| self.api_value_type(member, span)))
                 // A namespace inside the module, held as a value the way the
                 // module itself is: `process.report` tested before it is

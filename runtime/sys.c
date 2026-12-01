@@ -1275,6 +1275,75 @@ TsRecElu *ts_perf_elu(TsRecElu *since, TsRecElu *before) {
   return elu_new(idle, total);
 }
 
+typedef struct {
+  double bootstrapComplete;
+  double duration;
+  TsString *entryType;
+  double environment;
+  double idleTime;
+  double loopExit;
+  double loopStart;
+  TsString *name;
+  double nodeStart;
+  double startTime;
+  double v8Start;
+} TsRecNodeTiming;
+
+typedef struct {
+  TsRecElu *eventLoopUtilization;
+  TsRecNodeTiming *nodeTiming;
+  double timeOrigin;
+} TsRecPerfJson;
+
+TsRecNodeTiming *ts_perf_node_timing(const TsElemOps *ops) {
+  (void)ops;
+  TsRecNodeTiming *r = ts_alloc((int64_t)sizeof *r);
+  r->name = ts_str_new_lit("node");
+  r->entryType = ts_str_new_lit("node");
+  r->startTime = 0.0;
+  r->duration = ts_perf_now();
+  r->nodeStart = 0.0;
+  r->v8Start = 0.0;
+  r->bootstrapComplete = 0.0;
+  r->environment = 0.0;
+  r->loopStart = tsi_loop_running() ? 0.0 : -1.0;
+  r->loopExit = -1.0;
+  r->idleTime = tsi_loop_running() ? tsi_loop_idle_ms() : 0.0;
+  return r;
+}
+
+TsRecPerfJson *ts_perf_to_json(const TsElemOps *ops, const TsElemOps *nt_ops,
+                               const TsElemOps *elu_ops) {
+  (void)ops;
+  (void)elu_ops;
+  TsRecPerfJson *r = ts_alloc((int64_t)sizeof *r);
+  r->nodeTiming = ts_perf_node_timing(nt_ops);
+  r->timeOrigin = ts_perf_time_origin();
+  r->eventLoopUtilization = ts_perf_elu(NULL, NULL);
+  return r;
+}
+
+static void *uncaught_capture_cb = NULL;
+
+void ts_set_uncaught_capture(void *cb) {
+  if (!cb || cb == tsi_null) {
+    if (uncaught_capture_cb) {
+      ts_closure_drop(uncaught_capture_cb);
+      uncaught_capture_cb = NULL;
+    }
+    return;
+  }
+  if (uncaught_capture_cb) {
+    tsi_throw_named("Error", "The uncaught exception capture callback has already been set");
+  }
+  ts_obj_dup(cb);
+  uncaught_capture_cb = cb;
+}
+
+int32_t ts_has_uncaught_capture(void) {
+  return uncaught_capture_cb != NULL ? 1 : 0;
+}
+
 // --------------------------------------------------------- the user timing
 //
 // `performance.mark` and `performance.measure`, and the buffer they go into.

@@ -1287,7 +1287,7 @@ impl<'a> Builder<'a> {
                 let Some(rt) = crate::rt::find(name) else {
                     return err(self.file, span, format!("the runtime has no `{name}`"));
                 };
-                let out = (m.ret)(&base);
+                let out = if m.ret_from.is_some() { ty.clone() } else { (m.ret)(&base) };
                 let args =
                     self.table_args(spec, &[], 0, Some(&o), Some(&base), span, what, &out)?;
                 let out_repr = if rt.ret == "i64" { Repr::Int } else { Repr::F64 };
@@ -1300,7 +1300,7 @@ impl<'a> Builder<'a> {
             // already been evaluated, so a side effect in it still
             // happens; what is dropped is only the load.
             crate::api::Lower::Const(l) => {
-                let out = (m.ret)(&base);
+                let out = if m.ret_from.is_some() { ty.clone() } else { (m.ret)(&base) };
                 let got =
                     if matches!(l, crate::api::Lit::Int(_)) { Repr::Int } else { Repr::F64 };
                 let c = self.lit(l);

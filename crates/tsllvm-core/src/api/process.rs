@@ -193,7 +193,7 @@ members! {
         // All three are `undefined` in node where there is no channel rather
         // than a function that answers false, which is why `connected` says
         // `_` here: `boolean | undefined` is what it would have to be.
-        prop connected() -> _ = Lower::Todo;
+        prop connected() -> (Opt<Bool>) = Lower::Const(U);
         fn disconnect() -> Void = Lower::Todo;
         fn send(Str) -> Bool = Lower::Todo;
         // Node's own `.env` parser, which is neither dotenv's nor a line
@@ -207,8 +207,10 @@ members! {
         // directory, and a missing file is the syscall's error.
         opt0 loadEnvFile(Str) -> Void =
             Lower::Rt("ts_load_env_file", &[AtOr(0, S(".env"))]);
-        fn setUncaughtExceptionCaptureCallback(Str) -> Void = Lower::Todo;
-        fn hasUncaughtExceptionCaptureCallback() -> Bool = Lower::Todo;
+        fn setUncaughtExceptionCaptureCallback((Null<(Fn(Error) -> Void)>)) -> Void =
+            Lower::Rt("ts_set_uncaught_capture", &[At(0)]);
+        fn hasUncaughtExceptionCaptureCallback() -> Bool =
+            Lower::Rt("ts_has_uncaught_capture", &[]);
         // The credentials. Each takes a number or a name, which is `_`
         // because the table has no spelling for `number | string`; the
         // lowering refuses anything else, by name and before the program
@@ -244,16 +246,26 @@ members! {
     "process.report" {
         opt0 getReport(Error) -> _ from report_ty =
             Lower::Rt("ts_process_report", &[Ops, OpsOf("ReportHeader")]);
-        opt0 writeReport(Str, Error) -> Str = Lower::Todo;
-        prop compact() -> Bool = Lower::Todo;
-        prop directory() -> Str = Lower::Todo;
-        prop filename() -> Str = Lower::Todo;
-        prop signal() -> Str = Lower::Todo;
-        prop reportOnFatalError() -> Bool = Lower::Todo;
-        prop reportOnSignal() -> Bool = Lower::Todo;
-        prop reportOnUncaughtException() -> Bool = Lower::Todo;
-        prop excludeNetwork() -> Bool = Lower::Todo;
-        prop excludeEnv() -> Bool = Lower::Todo;
+        opt0 writeReport(Str, Error) -> Str =
+            Lower::Rt("ts_process_write_report", &[AtOr(0, U), AtOr(1, U)]);
+        prop compact() -> Bool = Lower::Rt("ts_report_compact", &[]);
+        set compact(Bool) -> Void = Lower::Rt("ts_report_set_compact", &[At(0)]);
+        prop directory() -> Str = Lower::Rt("ts_report_directory", &[]);
+        set directory(Str) -> Void = Lower::Rt("ts_report_set_directory", &[At(0)]);
+        prop filename() -> Str = Lower::Rt("ts_report_filename", &[]);
+        set filename(Str) -> Void = Lower::Rt("ts_report_set_filename", &[At(0)]);
+        prop signal() -> Str = Lower::Rt("ts_report_signal", &[]);
+        set signal(Str) -> Void = Lower::Rt("ts_report_set_signal", &[At(0)]);
+        prop reportOnFatalError() -> Bool = Lower::Rt("ts_report_on_fatal", &[]);
+        set reportOnFatalError(Bool) -> Void = Lower::Rt("ts_report_set_on_fatal", &[At(0)]);
+        prop reportOnSignal() -> Bool = Lower::Rt("ts_report_on_signal", &[]);
+        set reportOnSignal(Bool) -> Void = Lower::Rt("ts_report_set_on_signal", &[At(0)]);
+        prop reportOnUncaughtException() -> Bool = Lower::Rt("ts_report_on_uncaught", &[]);
+        set reportOnUncaughtException(Bool) -> Void = Lower::Rt("ts_report_set_on_uncaught", &[At(0)]);
+        prop excludeNetwork() -> Bool = Lower::Rt("ts_report_exclude_network", &[]);
+        set excludeNetwork(Bool) -> Void = Lower::Rt("ts_report_set_exclude_network", &[At(0)]);
+        prop excludeEnv() -> Bool = Lower::Rt("ts_report_exclude_env", &[]);
+        set excludeEnv(Bool) -> Void = Lower::Rt("ts_report_set_exclude_env", &[At(0)]);
     }
 }
 

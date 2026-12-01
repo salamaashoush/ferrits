@@ -3944,7 +3944,13 @@ impl<'a> Builder<'a> {
         // The one property whose type is the asking file's rather than the
         // table's, through the same helper the checker asks.
         let ret = crate::infer::port_property(self.a, self.file, module, name)
-            .unwrap_or_else(|| (m.ret)(&Ty::Void));
+            .unwrap_or_else(|| {
+                if m.ret_from.is_some() {
+                    self.node_ty(node)
+                } else {
+                    (m.ret)(&Ty::Void)
+                }
+            });
         match m.lower {
             crate::api::Lower::Query(kind) => err(self.file, span, format!("{} requires a call", kind.name())),
             crate::api::Lower::Value(helper) => {

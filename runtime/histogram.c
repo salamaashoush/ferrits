@@ -21,9 +21,11 @@
 #include "bigint.h"
 #include "collections.h"
 #include "fs.h"
+#include "text.h"
 
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -394,4 +396,49 @@ TsMap *ts_histogram_percentiles(TsHistogram *h) {
     *ts_map_insert(m, s.percentile, NULL) = bits;
   }
   return m;
+}
+
+TsMap *ts_histogram_percentiles_big(TsHistogram *h) {
+  TsMap *m = ts_map_new(0, NULL, &ts_elem_bigint);
+  Steps s = {.h = h, .index = -1};
+  while (step_percentile(&s)) {
+    TsBigInt *bi = ts_bigint_from_i64(s.value);
+    *ts_map_insert(m, s.percentile, NULL) = tsi_ptr_word(bi);
+  }
+  return m;
+}
+
+typedef struct {
+  double count;
+  double exceeds;
+  double max;
+  double mean;
+  double min;
+  TsMap *percentiles;
+  double stddev;
+} TsRecHistogramJson;
+
+TsRecHistogramJson *ts_histogram_to_json(TsHistogram *h, const TsElemOps *ops) {
+  (void)ops;
+  TsRecHistogramJson *r = ts_alloc((int64_t)sizeof *r);
+  r->count = (double)h->total;
+  r->min = (double)hist_min(h);
+  r->max = (double)hist_max(h);
+  r->mean = ts_histogram_mean(h);
+  r->exceeds = (double)h->exceeds;
+  r->stddev = ts_histogram_stddev(h);
+  TsMap *p = ts_map_new(1, NULL, NULL);
+  Steps s = {.h = h, .index = -1};
+  while (step_percentile(&s)) {
+    char keybuf[32];
+    snprintf(keybuf, sizeof keybuf, "%g", s.percentile);
+    TsString *k = ts_str_new_lit(keybuf);
+    double value = (double)s.value;
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    *ts_map_insert(p, 0, k) = bits;
+    ts_str_drop(k);
+  }
+  r->percentiles = p;
+  return r;
 }

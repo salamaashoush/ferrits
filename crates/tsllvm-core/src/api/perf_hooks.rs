@@ -37,6 +37,14 @@ fn elu_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     record::ty(r, "Elu")
 }
 
+fn node_timing_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "NodeTiming")
+}
+
+fn perf_json_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "PerfJson")
+}
+
 members! {
     "performance" {
         fn now() -> Num = Lower::Rt("ts_perf_now", &[]);
@@ -79,10 +87,10 @@ members! {
         // later one first.
         opt0 eventLoopUtilization(_, _) -> _ from elu_ty =
             Lower::Custom(crate::build::lower::process::elu);
-        prop nodeTiming() -> _ = Lower::Todo;
-        // Node's answer carries `nodeTiming`, so this waits on that one rather
-        // than on anything of its own.
-        fn toJSON() -> _ = Lower::Todo;
+        prop nodeTiming() -> _ from node_timing_ty =
+            Lower::Rt("ts_perf_node_timing", &[Ops]);
+        fn toJSON() -> _ from perf_json_ty =
+            Lower::Rt("ts_perf_to_json", &[Ops, OpsOf("NodeTiming"), OpsOf("Elu")]);
     }
 
     "perf_hooks.performance" {
@@ -105,8 +113,10 @@ members! {
             Lower::Rt("ts_perf_entries_by_type", &[At(0)]);
         opt0 eventLoopUtilization(_, _) -> _ from elu_ty =
             Lower::Custom(crate::build::lower::process::elu);
-        prop nodeTiming() -> _ = Lower::Todo;
-        fn toJSON() -> _ = Lower::Todo;
+        prop nodeTiming() -> _ from node_timing_ty =
+            Lower::Rt("ts_perf_node_timing", &[Ops]);
+        fn toJSON() -> _ from perf_json_ty =
+            Lower::Rt("ts_perf_to_json", &[Ops, OpsOf("NodeTiming"), OpsOf("Elu")]);
     }
 
     // What the two answer, and what the three `getEntries` members hand back.
@@ -129,11 +139,5 @@ members! {
         // and a histogram of the gaps between its ticks.
         opt0 monitorEventLoopDelay(Opts) -> IntervalHistogram =
             Lower::Custom(crate::build::lower::histogram::monitor);
-        // Declared and not built. A recordable histogram is the same counts
-        // under a second surface, `record` and `add` in place of `enable` and
-        // `disable`, with a layout the program chooses; a sliding window is a
-        // ring of them.
-        fn createHistogram(Opts) -> _ = Lower::Todo;
-        fn createSlidingWindowHistogram(Opts) -> _ = Lower::Todo;
     }
 }

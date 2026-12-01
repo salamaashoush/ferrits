@@ -22,6 +22,11 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_event_composed", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_stop_propagation", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_stop_immediate", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_target", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_current_target", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_composed_path", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_source", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_ports", "ptr", &["ptr"], Flag::NOUNWIND),
     // Which of `data`'s three is in the box, and the three readers. The switch
     // is the compiler's, in `build::lower::event_obj::data`: it is the side
     // that knows the tags the sum hands its members.

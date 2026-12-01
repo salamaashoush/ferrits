@@ -47,6 +47,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The two optional readings this is a span between, as null pointers where
     // the call left them out.
     rt("ts_perf_elu", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_perf_node_timing", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_perf_to_json", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_set_uncaught_capture", "void", &["ptr"], Flag::NONE),
+    rt("ts_has_uncaught_capture", "i32", &[], Flag::NOUNWIND),
     // The user timing half: the entries a program marks and measures, and the
     // buffer they go into. `measure` names a mark that was never set the way
     // node does, which is a `SyntaxError` and so the one of these that throws.
@@ -85,6 +89,25 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `runtime/os.c`, being mostly what the machine is: the report and the
     // header inside it, each with its own counting operations.
     rt("ts_process_report", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_process_write_report", "ptr", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_report_compact", "i32", &[], Flag::NOUNWIND),
+    rt("ts_report_set_compact", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_report_directory", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_report_set_directory", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_report_filename", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_report_set_filename", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_report_signal", "ptr", &[], Flag::NOUNWIND),
+    rt("ts_report_set_signal", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_report_on_fatal", "i32", &[], Flag::NOUNWIND),
+    rt("ts_report_set_on_fatal", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_report_on_signal", "i32", &[], Flag::NOUNWIND),
+    rt("ts_report_set_on_signal", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_report_on_uncaught", "i32", &[], Flag::NOUNWIND),
+    rt("ts_report_set_on_uncaught", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_report_exclude_network", "i32", &[], Flag::NOUNWIND),
+    rt("ts_report_set_exclude_network", "void", &["i32"], Flag::NOUNWIND),
+    rt("ts_report_exclude_env", "i32", &[], Flag::NOUNWIND),
+    rt("ts_report_set_exclude_env", "void", &["i32"], Flag::NOUNWIND),
     // `runtime/async.c`, which owns the timers and the check queue it counts.
     rt("ts_active_resources", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
 ];

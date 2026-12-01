@@ -8,6 +8,7 @@
 
 #include "arraybuffer.h"
 #include "blob.h"
+#include "collections.h"
 #include "except.h"
 #include "text.h"
 
@@ -75,6 +76,8 @@ struct TsEvent {
   // for a value the program chose and nothing here knows the shape of. Node
   // types it `any`.
   void *detail;
+  TsEventTarget *target;
+  TsEventTarget *current_target;
 };
 
 // The head every value a program's class may extend begins with, which is
@@ -133,6 +136,8 @@ void ts_event_drop(void *p) {
   if (e->filename) ts_str_drop(e->filename);
   if (e->error && e->error_ops) e->error_ops->drop(e->error);
   if (e->detail) tsi_unknown_ops->drop(e->detail);
+  if (e->target) ts_target_drop(e->target);
+  if (e->current_target) ts_target_drop(e->current_target);
   ts_free(e, (int64_t)sizeof(TsEvent));
 }
 
@@ -550,6 +555,9 @@ void ts_target_remove(TsEventTarget *t, TsString *type, void *cb) {
 // either.
 int32_t ts_target_dispatch(TsEventTarget *t, TsEvent *ev) {
   if (!t || !ev) return 1;
+  if (ev->target) ts_target_drop(ev->target);
+  ts_target_dup(t);
+  ev->target = t;
   TsString *type = tsi_event_type(ev);
   int count = 0;
   for (TsTargetEntry *e = t->head; e; e = e->next)
@@ -572,6 +580,9 @@ int32_t ts_target_dispatch(TsEventTarget *t, TsEvent *ev) {
       if (e->once) e->spent = 1;
     }
     t->walking++;
+    if (ev->current_target) ts_target_drop(ev->current_target);
+    ts_target_dup(t);
+    ev->current_target = t;
     tsi_event_phase(ev, TSI_EV_ENTER);
     for (int i = 0; i < taken; i++) {
       if (es[i]->off) continue;
@@ -582,6 +593,10 @@ int32_t ts_target_dispatch(TsEventTarget *t, TsEvent *ev) {
       if (tsi_event_phase(ev, TSI_EV_STOPPED)) break;
     }
     tsi_event_phase(ev, TSI_EV_LEAVE);
+    if (ev->current_target) {
+      ts_target_drop(ev->current_target);
+      ev->current_target = NULL;
+    }
     t->walking--;
     for (int i = 0; i < taken; i++) ts_closure_drop(cbs[i]);
     if (es != inline_es) free(es);
@@ -627,4 +642,39 @@ void tsi_target_release(void *p) {
 
 void tsi_target_free(void *p) {
   ts_free(p, (int64_t)sizeof(TsEventTarget));
+}
+
+TsEventTarget *ts_event_target(TsEvent *e) {
+  if (e && e->target) {
+    ts_target_dup(e->target);
+    return e->target;
+  }
+  return (TsEventTarget *)tsi_null;
+}
+
+TsEventTarget *ts_event_current_target(TsEvent *e) {
+  if (e && e->current_target) {
+    ts_target_dup(e->current_target);
+    return e->current_target;
+  }
+  return (TsEventTarget *)tsi_null;
+}
+
+TsArray *ts_event_composed_path(TsEvent *e) {
+  TsArray *a = ts_array_new(TS_PTR, 0, &ts_elem_target);
+  if (e && e->current_target) {
+    ts_target_dup(e->current_target);
+    ts_store_ptr(ts_array_push_slot(a), e->current_target);
+  }
+  return a;
+}
+
+TsEventTarget *ts_event_source(TsEvent *e) {
+  (void)e;
+  return (TsEventTarget *)tsi_null;
+}
+
+TsArray *ts_event_ports(TsEvent *e) {
+  (void)e;
+  return ts_array_new(TS_PTR, 0, &ts_elem_target);
 }

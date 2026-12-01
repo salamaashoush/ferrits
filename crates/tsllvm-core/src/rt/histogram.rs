@@ -32,4 +32,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_histogram_min_big", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_histogram_max_big", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_histogram_percentile_big", "ptr", &["ptr", "double"], Flag::LOOP),
+    rt("ts_histogram_percentiles_big", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_histogram_to_json", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
 ];

@@ -4950,6 +4950,14 @@ impl<'a> Infer<'a> {
         Some(answer.unwrap_or(Ty::Num))
     }
 
+    pub(super) fn api_property_ty(&mut self, surface: &str, prop: &str) -> Option<Ty> {
+        let m = crate::api::find(surface, prop)?;
+        if !m.is_property {
+            return None;
+        }
+        Some(self.prop_rule(m, &Ty::Void).unwrap_or_else(|| (m.ret)(&Ty::Void)))
+    }
+
     /// `hint` is what the position the call sits in expects, where it says
     /// anything. Only one member reads it: `Array.from({ length: n })` has
     /// nothing in its argument to say what the array holds, and TypeScript

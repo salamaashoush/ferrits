@@ -256,6 +256,33 @@ records! {
     // `utilization` is NaN over a span of nothing, which is node's answer for
     // a reading taken against itself.
     Elu { idle: Num, active: Num, utilization: Num }
+    NodeTiming {
+        name: Str,
+        entryType: Str,
+        startTime: Num,
+        duration: Num,
+        nodeStart: Num,
+        v8Start: Num,
+        bootstrapComplete: Num,
+        environment: Num,
+        loopStart: Num,
+        loopExit: Num,
+        idleTime: Num,
+    }
+    PerfJson {
+        nodeTiming: (Rec<NodeTiming>),
+        timeOrigin: Num,
+        eventLoopUtilization: (Rec<Elu>),
+    }
+    HistogramJson {
+        count: Num,
+        min: Num,
+        max: Num,
+        mean: Num,
+        exceeds: Num,
+        stddev: Num,
+        percentiles: (Record<Num>),
+    }
 
     // What `path.parse` answers. Every member is a string and an absent one
     // is empty rather than missing, which is node's own shape: `parse("x")`
@@ -784,7 +811,7 @@ pub fn layout(r: &Record) -> Result<String, String> {
             // operations travel on the array rather than in the layout.
             // `FileHandle.read` is what wanted this, node handing the caller's
             // own buffer back beside the count.
-            Ty::Array(_) | Ty::TypedArray(_) => "ptr",
+            Ty::Array(_) | Ty::TypedArray(_) | Ty::Dict(_) => "ptr",
             other => {
                 return Err(format!(
                     "`{}.{}` is a {other}, which a record may not hold: only a \

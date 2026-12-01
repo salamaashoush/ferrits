@@ -1,0 +1,265 @@
+// `node:perf_hooks` overlay: adds `createHistogram` and
+// `createSlidingWindowHistogram` beside the C-backed `performance` and
+// `monitorEventLoopDelay` table.
+
+export * from "tsllvm:internal/perf_hooks";
+
+export interface CreateHistogramOptions {
+  lowest?: number | bigint;
+  highest?: number | bigint;
+  figures?: number;
+}
+
+export interface HistogramJSON {
+  count: number;
+  min: number;
+  max: number;
+  mean: number;
+  exceeds: number;
+  stddev: number;
+  percentiles: Record<string, number>;
+}
+
+const MAX_I64 = 9223372036854775807n;
+
+export class RecordableHistogram {
+  #lowest: number;
+  #highest: number;
+  #samples: number[] = [];
+  #exceeds = 0;
+  #lastDeltaNs: bigint = 0n;
+
+  constructor(options?: CreateHistogramOptions) {
+    const low = options?.lowest !== undefined ? Number(options.lowest) : 1;
+    const high = options?.highest !== undefined ? Number(options.highest) : Number.MAX_SAFE_INTEGER;
+    const figures = options?.figures ?? 3;
+    if (!Number.isInteger(low) || low < 1) {
+      throw new RangeError("The value of \"options.lowest\" is out of range");
+    }
+    if (!Number.isInteger(high) || high < low * 2) {
+      throw new RangeError("The value of \"options.highest\" is out of range");
+    }
+    if (!Number.isInteger(figures) || figures < 1 || figures > 5) {
+      throw new RangeError("The value of \"options.figures\" is out of range");
+    }
+    this.#lowest = low;
+    this.#highest = high;
+  }
+
+  record(val: number | bigint): void {
+    const n = typeof val === "bigint" ? Number(val) : val;
+    if (!Number.isInteger(n) || n < 1) {
+      throw new RangeError("The value of \"val\" is out of range");
+    }
+    if (n > this.#highest) {
+      this.#exceeds++;
+      return;
+    }
+    const clamped = n < this.#lowest ? this.#lowest : n;
+    this.#samples.push(clamped);
+  }
+
+  recordDelta(): void {
+    const now = process.hrtime.bigint();
+    if (this.#lastDeltaNs !== 0n) {
+      const delta = now - this.#lastDeltaNs;
+      if (delta > 0n) this.record(delta);
+    }
+    this.#lastDeltaNs = now;
+  }
+
+  add(other: RecordableHistogram): void {
+    for (let i = 0; i < other.#samples.length; i++) {
+      this.record(other.#samples[i]!);
+    }
+    this.#exceeds += other.#exceeds;
+  }
+
+  reset(): void {
+    this.#samples = [];
+    this.#exceeds = 0;
+    this.#lastDeltaNs = 0n;
+  }
+
+  get count(): number {
+    return this.#samples.length;
+  }
+
+  get countBigInt(): bigint {
+    return BigInt(this.#samples.length);
+  }
+
+  get exceeds(): number {
+    return this.#exceeds;
+  }
+
+  get exceedsBigInt(): bigint {
+    return BigInt(this.#exceeds);
+  }
+
+  get min(): number {
+    if (this.#samples.length === 0) return Number(MAX_I64);
+    let m = this.#samples[0]!;
+    for (let i = 1; i < this.#samples.length; i++) {
+      if (this.#samples[i]! < m) m = this.#samples[i]!;
+    }
+    return m;
+  }
+
+  get minBigInt(): bigint {
+    if (this.#samples.length === 0) return MAX_I64;
+    return BigInt(this.min);
+  }
+
+  get max(): number {
+    if (this.#samples.length === 0) return 0;
+    let m = this.#samples[0]!;
+    for (let i = 1; i < this.#samples.length; i++) {
+      if (this.#samples[i]! > m) m = this.#samples[i]!;
+    }
+    return m;
+  }
+
+  get maxBigInt(): bigint {
+    return BigInt(this.max);
+  }
+
+  get mean(): number {
+    const n = this.#samples.length;
+    if (n === 0) return NaN;
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += this.#samples[i]!;
+    return sum / n;
+  }
+
+  get stddev(): number {
+    const n = this.#samples.length;
+    if (n === 0) return NaN;
+    const mean = this.mean;
+    let acc = 0;
+    for (let i = 0; i < n; i++) {
+      const d = this.#samples[i]! - mean;
+      acc += d * d;
+    }
+    return Math.sqrt(acc / n);
+  }
+
+  percentile(percentile: number): number {
+    if (typeof percentile !== "number" || Number.isNaN(percentile) || percentile <= 0 || percentile > 100) {
+      throw new RangeError("The value of \"percentile\" is out of range. It must be > 0 and <= 100");
+    }
+    const n = this.#samples.length;
+    if (n === 0) return 0;
+    const sorted = this.#samples.slice().sort((a, b) => a - b);
+    const idx = Math.min(n - 1, Math.max(0, Math.ceil((percentile / 100) * n) - 1));
+    return sorted[idx]!;
+  }
+
+  percentileBigInt(percentile: number): bigint {
+    return BigInt(this.percentile(percentile));
+  }
+
+  get percentiles(): Map<number, number> {
+    const out = new Map<number, number>();
+    const n = this.#samples.length;
+    if (n === 0) {
+      out.set(0, 0);
+      return out;
+    }
+    const sorted = this.#samples.slice().sort((a, b) => a - b);
+    out.set(0, sorted[0]!);
+    out.set(50, sorted[Math.min(n - 1, Math.max(0, Math.ceil(0.5 * n) - 1))]!);
+    out.set(75, sorted[Math.min(n - 1, Math.max(0, Math.ceil(0.75 * n) - 1))]!);
+    out.set(100, sorted[n - 1]!);
+    return out;
+  }
+
+  get percentilesBigInt(): Map<number, bigint> {
+    const out = new Map<number, bigint>();
+    for (const [k, v] of this.percentiles) {
+      out.set(k, BigInt(v));
+    }
+    return out;
+  }
+
+  toJSON(): HistogramJSON {
+    const perc: Record<string, number> = {};
+    for (const [k, v] of this.percentiles) {
+      perc[String(k)] = v;
+    }
+    return {
+      count: this.count,
+      min: this.min,
+      max: this.max,
+      mean: this.mean,
+      exceeds: this.exceeds,
+      stddev: this.stddev,
+      percentiles: perc,
+    };
+  }
+}
+
+export interface SlidingWindowHistogramOptions extends CreateHistogramOptions {
+  chunks: number;
+  recordsPerChunk?: number;
+  chunkDuration?: number;
+}
+
+export class SlidingWindowHistogram {
+  #chunks: RecordableHistogram[];
+  #recordsPerChunk: number;
+  #current = 0;
+  #inCurrent = 0;
+
+  constructor(options: SlidingWindowHistogramOptions) {
+    if (!Number.isInteger(options.chunks) || options.chunks < 1) {
+      throw new RangeError("The value of \"options.chunks\" is out of range");
+    }
+    const hasRecords = options.recordsPerChunk !== undefined;
+    const hasDuration = options.chunkDuration !== undefined;
+    if (hasRecords === hasDuration) {
+      throw new TypeError("The argument 'options' must specify exactly one of \"chunkDuration\" or \"recordsPerChunk\"");
+    }
+    this.#recordsPerChunk = options.recordsPerChunk ?? 1000;
+    this.#chunks = [];
+    for (let i = 0; i < options.chunks; i++) {
+      this.#chunks.push(new RecordableHistogram(options));
+    }
+  }
+
+  record(val: number | bigint): void {
+    this.#chunks[this.#current]!.record(val);
+    this.#inCurrent++;
+    if (this.#inCurrent >= this.#recordsPerChunk) {
+      this.#inCurrent = 0;
+      this.#current = (this.#current + 1) % this.#chunks.length;
+      this.#chunks[this.#current]!.reset();
+    }
+  }
+
+  reset(): void {
+    for (let i = 0; i < this.#chunks.length; i++) {
+      this.#chunks[i]!.reset();
+    }
+    this.#current = 0;
+    this.#inCurrent = 0;
+  }
+
+  snapshot(): RecordableHistogram {
+    const merged = new RecordableHistogram();
+    for (let i = 0; i < this.#chunks.length; i++) {
+      merged.add(this.#chunks[i]!);
+    }
+    return merged;
+  }
+}
+
+export function createHistogram(options?: CreateHistogramOptions): RecordableHistogram {
+  return new RecordableHistogram(options);
+}
+
+export function createSlidingWindowHistogram(
+  options: SlidingWindowHistogramOptions,
+): SlidingWindowHistogram {
+  return new SlidingWindowHistogram(options);
+}

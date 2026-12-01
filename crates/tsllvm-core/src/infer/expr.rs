@@ -1218,7 +1218,7 @@ impl<'a> Infer<'a> {
                         {
                             return t;
                         }
-                        if let Some(t) = crate::api::property(&module, &member) {
+                        if let Some(t) = self.api_property_ty(&module, &member) {
                             return t;
                         }
                         // A member imported by name and read rather than
@@ -5376,7 +5376,7 @@ impl<'a> Infer<'a> {
             // been here since `Math`; the read half had not, so a static that
             // is a value rather than a function was "not defined".
             if crate::api::has_surface(&g)
-                && let Some(t) = crate::api::property(&g, &prop)
+                && let Some(t) = self.api_property_ty(&g, &prop)
             {
                 return t;
             }
