@@ -208,7 +208,14 @@ struct Walk<'x> {
     answers: Vec<Node>,
     /// Values a callee left held by a cycle of heap objects.
     cyclic: HashSet<Node>,
+    /// True once `edges` exceeds `WALK_EDGE_BUDGET`; callers bail out to their
+    /// sound conservative fallback (`Summary::unknown`, no stack/region promotion).
+    overflowed: bool,
 }
+
+/// Cap on points-to graph edges per body to prevent O(N^2) blowup on massive
+/// switch/dispatcher CFGs while remaining 100% sound via conservative fallback.
+const WALK_EDGE_BUDGET: usize = 32_768;
 
 fn rvalue_may_act(rv: &RValue) -> bool {
     matches!(
@@ -325,6 +332,7 @@ impl<'x> Walk<'x> {
             by_held: HashMap::default(),
             answers: Vec::new(),
             cyclic: HashSet::default(),
+            overflowed: false,
         };
         if params {
             for (i, &p) in body.params.iter().enumerate() {
@@ -343,7 +351,14 @@ impl<'x> Walk<'x> {
 
     #[inline]
     fn add_edge(&mut self, held: Node, holder: Node) {
+        if self.overflowed {
+            return;
+        }
         if self.edge_keys.insert(Node::edge_key(held, holder)) {
+            if self.edges.len() >= WALK_EDGE_BUDGET {
+                self.overflowed = true;
+                return;
+            }
             self.edges.push((held, holder));
             let hp = holder.pack();
             self.by_holder.entry(hp).or_default().push(held);
@@ -468,8 +483,14 @@ impl<'x> Walk<'x> {
             return;
         }
         for &h in held {
+            if self.overflowed {
+                return;
+            }
             for &holder in holders {
                 self.add_edge(h, holder);
+                if self.overflowed {
+                    return;
+                }
             }
         }
     }
@@ -915,9 +936,12 @@ impl<'x> Walk<'x> {
 
     fn settle(&mut self) {
         for _ in 0..32 {
-            if !self.pass() {
+            if self.overflowed || !self.pass() {
                 return;
             }
+        }
+        if self.overflowed {
+            return;
         }
         let all: Vec<Node> = self.pts.iter().flatten().copied().collect();
         self.leave(&all);
@@ -1148,13 +1172,70 @@ fn opaque(body: &Body) -> bool {
     body.coroutine.is_some() || body.is_async || body.is_generator
 }
 
-fn summarise(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Summary {
+/// Immutable `Sync` projection of the `Analysis` fields read during storage
+/// planning so per-body summary, placement, and region walks can run in
+/// parallel across CPU cores without any `unsafe`.
+struct LayoutView<'a> {
+    classes: &'a HashMap<String, crate::infer::ClassInfo>,
+    shapes: &'a [crate::infer::Shape],
+    slot_shapes: Vec<bool>,
+    slot_classes: HashSet<&'a str>,
+}
+
+impl<'a> LayoutView<'a> {
+    fn new(a: &'a Analysis) -> Self {
+        let mut union_shapes: HashSet<u32> = HashSet::default();
+        let mut union_classes: HashSet<&'a str> = HashSet::default();
+        for u in &a.unions {
+            for (_, m) in &u.members {
+                match m {
+                    FieldOwner::Shape(i) => {
+                        union_shapes.insert(*i);
+                    }
+                    FieldOwner::Class(c) => {
+                        union_classes.insert(c.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let slot_shapes: Vec<bool> = a
+            .shapes
+            .iter()
+            .enumerate()
+            .map(|(idx, sh)| {
+                let i = idx as u32;
+                !sh.open
+                    && sh.key_orders.len() <= 1
+                    && crate::infer::shape_presence_words(a, i) == 0
+                    && !a.widened_layout(i)
+                    && !union_shapes.contains(&i)
+            })
+            .collect();
+        let slot_classes: HashSet<&'a str> = a
+            .classes
+            .iter()
+            .filter(|(c, info)| {
+                info.presence_words == 0
+                    && crate::infer::Infer::native_of(a, c).is_none()
+                    && !union_classes.contains(c.as_str())
+            })
+            .map(|(c, _)| c.as_str())
+            .collect();
+        Self { classes: &a.classes, shapes: &a.shapes, slot_shapes, slot_classes }
+    }
+}
+
+fn summarise(body: &Body, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -> Summary {
     let n = body.params.len();
     if opaque(body) {
         return Summary::unknown(n);
     }
     let mut w = Walk::new(body, sums, true);
     w.settle();
+    if w.overflowed {
+        return Summary::unknown(n);
+    }
     let gone = w.gone();
     let outliving = w.outliving(&HashSet::default());
     let mut s = Summary::empty(n);
@@ -1282,7 +1363,7 @@ fn answer_named(func: &Callee, args: &[Operand], sums: &HashMap<String, Summary>
 /// helper may leave there unseen.
 /// Whether a field can hold an object: one that cannot is never left holding
 /// one, whatever is stored into it.
-fn objectish_field(a: &Analysis, owner: &FieldOwner, index: u32) -> bool {
+fn objectish_field(a: &LayoutView<'_>, owner: &FieldOwner, index: u32) -> bool {
     let pick = |fs: &[crate::infer::Field]| fs.get(index as usize).map(|f| f.ty.clone());
     let ty = match owner {
         FieldOwner::Class(c) => a.classes.get(c).and_then(|i| pick(&i.fields)),
@@ -1292,7 +1373,7 @@ fn objectish_field(a: &Analysis, owner: &FieldOwner, index: u32) -> bool {
     ty.is_none_or(|t| objectish(&t))
 }
 
-fn dirtied(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, a: &Analysis) -> HashSet<Node> {
+fn dirtied(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -> HashSet<Node> {
     let bits: HashSet<LocalId> = body
         .blocks
         .iter()
@@ -1463,6 +1544,9 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
     }
     let mut w = Walk::new(body, sums, false);
     w.settle();
+    if w.overflowed {
+        return placed;
+    }
     // What the body answers belongs to its caller, and its parameters are
     // the caller's objects: a store into either outlives the frame.
     let answered = w.answers.clone();
@@ -1616,27 +1700,16 @@ struct Out {
 /// A layout a frame can hold an answer of with nothing about it but its
 /// fields: no presence words, no record of what the type does not declare,
 /// no view it is read through.
-fn slot_layout(a: &Analysis, ty: &crate::ty::Ty) -> bool {
+fn slot_layout(a: &LayoutView<'_>, ty: &crate::ty::Ty) -> bool {
     use crate::ty::Ty;
-    let union_member = |o: &FieldOwner| a.unions.iter().any(|u| u.members.iter().any(|(_, m)| m == o));
     match ty {
-        Ty::Class(c) => {
-            a.classes.get(c).is_some_and(|i| i.presence_words == 0)
-                && crate::infer::Infer::native_of(a, c).is_none()
-                && !union_member(&FieldOwner::Class(c.clone()))
-        }
-        Ty::Shape(i) => a.shapes.get(*i as usize).is_some_and(|sh| {
-            !sh.open
-                && sh.key_orders.len() <= 1
-                && crate::infer::shape_presence_words(a, *i) == 0
-                && !a.widened_layout(*i)
-                && !union_member(&FieldOwner::Shape(*i))
-        }),
+        Ty::Class(c) => a.slot_classes.contains(c.as_str()),
+        Ty::Shape(i) => a.slot_shapes.get(*i as usize).copied().unwrap_or(false),
         _ => false,
     }
 }
 
-fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Option<Out> {
+fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -> Option<Out> {
     if !regionable(body) || body.is_async || body.is_generator || body.name.ends_with(REGION) || body.name.ends_with(OUT) {
         return None;
     }
@@ -1960,6 +2033,7 @@ fn read_rests(bodies: &mut [Body]) -> Vec<(usize, BlockId, usize, RValue, u32)> 
 pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let t0 = std::time::Instant::now();
+    let view = LayoutView::new(a);
     let rests = read_rests(bodies);
     let mut sums: HashMap<String, Summary> = HashMap::default();
     for body in bodies.iter() {
@@ -2062,32 +2136,170 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
     let mut queued = vec![false; n_bodies];
     let mut visits = vec![0u32; n_bodies];
     let mut settled = true;
-    let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let max_threads = cores.clamp(1, 16);
+
+    // Group SCCs into topological DAG waves (callees strictly below callers) so
+    // independent SCCs at the same depth can be summarised in parallel.
+    let mut level = vec![0usize; sccs.len()];
+    let mut max_level = 0usize;
     for (cid, comp) in sccs.iter().enumerate() {
+        let mut lv = 0usize;
         for &bi in comp {
-            queued[bi] = true;
-            work.push_back(bi);
-        }
-        while let Some(bi) = work.pop_front() {
-            queued[bi] = false;
-            if visits[bi] >= 64 {
-                settled = false;
-                break;
+            for &ci in &callees[bi] {
+                let ccid = scc_id[ci];
+                if ccid != cid {
+                    lv = lv.max(level[ccid] + 1);
+                }
             }
-            visits[bi] += 1;
-            let body = &bodies[bi];
-            let s = summarise(body, &sums, a);
-            let cur = sums.get_mut(&body.name).expect("a summary for every body");
-            let mut next = cur.clone();
-            next.join(&s);
-            if next != *cur {
-                *cur = next;
-                for &ci in &callers[bi] {
-                    if scc_id[ci] == cid && !queued[ci] {
-                        queued[ci] = true;
-                        work.push_back(ci);
+        }
+        level[cid] = lv;
+        max_level = max_level.max(lv);
+    }
+    let mut waves: Vec<Vec<usize>> = vec![Vec::new(); max_level + 1];
+    for (cid, &lv) in level.iter().enumerate() {
+        waves[lv].push(cid);
+    }
+
+    let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for wave in &waves {
+        let mut par_singles: Vec<usize> = Vec::new();
+        let mut other_sccs: Vec<usize> = Vec::new();
+        for &cid in wave {
+            let comp = &sccs[cid];
+            if comp.len() == 1 && !callees[comp[0]].contains(&comp[0]) {
+                par_singles.push(comp[0]);
+            } else {
+                other_sccs.push(cid);
+            }
+        }
+        if par_singles.len() >= 16 && max_threads > 1 {
+            let threads = (par_singles.len() / 8).min(max_threads).max(1);
+            let chunk_len = par_singles.len().div_ceil(threads);
+            let bodies_ref = &*bodies;
+            let sums_ref = &sums;
+            let view_ref = &view;
+            let results: Vec<(usize, Summary)> = std::thread::scope(|s| {
+                let handles: Vec<_> = par_singles
+                    .chunks(chunk_len)
+                    .map(|slice| {
+                        s.spawn(move || {
+                            let mut out = Vec::with_capacity(slice.len());
+                            for &bi in slice {
+                                out.push((bi, summarise(&bodies_ref[bi], sums_ref, view_ref)));
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                let mut merged = Vec::with_capacity(par_singles.len());
+                for h in handles {
+                    merged.extend(h.join().expect("storage fixpt worker panicked"));
+                }
+                merged
+            });
+            for (bi, s) in results {
+                visits[bi] += 1;
+                let cur = sums.get_mut(&bodies[bi].name).expect("a summary for every body");
+                cur.join(&s);
+            }
+        } else {
+            for bi in par_singles {
+                visits[bi] += 1;
+                let s = summarise(&bodies[bi], &sums, &view);
+                let cur = sums.get_mut(&bodies[bi].name).expect("a summary for every body");
+                cur.join(&s);
+            }
+        }
+
+        for cid in other_sccs {
+            let comp = &sccs[cid];
+            if comp.len() >= 32 && max_threads > 1 {
+                let mut frontier: Vec<usize> = comp.clone();
+                while !frontier.is_empty() {
+                    if frontier.iter().any(|&bi| visits[bi] >= 64) {
+                        settled = false;
+                        break;
+                    }
+                    let results: Vec<(usize, Summary)> = if frontier.len() >= 16 {
+                        let threads = (frontier.len() / 8).min(max_threads).max(1);
+                        let chunk_len = frontier.len().div_ceil(threads);
+                        let bodies_ref = &*bodies;
+                        let sums_ref = &sums;
+                        let view_ref = &view;
+                        std::thread::scope(|s| {
+                            let handles: Vec<_> = frontier
+                                .chunks(chunk_len)
+                                .map(|slice| {
+                                    s.spawn(move || {
+                                        let mut out = Vec::with_capacity(slice.len());
+                                        for &bi in slice {
+                                            out.push((bi, summarise(&bodies_ref[bi], sums_ref, view_ref)));
+                                        }
+                                        out
+                                    })
+                                })
+                                .collect();
+                            let mut merged = Vec::with_capacity(frontier.len());
+                            for h in handles {
+                                merged.extend(h.join().expect("storage scc worker panicked"));
+                            }
+                            merged
+                        })
+                    } else {
+                        frontier.iter().map(|&bi| (bi, summarise(&bodies[bi], &sums, &view))).collect()
+                    };
+                    let mut next_frontier = Vec::new();
+                    for (bi, s) in results {
+                        visits[bi] += 1;
+                        let cur = sums.get_mut(&bodies[bi].name).expect("a summary for every body");
+                        let mut next = cur.clone();
+                        next.join(&s);
+                        if next != *cur {
+                            *cur = next;
+                            for &ci in &callers[bi] {
+                                if scc_id[ci] == cid && !queued[ci] {
+                                    queued[ci] = true;
+                                    next_frontier.push(ci);
+                                }
+                            }
+                        }
+                    }
+                    for &ci in &next_frontier {
+                        queued[ci] = false;
+                    }
+                    frontier = next_frontier;
+                }
+            } else {
+                for &bi in comp {
+                    queued[bi] = true;
+                    work.push_back(bi);
+                }
+                while let Some(bi) = work.pop_front() {
+                    queued[bi] = false;
+                    if visits[bi] >= 64 {
+                        settled = false;
+                        break;
+                    }
+                    visits[bi] += 1;
+                    let body = &bodies[bi];
+                    let s = summarise(body, &sums, &view);
+                    let cur = sums.get_mut(&body.name).expect("a summary for every body");
+                    let mut next = cur.clone();
+                    next.join(&s);
+                    if next != *cur {
+                        *cur = next;
+                        for &ci in &callers[bi] {
+                            if scc_id[ci] == cid && !queued[ci] {
+                                queued[ci] = true;
+                                work.push_back(ci);
+                            }
+                        }
                     }
                 }
+            }
+            if !settled {
+                break;
             }
         }
         if !settled {
@@ -2121,8 +2333,32 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
     let mut outs: HashMap<String, Out> = HashMap::default();
     // Each body read once; one handing on another's answer qualifies once
     // that one does, which runs over the names until nothing more does.
-    let mut pending: Vec<(String, Out)> =
-        bodies.iter().filter_map(|b| answers_fresh(b, &sums, a).map(|o| (b.name.clone(), o))).collect();
+    let mut pending: Vec<(String, Out)> = if bodies.len() >= 128 && max_threads > 1 {
+        let chunk_len = bodies.len().div_ceil(max_threads);
+        let bodies_ref = &*bodies;
+        let sums_ref = &sums;
+        let view_ref = &view;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = bodies_ref
+                .chunks(chunk_len)
+                .map(|slice| {
+                    s.spawn(move || {
+                        slice
+                            .iter()
+                            .filter_map(|b| answers_fresh(b, sums_ref, view_ref).map(|o| (b.name.clone(), o)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::new();
+            for h in handles {
+                merged.extend(h.join().expect("storage outs worker panicked"));
+            }
+            merged
+        })
+    } else {
+        bodies.iter().filter_map(|b| answers_fresh(b, &sums, &view).map(|o| (b.name.clone(), o))).collect()
+    };
     loop {
         let before = pending.len();
         let (ready, rest): (Vec<_>, Vec<_>) = pending
@@ -2184,7 +2420,7 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
         .filter_map(|n| bodies.iter().find(|b| &&b.name == n).map(|b| out_variant(b, &outs[*n], &outs, a)))
         .collect();
     for v in &variants {
-        let s = summarise(v, &sums, a);
+        let s = summarise(v, &sums, &view);
         sums.insert(v.name.clone(), s);
     }
     bodies.extend(variants);
@@ -2192,9 +2428,31 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
         eprintln!("    storage.outs: {} ms", t1.elapsed().as_millis());
     }
     let t2 = std::time::Instant::now();
+    let placed_all: Vec<Placed> = if bodies.len() >= 128 && max_threads > 1 {
+        let chunk_len = bodies.len().div_ceil(max_threads);
+        let bodies_ref = &*bodies;
+        let sums_ref = &sums;
+        let outs_ref = &outs;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = bodies_ref
+                .chunks(chunk_len)
+                .map(|slice| {
+                    s.spawn(move || {
+                        slice.iter().map(|b| place(b, sums_ref, outs_ref)).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(bodies_ref.len());
+            for h in handles {
+                merged.extend(h.join().expect("storage place worker panicked"));
+            }
+            merged
+        })
+    } else {
+        bodies.iter().map(|b| place(b, &sums, &outs)).collect()
+    };
     let mut group: u32 = 0;
-    for body in bodies.iter_mut() {
-        let placed = place(body, &sums, &outs);
+    for (body, placed) in bodies.iter_mut().zip(placed_all) {
         let calls = placed.calls.clone();
         for &(b, i) in &placed.alone {
             frame(&mut body.blocks[b as usize].stmts[i].kind);
@@ -2255,7 +2513,7 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
         eprintln!("    storage.place: {} ms", t2.elapsed().as_millis());
     }
     let t3 = std::time::Instant::now();
-    regions(bodies, &sums, a);
+    regions(bodies, &sums, &view);
     if phase {
         eprintln!("    storage.regions: {} ms", t3.elapsed().as_millis());
     }
@@ -2372,7 +2630,7 @@ fn graph_of(w: &Walk<'_>, at: Node) -> HashSet<Node> {
 /// before the call, every local that can name the graph keeps it alive, and
 /// counting frees it whole where the last of them dies. The callee and what
 /// it calls to build the graph get variants that allocate into it.
-fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis) {
+fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) {
     let mut index: HashMap<String, usize> =
         bodies.iter().enumerate().map(|(i, b)| (b.name.clone(), i)).collect();
     let mut variants: HashMap<String, String> = HashMap::default();
@@ -2405,6 +2663,9 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
             }
             let mut w = Walk::new(body, sums, false);
             w.settle();
+            if w.overflowed {
+                continue;
+            }
             let answered = w.answers.clone();
             w.leave(&answered);
             let gone = w.gone();
@@ -2562,88 +2823,92 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &Analysis
         let (members, calls) = {
             let mut w = Walk::new(&v, sums, true);
             w.settle();
-            let gone = w.gone();
-            let roots: Vec<Node> = w
-                .answers
-                .iter()
-                .copied()
-                .chain((0..v.params.len() as u32).map(Node::Param))
-                .collect();
-            let member = |n: Node| {
-                matches!(n, Node::Site(..) | Node::Made(..))
-                    && !gone.contains(&n)
-                    && roots.iter().any(|&r| r == n || w.reaches(n, r))
-            };
-            // The allocations this body makes in the region: a member
-            // assigned to a local nothing else is assigned to, or one a split
-            // can give a local of its own.
-            let counts = def_counts(&v);
-            let mut placed: HashSet<Node> = HashSet::default();
-            for (b, blk) in v.blocks.iter().enumerate() {
-                for (i, st) in blk.stmts.iter().enumerate() {
-                    let StmtKind::Assign(place, rv) = &st.kind else { continue };
-                    let n = Node::Site(b as BlockId, i);
-                    let single = matches!(place, Place::Local(l) if counts[*l as usize] == 1);
-                    let splits = stored_ty(a, &v, place, rv).is_some();
-                    let makes = allocates(rv);
-                    if makes && member(n) && (single || splits) {
-                        placed.insert(n);
+            if w.overflowed {
+                (Vec::new(), Vec::new())
+            } else {
+                let gone = w.gone();
+                let roots: Vec<Node> = w
+                    .answers
+                    .iter()
+                    .copied()
+                    .chain((0..v.params.len() as u32).map(Node::Param))
+                    .collect();
+                let member = |n: Node| {
+                    matches!(n, Node::Site(..) | Node::Made(..))
+                        && !gone.contains(&n)
+                        && roots.iter().any(|&r| r == n || w.reaches(n, r))
+                };
+                // The allocations this body makes in the region: a member
+                // assigned to a local nothing else is assigned to, or one a split
+                // can give a local of its own.
+                let counts = def_counts(&v);
+                let mut placed: HashSet<Node> = HashSet::default();
+                for (b, blk) in v.blocks.iter().enumerate() {
+                    for (i, st) in blk.stmts.iter().enumerate() {
+                        let StmtKind::Assign(place, rv) = &st.kind else { continue };
+                        let n = Node::Site(b as BlockId, i);
+                        let single = matches!(place, Place::Local(l) if counts[*l as usize] == 1);
+                        let splits = stored_ty(a, &v, place, rv).is_some();
+                        let makes = allocates(rv);
+                        if makes && member(n) && (single || splits) {
+                            placed.insert(n);
+                        }
                     }
                 }
-            }
-            let mut members: Vec<(BlockId, usize, Option<LocalId>)> = Vec::new();
-            for (b, blk) in v.blocks.iter().enumerate() {
-                for (i, st) in blk.stmts.iter().enumerate() {
-                    let StmtKind::Assign(place, _) = &st.kind else { continue };
-                    let l = match place {
-                        Place::Local(l) => Some(*l),
-                        _ => None,
+                let mut members: Vec<(BlockId, usize, Option<LocalId>)> = Vec::new();
+                for (b, blk) in v.blocks.iter().enumerate() {
+                    for (i, st) in blk.stmts.iter().enumerate() {
+                        let StmtKind::Assign(place, _) = &st.kind else { continue };
+                        let l = match place {
+                            Place::Local(l) => Some(*l),
+                            _ => None,
+                        };
+                        if placed.contains(&Node::Site(b as BlockId, i)) {
+                            members.push((b as BlockId, i, l));
+                        }
+                    }
+                }
+                let mut calls: Vec<CallSite> = Vec::new();
+                for site in call_sites(&v) {
+                    let bare = site.callee.trim_start_matches('@');
+                    let (Some(&gi), Some(s)) = (index.get(bare), sums.get(bare)) else { continue };
+                    // What the callee makes is its answer and whatever else it
+                    // leaves in an argument, and the region holds both or neither.
+                    let made = match site.at {
+                        Node::Site(b, i) => Node::Made(b, i),
+                        other => other,
                     };
-                    if placed.contains(&Node::Site(b as BlockId, i)) {
-                        members.push((b as BlockId, i, l));
+                    let answered = s.fresh && member(site.at);
+                    let left = s.fills.iter().any(|f| *f) && member(made);
+                    if !regionable(&bodies[gi]) || !(answered || left) || (s.fresh && !member(site.at)) {
+                        continue;
+                    }
+                    let args: Vec<Operand> = match site.stmt {
+                        Some(i) => match &v.blocks[site.block as usize].stmts[i].kind {
+                            StmtKind::Assign(_, RValue::Call { args, .. }) | StmtKind::Eval(RValue::Call { args, .. }) => args.clone(),
+                            _ => continue,
+                        },
+                        None => match &v.blocks[site.block as usize].term {
+                            Term::Call { args, .. } => args.clone(),
+                            _ => continue,
+                        },
+                    };
+                    // What the callee leaves inside an argument has to be the
+                    // region's too: a member, or one of this variant's own
+                    // parameters, which every region call site fills only with
+                    // members and frame objects.
+                    let fills_members = args.iter().enumerate().all(|(j, a)| {
+                        !Summary::flag(&s.fills, j)
+                            || w.of(a).iter().all(|&n| member(n) || matches!(n, Node::Param(_) | Node::ParamInside(_)))
+                    });
+                    if fills_members {
+                        calls.push(site);
                     }
                 }
+                // A local that can only ever name members holds no count of its
+                // own: the region keeps what it names.
+                (members, calls)
             }
-            let mut calls: Vec<CallSite> = Vec::new();
-            for site in call_sites(&v) {
-                let bare = site.callee.trim_start_matches('@');
-                let (Some(&gi), Some(s)) = (index.get(bare), sums.get(bare)) else { continue };
-                // What the callee makes is its answer and whatever else it
-                // leaves in an argument, and the region holds both or neither.
-                let made = match site.at {
-                    Node::Site(b, i) => Node::Made(b, i),
-                    other => other,
-                };
-                let answered = s.fresh && member(site.at);
-                let left = s.fills.iter().any(|f| *f) && member(made);
-                if !regionable(&bodies[gi]) || !(answered || left) || (s.fresh && !member(site.at)) {
-                    continue;
-                }
-                let args: Vec<Operand> = match site.stmt {
-                    Some(i) => match &v.blocks[site.block as usize].stmts[i].kind {
-                        StmtKind::Assign(_, RValue::Call { args, .. }) | StmtKind::Eval(RValue::Call { args, .. }) => args.clone(),
-                        _ => continue,
-                    },
-                    None => match &v.blocks[site.block as usize].term {
-                        Term::Call { args, .. } => args.clone(),
-                        _ => continue,
-                    },
-                };
-                // What the callee leaves inside an argument has to be the
-                // region's too: a member, or one of this variant's own
-                // parameters, which every region call site fills only with
-                // members and frame objects.
-                let fills_members = args.iter().enumerate().all(|(j, a)| {
-                    !Summary::flag(&s.fills, j)
-                        || w.of(a).iter().all(|&n| member(n) || matches!(n, Node::Param(_) | Node::ParamInside(_)))
-                });
-                if fills_members {
-                    calls.push(site);
-                }
-            }
-            // A local that can only ever name members holds no count of its
-            // own: the region keeps what it names.
-            (members, calls)
         };
         for site in calls {
             let Some((name, args)) = site_args(&mut v, &site) else { continue };
@@ -2705,44 +2970,29 @@ fn allocates(rv: &RValue) -> bool {
 fn body_regions(
     bodies: &mut [Body],
     sums: &HashMap<String, Summary>,
-    a: &Analysis,
+    a: &LayoutView<'_>,
     index: &HashMap<String, usize>,
     variants: &mut HashMap<String, String>,
     pending: &mut Vec<String>,
 ) {
-    for bi in 0..bodies.len() {
+    type RegionPlan = (Vec<(BlockId, usize, Option<LocalId>)>, Vec<CallSite>, Vec<LocalId>);
+    let plan_one = |bi: usize, bodies: &[Body]| -> Option<RegionPlan> {
         let body = &bodies[bi];
         if opaque(body) || body.small || body.is_entry || body.is_worker || body.is_teardown || body.name.ends_with(REGION) {
-            continue;
+            return None;
         }
-        let plan = {
-            // Fast pre-check: `body_regions` requires at least 2 candidate
-            // non-loop allocations or regionable calls.
-            let mut potential = 0usize;
-            for blk in &body.blocks {
-                for st in &blk.stmts {
-                    if let StmtKind::Assign(place, rv) = &st.kind
-                        && allocates(rv)
-                        && stored_ty(a, body, place, rv).is_some()
-                    {
-                        potential += 1;
-                    } else if let StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. })
-                        | StmtKind::Eval(RValue::Call { func: Callee::Static(n), .. }) = &st.kind
-                    {
-                        let bare = n.trim_start_matches('@');
-                        if index.get(bare).is_some_and(|&gi| {
-                            regionable(&bodies[gi])
-                                && sums.get(bare).is_some_and(|s| s.fresh || s.fills.iter().any(|f| *f))
-                        }) {
-                            potential += 1;
-                        }
-                    }
-                    if potential >= 2 {
-                        break;
-                    }
-                }
-                if potential < 2
-                    && let Term::Call { func: Callee::Static(n), .. } = &blk.term
+        // Fast pre-check: `body_regions` requires at least 2 candidate
+        // non-loop allocations or regionable calls.
+        let mut potential = 0usize;
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                if let StmtKind::Assign(place, rv) = &st.kind
+                    && allocates(rv)
+                    && stored_ty(a, body, place, rv).is_some()
+                {
+                    potential += 1;
+                } else if let StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. })
+                    | StmtKind::Eval(RValue::Call { func: Callee::Static(n), .. }) = &st.kind
                 {
                     let bare = n.trim_start_matches('@');
                     if index.get(bare).is_some_and(|&gi| {
@@ -2756,94 +3006,151 @@ fn body_regions(
                     break;
                 }
             }
-            if potential < 2 {
+            if potential < 2
+                && let Term::Call { func: Callee::Static(n), .. } = &blk.term
+            {
+                let bare = n.trim_start_matches('@');
+                if index.get(bare).is_some_and(|&gi| {
+                    regionable(&bodies[gi])
+                        && sums.get(bare).is_some_and(|s| s.fresh || s.fills.iter().any(|f| *f))
+                }) {
+                    potential += 1;
+                }
+            }
+            if potential >= 2 {
+                break;
+            }
+        }
+        if potential < 2 {
+            return None;
+        }
+        let mut w = Walk::new(body, sums, false);
+        w.settle();
+        if w.overflowed {
+            return None;
+        }
+        let answered = w.answers.clone();
+        w.leave(&answered);
+        let gone = w.gone();
+        let loops = looping(body);
+        let framed: HashSet<Node> = body
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, blk)| {
+                blk.stmts.iter().enumerate().filter_map(move |(i, st)| match &st.kind {
+                    StmtKind::Assign(_, RValue::New { on_stack: true, .. } | RValue::Object { on_stack: true, .. }) => {
+                        Some(Node::Site(b as BlockId, i))
+                    }
+                    _ => None,
+                })
+            })
+            .collect();
+        let mut members: Vec<(BlockId, usize, Option<LocalId>)> = Vec::new();
+        for (b, blk) in body.blocks.iter().enumerate() {
+            if loops.contains(&(b as BlockId)) {
                 continue;
             }
-            let mut w = Walk::new(body, sums, false);
-            w.settle();
-            let answered = w.answers.clone();
-            w.leave(&answered);
-            let gone = w.gone();
-            let loops = looping(body);
-            let framed: HashSet<Node> = body
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, blk)| {
-                    blk.stmts.iter().enumerate().filter_map(move |(i, st)| match &st.kind {
-                        StmtKind::Assign(_, RValue::New { on_stack: true, .. } | RValue::Object { on_stack: true, .. }) => {
-                            Some(Node::Site(b as BlockId, i))
-                        }
+            for (i, st) in blk.stmts.iter().enumerate() {
+                let StmtKind::Assign(place, rv) = &st.kind else { continue };
+                let n = Node::Site(b as BlockId, i);
+                let kept = matches!(place, Place::Local(l) if body.locals[*l as usize].borrows.is_some());
+                if allocates(rv) && !gone.contains(&n) && !kept && stored_ty(a, body, place, rv).is_some() {
+                    members.push((b as BlockId, i, match place {
+                        Place::Local(l) => Some(*l),
                         _ => None,
-                    })
+                    }));
+                }
+            }
+        }
+        let member_nodes: HashSet<Node> = members.iter().map(|&(b, i, _)| Node::Site(b, i)).collect();
+        let mut calls: Vec<CallSite> = Vec::new();
+        for site in call_sites(body) {
+            if loops.contains(&site.block) || gone.contains(&site.at) {
+                continue;
+            }
+            let bare = site.callee.trim_start_matches('@');
+            let (Some(&gi), Some(s)) = (index.get(bare), sums.get(bare)) else { continue };
+            if !regionable(&bodies[gi]) || !(s.fresh || s.fills.iter().any(|f| *f)) {
+                continue;
+            }
+            let args: Vec<Operand> = match site.stmt {
+                Some(i) => match &body.blocks[site.block as usize].stmts[i].kind {
+                    StmtKind::Assign(_, RValue::Call { args, .. }) | StmtKind::Eval(RValue::Call { args, .. }) => args.clone(),
+                    _ => continue,
+                },
+                None => match &body.blocks[site.block as usize].term {
+                    Term::Call { args, .. } => args.clone(),
+                    _ => continue,
+                },
+            };
+            let fills_ours = args.iter().enumerate().all(|(j, a)| {
+                !Summary::flag(&s.fills, j)
+                    || {
+                        let ns = w.of(a);
+                        !ns.is_empty() && ns.iter().all(|n| framed.contains(n) || member_nodes.contains(n))
+                    }
+            });
+            if fills_ours {
+                calls.push(site);
+            }
+        }
+        if members.len() + calls.len() < 2 {
+            return None;
+        }
+        let mut graph: HashSet<Node> = HashSet::default();
+        for &n in member_nodes.iter().chain(calls.iter().map(|c| &c.at)).chain(framed.iter()) {
+            graph.extend(graph_of(&w, n));
+        }
+        let made: HashSet<Node> = member_nodes.iter().copied().chain(calls.iter().map(|c| c.at)).collect();
+        // Nothing outside this frame may hold a member.
+        if w.edges.iter().any(|&(held, holder)| made.contains(&held) && holder != held.inside() && !graph.contains(&holder) && holder != held) {
+            return None;
+        }
+        let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
+            .filter(|l| w.pts_of(*l).iter().any(|n| graph.contains(n)))
+            .collect();
+        Some((members, calls, tainted))
+    };
+
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let max_threads = cores.clamp(1, 16);
+    let plans: Vec<(usize, RegionPlan)> = if bodies.len() >= 128 && max_threads > 1 {
+        let chunk_len = bodies.len().div_ceil(max_threads);
+        let bodies_ref = &*bodies;
+        let plan_ref = &plan_one;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..max_threads)
+                .filter_map(|t| {
+                    let lo = t * chunk_len;
+                    let hi = (lo + chunk_len).min(bodies_ref.len());
+                    if lo >= hi {
+                        return None;
+                    }
+                    Some(s.spawn(move || {
+                        let mut out = Vec::new();
+                        for bi in lo..hi {
+                            if let Some(p) = plan_ref(bi, bodies_ref) {
+                                out.push((bi, p));
+                            }
+                        }
+                        out
+                    }))
                 })
                 .collect();
-            let mut members: Vec<(BlockId, usize, Option<LocalId>)> = Vec::new();
-            for (b, blk) in body.blocks.iter().enumerate() {
-                if loops.contains(&(b as BlockId)) {
-                    continue;
-                }
-                for (i, st) in blk.stmts.iter().enumerate() {
-                    let StmtKind::Assign(place, rv) = &st.kind else { continue };
-                    let n = Node::Site(b as BlockId, i);
-                    let kept = matches!(place, Place::Local(l) if body.locals[*l as usize].borrows.is_some());
-                    if allocates(rv) && !gone.contains(&n) && !kept && stored_ty(a, body, place, rv).is_some() {
-                        members.push((b as BlockId, i, match place {
-                            Place::Local(l) => Some(*l),
-                            _ => None,
-                        }));
-                    }
-                }
+            let mut merged = Vec::new();
+            for h in handles {
+                merged.extend(h.join().expect("storage regions worker panicked"));
             }
-            let member_nodes: HashSet<Node> = members.iter().map(|&(b, i, _)| Node::Site(b, i)).collect();
-            let mut calls: Vec<CallSite> = Vec::new();
-            for site in call_sites(body) {
-                if loops.contains(&site.block) || gone.contains(&site.at) {
-                    continue;
-                }
-                let bare = site.callee.trim_start_matches('@');
-                let (Some(&gi), Some(s)) = (index.get(bare), sums.get(bare)) else { continue };
-                if !regionable(&bodies[gi]) || !(s.fresh || s.fills.iter().any(|f| *f)) {
-                    continue;
-                }
-                let args: Vec<Operand> = match site.stmt {
-                    Some(i) => match &body.blocks[site.block as usize].stmts[i].kind {
-                        StmtKind::Assign(_, RValue::Call { args, .. }) | StmtKind::Eval(RValue::Call { args, .. }) => args.clone(),
-                        _ => continue,
-                    },
-                    None => match &body.blocks[site.block as usize].term {
-                        Term::Call { args, .. } => args.clone(),
-                        _ => continue,
-                    },
-                };
-                let fills_ours = args.iter().enumerate().all(|(j, a)| {
-                    !Summary::flag(&s.fills, j)
-                        || {
-                            let ns = w.of(a);
-                            !ns.is_empty() && ns.iter().all(|n| framed.contains(n) || member_nodes.contains(n))
-                        }
-                });
-                if fills_ours {
-                    calls.push(site);
-                }
-            }
-            if members.len() + calls.len() < 2 {
-                continue;
-            }
-            let mut graph: HashSet<Node> = HashSet::default();
-            for &n in member_nodes.iter().chain(calls.iter().map(|c| &c.at)).chain(framed.iter()) {
-                graph.extend(graph_of(&w, n));
-            }
-            let made: HashSet<Node> = member_nodes.iter().copied().chain(calls.iter().map(|c| c.at)).collect();
-            // Nothing outside this frame may hold a member.
-            if w.edges.iter().any(|&(held, holder)| made.contains(&held) && holder != held.inside() && !graph.contains(&holder) && holder != held) {
-                continue;
-            }
-            let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
-                .filter(|l| w.pts_of(*l).iter().any(|n| graph.contains(n)))
-                .collect();
-            (members, calls, tainted)
-        };
+            merged
+        })
+    } else {
+        (0..bodies.len())
+            .filter_map(|bi| plan_one(bi, bodies).map(|p| (bi, p)))
+            .collect()
+    };
+
+    for (bi, plan) in plans {
         let (members, calls, tainted) = plan;
         let body = &mut bodies[bi];
         let r = body.new_temp(crate::ty::Ty::Region, crate::ty::Repr::F64);
@@ -2899,7 +3206,7 @@ fn body_regions(
 /// (such as a batch container and the objects pushed into it) whose owning
 /// locals all become dead at an in-loop re-initialisation point (`values = []`)
 /// lives in one region reset in O(1) via `ts_region_reset` at every reset site.
-fn reset_regions(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analysis) {
+fn reset_regions(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &LayoutView<'_>) {
     for body in bodies.iter_mut() {
         if opaque(body)
             || body.small
@@ -2939,6 +3246,9 @@ fn reset_regions(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analy
             }
             let mut w = Walk::new(body, sums, false);
             w.settle();
+            if w.overflowed {
+                continue;
+            }
             let answered = w.answers.clone();
             w.leave(&answered);
             let gone = w.gone();
@@ -3339,9 +3649,29 @@ enum Constant {
     No,
 }
 
-fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealing {
+fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -> Sealing {
     let mut w = Walk::new(body, sums, true);
     w.settle();
+    if w.overflowed {
+        let params: Vec<Node> = (0..body.params.len() as u32)
+            .flat_map(|i| [Node::Param(i), Node::ParamInside(i)])
+            .collect();
+        let unknown: HashSet<Node> = params.iter().copied().collect();
+        return Sealing {
+            name: body.name.clone(),
+            placed: HashSet::default(),
+            frames: HashSet::default(),
+            frame_locals: Vec::new(),
+            calls: Vec::new(),
+            handed: Vec::new(),
+            kept_strings: Vec::new(),
+            answers: vec![Node::Out],
+            edges: Vec::new(),
+            unknown,
+            sites: Vec::new(),
+            params,
+        };
+    }
     // The regions this body holds: the one a variant is handed last, and any
     // it makes itself.
     let mut regions: HashSet<LocalId> = HashSet::default();
@@ -3586,7 +3916,7 @@ fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &Analysis) -> Sealin
 /// variants and their callers, started from all of it holding: a variant
 /// that calls itself keeps what it has unless something else it does breaks
 /// it.
-fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analysis) {
+fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &LayoutView<'_>) {
     let holders: Vec<usize> = (0..bodies.len())
         .filter(|&i| {
             bodies[i].name.ends_with(REGION)
@@ -3598,7 +3928,30 @@ fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Analysis) {
     if holders.is_empty() {
         return;
     }
-    let facts: Vec<Sealing> = holders.iter().map(|&i| sealing(&bodies[i], sums, a)).collect();
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let max_threads = cores.clamp(1, 16);
+    let facts: Vec<Sealing> = if holders.len() >= 16 && max_threads > 1 {
+        let threads = (holders.len() / 8).min(max_threads).max(1);
+        let chunk_len = holders.len().div_ceil(threads);
+        let bodies_ref = &*bodies;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = holders
+                .chunks(chunk_len)
+                .map(|slice| {
+                    s.spawn(move || {
+                        slice.iter().map(|&i| sealing(&bodies_ref[i], sums, a)).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(holders.len());
+            for h in handles {
+                merged.extend(h.join().expect("storage seal worker panicked"));
+            }
+            merged
+        })
+    } else {
+        holders.iter().map(|&i| sealing(&bodies[i], sums, a)).collect()
+    };
     let variants: Vec<usize> = (0..facts.len()).filter(|&k| facts[k].name.ends_with(REGION)).collect();
     let mut pure: HashMap<String, bool> = variants.iter().map(|&k| (facts[k].name.clone(), true)).collect();
     // Which parameters of each variant every caller hands a member.
@@ -3780,7 +4133,7 @@ fn stores_into(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, graph
 
 /// The type of what an allocation statement makes, from the rvalue where it
 /// says, else from the place it is stored into.
-fn stored_ty(a: &Analysis, body: &Body, place: &Place, rv: &RValue) -> Option<crate::ty::Ty> {
+fn stored_ty(a: &LayoutView<'_>, body: &Body, place: &Place, rv: &RValue) -> Option<crate::ty::Ty> {
     use crate::ty::Ty;
     match rv {
         RValue::New { class, .. } => return Some(Ty::Class(class.clone())),
