@@ -3988,6 +3988,7 @@ impl<'a> Infer<'a> {
         }
         let params = info.ctor.clone().unwrap_or_default();
         let min = info.ctor_min;
+        let rest = info.ctor_rest;
         // A tuple spread is however many elements it has, so the arity is
         // counted after flattening rather than over the written arguments.
         let Some(flat) = self.flat_arguments(&n.arguments, n.span) else {
@@ -4001,35 +4002,67 @@ impl<'a> Infer<'a> {
         // implementation's own, which a matched signature has already
         // answered.
         let matched = self.ctor_overloads(&cname, &flat, n.span);
-        if matched != Some(true) && (flat.len() < min || flat.len() > params.len()) {
-            self.err(
-                n.span,
-                format!(
-                    "`new {cname}` expects {}..{} argument(s), got {}",
-                    min,
-                    params.len(),
-                    flat.len()
-                ),
-            );
+        let sig = ArgumentTypes { params: &params, min_args: min, rest };
+        let fixed = sig.fixed_count();
+        let unknown_len = flat.iter().any(|f| matches!(f, Flat::Rest(..)));
+        let count: usize = flat
+            .iter()
+            .map(|f| match f {
+                Flat::Rest(_, _, minimum) => *minimum,
+                _ => 1,
+            })
+            .sum();
+        let required = sig.required_count();
+        if matched != Some(true) {
+            if count < required {
+                self.err(
+                    n.span,
+                    if let Some(max) = sig.maximum_count() {
+                        format!(
+                            "`new {cname}` expects {required}..{max} argument(s), got {count}"
+                        )
+                    } else {
+                        format!(
+                            "`new {cname}` expects at least {required} argument(s), got {count}"
+                        )
+                    },
+                );
+            } else if !unknown_len
+                && let Some(max) = sig.maximum_count()
+                && count > max
+            {
+                self.err(
+                    n.span,
+                    format!(
+                        "`new {cname}` expects {required}..{max} argument(s), got {count}"
+                    ),
+                );
+            }
         }
-        for (i, (arg, want)) in flat.iter().zip(&params).enumerate() {
+        for (i, arg) in flat.iter().enumerate() {
+            let Some(want) = sig.argument_type(i).cloned() else { continue };
             match arg {
                 Flat::Expr(e) => {
-                    let got = self.tc_expr(e, Some(want));
-                    if !self.compatible(&got, want)
+                    let got = self.tc_expr(e, Some(&want));
+                    if !self.compatible(&got, &want)
+                        && i < fixed
                         && let Some(annotation) = self.ctor_param_annotation(&cname, i)
                     {
-                        self.refine_declared(annotation, e, &got, want);
+                        self.refine_declared(annotation, e, &got, &want);
                     }
-                    self.check(e.span(), &got, want);
+                    self.check(e.span(), &got, &want);
                 }
-                Flat::Spread(span, t) => self.check(*span, t, want),
-                // A constructor has no rest parameter here, so there is
-                // nothing that could take one.
-                Flat::Rest(span, _, _) => self.err(
-                    *span,
-                    "a spread argument must either have a tuple type or be passed to a rest parameter",
-                ),
+                Flat::Spread(span, t) => self.check(*span, t, &want),
+                Flat::Rest(span, t, _) => {
+                    if !rest || i < fixed {
+                        self.err(
+                            *span,
+                            "a spread argument must either have a tuple type or be passed to a rest parameter",
+                        );
+                    } else {
+                        self.check(*span, t, &want);
+                    }
+                }
             }
         }
         Ty::Class(cname)

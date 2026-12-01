@@ -1232,6 +1232,13 @@ impl<'a> Builder<'a> {
                 let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
                 self.bind_param(&p.pattern, p.initializer.as_deref(), ty, repr);
             }
+            if let Some(rest) = &m.value.params.rest {
+                let i = m.value.params.items.len();
+                let ty = params.get(i).cloned().unwrap_or(Ty::Void);
+                let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                let l = self.bind_param(&rest.rest.argument, None, ty, repr);
+                self.own_rest(&rest.rest.argument, l);
+            }
         }
 
         // A derived class with no constructor of its own gets the implicit
@@ -1260,7 +1267,7 @@ impl<'a> Builder<'a> {
                 forwarded.push(l);
             }
             // The trailing count an optional parameter needs travels with them.
-            if params.len() > info.ctor_min {
+            if info.ctor_takes_argc() {
                 let argc = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
                 self.body.params.push(argc);
                 forwarded.push(argc);
@@ -1270,7 +1277,7 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
-        self.reserve_argc(info.ctor_min < info.ctor.as_ref().map_or(0, Vec::len));
+        self.reserve_argc(info.ctor_takes_argc());
         self.bind_class_environment(cname, this)?;
         // A constructor's parameters can be captured too, and the cells they
         // need are owed here rather than left for whichever body is built

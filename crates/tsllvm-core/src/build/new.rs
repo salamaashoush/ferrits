@@ -199,10 +199,13 @@ impl<'a> Builder<'a> {
             let entry = self.fresh();
             self.start_entry(entry);
             let input = super::lambda::AdapterInput { sig, taken: &params, count };
-            let args: Vec<Operand> = info.ctor.iter().flatten().enumerate().map(|(i, ty)| {
-                let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
-                self.adapter_argument(&input, i, ty, i < info.ctor_min && !ty.is_opt(), repr)
-            }).collect();
+            let ctor_sig = crate::ty::FnTy::with_rest(
+                info.ctor.clone().unwrap_or_default(),
+                Ty::Class(class.to_string()),
+                info.ctor_min,
+                info.ctor_rest,
+            );
+            let args = self.adapter_arguments(&input, &ctor_sig, &info.ctor_repr);
             let obj = self.into_temp(RValue::New {
                 class: class.to_string(), args: if info.has_ctor { Vec::new() } else { args.clone() },
                 on_stack: false, ctor: !info.has_ctor,
@@ -221,7 +224,7 @@ impl<'a> Builder<'a> {
             if info.has_ctor {
                 let mut given = vec![obj.clone()];
                 given.extend(args);
-                if info.ctor.as_ref().map_or(0, Vec::len) > info.ctor_min {
+                if info.ctor_takes_argc() {
                     given.push(Operand::Copy(Place::Local(count)));
                 }
                 let call = self.call_with(Callee::Static(format!("ts.{class}.ctor")), given, Ty::Void, Repr::Int);
@@ -2160,11 +2163,11 @@ impl<'a> Builder<'a> {
         n: &'a NewExpression<'a>,
     ) -> R<Vec<Operand>> {
         let params = info.ctor.clone().unwrap_or_default();
-        let packed = self.lower_arguments(&n.arguments, n.span, &params, &info.ctor_repr, false)?;
+        let packed = self.lower_arguments(&n.arguments, n.span, &params, &info.ctor_repr, info.ctor_rest)?;
         let mut args = packed.values;
         // A caller that left optional arguments off still has to pass slots for
         // them, plus the count, so the constructor can apply its defaults.
-        if params.len() > info.ctor_min {
+        if info.ctor_takes_argc() {
             self.pad_argument_slots(&mut args, &params, &info.ctor_repr);
             args.push(packed.count);
         }

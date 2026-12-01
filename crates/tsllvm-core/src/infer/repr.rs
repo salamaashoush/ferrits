@@ -2204,16 +2204,20 @@ impl<'a> Infer<'a> {
                         _ => cname,
                     }
                 };
-                let ctor_repr = self
+                let (ctor_params, ctor_repr, ctor_rest, fixed) = self
                     .a
                     .classes
                     .get(&cname)
-                    .map(|c| c.ctor_repr.clone())
+                    .map(|c| {
+                        let fixed = c.ctor_repr.len().saturating_sub(usize::from(c.ctor_rest));
+                        (c.ctor.clone().unwrap_or_default(), c.ctor_repr.clone(), c.ctor_rest, fixed)
+                    })
                     .unwrap_or_default();
+                self.rp_spreads(&n.arguments);
                 for (i, arg) in n.arguments.iter().enumerate() {
                     let Some(e) = arg.as_expression() else { continue };
-                    let r = self.rp_expr(e);
-                    if r == Repr::F64 && i < ctor_repr.len() && ctor_repr[i] != Repr::F64
+                    let r = self.rp_parameter_argument(e, i, &ctor_params, ctor_rest);
+                    if r == Repr::F64 && i < fixed && ctor_repr[i] != Repr::F64
                         && let Some(c) = self.a.classes.get_mut(&cname)
                     {
                         c.ctor_repr[i] = Repr::F64;
@@ -2617,8 +2621,31 @@ impl<'a> Infer<'a> {
             return self.rp_args(c);
         }
         if matches!(&c.callee, Expression::Super(_)) {
-            for arg in &c.arguments {
-                if let Some(e) = arg.as_expression() {
+            let base_info = match &self.cur_fn {
+                Some(FnKey::Ctor(cls)) => self
+                    .a
+                    .classes
+                    .get(cls)
+                    .and_then(|ci| ci.base.clone())
+                    .and_then(|b| {
+                        let bi = self.a.classes.get(&b)?;
+                        let fixed = bi.ctor_repr.len().saturating_sub(usize::from(bi.ctor_rest));
+                        Some((b, bi.ctor.clone().unwrap_or_default(), bi.ctor_repr.clone(), bi.ctor_rest, fixed))
+                    }),
+                _ => None,
+            };
+            self.rp_spreads(&c.arguments);
+            for (i, arg) in c.arguments.iter().enumerate() {
+                let Some(e) = arg.as_expression() else { continue };
+                if let Some((base, params, ctor_repr, ctor_rest, fixed)) = &base_info {
+                    let r = self.rp_parameter_argument(e, i, params, *ctor_rest);
+                    if r == Repr::F64 && i < *fixed && ctor_repr[i] != Repr::F64
+                        && let Some(c) = self.a.classes.get_mut(base)
+                    {
+                        c.ctor_repr[i] = Repr::F64;
+                        self.changed = true;
+                    }
+                } else {
                     self.rp_expr(e);
                 }
             }

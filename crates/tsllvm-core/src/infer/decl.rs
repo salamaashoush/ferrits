@@ -8733,6 +8733,7 @@ impl<'a> Infer<'a> {
                 has_ctor: true,
                 ctor_repr: vec![Repr::F64, Repr::F64],
                 ctor_min: 0,
+                ctor_rest: false,
                 ctor_length: 1,
                 size: 24,
                 native: None,
@@ -8843,6 +8844,7 @@ impl<'a> Infer<'a> {
                 has_ctor: false,
                 ctor_repr: vec![],
                 ctor_min: 0,
+                ctor_rest: false,
                 ctor_length: 2,
                 size: 8,
                 native: None,
@@ -8909,6 +8911,7 @@ impl<'a> Infer<'a> {
                 has_ctor: false,
                 ctor_repr: vec![],
                 ctor_min: 0,
+                ctor_rest: false,
                 ctor_length: 0,
                 size: 8,
                 native: None,
@@ -8999,6 +9002,7 @@ impl<'a> Infer<'a> {
                     has_ctor: true,
                     ctor_repr: vec![Repr::F64; if name == "SuppressedError" { 3 } else { 2 }],
                     ctor_min: 0,
+                    ctor_rest: false,
                     ctor_length: if name == "SuppressedError" { 3 } else if name == "DOMException" { 0 } else { 1 },
                     size: 8,
                     native: None,
@@ -9953,6 +9957,7 @@ impl<'a> Infer<'a> {
             let mut ctor = None;
             let mut ctor_repr = vec![];
             let mut ctor_min = 0usize;
+            let mut ctor_rest = false;
             let mut ctor_length = 0usize;
             let mut statics: Vec<Field> = Vec::new();
             let mut static_methods: HashMap<String, String> = HashMap::default();
@@ -10330,15 +10335,6 @@ impl<'a> Infer<'a> {
                         }
                         match m.kind {
                             MethodDefinitionKind::Constructor => {
-                                // A signature with no body builds nothing, so
-                                // its rest parameter is only an argument list
-                                // `new` accepts.
-                                if f.params.rest.is_some() && f.body.is_some() {
-                                    self.err(
-                                        m.span,
-                                        "a constructor cannot take a rest parameter yet",
-                                    );
-                                }
                                 // An overload signature beside the
                                 // implementation: one of the argument lists
                                 // `new X` accepts. Recorded and not built, as
@@ -10408,6 +10404,7 @@ impl<'a> Infer<'a> {
                                 }
                                 ctor_repr = vec![Repr::Int; params.len()];
                                 ctor_min = required_args(&f.params);
+                                ctor_rest = f.params.rest.is_some();
                                 ctor_length = f.params.items.iter().take_while(|p| p.initializer.is_none()).count();
                                 ctor = Some(params);
                             }
@@ -10688,6 +10685,7 @@ impl<'a> Infer<'a> {
             c.ctor = ctor;
             c.ctor_repr = ctor_repr;
             c.ctor_min = ctor_min;
+            c.ctor_rest = ctor_rest;
             c.ctor_length = ctor_length;
         }
         self.defining.remove(&name);
@@ -10810,6 +10808,7 @@ impl<'a> Infer<'a> {
             c.ctor = b.ctor.clone();
             c.ctor_repr = b.ctor_repr.clone();
             c.ctor_min = b.ctor_min;
+            c.ctor_rest = b.ctor_rest;
         }
         // A base's unimplemented member stays unimplemented here unless this
         // class wrote a body for it. The methods above are already merged, so
@@ -13056,6 +13055,7 @@ pub(super) fn blank_class(name: String) -> ClassInfo {
         has_ctor: false,
         ctor_repr: vec![],
         ctor_min: 0,
+        ctor_rest: false,
         ctor_length: 0,
         size: 0,
         native: None,

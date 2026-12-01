@@ -1506,15 +1506,14 @@ impl<'a> Builder<'a> {
         };
         let info = self.a.classes[&base].clone();
         let params = info.ctor.clone().unwrap_or_default();
-        let mut args = vec![Operand::Copy(Place::Local(this))];
-        args.extend(self.args_as(c, &params, &info.ctor_repr)?);
-        if params.len() > info.ctor_min {
-            let given = c.arguments.len();
-            for (t, r) in params.iter().zip(&info.ctor_repr).skip(given) {
-                args.push(zero_of(t, *r));
-            }
-            args.push(Operand::Const(Const::Int(given as i64)));
+        let packed = self.lower_arguments(&c.arguments, c.span, &params, &info.ctor_repr, info.ctor_rest)?;
+        let mut call_args = packed.values;
+        if info.ctor_takes_argc() {
+            self.pad_argument_slots(&mut call_args, &params, &info.ctor_repr);
+            call_args.push(packed.count);
         }
+        let mut args = vec![Operand::Copy(Place::Local(this))];
+        args.extend(call_args);
         // A base with no constructor and no field initialisers has no body to
         // run, so there is no symbol to call: `abstract class S { abstract m() }`
         // and a subclass writing `super()` named one that was never emitted.

@@ -504,6 +504,7 @@ pub struct ClassInfo {
     pub constructor_surface: Option<crate::ty::FnTy>,
     pub ctor_repr: Vec<Repr>,
     pub ctor_min: usize,
+    pub ctor_rest: bool,
     /// The constructor's `length` as JavaScript counts it: the parameters
     /// before the first with a default, a TypeScript `?` counting, and zero
     /// for a class that wrote no constructor, derived or not.
@@ -538,6 +539,11 @@ pub fn native_class_base(name: &str) -> Option<Ty> {
 }
 
 impl ClassInfo {
+    pub fn ctor_takes_argc(&self) -> bool {
+        let fixed = self.ctor.as_ref().map_or(0, Vec::len).saturating_sub(usize::from(self.ctor_rest));
+        self.ctor_min < fixed
+    }
+
     pub fn constructor_type(&self) -> crate::ty::FnTy {
         if let Some(surface) = &self.constructor_surface {
             let mut sig = surface.clone();
@@ -549,7 +555,7 @@ impl ClassInfo {
             self.ctor.clone().unwrap_or_default(),
             Ty::Class(self.name.clone()),
             self.ctor_min,
-            false,
+            self.ctor_rest,
         );
         sig.construct = true;
         sig.abstract_construct = self.is_abstract;
