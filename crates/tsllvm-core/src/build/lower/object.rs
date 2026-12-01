@@ -3136,7 +3136,7 @@ impl<'a> Builder<'a> {
             }
             Ty::Array(elem) => {
                 let base = obj.local().expect("materialised array is a local");
-                let len = self.into_temp(RValue::Len(obj.clone()), Ty::Num, Repr::Int);
+                let len = self.into_temp(RValue::Len(obj), Ty::Num, Repr::Int);
                 let is_len = self.key_is(&key, "length");
                 let (at_len, check_idx, at_idx, miss, join) =
                     (self.fresh(), self.fresh(), self.fresh(), self.fresh(), self.fresh());
@@ -3164,7 +3164,7 @@ impl<'a> Builder<'a> {
                 let (rv, t, r) = self.convert(load, (*elem).clone(), er, &Ty::Any, Repr::F64);
                 let v = self.materialise(rv, t, r);
                 let d = self.make_descriptor_object(desc_shape, v, true, Operand::Const(Const::Bool(true)), true);
-                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                let (rv, _, _) = self.convert(d, desc_ty, Repr::F64, out_ty, Repr::F64);
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
 
@@ -3204,7 +3204,7 @@ impl<'a> Builder<'a> {
                 let (rv, t, r) = self.convert(ch, Ty::Str, Repr::F64, &Ty::Any, Repr::F64);
                 let v = self.materialise(rv, t, r);
                 let d = self.make_descriptor_object(desc_shape, v, false, Operand::Const(Const::Bool(true)), false);
-                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                let (rv, _, _) = self.convert(d, desc_ty, Repr::F64, out_ty, Repr::F64);
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
 
@@ -3282,7 +3282,7 @@ impl<'a> Builder<'a> {
                 let (rv, t, r) = self.convert(load, et, er, &Ty::Any, Repr::F64);
                 let v = self.materialise(rv, t, r);
                 let d = self.make_descriptor_object(desc_shape, v, true, Operand::Const(Const::Bool(true)), true);
-                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                let (rv, _, _) = self.convert(d, desc_ty, Repr::F64, out_ty, Repr::F64);
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
 
@@ -3322,7 +3322,7 @@ impl<'a> Builder<'a> {
                 );
                 let v = self.into_temp(val, Ty::Any, Repr::F64);
                 let d = self.make_descriptor_object(desc_shape, v, true, Operand::Const(Const::Bool(true)), true);
-                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                let (rv, _, _) = self.convert(d, desc_ty, Repr::F64, out_ty, Repr::F64);
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
 

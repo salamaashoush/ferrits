@@ -155,9 +155,10 @@ pub fn raw<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok(b.convert(call_rv, Ty::Str, Repr::F64, &cx.ty, cx.repr))
 }
 
-/// `String.prototype.{match, matchAll, search}` when given a string (or omitted)
-/// pattern rather than a `RegExp`: compiles `new RegExp(pattern, flags)` at run
-/// time and delegates to the dynamic regex matcher, matching Node.
+/// `String.prototype.{match, matchAll, search}` for string/omitted patterns.
+///
+/// Compiles `new RegExp(pattern, flags)` at run time and delegates to the
+/// dynamic regex matcher, matching Node.
 pub fn pattern<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let name = cx.name().to_string();
     let recv = cx.receiver(b)?;
