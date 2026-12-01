@@ -307,6 +307,9 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
   #lastWriteQueueSize = 0;
   #peerEnded = false;
   #timer: NodeJS.Timeout | null = null;
+  #timerDelay = 0;
+  #timerActive = false;
+  #timerAt = 0;
   #sockname: AddressInfo | null = null;
   #peername: AddressInfo | null = null;
   #setNoDelay: boolean;
@@ -499,7 +502,14 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
   // `_unrefTimer`: every read and write puts the idle clock back to zero.
   _unrefTimer(): void {
     for (let s: Socket | null = this; s !== null; s = s._parent) {
-      if (s.#timer) s.#timer.refresh();
+      if (s.#timer && s.#timerActive) {
+        if (s.#timerDelay >= 1000) {
+          const now = Date.now();
+          if (now - s.#timerAt < 250) continue;
+          s.#timerAt = now;
+        }
+        s.#timer.refresh();
+      }
     }
   }
 
@@ -510,19 +520,41 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
     this.timeout = msecs;
     if (typeof msecs !== "number") throw invalidArgType("msecs", "number", msecs);
     if (msecs < 0 || !Number.isFinite(msecs)) throw outOfRange("msecs", "a non-negative finite number", msecs);
-    if (this.#timer) clearTimeout(this.#timer);
-    this.#timer = null;
     if (msecs === 0) {
+      this.#timerActive = false;
+      if (this.#timer && this.#timerDelay < 1000) {
+        clearTimeout(this.#timer);
+        this.#timer = null;
+        this.#timerDelay = 0;
+      }
       if (callback !== undefined) this.removeListener("timeout", callback);
     } else {
-      this.#timer = setTimeout(() => this._onTimeout(), msecs);
-      this.#timer.unref();
+      if (this.#timer && msecs >= 1000 && this.#timerDelay === msecs) {
+        this.#timerActive = true;
+        const now = Date.now();
+        if (now - this.#timerAt >= 250) {
+          this.#timer.refresh();
+          this.#timerAt = now;
+        }
+      } else {
+        if (this.#timer) clearTimeout(this.#timer);
+        this.#timerDelay = msecs;
+        this.#timerActive = true;
+        this.#timerAt = Date.now();
+        this.#timer = setTimeout(() => this._onTimeout(), msecs);
+        this.#timer.unref();
+      }
       if (callback !== undefined) this.once("timeout", callback);
     }
     return this;
   }
 
   _onTimeout(): void {
+    if (!this.#timerActive) {
+      this.#timer = null;
+      this.#timerDelay = 0;
+      return;
+    }
     const handle = this.#handle;
     const last = this.#lastWriteQueueSize;
     if (last > 0 && handle) {
@@ -788,7 +820,12 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
   override _destroy(exception: Error | null, cb: Callback): void {
     this.connecting = false;
     for (let s: Socket | null = this; s !== null; s = s._parent) {
-      if (s.#timer) clearTimeout(s.#timer);
+      s.#timerActive = false;
+      s.#timerDelay = 0;
+      if (s.#timer) {
+        clearTimeout(s.#timer);
+        s.#timer = null;
+      }
     }
     const handle = this.#handle;
     if (handle) {

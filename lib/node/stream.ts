@@ -1008,6 +1008,11 @@ export class ReadableStateBase {
   erroredValue(): Error | null {
     return this.#errored;
   }
+
+  /// Mark a listener-free, buffer-empty dumped stream as ended and closed.
+  _markDumpedEnded(): void {
+    this.bits = (this.bits | kEnded | kEndEmitted | kDestroyed | kClosed | kCloseEmitted | kHasFlowing | kFlowing) & ~kReading;
+  }
 }
 
 // What a chunk is held as: the stream's own type in object mode, and the

@@ -315,6 +315,16 @@ class EventEmitterBase {
     return this.#max ?? defaultMax;
   }
 
+  /// Fast check for whether any listener is currently registered.
+  _hasAnyListeners(): boolean {
+    const slots = this.#slots;
+    if (slots === null || slots.size === 0) return false;
+    for (const slot of slots.values()) {
+      if (slot.count > 0) return true;
+    }
+    return false;
+  }
+
   /// The slot under a name where it holds a listener.
   protected _live(name: string | symbol): SlotBase | undefined {
     const slot = this.#slots?.get(name);

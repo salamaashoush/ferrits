@@ -178,7 +178,9 @@ export class ServerResponse extends OutgoingMessage {
       toStore = null;
     }
     if (checkInvalidHeaderChar(this.statusMessage)) throw new NodeTypeError("ERR_INVALID_CHAR", "Invalid character in statusMessage");
-    const statusLine = `HTTP/1.1 ${statusCode} ${this.statusMessage}\r\n`;
+    const statusLine = statusCode === 200 && this.statusMessage === "OK"
+      ? "HTTP/1.1 200 OK\r\n"
+      : `HTTP/1.1 ${statusCode} ${this.statusMessage}\r\n`;
     if (statusCode === 204 || statusCode === 304 || (statusCode >= 100 && statusCode <= 199)) this._hasBody = false;
     if (this._expect_continue && !this._sent100) this.shouldKeepAlive = false;
     this._storeHeader(statusLine, toStore);
@@ -695,8 +697,13 @@ function informationHeader(name: string, value: string): string {
 function clearIncoming(req: IncomingMessage): void {
   const parser = req.socket?.parser;
   if (parser && parser.incoming === req) {
-    if (req.readableEnded) parser.incoming = null;
-    else req.on("end", () => clearIncoming(req));
+    if (req.readableEnded) {
+      parser.incoming = null;
+    } else if (req._dumped && !req._hasAnyListeners() && req._readableState.length === 0) {
+      req._clearParserOnEnd = true;
+    } else {
+      req.once("end", () => clearIncoming(req));
+    }
   }
 }
 

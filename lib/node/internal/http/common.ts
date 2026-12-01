@@ -113,7 +113,12 @@ export class HTTPParser {
       stream.complete = true;
       const trailers = this.handle.trailers;
       if (trailers.length) stream._addHeaderLines(trailers, trailers.length, true);
-      stream.push(null);
+      if (stream._dumped && !stream._hasAnyListeners() && stream._readableState.length === 0) {
+        stream._readableState._markDumpedEnded();
+        if (stream._clearParserOnEnd && this.incoming === stream) this.incoming = null;
+      } else {
+        stream.push(null);
+      }
     }
     if (this.socket) readStart(this.socket);
   }

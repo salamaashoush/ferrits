@@ -127,6 +127,7 @@ export class IncomingMessage extends Readable<Buffer> {
   complete = false;
   _consuming = false;
   _dumped = false;
+  _clearParserOnEnd = false;
   // A response the client has given up on, whose body the parser drops.
   _skipPendingData = false;
   // The request a client's response answers.
@@ -288,6 +289,10 @@ export class IncomingMessage extends Readable<Buffer> {
   _dump(): void {
     if (!this._dumped) {
       this._dumped = true;
+      if (!this._hasAnyListeners() && this._readableState.length === 0) {
+        if (this.complete) this._readableState._markDumpedEnded();
+        return;
+      }
       this.removeAllListeners("data");
       this.resume();
     }

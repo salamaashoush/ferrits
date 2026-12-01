@@ -111,14 +111,32 @@ export function validateHeaderValue(name: string, value: OutgoingHttpHeader | un
 
 // The `Date` header, made once a second as node's `utcDate` does.
 let dateCache: string | null = null;
-function utcDate(): string {
-  if (dateCache === null) {
+let dateHeaderCache: string | null = null;
+function utcDateHeader(): string {
+  if (dateHeaderCache === null) {
     dateCache = new Date().toUTCString();
+    dateHeaderCache = "Date: " + dateCache + crlf;
     setTimeout(() => {
       dateCache = null;
+      dateHeaderCache = null;
     }, 1000 - new Date().getMilliseconds()).unref();
   }
-  return dateCache;
+  return dateHeaderCache;
+}
+
+let keepAliveHeaderTimeout = -1;
+let keepAliveHeaderMax = -1;
+let keepAliveHeaderCache = "";
+function keepAliveHeader(timeoutMs: number, maxReqs: number): string {
+  const seconds = Math.floor(timeoutMs / 1000);
+  const max = ~~maxReqs;
+  if (seconds !== keepAliveHeaderTimeout || max !== keepAliveHeaderMax) {
+    keepAliveHeaderTimeout = seconds;
+    keepAliveHeaderMax = max;
+    const maxPart = max > 0 ? `, max=${max}` : "";
+    keepAliveHeaderCache = `Keep-Alive: timeout=${seconds}${maxPart}\r\n`;
+  }
+  return keepAliveHeaderCache;
 }
 
 function byteLength(chunk: string | Uint8Array, encoding: BufferEncoding | undefined): number {
@@ -394,7 +412,7 @@ export class OutgoingMessage extends Stream {
       }
     }
     let header = state.header;
-    if (this.sendDate && !state.date) header += "Date: " + utcDate() + crlf;
+    if (this.sendDate && !state.date) header += utcDateHeader();
     if (this.chunkedEncoding && (this.statusCodeForHead() === 204 || this.statusCodeForHead() === 304)) {
       this.chunkedEncoding = false;
       this.shouldKeepAlive = false;
@@ -408,9 +426,7 @@ export class OutgoingMessage extends Stream {
       } else if (shouldSendKeepAlive) {
         header += "Connection: keep-alive\r\n";
         if (this._keepAliveTimeout && this._defaultKeepAlive) {
-          const seconds = Math.floor(this._keepAliveTimeout / 1000);
-          const max = ~~this._maxRequestsPerSocket > 0 ? `, max=${this._maxRequestsPerSocket}` : "";
-          header += `Keep-Alive: timeout=${seconds}${max}\r\n`;
+          header += keepAliveHeader(this._keepAliveTimeout, this._maxRequestsPerSocket);
         }
       } else {
         this._last = true;
@@ -468,7 +484,8 @@ export class OutgoingMessage extends Stream {
   #storeHeader(state: HeaderState, key: string, value: string, validate: boolean): void {
     if (validate) validateHeaderValue(key, value);
     state.header += key + ": " + value + crlf;
-    if (key.length < 4 || key.length > 17) return;
+    const len = key.length;
+    if (len !== 4 && len !== 6 && len !== 7 && len !== 10 && len !== 14 && len !== 17) return;
     switch (key.toLowerCase()) {
       case "connection":
         state.connection = true;
