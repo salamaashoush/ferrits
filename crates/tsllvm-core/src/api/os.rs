@@ -47,14 +47,8 @@ members! {
         fn userInfo() -> _ from user_info_ty = Lower::Rt("ts_os_user_info", &[Ops]);
         fn version() -> Str = Lower::Rt("ts_os_version", &[]);
 
-        // Declared and not built, for a reason that is not effort. An entry is
-        // `{ address, netmask, family, mac, internal, cidr }` for IPv4 and the
-        // same plus `scopeid` for IPv6, so the array holds two layouts rather
-        // than one. A record is a fixed layout the runtime writes by hand, and
-        // making `scopeid` optional would print `scopeid: undefined` on every
-        // IPv4 entry where node prints no such property at all. That is a
-        // divergence in `console.log`, so this stops instead.
-        fn networkInterfaces() -> Void = Lower::Todo;
+        fn _networkInterfaces() -> [_] from net_ifaces_ty =
+            Lower::Rt("ts_os_network_interfaces", &[Ops]);
     }
 
     // `os.constants`, whose members are numbers the platform fixes. Node
@@ -406,4 +400,8 @@ fn cpus_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 fn user_info_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     record::ty(r, "UserInfo")
+}
+
+fn net_ifaces_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Array(Arc::new(record::ty(r, "NetIfaceRaw")?)))
 }

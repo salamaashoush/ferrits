@@ -4,6 +4,8 @@
 // table's.
 
 import * as fd from "tsllvm:internal/fd";
+import * as fsBinding from "tsllvm:internal/fs";
+import * as fspBinding from "tsllvm:internal/fs/promises";
 import { invalidArgType } from "./internal/errors.ts";
 
 export * from "tsllvm:internal/fs";
@@ -186,4 +188,18 @@ export function fsync(descriptor: number, callback: NoParamCallback): void {
 
 export function fdatasync(descriptor: number, callback: NoParamCallback): void {
   fd.fdatasync(descriptor).then(() => callback(null), (err) => callback(fail(err)));
+}
+
+export interface OpenAsBlobOptions {
+  type?: string;
+}
+
+export async function openAsBlob(path: string, options?: OpenAsBlobOptions): Promise<Blob> {
+  const bytes = await fspBinding.readFile(path);
+  return options?.type !== undefined ? new Blob([bytes], { type: options.type }) : new Blob([bytes]);
+}
+
+export function openAsBlobSync(path: string, options?: OpenAsBlobOptions): Blob {
+  const bytes = fsBinding.readFileSync(path);
+  return options?.type !== undefined ? new Blob([bytes], { type: options.type }) : new Blob([bytes]);
 }

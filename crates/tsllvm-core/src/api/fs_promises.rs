@@ -108,19 +108,6 @@ members! {
         // is what comes back.
         fn mkdtemp(Str) -> (Promise<Str>) = Lower::Rt("ts_mkdtemp_async", &[At(0)]);
 
-        // Declared and not built, each for a reason the compiler would have to
-        // grow something to remove. A program reaching one is told which
-        // member is missing, by name.
-        //
-        // `watch` needs the platform's own notification interface, `inotify`
-        // here and `kqueue` on Darwin, behind a surface nothing here has.
-        //
-        // `lchmod` exists on macOS alone and node itself refuses it elsewhere.
-        // `constants` is a namespace of numbers rather than a function.
-        // Node 26's addition. It answers `{ path, remove }` with an
-        // `asyncDispose` beside them, so it needs an object layout the
-        // compiler would have to build and a `using` to be worth having.
-        fn mkdtempDisposable(Str) -> (Promise<Void>) = Lower::Todo;
         // The same handle `opendirSync` answers, opened on a pool thread. Its
         // options are refused by name for the reasons the synchronous half
         // gives.
@@ -132,9 +119,88 @@ members! {
         // a pattern that will not compile rejects that step and not the call.
         opt1 glob(_, _) -> _ from glob_ty =
             Lower::Custom(crate::build::lower::fs::glob_iter);
-        fn watch(Str) -> (Promise<Void>) = Lower::Todo;
-        fn lchmod(Str, Num) -> (Promise<Void>) = Lower::Todo;
-        prop constants() -> Num = Lower::Todo;
+    }
+
+    "fs/promises.constants" {
+        prop F_OK() -> Num = Lower::Const(I(0));
+        prop X_OK() -> Num = Lower::Const(I(1));
+        prop W_OK() -> Num = Lower::Const(I(2));
+        prop R_OK() -> Num = Lower::Const(I(4));
+
+        prop O_RDONLY() -> Num = Lower::Const(I(0));
+        prop O_WRONLY() -> Num = Lower::Const(I(1));
+        prop O_RDWR() -> Num = Lower::Const(I(2));
+        #[cfg(target_os = "linux")]
+        prop O_CREAT() -> Num = Lower::Const(I(0o100));
+        #[cfg(target_os = "linux")]
+        prop O_EXCL() -> Num = Lower::Const(I(0o200));
+        #[cfg(target_os = "linux")]
+        prop O_NOCTTY() -> Num = Lower::Const(I(0o400));
+        #[cfg(target_os = "linux")]
+        prop O_TRUNC() -> Num = Lower::Const(I(0o1000));
+        #[cfg(target_os = "linux")]
+        prop O_APPEND() -> Num = Lower::Const(I(0o2000));
+        #[cfg(target_os = "linux")]
+        prop O_NONBLOCK() -> Num = Lower::Const(I(0o4000));
+        #[cfg(target_os = "linux")]
+        prop O_DIRECTORY() -> Num = Lower::Const(I(0o200000));
+        #[cfg(target_os = "linux")]
+        prop O_NOFOLLOW() -> Num = Lower::Const(I(0o400000));
+        #[cfg(target_os = "linux")]
+        prop O_SYNC() -> Num = Lower::Const(I(0o4010000));
+        #[cfg(target_os = "linux")]
+        prop O_DSYNC() -> Num = Lower::Const(I(0o10000));
+        #[cfg(target_os = "linux")]
+        prop O_DIRECT() -> Num = Lower::Const(I(0o40000));
+        #[cfg(target_os = "linux")]
+        prop O_NOATIME() -> Num = Lower::Const(I(0o1000000));
+
+        #[cfg(not(target_os = "linux"))]
+        prop O_CREAT() -> Num = Lower::Const(I(0x200));
+        #[cfg(not(target_os = "linux"))]
+        prop O_EXCL() -> Num = Lower::Const(I(0x800));
+        #[cfg(not(target_os = "linux"))]
+        prop O_NOCTTY() -> Num = Lower::Const(I(0x20000));
+        #[cfg(not(target_os = "linux"))]
+        prop O_TRUNC() -> Num = Lower::Const(I(0x400));
+        #[cfg(not(target_os = "linux"))]
+        prop O_APPEND() -> Num = Lower::Const(I(0x8));
+        #[cfg(not(target_os = "linux"))]
+        prop O_NONBLOCK() -> Num = Lower::Const(I(0x4));
+        #[cfg(not(target_os = "linux"))]
+        prop O_DIRECTORY() -> Num = Lower::Const(I(0x100000));
+        #[cfg(not(target_os = "linux"))]
+        prop O_NOFOLLOW() -> Num = Lower::Const(I(0x100));
+        #[cfg(not(target_os = "linux"))]
+        prop O_SYNC() -> Num = Lower::Const(I(0x80));
+        #[cfg(not(target_os = "linux"))]
+        prop O_DSYNC() -> Num = Lower::Const(I(0x400000));
+
+        prop S_IFMT() -> Num = Lower::Const(I(0o170000));
+        prop S_IFREG() -> Num = Lower::Const(I(0o100000));
+        prop S_IFDIR() -> Num = Lower::Const(I(0o40000));
+        prop S_IFCHR() -> Num = Lower::Const(I(0o20000));
+        prop S_IFBLK() -> Num = Lower::Const(I(0o60000));
+        prop S_IFIFO() -> Num = Lower::Const(I(0o10000));
+        prop S_IFLNK() -> Num = Lower::Const(I(0o120000));
+        prop S_IFSOCK() -> Num = Lower::Const(I(0o140000));
+
+        prop S_IRWXU() -> Num = Lower::Const(I(0o700));
+        prop S_IRUSR() -> Num = Lower::Const(I(0o400));
+        prop S_IWUSR() -> Num = Lower::Const(I(0o200));
+        prop S_IXUSR() -> Num = Lower::Const(I(0o100));
+        prop S_IRWXG() -> Num = Lower::Const(I(0o70));
+        prop S_IRGRP() -> Num = Lower::Const(I(0o40));
+        prop S_IWGRP() -> Num = Lower::Const(I(0o20));
+        prop S_IXGRP() -> Num = Lower::Const(I(0o10));
+        prop S_IRWXO() -> Num = Lower::Const(I(0o7));
+        prop S_IROTH() -> Num = Lower::Const(I(0o4));
+        prop S_IWOTH() -> Num = Lower::Const(I(0o2));
+        prop S_IXOTH() -> Num = Lower::Const(I(0o1));
+
+        prop COPYFILE_EXCL() -> Num = Lower::Const(I(1));
+        prop COPYFILE_FICLONE() -> Num = Lower::Const(I(2));
+        prop COPYFILE_FICLONE_FORCE() -> Num = Lower::Const(I(4));
     }
 }
 

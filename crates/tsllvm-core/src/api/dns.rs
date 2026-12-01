@@ -198,6 +198,14 @@ fn soa_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Promise(Arc::new(record::ty(r, "Soa")?)))
 }
 
+fn naptr_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(record::ty(r, "Naptr")?)))))
+}
+
+fn caa_raw_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(Ty::Promise(Arc::new(Ty::Array(Arc::new(record::ty(r, "CaaRaw")?)))))
+}
+
 members! {
     // The callback half, which is node's older spelling of the same module.
     "dns" {
@@ -271,16 +279,10 @@ members! {
         fn resolveSoa(Str) -> _ from soa_ty =
             Lower::Rt("ts_dns_query_one", &[At(0), Const(F(6.0)), Ops]);
 
-        // These two are not blocked on the resolver, which reads them both
-        // already. They are blocked on the shape being fixed, and neither is.
-        //
-        // A CAA record's last key is its tag, so node answers `{ critical,
-        // type, issue }` for one and `{ critical, type, iodef }` for another.
-        // That is a union of layouts rather than a record, and a record with
-        // every tag optional would print the absent ones where node prints
-        // nothing. NAPTR is the same question asked about `replacement`.
-        fn resolveCaa(Str) -> _ = Lower::Todo;
-        fn resolveNaptr(Str) -> _ = Lower::Todo;
+        fn resolveNaptr(Str) -> _ from naptr_ty =
+            Lower::Rt("ts_dns_query_rec", &[At(0), Const(F(35.0)), Ops]);
+        fn _resolveCaa(Str) -> _ from caa_raw_ty =
+            Lower::Rt("ts_dns_query_rec", &[At(0), Const(F(257.0)), Ops]);
         // `getnameinfo`, which is the other half of `lookup` rather than
         // anything the resolver does: an address and a port back to a host
         // name and a service name. The address is parsed rather than resolved,

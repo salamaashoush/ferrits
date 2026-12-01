@@ -227,6 +227,11 @@ records! {
     // printing. Writing the C struct in the order below is the mistake
     // `abi-check` exists to catch.
     Srv { name: Str, port: Num, priority: Num, weight: Num, type: Str }
+    Naptr {
+        flags: Str, service: Str, regexp: Str, replacement: Str,
+        order: Num, preference: Num, type: (Opt<Str>),
+    }
+    CaaRaw { critical: Num, tag: Str, value: Str }
 
     // What `statfsSync` answers about the filesystem a path is on. Eight
     // numbers, in node's order, which is `statvfs`'s own except that `type` is
@@ -264,6 +269,16 @@ records! {
     // flattened version would write five more fields at the top level.
     CpuTimes { user: Num, nice: Num, sys: Num, idle: Num, irq: Num }
     CpuInfo { model: Str, speed: Num, times: (Rec<CpuTimes>) }
+    NetIfaceRaw {
+        address: Str,
+        cidr: (Null<Str>),
+        family: Str,
+        internal: Bool,
+        mac: Str,
+        name: Str,
+        netmask: Str,
+        scopeid: Num,
+    }
 
     // What `subtle.generateKey` answers for the algorithms that have two
     // halves. Node enumerates `publicKey` first and bun the other way round,

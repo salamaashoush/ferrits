@@ -12,8 +12,17 @@
 #include "text.h"
 
 #include <errno.h>
+#include <stdbool.h>
 #ifndef __wasi__
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <pwd.h>
+#if defined(__linux__)
+#include <netpacket/packet.h>
+#elif defined(__APPLE__)
+#include <net/if_dl.h>
+#endif
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -610,4 +619,122 @@ TsRecReport *ts_process_report(const TsElemOps *ops, const TsElemOps *header_ops
   TsRecReport *r = ts_alloc((int64_t)sizeof *r);
   r->header = h;
   return r;
+}
+
+typedef struct {
+  TsString *address;
+  TsString *cidr;
+  TsString *family;
+  bool internal;
+  TsString *mac;
+  TsString *name;
+  TsString *netmask;
+  double scopeid;
+} TsRecNetIfaceRaw;
+
+#ifndef __wasi__
+static int mask_prefix_bits(const uint8_t *bytes, size_t n) {
+  int bits = 0;
+  for (size_t i = 0; i < n; i++) {
+    uint8_t b = bytes[i];
+    if (b == 0xff) {
+      bits += 8;
+    } else {
+      while (b & 0x80) {
+        bits++;
+        b <<= 1;
+      }
+      break;
+    }
+  }
+  return bits;
+}
+
+static void find_mac_for_iface(struct ifaddrs *head, const char *name,
+                               char out[18]) {
+  strcpy(out, "00:00:00:00:00:00");
+  for (struct ifaddrs *p = head; p; p = p->ifa_next) {
+    if (!p->ifa_name || !p->ifa_addr || strcmp(p->ifa_name, name) != 0) continue;
+#if defined(__linux__)
+    if (p->ifa_addr->sa_family == AF_PACKET) {
+      const struct sockaddr_ll *sll = (const struct sockaddr_ll *)(const void *)p->ifa_addr;
+      if (sll->sll_halen == 6) {
+        snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x",
+                 sll->sll_addr[0], sll->sll_addr[1], sll->sll_addr[2],
+                 sll->sll_addr[3], sll->sll_addr[4], sll->sll_addr[5]);
+        return;
+      }
+    }
+#elif defined(__APPLE__)
+    if (p->ifa_addr->sa_family == AF_LINK) {
+      const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)(const void *)p->ifa_addr;
+      if (sdl->sdl_alen == 6) {
+        const uint8_t *ll = (const uint8_t *)LLADDR(sdl);
+        snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x",
+                 ll[0], ll[1], ll[2], ll[3], ll[4], ll[5]);
+        return;
+      }
+    }
+#endif
+  }
+}
+#endif
+
+TsArray *ts_os_network_interfaces(const TsElemOps *ops) {
+  TsArray *out = ts_array_new(TS_PTR, 0, ops);
+#ifndef __wasi__
+  struct ifaddrs *ifap = NULL;
+  if (getifaddrs(&ifap) != 0) return out;
+  for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+    if (!(ifa->ifa_flags & IFF_UP)) continue;
+    int fam = ifa->ifa_addr->sa_family;
+    if (fam != AF_INET && fam != AF_INET6) continue;
+    char addr[INET6_ADDRSTRLEN];
+    char mask[INET6_ADDRSTRLEN];
+    char cidr[INET6_ADDRSTRLEN + 8];
+    char mac[18];
+    addr[0] = '\0';
+    mask[0] = '\0';
+    int has_cidr = 0;
+    double scopeid = 0.0;
+    if (fam == AF_INET) {
+      const struct sockaddr_in *sin = (const struct sockaddr_in *)(const void *)ifa->ifa_addr;
+      if (!inet_ntop(AF_INET, &sin->sin_addr, addr, sizeof addr)) continue;
+      if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+        const struct sockaddr_in *ms = (const struct sockaddr_in *)(const void *)ifa->ifa_netmask;
+        if (inet_ntop(AF_INET, &ms->sin_addr, mask, sizeof mask)) {
+          int bits = mask_prefix_bits((const uint8_t *)&ms->sin_addr, 4);
+          snprintf(cidr, sizeof cidr, "%s/%d", addr, bits);
+          has_cidr = 1;
+        }
+      }
+    } else {
+      const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)(const void *)ifa->ifa_addr;
+      if (!inet_ntop(AF_INET6, &sin6->sin6_addr, addr, sizeof addr)) continue;
+      scopeid = (double)sin6->sin6_scope_id;
+      if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *ms6 = (const struct sockaddr_in6 *)(const void *)ifa->ifa_netmask;
+        if (inet_ntop(AF_INET6, &ms6->sin6_addr, mask, sizeof mask)) {
+          int bits = mask_prefix_bits((const uint8_t *)&ms6->sin6_addr, 16);
+          snprintf(cidr, sizeof cidr, "%s/%d", addr, bits);
+          has_cidr = 1;
+        }
+      }
+    }
+    find_mac_for_iface(ifap, ifa->ifa_name, mac);
+    TsRecNetIfaceRaw *r = ts_alloc((int64_t)sizeof *r);
+    r->address = ts_str_new_lit(addr);
+    r->cidr = has_cidr ? ts_str_new_lit(cidr) : (TsString *)tsi_null;
+    r->family = ts_str_new_lit(fam == AF_INET6 ? "IPv6" : "IPv4");
+    r->internal = (ifa->ifa_flags & IFF_LOOPBACK) != 0;
+    r->mac = ts_str_new_lit(mac);
+    r->name = ts_str_new_lit(ifa->ifa_name);
+    r->netmask = ts_str_new_lit(mask);
+    r->scopeid = scopeid;
+    ts_store_ptr(ts_array_push_slot(out), r);
+  }
+  freeifaddrs(ifap);
+#endif
+  return out;
 }

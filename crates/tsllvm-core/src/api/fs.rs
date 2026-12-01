@@ -177,10 +177,6 @@ members! {
         // lowering.
         opt1 watch(Str, Opts, (Fn(Str, (Null<Str>)) -> Void)) -> FSWatcher =
             Lower::Custom(crate::build::lower::fs::watch);
-        // A `Blob` over a file, read when it is read: node 19's promise form
-        // and node 26.10's synchronous one.
-        opt1 openAsBlob(Str, Opts) -> _ = Lower::Todo;
-        opt1 openAsBlobSync(Str, Opts) -> _ = Lower::Todo;
 
         // A stat every `interval`, compared with the one the last poll took.
         // The listener is `(curr, prev)` and both are a `Stats` whatever
@@ -196,7 +192,8 @@ members! {
             Lower::Custom(crate::build::lower::fs::unwatch_file);
 
         // macOS alone has this, and node refuses it everywhere else.
-        fn lchmodSync(Str, Num) -> Void = Lower::Todo;
+        fn lchmodSync(Str, Num) -> Void =
+            Lower::Refused("lchmodSync is only supported on macOS; Linux has no lchmod syscall");
         // The callback forms, which node keeps for compatibility and
         // documents as the ones not to use. Every one of them is
         // `fs/promises`'s call of the same name with a reaction on the end,

@@ -1174,7 +1174,7 @@ impl<'a> Infer<'a> {
                     }
                     _ => sig,
                 };
-                let ret = if sig.is_async { Ty::Promise(Arc::new(sig.ret)) } else { sig.ret };
+                let ret = sig.call_result();
                 (sig.params, ret, sig.min_args, false)
             }
         };

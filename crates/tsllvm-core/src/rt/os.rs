@@ -30,4 +30,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     // can name a shape, so both travel as arguments.
     rt("ts_os_cpus", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_os_user_info", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_os_network_interfaces", "ptr", &["ptr"], Flag::NOUNWIND),
 ];

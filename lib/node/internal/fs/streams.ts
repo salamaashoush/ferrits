@@ -513,6 +513,8 @@ declare global {
   interface FileHandle {
     createReadStream(options?: ReadStreamOptions): ReadStream;
     createWriteStream(options?: WriteStreamOptions): WriteStream;
+    readLines(options?: ReadStreamOptions): AsyncGenerator<string>;
+    readableWebStream(options?: { autoClose?: boolean }): ReadableStream<Uint8Array>;
   }
 }
 
@@ -524,4 +526,71 @@ FileHandle.prototype.createReadStream = function (options?: ReadStreamOptions): 
 
 FileHandle.prototype.createWriteStream = function (options?: WriteStreamOptions): WriteStream {
   return new WriteStream(undefined, { ...options, fd: this });
+};
+
+FileHandle.prototype.readLines = function (options?: ReadStreamOptions): AsyncGenerator<string> {
+  const fh = this;
+  const start = options?.start ?? 0;
+  const end = options?.end;
+  async function* iterate(): AsyncGenerator<string> {
+    const buf = Buffer.allocUnsafe(16384);
+    const decoder = new TextDecoder("utf-8");
+    let leftover = "";
+    let pos = start;
+    while (true) {
+      let toRead = buf.byteLength;
+      if (end !== undefined) {
+        const rem = end - pos + 1;
+        if (rem <= 0) break;
+        if (rem < toRead) toRead = rem;
+      }
+      const res = await fh.read(buf, 0, toRead, pos);
+      if (res.bytesRead === 0) break;
+      pos += res.bytesRead;
+      leftover += decoder.decode(buf.subarray(0, res.bytesRead), { stream: true });
+      let idx = leftover.indexOf("\n");
+      while (idx !== -1) {
+        let line = leftover.slice(0, idx);
+        if (line.length > 0 && line.charCodeAt(line.length - 1) === 13) {
+          line = line.slice(0, line.length - 1);
+        }
+        yield line;
+        leftover = leftover.slice(idx + 1);
+        idx = leftover.indexOf("\n");
+      }
+    }
+    leftover += decoder.decode();
+    if (leftover.length > 0) {
+      if (leftover.charCodeAt(leftover.length - 1) === 13) {
+        leftover = leftover.slice(0, leftover.length - 1);
+      }
+      yield leftover;
+    }
+  }
+  return iterate();
+};
+
+FileHandle.prototype.readableWebStream = function (
+  options?: { autoClose?: boolean },
+): ReadableStream<Uint8Array> {
+  const fh = this;
+  const autoClose = options?.autoClose ?? false;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const buf = Buffer.allocUnsafe(16384);
+      const res = await fh.read(buf, 0, buf.byteLength, null);
+      if (res.bytesRead === 0) {
+        controller.close();
+        if (autoClose) await fh.close();
+      } else {
+        const chunk = res.bytesRead === buf.byteLength ? buf : buf.subarray(0, res.bytesRead);
+        controller.enqueue(chunk);
+      }
+    },
+    cancel() {
+      if (autoClose) {
+        void fh.close();
+      }
+    },
+  });
 };

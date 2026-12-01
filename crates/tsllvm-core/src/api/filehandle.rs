@@ -73,8 +73,6 @@ members! {
             Lower::Custom(crate::build::lower::fs::fh_moved);
         opt1 writev([Buffer], (Null<Num>)) -> _ from writev_ty =
             Lower::Custom(crate::build::lower::fs::fh_moved);
-        fn readLines() -> (Promise<Void>) = Lower::Todo;
-        fn readableWebStream() -> (Promise<Void>) = Lower::Todo;
     }
 }
 

@@ -74,6 +74,8 @@ pub static NODE_OVERLAYS: &[(&str, &str)] = &[
     ("child_process", "lib/node/child_process.ts"),
     ("timers", "lib/node/timers.ts"),
     ("util", "lib/node/util.ts"),
+    ("os", "lib/node/os.ts"),
+    ("dns/promises", "lib/node/dns/promises.ts"),
 ];
 
 pub fn node_overlay(module: &str) -> Option<&'static str> {

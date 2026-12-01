@@ -1151,6 +1151,81 @@ static void each_soa(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
   ts_store_ptr(ts_array_push_slot(c->out), r);
 }
 
+typedef struct {
+  TsString *flags;
+  double order;
+  double preference;
+  TsString *regexp;
+  TsString *replacement;
+  TsString *service;
+  TsString *type;
+  int32_t present;
+} TsRecNaptr;
+
+typedef struct {
+  double critical;
+  TsString *tag;
+  TsString *value;
+} TsRecCaaRaw;
+
+static TsString *dns_bytes_to_str(const uint8_t *src, size_t n) {
+  char *buf = tsi_bump_k(n + 1, TS_K_STR_DATA);
+  if (n > 0) memcpy(buf, src, n);
+  buf[n] = '\0';
+  return tsi_str_alloc(buf, (int64_t)n);
+}
+
+static void each_naptr(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
+                       void *ctx) {
+  RecCtx *c = ctx;
+  if (rdlen < 7 || rdata + rdlen > len) return;
+  size_t end = rdata + rdlen;
+  double order = (double)rd16(m + rdata);
+  double pref = (double)rd16(m + rdata + 2);
+  size_t p = rdata + 4;
+  if (p >= end) return;
+  uint8_t fl = m[p++];
+  if (p + fl > end) return;
+  const uint8_t *fp = m + p;
+  p += fl;
+  if (p >= end) return;
+  uint8_t sl = m[p++];
+  if (p + sl > end) return;
+  const uint8_t *sp = m + p;
+  p += sl;
+  if (p >= end) return;
+  uint8_t rl = m[p++];
+  if (p + rl > end) return;
+  const uint8_t *rp = m + p;
+  p += rl;
+  char repl[DNS_MAX_NAME + 2];
+  if (!name_decode(m, len, &p, repl, sizeof repl)) return;
+  TsRecNaptr *r = ts_alloc((int64_t)sizeof(TsRecNaptr));
+  r->flags = dns_bytes_to_str(fp, fl);
+  r->order = order;
+  r->preference = pref;
+  r->regexp = dns_bytes_to_str(rp, rl);
+  r->replacement = ts_str_new_lit(repl);
+  r->service = dns_bytes_to_str(sp, sl);
+  r->type = NULL;
+  r->present = 0x7f;
+  ts_store_ptr(ts_array_push_slot(c->out), r);
+}
+
+static void each_caa(const uint8_t *m, size_t len, size_t rdata, size_t rdlen,
+                     void *ctx) {
+  RecCtx *c = ctx;
+  if (rdlen < 2 || rdata + rdlen > len) return;
+  uint8_t flags = m[rdata];
+  uint8_t tag_len = m[rdata + 1];
+  if (2 + (size_t)tag_len > rdlen) return;
+  TsRecCaaRaw *r = ts_alloc((int64_t)sizeof(TsRecCaaRaw));
+  r->critical = (double)(flags & 0x80);
+  r->tag = dns_bytes_to_str(m + rdata + 2, tag_len);
+  r->value = dns_bytes_to_str(m + rdata + 2 + tag_len, rdlen - 2 - tag_len);
+  ts_store_ptr(ts_array_push_slot(c->out), r);
+}
+
 // -------------------------------------------------------------- the driver
 //
 // One attempt is one socket, one datagram and one timeout. A server that does
@@ -1250,6 +1325,8 @@ static RecordFn reader_for(int32_t type) {
     case DNS_MX: return each_mx;
     case DNS_SRV: return each_srv;
     case DNS_SOA: return each_soa;
+    case DNS_NAPTR: return each_naptr;
+    case DNS_CAA: return each_caa;
     default: return NULL;
   }
 }
