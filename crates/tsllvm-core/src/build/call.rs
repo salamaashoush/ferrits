@@ -2147,6 +2147,9 @@ impl<'a> Builder<'a> {
             return self.static_call(&named, name, c, ty, repr);
         }
         let (rv, rt, rr) = self.expr(crate::infer::iteration_receiver(&m.object))?;
+        if matches!(rt.inner(), Ty::Never) {
+            return Ok(Some((RValue::Use(zero_of(&ty, repr)), ty, repr)));
+        }
         if crate::infer::Infer::iterates_itself(&rt, name) {
             return Ok(Some(self.convert(rv, rt, rr, &ty, repr)));
         }

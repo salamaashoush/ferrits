@@ -2125,5 +2125,7 @@ void *ts_unknown_member(void *value, TsString *key) {
 // operation: `+` mixing a `bigint` with another type, or converting a symbol.
 [[noreturn]] void ts_type_error(TsString *message);
 [[noreturn]] void ts_type_error(TsString *message) { tsi_throw_named("TypeError", tsi_cstr(message)); }
+[[noreturn]] void ts_range_error(TsString *message);
+[[noreturn]] void ts_range_error(TsString *message) { tsi_throw_named("RangeError", tsi_cstr(message)); }
 
 TS_ELEM_OPS(ts_elem_region, void, ts_region_dup, ts_region_free);

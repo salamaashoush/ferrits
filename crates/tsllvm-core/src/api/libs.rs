@@ -106,6 +106,8 @@ pub fn overlay_key(module: &str) -> String {
 /// the specification's, and they are one implementation either way.
 pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("Temporal", "lib/global/temporal/index.ts"),
+    ("DisposableStack", "lib/global/disposable.ts"),
+    ("AsyncDisposableStack", "lib/global/disposable.ts"),
     // WebCodecs, which a page has on the global object and node does not.
     // `tsllvm:webcodecs` is the same classes under a specifier.
     ("AudioData", "lib/global/webcodecs/index.ts"),

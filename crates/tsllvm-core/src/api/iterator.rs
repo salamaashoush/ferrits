@@ -82,13 +82,9 @@ members! {
         fn every((Fn(Elem, Num) -> Bool)) -> Bool =
             Lower::Custom(crate::build::lower::iter::helper);
     
-        // Later helpers than the seven above, each of which is another shape
-        // of walk over the same snapshot. `chunks` and `windows` are the
-        // Iterator Chunking proposal and are not in any edition yet; `includes`
-        // and `join` are the array members under their own names.
-        fn includes(Elem) -> Bool = Lower::Todo;
-        opt0 join(Str) -> Str = Lower::Todo;
-        fn chunks(Num) -> (Iter<[Elem]>) = Lower::Todo;
-        fn windows(Num) -> (Iter<[Elem]>) = Lower::Todo;
+        fn includes(Elem) -> Bool = Lower::Custom(crate::build::lower::iter::includes);
+        opt0 join(Str) -> Str = Lower::Custom(crate::build::lower::iter::join);
+        fn chunks(Num) -> (Iter<[Elem]>) = Lower::Custom(crate::build::lower::iter::chunks);
+        fn windows(Num) -> (Iter<[Elem]>) = Lower::Custom(crate::build::lower::iter::windows);
 }
 }

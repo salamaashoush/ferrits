@@ -105,7 +105,10 @@ impl<'a> Checker<'a> {
                     let name_type = computed_name_type.filter(|n| self.flags(*n).intersects(LITERAL_PROPERTY_NAME));
                     let (name, base_flags) = match original {
                         Some(o) => (self.symbols.get(o).name.clone(), self.symbols.get(o).flags),
-                        None => ("__computed".to_string(), SymbolFlags::NONE),
+                        None => (
+                            "__computed".to_string(),
+                            if p.method { SymbolFlags::METHOD } else { SymbolFlags::NONE },
+                        ),
                     };
                     let name = match name_type {
                         Some(n) => self.property_name_of_type(n).unwrap_or(name),

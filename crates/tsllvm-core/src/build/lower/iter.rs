@@ -897,6 +897,136 @@ pub fn helper<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     )
 }
 
+/// `Iterator.prototype.includes(value)`: drains the remaining elements and
+/// delegates to `Array.prototype.includes`.
+pub fn includes<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(recv) = cx.recv else {
+        return err(b.file, cx.span, "`Iterator.prototype.includes` needs a receiver");
+    };
+    let elem = crate::api::elem_of(&cx.recv_ty);
+    let arr = Ty::Array(Arc::new(elem.clone()));
+    let rv = b.rt_call("ts_iter_rest", vec![recv], arr.clone(), Repr::F64);
+    let items = b.materialise(rv, arr, Repr::F64);
+    b.array_method("includes", items, &elem, cx.call, Ty::Bool, Repr::Int, cx.span)
+}
+
+/// `Iterator.prototype.join(sep?)`: drains the remaining elements and delegates
+/// to `Array.prototype.join`.
+pub fn join<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(recv) = cx.recv else {
+        return err(b.file, cx.span, "`Iterator.prototype.join` needs a receiver");
+    };
+    let elem = crate::api::elem_of(&cx.recv_ty);
+    let arr = Ty::Array(Arc::new(elem.clone()));
+    let rv = b.rt_call("ts_iter_rest", vec![recv], arr.clone(), Repr::F64);
+    let items = b.materialise(rv, arr, Repr::F64);
+    b.array_method("join", items, &elem, cx.call, Ty::Str, Repr::F64, cx.span)
+}
+
+/// Shared lowering for `Iterator.prototype.chunks(size)` and `windows(size)`.
+fn iter_slice_groups<'a>(b: &mut Builder<'a>, cx: Cx<'a>, sliding: bool) -> R<(RValue, Ty, Repr)> {
+    let method_name = cx.name().to_string();
+    let Some(recv) = cx.recv else {
+        return err(b.file, cx.span, format!("`Iterator.prototype.{method_name}` needs a receiver"));
+    };
+    let Some(size_expr) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("`Iterator.prototype.{method_name}` needs a size argument"));
+    };
+    let (srv, st, sr) = b.expr_as(size_expr, &Ty::Num, Repr::F64)?;
+    let size_f = b.materialise(srv, st, sr);
+    let size_i = b.to_int(size_f.clone());
+    let size_back = b.coerce(size_i.clone(), Ty::Num, Repr::Int, Repr::F64);
+    let is_int = b.into_temp(
+        RValue::Binary(BinOp::Eq, size_f, size_back),
+        Ty::Bool,
+        Repr::Int,
+    );
+    let is_pos = b.into_temp(
+        RValue::Binary(BinOp::Ge, size_i.clone(), Operand::Const(Const::Int(1))),
+        Ty::Bool,
+        Repr::Int,
+    );
+    let ok = b.into_temp(RValue::Binary(BinOp::BitAnd, is_int, is_pos), Ty::Bool, Repr::Int);
+    let (valid_b, bad_b) = (b.fresh(), b.fresh());
+    b.terminate(Term::If { cond: ok, then: valid_b, else_: bad_b });
+
+    b.start(bad_b);
+    let msg = Operand::Const(Const::Str(b.intern("size must be a positive integer")));
+    let throw_rv = b.rt_call("ts_range_error", vec![msg], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(throw_rv));
+    b.terminate(Term::Unreachable);
+
+    b.start(valid_b);
+    let elem = crate::api::elem_of(&cx.recv_ty);
+    let inner_arr = Ty::Array(Arc::new(elem));
+    let outer_arr = Ty::Array(Arc::new(inner_arr.clone()));
+    let rv = b.rt_call("ts_iter_rest", vec![recv], inner_arr.clone(), Repr::F64);
+    let items = b.materialise(rv, inner_arr.clone(), Repr::F64);
+    let len = b.into_temp(RValue::Len(items.clone()), Ty::Num, Repr::Int);
+    let out = b.into_temp(
+        RValue::Array { elem: inner_arr.clone(), elem_repr: Repr::F64, items: vec![], on_stack: false },
+        outer_arr.clone(),
+        Repr::F64,
+    );
+    let idx = b.temp(Ty::Num, Repr::Int);
+    b.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+    let (head, body_b, done) = (b.fresh(), b.fresh(), b.fresh());
+    b.terminate(Term::Goto(head));
+
+    b.start(head);
+    let cond = if sliding {
+        let end_i = b.into_temp(
+            RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), size_i.clone()),
+            Ty::Num,
+            Repr::Int,
+        );
+        b.into_temp(RValue::Binary(BinOp::Le, end_i, len.clone()), Ty::Bool, Repr::Int)
+    } else {
+        b.into_temp(
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len.clone()),
+            Ty::Bool,
+            Repr::Int,
+        )
+    };
+    b.terminate(Term::If { cond, then: body_b, else_: done });
+
+    b.start(body_b);
+    let end_i = b.into_temp(
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), size_i.clone()),
+        Ty::Num,
+        Repr::Int,
+    );
+    let start_f = b.coerce(Operand::Copy(Place::Local(idx)), Ty::Num, Repr::Int, Repr::F64);
+    let end_f = b.coerce(end_i.clone(), Ty::Num, Repr::Int, Repr::F64);
+    let slice = b.rt_call(
+        "ts_array_slice",
+        vec![items.clone(), start_f, end_f, Operand::Const(Const::Int(1))],
+        inner_arr.clone(),
+        Repr::F64,
+    );
+    let slice = b.materialise(slice, inner_arr.clone(), Repr::F64);
+    b.push_array(&out, slice, &inner_arr, Repr::F64);
+    let next_i = if sliding {
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(1)))
+    } else {
+        RValue::Use(end_i)
+    };
+    b.emit(StmtKind::Assign(Place::Local(idx), next_i));
+    b.terminate(Term::Goto(head));
+
+    b.start(done);
+    let iter = b.rt_call("ts_iter_new", vec![out], cx.ty.clone(), cx.repr);
+    Ok((iter, cx.ty, cx.repr))
+}
+
+pub fn chunks<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    iter_slice_groups(b, cx, false)
+}
+
+pub fn windows<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    iter_slice_groups(b, cx, true)
+}
+
 /// `Iterator.concat(a, b, ...)` and `Iterator.from(x)`.
 ///
 /// An `Iter` here is a snapshot the runtime already built over a dense array,

@@ -7041,6 +7041,9 @@ impl<'a> Infer<'a> {
     ) -> Ty {
         let object = super::decl::iteration_receiver(object);
         let recv = self.tc_expr(object, None);
+        if matches!(recv.inner(), Ty::Never) {
+            return Ty::Never;
+        }
         let shown = shown_key(name);
         // An iterator is its own iterable: the iteration member of a
         // generator, an async generator and a builtin iterator answers the
@@ -7059,6 +7062,21 @@ impl<'a> Infer<'a> {
                 self.err(span, format!("`[{shown}]()` takes no arguments"));
             }
             return Ty::Iter(Arc::new(elem));
+        }
+        if let Ty::Shape(idx) | Ty::Iface(idx) = recv.inner().clone() {
+            if let Some((_, field)) = self.a.shapes[idx as usize].field(name) {
+                let fty = field.ty.clone();
+                if let Ty::Fn(sig) = fty.inner() {
+                    let what = format!("`{}[{shown}]`", self.a.show(recv.inner()));
+                    self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, &what);
+                    return sig.ret.clone();
+                }
+            }
+            self.err(
+                span,
+                format!("`{}` has no `[{shown}]` to call", self.a.show(recv.inner())),
+            );
+            return Ty::Error;
         }
         let Ty::Class(cls) = recv.inner().clone() else {
             self.err(

@@ -2530,6 +2530,9 @@ impl<'a> Infer<'a> {
         if let Some(s) = written_string(e) {
             return Some(s);
         }
+        if let Some(s) = well_known_symbol_of(e.without_parentheses()) {
+            return Some(s.to_string());
+        }
         match e.without_parentheses() {
             Expression::NumericLiteral(number) => Some(number.value.to_js_string()),
             Expression::SequenceExpression(sequence) => {
@@ -12913,6 +12916,7 @@ pub fn well_known_symbol(m: &oxc_ast::ast::StaticMemberExpression<'_>) -> Option
         "asyncIterator" => Some(ASYNC_ITERATOR),
         "dispose" => Some(DISPOSE),
         "asyncDispose" => Some(ASYNC_DISPOSE),
+        "toStringTag" => Some(TO_STRING_TAG),
         _ => None,
     }
 }
@@ -13021,6 +13025,7 @@ pub const ASYNC_ITERATOR: &str = "@@asyncIterator";
 /// one. The asynchronous half is `await using`'s and is refused by name.
 pub const DISPOSE: &str = "@@dispose";
 pub const ASYNC_DISPOSE: &str = "@@asyncDispose";
+pub const TO_STRING_TAG: &str = "@@toStringTag";
 
 /// What a class writes to say how it converts to a primitive.
 pub const TO_PRIMITIVE: &str = "@@toPrimitive";

@@ -24,28 +24,5 @@
 //! `SuppressedError` is synthesized with the native Error subclasses. Its
 //! fields and constructor use the ordinary class and MIR ownership paths.
 //!
-//! The two stacks are declared so that `new DisposableStack()` names what it
-//! is waiting on rather than reading as a class nobody wrote.
-
-use super::*;
-
-members! {
-    "DisposableStack" {
-        prop disposed() -> Bool = Lower::Todo;
-        fn use(_) -> _ = Lower::Todo;
-        fn adopt(_, _) -> _ = Lower::Todo;
-        fn defer(_) -> Void = Lower::Todo;
-        fn move() -> _ = Lower::Todo;
-        fn dispose() -> Void = Lower::Todo;
-    }
-
-    "AsyncDisposableStack" {
-        prop disposed() -> Bool = Lower::Todo;
-        fn use(_) -> _ = Lower::Todo;
-        fn adopt(_, _) -> _ = Lower::Todo;
-        fn defer(_) -> Void = Lower::Todo;
-        fn move() -> _ = Lower::Todo;
-        fn disposeAsync() -> Void = Lower::Todo;
-    }
-
-}
+//! `DisposableStack` and `AsyncDisposableStack` live in `lib/global/disposable.ts`
+//! via `GLOBAL_SOURCES`.
