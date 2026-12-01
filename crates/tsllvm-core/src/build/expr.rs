@@ -404,6 +404,7 @@ impl<'a> Builder<'a> {
             }
             Expression::Identifier(id) => self.ident(id),
             Expression::BinaryExpression(b) => self.binary(b),
+            Expression::PrivateInExpression(p) => self.private_in(p),
             Expression::LogicalExpression(l) => self.logical(l),
             Expression::PrivateFieldExpression(p) => {
                 let name = format!("#{}", p.field.name);
@@ -5080,6 +5081,138 @@ impl<'a> Builder<'a> {
 
     /// Whether a value already read is an instance of one class, which
     /// `instanceof` asks once per class it names.
+    /// ES2022 `#x in obj` private brand check.
+    ///
+    /// In ECMAScript, `#x in rhs` throws a `TypeError` when `rhs` is not an
+    /// object, and otherwise answers whether `rhs` carries the private brand of
+    /// the enclosing class that declared `#x`.
+    fn private_in(&mut self, p: &'a PrivateInExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let Some(target) = self.a.private_in_targets.get(&(self.scope, p.node_id())).cloned() else {
+            return err(self.file, p.span, format!("private name `#{}` is not declared in an enclosing class", p.left.name));
+        };
+        let (targets, is_static) = match target {
+            crate::infer::PrivateInTarget::Class { name, is_static } => (vec![name], is_static),
+            crate::infer::PrivateInTarget::Generic { file, decl, is_static } => {
+                let mut all: Vec<String> = self
+                    .a
+                    .class_declarations
+                    .iter()
+                    .filter(|(_, (f, n, _))| *f == file && *n == decl)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                all.sort();
+                (all, is_static)
+            }
+        };
+        if is_static && let Some(rhs_cls) = self.class_value(&p.right) {
+            let hit = targets.iter().any(|t| t == &rhs_cls);
+            return Ok((RValue::Use(Operand::Const(Const::Bool(hit))), Ty::Bool, Repr::Int));
+        }
+        let raw = matches!(&p.right, Expression::Identifier(_));
+        let (rrv, rt, rr) = if raw {
+            let prev = std::mem::replace(&mut self.no_narrow, true);
+            let read = self.expr(&p.right);
+            self.no_narrow = prev;
+            read?
+        } else {
+            self.expr(&p.right)?
+        };
+        let v = self.materialise(rrv, rt.clone(), rr);
+        let msg = format!("Cannot use 'in' operator to search for '#{}' in non-object", p.left.name);
+        let is_primitive = |t: &Ty| {
+            matches!(
+                t,
+                Ty::Null
+                    | Ty::Undef
+                    | Ty::Void
+                    | Ty::Bool
+                    | Ty::BoolLit(_)
+                    | Ty::Num
+                    | Ty::NumSet(_)
+                    | Ty::Str
+                    | Ty::StrLit(_)
+                    | Ty::StrSet(_)
+                    | Ty::BigInt
+                    | Ty::Symbol
+            )
+        };
+        if is_primitive(rt.inner()) {
+            let msg_op = Operand::Const(Const::Str(self.intern(&msg)));
+            let call = self.rt_call("ts_type_error", vec![msg_op], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Unreachable);
+            let dead = self.fresh();
+            self.start(dead);
+            return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+        }
+        if let Some(members) = self.a.tagged_members(rt.inner()) {
+            let tag = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
+            let mut bad_cond = if rt.inner() == &Ty::Unknown || rt.is_opt() {
+                self.into_temp(
+                    RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                )
+            } else {
+                Operand::Const(Const::Bool(false))
+            };
+            for m in &members {
+                if !is_primitive(m) {
+                    continue;
+                }
+                if let Some((_, t)) = self.a.slot_of(rt.inner(), m) {
+                    let hit = self.into_temp(
+                        RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(t)))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    bad_cond = self.into_temp(RValue::Binary(BinOp::BitOr, bad_cond, hit), Ty::Bool, Repr::Int);
+                }
+            }
+            if !matches!(bad_cond, Operand::Const(Const::Bool(false))) {
+                let (bad, ok) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: bad_cond, then: bad, else_: ok });
+                self.start(bad);
+                let msg_op = Operand::Const(Const::Str(self.intern(&msg)));
+                let call = self.rt_call("ts_type_error", vec![msg_op], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Unreachable);
+                self.start(ok);
+            }
+        } else if rt.is_opt() {
+            let absent = self.is_nullish(v.clone(), &rt);
+            let (bad, ok) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: absent, then: bad, else_: ok });
+            self.start(bad);
+            let msg_op = Operand::Const(Const::Str(self.intern(&msg)));
+            let call = self.rt_call("ts_type_error", vec![msg_op], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Unreachable);
+            self.start(ok);
+        }
+        if is_static {
+            // An instance or plain object never carries a static private brand.
+            return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+        }
+        if let [target] = targets.as_slice() {
+            return self.class_instance_test(v, rt, rr, target.clone());
+        }
+        let out = self.temp(Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+        let join = self.fresh();
+        for target in targets {
+            let (rv, ty, repr) = self.class_instance_test(v.clone(), rt.clone(), rr, target)?;
+            let hit = self.into_temp(rv, ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(hit.clone())));
+            let next = self.fresh();
+            self.terminate(Term::If { cond: hit, then: join, else_: next });
+            self.start(next);
+        }
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int))
+    }
+
     fn class_instance_test(&mut self, v: Operand, lt: Ty, lr: Repr, target: String) -> R<(RValue, Ty, Repr)> {
         // An `unknown` answers from the id its described box carries.
         // Every other member answers false, which the emitted test says by

@@ -1986,6 +1986,10 @@ impl<'a> Infer<'a> {
                 }
                 sig.map(|s| s.ret_repr).unwrap_or(Repr::F64)
             }
+            Expression::PrivateInExpression(p) => {
+                self.rp_expr(&p.right);
+                Repr::Int
+            }
             Expression::PrivateFieldExpression(p) => {
                 let obj_ty = self.repr_receiver(p.object.node_id());
                 self.rp_expr(&p.object);

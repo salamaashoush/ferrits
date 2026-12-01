@@ -700,6 +700,7 @@ fn expr_kind(e: &Expression<'_>) -> &'static str {
         Expression::ChainExpression(_) => "optional chaining",
         Expression::Super(_) => "super",
         Expression::TaggedTemplateExpression(_) => "a tagged template",
+        Expression::PrivateInExpression(_) => "a private brand check",
         Expression::SequenceExpression(_) => "a comma expression",
         Expression::RegExpLiteral(_) => "a regular expression",
         Expression::BigIntLiteral(_) => "a bigint literal",

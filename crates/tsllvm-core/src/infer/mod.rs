@@ -446,6 +446,13 @@ impl VSlot {
     }
 }
 
+/// Target class for an ES2022 `#x in obj` private brand check.
+#[derive(Clone, Debug)]
+pub enum PrivateInTarget {
+    Class { name: String, is_static: bool },
+    Generic { file: crate::loader::FileId, decl: NodeId, is_static: bool },
+}
+
 #[derive(Clone)]
 pub struct ClassInfo {
     pub presence_words: u32,
@@ -2883,6 +2890,9 @@ pub struct Analysis {
     /// JavaScript's `Box` is one class and here it is one per set of type
     /// arguments. The builder reads the list once every instance is made.
     pub instanceof_generic: HashMap<(u32, NodeId), (crate::loader::FileId, NodeId)>,
+    /// `#x in obj` private brand checks, by `(scope, node)`: the enclosing
+    /// class (or generic declaration) that owns `#x` and whether `#x` is static.
+    pub private_in_targets: HashMap<(u32, NodeId), PrivateInTarget>,
     /// `Object.assign(C.prototype, source)` calls, by node: the class and
     /// the names copied, for the builder to store into the slots.
     pub proto_assigns: HashMap<(u32, NodeId), (String, Vec<String>)>,

@@ -1497,6 +1497,7 @@ impl<'a> Infer<'a> {
                 let t = self.tc_member_of(obj.inner().clone(), &name, p.span);
                 self.member_flow_ty(e, t)
             }
+            Expression::PrivateInExpression(p) => self.tc_private_in(p),
             // A tagged template is an ordinary call: the strings are a constant
             // this compiler knows, so the only arguments that survive to run
             // time are the interpolated values.
@@ -4585,6 +4586,70 @@ impl<'a> Infer<'a> {
             self.err(m.span, "the properties this key may name have no type in common to write; write each by its name");
             Ty::Error
         }))
+    }
+
+    fn tc_private_in(&mut self, p: &'a PrivateInExpression<'a>) -> Ty {
+        let name = format!("#{}", p.left.name);
+        // Find the nearest enclosing class declaring `#name` (walking through
+        // nested functions/arrows/classes as ES2022 lexical private scoping does).
+        let owner = self.find_private_in_owner(p.node_id(), &name);
+        let Some((cls, is_static)) = owner else {
+            self.err(p.span, format!("private name `{name}` is not declared in an enclosing class"));
+            self.tc_expr(&p.right, None);
+            return Ty::Bool;
+        };
+        let target = if let Some(&(file, decl, _)) = self.a.class_declarations.get(&cls)
+            && self.generic_classes.iter().flat_map(|m| m.values()).any(|g| g.file == file && g.decl.node_id() == decl)
+        {
+            super::PrivateInTarget::Generic { file, decl, is_static }
+        } else {
+            super::PrivateInTarget::Class { name: cls, is_static }
+        };
+        self.a.private_in_targets.insert((self.scope, p.node_id()), target);
+        // A static private brand check may write a class name directly on the
+        // right (`#s in MyClass`), which is not a runtime value here.
+        if !(is_static && self.class_value(&p.right).is_some()) {
+            self.tc_expr(&p.right, None);
+        }
+        Ty::Bool
+    }
+
+    fn find_private_in_owner(&self, node: NodeId, name: &str) -> Option<(String, bool)> {
+        let has_member = |cls: &str| -> Option<bool> {
+            let ci = self.a.classes.get(cls)?;
+            let is_inst = ci.fields.iter().any(|f| f.name == name)
+                || ci.methods.contains_key(name)
+                || ci.getters.contains_key(name)
+                || ci.setters.contains_key(name);
+            if is_inst {
+                return Some(false);
+            }
+            let is_stat = ci.statics.iter().any(|f| f.name == name)
+                || ci.static_methods.contains_key(name)
+                || ci.static_getters.contains_key(name)
+                || ci.static_setters.contains_key(name);
+            if is_stat {
+                return Some(true);
+            }
+            None
+        };
+        if let Some(cur) = &self.cur_class
+            && let Some(is_static) = has_member(cur)
+        {
+            return Some((cur.clone(), is_static));
+        }
+        let unit = self.graph.unit(self.file);
+        let local = unit.local_node_id(node)?;
+        for kind in self.sem().nodes().ancestor_kinds(local) {
+            if let oxc_ast::AstKind::Class(class) = kind
+                && let Some(id) = class.id.as_ref()
+                && let Some(cls) = self.a.class_scope.get(self.file as usize).and_then(|m| m.get(id.name.as_str()))
+                && let Some(is_static) = has_member(cls)
+            {
+                return Some((cls.clone(), is_static));
+            }
+        }
+        None
     }
 
     fn tc_tagged(&mut self, t: &'a TaggedTemplateExpression<'a>) -> Ty {
