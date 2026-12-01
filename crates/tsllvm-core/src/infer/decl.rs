@@ -1927,6 +1927,7 @@ impl<'a> Infer<'a> {
         // those: its answer replaces the layout rather than adding to it.
         let mut seen_names: HashSet<String> = HashSet::default();
         let mut merged: HashSet<String> = HashSet::default();
+        let mut visited_shapes: HashSet<u32> = HashSet::default();
         for (name, stmt) in Self::type_decls(body) {
             let augmented = matches!(stmt, Statement::TSInterfaceDeclaration(d) if self.augmenting.contains_key(&d.node_id()));
             if !seen_names.insert(name.clone()) || augmented {
@@ -1955,6 +1956,8 @@ impl<'a> Infer<'a> {
                 let sh = &mut self.a.shapes[idx as usize];
                 sh.iface = methods;
                 sh.fields = fields;
+                sh.keys.clear();
+                sh.key_orders.clear();
                 sh.index_value = index_value;
                 record_key_order(sh, keys, false);
                 continue;
@@ -2015,11 +2018,16 @@ impl<'a> Infer<'a> {
             let sh = &mut self.a.shapes[idx as usize];
             // Two `interface Box` declarations are one type: TypeScript merges
             // their members, which is how a program adds to an interface it
-            // does not own. The second used to overwrite the first, so only
-            // the last declaration's properties existed.
-            let keys = if sh.fields.is_empty() {
+            // does not own. On the first visit in this pass, replace any stale
+            // fields left over from an earlier cycle-discovery pass.
+            let first_visit = visited_shapes.insert(idx);
+            let keys = if first_visit || sh.fields.is_empty() {
                 sh.iface = methods;
                 sh.fields = fields;
+                sh.keys.clear();
+                sh.key_orders.clear();
+                sh.index_value = index_value;
+                sh.brands = brands;
                 keys
             } else {
                 sh.iface = sh.iface && methods;
@@ -2029,13 +2037,13 @@ impl<'a> Infer<'a> {
                     }
                 }
                 sh.fields.sort_by(layout_cmp);
+                if index_value.is_some() { sh.index_value = index_value; }
+                sh.brands = merge_brands(std::mem::take(&mut sh.brands), brands);
                 let mut merged = sh.keys.clone();
                 merged.extend(keys.into_iter().filter(|k| !sh.keys.contains(k)));
                 merged
             };
             record_key_order(sh, keys, false);
-            if index_value.is_some() { sh.index_value = index_value; }
-            sh.brands = merge_brands(std::mem::take(&mut sh.brands), brands);
             if let Some(augmentations) = self.augmenting.get(&d.node_id()).cloned() {
                 let here = self.file;
                 for (from, aug) in augmentations {
@@ -2381,6 +2389,22 @@ impl<'a> Infer<'a> {
             && (!info.fields.is_empty() || !info.methods.is_empty() || info.has_ctor)
         {
             let fields = info.fields.clone();
+            return Some(self.intern_spelled(fields));
+        }
+        if crate::ty::builtin(base.inner()).is_some() {
+            let surfaces = crate::api::surfaces_for(base.inner());
+            let mut fields = Vec::new();
+            for surface in surfaces {
+                for m in crate::api::all()
+                    .filter(|m| m.surface == surface && m.is_property && m.ret_from.is_none())
+                {
+                    if !fields.iter().any(|f: &Field| f.name == m.name) {
+                        let ty = (m.ret)(base.inner());
+                        let repr = if ty == Ty::Bool { Repr::Int } else { Repr::F64 };
+                        fields.push(Field { optional: false, name: m.name.into(), ty, repr });
+                    }
+                }
+            }
             return Some(self.intern_spelled(fields));
         }
         match base.inner() {
@@ -3864,6 +3888,7 @@ impl<'a> Infer<'a> {
                     return Some(t);
                 }
             }
+            self.ensure_const_type(sym);
             if let Some(t) = self.a.var_ty.get(&sym) {
                 return Some(t.clone());
             }
@@ -4579,7 +4604,17 @@ impl<'a> Infer<'a> {
         // files importing one interface and giving it the same arguments name
         // one layout, and a layout compared by index has to be that one.
         let id = (from, name.to_string(), key);
-        if let Some(ty) = self.instantiations.get(&id) {
+        let reuse_idx = if self.refresh_instantiations.remove(&id) {
+            match self.instantiations.get(&id) {
+                Some(Ty::Shape(i) | Ty::Iface(i)) => Some(*i),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if reuse_idx.is_none()
+            && let Some(ty) = self.instantiations.get(&id)
+        {
             return match ty {
                 Ty::Shape(i) | Ty::Iface(i) => {
                     if self.a.shapes[*i as usize].fields.is_empty() {
@@ -4601,17 +4636,22 @@ impl<'a> Infer<'a> {
             self.err(span, format!("`{name}` instantiates itself without end"));
             return Ty::Error;
         }
-        let idx = self.a.shapes.len() as u32;
+        let idx = if let Some(existing) = reuse_idx {
+            existing
+        } else {
+            let idx = self.a.shapes.len() as u32;
+            // Declared as an interface, so it is one however many arguments it
+            // was given: a generic interface whose members are all methods is what
+            // a value satisfies rather than a layout it has. Reserving it without
+            // the flag made `Mapper<number>` a layout, and no class was one.
+            self.a.shapes.push(Shape {
+                name: Some(name.to_string()),
+                iface: true,
+                ..Default::default()
+            });
+            idx
+        };
         self.active_generic_shapes.push((from, name.to_string(), idx));
-        // Declared as an interface, so it is one however many arguments it
-        // was given: a generic interface whose members are all methods is what
-        // a value satisfies rather than a layout it has. Reserving it without
-        // the flag made `Mapper<number>` a layout, and no class was one.
-        self.a.shapes.push(Shape {
-            name: Some(name.to_string()),
-            iface: true,
-            ..Default::default()
-        });
         self.instantiations.insert(id.clone(), self.a.shape_ty(idx));
         self.a.shape_origin.insert(idx, (name.to_string(), id.2.clone()));
         // Reserve before reading signatures or heritage: a base's arguments
@@ -4736,6 +4776,8 @@ impl<'a> Infer<'a> {
                 let sh = &mut self.a.shapes[idx as usize];
                 sh.iface = methods;
                 sh.fields = fields;
+                sh.keys.clear();
+                sh.key_orders.clear();
                 sh.index_value = index_value;
                 record_key_order(sh, keys, false);
                 sh.brands = merge_brands(brands, inherited_brands);
@@ -4746,10 +4788,11 @@ impl<'a> Infer<'a> {
         // could name yet: either way this layout is what was reachable at the
         // moment it was asked for rather than what the declaration says, and
         // whoever asked this early undoes it so the walk builds it again.
-        if (self.base_unfilled || self.key_unnamed)
-            && let Some(log) = &mut self.fresh_instances
-        {
-            log.push(id.clone());
+        if self.base_unfilled || self.key_unnamed {
+            self.incomplete_instantiations.push(id.clone());
+            if let Some(log) = &mut self.fresh_instances {
+                log.push(id.clone());
+            }
         }
         self.base_unfilled = outer_unfilled;
         self.key_unnamed = outer_unnamed;
@@ -5168,7 +5211,12 @@ impl<'a> Infer<'a> {
         self.file = save;
         self.expanding.remove(&key);
         self.recursed.remove(&key);
-        let Ty::Union(built) = *t.inner() else { return None };
+        let Ty::Union(built) = *t.inner() else {
+            if self.a.unions[idx as usize].members.is_empty() {
+                self.alias_unions.remove(&key);
+            }
+            return None;
+        };
         if built != idx {
             self.a.unions[idx as usize] = self.a.unions[built as usize].clone();
             if built as usize == self.a.unions.len() - 1 {
@@ -5176,6 +5224,45 @@ impl<'a> Infer<'a> {
             }
         }
         Some(opt_if(Ty::Union(idx), t.nullish().unwrap_or_default()))
+    }
+
+    fn reserved_sum_pass(
+        &mut self,
+        from: FileId,
+        name: &str,
+        body: &'a TSType<'a>,
+    ) -> Option<Ty> {
+        let key = (from, name.to_string());
+        if !matches!(body, TSType::TSUnionType(_)) {
+            return None;
+        }
+        let idx = if let Some(&existing) = self.plain_alias_sums.get(&key) {
+            existing
+        } else {
+            let i = self.a.sums.len() as u32;
+            self.a.sums.push(crate::infer::SumInfo { members: Vec::new() });
+            self.plain_alias_sums.insert(key.clone(), i);
+            i
+        };
+        self.expanding.insert(key.clone());
+        let save = self.file;
+        self.file = from;
+        let t = self.resolve(body);
+        self.file = save;
+        self.expanding.remove(&key);
+        self.recursed.remove(&key);
+        let Ty::Sum(built) = *t.inner() else {
+            if self.a.sums[idx as usize].members.is_empty() {
+                self.plain_alias_sums.remove(&key);
+            }
+            return None;
+        };
+        if built != idx {
+            let members = self.a.sums[built as usize].members.clone();
+            self.a.sums[idx as usize] = crate::infer::SumInfo { members };
+            self.note_sum(idx);
+        }
+        Some(opt_if(Ty::Sum(idx), t.nullish().unwrap_or_default()))
     }
 
     /// The discriminated union an alias that names itself through a union
@@ -6798,13 +6885,22 @@ impl<'a> Infer<'a> {
                 {
                     return Ty::Union(*i);
                 }
+                if let Some(i) = self.plain_alias_sums.get(&(from, n.clone()))
+                    && !self.a.sums[*i as usize].members.is_empty()
+                {
+                    return Ty::Sum(*i);
+                }
                 if !self.expanding.insert((from, n.clone())) {
                     self.recursed.insert((from, n.clone()));
-                    // The reservation, where `reserved_union_pass` has opened
-                    // one. Otherwise the occurrence stands for the cell, and
-                    // the exit decides which of the two the cycle earned.
+                    // The reservation, where `reserved_union_pass` or
+                    // `reserved_sum_pass` has opened one. Otherwise the
+                    // occurrence stands for the cell, and the exit decides
+                    // which of the two the cycle earned.
                     if let Some(i) = self.alias_unions.get(&(from, n.clone())) {
                         return Ty::Union(*i);
+                    }
+                    if let Some(i) = self.plain_alias_sums.get(&(from, n.clone())) {
+                        return Ty::Sum(*i);
                     }
                     return Self::cycle_shape(body);
                 }
@@ -6872,6 +6968,9 @@ impl<'a> Infer<'a> {
                 // one and cannot stand for both at once.
                 if let Some(u) = self.reserved_union_pass(from, &n, body) {
                     return u;
+                }
+                if let Some(s) = self.reserved_sum_pass(from, &n, body) {
+                    return s;
                 }
                 self.err(
                     span,
@@ -13090,13 +13189,17 @@ pub(super) fn blank_class(name: String) -> ClassInfo {
 /// the two.
 fn is_named_layout(t: &TSType<'_>) -> bool {
     let TSType::TSTypeLiteral(l) = t else { return false };
-    !l.members.is_empty()
-        && l.members.iter().all(|m| {
-            matches!(
-                m,
-                TSSignature::TSPropertySignature(_) | TSSignature::TSMethodSignature(_)
-            )
-        })
+    let mut has_named = false;
+    for m in &l.members {
+        match m {
+            TSSignature::TSPropertySignature(_) | TSSignature::TSMethodSignature(_) => {
+                has_named = true;
+            }
+            TSSignature::TSIndexSignature(_) => {}
+            _ => return false,
+        }
+    }
+    has_named
 }
 
 /// A name a derived interface and its base disagree about, kept until the

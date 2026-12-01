@@ -1338,9 +1338,19 @@ fn reads_nothing(e: &Expression<'_>) -> bool {
             ObjectPropertyKind::SpreadProperty(_) => false,
         }),
         Expression::TSAsExpression(a) => {
-            matches!(&a.type_annotation, TSType::TSTypeReference(r)
-                if matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name == "const"))
-                && reads_nothing(&a.expression)
+            let pure_cast = matches!(
+                &a.type_annotation,
+                TSType::TSNumberKeyword(_)
+                    | TSType::TSStringKeyword(_)
+                    | TSType::TSBooleanKeyword(_)
+                    | TSType::TSBigIntKeyword(_)
+                    | TSType::TSNullKeyword(_)
+                    | TSType::TSUndefinedKeyword(_)
+                    | TSType::TSUnknownKeyword(_)
+                    | TSType::TSAnyKeyword(_)
+            ) || matches!(&a.type_annotation, TSType::TSTypeReference(r)
+                if matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name == "const"));
+            pure_cast && reads_nothing(&a.expression)
         }
         Expression::TSSatisfiesExpression(s) => reads_nothing(&s.expression),
         _ => false,

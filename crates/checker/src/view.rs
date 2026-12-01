@@ -224,6 +224,31 @@ impl Checker<'_> {
         if f.intersects(TypeFlags::OBJECT) {
             return self.view_object(t);
         }
+        if f.intersects(TypeFlags::CONDITIONAL | TypeFlags::INDEXED_ACCESS | TypeFlags::SUBSTITUTION) {
+            let mut cur = t;
+            for _ in 0..8 {
+                let cf = self.flags(cur);
+                let next = if cf.intersects(TypeFlags::CONDITIONAL) {
+                    let c = self.default_constraint_of_conditional_type(cur);
+                    if c != cur { Some(c) } else { self.base_constraint_of_type(cur) }
+                } else if cf.intersects(TypeFlags::INDEXED_ACCESS | TypeFlags::SUBSTITUTION) {
+                    self.base_constraint_of_type(cur)
+                } else {
+                    break;
+                };
+                match next {
+                    Some(n) if n != cur => cur = n,
+                    _ => break,
+                }
+            }
+            if cur != t
+                && !self
+                    .flags(cur)
+                    .intersects(TypeFlags::CONDITIONAL | TypeFlags::INDEXED_ACCESS | TypeFlags::SUBSTITUTION)
+            {
+                return self.view(cur);
+            }
+        }
         TypeView::Other(self.type_to_string(t))
     }
 

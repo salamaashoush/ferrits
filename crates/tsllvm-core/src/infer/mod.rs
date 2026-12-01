@@ -4904,6 +4904,8 @@ pub struct Infer<'a> {
     /// build them again against a filled base. Only those: an instantiation
     /// whose bases were filled is the same layout whenever it is made.
     fresh_instances: Option<Vec<InstantiationKey>>,
+    incomplete_instantiations: Vec<InstantiationKey>,
+    refresh_instantiations: HashSet<InstantiationKey>,
     /// Whether the base just merged had no members yet, which is what makes
     /// the instantiation around it provisional.
     base_unfilled: bool,
@@ -4980,6 +4982,7 @@ pub struct Infer<'a> {
     /// index: two reservations would make `Wrap<AST>` two shapes, and the
     /// union over them two types that no value is both of.
     alias_unions: HashMap<(FileId, String), u32>,
+    plain_alias_sums: HashMap<(FileId, String), u32>,
     /// Stable tagged types for recursive container unions, including generic instances.
     alias_sums: HashMap<InstantiationKey, (Ty, Option<usize>)>,
     /// The first sum holding each list of members, which `intern_sum` asks
@@ -5660,6 +5663,8 @@ fn typed<'a>(
         instances_open: HashMap::default(),
         instances_held: HashMap::default(),
         fresh_instances: None,
+        incomplete_instantiations: Vec::new(),
+        refresh_instantiations: HashSet::default(),
         base_unfilled: false,
         key_unnamed: false,
         type_params: Vec::new(),
@@ -5672,6 +5677,7 @@ fn typed<'a>(
         pending_ext: Vec::new(),
         alias_depth: 0,
         alias_unions: HashMap::default(),
+        plain_alias_sums: HashMap::default(),
         alias_sums: HashMap::default(),
         sum_index: HashMap::default(),
         instance_generation: HashMap::default(),
@@ -5911,6 +5917,9 @@ fn typed<'a>(
         // overload signature is pushed onto a list, which would hold each of
         // them twice.
         inf.taken = taken;
+        for id in std::mem::take(&mut inf.incomplete_instantiations) {
+            inf.refresh_instantiations.insert(id);
+        }
         // Except a generic class's instances': an instance is made once and
         // kept between the passes, so nothing registers its overloads again.
         let instances = &inf.a.class_origin;
