@@ -6768,11 +6768,6 @@ impl<'a> Emitter<'a> {
         self.line(format!("call void @{sym}(ptr {v})"));
     }
 
-    /// One release of a value already loaded into `v`.
-    /// One reference taken, by whatever this type counts with.
-    ///
-    /// The mirror of `emit_release`, and the reason it exists is the tagged
-    /// sum: a retain used to be one increment for everything the compiler laid
     /// Whether `ty` is an opaque runtime builtin type that no reachable code
     /// constructs, so every slot holding it is guaranteed null.
     fn dead_builtin(&self, ty: &Ty) -> bool {
@@ -6783,9 +6778,20 @@ impl<'a> Emitter<'a> {
             _ => None,
         };
         let check = base.as_ref().unwrap_or(inner);
-        crate::ty::builtin(check).is_some() && !live.contains(check)
+        let Some(info) = crate::ty::builtin(check) else { return false };
+        if live.contains(check) {
+            return false;
+        }
+        // Builtin pairs can share one underlying runtime object and RC pair
+        // (e.g. `AbortController`/`AbortSignal`, `Request`/`Response`, `Socket`/`Listener`).
+        // If any live builtin shares the same counting pair, values of this type may exist.
+        !live.iter().any(|other| crate::ty::builtin(other).is_some_and(|o| o.counts == info.counts))
     }
 
+    /// One reference taken, by whatever this type counts with.
+    ///
+    /// The mirror of `emit_release`, and the reason it exists is the tagged
+    /// sum: a retain used to be one increment for everything the compiler laid
     /// out, and a sum is now whichever member it holds.
     fn emit_retain(&mut self, v: &str, ty: &Ty) {
         if self.dead_builtin(ty) {

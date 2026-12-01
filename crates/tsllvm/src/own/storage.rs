@@ -226,6 +226,7 @@ fn rvalue_may_act(rv: &RValue) -> bool {
             | RValue::FromBits(..)
             | RValue::Unbox(..)
             | RValue::SumGet { .. }
+            | RValue::SumRetag { .. }
             | RValue::Recast { .. }
             | RValue::SumNew { .. }
             | RValue::Box(..)
@@ -537,7 +538,7 @@ impl<'x> Walk<'x> {
             // A value carried in another word is the same value.
             RValue::Cast { val, .. } => self.of(val),
             RValue::ToBits(o) | RValue::FromBits(o, _) | RValue::Unbox(o, _) => self.of(o),
-            RValue::SumGet { value, .. } | RValue::Recast { value, .. } => self.of(value),
+            RValue::SumGet { value, .. } | RValue::SumRetag { value, .. } | RValue::Recast { value, .. } => self.of(value),
             // A described box is an allocation of its own, which the frame
             // can hold where nothing keeps it. What it wraps it owns, and is
             // released as itself, which a frame object cannot be.
@@ -761,6 +762,7 @@ impl<'x> Walk<'x> {
             | RValue::FromBits(o, _)
             | RValue::Unbox(o, _)
             | RValue::SumGet { value: o, .. }
+            | RValue::SumRetag { value: o, .. }
             | RValue::Recast { value: o, .. }
             | RValue::SumNew { value: o, .. }
             | RValue::Box(o, _)

@@ -741,6 +741,14 @@ pub fn indirect_entries(
     witnesses: &std::collections::BTreeMap<String, WitnessTable>,
 ) -> HashSet<String> {
     let mut out = crate::mir::taken_as_values(bodies);
+    // An emitter-generated `.thunk` calls its underlying function directly and
+    // returns the result as a closure value (+1 owned, +0 borrowed params), so
+    // the wrapped function must keep the entry convention too.
+    let thunk_targets: Vec<String> = out
+        .iter()
+        .filter_map(|name| name.strip_suffix(".thunk").map(str::to_string))
+        .collect();
+    out.extend(thunk_targets);
     for table in witnesses.values() {
         for name in table.value.iter().chain(table.entries.iter().flatten()).chain(table.properties.iter().flatten()) {
             out.insert(name.trim_start_matches('@').to_string());
