@@ -48,12 +48,16 @@ console.log("report defaults:", {
 process.report.compact = true;
 console.log("report compact after set:", process.report.compact);
 process.report.compact = false;
-const reportPath = path.join(os.tmpdir(), `tsllvm-report-${process.pid}.json`);
+const prevCwd = process.cwd();
+const reportDir = fs.mkdtempSync(path.join(os.tmpdir(), "tsllvm-report-"));
+process.chdir(reportDir);
+const reportPath = "report.json";
 const written = process.report.writeReport(reportPath);
 console.log("writeReport path matches:", written === reportPath, "exists:", fs.existsSync(reportPath));
 const parsed = JSON.parse(fs.readFileSync(reportPath, "utf8")) as { header: { processId: number } };
 console.log("report header pid matches:", parsed.header.processId === process.pid);
-fs.unlinkSync(reportPath);
+process.chdir(prevCwd);
+fs.rmSync(reportDir, { recursive: true, force: true });
 
 // 4. performance.nodeTiming & performance.toJSON()
 const nt = performance.nodeTiming;

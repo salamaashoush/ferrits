@@ -821,5 +821,7 @@ TsString *ts_process_write_report(TsString *filename, void *err) {
           nl, sp, nl, sp, sp, nl, sp, sp, nl, sp, sp, path, nl, sp, sp, (int)ts_pid(),
           nl, sp, sp, tsi_cstr(ts_platform()), nl, sp, sp, tsi_cstr(ts_os_arch()), nl, sp, nl, nl);
   fclose(fp);
+  fprintf(stderr, "\nWriting Node.js report to file: %s\nNode.js report completed\n", path);
+  fflush(stderr);
   return ts_str_new_lit(path);
 }
