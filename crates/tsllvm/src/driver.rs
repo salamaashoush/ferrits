@@ -1464,11 +1464,8 @@ fn build_via_mir(
         bodies.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
     let mut program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &bodies, mutable_fields);
-    program.infer_answers(&bodies, &crate::own::count::indirect_entries(analysis, &bodies, &b.witnesses));
-    let unwinding = may_unwind(analysis, &bodies);
-    let unwinds = |c: &Callee| unwinding.may_unwind(c);
     let mut broke_trust = false;
-    for (i, body) in bodies.iter_mut().enumerate() {
+    for body in &mut bodies {
         if let Err(problems) = verify::verify(body) {
             for p in &problems {
                 eprintln!("tsllvm: malformed MIR: {p}");
@@ -1481,7 +1478,15 @@ fn build_via_mir(
         // hoist comes first, so the facts are marked on the read at entry.
         crate::facts::hoist_stable_loads(body, &program.facts);
         crate::facts::apply_frozen_facts(body, &program.facts);
-        let r = crate::own::count::count(body, &program);
+        broke_trust |= program.prepare_body(body);
+    }
+    let indirect = crate::own::count::indirect_entries(analysis, &bodies, &b.witnesses);
+    program.infer_answers(&bodies, &indirect);
+    program.infer_owned_params(&bodies, &indirect);
+    let unwinding = may_unwind(analysis, &bodies);
+    let unwinds = |c: &Callee| unwinding.may_unwind(c);
+    for (i, body) in bodies.iter_mut().enumerate() {
+        let r = crate::own::count::count_prepared(body, &program);
         broke_trust |= r.broke_trust;
         // Which unwind edges earned a landing pad is only answerable once the
         // releases are placed, so it is decided here rather than in the

@@ -48,9 +48,111 @@ pub struct Program {
     /// than a reference of their own: which parameter, and what in it the
     /// answer was read from.
     answers: HashMap<String, (u32, Loc)>,
+    /// Direct-only callees that take specific counted parameters owned (+1)
+    /// rather than borrowed (+0), following Lean's borrow inference.
+    owned_params: HashMap<String, Vec<bool>>,
 }
 
 impl Program {
+    pub fn param_owned(&self, name: &str, idx: usize) -> bool {
+        self.owned_params
+            .get(name.trim_start_matches('@'))
+            .and_then(|v| v.get(idx))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn callee_owned_mask(&self, func: &Callee) -> Option<&[bool]> {
+        let Callee::Static(n) = func else { return None };
+        self.owned_params.get(n.trim_start_matches('@')).map(Vec::as_slice)
+    }
+
+    /// Prepare a body once in-place before `infer_answers`,
+    /// `infer_owned_params`, and `count_prepared`.
+    pub fn prepare_body(&self, body: &mut Body) -> bool {
+        read_before_handing_over(body);
+        materialize_slot_copies(body, self);
+        let broke = crate::own::frames::mark(body);
+        crate::own::region::sink(body);
+        crate::own::region::spread(body);
+        broke
+    }
+
+    /// Infer which parameters of direct-only bodies should be passed owned (+1).
+    ///
+    /// Expects `bodies` to already be prepared via `prepare_body`.
+    /// A counted parameter becomes owned only when every non-throwing path of
+    /// the body consumes it at its **last use** (so the callee actually moves
+    /// the reference into its destination rather than duping and later dropping
+    /// it). Parameters lent back via `self.answers` and method receivers (`this`)
+    /// stay borrowed.
+    pub fn infer_owned_params(&mut self, bodies: &[Body], indirect: &HashSet<String>) {
+        let candidates: Vec<&Body> = bodies
+            .iter()
+            .filter(|b| owned_param_candidate(b, indirect))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let mut eligible: Vec<Vec<bool>> = Vec::with_capacity(candidates.len());
+        let mut live_outs: Vec<Vec<Bits>> = Vec::with_capacity(candidates.len());
+        for b in &candidates {
+            let borrowed_ret = self.answers.get(&b.name).map(|(k, _)| *k as usize);
+            let is_method = b.self_class.is_some();
+            let elig: Vec<bool> = b
+                .params
+                .iter()
+                .enumerate()
+                .map(|(k, &p)| {
+                    let d = &b.locals[p as usize];
+                    counted(b, p)
+                        && !d.borrowed
+                        && d.region.is_none()
+                        && !d.on_stack
+                        && !d.cell
+                        && borrowed_ret != Some(k)
+                        // Callers almost always keep `this` alive across method/ctor calls.
+                        && !(is_method && k == 0)
+                })
+                .collect();
+            let lo = if elig.iter().any(|&e| e) {
+                let empty_keeps = vec![Vec::new(); b.locals.len()];
+                liveness(b, &empty_keeps).1
+            } else {
+                Vec::new()
+            };
+            eligible.push(elig);
+            live_outs.push(lo);
+        }
+        for _ in 0..8 {
+            let mut changed = false;
+            let mut next = self.owned_params.clone();
+            for (idx, b) in candidates.iter().enumerate() {
+                if !eligible[idx].iter().any(|&e| e) {
+                    continue;
+                }
+                let returns_consume = !self.answers.contains_key(&b.name);
+                let must = must_consumed_at_entry(b, returns_consume, self, &live_outs[idx]);
+                let mask: Vec<bool> = b
+                    .params
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &p)| eligible[idx][k] && must.get(p))
+                    .collect();
+                if mask.iter().any(|&v| v) {
+                    let prev = next.get(&b.name);
+                    if prev != Some(&mask) {
+                        next.insert(b.name.clone(), mask);
+                        changed = true;
+                    }
+                }
+            }
+            self.owned_params = next;
+            if !changed {
+                break;
+            }
+        }
+    }
     /// The definition a call's answer is where its callee answers a borrow:
     /// a read of the argument it was read from, or nothing the rule can name
     /// where that argument is not a local, which the caller then owns.
@@ -72,25 +174,19 @@ impl Program {
     /// graph from nothing proved: a body answering what another such body
     /// answered qualifies once that one does. A body reached other than by
     /// name keeps the entry convention, a reference of its own.
+    ///
+    /// Expects `bodies` to already be prepared via `prepare_body`.
     pub fn infer_answers(&mut self, bodies: &[Body], indirect: &HashSet<String>) {
-        let mut prepared: Vec<Body> = bodies
+        let candidates: Vec<&Body> = bodies
             .iter()
             .filter(|b| answer_candidate(b, indirect))
-            .cloned()
             .collect();
-        if prepared.is_empty() {
+        if candidates.is_empty() {
             return;
-        }
-        for b in &mut prepared {
-            read_before_handing_over(b);
-            materialize_slot_copies(b, self);
-            crate::own::frames::mark(b);
-            crate::own::region::sink(b);
-            crate::own::region::spread(b);
         }
         for _ in 0..8 {
             let next: HashMap<String, (u32, Loc)> =
-                prepared.iter().filter_map(|b| self.answer_of(b).map(|a| (b.name.clone(), a))).collect();
+                candidates.iter().filter_map(|b| self.answer_of(b).map(|a| (b.name.clone(), a))).collect();
             if next == self.answers {
                 return;
             }
@@ -159,6 +255,7 @@ impl Program {
             frame: frames.iter().map(|fs| fs.iter().map(|f| (f.ty.clone(), f.cell)).collect()).collect(),
             global: globals.iter().cloned().collect(),
             answers: HashMap::default(),
+            owned_params: HashMap::default(),
         }
     }
 
@@ -686,15 +783,172 @@ fn root_of(body: &Body, plan: &Plan, defs: &[Vec<Def>], x: LocalId, seen: &mut H
     out
 }
 
-/// Locals some use hands on to an owner: an aggregate's element, a value
-/// stored into a container, a returned or thrown value.
-fn consumed_locals(body: &Body, returns_consume: bool) -> HashSet<LocalId> {
+fn owned_param_candidate(b: &Body, indirect: &HashSet<String>) -> bool {
+    !b.is_entry
+        && !b.is_worker
+        && !b.is_teardown
+        && !b.is_async
+        && !b.is_generator
+        && b.coroutine.is_none()
+        && b.argc.is_none()
+        && b.env_shape.is_none()
+        && !b.params.is_empty()
+        && !indirect.contains(b.name.trim_start_matches('@'))
+}
+
+/// Backward must-consume analysis over normal (non-throwing) control flow:
+/// a bit is set at `ENTRY` iff every non-throwing execution path of `body`
+/// hands that local to an owner (store, aggregate, capture, return, or owned
+/// argument to a direct callee). Making such parameters owned strictly wins
+/// or ties at every call site (never adding dup/drop on a hot non-consuming path).
+fn must_consumed_at_entry(body: &Body, returns_consume: bool, program: &Program, live_out: &[Bits]) -> Bits {
+    let n = body.locals.len();
+    let nb = body.blocks.len();
+    if nb == 0 || n == 0 {
+        return Bits::new(n);
+    }
+    let mut all = Bits::new(n);
+    for l in 0..n as LocalId {
+        all.set(l);
+    }
+    let mut must_in = vec![all.clone(); nb];
+    let mut order = body.rpo();
+    order.reverse();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &order {
+            let blk = &body.blocks[b as usize];
+            let mut live = live_out[b as usize].clone();
+            let mut cur = match &blk.term {
+                Term::Return(o) => {
+                    let mut bits = Bits::new(n);
+                    if returns_consume
+                        && let Some(op) = o
+                        && let Some(l) = op.local()
+                    {
+                        bits.set(l);
+                    }
+                    bits
+                }
+                Term::Throw { .. } | Term::Unreachable | Term::Park | Term::Resume => all.clone(),
+                Term::Call { func, args, ret, .. } => {
+                    let mut bits = must_in[*ret as usize].clone();
+                    if let Some(w) = terminator_writes(&blk.term) {
+                        bits.clear(w);
+                    }
+                    if let Some(mask) = program.callee_owned_mask(func) {
+                        for (i, a) in args.iter().enumerate() {
+                            if mask.get(i).copied().unwrap_or(false)
+                                && let Some(l) = a.local()
+                                && !live.get(l)
+                            {
+                                bits.set(l);
+                            }
+                        }
+                    }
+                    bits
+                }
+                Term::Await { ret, .. } | Term::Yield { ret, .. } => {
+                    let mut bits = must_in[*ret as usize].clone();
+                    if let Some(w) = terminator_writes(&blk.term) {
+                        bits.clear(w);
+                    }
+                    bits
+                }
+                Term::Goto(s) => must_in[*s as usize].clone(),
+                Term::If { then, else_, .. } => {
+                    let mut bits = must_in[*then as usize].clone();
+                    for (dst, src) in bits.0.iter_mut().zip(&must_in[*else_ as usize].0) {
+                        *dst &= *src;
+                    }
+                    bits
+                }
+                Term::Switch { arms, default, .. } => {
+                    let mut bits = must_in[*default as usize].clone();
+                    for (_, t) in arms {
+                        for (dst, src) in bits.0.iter_mut().zip(&must_in[*t as usize].0) {
+                            *dst &= *src;
+                        }
+                    }
+                    bits
+                }
+            };
+            if let Some(w) = terminator_writes(&blk.term) {
+                live.clear(w);
+            }
+            for l in terminator_reads(&blk.term) {
+                live.set(l);
+            }
+            for st in blk.stmts.iter().rev() {
+                let live_after = live.clone();
+                if let StmtKind::Assign(
+                    Place::Local(w),
+                    RValue::Use(Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m))),
+                ) = &st.kind
+                {
+                    let was = cur.get(*w);
+                    cur.clear(*w);
+                    if was && !live_after.get(*m) {
+                        cur.set(*m);
+                    }
+                    live.clear(*w);
+                    live.set(*m);
+                    continue;
+                }
+                let (reads, write) = statement_effects(&st.kind);
+                if let Some(w) = write {
+                    cur.clear(w);
+                    live.clear(w);
+                }
+                if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
+                    let mut rv = rv.clone();
+                    for o in kept_operands(body, program, &mut rv) {
+                        if let Some(l) = o.local()
+                            && !live_after.get(l)
+                        {
+                            cur.set(l);
+                        }
+                    }
+                }
+                if let StmtKind::Assign(place, rv) = &st.kind
+                    && !matches!(place, Place::Local(_))
+                {
+                    let mut rv = rv.clone();
+                    if let Some(o) = stored_operand(body, &mut rv)
+                        && let Some(l) = o.local()
+                        && !live_after.get(l)
+                    {
+                        cur.set(l);
+                    }
+                }
+                for l in reads {
+                    live.set(l);
+                }
+            }
+            if cur != must_in[b as usize] {
+                must_in[b as usize] = cur;
+                changed = true;
+            }
+        }
+    }
+    // If every path threw or diverged (`must_in[ENTRY] == all`), consume nothing.
+    if must_in[ENTRY as usize] == all {
+        return Bits::new(n);
+    }
+    must_in[ENTRY as usize].clone()
+}
+
+/// Locals consumed on non-throwing paths, used for Lean-style owned-parameter
+/// inference (excluding `Term::Throw` so cold error paths do not force callers
+/// to pass owned references on the hot path).
+fn consumed_locals_for_borrow(body: &Body, returns_consume: bool, program: &Program) -> HashSet<LocalId> {
     let mut out = HashSet::default();
     for blk in &body.blocks {
         for st in &blk.stmts {
             if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
                 let mut rv = rv.clone();
-                out.extend(kept_operands(body, &mut rv).iter().filter_map(|o| o.local()));
+                out.extend(kept_operands(body, program, &mut rv).iter().filter_map(|o| o.local()));
             }
             if let StmtKind::Assign(place, rv) = &st.kind
                 && !matches!(place, Place::Local(_))
@@ -705,8 +959,29 @@ fn consumed_locals(body: &Body, returns_consume: bool) -> HashSet<LocalId> {
         }
         match &blk.term {
             Term::Return(Some(o)) if returns_consume => out.extend(o.local()),
-            Term::Throw { value: o, .. } => out.extend(o.local()),
+            Term::Call { func, args, .. } => {
+                if let Some(mask) = program.callee_owned_mask(func) {
+                    for (i, a) in args.iter().enumerate() {
+                        if mask.get(i).copied().unwrap_or(false) {
+                            out.extend(a.local());
+                        }
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+    out
+}
+
+/// Locals some use hands on to an owner: an aggregate's element, a value
+/// stored into a container, a returned or thrown value, or an owned argument
+/// to a direct callee.
+fn consumed_locals(body: &Body, returns_consume: bool, program: &Program) -> HashSet<LocalId> {
+    let mut out = consumed_locals_for_borrow(body, returns_consume, program);
+    for blk in &body.blocks {
+        if let Term::Throw { value: o, .. } = &blk.term {
+            out.extend(o.local());
         }
     }
     out
@@ -762,8 +1037,9 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
             continue;
         }
         let lid = l as LocalId;
-        if body.params.contains(&lid) {
-            kind[l] = if written.contains(&lid) || moved.contains(&lid) { Kind::Owned } else { Kind::Borrowed };
+        if let Some(k) = body.params.iter().position(|&p| p == lid) {
+            let owned = cx.program.param_owned(&body.name, k) || written.contains(&lid) || moved.contains(&lid);
+            kind[l] = if owned { Kind::Owned } else { Kind::Borrowed };
             continue;
         }
         let ds = &defs[l];
@@ -803,7 +1079,7 @@ fn classify(cx: &Ctx<'_>, defs: &[Vec<Def>]) -> Classified {
     // read, so it moves, and the consuming use moves again. As a borrow it
     // would pay an increment where it is handed on and the source a release.
     // So does one assigned again from another owner.
-    let mut consumed = consumed_locals(body, !cx.answers_borrow);
+    let mut consumed = consumed_locals(body, !cx.answers_borrow, cx.program);
     let copies_into: Vec<(LocalId, LocalId)> = body
         .blocks
         .iter()
@@ -1217,7 +1493,7 @@ fn settle(cx: &Ctx<'_>) -> Plan {
 /// The operands an rvalue keeps: an aggregate's elements, a box's value, a
 /// witness's value. The operand, not the local, because naming a cell and
 /// reading through it are the same local.
-fn kept_operands<'r>(body: &Body, rv: &'r mut RValue) -> Vec<&'r mut Operand> {
+fn kept_operands<'r>(body: &Body, program: &Program, rv: &'r mut RValue) -> Vec<&'r mut Operand> {
     if sum_view(body, rv).is_some() {
         return Vec::new();
     }
@@ -1228,6 +1504,17 @@ fn kept_operands<'r>(body: &Body, rv: &'r mut RValue) -> Vec<&'r mut Operand> {
         | RValue::Closure { env: xs, .. } => xs.iter_mut().collect(),
         RValue::NewCell(o) | RValue::Box(o, _) | RValue::SumNew { value: o, .. } | RValue::IfaceNew { value: o, .. } => {
             vec![o]
+        }
+        RValue::Call { func, args } => {
+            if let Some(mask) = program.callee_owned_mask(func) {
+                args.iter_mut()
+                    .enumerate()
+                    .filter(|(i, _)| mask.get(*i).copied().unwrap_or(false))
+                    .map(|(_, o)| o)
+                    .collect()
+            } else {
+                Vec::new()
+            }
         }
         _ => Vec::new(),
     };
@@ -1395,6 +1682,42 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
         }
         _ => {
             let made = terminator_writes(&term);
+            // Owned arguments to a direct call: last-use owned locals move in,
+            // others take a reference before the call. Any local read (or kept
+            // alive via a borrow) by a non-owned operand cannot be moved.
+            let mut term_moved: Vec<LocalId> = Vec::new();
+            if let Term::Call { func, args, unwind, .. } = &mut term
+                && let Some(mask) = program.callee_owned_mask(func)
+            {
+                let mut kept_locals: Vec<LocalId> = Vec::new();
+                let mut other_locals: Vec<LocalId> = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    if mask.get(i).copied().unwrap_or(false) {
+                        if let Some(l) = a.local() {
+                            kept_locals.push(l);
+                        }
+                    } else if let Some(l) = a.local() {
+                        plan.reads(l, &mut other_locals);
+                    }
+                }
+                let mut live_for_args = live.clone();
+                if let Some(w) = made {
+                    let live_on_unwind = unwind.is_some_and(|u| plan.live_in[u as usize].get(w));
+                    if !live_on_unwind {
+                        live_for_args.clear(w);
+                    }
+                }
+                let owned_ops: Vec<&mut Operand> = args
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(i, o)| mask.get(*i).copied().unwrap_or(false) && o.place().is_some())
+                    .map(|(_, o)| o)
+                    .collect();
+                let (pre, m) = consume(body, plan, owned_ops, &live_for_args, &other_locals, span, report);
+                tail.extend(pre);
+                term_moved = m;
+            }
+            let read_unmoved = |w: LocalId| expanded.contains(&w) && !term_moved.contains(&w);
             // An answer the callee lent: an owner of it takes a reference
             // where it lands, and one nothing wants is no release.
             let lent = matches!(&term, Term::Call { func, args, .. } if program.borrow_answer(func, args).is_some());
@@ -1402,7 +1725,7 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
                 && lent
                 && owned(w)
             {
-                if expanded.contains(&w) {
+                if read_unmoved(w) {
                     let ty = body.locals[w as usize].ty.clone();
                     let repr = body.repr_of(w);
                     let tmp = body.new_temp(ty, repr);
@@ -1420,7 +1743,7 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
                 }
                 live.clear(w);
             } else if let Some(w) = made {
-                if owned(w) && expanded.contains(&w) {
+                if owned(w) && read_unmoved(w) {
                     let ty = body.locals[w as usize].ty.clone();
                     let repr = body.repr_of(w);
                     let tmp = body.new_temp(ty, repr);
@@ -1441,7 +1764,7 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
             }
             let renamed = post.renamed.map(|(w, _, _)| w);
             for l in expanded.iter().copied() {
-                if owned(l) && !live.get(l) && !post.borrowed.contains(&l) && Some(l) != renamed {
+                if owned(l) && !live.get(l) && !post.borrowed.contains(&l) && !term_moved.contains(&l) && Some(l) != renamed {
                     post.borrowed.push(l);
                 }
             }
@@ -1472,7 +1795,7 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
             let kept_locals: Vec<LocalId> = match &st.kind {
                 StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => {
                     let mut rv = rv.clone();
-                    let mut v: Vec<LocalId> = kept_operands(body, &mut rv).iter().filter_map(|o| o.local()).collect();
+                    let mut v: Vec<LocalId> = kept_operands(body, program, &mut rv).iter().filter_map(|o| o.local()).collect();
                     if is_container_store && !raw_bits
                         && let Some(o) = stored_operand(body, &mut rv)
                         && let Some(l) = o.local()
@@ -1483,18 +1806,20 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
                 }
                 _ => Vec::new(),
             };
-            let also = other_reads(&st.kind, &kept_locals);
+            let mut also: Vec<LocalId> = Vec::new();
+            for l in other_reads(&st.kind, &kept_locals) {
+                plan.reads(l, &mut also);
+            }
             // A write to a local that some kept operand also names is not a
             // move of it: the local is read and then overwritten.
-            let mut also = also;
             if let Some(w) = writes {
                 also.push(w);
             }
             let body_ref: &Body = body;
             if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &mut st.kind {
-                let aggregate = !kept_operands(body_ref, &mut rv.clone()).is_empty();
+                let aggregate = !kept_operands(body_ref, program, &mut rv.clone()).is_empty();
                 let ops = if aggregate {
-                    kept_operands(body_ref, rv)
+                    kept_operands(body_ref, program, rv)
                 } else if is_container_store && !raw_bits {
                     stored_operand(body_ref, rv).into_iter().collect()
                 } else {
@@ -1765,18 +2090,26 @@ fn edge_drops(body: &mut Body, plan: &Plan, report: &mut Report) {
 }
 
 /// An owned local starts holding nothing, so a release on a path that never
-/// assigned it is harmless; an owned parameter arrives borrowed, as every
-/// argument does, and takes its own reference on entry.
-fn seed(body: &mut Body, plan: &Plan, report: &mut Report) {
+/// assigned it is harmless; an owned parameter arrives already owning its
+/// reference when `program.param_owned` says so (and drops immediately if dead
+/// at entry), otherwise it arrives borrowed and takes its own reference here.
+fn seed(body: &mut Body, plan: &Plan, program: &Program, report: &mut Report) {
     let span = body.blocks[ENTRY as usize].span;
     let mut head: Vec<Stmt> = Vec::new();
     for l in 0..body.locals.len() as LocalId {
         if plan.kind.get(l as usize).copied() != Some(Kind::Owned) {
             continue;
         }
-        if body.params.contains(&l) {
-            head.push(dup(Operand::Copy(Place::Local(l)), span));
-            report.dups += 1;
+        if let Some(k) = body.params.iter().position(|&p| p == l) {
+            if program.param_owned(&body.name, k) {
+                if !plan.live_in[ENTRY as usize].get(l) {
+                    head.push(drop(l, span));
+                    report.drops += 1;
+                }
+            } else {
+                head.push(dup(Operand::Copy(Place::Local(l)), span));
+                report.dups += 1;
+            }
         } else {
             head.push(Stmt::new(StmtKind::Assign(Place::Local(l), RValue::Use(Operand::Const(Const::Undef))), span));
         }
@@ -2081,12 +2414,14 @@ fn read_before_handing_over(body: &mut Body) {
 }
 
 pub fn count(body: &mut Body, program: &Program) -> Report {
+    let broke_trust = program.prepare_body(body);
+    let mut report = count_prepared(body, program);
+    report.broke_trust = broke_trust;
+    report
+}
+
+pub fn count_prepared(body: &mut Body, program: &Program) -> Report {
     let mut report = Report { dups: 0, drops: 0, cancelled: 0, broke_trust: false };
-    read_before_handing_over(body);
-    materialize_slot_copies(body, program);
-    report.broke_trust = crate::own::frames::mark(body);
-    crate::own::region::sink(body);
-    crate::own::region::spread(body);
     // A body that owns nothing counted and overwrites nothing counted has
     // nothing to do, which is most of what makes this pass cheap.
     let any_counted = (0..body.locals.len() as LocalId).any(|l| counted(body, l));
@@ -2115,7 +2450,7 @@ pub fn count(body: &mut Body, program: &Program) -> Report {
     for (b, post) in pending {
         place_after(body, b, post, &arrivals, &mut report);
     }
-    seed(body, &plan, &mut report);
+    seed(body, &plan, program, &mut report);
     for (l, k) in plan.kind.iter().enumerate() {
         if *k == Kind::Borrowed {
             body.locals[l].borrowed = true;
