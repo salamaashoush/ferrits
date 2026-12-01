@@ -1,0 +1,342 @@
+//! Native Linux ELF CRT / library-path discovery and in-process LLD driver.
+//!
+//! Discovers `crt1.o`/`Scrt1.o`, `crti.o`, `crtn.o`, `crtbegin.o`/`crtend.o`,
+//! dynamic linker, and GCC/system library search paths directly from the
+//! filesystem (zero `clang` dependency), then invokes `lld::elf::link`
+//! in-process.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use crate::{LtoMode, OptLevel};
+
+/// Discovered native Linux ELF toolchain paths for direct LLD invocation.
+#[derive(Clone, Debug)]
+pub struct HostElfEnv {
+    pub emulation: &'static str,
+    pub dynamic_linker: PathBuf,
+    pub crt1: PathBuf,
+    pub scrt1: PathBuf,
+    pub crti: PathBuf,
+    pub crtn: PathBuf,
+    pub crtbegin: PathBuf,
+    pub crtbegin_s: PathBuf,
+    pub crtend: PathBuf,
+    pub crtend_s: PathBuf,
+    pub lib_dirs: Vec<PathBuf>,
+    pub has_static_libstdcxx: bool,
+}
+
+/// Complete specification for linking a native Linux ELF executable via LLD.
+pub struct ElfLinkSpec<'a> {
+    pub output: &'a Path,
+    pub objects: &'a [PathBuf],
+    pub extra_inputs: &'a [String],
+    pub runtime: &'a [PathBuf],
+    pub system_libs: &'a [String],
+    pub ldflags_user: &'a [String],
+    pub opt: OptLevel,
+    pub lto: LtoMode,
+    pub thinlto_cache_dir: Option<&'a Path>,
+    pub pie: bool,
+    pub gc_sections: bool,
+    pub icf_safe: bool,
+    pub strip_all: bool,
+    pub o3_extra_tuning: bool,
+}
+
+fn parse_version_tuple(name: &str) -> Vec<u32> {
+    name.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect()
+}
+
+fn find_gcc_lib_dir(arch_triples: &[&str]) -> Option<PathBuf> {
+    let mut best: Option<(Vec<u32>, PathBuf)> = None;
+    for root in ["/usr/lib/gcc", "/usr/lib64/gcc"] {
+        let root_p = Path::new(root);
+        if !root_p.is_dir() {
+            continue;
+        }
+        for triple in arch_triples {
+            let tdir = root_p.join(triple);
+            let Ok(entries) = std::fs::read_dir(&tdir) else { continue };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.join("crtbegin.o").is_file() {
+                    continue;
+                }
+                let ver = parse_version_tuple(&entry.file_name().to_string_lossy());
+                if best.as_ref().is_none_or(|(bv, _)| ver > *bv) {
+                    best = Some((ver, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn find_first_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    for d in dirs {
+        let p = d.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn discover_host_elf_env() -> Option<HostElfEnv> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (emulation, dyn_linkers, arch_triples, candidate_sys_dirs): (
+            &'static str,
+            &[&str],
+            &[&str],
+            &[&str],
+        ) = if cfg!(target_arch = "x86_64") {
+            (
+                "elf_x86_64",
+                &[
+                    "/lib64/ld-linux-x86-64.so.2",
+                    "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+                    "/lib/ld-musl-x86_64.so.1",
+                ],
+                &[
+                    "x86_64-pc-linux-gnu",
+                    "x86_64-linux-gnu",
+                    "x86_64-redhat-linux",
+                    "x86_64-alpine-linux-musl",
+                ],
+                &["/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib", "/lib64", "/lib/x86_64-linux-gnu", "/lib"],
+            )
+        } else if cfg!(target_arch = "aarch64") {
+            (
+                "aarch64linux",
+                &[
+                    "/lib/ld-linux-aarch64.so.1",
+                    "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+                    "/lib/ld-musl-aarch64.so.1",
+                ],
+                &[
+                    "aarch64-unknown-linux-gnu",
+                    "aarch64-linux-gnu",
+                    "aarch64-redhat-linux",
+                    "aarch64-alpine-linux-musl",
+                ],
+                &["/usr/lib64", "/usr/lib/aarch64-linux-gnu", "/usr/lib", "/lib64", "/lib/aarch64-linux-gnu", "/lib"],
+            )
+        } else {
+            return None;
+        };
+
+        let dynamic_linker = dyn_linkers.iter().map(PathBuf::from).find(|p| p.exists())?;
+        let mut sys_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(lp) = std::env::var("LIBRARY_PATH") {
+            for part in lp.split(':').filter(|s| !s.is_empty()) {
+                let p = PathBuf::from(part);
+                if p.is_dir() && !sys_dirs.contains(&p) {
+                    sys_dirs.push(p);
+                }
+            }
+        }
+        for d in candidate_sys_dirs {
+            let p = PathBuf::from(d);
+            if p.is_dir() && !sys_dirs.contains(&p) {
+                sys_dirs.push(p);
+            }
+        }
+
+        let crt1 = find_first_file(&sys_dirs, "crt1.o")?;
+        let scrt1 = find_first_file(&sys_dirs, "Scrt1.o").unwrap_or_else(|| crt1.clone());
+        let crti = find_first_file(&sys_dirs, "crti.o")?;
+        let crtn = find_first_file(&sys_dirs, "crtn.o")?;
+
+        let gcc_dir = find_gcc_lib_dir(arch_triples);
+        let mut crt_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(ref gd) = gcc_dir {
+            crt_dirs.push(gd.clone());
+        }
+        crt_dirs.extend(sys_dirs.iter().cloned());
+
+        let crtbegin = find_first_file(&crt_dirs, "crtbegin.o")?;
+        let crtbegin_s = find_first_file(&crt_dirs, "crtbeginS.o").unwrap_or_else(|| crtbegin.clone());
+        let crtend = find_first_file(&crt_dirs, "crtend.o")?;
+        let crtend_s = find_first_file(&crt_dirs, "crtendS.o").unwrap_or_else(|| crtend.clone());
+
+        let mut lib_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(gd) = gcc_dir {
+            lib_dirs.push(gd);
+        }
+        for d in sys_dirs {
+            if !lib_dirs.contains(&d) {
+                lib_dirs.push(d);
+            }
+        }
+        let has_static_libstdcxx = find_first_file(&lib_dirs, "libstdc++.a").is_some();
+
+        Some(HostElfEnv {
+            emulation,
+            dynamic_linker,
+            crt1,
+            scrt1,
+            crti,
+            crtn,
+            crtbegin,
+            crtbegin_s,
+            crtend,
+            crtend_s,
+            lib_dirs,
+            has_static_libstdcxx,
+        })
+    }
+}
+
+/// Returns the cached host Linux ELF CRT / library environment, if available.
+pub fn host_elf_env() -> Option<&'static HostElfEnv> {
+    static ENV: OnceLock<Option<HostElfEnv>> = OnceLock::new();
+    ENV.get_or_init(discover_host_elf_env).as_ref()
+}
+
+/// Translates clang-style linker flags (such as `-Wl,--foo,bar`, `-L...`, `-l...`)
+/// into direct `ld.lld` arguments. Returns `None` if an unrecognized compiler-driver
+/// flag requires falling back to `clang`.
+pub fn translate_driver_flag(flag: &str, out: &mut Vec<String>) -> bool {
+    if let Some(rest) = flag.strip_prefix("-Wl,") {
+        for part in rest.split(',') {
+            if !part.is_empty() {
+                out.push(part.to_string());
+            }
+        }
+        return true;
+    }
+    if flag.starts_with("-L")
+        || flag.starts_with("-l")
+        || flag.starts_with("--")
+        || flag == "-s"
+        || flag == "-rpath"
+        || flag == "-z"
+        || flag == "-static"
+        || flag == "-shared"
+        || !flag.starts_with('-')
+    {
+        out.push(flag.to_string());
+        return true;
+    }
+    false
+}
+
+/// Links a native Linux ELF executable directly in-process via LLD (`ld.lld`).
+pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
+    let env = host_elf_env()
+        .ok_or_else(|| "could not discover Linux ELF CRT objects for direct LLD link".to_string())?;
+    let mut args: Vec<String> = Vec::with_capacity(64 + spec.objects.len() + spec.runtime.len());
+    args.push("--hash-style=gnu".into());
+    args.push("--build-id".into());
+    args.push("--eh-frame-hdr".into());
+    args.push("-m".into());
+    args.push(env.emulation.into());
+    args.push("-dynamic-linker".into());
+    args.push(env.dynamic_linker.to_string_lossy().into_owned());
+    if spec.pie {
+        args.push("-pie".into());
+    }
+    args.push("-o".into());
+    args.push(spec.output.to_string_lossy().into_owned());
+
+    // Start CRT objects.
+    args.push((if spec.pie { &env.scrt1 } else { &env.crt1 }).to_string_lossy().into_owned());
+    args.push(env.crti.to_string_lossy().into_owned());
+    args.push((if spec.pie { &env.crtbegin_s } else { &env.crtbegin }).to_string_lossy().into_owned());
+
+    for dir in &env.lib_dirs {
+        args.push(format!("-L{}", dir.display()));
+    }
+
+    // LTO optimization level and ThinLTO cache.
+    if spec.lto != LtoMode::Off {
+        let lto_o = match spec.opt {
+            OptLevel::O0 => "--lto-O0",
+            OptLevel::O1 => "--lto-O1",
+            OptLevel::O2 | OptLevel::Os | OptLevel::Oz => "--lto-O2",
+            OptLevel::O3 => "--lto-O3",
+        };
+        args.push(lto_o.into());
+        if spec.lto == LtoMode::Thin
+            && let Some(cache) = spec.thinlto_cache_dir
+        {
+            args.push(format!("--thinlto-cache-dir={}", cache.display()));
+            args.push("--thinlto-cache-policy=cache_size_bytes=4g".into());
+        }
+    }
+
+    // Program objects, addons/canvas, and runtime archive(s).
+    for o in spec.objects {
+        args.push(o.to_string_lossy().into_owned());
+    }
+    for extra in spec.extra_inputs {
+        if !translate_driver_flag(extra, &mut args) {
+            return Err(format!("unsupported direct-LLD link input flag: {extra}"));
+        }
+    }
+    for r in spec.runtime {
+        args.push(r.to_string_lossy().into_owned());
+    }
+
+    args.push("-lm".into());
+    for lib in spec.system_libs {
+        if !translate_driver_flag(lib, &mut args) {
+            return Err(format!("unsupported direct-LLD system lib flag: {lib}"));
+        }
+    }
+
+    if env.has_static_libstdcxx {
+        args.push("-Bstatic".into());
+        args.push("-lstdc++".into());
+        args.push("-Bdynamic".into());
+    } else {
+        args.push("-lstdc++".into());
+    }
+
+    if spec.gc_sections {
+        args.push("--gc-sections".into());
+        args.push("--as-needed".into());
+        args.push("-z".into());
+        args.push("noseparate-code".into());
+    }
+    if spec.icf_safe {
+        args.push("--icf=safe".into());
+    }
+    if spec.strip_all {
+        args.push("--strip-all".into());
+    }
+
+    for flag in spec.ldflags_user {
+        if !translate_driver_flag(flag, &mut args) {
+            return Err(format!("unsupported direct-LLD user flag: {flag}"));
+        }
+    }
+
+    // Standard libgcc / libc link group + closing CRT objects.
+    args.extend(
+        [
+            "-lgcc",
+            "--as-needed",
+            "-lgcc_s",
+            "--no-as-needed",
+            "-lc",
+            "-lgcc",
+            "--as-needed",
+            "-lgcc_s",
+            "--no-as-needed",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    args.push((if spec.pie { &env.crtend_s } else { &env.crtend }).to_string_lossy().into_owned());
+    args.push(env.crtn.to_string_lossy().into_owned());
+
+    crate::link_elf(&args, spec.o3_extra_tuning)
+}

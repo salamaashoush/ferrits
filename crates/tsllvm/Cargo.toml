@@ -37,6 +37,8 @@ sqlcheck.workspace = true
 # thing that will run it. Syntax only: `pg_query_parse` resolves no name, and
 # the binder that does is `src/infer/pgbind.rs`.
 pgcheck.workspace = true
+# Direct in-process LLVM codegen and LLD linking behind a safe Rust boundary.
+llvm-backend.workspace = true
 miniz_oxide.workspace = true
 # The check stage: `tsc`'s rules over the graph the loader builds, which infer
 # lowers into layouts. `docs/design/checker.md`.

@@ -13,7 +13,7 @@
 # Every version is pinned here, once, and a member writes `workspace = true`.
 [workspace]
 resolver = "3"
-members = ["crates/tsllvm", "crates/checker", "crates/sqlcheck", "crates/pgcheck", "crates/gate"]
+members = ["crates/tsllvm", "crates/checker", "crates/sqlcheck", "crates/pgcheck", "crates/llvm-backend", "crates/gate"]
 default-members = ["crates/tsllvm"]
 exclude = ["crates/tsllvm/vendor/oxc-resolver"]
 
@@ -63,6 +63,7 @@ miniz_oxide = "=0.8.9"
 usage = { package = "usage-rs", version = "=6.6.1" }
 sqlcheck = { path = "crates/sqlcheck" }
 pgcheck = { path = "crates/pgcheck" }
+llvm-backend = { path = "crates/llvm-backend" }
 checker = { path = "crates/checker" }
 tsllvm = { path = "crates/tsllvm" }
 

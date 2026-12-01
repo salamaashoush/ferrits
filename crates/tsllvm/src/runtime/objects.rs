@@ -319,6 +319,92 @@ pub fn program_objects(
     objects
 }
 
+/// Compiles each module shard directly in-process via `llvm-backend`.
+///
+/// Parallelised across worker threads with zero temporary `.ll` files and zero
+/// `clang` subprocesses, reusing the same content-addressed object cache.
+pub fn program_objects_llvm(
+    chunks: &[String],
+    opts: &llvm_backend::CodegenOpts,
+) -> Vec<PathBuf> {
+    llvm_backend::init();
+    let cache = cache_root().join("modules");
+    sweep_paced(&cache, MODULE_STALE);
+    if let Err(e) = std::fs::create_dir_all(&cache) {
+        fail(&format!("creating {}: {e}", cache.display()));
+    }
+
+    let mut objects: Vec<PathBuf> = Vec::with_capacity(chunks.len());
+    let mut pending: Vec<(usize, &str, PathBuf)> = Vec::new();
+    for (i, text) in chunks.iter().enumerate() {
+        let key = module_key_llvm(text, opts);
+        let object = cache.join(format!("{key}.o"));
+        objects.push(object.clone());
+        if object.is_file() {
+            touch(&object);
+            continue;
+        }
+        let staging = cache.join(format!("{key}.{}.o", std::process::id()));
+        pending.push((i, text.as_str(), staging));
+    }
+
+    if pending.len() == 1 {
+        let (i, text, staging) = pending.remove(0);
+        if let Err(e) = llvm_backend::compile_ir(text, &staging, opts) {
+            fail(&format!("LLVM failed to assemble the module: {e}"));
+        }
+        if std::fs::rename(&staging, &objects[i]).is_err() && !objects[i].is_file() {
+            objects[i] = staging;
+        }
+    } else if !pending.is_empty() {
+        let results: Vec<(usize, PathBuf, Result<(), String>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = pending
+                .into_iter()
+                .map(|(i, text, staging)| {
+                    s.spawn(move || {
+                        let res = llvm_backend::compile_ir(text, &staging, opts);
+                        (i, staging, res)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| fail("LLVM codegen worker thread panicked")))
+                .collect()
+        });
+        for (i, staging, res) in results {
+            if let Err(e) = res {
+                let _ = std::fs::remove_file(&staging);
+                fail(&format!("LLVM failed to assemble the module: {e}"));
+            }
+            if std::fs::rename(&staging, &objects[i]).is_err() && !objects[i].is_file() {
+                objects[i] = staging;
+            }
+        }
+    }
+    objects
+}
+
+fn module_key_llvm(text: &str, opts: &llvm_backend::CodegenOpts) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "llvm-backend-v1".hash(&mut h);
+    llvm_backend::llvm_version().hash(&mut h);
+    opts.triple.hash(&mut h);
+    opts.cpu.hash(&mut h);
+    opts.features.hash(&mut h);
+    opts.opt.hash(&mut h);
+    opts.lto.hash(&mut h);
+    opts.pic.hash(&mut h);
+    opts.function_sections.hash(&mut h);
+    opts.data_sections.hash(&mut h);
+    opts.o3_extra_tuning.hash(&mut h);
+    text.len().hash(&mut h);
+    text.hash(&mut h);
+    format!("l-{:016x}", h.finish())
+}
+
 /// How many pieces to divide a module into.
 ///
 /// One below a size where dividing pays for itself: each piece re-reads the

@@ -14,7 +14,8 @@ use oxc_allocator::Allocator;
 
 use crate::cache::{cache_root, drop_scratch, scratch_dir, sweep_paced};
 use crate::runtime::objects::{
-    base_cflags, icu_data_object, program_objects, runtime_objects, shard_count, IcuSlice,
+    base_cflags, icu_data_object, program_objects, program_objects_llvm, runtime_objects,
+    shard_count, IcuSlice,
 };
 use crate::toolchain::Toolchain;
 use crate::{build, coro, devirt, emit, fail, icu, infer, loader, mir, shard, verify, wasm};
@@ -521,8 +522,19 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     asm_flags.extend(cflags_user.iter().cloned());
     // Import small callees for optimization while emitting each symbol once;
     // splitting must not hide their bodies from pre-link vectorization.
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let chunks = shard::split(ir, shard_count(ir));
-    let mut objects = program_objects(&dir, &chunks, &program_flags, tc);
+    let t_cg = std::time::Instant::now();
+    let direct_cg = direct_llvm_opts(opt, lto, sanitize, debug_symbols, cflags_user, tc);
+    let mut objects = if let Some(ref cg_opts) = direct_cg {
+        program_objects_llvm(&chunks, cg_opts)
+    } else {
+        program_objects(&dir, &chunks, &program_flags, tc)
+    };
+    if phase {
+        let via = if direct_cg.is_some() { "llvm" } else { "clang" };
+        eprintln!("codegen ({via}, {} shards): {} ms", chunks.len(), t_cg.elapsed().as_millis());
+    }
     // The locale data this program reaches, sliced to it and compiled beside
     // its own object rather than shared. `NEXT-ICU.md` has the two axes; this
     // is the one worth 31.6 MB.
@@ -546,6 +558,34 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
             w,
             exe,
         );
+        drop_scratch(&dir);
+        return;
+    }
+
+    let pie = opts.pie || build.pie.unwrap_or(!opts.release);
+    let strip_all = !(sanitize || opts.rc_check || debug_symbols);
+    let extra_inputs: Vec<String> =
+        published(tc, module.napi.iter().cloned().chain(canvas_link(ir)));
+    let sys_libs = gl_libraries(ir);
+    let t_link = std::time::Instant::now();
+    if try_link_direct_lld(
+        exe,
+        &objects,
+        &extra_inputs,
+        &runtime,
+        &sys_libs,
+        &ldflags_user,
+        opt,
+        lto,
+        linker.as_deref(),
+        sanitize,
+        pie,
+        strip_all,
+        tc,
+    ) {
+        if phase {
+            eprintln!("link (lld): {} ms", t_link.elapsed().as_millis());
+        }
         drop_scratch(&dir);
         return;
     }
@@ -697,11 +737,142 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         Ok(_) => fail("clang failed to link the module"),
         Err(e) => fail(&format!("could not run clang: {e}")),
     }
+    if phase {
+        eprintln!("link (clang): {} ms", t_link.elapsed().as_millis());
+    }
 
     // The `.ll` has been consumed by clang and is not wanted again. Every
     // path that gets this far removes it; the ones that do not are what
     // `sweep_stale` is for, because `fail` exits and unwinds nothing.
     drop_scratch(&dir);
+}
+
+fn direct_llvm_opts(
+    opt: &str,
+    lto: Lto,
+    sanitize: bool,
+    debug_symbols: bool,
+    cflags_user: &[String],
+    tc: &Toolchain,
+) -> Option<llvm_backend::CodegenOpts> {
+    if !llvm_backend::available()
+        || std::env::var_os("TSLLVM_USE_CLANG").is_some()
+        || tc.cross()
+        || tc.wasm.is_some()
+        || sanitize
+        || debug_symbols
+    {
+        return None;
+    }
+    let opt_level = llvm_backend::OptLevel::parse(opt)?;
+    let lto_mode = match lto {
+        Lto::Off => llvm_backend::LtoMode::Off,
+        Lto::Thin => llvm_backend::LtoMode::Thin,
+        Lto::Fat => llvm_backend::LtoMode::Fat,
+    };
+
+    let mut cpu = String::new();
+    let mut features: Vec<String> = Vec::new();
+    for flag in tc.arch_flags(cflags_user) {
+        if let Some(c) = flag.strip_prefix("-march=").or_else(|| flag.strip_prefix("-mcpu=")) {
+            cpu = c.to_string();
+        }
+    }
+    let mut i = 0;
+    while i < cflags_user.len() {
+        let f = &cflags_user[i];
+        if let Some(c) = f.strip_prefix("-march=").or_else(|| f.strip_prefix("-mcpu=")) {
+            cpu = c.to_string();
+            i += 1;
+        } else if f == "-Xclang"
+            && cflags_user.get(i + 1).map(String::as_str) == Some("-target-feature")
+            && cflags_user.get(i + 2).map(String::as_str) == Some("-Xclang")
+            && let Some(feat) = cflags_user.get(i + 3)
+        {
+            features.push(feat.clone());
+            i += 4;
+        } else {
+            // Unrecognised user C/codegen flag: let clang handle it.
+            return None;
+        }
+    }
+
+    Some(llvm_backend::CodegenOpts {
+        triple: String::new(),
+        cpu,
+        features: features.join(","),
+        opt: opt_level,
+        lto: lto_mode,
+        pic: true,
+        function_sections: true,
+        data_sections: true,
+        o3_extra_tuning: opt == "-O3",
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+fn try_link_direct_lld(
+    exe: &Path,
+    objects: &[PathBuf],
+    extra_inputs: &[String],
+    runtime: &[PathBuf],
+    sys_libs: &[String],
+    ldflags_user: &[String],
+    opt: &str,
+    lto: Lto,
+    linker: Option<&str>,
+    sanitize: bool,
+    pie: bool,
+    strip_all: bool,
+    tc: &Toolchain,
+) -> bool {
+    if !llvm_backend::available()
+        || !llvm_backend::has_lld()
+        || std::env::var_os("TSLLVM_USE_CLANG").is_some()
+        || !cfg!(target_os = "linux")
+        || tc.cross()
+        || tc.wasm.is_some()
+        || sanitize
+        || !matches!(linker, None | Some("lld"))
+        || llvm_backend::elf_link::host_elf_env().is_none()
+    {
+        return false;
+    }
+    let Some(opt_level) = llvm_backend::OptLevel::parse(opt) else {
+        return false;
+    };
+    let mut probe = Vec::new();
+    for f in extra_inputs.iter().chain(sys_libs).chain(ldflags_user) {
+        if !llvm_backend::elf_link::translate_driver_flag(f, &mut probe) {
+            return false;
+        }
+    }
+    let lto_mode = match lto {
+        Lto::Off => llvm_backend::LtoMode::Off,
+        Lto::Thin => llvm_backend::LtoMode::Thin,
+        Lto::Fat => llvm_backend::LtoMode::Fat,
+    };
+    let thin_cache = (lto == Lto::Thin).then(|| cache_root().join("thinlto"));
+    let spec = llvm_backend::elf_link::ElfLinkSpec {
+        output: exe,
+        objects,
+        extra_inputs,
+        runtime,
+        system_libs: sys_libs,
+        ldflags_user,
+        opt: opt_level,
+        lto: lto_mode,
+        thinlto_cache_dir: thin_cache.as_deref(),
+        pie,
+        gc_sections: true,
+        icf_safe: true,
+        strip_all,
+        o3_extra_tuning: opt == "-O3",
+    };
+    if let Err(e) = llvm_backend::elf_link::link_elf_executable(&spec) {
+        fail(&format!("lld failed to link the module: {e}"));
+    }
+    true
 }
 
 /// Runs a linked program with its arguments and exits with its status.
