@@ -1928,6 +1928,16 @@ impl<'a> Infer<'a> {
         let mut seen_names: HashSet<String> = HashSet::default();
         let mut merged: HashSet<String> = HashSet::default();
         let mut visited_shapes: HashSet<u32> = HashSet::default();
+        // When `define_types` re-runs on a file in a cyclic pass, its
+        // interfaces' inherited fields are stripped until `self.inherit`
+        // re-applies them at the end of this function. Mark them not-done
+        // until then so intersections/unions referencing them defer cleanly.
+        let here = self.file;
+        for (&idx, (home, ..)) in &self.interface_declarations {
+            if *home == here {
+                self.interfaces_done.remove(&idx);
+            }
+        }
         for (name, stmt) in Self::type_decls(body) {
             let augmented = matches!(stmt, Statement::TSInterfaceDeclaration(d) if self.augmenting.contains_key(&d.node_id()));
             if !seen_names.insert(name.clone()) || augmented {

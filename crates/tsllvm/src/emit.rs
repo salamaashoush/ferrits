@@ -1637,9 +1637,7 @@ impl<'a> Emitter<'a> {
             names.insert(format!("ts.closure.{slot}"));
         }
         for c in &self.a.class_order {
-            if self.live(c) {
-                names.insert(format!("ts.vtable.{c}"));
-            }
+            names.insert(format!("ts.vtable.{c}"));
         }
         let add_owner_all = |owner: &FieldOwner, out: &mut BTreeSet<String>| match owner {
             FieldOwner::Class(c) => {
