@@ -389,20 +389,9 @@ impl<'a> Builder<'a> {
                 let join = self.fresh();
                 let built = self.desc_switch(&input, Some(&Ty::Unknown), join, |_, t| classes.contains(t), |b, object, ty| {
                     let Ty::Class(class) = ty else { unreachable!("only classes are admitted") };
-                    let made = b.dict_new(&Ty::Unknown, record.clone());
-                    let d = b.into_temp(made, record.clone(), Repr::F64);
-                    let names: Vec<String> = b.a.classes.get(class)
-                        .map(|info| info.fields.iter().map(|f| f.name.clone()).filter(|n| !n.starts_with('#')).collect())
-                        .unwrap_or_default();
-                    for field in names {
-                        let Ok(Some((rv, t, r))) = b.named_field_value(&object, ty, &field, b.span) else { continue };
-                        let (cv, ct, cr) = b.convert(rv, t, r, &Ty::Unknown, Repr::F64);
-                        let cell = b.materialise(cv, ct, cr);
-                        let key = Operand::Const(Const::Str(b.intern(&field)));
-                        b.dict_set(d.clone(), key, cell);
-                    }
-                    let (rv, _, _) = b.convert(RValue::Use(d), record.clone(), Repr::F64, &held, Repr::F64);
-                    b.emit(StmtKind::Assign(Place::Local(out), rv));
+                    let helper = b.build_instance_props_helper(class, ty, &record, &held);
+                    let call = b.user_call(helper, vec![object], held.clone(), Repr::F64);
+                    b.emit(StmtKind::Assign(Place::Local(out), call));
                     Ok(())
                 });
                 if let Err(e) = built { self.record(e); }
@@ -418,6 +407,62 @@ impl<'a> Builder<'a> {
         };
         let call = self.user_call(name, vec![value.clone()], held.clone(), Repr::F64);
         self.into_temp(call, held, Repr::F64)
+    }
+
+    fn build_instance_props_helper(&mut self, class: &str, ty: &Ty, record: &Ty, held: &Ty) -> String {
+        let name = format!("ts.unknown.inst.{class}");
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (held.clone(), Repr::F64));
+        self.body.small = true;
+        let param = self.body.new_local(ty.clone(), Repr::F64, None);
+        self.body.params.push(param);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let object = Operand::Copy(Place::Local(param));
+        let made = self.dict_new(&Ty::Unknown, record.clone());
+        let d = self.into_temp(made, record.clone(), Repr::F64);
+        let names: Vec<String> = self.a.classes.get(class)
+            .map(|info| info.fields.iter().map(|f| f.name.clone()).filter(|n| !n.starts_with('#')).collect())
+            .unwrap_or_default();
+        for field in names {
+            let Ok(Some((rv, t, r))) = self.named_field_value(&object, ty, &field, self.span) else { continue };
+            let (cv, ct, cr) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+            let cell = self.materialise(cv, ct, cr);
+            let key = Operand::Const(Const::Str(self.intern(&field)));
+            self.dict_set(d.clone(), key, cell);
+        }
+        let (rv, _, _) = self.convert(RValue::Use(d), record.clone(), Repr::F64, held, Repr::F64);
+        let out = self.into_temp(rv, held.clone(), Repr::F64);
+        self.terminate(Term::Return(Some(out)));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+        name
+    }
+
+    fn build_boxed_record_helper(&mut self, layout: &Ty, record: &Ty, held: &Ty) -> String {
+        let name = match layout {
+            Ty::Shape(id) => format!("ts.unknown.rec.s{id}"),
+            Ty::Class(c) => format!("ts.unknown.rec.c.{c}"),
+            other => format!("ts.unknown.rec.{}", crate::emit::sanitise_ty(&self.a.show(other).to_string())),
+        };
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (held.clone(), Repr::F64));
+        self.body.small = true;
+        let param = self.body.new_local(layout.clone(), Repr::F64, None);
+        self.body.params.push(param);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let raw = Operand::Copy(Place::Local(param));
+        let (rv, t, r) = self.convert(RValue::Use(raw), layout.clone(), Repr::F64, record, Repr::F64);
+        let made = self.materialise(rv, t, r);
+        let (rv, _, _) = self.convert(RValue::Use(made), record.clone(), Repr::F64, held, Repr::F64);
+        let out = self.into_temp(rv, held.clone(), Repr::F64);
+        self.terminate(Term::Return(Some(out)));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+        name
     }
 
     /// Whether a layout can be read out of an instance through the record of
@@ -457,10 +502,9 @@ impl<'a> Builder<'a> {
                         .collect();
                     let boxed = crate::infer::with_descendants(self.a, boxed);
                     let built = self.desc_switch(&input, Some(&Ty::Unknown), join, |_, t| boxed.contains(t), |b, raw, layout| {
-                        let (rv, t, r) = b.convert(RValue::Use(raw), layout.clone(), Repr::F64, &record, Repr::F64);
-                        let made = b.materialise(rv, t, r);
-                        let (rv, _, _) = b.convert(RValue::Use(made), record.clone(), Repr::F64, &held, Repr::F64);
-                        b.emit(StmtKind::Assign(Place::Local(out), rv));
+                        let helper = b.build_boxed_record_helper(layout, &record, &held);
+                        let call = b.user_call(helper, vec![raw], held.clone(), Repr::F64);
+                        b.emit(StmtKind::Assign(Place::Local(out), call));
                         Ok(())
                     });
                     if let Err(e) = built { self.record(e); }

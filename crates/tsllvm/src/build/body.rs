@@ -455,14 +455,30 @@ impl<'a> Builder<'a> {
     /// Every module body in `files`, in dependency order, into the body
     /// being built.
     fn top_level_statements(&mut self, files: &[FileId]) -> R<()> {
-        let split_node = self.body.is_entry && !self.a.target.browser;
+        let split_files = files.len() > 1 && !self.a.target.browser;
         for f in files.iter().copied() {
-            if split_node && self.is_pure_node_lib(f) {
-                let init_name = format!("ts.init.node.{f}");
+            let pure_node = self.body.is_entry && !self.a.target.browser && self.is_pure_node_lib(f);
+            if split_files || pure_node {
+                if let Some(existing) = self.file_inits.get(&f) {
+                    if let Some(init_name) = existing.clone() {
+                        let call = self.user_call(init_name, vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(call));
+                    }
+                    continue;
+                }
+                let is_node = self.is_pure_node_lib(f);
+                let init_name = if is_node {
+                    format!("ts.init.node.{f}")
+                } else {
+                    format!("ts.init.file.{f}")
+                };
                 let saved = self.swap_out();
                 self.body = Body::new(init_name.clone(), (Ty::Void, Repr::Int));
-                self.body.lazy_init = true;
-                self.body.small = true;
+                self.body.is_module_init = true;
+                if is_node {
+                    self.body.lazy_init = true;
+                    self.body.small = true;
+                }
                 let entry = self.fresh();
                 self.start_entry(entry);
                 let res = self.emit_file_top_level(f);
@@ -475,7 +491,10 @@ impl<'a> Builder<'a> {
                 let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
                 self.swap_in(saved);
                 res?;
-                if !empty {
+                if empty {
+                    self.file_inits.insert(f, None);
+                } else {
+                    self.file_inits.insert(f, Some(init_name.clone()));
                     self.extra.push(built);
                     let call = self.user_call(init_name, vec![], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(call));

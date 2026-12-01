@@ -1776,7 +1776,7 @@ impl<'a> Emitter<'a> {
         let reachable: HashSet<BlockId> = b.rpo().into_iter().collect();
         let can_return = can_reach_normal_exit(b);
         let (in_loop, any_loop) = loop_blocks(b);
-        let entry_init = (b.is_entry || b.is_worker) && b.blocks.len() > 32 && !any_loop;
+        let entry_init = (b.is_entry || b.is_worker || b.is_module_init) && b.blocks.len() > 32 && !any_loop;
         let large_ctor = b.name.ends_with(".ctor") && b.blocks.len() > 64;
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;

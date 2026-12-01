@@ -567,7 +567,13 @@ pub fn shard_count_llvm(ir: &str) -> usize {
         return 1;
     }
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let max_shards = if ir.len() >= 2 * 1024 * 1024 { 16 } else { 8 };
+    let max_shards = if ir.len() >= 24 * 1024 * 1024 {
+        24
+    } else if ir.len() >= 2 * 1024 * 1024 {
+        16
+    } else {
+        8
+    };
     (ir.len() / (FLOOR / 2)).min(cores).clamp(1, max_shards)
 }
 

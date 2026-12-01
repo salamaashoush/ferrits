@@ -51,9 +51,33 @@ pub fn split(module: &str, n: usize) -> Vec<String> {
 
     // By the name rather than by size, so a body stays where it was when
     // something else in the module changes: a piece whose text is what it was
-    // is a piece the object cache already has.
-    for it in &mut items {
-        it.chunk = (fnv(it.name) as usize) % n;
+    // is a piece the object cache already has. Heavyweight functions (>64 KB)
+    // are placed deterministically via LPT bin packing so giant functions do
+    // not collide in a single straggler shard during instruction selection.
+    let mut chunk_bytes = vec![0usize; n];
+    let mut heavy: Vec<usize> = Vec::new();
+    for (idx, it) in items.iter_mut().enumerate() {
+        if it.func && it.text.len() > 64 * 1024 {
+            heavy.push(idx);
+        } else {
+            let c = (fnv(it.name) as usize) % n;
+            it.chunk = c;
+            chunk_bytes[c] += it.text.len();
+        }
+    }
+    if !heavy.is_empty() {
+        heavy.sort_unstable_by(|&a, &b| {
+            items[b].text.len().cmp(&items[a].text.len()).then_with(|| items[a].name.cmp(items[b].name))
+        });
+        for idx in heavy {
+            let target = chunk_bytes
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &sz)| sz)
+                .map_or(0, |(c, _)| c);
+            items[idx].chunk = target;
+            chunk_bytes[target] += items[idx].text.len();
+        }
     }
     // An alias must name a definition in its own module, never a declaration.
     let homes: HashMap<_, _> = items.iter().map(|item| (item.name, item.chunk)).collect();

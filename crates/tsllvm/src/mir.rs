@@ -178,6 +178,10 @@ pub struct Body {
     /// Calls to this body from `main` are deferred until live code reads at
     /// least one global it writes, and deleted otherwise.
     pub lazy_init: bool,
+    /// Per-file module top-level initialiser split out of `main` / `worker.N`
+    /// in multi-file programs so each module's top level compiles once and in
+    /// parallel across shards instead of forming a multi-megabyte monolith.
+    pub is_module_init: bool,
     /// Compiler-generated per-class helper (such as `ts.inspect.class.*`) that
     /// is only reachable if some live class derives from this class.
     pub requires_class: Option<String>,
@@ -278,6 +282,7 @@ impl Body {
             noinline: false,
             small: false,
             lazy_init: false,
+            is_module_init: false,
             requires_class: None,
             fallback_pad: None,
         }
@@ -669,7 +674,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     let mut deferred_stmts: HashMap<(usize, BlockId, usize), String> = HashMap::default();
     let mut skip_old_reads: HashSet<(usize, BlockId, usize)> = HashSet::default();
     for (bi, body) in bodies.iter().enumerate() {
-        if body.is_teardown || !(body.is_entry || body.is_worker || body.lazy_init) {
+        if body.is_teardown || !(body.is_entry || body.is_worker || body.lazy_init || body.is_module_init) {
             continue;
         }
         let mut use_count: Vec<u32> = vec![0; body.locals.len()];
@@ -1593,7 +1598,7 @@ pub fn prune_dead_guards(
         // Identify dead pure local chains feeding unread globals in entry/worker/
         // lazy_init bodies (before RC inserts Dup/Drop) as well as bare static closures.
         let mut dead_stmts: HashSet<(BlockId, usize)> = HashSet::default();
-        if !body.is_teardown && (body.is_entry || body.is_worker || body.lazy_init) {
+        if !body.is_teardown && (body.is_entry || body.is_worker || body.lazy_init || body.is_module_init) {
             let mut use_count: Vec<u32> = vec![0; body.locals.len()];
             let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; body.locals.len()];
             let mut def_count: Vec<u32> = vec![0; body.locals.len()];

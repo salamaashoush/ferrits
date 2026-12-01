@@ -117,6 +117,7 @@ impl<'a> Builder<'a> {
             taken_globals: HashSet::default(),
             static_globals: std::collections::BTreeMap::new(),
             worker_globals: std::collections::BTreeMap::new(),
+            file_inits: HashMap::default(),
             json_compact: false,
             json_key: crate::build::lower::json::JsonKey::Root,
             json_tracking: false,

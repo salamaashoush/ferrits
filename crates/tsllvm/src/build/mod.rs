@@ -636,6 +636,9 @@ pub struct Builder<'a> {
     /// workers started. A `BTreeMap` because the order that clearing is
     /// emitted in has to be the same on every build.
     worker_globals: std::collections::BTreeMap<String, (Ty, Repr)>,
+    /// Per-file top-level initialiser bodies built once and shared across
+    /// `main` and every `worker.N` that imports the file (`None` if empty).
+    file_inits: HashMap<FileId, Option<String>>,
     /// The `JSON.stringify` being lowered writes the compact form, so a
     /// property's separator is decided here rather than by the writer. Set
     /// only where the spacing argument is one the checker settled.
