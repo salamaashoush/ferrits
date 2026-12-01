@@ -24,39 +24,39 @@ ES2027 is tracked against a pinned draft until publication.
 <!-- ledger:counts -->
 
 ```
-compiler tsllvm 0.1.0, surface from node 26.12.1 and bun 1.4.2
+compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    745        77          20       27          0       83    952
-Web APIs                      224        17          74      124          0      148    587
-node modules and globals     1456        86         815       47        165      576   3145
-tsllvm: modules              3448       919           0        0          0        0   4367
+ECMAScript                    779        56          26       11          0       80    952
+Web APIs                      233         8          75      123          0      145    584
+node modules and globals     1505        63         809       49        165      544   3135
+tsllvm: modules              3450       919           0        0          0        0   4369
 
-wasm32-wasip1               1918 of 2369 built members compile, 451 refused by name, 0 failed
-wasm32-wasip2               2325 of 2369 built members compile, 44 refused by name, 0 failed
-wasm32-wasip3               2325 of 2369 built members compile, 44 refused by name, 0 failed
-wasm32-wasip1-threads       1940 of 2369 built members compile, 429 refused by name, 0 failed
+wasm32-wasip1               2262 of 2458 built members compile, 196 refused by name, 0 failed
+wasm32-wasip2               2415 of 2458 built members compile, 43 refused by name, 0 failed
+wasm32-wasip3               2415 of 2458 built members compile, 43 refused by name, 0 failed
+wasm32-wasip1-threads       2284 of 2458 built members compile, 174 refused by name, 0 failed
 
-ES2015                    23 of 25 built
+ES2015                    24 of 25 built
 ES2016                     1 of 1 built
 ES2017                     3 of 3 built
 ES2018                     6 of 6 built
 ES2019                     2 of 2 built
 ES2020                     7 of 7 built
 ES2021                     2 of 2 built
-ES2022                     4 of 6 built
+ES2022                     5 of 6 built
 ES2023                     2 of 2 built
 ES2024                     1 of 1 built
 ES2025                     3 of 3 built
-ES2026                    16 of 17 built
-ES2027                   239 of 269 built
-standard library through ES2025   436 of 608 built
+ES2026                    17 of 17 built
+ES2027                   254 of 269 built
+standard library through ES2025   452 of 608 built
 
 globals                        2 of 3 built
 node:assert                   14 of 41 built
 node:assert/strict            14 of 22 built
-node:async_hooks               2 of 81 built
-node:buffer                   60 of 124 built
+node:async_hooks               2 of 82 built
+node:buffer                   61 of 122 built
 node:child_process            10 of 13 built
 node:cluster                   0 of 19 built
 node:console                  18 of 46 built
@@ -64,48 +64,48 @@ node:crypto                   23 of 212 built
 node:dgram                    11 of 30 built
 node:diagnostics_channel      10 of 22 built
 node:dns                       4 of 65 built
-node:dns/promises             13 of 61 built
+node:dns/promises             15 of 61 built
 node:domain                    0 of 12 built
 node:events                   22 of 33 built
 node:ffi                       3 of 65 built
-node:fs                      130 of 187 built
-node:fs/promises              29 of 32 built
-node:http                     42 of 154 built
+node:fs                      133 of 187 built
+node:fs/promises              32 of 32 built
+node:http                     41 of 150 built
 node:http2                   247 of 316 built
-node:https                    11 of 14 built
+node:https                    12 of 14 built
 node:inspector                 0 of 25 built
 node:inspector/promises        0 of 7 built
 node:module                    9 of 33 built
-node:net                      47 of 55 built
-node:os                      145 of 146 built
+node:net                      48 of 55 built
+node:os                      146 of 146 built
 node:path                     13 of 28 built
-node:perf_hooks                2 of 40 built
-node:process                  77 of 243 built
+node:perf_hooks                3 of 40 built
+node:process                  78 of 244 built
 node:punycode                  0 of 7 built
-node:querystring               4 of 7 built
+node:querystring               7 of 7 built
 node:readline                  2 of 18 built
 node:repl                      0 of 18 built
 node:sea                       0 of 5 built
-node:sqlite                   51 of 86 built
-node:stream                   72 of 171 built
+node:sqlite                   75 of 83 built
+node:stream                   72 of 170 built
 node:stream/consumers          6 of 6 built
 node:stream/promises           1 of 2 built
 node:stream/web                2 of 18 built
 node:string_decoder            3 of 7 built
 node:test                     16 of 18 built
 node:test/reporters            0 of 5 built
-node:timers                    3 of 7 built
-node:timers/promises           3 of 4 built
+node:timers                    4 of 7 built
+node:timers/promises           4 of 4 built
 node:tls                      24 of 44 built
 node:trace_events              0 of 2 built
 node:tty                       1 of 12 built
 node:url                       4 of 19 built
-node:util                     54 of 94 built
+node:util                     61 of 93 built
 node:v8                        0 of 51 built
 node:vm                        0 of 14 built
 node:wasi                      3 of 5 built
 node:worker_threads           16 of 37 built
-node:zlib                    233 of 359 built
+node:zlib                    233 of 358 built
 
 tsllvm:audio                  33 of 33 built
 tsllvm:audio/raw             100 of 100 built
@@ -117,7 +117,7 @@ tsllvm:dom/raw              1660 of 2551 built
 tsllvm:geometry                8 of 8 built
 tsllvm:internal/fd             7 of 7 built
 tsllvm:internal/http2_session     2 of 2 built
-tsllvm:internal/http_parser     1 of 1 built
+tsllvm:internal/http_parser     3 of 3 built
 tsllvm:internal/pipe_wrap      2 of 2 built
 tsllvm:internal/process_wrap     2 of 2 built
 tsllvm:internal/quic           2 of 2 built
