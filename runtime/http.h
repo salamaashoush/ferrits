@@ -237,12 +237,13 @@ typedef struct TsServeJoin {
   char address[64];
   void *server;
   void *queue;
+  void (*leave)(void *server);
 } TsServeJoin;
 extern _Thread_local TsServeJoin *tsi_serve_join;
 void *tsi_worker_serving(void (*entry)(void), void (*end)(void), const TsServeJoin *join);
 struct TsWork;
 int32_t tsi_worker_hand(void *w, struct TsWork *work, void **server);
-void tsi_serve_joined(TsServeJoin *join, void *server, void *queue);
+void tsi_serve_joined(TsServeJoin *join, void *server, void *queue, void (*leave)(void *server));
 void tsi_http_leave(void *server);
 [[noreturn]] void tsi_serve_forever(void);
 void *ts_worker_terminate(void *p);

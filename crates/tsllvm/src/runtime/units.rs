@@ -10,6 +10,109 @@ use super::pack::{
 use crate::target::Wasm;
 use crate::toolchain::Toolchain;
 
+/// Modular runtime library components.
+///
+/// Each component builds into its own static archive (`libtsllvm_<name>.a`) so
+/// programs compile and link only the subsystems they actually reach, and a
+/// `rustc`-style sysroot can ship prebuilt archives per target and component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Component {
+    Core,
+    Net,
+    Tls,
+    Sqlite,
+    Icu,
+    Wasm,
+    Gfx,
+    Media,
+}
+
+impl Component {
+    /// All components in link order (consumers before providers).
+    pub const ALL: [Component; 8] = [
+        Component::Media,
+        Component::Gfx,
+        Component::Wasm,
+        Component::Sqlite,
+        Component::Icu,
+        Component::Net,
+        Component::Tls,
+        Component::Core,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Component::Core => "core",
+            Component::Net => "net",
+            Component::Tls => "tls",
+            Component::Sqlite => "sqlite",
+            Component::Icu => "icu",
+            Component::Wasm => "wasm",
+            Component::Gfx => "gfx",
+            Component::Media => "media",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "core" => Some(Component::Core),
+            "net" => Some(Component::Net),
+            "tls" => Some(Component::Tls),
+            "sqlite" => Some(Component::Sqlite),
+            "icu" => Some(Component::Icu),
+            "wasm" => Some(Component::Wasm),
+            "gfx" => Some(Component::Gfx),
+            "media" => Some(Component::Media),
+            _ => None,
+        }
+    }
+
+    pub fn archive_name(self) -> String {
+        format!("libtsllvm_{}.a", self.name())
+    }
+
+    /// Expands `requested` with transitive component dependencies in link order
+    /// (consumers before providers). `Core` is always included.
+    pub fn expand_deps(requested: &[Component], canvas: bool) -> Vec<Component> {
+        let mut have = [false; 8];
+        let idx = |c: Component| -> usize {
+            match c {
+                Component::Media => 0,
+                Component::Gfx => 1,
+                Component::Wasm => 2,
+                Component::Sqlite => 3,
+                Component::Icu => 4,
+                Component::Net => 5,
+                Component::Tls => 6,
+                Component::Core => 7,
+            }
+        };
+        have[idx(Component::Core)] = true;
+        for &c in requested {
+            have[idx(c)] = true;
+        }
+        if canvas {
+            have[idx(Component::Gfx)] = true;
+            have[idx(Component::Icu)] = true;
+        }
+        // Transitive closure over the verified ELF symbol dependency graph.
+        if have[idx(Component::Media)] {
+            have[idx(Component::Gfx)] = true;
+            have[idx(Component::Net)] = true;
+            have[idx(Component::Tls)] = true;
+        }
+        if have[idx(Component::Wasm)] {
+            have[idx(Component::Net)] = true;
+            have[idx(Component::Tls)] = true;
+        }
+        if have[idx(Component::Net)] || have[idx(Component::Tls)] {
+            have[idx(Component::Net)] = true;
+            have[idx(Component::Tls)] = true;
+        }
+        Component::ALL.into_iter().filter(|&c| have[idx(c)]).collect()
+    }
+}
+
 /// What marks the unit whose contracted multiply-adds are made exact fused
 /// ones, for a target whose backend would otherwise split them.
 pub const FUSED: &str = "-DTSLLVM_FUSED_MULADD=1";
@@ -76,6 +179,88 @@ impl Unit {
         } else {
             "runtime"
         }
+    }
+
+    /// Which modular runtime archive this translation unit belongs to.
+    pub fn component(&self) -> Component {
+        let n = self.name.as_str();
+        if n.starts_with("vendor/icu/") || n == "intl.c" {
+            return Component::Icu;
+        }
+        if n.starts_with("vendor/boringssl/") || matches!(n, "crypto.c" | "subtle.c" | "tls.c") {
+            return Component::Tls;
+        }
+        if n.starts_with("vendor/sqlite/") || n == "sqlite.c" {
+            return Component::Sqlite;
+        }
+        if n.starts_with("vendor/libaom/")
+            || n.starts_with("vendor/libvpx/")
+            || n.starts_with("vendor/dav1d/")
+            || n.starts_with("vendor/openh264/")
+            || n.starts_with("vendor/libyuv/")
+            || n.starts_with("vendor/opus/")
+            || n.starts_with("vendor/libjpeg-turbo/")
+            || n.starts_with("vendor/dr_libs/")
+            || n.starts_with("vendor/libva/")
+            || n.starts_with("vendor/stb/")
+            || n.starts_with("vendor/pffft/")
+            || n.starts_with("vendor/skcms/")
+            || n.starts_with("vendor/chromium/")
+            || n.starts_with("vendor/w3c/")
+            || n.starts_with("audio")
+            || n.starts_with("codec_")
+            || n.starts_with("video_")
+            || n.starts_with("h264_")
+            || n.starts_with("image_")
+            || matches!(n, "media.c" | "vaapi.c" | "sinc.c")
+        {
+            return Component::Media;
+        }
+        if n.starts_with("vendor/raylib/")
+            || n.starts_with("vendor/raygui/")
+            || n.starts_with("vendor/sdl3/")
+            || n.starts_with("vendor/dawn/")
+            || n.starts_with("webgpu")
+            || n.starts_with("window_")
+            || n.starts_with("gfx")
+            || matches!(n, "canvas.c" | "skia.cc")
+        {
+            return Component::Gfx;
+        }
+        if n == "wasm.c" || n.starts_with("wasi") {
+            return Component::Wasm;
+        }
+        if n.starts_with("vendor/ada/")
+            || n.starts_with("vendor/picohttpparser/")
+            || n.starts_with("vendor/nghttp2/")
+            || n.starts_with("vendor/ngtcp2/")
+            || n.starts_with("vendor/nghttp3/")
+            || n.starts_with("vendor/zlib-ng/")
+            || n.starts_with("vendor/whatwg/")
+            || n.starts_with("http")
+            || n.starts_with("dom")
+            || matches!(
+                n,
+                "url.c"
+                    | "glob.c"
+                    | "net.c"
+                    | "dgram.c"
+                    | "dns.c"
+                    | "quic.c"
+                    | "ws.c"
+                    | "ws_web.c"
+                    | "sse.c"
+                    | "eventsource.c"
+                    | "zlib.c"
+                    | "pg.c"
+                    | "fetch_web.c"
+                    | "message.c"
+                    | "formdata.c"
+            )
+        {
+            return Component::Net;
+        }
+        Component::Core
     }
 }
 
@@ -810,8 +995,36 @@ pub fn runtime_units(
     for (i, p) in boringssl.iter().enumerate() {
         units.push(Unit::new(p, BORINGSSL_UNITS[i], &bssl_flags));
     }
+    let target_x86_64 = match tc.target.as_deref() {
+        Some(t) => t.starts_with("x86_64"),
+        None => cfg!(target_arch = "x86_64"),
+    };
+    let target_apple = match tc.target.as_deref() {
+        Some(t) => t.contains("apple") || t.contains("darwin") || t.contains("macos"),
+        None => cfg!(target_os = "macos"),
+    };
     for (i, p) in boringssl_asm.iter().enumerate() {
-        units.push(Unit::new(p, BORINGSSL_ASM[i], &bssl_asm_flags));
+        let name = BORINGSSL_ASM[i];
+        // Skip foreign-OS and foreign-architecture BoringSSL assembly files
+        // rather than assembling ~100 empty translation units per build.
+        if wasm {
+            continue;
+        }
+        if name.ends_with("-win.S")
+            || (name.ends_with("-apple.S") && !target_apple)
+            || (name.ends_with("-linux.S") && !linux)
+            || name.contains("-586-")
+            || name.contains("-x86-")
+            || name.contains("armv7")
+            || name.contains("armv4")
+            || name.contains("asm-arm.S")
+            || name.contains("_arm_asm.S")
+            || ((name.contains("x86_64") || name.contains("poly_rq_mul")) && !target_x86_64)
+            || (name.contains("armv8") && !aarch64)
+        {
+            continue;
+        }
+        units.push(Unit::new(p, name, &bssl_asm_flags));
     }
     // One define per library, which is the whole of what ICU's own build
     // system contributes here. Each says which of the two a unit is compiling

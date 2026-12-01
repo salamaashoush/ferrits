@@ -158,6 +158,13 @@ unsafe extern "C" {
     ) -> i32;
     fn tsllvm_link_wasm(argc: i32, argv: *const *const c_char, err_out: *mut *mut c_char) -> i32;
     fn tsllvm_link_macho(argc: i32, argv: *const *const c_char, err_out: *mut *mut c_char) -> i32;
+    fn tsllvm_write_archive(
+        out_path: *const c_char,
+        members: *const *const c_char,
+        count: usize,
+        kind: i32,
+        err_out: *mut *mut c_char,
+    ) -> i32;
 }
 
 #[cfg(tsllvm_has_llvm)]
@@ -425,6 +432,63 @@ pub fn link_macho(args: &[String]) -> Result<(), String> {
     {
         let _ = args;
         Err("tsllvm was built without in-process LLD Mach-O support".to_string())
+    }
+}
+
+/// Archive format for `write_archive`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveKind {
+    /// GNU archive (ELF Linux and WebAssembly bitcode/object archives).
+    Gnu = 0,
+    /// Darwin / BSD archive (macOS Mach-O).
+    Darwin = 1,
+}
+
+/// Writes a deterministic static archive (`.a`) in-process using LLVM's
+/// `writeArchive` without spawning an external `ar` or `llvm-ar` binary.
+pub fn write_archive(
+    out_path: &Path,
+    members: &[std::path::PathBuf],
+    kind: ArchiveKind,
+) -> Result<(), String> {
+    #[cfg(tsllvm_has_llvm)]
+    {
+        let out_c = CString::new(out_path.to_string_lossy().as_bytes())
+            .map_err(|_| format!("archive path contains NUL byte: {}", out_path.display()))?;
+        let mut cstrings: Vec<CString> = Vec::with_capacity(members.len());
+        for m in members {
+            cstrings.push(
+                CString::new(m.to_string_lossy().as_bytes())
+                    .map_err(|_| format!("member path contains NUL byte: {}", m.display()))?,
+            );
+        }
+        let ptrs: Vec<*const c_char> = cstrings.iter().map(|s| s.as_ptr()).collect();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `out_c` and `ptrs` remain valid NUL-terminated C strings for
+        // the full call; `err_ptr` is initialized to null and freed if non-null.
+        let rc = unsafe {
+            tsllvm_write_archive(
+                out_c.as_ptr(),
+                ptrs.as_ptr(),
+                ptrs.len(),
+                kind as i32,
+                &mut err_ptr,
+            )
+        };
+        if rc == 0 {
+            if !err_ptr.is_null() {
+                let _ = take_owned_cstr(err_ptr);
+            }
+            Ok(())
+        } else {
+            let msg = take_owned_cstr(err_ptr);
+            Err(if msg.is_empty() { format!("LLVM writeArchive failed with code {rc}") } else { msg })
+        }
+    }
+    #[cfg(not(tsllvm_has_llvm))]
+    {
+        let _ = (out_path, members, kind);
+        Err("tsllvm was built without in-process LLVM backend support".to_string())
     }
 }
 

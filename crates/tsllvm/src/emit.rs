@@ -558,6 +558,17 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Returns all runtime function and element-ops global names referenced by
+    /// the emitted module (used for modular runtime component selection, target
+    /// refusals, ICU surface detection, and system library linking).
+    pub fn runtime_symbols(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.used_rt.iter().map(|s| (*s).to_string()).collect();
+        out.extend(self.rt_eops_used.iter().cloned());
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Define the module's globals, each holding what `build::global_init`
     /// says a binding reads before main assigns it.
     pub fn globals_of(&mut self, defs: &[(String, &'static str, String, bool)]) {

@@ -277,19 +277,25 @@ pub fn compile_direct(
     input: &DirectInput<'_>,
     out_path: &Path,
     opts: &llvm_backend::CodegenOpts,
-) -> Result<llvm_backend::CompileStats, String> {
+) -> Result<(llvm_backend::CompileStats, Vec<String>), String> {
     let ctx = Context::new();
     let module = ctx.create_module(input.module_name);
     let b = ctx.create_builder();
-    {
+    let rt_symbols = {
         let mut emitter = DirectEmitter::new(input, &ctx, &module, &b);
         emitter.emit_all();
-    }
+        let mut syms: Vec<String> = emitter.rt_fns.keys().map(|s| (*s).to_string()).collect();
+        syms.extend(emitter.eops_globals.keys().map(|s| (*s).to_string()));
+        syms.sort();
+        syms.dedup();
+        syms
+    };
     if cfg!(debug_assertions) || std::env::var_os("TSLLVM_VERIFY_DIRECT_IR").is_some() {
         module.verify()?;
     }
     ctx.set_discard_value_names(true);
-    module.compile(out_path, opts)
+    let stats = module.compile(out_path, opts)?;
+    Ok((stats, rt_symbols))
 }
 
 /// Emits MIR directly via `LLVMBuilderRef` and prints textual LLVM IR via

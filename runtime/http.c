@@ -2386,7 +2386,7 @@ TsPromise *ts_serve_workers(TsString *host, double port, void *handler, double w
     s->done = ts_promise_new_of(NULL);
     s->local_port = join->port;
     snprintf(s->local, sizeof s->local, "%s", join->address);
-    if (shared_ready()) tsi_serve_joined(join, s, tsi_loop_queue());
+    if (shared_ready()) tsi_serve_joined(join, s, tsi_loop_queue(), tsi_http_leave);
     tsi_serve_forever();
   }
 #endif

@@ -1159,13 +1159,15 @@ void tsi_serve_forever(void) {
   w->serve.ready = 0;
   TsQueue *q = w->serve.queue;
   void *server = w->serve.server;
+  void (*leave)(void *) = w->serve.leave;
   w->serve.queue = NULL;
   w->serve.server = NULL;
+  w->serve.leave = NULL;
   pthread_mutex_unlock(&w->lock);
   if (q) tsi_pool_hold(q, -1);
   // The server this thread made at its `serve` call, which nothing past the
   // unwind names again.
-  if (server) tsi_http_leave(server);
+  if (server && leave) leave(server);
   memset(&serve_leave, 0, sizeof serve_leave);
   serve_leave.exception_class = 0x54534c4c53455256ULL;
   _Unwind_ForcedUnwind(&serve_leave, serve_stop, w);
@@ -1174,12 +1176,13 @@ void tsi_serve_forever(void) {
 
 // The `serve` call this thread reached: from here the first thread may hand
 // it connections. The hold keeps the loop waiting for one.
-void tsi_serve_joined(TsServeJoin *join, void *server, void *queue) {
+void tsi_serve_joined(TsServeJoin *join, void *server, void *queue, void (*leave)(void *)) {
   TsWorker *w = self;
   tsi_pool_hold(queue, 1);
   pthread_mutex_lock(&w->lock);
   join->server = server;
   join->queue = queue;
+  join->leave = leave;
   join->ready = 1;
   pthread_mutex_unlock(&w->lock);
 }

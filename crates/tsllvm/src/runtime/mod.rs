@@ -4,6 +4,7 @@
 pub mod nasm;
 pub mod objects;
 pub mod pack;
+pub mod sysroot;
 pub mod units;
 
 #[cfg(test)]

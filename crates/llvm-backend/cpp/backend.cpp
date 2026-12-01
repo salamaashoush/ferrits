@@ -29,6 +29,7 @@
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Object/ArchiveWriter.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/CommandLine.h"
@@ -680,6 +681,41 @@ int32_t tsllvm_link_macho(int32_t argc, const char *const *argv, char **err_out)
   set_err(err_out, "tsllvm was built without in-process LLD Mach-O support");
   return -1;
 #endif
+}
+
+// Writes a deterministic static archive (`.a`) in-process using LLVM's
+// `writeArchive` (supports ELF `.o`, LTO bitcode `.bc`, Mach-O, and Wasm).
+// `kind`: 0 = GNU (ELF/Wasm), 1 = DARWIN (Mach-O).
+int32_t tsllvm_write_archive(
+    const char *out_path,
+    const char *const *members,
+    size_t count,
+    int32_t kind,
+    char **err_out) {
+  init_targets_once();
+  std::vector<llvm::NewArchiveMember> list;
+  list.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    auto expected = llvm::NewArchiveMember::getFile(members[i], /*Deterministic=*/true);
+    if (!expected) {
+      set_err(err_out, llvm::toString(expected.takeError()));
+      return 1;
+    }
+    list.push_back(std::move(*expected));
+  }
+  auto arc_kind = kind == 1 ? llvm::object::Archive::K_DARWIN : llvm::object::Archive::K_GNU;
+  llvm::Error err = llvm::writeArchive(
+      out_path,
+      list,
+      llvm::SymtabWritingMode::NormalSymtab,
+      arc_kind,
+      /*Deterministic=*/true,
+      /*Thin=*/false);
+  if (err) {
+    set_err(err_out, llvm::toString(std::move(err)));
+    return 2;
+  }
+  return 0;
 }
 
 } // extern "C"

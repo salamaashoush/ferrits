@@ -531,6 +531,251 @@ pub fn find(name: &str) -> Option<&'static Rt> {
     IDX.get_or_init(|| all().map(|r| (r.name, r)).collect()).get(name).copied()
 }
 
+/// Which modular runtime archive defines `name` (`ts_*` helper or `ts_elem_*`
+/// global). Unknown symbols default to `Component::Core`.
+pub fn component_of(name: &str) -> crate::runtime::units::Component {
+    use crate::runtime::units::Component;
+    static MAP: std::sync::OnceLock<rustc_hash::FxHashMap<&'static str, Component>> =
+        std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut m = rustc_hash::FxHashMap::default();
+        let groups: &[(Component, &[&[Rt]])] = &[
+            (
+                Component::Net,
+                &[
+                    self::dgram::MEMBERS,
+                    self::dns::MEMBERS,
+                    self::dom::MEMBERS,
+                    self::formdata::MEMBERS,
+                    self::http::MEMBERS,
+                    self::http2::MEMBERS,
+                    self::http_parser::MEMBERS,
+                    self::httpc::MEMBERS,
+                    self::net::MEMBERS,
+                    self::pg::MEMBERS,
+                    self::quic::MEMBERS,
+                    self::sse::MEMBERS,
+                    self::url::MEMBERS,
+                    self::ws::MEMBERS,
+                    self::zlib::MEMBERS,
+                ],
+            ),
+            (
+                Component::Tls,
+                &[self::crypto::MEMBERS, self::subtle::MEMBERS, self::tls::MEMBERS],
+            ),
+            (Component::Sqlite, &[self::sqlite::MEMBERS]),
+            (Component::Icu, &[self::intl::MEMBERS]),
+            (Component::Wasm, &[self::wasi::MEMBERS, self::wasm::MEMBERS]),
+            (
+                Component::Gfx,
+                &[
+                    self::canvas::MEMBERS,
+                    self::webgpu::MEMBERS,
+                    self::window::MEMBERS,
+                    self::raylib::audio::MEMBERS,
+                    self::raylib::core::MEMBERS,
+                    self::raylib::gl::MEMBERS,
+                    self::raylib::gui::MEMBERS,
+                    self::raylib::models::MEMBERS,
+                    self::raylib::shapes::MEMBERS,
+                    self::raylib::text::MEMBERS,
+                    self::raylib::textures::MEMBERS,
+                ],
+            ),
+            (Component::Media, &[self::audio::MEMBERS, self::webcodecs::MEMBERS]),
+        ];
+        for &(comp, tables) in groups {
+            for &table in tables {
+                for r in table {
+                    m.insert(r.name, comp);
+                }
+            }
+        }
+        // Exact per-symbol overrides where a helper's `rt/*.rs` table differs
+        // from the C translation unit that defines it.
+        for g in [
+            "ts_set_null",
+            "ts_net_is_ip",
+            "ts_net_is_ipv4",
+            "ts_net_is_ipv6",
+            "ts_net_canonical",
+        ] {
+            m.insert(g, Component::Core);
+        }
+        for g in [
+            "ts_glob",
+            "ts_glob_iter",
+            "ts_glob_all",
+            "ts_path_matches_glob",
+            "ts_ins_response",
+            "ts_ins_headers",
+            "ts_ins_params",
+        ] {
+            m.insert(g, Component::Net);
+        }
+        for g in ["ts_str_normalize", "ts_str_canonical"] {
+            m.insert(g, Component::Icu);
+        }
+        // `TsElemOps` globals defined outside `core`.
+        for g in [
+            "ts_elem_http_parser",
+            "ts_elem_zlib",
+            "ts_elem_ws",
+            "ts_elem_wssrv",
+            "ts_elem_eventsource",
+            "ts_elem_http",
+            "ts_elem_js",
+            "ts_elem_pg",
+            "ts_elem_pg_pool",
+            "ts_elem_pg_stmt",
+            "ts_elem_headers",
+            "ts_elem_msg",
+            "ts_elem_quic_session",
+            "ts_elem_quic_endpoint",
+            "ts_elem_udp",
+            "ts_elem_http2_session",
+            "ts_elem_watch",
+            "ts_elem_formdata",
+            "ts_elem_sse",
+            "ts_elem_url",
+            "ts_elem_params",
+        ] {
+            m.insert(g, Component::Net);
+        }
+        for g in [
+            "ts_elem_hash",
+            "ts_elem_cipher",
+            "ts_elem_cryptokey",
+            "ts_elem_tlsctx",
+        ] {
+            m.insert(g, Component::Tls);
+        }
+        for g in [
+            "ts_elem_sqlite_db",
+            "ts_elem_sqlite_stmt",
+            "ts_elem_sqlite_session",
+        ] {
+            m.insert(g, Component::Sqlite);
+        }
+        for g in ["ts_elem_wasm_exn", "ts_elem_wasi"] {
+            m.insert(g, Component::Wasm);
+        }
+        for g in [
+            "ts_elem_number_format",
+            "ts_elem_plural_rules",
+            "ts_elem_list_format",
+            "ts_elem_collator",
+            "ts_elem_relative_format",
+            "ts_elem_display_names",
+            "ts_elem_date_time_format",
+            "ts_elem_segmenter",
+            "ts_elem_segments",
+            "ts_elem_duration_format",
+            "ts_elem_locale",
+        ] {
+            m.insert(g, Component::Icu);
+        }
+        for g in ["ts_elem_gpu", "ts_elem_skia"] {
+            m.insert(g, Component::Gfx);
+        }
+        for g in ["ts_elem_media", "ts_elem_audio"] {
+            m.insert(g, Component::Media);
+        }
+        m
+    });
+    if let Some(&c) = map.get(name) {
+        return c;
+    }
+    if name.starts_with("ts_wasi_") || name.starts_with("ts_wasm_") || name.starts_with("tsi_wasi_") {
+        return Component::Wasm;
+    }
+    if name.starts_with("ts_intl_") || name.starts_with("tsi_intl_") {
+        return Component::Icu;
+    }
+    if name.starts_with("ts_sqlite_") {
+        return Component::Sqlite;
+    }
+    if name.starts_with("ts_canvas_")
+        || name.starts_with("ts_webgpu_")
+        || name.starts_with("ts_gfx_")
+        || name.starts_with("ts_window_")
+        || name.starts_with("ts_rl_")
+        || name.starts_with("ts_gui_")
+    {
+        return Component::Gfx;
+    }
+    if name.starts_with("ts_audio_")
+        || name.starts_with("ts_media_")
+        || name.starts_with("ts_video_")
+        || name.starts_with("ts_image_")
+        || name.starts_with("ts_codec_")
+    {
+        return Component::Media;
+    }
+    if name.starts_with("ts_tls") || name.starts_with("ts_crypto_") || name.starts_with("ts_subtle_") {
+        return Component::Tls;
+    }
+    if name.starts_with("ts_http")
+        || name.starts_with("ts_url_")
+        || name.starts_with("ts_net_")
+        || name.starts_with("ts_dns_")
+        || name.starts_with("ts_dgram_")
+        || name.starts_with("ts_ws_")
+        || name.starts_with("ts_sse_")
+        || name.starts_with("ts_zlib_")
+        || name.starts_with("ts_pg_")
+        || name.starts_with("ts_quic_")
+        || name.starts_with("ts_dom_")
+    {
+        return Component::Net;
+    }
+    Component::Core
+}
+
+/// Computes the exact ordered set of modular runtime components a program's
+/// LLVM IR (or direct-IR `used_rt` list) needs at link time.
+pub fn needed_components(
+    ir: &str,
+    used_rt: &[&str],
+    canvas: bool,
+) -> Vec<crate::runtime::units::Component> {
+    use crate::runtime::units::Component;
+    let mut found = Vec::new();
+    let mut push = |c: Component| {
+        if c != Component::Core && !found.contains(&c) {
+            found.push(c);
+        }
+    };
+    for &name in used_rt {
+        push(component_of(name));
+    }
+    // Scan `@ts_` / `@tsi_` symbol references in textual IR (`declare ... @ts_...`
+    // and `@ts_elem_... = external constant %TsElemOps`).
+    let bytes = ir.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'@' && bytes[i + 1] == b't' && bytes[i + 2] == b's'
+            && (bytes[i + 3] == b'_' || (bytes[i + 3] == b'i' && i + 5 < bytes.len() && bytes[i + 4] == b'_'))
+        {
+            let start = i + 1;
+            let mut end = start + 3;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            if let Ok(sym) = std::str::from_utf8(&bytes[start..end]) {
+                push(component_of(sym));
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    Component::expand_deps(&found, canvas)
+}
+
 /// The `declare` lines for the helpers a module actually calls. Emitting all
 /// ninety-seven would be harmless but makes the IR unreadable when something
 /// has to be inspected by hand.

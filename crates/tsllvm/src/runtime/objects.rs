@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use super::pack::{runtime_dir, vendor_include};
-use super::units::{runtime_units, Unit, ICU_DATA_UNIT};
+use super::sysroot;
+use super::units::{runtime_units, Component, Unit, ICU_DATA_UNIT};
 use crate::cache::{
     bound_size, cache_root, lock_steal, sweep_paced, sweep_stale, touch, Heartbeat, ARCHIVE_BUDGET,
     ARCHIVE_STALE, MODULE_STALE,
@@ -168,87 +169,33 @@ pub struct PrebuiltRuntime<'a> {
     pub custom_cflags: bool,
 }
 
-impl PrebuiltRuntime<'_> {
-    fn filename(&self, tc: &Toolchain) -> Option<String> {
-        if !llvm_backend::available()
-            || std::env::var_os("TSLLVM_USE_CLANG").is_some()
-            || self.sanitize
-            || self.stats
-            || self.fips_module
-            || self.custom_cflags
-        {
-            return None;
-        }
-        let lto_tag = match self.lto {
-            crate::driver::Lto::Off => "nolto",
-            crate::driver::Lto::Thin => "thinlto",
-            crate::driver::Lto::Fat => "fatlto",
+/// Writes a deterministic static archive (`.a`) in-process via LLVM's
+/// `writeArchive` when available, falling back to `ar` / `llvm-ar` otherwise.
+fn create_archive(archive: &Path, objects: &[PathBuf], tc: &Toolchain) {
+    if llvm_backend::available() {
+        let is_darwin = match tc.target.as_deref() {
+            Some(t) => t.contains("apple") || t.contains("darwin") || t.contains("macos"),
+            None => cfg!(target_os = "macos"),
         };
-        let opt_tag = self.opt.trim_start_matches('-');
-        let llvm_major = llvm_backend::llvm_version().split('.').next().unwrap_or("0");
-        let target_tag = if let Some(w) = &tc.wasm {
-            w.name().to_string()
-        } else if let Some(t) = &tc.target {
-            t.clone()
+        let kind = if is_darwin {
+            llvm_backend::ArchiveKind::Darwin
         } else {
-            format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+            llvm_backend::ArchiveKind::Gnu
         };
-        let rc_tag = if self.rc_check { "-rc" } else { "" };
-        let canvas_tag = if self.canvas { "-canvas" } else { "" };
-        Some(format!(
-            "tsruntime-{target_tag}-{opt_tag}-{lto_tag}{rc_tag}{canvas_tag}-llvm{llvm_major}-{}-{}.a",
-            env!("TSLLVM_VENDOR_KEY"),
-            env!("TSLLVM_NATIVE_KEY"),
-        ))
+        if let Err(e) = llvm_backend::write_archive(archive, objects, kind) {
+            fail(&format!("LLVM failed to write archive {}: {e}", archive.display()));
+        }
+        return;
+    }
+    let status = tc.archiver().arg("rcs").arg(archive).args(objects).status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(_) => fail("ar failed to archive the runtime"),
+        Err(e) => fail(&format!("could not run ar: {e}")),
     }
 }
 
-fn find_prebuilt_archive(name: &str) -> Option<PathBuf> {
-    if let Ok(sysroot) = std::env::var("TSLLVM_SYSROOT") {
-        let p = PathBuf::from(sysroot).join(name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        for rel in ["sysroot", "../lib/tsllvm/sysroot"] {
-            let p = dir.join(rel).join(name);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    let cached = cache_root().join("prebuilt").join(name);
-    if cached.is_file() {
-        touch(&cached);
-        return Some(cached);
-    }
-    None
-}
-
-fn publish_prebuilt_archive(archive: &Path, name: &str) {
-    let mut dirs = vec![cache_root().join("prebuilt")];
-    if let Ok(out) = std::env::var("TSLLVM_PREBUILD_DIR")
-        && !out.is_empty()
-    {
-        dirs.push(PathBuf::from(out));
-    }
-    for dir in dirs {
-        let dest = dir.join(name);
-        if dest.is_file() || std::fs::create_dir_all(&dir).is_err() {
-            continue;
-        }
-        let staging = dir.join(format!(".{name}.{}", std::process::id()));
-        let copied = std::fs::hard_link(archive, &staging)
-            .or_else(|_| std::fs::copy(archive, &staging).map(|_| ()));
-        if copied.is_ok() && std::fs::rename(&staging, &dest).is_err() {
-            let _ = std::fs::remove_file(&staging);
-        }
-    }
-}
-
+/// Resolves all modular runtime archives (for tests or full sysroot builds).
 pub fn runtime_objects(
     cflags: &[String],
     opt_level: &str,
@@ -259,88 +206,172 @@ pub fn runtime_objects(
     prebuilt: Option<&PrebuiltRuntime<'_>>,
     tc: &Toolchain,
 ) -> Vec<PathBuf> {
-    let prebuilt_name = prebuilt.and_then(|p| p.filename(tc));
-    if let Some(ref name) = prebuilt_name
-        && let Some(found) = find_prebuilt_archive(name)
-    {
-        return vec![found];
-    }
-    let units = runtime_units(cflags, opt_level, sanitize, sanitize_flags, fips_module, canvas, tc);
-    // Two caches, split by whether anyone here edits the source.
-    //
-    // `ada.cpp` is 4.7 seconds of a 5.3 second build and it has not changed
-    // since it was vendored. One cache over everything meant that editing any
-    // runtime file changed the key for all of it, so every edit paid for ada
-    // again: that was the whole of the iteration loop for anyone working on
-    // the C. Nothing under `runtime/vendor` includes a project header, which
-    // is what makes the split sound rather than merely convenient.
-    let (vendor_units, own_units): (Vec<&Unit>, Vec<&Unit>) =
-        units.iter().partition(|u| u.vendored);
-    let vendor_dir = object_key(&vendor_units, "v", env!("TSLLVM_VENDOR_KEY"), tc);
-    let own_dir = object_key(&own_units, "p", env!("TSLLVM_NATIVE_KEY"), tc);
+    runtime_objects_for(
+        cflags,
+        opt_level,
+        sanitize,
+        sanitize_flags,
+        fips_module,
+        canvas,
+        prebuilt,
+        &Component::ALL,
+        None,
+        tc,
+    )
+}
 
-    // One archive rather than a list of objects, because the linker pulls a
-    // member out of an archive only when something still needs it. A hello
-    // world then contains the allocator, the strings and the console and none
-    // of the URL parser, the JSON writer or the collections: 4312 bytes of
-    // code became 2436, and the binary 53624 bytes became 51432.
-    let stem = format!(
-        "a-{}-{}",
-        vendor_dir.file_name().unwrap_or_default().to_string_lossy(),
-        own_dir.file_name().unwrap_or_default().to_string_lossy()
-    );
+/// Resolves and (on cache miss) builds ONLY the modular runtime component
+/// archives in `components`.
+///
+/// Each component is checked against the `rustc`-style sysroot first (zero
+/// external `clang`/`ar`/`nasm` on hit), then the per-component archive cache,
+/// and only on a miss compiles the units belonging to that component alone.
+#[expect(clippy::too_many_arguments)]
+pub fn runtime_objects_for(
+    cflags: &[String],
+    opt_level: &str,
+    sanitize: bool,
+    sanitize_flags: &[&str],
+    fips_module: bool,
+    canvas: bool,
+    prebuilt: Option<&PrebuiltRuntime<'_>>,
+    components: &[Component],
+    extra_sysroot_out: Option<&Path>,
+    tc: &Toolchain,
+) -> Vec<PathBuf> {
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+    let mut resolved: Vec<(Component, Option<PathBuf>)> = components
+        .iter()
+        .copied()
+        .map(|comp| {
+            let hit = prebuilt.and_then(|p| sysroot::find_component_archive(comp, p, tc));
+            if let (Some(archive), Some(p), Some(out)) = (&hit, prebuilt, extra_sysroot_out) {
+                sysroot::publish_component_archive(archive, comp, p, tc, Some(out));
+            }
+            (comp, hit)
+        })
+        .collect();
+
+    let needs_build = resolved.iter().any(|(_, hit)| hit.is_none());
+    let all_units = if needs_build {
+        Some(runtime_units(cflags, opt_level, sanitize, sanitize_flags, fips_module, canvas, tc))
+    } else {
+        None
+    };
+
+    let mut out_archives: Vec<(Component, PathBuf)> = Vec::with_capacity(resolved.len());
+    for (comp, hit) in &mut resolved {
+        if let Some(path) = hit.take() {
+            out_archives.push((*comp, path));
+            continue;
+        }
+        let units = all_units.as_ref().expect("computed when any component misses");
+        let comp_units: Vec<&Unit> = units.iter().filter(|u| u.component() == *comp).collect();
+        if comp_units.is_empty() {
+            continue;
+        }
+        let archive = build_component_archive(*comp, &comp_units, prebuilt, extra_sysroot_out, tc);
+        out_archives.push((*comp, archive));
+    }
+
+    if phase {
+        let names: Vec<&str> = out_archives.iter().map(|(c, _)| c.name()).collect();
+        eprintln!("  runtime components: [{}]", names.join(", "));
+    }
+
+    // `net` and `tls` mutually reference each other (`http.c` <-> `tls.c`).
+    // Repeating `net` after `tls` guarantees single-pass linkers (GNU ld,
+    // wasm-ld, ld64) resolve every symbol without `--start-group`.
+    let mut result: Vec<PathBuf> = Vec::with_capacity(out_archives.len() + 1);
+    let mut net_path: Option<PathBuf> = None;
+    for (comp, path) in out_archives {
+        if comp == Component::Net {
+            net_path = Some(path.clone());
+        }
+        result.push(path);
+        if comp == Component::Tls
+            && let Some(ref np) = net_path
+        {
+            result.push(np.clone());
+        }
+    }
+    result
+}
+
+fn build_component_archive(
+    comp: Component,
+    comp_units: &[&Unit],
+    prebuilt: Option<&PrebuiltRuntime<'_>>,
+    extra_sysroot_out: Option<&Path>,
+    tc: &Toolchain,
+) -> PathBuf {
+    let tag = comp.name();
+    let archive_name = comp.archive_name();
+    let (vendor_units, own_units): (Vec<&Unit>, Vec<&Unit>) =
+        comp_units.iter().copied().partition(|u| u.vendored);
+    let v_tag = format!("v-{tag}");
+    let p_tag = format!("p-{tag}");
+    let vendor_dir = (!vendor_units.is_empty())
+        .then(|| object_key(&vendor_units, &v_tag, env!("TSLLVM_VENDOR_KEY"), tc));
+    let own_dir = (!own_units.is_empty())
+        .then(|| object_key(&own_units, &p_tag, env!("TSLLVM_NATIVE_KEY"), tc));
+
+    let v_name = vendor_dir
+        .as_ref()
+        .and_then(|d| d.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "none".into());
+    let p_name = own_dir
+        .as_ref()
+        .and_then(|d| d.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "none".into());
+    let stem = format!("c-{tag}-{v_name}-{p_name}");
     let cache = cache_root().join("archives").join(stem);
-    let archive = cache.join(RUNTIME_ARCHIVE);
-    // Asked before the objects are, because the archive is what the link
-    // wants and the objects are only how one is made. It used to be asked
-    // after, and the objects are swept by age, so an hour of quiet cost 16
-    // seconds of recompiling 449 units to rebuild an archive that was sitting
-    // beside them the whole time.
+    let archive = cache.join(&archive_name);
+
     if archive.is_file() {
         touch(&cache);
-        if let Some(ref name) = prebuilt_name {
-            publish_prebuilt_archive(&archive, name);
+        if let Some(p) = prebuilt {
+            sysroot::publish_component_archive(&archive, comp, p, tc, extra_sysroot_out);
         }
-        return vec![archive];
+        return archive;
     }
-    // Only what is about to be added is swept, so a hit costs no directory
-    // walk. Weeks rather than the hour the objects get, and a budget as well
-    // as an age: this is the artifact every later build answers from, a hit
-    // touches it, and one per version per flag set under an age alone was
-    // 284 GB.
+
     let archives = cache_root().join("archives");
     sweep_stale(&archives, ARCHIVE_STALE);
     bound_size(&archives, ARCHIVE_BUDGET);
-    let vendor_dir = object_cache(vendor_dir, &vendor_units, tc);
-    let own_dir = object_cache(own_dir, &own_units, tc);
+
+    let vendor_dir = vendor_dir.map(|d| object_cache(d, &vendor_units, tc));
+    let own_dir = own_dir.map(|d| object_cache(d, &own_units, tc));
+
     let staging = cache.with_extension(format!("{}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&staging) {
         fail(&format!("creating {}: {e}", staging.display()));
     }
-    let objects: Vec<PathBuf> = units
+    let objects: Vec<PathBuf> = comp_units
         .iter()
-        .map(|u| if u.vendored { vendor_dir.join(&u.obj) } else { own_dir.join(&u.obj) })
+        .map(|u| {
+            if u.vendored {
+                vendor_dir.as_ref().expect("vendor dir").join(&u.obj)
+            } else {
+                own_dir.as_ref().expect("own dir").join(&u.obj)
+            }
+        })
         .collect();
-    let staged_archive = staging.join(RUNTIME_ARCHIVE);
-    let status = tc.archiver().arg("rcs").arg(&staged_archive).args(&objects).status();
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(_) => fail("ar failed to archive the runtime"),
-        Err(e) => fail(&format!("could not run ar: {e}")),
-    }
+    let staged_archive = staging.join(&archive_name);
+    create_archive(&staged_archive, &objects, tc);
     let _ = std::fs::create_dir_all(cache.parent().unwrap_or(&cache));
-    // Another build may have won the race, in which case its archive is as
-    // good as this one: the key is the content.
     if std::fs::rename(&staging, &cache).is_err() && !archive.is_file() {
-        if let Some(ref name) = prebuilt_name {
-            publish_prebuilt_archive(&staged_archive, name);
+        if let Some(p) = prebuilt {
+            sysroot::publish_component_archive(&staged_archive, comp, p, tc, extra_sysroot_out);
         }
-        return vec![staged_archive];
+        return staged_archive;
     }
-    if let Some(ref name) = prebuilt_name {
-        publish_prebuilt_archive(&archive, name);
+    if let Some(p) = prebuilt {
+        sysroot::publish_component_archive(&archive, comp, p, tc, extra_sysroot_out);
     }
-    vec![archive]
+    archive
 }
 
 /// The program's own module, assembled once per distinct module.
@@ -592,10 +623,6 @@ fn module_key(text: &str, flags: &[String], tc: &Toolchain) -> String {
     text.hash(&mut h);
     format!("m-{:016x}", h.finish())
 }
-
-/// The runtime, as one archive. Named here because the cache checks for it and
-/// the build writes it.
-const RUNTIME_ARCHIVE: &str = "libtsruntime.a";
 
 /// Where a set of objects lives, by a key that is their contents.
 ///

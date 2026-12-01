@@ -117,7 +117,14 @@ fn main() {
         raw.extend_from_slice(&data);
     }
 
-    let packed = miniz_oxide::deflate::compress_to_vec(&raw, 9);
+    println!("cargo:rerun-if-env-changed=TSLLVM_PACK_RUNTIME");
+    let pack_runtime = std::env::var("TSLLVM_PACK_RUNTIME").map(|v| v != "0").unwrap_or(true);
+    let pack_key = key(&raw);
+    let packed = if pack_runtime {
+        miniz_oxide::deflate::compress_to_vec(&raw, 9)
+    } else {
+        Vec::new()
+    };
     let out = std::path::Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("runtime.pack");
     let mut f = std::fs::File::create(&out).expect("creating the pack");
     f.write_all(&packed).expect("writing the pack");
@@ -129,7 +136,7 @@ fn main() {
     println!("cargo:rustc-env=TSLLVM_NATIVE_KEY={native_key:016x}");
     println!("cargo:rustc-env=TSLLVM_VENDOR_KEY={vendor_key:016x}");
     println!("cargo:rustc-env=TSLLVM_PACK_RAW_LEN={}", raw.len());
-    println!("cargo:rustc-env=TSLLVM_PACK_KEY={:016x}", key(&packed));
+    println!("cargo:rustc-env=TSLLVM_PACK_KEY={pack_key:016x}");
 }
 
 /// The `mod` line for every file under `dir`, and where `table` names an

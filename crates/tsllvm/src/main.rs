@@ -41,6 +41,8 @@ enum Command {
     Clean(Clean),
     /// Print the resolved target and package features as JSON
     Config(Configuration),
+    /// Inspect or prebuild the modular runtime sysroot
+    Sysroot(Sysroot),
 }
 
 /// The flags every command that compiles takes.
@@ -358,7 +360,7 @@ impl Run for Check {
         let graph = driver::load(&self.file, &allocator, &opts);
         let analysis = driver::analyze(&graph, &opts);
         let module = driver::module(&graph, &analysis, &self.file, &opts);
-        driver::refusals(&module.ir, opts.target.as_deref());
+        driver::refusals(&module.rt_decl_index(), opts.target.as_deref());
         eprintln!("{}: ok", self.file.display());
     }
 }
@@ -625,7 +627,7 @@ fn human(bytes: u64) -> String {
 /// a request for help or the version, or usage's own endpoints.
 fn is_command(word: &OsStr) -> bool {
     let Some(w) = word.to_str() else { return false };
-    matches!(w, "build" | "run" | "check" | "test" | "clean" | "config" | "help" | "-h" | "--help" | "-V" | "--version")
+    matches!(w, "build" | "run" | "check" | "test" | "clean" | "config" | "sysroot" | "help" | "-h" | "--help" | "-V" | "--version")
         || w.starts_with("__usage_")
 }
 
@@ -705,6 +707,71 @@ impl Run for Configuration {
     }
 }
 
+
+/// Inspect or prebuild the modular runtime sysroot
+#[derive(Args)]
+struct Sysroot {
+    /// Prebuild modular runtime archives instead of printing status
+    #[usage(long)]
+    build: bool,
+    /// Target triple to prebuild (defaults to host)
+    #[usage(long, value_name = "TRIPLE")]
+    target: Option<String>,
+    /// Prebuild only the release (-O3 --lto fat) profile
+    #[usage(long)]
+    release: bool,
+    /// Optimisation level for prebuilt archives
+    #[usage(short = 'O', value_name = "LEVEL", choices("0", "1", "2", "3", "s"))]
+    opt: Option<String>,
+    /// LTO mode for prebuilt archives (`off`, `thin` or `fat`)
+    #[usage(long, value_name = "MODE", choices("off", "thin", "fat"))]
+    lto: Option<Lto>,
+    /// Prebuild with `--rc-check` instrumentation enabled
+    #[usage(long)]
+    rc_check: bool,
+    /// Include 2D canvas support in the `gfx` component
+    #[usage(long)]
+    canvas: bool,
+    /// Comma-separated component subset (`core,net,tls,sqlite,icu,wasm,gfx,media`)
+    #[usage(long, value_name = "LIST", delimiter = ',')]
+    components: Vec<String>,
+    /// Additional sysroot directory to publish prebuilt archives into
+    #[usage(long, value_name = "DIR")]
+    out: Option<PathBuf>,
+}
+
+impl Run for Sysroot {
+    type Output = ();
+    fn run(self) {
+        if !self.build {
+            tsllvm::runtime::sysroot::print_status();
+            return;
+        }
+        let mut comps = Vec::with_capacity(self.components.len());
+        for raw in &self.components {
+            match tsllvm::runtime::units::Component::parse(raw) {
+                Some(c) => comps.push(c),
+                None => fail(&format!(
+                    "unknown runtime component `{raw}`; expected one of: core, net, tls, sqlite, icu, wasm, gfx, media"
+                )),
+            }
+        }
+        let target = self.target.as_ref().map(|t| {
+            tsllvm::target::Wasm::of(t)
+                .map_or_else(|| t.clone(), |w| w.name().to_string())
+        });
+        driver::build_sysroot(
+            target,
+            self.opt.map(|l| format!("-O{l}")),
+            self.lto,
+            self.release,
+            self.rc_check,
+            self.canvas,
+            &comps,
+            self.out.as_deref(),
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

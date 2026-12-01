@@ -14,9 +14,10 @@ use oxc_allocator::Allocator;
 
 use crate::cache::{cache_root, drop_scratch, scratch_dir, sweep_paced};
 use crate::runtime::objects::{
-    base_cflags, icu_data_object, program_objects, program_objects_llvm, runtime_objects,
+    base_cflags, icu_data_object, program_objects, program_objects_llvm, runtime_objects_for,
     shard_count, shard_count_llvm, IcuSlice, PrebuiltRuntime,
 };
+use crate::runtime::units::Component;
 use crate::toolchain::Toolchain;
 use crate::{build, coro, devirt, emit, fail, icu, infer, loader, mir, shard, verify, wasm};
 use crate::mir::Callee;
@@ -125,6 +126,9 @@ pub struct Module {
     /// When the direct `LLVMBuilderRef` emitter compiled the module straight
     /// from MIR without generating textual `.ll`, this holds the emitted `.o`.
     pub direct_object: Option<DirectObject>,
+    /// Runtime functions (`ts_*`) and element-ops globals (`ts_elem_*`)
+    /// referenced by this module, populated by both `emit.rs` and `emit_ir.rs`.
+    pub rt_symbols: Vec<String>,
     /// What `tsllvm.toml`'s `[build]` said, for `link` to resolve the
     /// command line against.
     pub config: crate::config::Build,
@@ -132,6 +136,21 @@ pub struct Module {
     pub icu: icu::Needs,
     /// The linker flags for every Node-API addon the program imports.
     pub napi: Vec<String>,
+}
+
+impl Module {
+    /// Synthesises a compact LLVM declaration index (`declare void @<sym>()\n`)
+    /// for every runtime symbol referenced by this module. Works identically
+    /// for both textual IR (`emit.rs`) and direct `LLVMBuilderRef` (`emit_ir.rs`)
+    /// without scanning megabytes of emitted IR.
+    pub fn rt_decl_index(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(self.rt_symbols.len() * 32);
+        for sym in &self.rt_symbols {
+            let _ = writeln!(out, "declare void @{sym}()");
+        }
+        out
+    }
 }
 
 /// Loads the program's whole graph, reporting every error and stopping on
@@ -385,7 +404,7 @@ fn module_impl(
 ) -> Module {
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
     let t1 = std::time::Instant::now();
-    let (ir, direct_object, icu) = match build_via_mir(
+    let MirBuildOutput { ir, direct_object, rt_symbols, icu } = match build_via_mir(
         graph,
         analysis,
         &module_name,
@@ -393,7 +412,7 @@ fn module_impl(
         opts.rc_check,
         direct_cg,
     ) {
-        Ok(triple) => triple,
+        Ok(res) => res,
         Err(unreported) => {
             for e in &unreported {
                 report(graph, e);
@@ -408,6 +427,7 @@ fn module_impl(
         cpu: graph.compilation.cpu.clone(),
         ir,
         direct_object: direct_object.map(DirectObject),
+        rt_symbols,
         icu,
         napi: napi_link(graph),
         config: graph.config.build.clone(),
@@ -472,7 +492,9 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     }).unwrap_or(false);
     let ldflags_user: Vec<String> = build.ldflags.iter().chain(&opts.ldflags).cloned().collect();
 
-    refusals(ir, tc.wasm.as_ref().map(|w| w.name()).or(tc.target.as_deref()));
+    let rt_index = module.rt_decl_index();
+    let sym_ir = if rt_index.is_empty() { ir.as_str() } else { rt_index.as_str() };
+    refusals(sym_ir, tc.wasm.as_ref().map(|w| w.name()).or(tc.target.as_deref()));
 
     let dir = scratch_dir();
 
@@ -545,24 +567,33 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // above. In the key as everything else here is: a flag set is an
     // archive of its own.
     cflags.extend(cflags_user.iter().cloned());
+    let canvas = draws_2d(sym_ir);
     let prebuilt = PrebuiltRuntime {
         opt,
         lto,
         rc_check: opts.rc_check,
         stats: opts.stats,
-        canvas: draws_2d(ir),
+        canvas,
         fips_module: opts.fips_module,
         sanitize,
         custom_cflags: !cflags_user.is_empty(),
     };
-    let runtime = runtime_objects(
+    let rt_refs: Vec<&str> = module.rt_symbols.iter().map(String::as_str).collect();
+    let components = if rt_refs.is_empty() {
+        crate::rt::needed_components(ir, &[], canvas)
+    } else {
+        crate::rt::needed_components("", &rt_refs, canvas)
+    };
+    let runtime = runtime_objects_for(
         &cflags,
         opt,
         sanitize,
         sanitize_flags,
         opts.fips_module,
-        draws_2d(ir),
+        canvas,
         Some(&prebuilt),
+        &components,
+        None,
         tc,
     );
 
@@ -634,7 +665,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // The locale data this program reaches, sliced to it and compiled beside
     // its own object rather than shared. `NEXT-ICU.md` has the two axes; this
     // is the one worth 31.6 MB.
-    if let Some(o) = icu_data_object(&dir, ir, &module.icu, &opts.icu, opt, tc) {
+    if let Some(o) = icu_data_object(&dir, sym_ir, &module.icu, &opts.icu, opt, tc) {
         objects.push(o);
     }
     if let Some(w) = &tc.wasm {
@@ -661,8 +692,8 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     let pie = opts.pie || build.pie.unwrap_or(!opts.release);
     let strip_all = !(sanitize || opts.rc_check || debug_symbols);
     let extra_inputs: Vec<String> =
-        published(tc, module.napi.iter().cloned().chain(canvas_link(ir)));
-    let sys_libs = gl_libraries(ir);
+        published(tc, module.napi.iter().cloned().chain(canvas_link(sym_ir)));
+    let sys_libs = gl_libraries(sym_ir);
     let t_link = std::time::Instant::now();
     if try_link_direct_lld(
         exe,
@@ -717,7 +748,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         // already undefined: with the addon after it, nothing had yet asked
         // for `napi_*` and the whole surface was left out, so `swc` failed to
         // link against a runtime that defines every symbol it imports.
-        .args(published(tc, module.napi.iter().cloned().chain(canvas_link(ir))))
+        .args(published(tc, module.napi.iter().cloned().chain(canvas_link(sym_ir))))
         .args(&runtime)
         .arg("-lm")
         // The display and the driver, for a program that reached `tsllvm:raylib`.
@@ -728,7 +759,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         // command-line program would make every build depend on a display. A
         // program with no `ts_gfx_` call in it therefore links exactly what it
         // did before this existed.
-        .args(gl_libraries(ir))
+        .args(gl_libraries(sym_ir))
         // `ada` is the only thing left asking for this, and it asks for the
         // whole standard library rather than a corner of it: it is C++ and it
         // builds `std::string`. A program that never mentions a URL reaches no
@@ -1773,6 +1804,13 @@ fn prune_unreachable(
     (live, live_descs)
 }
 
+struct MirBuildOutput {
+    ir: String,
+    direct_object: Option<PathBuf>,
+    rt_symbols: Vec<String>,
+    icu: icu::Needs,
+}
+
 fn build_via_mir(
     graph: &loader::Graph<'_>,
     analysis: &infer::Analysis,
@@ -1780,7 +1818,7 @@ fn build_via_mir(
     fast_math: bool,
     rc_check: bool,
     direct_cg: Option<&llvm_backend::CodegenOpts>,
-) -> Result<(String, Option<PathBuf>, icu::Needs), Vec<infer::Error>> {
+) -> Result<MirBuildOutput, Vec<infer::Error>> {
     let tp = std::time::Instant::now();
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let mut b = build::Builder::new(analysis, graph);
@@ -2139,7 +2177,7 @@ fn build_via_mir(
             let _ = std::fs::create_dir_all(&out_dir);
             let obj_path = out_dir.join(format!("direct-{}.o", std::process::id()));
             match crate::emit_ir::compile_direct(&direct_in, &obj_path, cg_opts) {
-                Ok(stats) => {
+                Ok((stats, rt_symbols)) => {
                     if phase {
                         eprintln!(
                             "  emit+codegen (direct IRBuilder): {} ms (parse={} us, opt={} ms, emit={} ms)",
@@ -2149,7 +2187,12 @@ fn build_via_mir(
                             stats.emit_us / 1000,
                         );
                     }
-                    return Ok((String::new(), Some(obj_path), b.icu.clone()));
+                    return Ok(MirBuildOutput {
+                        ir: String::new(),
+                        direct_object: Some(obj_path),
+                        rt_symbols,
+                        icu: b.icu.clone(),
+                    });
                 }
                 Err(err_msg) => fail(&format!("direct LLVM IRBuilder failed: {err_msg}")),
             }
@@ -2159,10 +2202,104 @@ fn build_via_mir(
     let _ = direct_cg;
 
     let ir = e.module(&bodies, module_name);
+    let mut rt_symbols = e.runtime_symbols();
+    if !analysis.wasm.is_empty() {
+        rt_symbols.push("ts_wasm_trap".to_string());
+    }
     if phase {
         eprintln!("  emit: {} ms ({} bytes)", te.elapsed().as_millis(), ir.len());
     }
-    Ok((ir, None, b.icu.clone()))
+    Ok(MirBuildOutput {
+        ir,
+        direct_object: None,
+        rt_symbols,
+        icu: b.icu.clone(),
+    })
+}
+
+/// Prebuilds modular runtime component archives into the sysroot.
+///
+/// Subsequent builds targeting that profile resolve directly from the sysroot
+/// with zero external `clang`, `ar`, or `nasm` invocations.
+pub fn build_sysroot(
+    target: Option<String>,
+    opt: Option<String>,
+    lto: Option<Lto>,
+    release: bool,
+    rc_check: bool,
+    canvas: bool,
+    components: &[Component],
+    out_dir: Option<&Path>,
+) {
+    let tc = Toolchain::select(target);
+    let profiles: Vec<(&str, Lto)> = if opt.is_some() || lto.is_some() || release {
+        let o = opt.as_deref().unwrap_or(if release { "-O3" } else { "-O1" });
+        let l = lto.unwrap_or(if release { Lto::Fat } else { Lto::Off });
+        vec![(o, l)]
+    } else {
+        vec![("-O1", Lto::Off), ("-O3", Lto::Fat)]
+    };
+    let comps = if components.is_empty() {
+        Component::ALL.to_vec()
+    } else {
+        Component::expand_deps(components, canvas)
+    };
+    let ttag = crate::runtime::sysroot::target_tag(&tc);
+    for (o, l) in profiles {
+        let mut cflags = base_cflags(o);
+        cflags.extend(tc.arch_flags(&[]));
+        if rc_check {
+            cflags.push("-DTS_RC_CHECK".into());
+        }
+        match l {
+            Lto::Off => {}
+            Lto::Thin => cflags.push("-flto=thin".into()),
+            Lto::Fat => cflags.push("-flto".into()),
+        }
+        let prebuilt = PrebuiltRuntime {
+            opt: o,
+            lto: l,
+            rc_check,
+            stats: false,
+            canvas,
+            fips_module: false,
+            sanitize: false,
+            custom_cflags: false,
+        };
+        let t0 = std::time::Instant::now();
+        let archives = runtime_objects_for(
+            &cflags,
+            o,
+            false,
+            &[],
+            false,
+            canvas,
+            Some(&prebuilt),
+            &comps,
+            out_dir,
+            &tc,
+        );
+        let lto_str = match l {
+            Lto::Off => "off",
+            Lto::Thin => "thin",
+            Lto::Fat => "fat",
+        };
+        let mut unique: Vec<&PathBuf> = Vec::new();
+        for a in &archives {
+            if !unique.contains(&a) {
+                unique.push(a);
+            }
+        }
+        let total_kb: u64 = unique
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len() / 1024))
+            .sum();
+        println!(
+            "sysroot [{ttag}] {o} --lto={lto_str}: {} components ({total_kb} KB) in {:.2}s",
+            unique.len(),
+            t0.elapsed().as_secs_f64(),
+        );
+    }
 }
 
 /// What linking raylib needs, and only where the program reached it.

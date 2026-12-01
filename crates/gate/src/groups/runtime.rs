@@ -53,9 +53,9 @@ struct Objects {
     /// Objects for the link, in plan order: the runtime's own units minus
     /// the graphics ones, the vendored ones minus raylib, and the C++.
     link: Vec<PathBuf>,
-    /// The whole runtime archive, from which the linker takes ICU and
-    /// BoringSSL as needed.
-    archive: PathBuf,
+    /// The modular runtime archives, from which the linker takes ICU,
+    /// BoringSSL, and any non-linked runtime objects as needed.
+    archives: Vec<PathBuf>,
     /// The first unit that did not compile, if one did not.
     failure: Option<String>,
     plan_include: Vec<String>,
@@ -145,14 +145,13 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The whole runtime at the shipping level, as the archive a `--release`
+/// The runtime components at the shipping level, as the archives a `--release`
 /// build links, built here if no build has yet.
-fn archive() -> PathBuf {
+fn archives() -> Vec<PathBuf> {
     let tc = Toolchain::select(None);
     let mut cflags = base_cflags("-O3");
     cflags.push("-flto".into());
-    let mut objects = runtime_objects(&cflags, "-O3", false, &[], false, false, None, &tc);
-    objects.remove(0)
+    runtime_objects(&cflags, "-O3", false, &[], false, false, None, &tc)
 }
 
 fn objects(ctx: &Ctx) -> &'static Result<Objects, String> {
@@ -161,7 +160,7 @@ fn objects(ctx: &Ctx) -> &'static Result<Objects, String> {
 
 fn compile_all(ctx: &Ctx) -> Result<Objects, String> {
     let plan = plan(TEST_DEFINES);
-    let archive = archive();
+    let archives = archives();
     let headers = headers_hash(&plan.runtime_dir);
     // What the tests need: the runtime's own units (the graphics ones and the
     // audio device are compiled and not linked, needing SDL), the vendored C
@@ -213,7 +212,7 @@ fn compile_all(ctx: &Ctx) -> Result<Objects, String> {
         }
     }
     let runtime_flags = plan.units.iter().find(|u| u.kind == "runtime").map(|u| u.flags.clone()).unwrap_or_default();
-    Ok(Objects { link, archive, failure, plan_include: plan.include.clone(), cc: plan.cc.clone(), runtime_flags })
+    Ok(Objects { link, archives, failure, plan_include: plan.include.clone(), cc: plan.cc.clone(), runtime_flags })
 }
 
 fn compile_unit(ctx: &Ctx, plan: &Plan, u: &Unit, headers: u64) -> Result<PathBuf, String> {
@@ -289,7 +288,7 @@ fn test(ctx: &Ctx, src: &Path) -> Outcome {
         .args(&objs.plan_include)
         .arg(src)
         .args(&objs.link)
-        .arg(&objs.archive)
+        .args(&objs.archives)
         .arg("-lm")
         .arg(if cfg!(target_os = "macos") { "-lc++" } else { "-lstdc++" })
         .arg("-o")
