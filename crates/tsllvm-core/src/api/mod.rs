@@ -322,6 +322,7 @@ pub trait Ret {
     /// one: `Promise.any` needs an `AggregateError` to exist.
     fn has_class(&self, name: &str) -> bool;
     fn observe_class_properties(&mut self, _name: &str) {}
+    fn constructed(&mut self, _class: &str) {}
     fn intern_shape(&mut self, fields: Vec<crate::infer::Field>) -> u32;
     fn intern_record(&mut self, _name: &str, fields: Vec<crate::infer::Field>) -> u32 {
         self.intern_shape(fields)

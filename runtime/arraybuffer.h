@@ -74,8 +74,10 @@ extern const TsElemOps ts_elem_buffer;
 TsBuffer *ts_buffer_new(double len, double max_len, int32_t resizable);
 // A `SharedArrayBuffer`, which is the same bytes with the three differences
 // the `shared` field above lists.
-TsBuffer *ts_buffer_new_shared(double len);
+TsBuffer *ts_buffer_new_shared(double len, double max_len, int32_t growable);
 TsBuffer *ts_buffer_slice_shared(TsBuffer *b, double from, double to);
+int32_t ts_buffer_growable(TsBuffer *b);
+void ts_buffer_grow(TsBuffer *b, double len);
 // A fixed-length buffer holding a copy of these bytes, which is what every
 // helper answering an `ArrayBuffer` needs: `crypto.subtle`'s operations and
 // `res.arrayBuffer()` both. It was written twice before it was written here.

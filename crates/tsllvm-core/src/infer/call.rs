@@ -272,6 +272,9 @@ impl crate::api::Ret for RetCtx<'_, '_> {
     fn observe_class_properties(&mut self, name: &str) {
         self.inf.a.observed_class_properties.insert(name.to_string());
     }
+    fn constructed(&mut self, class: &str) {
+        self.inf.constructed(class);
+    }
     fn intern_shape(&mut self, fields: Vec<Field>) -> u32 {
         self.inf.intern_shape(fields)
     }
@@ -2305,11 +2308,13 @@ impl<'a> Infer<'a> {
                 }
                 None => self.err(n.span, "`new SharedArrayBuffer` needs a length"),
             }
-            if n.arguments.len() > 1 {
+            if let Some(opts) = n.arguments.get(1).and_then(|a| a.as_expression()) {
+                self.check_num_options(opts, &["maxByteLength"], "new SharedArrayBuffer");
+            }
+            if n.arguments.len() > 2 {
                 self.err(
                     n.span,
-                    "`new SharedArrayBuffer` takes a length and nothing else: `growable` is \
-                     declared and not built, and a shared buffer here is fixed",
+                    "`new SharedArrayBuffer` takes a length and its options, and nothing after them",
                 );
             }
             return Ty::SharedArrayBuffer;

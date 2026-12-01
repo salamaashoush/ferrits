@@ -24,9 +24,7 @@ members! {
         // Its own length, which is what node answers for a buffer that is not
         // growable, and the same rule `ArrayBuffer.maxByteLength` follows.
         prop maxByteLength() -> Num = Lower::Rt("ts_buffer_max_byte_length", &[Recv]);
-        // False, and true is the case that is not built. A constant rather
-        // than a read, because nothing here can make one.
-        prop growable() -> Bool = Lower::Const(B(false));
+        prop growable() -> Bool = Lower::Rt("ts_buffer_growable", &[Recv]);
 
         // A copy, and a shared one: node's `slice` answers a
         // `SharedArrayBuffer`, so the new bytes are shared even though nothing
@@ -34,7 +32,6 @@ members! {
         opt0 slice(Num, Num) -> Self =
             Lower::Rt("ts_buffer_slice_shared", &[Recv, AtOr(0, I(0)), AtOr(1, F(f64::INFINITY))]);
 
-        // The one member left, and the whole of what fixed length costs.
-        fn grow(Num) -> Void = Lower::Todo;
+        fn grow(Num) -> Void = Lower::Rt("ts_buffer_grow", &[Recv, At(0)]);
     }
 }

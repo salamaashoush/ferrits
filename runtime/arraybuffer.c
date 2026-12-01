@@ -63,8 +63,8 @@ TsBuffer *ts_buffer_new(double len, double max_len, int32_t resizable) {
 // buffer with views on two threads is a list two threads walk while a third
 // appends, which is a lock this file does not have. `grow` and `growable` are
 // declared and not built, so a program asking for one is told which.
-TsBuffer *ts_buffer_new_shared(double len) {
-  TsBuffer *b = ts_buffer_new(len, len, 0);
+TsBuffer *ts_buffer_new_shared(double len, double max_len, int32_t growable) {
+  TsBuffer *b = ts_buffer_new(len, growable ? max_len : len, growable);
   b->shared = 1;
   return b;
 }
@@ -184,32 +184,50 @@ void ts_buffer_drop(TsBuffer *b) {
   buffer_free(b);
 }
 
-// The list exists so `resize` and `transfer` can rewrite what every view
-// cached. A shared buffer has neither, so its bytes never move and there is
-// nothing to rewrite; not keeping the list is also what stops two threads
-// appending to one array with no lock between them.
+// The list exists so `resize`, `grow` and `transfer` can rewrite what every
+// view cached. A fixed-length shared buffer never changes length, so it keeps
+// no list; a growable shared buffer synchronises view registration and grow
+// with a lightweight spinlock so cross-thread views stay consistent.
+static volatile int shared_views_lock = 0;
+
+static void shared_views_acquire(void) {
+  while (__atomic_test_and_set(&shared_views_lock, __ATOMIC_ACQUIRE)) {}
+}
+
+static void shared_views_release(void) {
+  __atomic_clear(&shared_views_lock, __ATOMIC_RELEASE);
+}
+
 static void views_add(TsBuffer *b, TsArray *a) {
-  if (b->shared) return;
+  if (b->shared && !b->resizable) return;
+  if (b->shared) shared_views_acquire();
   if (b->nviews == b->vcap) {
     int64_t cap = b->vcap ? b->vcap * 2 : 4;
     struct TsArray **next = realloc(b->views, (size_t)cap * sizeof(TsArray *));
-    if (!next) trap("out of memory registering a view");
+    if (!next) {
+      if (b->shared) shared_views_release();
+      trap("out of memory registering a view");
+    }
     b->views = next;
     b->vcap = cap;
   }
   b->views[b->nviews++] = a;
+  if (b->shared) shared_views_release();
 }
 
 static void views_remove(TsBuffer *b, TsArray *a) {
-  if (b->shared) return;
+  if (b->shared && !b->resizable) return;
+  if (b->shared) shared_views_acquire();
   for (int64_t i = 0; i < b->nviews; i++) {
     if (b->views[i] == a) {
       // Order does not matter, so the last one fills the hole and the removal
       // is constant time rather than a shift.
       b->views[i] = b->views[--b->nviews];
+      if (b->shared) shared_views_release();
       return;
     }
   }
+  if (b->shared) shared_views_release();
 }
 
 // What one view answers now that the buffer's bytes or length have changed.
@@ -221,13 +239,14 @@ static void views_remove(TsBuffer *b, TsArray *a) {
 static void view_refresh(TsArray *a) {
   TsView *v = a->owner;
   TsBuffer *b = v->buf;
-  if (b->detached || v->byte_offset > b->len) {
+  int64_t blen = b->shared ? __atomic_load_n(&b->len, __ATOMIC_SEQ_CST) : b->len;
+  if (b->detached || v->byte_offset > blen) {
     a->data = detached_at;
     a->len = 0;
     a->cap = 0;
     return;
   }
-  int64_t room = (b->len - v->byte_offset) / a->elem_size;
+  int64_t room = (blen - v->byte_offset) / a->elem_size;
   if (v->tracking) {
     a->len = room;
   } else if (a->cap > room) {
@@ -261,18 +280,37 @@ void tsi_buffer_detach(TsBuffer *b, const void *key) {
   ts_buffer_drop(b);
 }
 
-int64_t ts_buffer_byte_length(TsBuffer *b) { return b->detached ? 0 : b->len; }
+int64_t ts_buffer_byte_length(TsBuffer *b) {
+  if (b->detached) return 0;
+  return b->shared ? __atomic_load_n(&b->len, __ATOMIC_SEQ_CST) : b->len;
+}
 
 // Zero rather than `undefined` for a fixed-length buffer, which is what node
 // answers: the property is a number in both cases and `resizable` is what
 // tells them apart.
 int64_t ts_buffer_max_byte_length(TsBuffer *b) {
   if (b->detached) return 0;
-  return b->resizable ? b->max_len : b->len;
+  return b->resizable ? b->max_len : ts_buffer_byte_length(b);
 }
 
 int32_t ts_buffer_resizable(TsBuffer *b) { return b->resizable; }
+int32_t ts_buffer_growable(TsBuffer *b) { return (b->shared && b->resizable) ? 1 : 0; }
 int32_t ts_buffer_detached(TsBuffer *b) { return b->detached; }
+
+void ts_buffer_grow(TsBuffer *b, double len) {
+  if (!b->shared || !b->resizable)
+    tsi_throw_named("TypeError", "SharedArrayBuffer is not growable");
+  int64_t n = buffer_length_arg(len, "Invalid array buffer length");
+  shared_views_acquire();
+  int64_t cur = __atomic_load_n(&b->len, __ATOMIC_SEQ_CST);
+  if (n < cur || n > b->max_len) {
+    shared_views_release();
+    tsi_throw_named("RangeError", "Invalid array buffer length");
+  }
+  __atomic_store_n(&b->len, n, __ATOMIC_SEQ_CST);
+  views_refresh(b);
+  shared_views_release();
+}
 
 static int64_t byte_bound(double v, int64_t len) {
   if (!(v == v)) return 0;

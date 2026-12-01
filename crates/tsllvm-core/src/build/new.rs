@@ -1743,9 +1743,13 @@ impl<'a> Builder<'a> {
             };
             let (rv, t, r) = self.expr_as(e, &Ty::Num, Repr::F64)?;
             let len = self.materialise(rv, t, r);
+            let opts = n.arguments.get(1).and_then(|a| a.as_expression());
+            let max = self.option_num(opts, "maxByteLength", n.span)?;
+            let growable = i64::from(max.is_some());
+            let max = max.unwrap_or(Operand::Const(Const::F64(0f64.to_bits())));
             let rv = self.rt_call(
                 "ts_buffer_new_shared",
-                vec![len],
+                vec![len, max, Operand::Const(Const::Int(growable))],
                 Ty::SharedArrayBuffer,
                 Repr::F64,
             );

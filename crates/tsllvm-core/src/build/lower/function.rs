@@ -44,7 +44,12 @@ impl<'a> Builder<'a> {
     /// The day a `function` expression binds its own `this`, this is where
     /// that has to be honoured rather than dropped.
     fn applied_this(&mut self, cx: &Cx<'a>) -> R<()> {
-        let Some(first) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        let first = cx.call.arguments.first().and_then(|a| a.as_expression());
+        self.applied_this_expr(first)
+    }
+
+    pub(in crate::build) fn applied_this_expr(&mut self, first: Option<&'a Expression<'a>>) -> R<()> {
+        let Some(first) = first else {
             return Ok(());
         };
         if matches!(
@@ -71,7 +76,16 @@ impl<'a> Builder<'a> {
     /// object the body behind reads. The type answered is what the receiver
     /// is held as, and `receiver_word` is what is passed.
     pub(in crate::build) fn applied_receiver(&mut self, cx: &Cx<'a>, this: &Ty) -> R<(Operand, Ty)> {
-        let Some(first) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        let first = cx.call.arguments.first().and_then(|a| a.as_expression());
+        self.applied_receiver_expr(first, this)
+    }
+
+    pub(in crate::build) fn applied_receiver_expr(
+        &mut self,
+        first: Option<&'a Expression<'a>>,
+        this: &Ty,
+    ) -> R<(Operand, Ty)> {
+        let Some(first) = first else {
             return Ok((Operand::Const(Const::Undef), this.clone()));
         };
         let (rv, t, r) = self.expr(first)?;
@@ -89,7 +103,7 @@ impl<'a> Builder<'a> {
 
     /// The receiver as a method entry takes it: a view's object rather than
     /// the view, borrowed from the view the caller holds.
-    fn receiver_word(&mut self, held: Operand, ty: &Ty) -> Operand {
+    pub(in crate::build) fn receiver_word(&mut self, held: Operand, ty: &Ty) -> Operand {
         if !matches!(ty, Ty::Iface(_)) {
             return held;
         }
@@ -319,6 +333,17 @@ impl<'a> Builder<'a> {
         let Some(list) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
             return err(self.file, cx.span, "`apply` takes the arguments as an array");
         };
+        self.apply_callee_with(recv, &sig, receiver, list, cx.span)
+    }
+
+    pub(in crate::build) fn apply_callee_with(
+        &mut self,
+        recv: Operand,
+        sig: &crate::ty::FnTy,
+        receiver: Option<Operand>,
+        list: &'a Expression<'a>,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
         let (rv, lt, lr) = self.expr(list)?;
         if let Ty::Tuple(parts) = lt.inner() {
             let parts = parts.clone();
@@ -383,14 +408,9 @@ impl<'a> Builder<'a> {
         }
         if sig.rest {
             let Ty::Array(rest_elem) = sig.params[fixed].inner() else {
-                return err(self.file, cx.span, "this rest parameter needs an array representation");
+                return err(self.file, span, "this rest parameter needs an array representation");
             };
             let rest_repr = self.elem_r(rest_elem);
-            // The list itself where it is already what the rest holds, which
-            // is how a call forwards its own arguments. A second reference is
-            // held across the call, so a body that keeps or writes its rest
-            // copies it (`ts_array_own_rest`) and the next call through the
-            // same list sees what this one was handed.
             if fixed == 0 && **rest_elem == elem && rest_repr == self.elem_r(&elem) {
                 let lent = self.rt_call("ts_array_lend", vec![held], sig.params[fixed].clone(), Repr::F64);
                 let lent = self.into_temp(lent, sig.params[fixed].clone(), Repr::F64);

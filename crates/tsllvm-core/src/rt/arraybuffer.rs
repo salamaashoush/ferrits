@@ -9,8 +9,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_buffer_new", "ptr", &["double", "double", "i32"], Flag::NONE),
     // `new SharedArrayBuffer(n)`, which is the same bytes with the flag that
     // makes its count atomic, its views unregistered and its length fixed.
-    rt("ts_buffer_new_shared", "ptr", &["double"], Flag::NONE),
+    rt("ts_buffer_new_shared", "ptr", &["double", "double", "i32"], Flag::NONE),
     rt("ts_buffer_slice_shared", "ptr", &["ptr", "double", "double"], Flag::NONE),
+    rt("ts_buffer_growable", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_buffer_grow", "void", &["ptr", "double"], Flag::NONE),
     rt("ts_buffer_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_buffer_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_buffer_byte_length", "i64", &["ptr"], Flag::NOUNWIND),

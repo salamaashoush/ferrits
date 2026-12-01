@@ -154,3 +154,51 @@ pub fn raw<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     };
     Ok(b.convert(call_rv, Ty::Str, Repr::F64, &cx.ty, cx.repr))
 }
+
+/// `String.prototype.{match, matchAll, search}` when given a string (or omitted)
+/// pattern rather than a `RegExp`: compiles `new RegExp(pattern, flags)` at run
+/// time and delegates to the dynamic regex matcher, matching Node.
+pub fn pattern<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let name = cx.name().to_string();
+    let recv = cx.receiver(b)?;
+    let pat = match cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        Some(arg) => {
+            let (rv, t, r) = b.expr(arg)?;
+            let op = b.materialise(rv, t.clone(), r);
+            if matches!(t.inner(), Ty::Undef | Ty::Void) {
+                Operand::Const(Const::Str(b.intern("")))
+            } else {
+                b.to_string_op(op, &t, r, arg.span())?
+            }
+        }
+        None => Operand::Const(Const::Str(b.intern(""))),
+    };
+    let flags = Operand::Const(Const::Str(b.intern(if name == "matchAll" { "g" } else { "" })));
+    let rx_rv = b.rt_call("ts_regexp_new", vec![pat, flags], Ty::RegExp, Repr::F64);
+    let rx = b.materialise(rx_rv, Ty::RegExp, Repr::F64);
+    let fnref = Operand::Const(Const::Undef);
+    let rv = match name.as_str() {
+        "search" => b.rt_call("ts_re_search", vec![recv, fnref, rx], cx.ty.clone(), cx.repr),
+        "matchAll" => {
+            b.runtime_array(&Ty::MatchResult, "matchAll", cx.span)?;
+            b.rt_call(
+                "ts_re_match_iter",
+                vec![
+                    recv,
+                    fnref,
+                    rx,
+                    Operand::Const(Const::Int(0)),
+                    Operand::Const(Const::Undef),
+                ],
+                cx.ty.clone(),
+                cx.repr,
+            )
+        }
+        "match" => {
+            b.runtime_array(&Ty::Str, "match", cx.span)?;
+            b.rt_call("ts_re_match_dyn", vec![recv, rx], cx.ty.clone(), cx.repr)
+        }
+        other => return err(b.file, cx.span, format!("unexpected string pattern method `{other}`")),
+    };
+    Ok((rv, cx.ty, cx.repr))
+}

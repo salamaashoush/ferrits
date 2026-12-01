@@ -2882,6 +2882,422 @@ pub fn proto_value_of<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Rep
     Ok(b.convert(RValue::Use(recv), cx.recv_ty, cx.recv_repr, &cx.ty, cx.repr))
 }
 
+/// `Object.getOwnPropertyDescriptor(obj, key)` and `Reflect.getOwnPropertyDescriptor(obj, key)`.
+pub fn get_own_property_descriptor<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(oe) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`getOwnPropertyDescriptor` needs an object");
+    };
+    let Some(ke) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`getOwnPropertyDescriptor` needs a property name");
+    };
+    let Ty::Shape(desc_shape) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`getOwnPropertyDescriptor` should return a descriptor layout");
+    };
+    let (ov, ot, or_) = b.expr(oe)?;
+    let obj = b.materialise(ov, ot.clone(), or_);
+    let (kv, kt, kr) = b.expr_as(ke, &Ty::Str, Repr::F64)?;
+    let key = b.materialise(kv, kt, kr);
+    let out = b.build_descriptor_for(obj, &ot, key, desc_shape, &cx.ty, cx.span)?;
+    Ok((RValue::Use(out), cx.ty, Repr::F64))
+}
+
+/// `Object.getOwnPropertyDescriptors(obj)`.
+pub fn get_own_property_descriptors<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(oe) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`getOwnPropertyDescriptors` needs an object");
+    };
+    let Ty::Dict(desc_ty) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`getOwnPropertyDescriptors` should return a record of descriptors");
+    };
+    let Ty::Shape(desc_shape) = desc_ty.inner().clone() else {
+        return err(b.file, cx.span, "`getOwnPropertyDescriptors` values should be descriptor layouts");
+    };
+    let (ov, ot, or_) = b.expr(oe)?;
+    let obj = b.materialise(ov, ot.clone(), or_);
+    let dict = b.dict_new(&desc_ty, cx.ty.clone());
+    let dict = b.into_temp(dict, cx.ty.clone(), Repr::F64);
+    match ot.inner() {
+        Ty::Null | Ty::Undef | Ty::Void => {
+            let throws = b.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+            b.emit(StmtKind::Eval(throws));
+            return Ok((RValue::Use(dict), cx.ty, Repr::F64));
+        }
+        Ty::Num | Ty::Bool | Ty::BigInt => {
+            return Ok((RValue::Use(dict), cx.ty, Repr::F64));
+        }
+        _ => {}
+    }
+    let desc_opt_ty = (*desc_ty).clone().opt();
+    let keys = b.own_keys(&obj, &ot, cx.span)?;
+    let keys_base = keys.local().expect("a temporary is a local");
+    let span = cx.span;
+    b.each_index(&keys, |b, index| {
+        let k = b.into_temp(
+            RValue::Load(Place::Index { base: keys_base, index: Box::new(index) }),
+            Ty::Str,
+            Repr::F64,
+        );
+        let desc = b.build_descriptor_for(obj.clone(), &ot, k.clone(), desc_shape, &desc_opt_ty, span)?;
+        let present = b.into_temp(
+            RValue::Binary(BinOp::Ne, desc.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (store, skip) = (b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: present, then: store, else_: skip });
+        b.start(store);
+        let (rv, t, r) = b.convert(RValue::Use(desc), desc_opt_ty.clone(), Repr::F64, &desc_ty, Repr::F64);
+        let val = b.materialise(rv, t, r);
+        b.dict_set(dict.clone(), k, val);
+        b.terminate(Term::Goto(skip));
+        b.start(skip);
+        Ok(())
+    })?;
+    // Non-enumerable own properties that `Object.keys` omits.
+    let mut extra_keys: Vec<String> = Vec::new();
+    match ot.inner() {
+        Ty::Array(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Tuple(_) => {
+            extra_keys.push("length".into());
+        }
+        Ty::Fn(_) => {
+            extra_keys.push("length".into());
+            extra_keys.push("name".into());
+        }
+        Ty::Class(cname) => {
+            if let Some(ci) = b.a.classes.get(cname) {
+                let mut hidden: Vec<String> = ci.hidden.iter().cloned().collect();
+                hidden.sort();
+                extra_keys.extend(hidden);
+            }
+        }
+        _ => {}
+    }
+    for name in extra_keys {
+        let k = Operand::Const(Const::Str(b.intern(&name)));
+        let desc = b.build_descriptor_for(obj.clone(), &ot, k.clone(), desc_shape, &desc_opt_ty, span)?;
+        let present = b.into_temp(
+            RValue::Binary(BinOp::Ne, desc.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (store, skip) = (b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: present, then: store, else_: skip });
+        b.start(store);
+        let (rv, t, r) = b.convert(RValue::Use(desc), desc_opt_ty.clone(), Repr::F64, &desc_ty, Repr::F64);
+        let val = b.materialise(rv, t, r);
+        b.dict_set(dict.clone(), k, val);
+        b.terminate(Term::Goto(skip));
+        b.start(skip);
+    }
+    Ok((RValue::Use(dict), cx.ty, Repr::F64))
+}
+
+impl<'a> Builder<'a> {
+    fn make_descriptor_object(
+        &mut self,
+        shape: u32,
+        value: Operand,
+        writable: bool,
+        enumerable: Operand,
+        configurable: bool,
+    ) -> RValue {
+        let fields = self.a.shapes[shape as usize]
+            .fields
+            .iter()
+            .map(|f| match f.name.as_str() {
+                "value" => value.clone(),
+                "writable" => Operand::Const(Const::Bool(writable)),
+                "enumerable" => enumerable.clone(),
+                "configurable" => Operand::Const(Const::Bool(configurable)),
+                _ => zero_of(&f.ty, f.repr),
+            })
+            .collect();
+        RValue::Object {
+            shape,
+            fields,
+            present: crate::mir::Presence::all(),
+            spread: Vec::new(),
+            on_stack: false,
+        }
+    }
+
+    pub(in crate::build) fn build_descriptor_for(
+        &mut self,
+        obj: Operand,
+        ty: &Ty,
+        key: Operand,
+        desc_shape: u32,
+        out_ty: &Ty,
+        span: Span,
+    ) -> R<Operand> {
+        let out = self.temp(out_ty.clone(), Repr::F64);
+        let desc_ty = Ty::Shape(desc_shape);
+        match ty.inner().clone() {
+            Ty::Null | Ty::Undef | Ty::Void => {
+                let throws = self.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                self.emit(StmtKind::Eval(throws));
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+            }
+            Ty::Num | Ty::Bool | Ty::BigInt => {
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+            }
+            Ty::Array(elem) => {
+                let base = obj.local().expect("materialised array is a local");
+                let len = self.into_temp(RValue::Len(obj.clone()), Ty::Num, Repr::Int);
+                let is_len = self.key_is(&key, "length");
+                let (at_len, check_idx, at_idx, miss, join) =
+                    (self.fresh(), self.fresh(), self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is_len, then: at_len, else_: check_idx });
+
+                self.start(at_len);
+                let (rv, t, r) = self.convert(RValue::Use(len.clone()), Ty::Num, Repr::Int, &Ty::Any, Repr::F64);
+                let v = self.materialise(rv, t, r);
+                let d = self.make_descriptor_object(desc_shape, v, true, Operand::Const(Const::Bool(false)), false);
+                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+
+                self.start(check_idx);
+                let index = self.rt_call("ts_index_key", vec![key], Ty::Num, Repr::Int);
+                let index = self.into_temp(index, Ty::Num, Repr::Int);
+                let low = self.into_temp(RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                let high = self.into_temp(RValue::Binary(BinOp::Lt, index.clone(), len), Ty::Bool, Repr::Int);
+                let inside = self.into_temp(RValue::Binary(BinOp::BitAnd, low, high), Ty::Bool, Repr::Int);
+                self.terminate(Term::If { cond: inside, then: at_idx, else_: miss });
+
+                self.start(at_idx);
+                let er = self.elem_r(&elem);
+                let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                let (rv, t, r) = self.convert(load, (*elem).clone(), er, &Ty::Any, Repr::F64);
+                let v = self.materialise(rv, t, r);
+                let d = self.make_descriptor_object(desc_shape, v, true, Operand::Const(Const::Bool(true)), true);
+                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+
+                self.start(miss);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                self.terminate(Term::Goto(join));
+
+                self.start(join);
+            }
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                let len = self.into_temp(RValue::Len(obj.clone()), Ty::Num, Repr::Int);
+                let is_len = self.key_is(&key, "length");
+                let (at_len, check_idx, at_idx, miss, join) =
+                    (self.fresh(), self.fresh(), self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is_len, then: at_len, else_: check_idx });
+
+                self.start(at_len);
+                let (rv, t, r) = self.convert(RValue::Use(len.clone()), Ty::Num, Repr::Int, &Ty::Any, Repr::F64);
+                let v = self.materialise(rv, t, r);
+                let d = self.make_descriptor_object(desc_shape, v, false, Operand::Const(Const::Bool(false)), false);
+                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+
+                self.start(check_idx);
+                let index = self.rt_call("ts_index_key", vec![key], Ty::Num, Repr::Int);
+                let index = self.into_temp(index, Ty::Num, Repr::Int);
+                let low = self.into_temp(RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                let high = self.into_temp(RValue::Binary(BinOp::Lt, index.clone(), len), Ty::Bool, Repr::Int);
+                let inside = self.into_temp(RValue::Binary(BinOp::BitAnd, low, high), Ty::Bool, Repr::Int);
+                self.terminate(Term::If { cond: inside, then: at_idx, else_: miss });
+
+                self.start(at_idx);
+                let (idx_rv, _, _) = self.convert(RValue::Use(index), Ty::Num, Repr::Int, &Ty::Num, Repr::F64);
+                let idx_f64 = self.materialise(idx_rv, Ty::Num, Repr::F64);
+                let ch = self.rt_call("ts_str_char_at", vec![obj, idx_f64], Ty::Str, Repr::F64);
+                let (rv, t, r) = self.convert(ch, Ty::Str, Repr::F64, &Ty::Any, Repr::F64);
+                let v = self.materialise(rv, t, r);
+                let d = self.make_descriptor_object(desc_shape, v, false, Operand::Const(Const::Bool(true)), false);
+                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+
+                self.start(miss);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                self.terminate(Term::Goto(join));
+
+                self.start(join);
+            }
+            Ty::Tuple(parts) => {
+                let base = obj.local().expect("materialised tuple is a local");
+                let Some(&tshape) = self.a.tuple_shape.get(parts.as_slice()) else {
+                    return err(self.file, span, "this tuple type has no layout");
+                };
+                let join = self.fresh();
+                let is_len = self.key_is(&key, "length");
+                let (at_len, mut next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is_len, then: at_len, else_: next });
+
+                self.start(at_len);
+                let (rv, t, r) = self.convert(
+                    RValue::Use(Operand::Const(Const::Int(parts.len() as i64))),
+                    Ty::Num,
+                    Repr::Int,
+                    &Ty::Any,
+                    Repr::F64,
+                );
+                let v = self.materialise(rv, t, r);
+                let d = self.make_descriptor_object(desc_shape, v, true, Operand::Const(Const::Bool(false)), false);
+                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+
+                for (i, part) in parts.iter().enumerate() {
+                    self.start(next);
+                    let cond = self.key_is(&key, &i.to_string());
+                    let hit = self.fresh();
+                    next = self.fresh();
+                    self.terminate(Term::If { cond, then: hit, else_: next });
+
+                    self.start(hit);
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: i as u32,
+                        owner: FieldOwner::Shape(tshape),
+                    });
+                    let fr = self.a.shapes[tshape as usize].fields[i].repr;
+                    let (rv, t, r) = self.convert(load, part.clone(), fr, &Ty::Any, Repr::F64);
+                    let v = self.materialise(rv, t, r);
+                    let d = self.make_descriptor_object(desc_shape, v, true, Operand::Const(Const::Bool(true)), true);
+                    let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                }
+                self.start(next);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+            }
+            Ty::TypedArray(ta) => {
+                let len = self.into_temp(RValue::Len(obj.clone()), Ty::Num, Repr::Int);
+                let index = self.rt_call("ts_index_key", vec![key], Ty::Num, Repr::Int);
+                let index = self.into_temp(index, Ty::Num, Repr::Int);
+                let low = self.into_temp(RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                let high = self.into_temp(RValue::Binary(BinOp::Lt, index.clone(), len), Ty::Bool, Repr::Int);
+                let inside = self.into_temp(RValue::Binary(BinOp::BitAnd, low, high), Ty::Bool, Repr::Int);
+                let (at_idx, miss, join) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: inside, then: at_idx, else_: miss });
+
+                self.start(at_idx);
+                let et = ta.elem_ty();
+                let er = if ta.is_float() { Repr::F64 } else { Repr::Int };
+                let base = obj.local().expect("materialised typed array is a local");
+                let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                let (rv, t, r) = self.convert(load, et, er, &Ty::Any, Repr::F64);
+                let v = self.materialise(rv, t, r);
+                let d = self.make_descriptor_object(desc_shape, v, true, Operand::Const(Const::Bool(true)), true);
+                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+
+                self.start(miss);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+            }
+            Ty::Fn(_) => {
+                let join = self.fresh();
+                for meta in ["name", "length"] {
+                    let Some((rv, mt)) = self.function_meta(obj.clone(), ty, meta) else { continue };
+                    let cond = self.key_is(&key, meta);
+                    let (found, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond, then: found, else_: next });
+
+                    self.start(found);
+                    let (rv, t, r) = self.convert(rv, mt, Repr::F64, &Ty::Any, Repr::F64);
+                    let v = self.materialise(rv, t, r);
+                    let d = self.make_descriptor_object(desc_shape, v, false, Operand::Const(Const::Bool(false)), true);
+                    let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(next);
+                }
+                let has = self.rt_call("ts_function_property_has", vec![obj.clone(), key.clone()], Ty::Bool, Repr::Int);
+                let has = self.into_temp(has, Ty::Bool, Repr::Int);
+                let (hit_prop, miss) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: has, then: hit_prop, else_: miss });
+
+                self.start(hit_prop);
+                let val = self.rt_call(
+                    "ts_function_property_get",
+                    vec![obj, key, Operand::Const(Const::Int(1))],
+                    Ty::Any,
+                    Repr::F64,
+                );
+                let v = self.into_temp(val, Ty::Any, Repr::F64);
+                let d = self.make_descriptor_object(desc_shape, v, true, Operand::Const(Const::Bool(true)), true);
+                let (rv, _, _) = self.convert(d, desc_ty.clone(), Repr::F64, out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+
+                self.start(miss);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+            }
+            Ty::Unknown | Ty::Sum(_) | Ty::Union(_) => {
+                let (rv, _, _) = self.dispatch_members(obj, ty.inner(), out_ty.clone(), Repr::F64, span, |b, member, mt| {
+                    if mt == Ty::Described {
+                        // A boxed value with fields is checked via `object_has_property` / `property_getter`.
+                        return Ok((RValue::Use(Operand::Const(Const::Undef)), out_ty.clone(), Repr::F64));
+                    }
+                    let got = b.build_descriptor_for(member, &mt, key.clone(), desc_shape, out_ty, span)?;
+                    Ok((RValue::Use(got), out_ty.clone(), Repr::F64))
+                })?;
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+            }
+            Ty::Shape(_) | Ty::Dict(_) | Ty::Class(_) | Ty::Iface(_) => {
+                let has = self.object_has_property(obj.clone(), ty, key.clone(), false)?;
+                let has = self.into_temp(has, Ty::Bool, Repr::Int);
+                let (found, miss, join) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: has, then: found, else_: miss });
+
+                self.start(found);
+                let getter = self.property_getter(ty)?;
+                let val_call = RValue::Call {
+                    func: Callee::Static(getter),
+                    args: vec![obj, key.clone(), Operand::Const(Const::Int(1))],
+                };
+                let val = self.into_temp(val_call, Ty::Any, Repr::F64);
+                let mut enumerable = Operand::Const(Const::Bool(true));
+                if let Ty::Class(cname) = ty.inner()
+                    && let Some(ci) = self.a.classes.get(cname)
+                    && !ci.hidden.is_empty()
+                {
+                    let mut hidden_names: Vec<String> = ci.hidden.iter().cloned().collect();
+                    hidden_names.sort();
+                    for h in hidden_names {
+                        let is_h = self.key_is(&key, &h);
+                        let not_h = self.into_temp(RValue::Unary(UnOp::Not, is_h), Ty::Bool, Repr::Int);
+                        enumerable = self.into_temp(RValue::Binary(BinOp::BitAnd, enumerable, not_h), Ty::Bool, Repr::Int);
+                    }
+                }
+                let d = self.make_descriptor_object(desc_shape, val, true, enumerable, true);
+                let (rv, _, _) = self.convert(d, desc_ty, Repr::F64, out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+
+                self.start(miss);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                self.terminate(Term::Goto(join));
+
+                self.start(join);
+            }
+            other => {
+                return err(
+                    self.file,
+                    span,
+                    format!("`getOwnPropertyDescriptor` over `{}` is not built", self.a.show(&other)),
+                );
+            }
+        }
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+}
+
 /// Why a walk of a slot's value into `into` is refused: the slot may hold a
 /// value of a wider layout, whose property past the slot's own is of a type
 /// `into` cannot hold, and node's answer has it.

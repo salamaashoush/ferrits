@@ -5,6 +5,7 @@
 //! their work to `object_static`, so the enumeration order and the presence
 //! word are handled once rather than twice.
 
+use std::sync::Arc;
 use super::super::*;
 use super::Cx;
 
@@ -196,6 +197,56 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
             ));
             Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int))
         }
+        "apply" => {
+            let Some(te) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(b.file, cx.span, "`Reflect.apply` needs a target function");
+            };
+            let Some(list) = cx.call.arguments.get(2).and_then(|a| a.as_expression()) else {
+                return err(b.file, cx.span, "`Reflect.apply` needs an argument list");
+            };
+            let (tv, tt, tr) = b.expr(te)?;
+            let Ty::Fn(sig) = tt.inner().clone() else {
+                return err(b.file, cx.span, format!("`Reflect.apply` needs a function, got `{tt}`"));
+            };
+            let sig = Arc::unwrap_or_clone(sig);
+            let recv = b.materialise(tv, tt, tr);
+            let this_arg = cx.call.arguments.get(1).and_then(|a| a.as_expression());
+            let receiver = match &sig.this_param {
+                Some(this) => {
+                    let (held, ty) = b.applied_receiver_expr(this_arg, this)?;
+                    Some(if **this == Ty::Unknown { b.receiver_word(held, &ty) } else { held })
+                }
+                None => {
+                    b.applied_this_expr(this_arg)?;
+                    None
+                }
+            };
+            b.apply_callee_with(recv, &sig, receiver, list, cx.span)
+        }
+        "construct" => {
+            let Some(te) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+                return err(b.file, cx.span, "`Reflect.construct` needs a constructor");
+            };
+            let Some(list) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+                return err(b.file, cx.span, "`Reflect.construct` needs an argument list");
+            };
+            let (tv, tt, tr) = b.expr(te)?;
+            let Ty::Fn(sig) = tt.inner().clone() else {
+                return err(b.file, cx.span, format!("`Reflect.construct` needs a constructor, got `{tt}`"));
+            };
+            let sig = Arc::unwrap_or_clone(sig);
+            let recv = b.materialise(tv, tt, tr);
+            b.apply_callee_with(recv, &sig, None, list, cx.span)
+        }
+        "defineProperty" => {
+            super::object::define_property(b, cx)?;
+            Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int))
+        }
+        "setPrototypeOf" => {
+            super::object::set_prototype(b, cx)?;
+            Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int))
+        }
+        "getOwnPropertyDescriptor" => super::object::get_own_property_descriptor(b, cx),
         other => err(b.file, cx.span, format!("`Reflect.{other}` is not supported yet in the MIR builder")),
     }
 }

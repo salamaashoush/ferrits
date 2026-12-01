@@ -46,9 +46,9 @@ members! {
         // it that resolves to `void`, and a program was told it could not
         // declare a variable of that type rather than which member it was
         // waiting on.
-        fn match(_) -> ([Str]) = Lower::Todo;
-        fn matchAll(_) -> (Iter<[Str]>) = Lower::Todo;
-        fn search(_) -> Num = Lower::Todo;
+        opt0 match(Str) -> (Null<MatchResult>) = Lower::Custom(crate::build::lower::string::pattern);
+        opt0 matchAll(Str) -> (Iter<MatchResult>) = Lower::Custom(crate::build::lower::string::pattern);
+        opt0 search(Str) -> Num = Lower::Custom(crate::build::lower::string::pattern);
 
         // Annex B's HTML methods, which wrap the receiver in a tag. They are
         // in the specification only so that the web does not break, every one

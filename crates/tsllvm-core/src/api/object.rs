@@ -27,7 +27,7 @@ members! {
             Lower::Custom(crate::build::lower::object::proto_has_own);
         fn propertyIsEnumerable(Str) -> Bool =
             Lower::Custom(crate::build::lower::object::proto_prop_enumerable);
-        fn isPrototypeOf(_) -> Bool = Lower::Todo;
+        fn isPrototypeOf(_) -> Bool = Lower::Refused(PROTO);
         fn toString() -> Str =
             Lower::Custom(crate::build::lower::object::proto_to_string);
         fn valueOf() -> _ from proto_value_of_ty =
@@ -130,10 +130,8 @@ members! {
         // `console.log` prints as `[Object: null prototype] { ... }`.
         fn groupBy(_, _) -> _ hint group_by_params from object_group_by_ty =
             Lower::Custom(crate::build::lower::object::object_group_by);
-        // A descriptor describes a property that may be non-enumerable,
-        // non-writable or an accessor, and a layout has none of those to
-        // describe or to be given.
-        fn getOwnPropertyDescriptor(Str, Str) -> Str = Lower::Refused(DESCRIPTOR);
+        fn getOwnPropertyDescriptor(_, Str) -> _ from get_own_property_descriptor_ty =
+            Lower::Custom(crate::build::lower::object::get_own_property_descriptor);
         fn defineProperty(_, _, _) -> _ from define_property_ty = Lower::Custom(crate::build::lower::object::define_property);
         fn defineProperties(Str, Str) -> Str = Lower::Refused(DESCRIPTOR);
         // The keys are whatever the array holds, which is not known until the
@@ -144,7 +142,8 @@ members! {
         fn fromEntries(_) -> _ from from_entries_ty =
             Lower::Custom(crate::build::lower::object::from_entries);
     
-        fn getOwnPropertyDescriptors(_) -> _ = Lower::Todo;
+        fn getOwnPropertyDescriptors(_) -> _ from get_own_property_descriptors_ty =
+            Lower::Custom(crate::build::lower::object::get_own_property_descriptors);
         // Every property key here is a string and `Symbol` is not a type, so
         // an object has no symbol keys to answer with. The empty array would
         // be the true answer and is refused instead, because a program asking
@@ -157,7 +156,7 @@ members! {
 }
 }
 
-const SEAL: &str = "a layout here is fixed at compile time and carries no \
+pub(super) const SEAL: &str = "a layout here is fixed at compile time and carries no \
                    per-object flag, so there is nothing to record and nothing \
                    to answer for an object nobody sealed";
 const FREEZE: &str = "a layout here is fixed at compile time and carries no \
@@ -169,7 +168,84 @@ const DESCRIPTOR: &str = "every property of a layout here is a writable, \
                           enumerable, configurable data property, so a \
                           descriptor has nothing to say and nothing to change";
 
-fn set_prototype_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+fn descriptor_shape(r: &mut dyn Ret) -> Ty {
+    let fields = vec![
+        crate::infer::Field { name: "value".into(), ty: Ty::Any, repr: crate::ty::Repr::F64, optional: false },
+        crate::infer::Field { name: "writable".into(), ty: Ty::Bool, repr: crate::ty::Repr::Int, optional: false },
+        crate::infer::Field { name: "enumerable".into(), ty: Ty::Bool, repr: crate::ty::Repr::Int, optional: false },
+        crate::infer::Field { name: "configurable".into(), ty: Ty::Bool, repr: crate::ty::Repr::Int, optional: false },
+    ];
+    Ty::Shape(r.intern_shape(fields))
+}
+
+fn prepare_descriptor_target(r: &mut dyn Ret, target: &Ty, what: &str) -> Result<(), String> {
+    match target.inner() {
+        Ty::Shape(shape) => {
+            for field in r.fields_of(*shape) {
+                r.compatible(&field.ty, &Ty::Unknown);
+            }
+        }
+        Ty::Dict(v) => {
+            r.compatible(v, &Ty::Unknown);
+        }
+        Ty::Class(name) => {
+            let name = name.clone();
+            if !r.has_class(&name) {
+                return Err(format!("`{what}` needs an object, got `{}`", r.show(target)));
+            }
+            r.observe_class_properties(&name);
+        }
+        Ty::Array(e) => {
+            r.compatible(e, &Ty::Unknown);
+        }
+        Ty::Tuple(parts) => {
+            for p in parts {
+                r.compatible(p, &Ty::Unknown);
+            }
+        }
+        Ty::TypedArray(p) => {
+            r.compatible(&p.elem_ty(), &Ty::Unknown);
+        }
+        Ty::Iface(_)
+        | Ty::Fn(_)
+        | Ty::Unknown
+        | Ty::Sum(_)
+        | Ty::Union(_)
+        | Ty::Str
+        | Ty::StrLit(_)
+        | Ty::StrSet(_)
+        | Ty::Num
+        | Ty::Bool
+        | Ty::BigInt
+        | Ty::Null
+        | Ty::Undef
+        | Ty::Void => {}
+        other => {
+            return Err(format!("`{what}` over `{}` is not built", r.show(other)));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn get_own_property_descriptor_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args().to_vec();
+    let Some(target) = args.first() else {
+        return Err("`Object.getOwnPropertyDescriptor` needs an object and a property name".into());
+    };
+    prepare_descriptor_target(r, target, "Object.getOwnPropertyDescriptor")?;
+    Ok(descriptor_shape(r).opt())
+}
+
+fn get_own_property_descriptors_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args().to_vec();
+    let Some(target) = args.first() else {
+        return Err("`Object.getOwnPropertyDescriptors` needs an object".into());
+    };
+    prepare_descriptor_target(r, target, "Object.getOwnPropertyDescriptors")?;
+    Ok(Ty::Dict(Arc::new(descriptor_shape(r))))
+}
+
+pub(super) fn set_prototype_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let [target, prototype] = r.args() else { return Err("`Object.setPrototypeOf` needs two arguments".into()) };
     let result = target.clone();
     if prototype.is_opt() && *prototype != Ty::Null {
@@ -200,7 +276,7 @@ fn set_prototype_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// so there is nothing to store and nothing for a getter to compute. That is
 /// what a table of lazily loaded modules is. Any other property is one a
 /// layout cannot make an accessor of.
-fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+pub(super) fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let [target, _, descriptor] = r.args() else {
         return Err("`Object.defineProperty` takes an object, a key and a descriptor".into());
     };

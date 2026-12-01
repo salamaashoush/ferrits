@@ -27,19 +27,76 @@ members! {
         // An object here has no prototype to read.
         fn getPrototypeOf(Str) -> Str =
             Lower::Refused("an object here has no prototype to read");
-    
-        // The seven that reach a property or a shape by a name known only at
-        // run time, which is the dynamic tier. `ROADMAP.md` lists that under
-        // what is not implemented and `src/api/proxy.rs` says the same of
-        // `Proxy`, which is the other half of the same mechanism.
-        fn apply(_, _, _) -> _ = Lower::Todo;
-        fn construct(_, _) -> _ = Lower::Todo;
-        fn defineProperty(_, Str, _) -> Bool = Lower::Todo;
-        fn getOwnPropertyDescriptor(_, Str) -> _ = Lower::Todo;
-        fn isExtensible(_) -> Bool = Lower::Todo;
-        fn preventExtensions(_) -> Bool = Lower::Todo;
-        fn setPrototypeOf(_, _) -> Bool = Lower::Todo;
+
+        fn apply(_, _, _) -> _ from apply_ty = Lower::Custom(crate::build::lower::reflect::statik);
+        opt2 construct(_, _, _) -> _ from construct_ty = Lower::Custom(crate::build::lower::reflect::statik);
+        fn defineProperty(_, _, _) -> Bool from define_property_ty =
+            Lower::Custom(crate::build::lower::reflect::statik);
+        fn getOwnPropertyDescriptor(_, Str) -> _ from get_own_property_descriptor_ty =
+            Lower::Custom(crate::build::lower::reflect::statik);
+        fn isExtensible(_) -> Bool = Lower::Refused(super::object::SEAL);
+        fn preventExtensions(_) -> Bool = Lower::Refused(super::object::SEAL);
+        fn setPrototypeOf(_, _) -> Bool from set_prototype_ty =
+            Lower::Custom(crate::build::lower::reflect::statik);
 }
+}
+
+fn apply_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args().to_vec();
+    let Some(target) = args.first() else {
+        return Err("`Reflect.apply` needs a target function, a `this` value, and an argument list".into());
+    };
+    let Ty::Fn(f) = target.inner() else {
+        return Err(format!("`Reflect.apply` needs a function, got `{}`", r.show(target)));
+    };
+    if let (Some(this), Some(given)) = (&f.this_param, args.get(1))
+        && !matches!(given.inner(), Ty::Undef | Ty::Null | Ty::Void)
+        && !r.compatible(given, this)
+    {
+        return Err(format!(
+            "`Reflect.apply` hands this function a `{}` as `this`, and it reads a `{}`",
+            r.show(given),
+            r.show(this)
+        ));
+    }
+    Ok(f.ret.clone())
+}
+
+fn construct_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args().to_vec();
+    let Some(target) = args.first() else {
+        return Err("`Reflect.construct` needs a constructor and an argument list".into());
+    };
+    if args.len() > 2 {
+        return Err("`Reflect.construct` with a separate `newTarget` prototype is not built".into());
+    }
+    let Ty::Fn(f) = target.inner() else {
+        return Err(format!("`Reflect.construct` needs a constructor, got `{}`", r.show(target)));
+    };
+    if !f.construct {
+        return Err(format!("`Reflect.construct` target `{}` is not a constructor", r.show(target)));
+    }
+    if f.abstract_construct {
+        return Err("`Reflect.construct` cannot instantiate an abstract class".into());
+    }
+    if let Ty::Class(class) = f.ret.inner() {
+        r.constructed(class);
+    }
+    Ok(f.ret.clone())
+}
+
+fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    super::object::define_property_ty(r)?;
+    Ok(Ty::Bool)
+}
+
+fn set_prototype_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    super::object::set_prototype_ty(r)?;
+    Ok(Ty::Bool)
+}
+
+fn get_own_property_descriptor_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    super::object::get_own_property_descriptor_ty(r)
 }
 
 /// The property `Reflect.get` was asked for, or the message saying why the
