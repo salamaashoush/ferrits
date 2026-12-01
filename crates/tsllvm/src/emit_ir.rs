@@ -1450,6 +1450,7 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                     self.b.position_at_end(entry_bb);
                     let arr = self.b.alloca(self.ts_array_ty);
                     let data = self.b.alloca(self.ctx.array_ty(lt, items.len().max(1) as u64));
+                    self.b.position_at_end(cur_bb);
                     let fields = [
                         self.ctx.const_i32(0),
                         self.ctx.const_i32(0x41), // TS_OBJ_ARRAY
@@ -1464,7 +1465,6 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                         let fp = self.b.struct_gep(self.ts_array_ty, arr, i as u32);
                         self.b.store(fv, fp);
                     }
-                    self.b.position_at_end(cur_bb);
                     (arr, data)
                 } else {
                     let (new_fn, new_ty, _, _) = self.get_rt("ts_array_new");
@@ -1503,7 +1503,11 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                     let raw = self.b.alloca(blk_ty);
                     self.b.store(self.ctx.const_null(hdr_ty), raw);
                     self.b.position_at_end(cur_bb);
-                    self.b.struct_gep(blk_ty, raw, 1)
+                    let p = self.b.struct_gep(blk_ty, raw, 1);
+                    if fields.len() < self.in_.analysis.shapes[*shape as usize].fields.len() {
+                        self.b.store(self.ctx.const_null(st_ty), p);
+                    }
+                    p
                 } else {
                     let size = self.layout_size(&owner);
                     let (alloc_fn, alloc_ty, _, _) = self.get_rt("ts_alloc");
@@ -1530,7 +1534,9 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                     let raw = self.b.alloca(blk_ty);
                     self.b.store(self.ctx.const_null(hdr_ty), raw);
                     self.b.position_at_end(cur_bb);
-                    self.b.struct_gep(blk_ty, raw, 1)
+                    let p = self.b.struct_gep(blk_ty, raw, 1);
+                    self.b.store(self.ctx.const_null(st_ty), p);
+                    p
                 } else {
                     let size = self.layout_size(&owner);
                     let (alloc_fn, alloc_ty, _, _) = self.get_rt("ts_alloc");
