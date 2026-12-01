@@ -14274,8 +14274,6 @@ impl<'a> Infer<'a> {
             "CustomEvent" => return Some(Ty::CustomEvent),
             "EventTarget" => return Some(Ty::EventTarget),
             "WebSocketServer" => return Some(Ty::WsServer),
-            "ServerSentEvents" => return Some(Ty::ServerSentEvents),
-            "EventSource" => return Some(Ty::EventSource),
             "StringDecoder" => return Some(Ty::StringDecoder),
             "AsyncResource" => return Some(Ty::AsyncResource),
             "AsyncLocalStorage" => {

@@ -3352,6 +3352,25 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
                 }
             }
         }
+        // `process.getBuiltinModule("node:module")` (including through an alias
+        // like `proc.getBuiltinModule("...")`): if the specifier names a
+        // builtin backed by a `lib/node/` source or overlay, pull it into
+        // `deps` so its exports exist even without a top-level `import`.
+        if let Expression::StaticMemberExpression(m) = it.callee.without_parentheses()
+            && m.property.name == "getBuiltinModule"
+            && let Some(Argument::StringLiteral(s)) = it.arguments.first()
+        {
+            let spec = s.value.as_str();
+            if crate::api::libs::node_source(spec).is_some()
+                || crate::api::normalise_specifier(spec)
+                    .and_then(crate::api::libs::node_overlay)
+                    .is_some()
+            {
+                self.values.insert(spec.to_string());
+                self.eager.insert(spec.to_string());
+                self.out.push((spec.to_string(), s.span));
+            }
+        }
         walk::walk_call_expression(self, it);
     }
 }

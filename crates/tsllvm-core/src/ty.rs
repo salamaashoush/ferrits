@@ -736,15 +736,6 @@ pub enum Ty {
     /// both because what may be asked of them does not differ: the direction
     /// decides which frames are masked and nothing above the wire can see it.
     WebSocket,
-    /// The server half of server-sent events: a `ReadableStream<Uint8Array>`
-    /// with the `text/event-stream` framing written into it. `runtime/sse.c`
-    /// carries the one rule a program writing that framing by hand gets
-    /// wrong, which is what a newline inside a `data` value means.
-    ServerSentEvents,
-    /// The client half. Its event set is open, a server naming one at run
-    /// time, so `src/api/event.rs` resolves a closed set of three and the name
-    /// travels as an argument rather than as a listener to look up.
-    EventSource,
     /// What a listener registered with `addEventListener` is handed: the
     /// event, carrying the name it fired under and nothing else.
     ///
@@ -2008,8 +1999,6 @@ impl Ty {
             | Ty::Blob
             | Ty::File
             | Ty::WebSocket
-            | Ty::ServerSentEvents
-            | Ty::EventSource
             | Ty::Event
             | Ty::MessageEvent
             | Ty::CloseEvent
@@ -2274,8 +2263,6 @@ impl std::fmt::Display for Ty {
             Ty::ErrorEvent => f.write_str("ErrorEvent"),
             Ty::CustomEvent => f.write_str("CustomEvent"),
             Ty::EventTarget => f.write_str("EventTarget"),
-            Ty::ServerSentEvents => f.write_str("ServerSentEvents"),
-            Ty::EventSource => f.write_str("EventSource"),
             Ty::JsValue => f.write_str("JsValue"),
             Ty::GpuValue => f.write_str("GPUValue"),
             Ty::SkiaValue => f.write_str("SkiaValue"),
@@ -2727,8 +2714,6 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::AsyncResource, Some("AsyncResource.prototype"), ("ts_async_resource_dup", "ts_async_resource_drop"), "@ts_elem_alsframe"),
     b(Ty::WebSocket, Some("WebSocket.prototype"), ("ts_ws_dup", "ts_ws_drop"), "@ts_elem_ws"),
     b(Ty::WsServer, Some("WebSocketServer.prototype"), ("ts_ws_server_dup", "ts_ws_server_drop"), "@ts_elem_wssrv"),
-    b(Ty::ServerSentEvents, Some("ServerSentEvents.prototype"), ("ts_sse_dup", "ts_sse_drop"), "@ts_elem_sse"),
-    b(Ty::EventSource, Some("EventSource.prototype"), ("ts_eventsource_dup", "ts_eventsource_drop"), "@ts_elem_eventsource"),
     b(Ty::Event, Some("Event.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::MessageEvent, Some("MessageEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),
     b(Ty::CloseEvent, Some("CloseEvent.prototype"), ("ts_event_dup", "ts_event_drop"), "@ts_elem_event"),

@@ -553,7 +553,6 @@ pub fn component_of(name: &str) -> crate::runtime::units::Component {
                     self::net::MEMBERS,
                     self::pg::MEMBERS,
                     self::quic::MEMBERS,
-                    self::sse::MEMBERS,
                     self::url::MEMBERS,
                     self::ws::MEMBERS,
                     self::zlib::MEMBERS,
@@ -622,7 +621,6 @@ pub fn component_of(name: &str) -> crate::runtime::units::Component {
             "ts_elem_zlib",
             "ts_elem_ws",
             "ts_elem_wssrv",
-            "ts_elem_eventsource",
             "ts_elem_http",
             "ts_elem_js",
             "ts_elem_pg",
@@ -636,7 +634,6 @@ pub fn component_of(name: &str) -> crate::runtime::units::Component {
             "ts_elem_http2_session",
             "ts_elem_watch",
             "ts_elem_formdata",
-            "ts_elem_sse",
             "ts_elem_url",
             "ts_elem_params",
         ] {
@@ -721,7 +718,6 @@ pub fn component_of(name: &str) -> crate::runtime::units::Component {
         || name.starts_with("ts_dns_")
         || name.starts_with("ts_dgram_")
         || name.starts_with("ts_ws_")
-        || name.starts_with("ts_sse_")
         || name.starts_with("ts_zlib_")
         || name.starts_with("ts_pg_")
         || name.starts_with("ts_quic_")

@@ -3071,8 +3071,6 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::MessageEvent
         | Ty::CloseEvent
         | Ty::ErrorEvent
-        | Ty::ServerSentEvents
-        | Ty::EventSource
         | Ty::JsValue
         | Ty::GpuValue
         | Ty::SkiaValue

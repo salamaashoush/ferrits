@@ -402,10 +402,6 @@ records! {
         stdout: (Opt<(Null<Buffer>)>), stderr: (Opt<(Null<Buffer>)>)
     }
 
-    // `module.enableCompileCache()`: the status, and a message where the
-    // cache is not on, and the directory where it is, which here is never.
-    CompileCache { status: Num, message: (Opt<Str>), directory: (Opt<Str>) }
-
     // `os.userInfo()`. `shell` is `string | null` because that is what node
     // answers on a platform without one, and `@types/node` says so; on the
     // platforms this compiles for it is always a string.

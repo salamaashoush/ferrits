@@ -33,16 +33,6 @@ members! {
         // manifest is, which means resolving the specifier.
         fn findPackageJSON(Str, Str) -> Str = Lower::Refused(RESOLVES);
 
-        // A cache of compiled JavaScript, which a compiled program has no use
-        // for: what it would cache is already in the binary. A program asks
-        // for one all the same, before it does anything else, so the answer
-        // is the one node gives where the cache is switched off: the status
-        // that says so, no directory, and nothing written.
-        opt0 enableCompileCache(Str) -> _ from compile_cache_ty =
-            Lower::Rt("ts_module_enable_compile_cache", &[Ops]);
-        fn flushCompileCache() -> Void = Lower::Rt("ts_module_flush_compile_cache", &[]);
-        fn getCompileCacheDir() -> (Opt<Str>) = Lower::Rt("ts_module_compile_cache_dir", &[]);
-
         // Types are erased by the type checker here rather than by a
         // transform, and there is no JavaScript text on the other side of it
         // to hand back.
@@ -64,8 +54,4 @@ members! {
         prop ALREADY_ENABLED() -> Num = Lower::Const(I(2));
         prop DISABLED() -> Num = Lower::Const(I(3));
     }
-}
-
-fn compile_cache_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    record::ty(r, "CompileCache")
 }

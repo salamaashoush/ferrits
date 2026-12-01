@@ -786,8 +786,6 @@ macro_rules! t {
     ($r:expr, AsyncResource) => { Ty::AsyncResource };
     ($r:expr, WebSocket) => { Ty::WebSocket };
     ($r:expr, WsServer) => { Ty::WsServer };
-    ($r:expr, ServerSentEvents) => { Ty::ServerSentEvents };
-    ($r:expr, EventSource) => { Ty::EventSource };
     ($r:expr, JsValue) => { Ty::JsValue };
     ($r:expr, GPUValue) => { Ty::GpuValue };
     ($r:expr, SkiaValue) => { Ty::SkiaValue };

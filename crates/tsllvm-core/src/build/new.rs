@@ -1073,30 +1073,6 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, Ty::WebSocket, Repr::F64));
         }
-        if cname == "ServerSentEvents" {
-            let rv = self.rt_call("ts_sse_new", vec![], Ty::ServerSentEvents, Repr::F64);
-            return Ok((rv, Ty::ServerSentEvents, Repr::F64));
-        }
-        // `new EventSource(url)`. The connect is started here and the source
-        // comes back at once in its connecting state, which is what makes
-        // `open` an event rather than a promise: `new WebSocket` is the same
-        // shape and a program registers its listeners on the line after.
-        if cname == "EventSource" {
-            let url = match n.arguments.first().and_then(|a| a.as_expression()) {
-                Some(e) => {
-                    let (rv, ty, repr) = self.expr(e)?;
-                    self.materialise(rv, ty, repr)
-                }
-                None => return err(self.file, n.span, "`new EventSource` needs a URL"),
-            };
-            let rv = self.rt_call(
-                "ts_eventsource_new",
-                vec![url],
-                Ty::EventSource,
-                Repr::F64,
-            );
-            return Ok((rv, Ty::EventSource, Repr::F64));
-        }
         // `new WebSocketServer({ port })`. The bind is a turn later, which is
         // what makes `wss.on("listening", ...)` on the next line work: node's
         // own `listen` is asynchronous and `ws` relies on it, and a numeric

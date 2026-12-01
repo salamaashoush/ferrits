@@ -231,22 +231,6 @@ events! {
         error(Error) = "ts_ws_server_on_error";
     }
 
-    // An `EventSource`, whose set is three and is closed here while the
-    // format's is open: a server chooses an `event:` name while it is running,
-    // and a name nothing can see at compile time has no listener signature to
-    // resolve. So every event arrives at `message` carrying the name the
-    // server gave it, which is what a program reads out of `ev.type` anyway.
-    //
-    // Three arguments, which is the widest event there is: the data, that
-    // name, and the id the event carried. The standard's `MessageEvent` holds
-    // the three together, and a record parameter would have to be interned per
-    // program; `tsi_emit` grew a three-argument shape for this.
-    args "EventSource.prototype" {
-        open() = "ts_eventsource_on_open";
-        message(Str, Str, Str) = "ts_eventsource_on_message";
-        error(Error) = "ts_eventsource_on_error";
-    }
-
     // `dgram.Socket`. `message` is the one event here handed two arguments,
     // which is why `tsi_emit` takes a count rather than a flag.
     args "dgram.Socket.prototype" {

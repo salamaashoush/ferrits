@@ -80,6 +80,7 @@ pub static NODE_OVERLAYS: &[(&str, &str)] = &[
     ("util", "lib/node/util.ts"),
     ("os", "lib/node/os.ts"),
     ("dns/promises", "lib/node/dns/promises.ts"),
+    ("module", "lib/node/module.ts"),
     ("perf_hooks", "lib/node/perf_hooks.ts"),
 ];
 
@@ -115,6 +116,8 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("Temporal", "lib/global/temporal/index.ts"),
     ("DisposableStack", "lib/global/disposable.ts"),
     ("AsyncDisposableStack", "lib/global/disposable.ts"),
+    ("ServerSentEvents", "lib/global/sse.ts"),
+    ("EventSource", "lib/global/eventsource.ts"),
     // WebCodecs, which a page has on the global object and node does not.
     // `tsllvm:webcodecs` is the same classes under a specifier.
     ("AudioData", "lib/global/webcodecs/index.ts"),
