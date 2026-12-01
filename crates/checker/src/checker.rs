@@ -691,7 +691,11 @@ impl<'a> Checker<'a> {
         if origin.is_none() && includes.intersects(TypeFlags::UNION) {
             let mut named = Vec::new();
             self.add_named_unions(&mut named, types);
-            let reduced: Vec<TypeId> = set.iter().copied().filter(|t| !named.iter().any(|u| self.ty(*u).types().contains(t))).collect();
+            let reduced: Vec<TypeId> = set
+                .iter()
+                .copied()
+                .filter(|t| !named.iter().any(|u| self.sorted_types_contains(self.ty(*u).types(), *t)))
+                .collect();
             if alias.is_none() && named.len() == 1 && reduced.is_empty() {
                 return named[0];
             }
@@ -817,8 +821,17 @@ impl<'a> Checker<'a> {
         (out, includes)
     }
 
+    pub(crate) fn sorted_types_contains(&self, types: &[TypeId], target: TypeId) -> bool {
+        if types.len() <= 12 {
+            types.contains(&target)
+        } else {
+            types.binary_search_by(|x| self.compare_types(*x, target)).is_ok()
+        }
+    }
+
     fn remove_redundant_literal_types(&self, types: &mut Vec<TypeId>, includes: TypeFlags, reduce_void_undefined: bool) {
-        let all = types.clone();
+        let has_fresh = types.iter().any(|&t| self.is_fresh_literal(t));
+        let all = if has_fresh { Some(types.clone()) } else { None };
         types.retain(|&t| {
             let flags = self.flags(t);
             let remove = (flags.intersects(TypeFlags::STRING_LITERAL | TypeFlags::TEMPLATE_LITERAL | TypeFlags::STRING_MAPPING)
@@ -827,20 +840,44 @@ impl<'a> Checker<'a> {
                 || (flags.intersects(TypeFlags::BIG_INT_LITERAL) && includes.intersects(TypeFlags::BIG_INT))
                 || (flags.intersects(TypeFlags::UNIQUE_ES_SYMBOL) && includes.intersects(TypeFlags::ES_SYMBOL))
                 || (reduce_void_undefined && flags.intersects(TypeFlags::UNDEFINED) && includes.intersects(TypeFlags::VOID))
-                || (self.is_fresh_literal(t) && all.contains(&self.get_regular_type(t)));
+                || (has_fresh
+                    && self.is_fresh_literal(t)
+                    && all.as_deref().is_some_and(|a| self.sorted_types_contains(a, self.get_regular_type(t))));
             !remove
         });
     }
 
     /// `removeSubtypes`: every constituent a strict subtype of another goes.
     fn remove_subtypes(&mut self, types: Vec<TypeId>) -> Vec<TypeId> {
+        // Fast path: after `remove_redundant_literal_types`, if every member is
+        // a distinct non-enum unit/primitive literal (and no base primitive or
+        // object/instantiable type is present), no member can be a strict
+        // subtype of another.
         let mut kept = types;
+        let has_non_unit_or_enum = kept.iter().any(|&t| {
+            let f = self.flags(t);
+            !f.intersects(TypeFlags::UNIT) || f.intersects(TypeFlags::ENUM_LITERAL)
+        });
+        if !has_non_unit_or_enum {
+            return kept;
+        }
         let mut i = kept.len();
         while i > 0 {
             i -= 1;
             let source = kept[i];
+            let sf = self.flags(source);
+            let source_plain_unit = sf.intersects(TypeFlags::UNIT) && !sf.intersects(TypeFlags::ENUM_LITERAL);
             let removable = kept.iter().any(|&target| {
-                target != source && self.is_type_strict_subtype_of(source, target)
+                if target == source {
+                    return false;
+                }
+                if source_plain_unit {
+                    let tf = self.flags(target);
+                    if tf.intersects(TypeFlags::UNIT) && !tf.intersects(TypeFlags::ENUM_LITERAL) {
+                        return false;
+                    }
+                }
+                self.is_type_strict_subtype_of(source, target)
             });
             if removable {
                 kept.remove(i);

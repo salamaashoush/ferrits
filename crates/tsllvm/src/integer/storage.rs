@@ -192,11 +192,38 @@ pub fn returns(bodies: &[Body]) -> Returns {
     if candidates.is_empty() {
         return returns;
     }
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let max_threads = cores.clamp(1, 16);
+    let uninits: Vec<Vec<LocalId>> = if candidates.len() >= 128 && max_threads > 1 {
+        let threads = (candidates.len() / 64).min(max_threads).max(1);
+        let chunk_len = candidates.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = candidates
+                .chunks(chunk_len)
+                .map(|slice| {
+                    s.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|&bi| uninitialised_reads(&bodies[bi]).into_iter().collect())
+                            .collect::<Vec<Vec<LocalId>>>()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(candidates.len());
+            for h in handles {
+                merged.extend(h.join().expect("integer uninit worker panicked"));
+            }
+            merged
+        })
+    } else {
+        candidates
+            .iter()
+            .map(|&bi| uninitialised_reads(&bodies[bi]).into_iter().collect())
+            .collect()
+    };
     let mut callers: HashMap<&str, Vec<usize>> = HashMap::default();
-    let mut uninits: Vec<Vec<LocalId>> = Vec::with_capacity(candidates.len());
     for (ci, &bi) in candidates.iter().enumerate() {
         let body = &bodies[bi];
-        uninits.push(uninitialised_reads(body).into_iter().collect());
         for block in &body.blocks {
             for stmt in &block.stmts {
                 if let StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. })
@@ -216,13 +243,10 @@ pub fn returns(bodies: &[Body]) -> Returns {
             }
         }
     }
-    let mut in_queue = vec![true; candidates.len()];
-    let mut work: std::collections::VecDeque<usize> = (0..candidates.len()).collect();
-    let no_field = |_: &FieldOwner, _: u32| None;
-    while let Some(ci) = work.pop_front() {
-        in_queue[ci] = false;
+    let eval_one = |ci: usize, returns: &Returns| -> Width {
         let body = &bodies[candidates[ci]];
-        let widths = bounds_params_with_uninit(body, &returns, &no_field, &[], false, &uninits[ci]);
+        let no_field = |_: &FieldOwner, _: u32| None;
+        let widths = bounds_params_with_uninit(body, returns, &no_field, &[], false, &uninits[ci]);
         let mut result: Option<Width> = None;
         for block in &body.blocks {
             if let Term::Return(value) = &block.term {
@@ -230,19 +254,54 @@ pub fn returns(bodies: &[Body]) -> Returns {
                 result = Some(result.map_or(width, |old| old.join(width)));
             }
         }
-        let next = result.unwrap_or(FULL);
-        let prev = returns.get(&body.name).copied().unwrap_or(FULL);
-        if next != prev {
-            returns.insert(body.name.clone(), next);
-            if let Some(cs) = callers.get(body.name.as_str()) {
-                for &caller in cs {
-                    if !in_queue[caller] {
-                        in_queue[caller] = true;
-                        work.push_back(caller);
+        result.unwrap_or(FULL)
+    };
+    let mut in_queue = vec![false; candidates.len()];
+    let mut frontier: Vec<usize> = (0..candidates.len()).collect();
+    while !frontier.is_empty() {
+        let computed: Vec<(usize, Width)> = if frontier.len() >= 32 && max_threads > 1 {
+            let threads = (frontier.len() / 16).min(max_threads).max(1);
+            let chunk_len = frontier.len().div_ceil(threads);
+            let returns_ref = &returns;
+            let eval_ref = &eval_one;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = frontier
+                    .chunks(chunk_len)
+                    .map(|slice| {
+                        s.spawn(move || {
+                            slice.iter().map(|&ci| (ci, eval_ref(ci, returns_ref))).collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let mut merged = Vec::with_capacity(frontier.len());
+                for h in handles {
+                    merged.extend(h.join().expect("integer returns worker panicked"));
+                }
+                merged
+            })
+        } else {
+            frontier.iter().map(|&ci| (ci, eval_one(ci, &returns))).collect()
+        };
+        let mut next_frontier = Vec::new();
+        for (ci, next) in computed {
+            let name = &bodies[candidates[ci]].name;
+            let prev = returns.get(name).copied().unwrap_or(FULL);
+            if next != prev {
+                returns.insert(name.clone(), next);
+                if let Some(cs) = callers.get(name.as_str()) {
+                    for &caller in cs {
+                        if !in_queue[caller] {
+                            in_queue[caller] = true;
+                            next_frontier.push(caller);
+                        }
                     }
                 }
             }
         }
+        for &ci in &next_frontier {
+            in_queue[ci] = false;
+        }
+        frontier = next_frontier;
     }
     returns
 }

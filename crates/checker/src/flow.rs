@@ -3304,9 +3304,34 @@ impl<'a> Checker<'a> {
         }
         let targets = self.ty(target).types();
         if self.flags(source).intersects(TypeFlags::UNION) {
-            return self.ty(source).types().iter().all(|t| targets.contains(t));
+            let sources = self.ty(source).types();
+            if sources.len() > targets.len() {
+                return false;
+            }
+            if targets.len() <= 12 {
+                return sources.iter().all(|t| targets.contains(t));
+            }
+            if sources.len().saturating_mul(8) < targets.len() {
+                return sources.iter().all(|&s| self.sorted_types_contains(targets, s));
+            }
+            // Both unions are sorted by `compare_types`: O(N + M) two-pointer merge.
+            let mut j = 0usize;
+            for &s in sources {
+                while j < targets.len() {
+                    match self.compare_types(targets[j], s) {
+                        std::cmp::Ordering::Less => j += 1,
+                        std::cmp::Ordering::Equal => break,
+                        std::cmp::Ordering::Greater => return false,
+                    }
+                }
+                if j >= targets.len() {
+                    return false;
+                }
+                j += 1;
+            }
+            return true;
         }
-        targets.contains(&source)
+        self.sorted_types_contains(targets, source)
     }
 
     pub(crate) fn are_types_comparable(&mut self, a: TypeId, b: TypeId) -> bool {
@@ -3323,7 +3348,7 @@ impl<'a> Checker<'a> {
     }
 
     fn union_contains_type(&self, union: TypeId, t: TypeId) -> bool {
-        self.ty(union).types().contains(&t)
+        self.sorted_types_contains(self.ty(union).types(), t)
     }
 
     fn remove_type(&mut self, t: TypeId, target: TypeId) -> TypeId {

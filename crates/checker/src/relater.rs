@@ -1139,9 +1139,8 @@ impl Checker<'_> {
     }
 
     fn type_related_to_some_type(&mut self, r: &mut Relater, source: TypeId, target: TypeId, is: u8) -> Ternary {
-        let types = self.ty(target).types().to_vec();
         if self.flags(target).intersects(TypeFlags::UNION) {
-            if types.contains(&source) {
+            if self.sorted_types_contains(self.ty(target).types(), source) {
                 return TRUE;
             }
             let sf = self.flags(source);
@@ -1161,7 +1160,14 @@ impl Checker<'_> {
                 } else {
                     None
                 };
-                return if primitive.is_some_and(|p| types.contains(&p)) || types.contains(&alternate) { TRUE } else { FALSE };
+                let targets = self.ty(target).types();
+                return if primitive.is_some_and(|p| self.sorted_types_contains(targets, p))
+                    || self.sorted_types_contains(targets, alternate)
+                {
+                    TRUE
+                } else {
+                    FALSE
+                };
             }
             if let Some(m) = self.get_matching_union_constituent_for_type(target, source) {
                 let related = self.is_related_to_ex(r, source, m, RF_TARGET, is);
@@ -1170,6 +1176,7 @@ impl Checker<'_> {
                 }
             }
         }
+        let types = self.ty(target).types().to_vec();
         for t in types {
             let related = self.is_related_to_ex(r, source, t, RF_TARGET, is);
             if related != FALSE {
