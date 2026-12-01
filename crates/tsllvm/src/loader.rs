@@ -486,6 +486,32 @@ const NODE_BUILTINS: &[&str] = &[
 /// value it held at that line.
 fn name_default_exports<'a>(program: &mut Program<'a>, alloc: &'a Allocator) {
     use oxc_ast::builder::AstBuilder;
+    let ast = AstBuilder::new(alloc);
+    // An anonymous `export default function () {}` or `export default class {}`
+    // is named `"default"` in ES2015, which is a reserved keyword so it cannot
+    // collide with any declared name in the file and matches `fn.name`.
+    for stmt in program.body.iter_mut() {
+        let Statement::ExportDefaultDeclaration(d) = stmt else { continue };
+        match &mut d.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_none() => {
+                let name = Ident::from_str_in("default", &ast);
+                if let BindingPattern::BindingIdentifier(id) =
+                    BindingPattern::new_binding_identifier(f.span, name, &ast)
+                {
+                    f.id = Some(id.unbox());
+                }
+            }
+            ExportDefaultDeclarationKind::ClassDeclaration(c) if c.id.is_none() => {
+                let name = Ident::from_str_in("default", &ast);
+                if let BindingPattern::BindingIdentifier(id) =
+                    BindingPattern::new_binding_identifier(c.span, name, &ast)
+                {
+                    c.id = Some(id.unbox());
+                }
+            }
+            _ => {}
+        }
+    }
     // A class or a function declared here is a name already, and a copy of it
     // under another would be a variable holding a constructor rather than the
     // class: `instanceof`, `new` over a generic one and its statics all read
@@ -513,7 +539,6 @@ fn name_default_exports<'a>(program: &mut Program<'a>, alloc: &'a Allocator) {
     if !has_expr {
         return;
     }
-    let ast = AstBuilder::new(alloc);
     let mut out = oxc_allocator::Vec::with_capacity_in(program.body.len() + 1, &ast);
     let mut n = 0usize;
     for stmt in program.body.drain(..) {

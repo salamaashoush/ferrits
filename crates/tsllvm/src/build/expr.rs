@@ -987,6 +987,22 @@ impl<'a> Builder<'a> {
                 }
             };
         }
+        // An empty `never[]` widened to `unknown` has no elements to copy;
+        // hand over an empty `unknown[]` so element ops match `unknown`.
+        if let Ty::Array(elem) = ty.inner()
+            && !ty.is_opt()
+            && matches!(want, Ty::Unknown | Ty::Any)
+            && **elem == Ty::Never
+        {
+            let _ = self.materialise(rv, ty.clone(), repr);
+            let empty = RValue::Array {
+                elem: Ty::Unknown,
+                elem_repr: Repr::F64,
+                items: Vec::new(),
+                on_stack: false,
+            };
+            return self.convert(empty, Ty::Array(Arc::new(Ty::Unknown)), Repr::F64, want, wr);
+        }
         // An array of a sum into an `unknown` is an array of unknowns too:
         // its slots hold the sum's own tags, which no word the container
         // carries can say, so each element is widened into a new array.

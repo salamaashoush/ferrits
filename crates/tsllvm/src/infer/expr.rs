@@ -2437,6 +2437,14 @@ impl<'a> Infer<'a> {
                     // holds, so what does is what is put into it later.
                     None => match self.settled_container(a.node_id(), Empty::Array) {
                         Some(t) => t,
+                        // `[] as any`, `[] as unknown`, or `const u: unknown = []`:
+                        // an empty array going directly into an erased slot is born
+                        // as `unknown[]` so its element ops carry `unknown`.
+                        None if a.elements.is_empty()
+                            && hint.is_some_and(|h| matches!(h.inner(), Ty::Any | Ty::Unknown)) =>
+                        {
+                            Ty::Array(Arc::new(Ty::Unknown))
+                        }
                         // `shims ?? []`, where `tsc` reads the literal as a
                         // `never[]`: a list that holds nothing, which beside
                         // another iterable adds nothing to walk.
