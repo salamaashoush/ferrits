@@ -501,6 +501,8 @@ pub fn program_objects_llvm(
             objects[i] = staging;
         }
     } else if !pending.is_empty() {
+        // Launch the largest shards first so straggler CGUs begin compiling immediately.
+        pending.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.len()));
         let results: Vec<(usize, PathBuf, Result<llvm_backend::CompileStats, String>)> =
             std::thread::scope(|s| {
                 let handles: Vec<_> = pending
@@ -598,7 +600,9 @@ pub fn shard_count_llvm(ir: &str) -> usize {
         return 1;
     }
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let max_shards = if ir.len() >= 24 * 1024 * 1024 {
+    let max_shards = if ir.len() >= 32 * 1024 * 1024 {
+        32
+    } else if ir.len() >= 8 * 1024 * 1024 {
         24
     } else if ir.len() >= 2 * 1024 * 1024 {
         16

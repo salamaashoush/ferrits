@@ -4164,3 +4164,86 @@ pub fn taken_as_values(bodies: &[Body]) -> HashSet<String> {
     }
     out.into_iter().collect()
 }
+
+/// Runs `f` over every body in parallel using deterministic LPT load balancing.
+///
+/// Bodies are weighted by statement and block count so giant functions do not
+/// stall a single worker thread, while preserving exact body ordering.
+pub fn par_for_each_lpt<F>(bodies: &mut Vec<Body>, max_threads: usize, f: F)
+where
+    F: Fn(&mut Body) + Sync,
+{
+    let _ = par_map_lpt(bodies, max_threads, |b| {
+        f(b);
+    });
+}
+
+/// Runs `f` over every body in `bodies` in parallel with deterministic LPT load
+/// balancing and returns the per-body outputs in exact original index order.
+pub fn par_map_lpt<R, F>(bodies: &mut Vec<Body>, max_threads: usize, f: F) -> Vec<R>
+where
+    R: Send,
+    F: Fn(&mut Body) -> R + Sync,
+{
+    let n = bodies.len();
+    let threads = if n >= 64 && max_threads > 1 {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        (n / 32).min(cores).clamp(1, max_threads)
+    } else {
+        1
+    };
+    if threads <= 1 {
+        return bodies.iter_mut().map(f).collect();
+    }
+
+    let mut order: Vec<(usize, usize)> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let w: usize = b.blocks.iter().map(|blk| blk.stmts.len() + 2).sum();
+            (i, w.max(1))
+        })
+        .collect();
+    order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut slots: Vec<Option<Body>> = bodies.drain(..).map(Some).collect();
+    let mut bins: Vec<Vec<(usize, Body)>> =
+        std::iter::repeat_with(Vec::new).take(threads).collect();
+    let mut loads = vec![0usize; threads];
+    for (idx, weight) in order {
+        let best = loads
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &l)| l)
+            .map_or(0, |(c, _)| c);
+        bins[best].push((idx, slots[idx].take().expect("unique index")));
+        loads[best] += weight;
+    }
+
+    let f_ref = &f;
+    let mut outs: Vec<Option<R>> = std::iter::repeat_with(|| None).take(n).collect();
+    let worker_results: Vec<Vec<(usize, Body, R)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = bins
+            .into_iter()
+            .map(|bin| {
+                s.spawn(move || {
+                    bin.into_iter()
+                        .map(|(idx, mut body)| {
+                            let r = f_ref(&mut body);
+                            (idx, body, r)
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("LPT MIR worker panicked")).collect()
+    });
+    for group in worker_results {
+        for (idx, body, r) in group {
+            slots[idx] = Some(body);
+            outs[idx] = Some(r);
+        }
+    }
+    bodies.extend(slots.into_iter().map(|b| b.expect("every body restored")));
+    outs.into_iter().map(|r| r.expect("every result produced")).collect()
+}

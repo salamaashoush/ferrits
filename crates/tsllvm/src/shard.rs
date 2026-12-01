@@ -38,6 +38,14 @@ struct Item<'a> {
 /// keyed and cached in its own right: an edit that lands in one of them leaves
 /// the others alone.
 pub fn split(module: &str, n: usize) -> Vec<String> {
+    split_opts(module, n, true)
+}
+
+/// Like [`split`], controlling cross-shard `available_externally` imports.
+///
+/// Pre-link vectorization (`-O2`/`-O3`) passes `import_bodies = true`; `-O1`
+/// and `-O0` builds pass `false` to avoid duplicating callee bodies across shards.
+pub fn split_opts(module: &str, n: usize, import_bodies: bool) -> Vec<String> {
     // A blockaddress needs its block definition in the same LLVM module.
     if n <= 1 || module.contains("blockaddress") {
         return vec![module.to_string()];
@@ -49,35 +57,65 @@ pub fn split(module: &str, n: usize) -> Vec<String> {
         return vec![module.to_string()];
     }
 
-    // By the name rather than by size, so a body stays where it was when
-    // something else in the module changes: a piece whose text is what it was
-    // is a piece the object cache already has. Heavyweight functions (>64 KB)
-    // are placed deterministically via LPT bin packing so giant functions do
-    // not collide in a single straggler shard during instruction selection.
-    let mut chunk_bytes = vec![0usize; n];
+    // Mega-functions (>= 768 KB) get dedicated solo shards (up to `n / 2`) so
+    // instruction selection and register allocation on a single huge function
+    // never share a shard with megabytes of other functions. Heavyweight
+    // functions (> 32 KB) are then placed via LPT into the remaining shards,
+    // and light items keep their FNV-hash home unless that shard is already
+    // above the non-solo target average size.
+    const SOLO_MIN_BYTES: usize = 768 * 1024;
+    let mut solo: Vec<usize> = Vec::new();
     let mut heavy: Vec<usize> = Vec::new();
-    for (idx, it) in items.iter_mut().enumerate() {
-        if it.func && it.text.len() > 64 * 1024 {
+    let mut light: Vec<usize> = Vec::new();
+    for (idx, it) in items.iter().enumerate() {
+        if it.func && it.text.len() >= SOLO_MIN_BYTES {
+            solo.push(idx);
+        } else if it.func && it.text.len() > 32 * 1024 {
             heavy.push(idx);
         } else {
-            let c = (fnv(it.name) as usize) % n;
-            it.chunk = c;
-            chunk_bytes[c] += it.text.len();
+            light.push(idx);
         }
     }
+    solo.sort_unstable_by(|&a, &b| {
+        items[b].text.len().cmp(&items[a].text.len()).then_with(|| items[a].name.cmp(items[b].name))
+    });
+    let max_solo = (n / 2).min(solo.len());
+    let shared_start = max_solo;
+    let shared_n = n - shared_start;
+    let mut chunk_bytes = vec![0usize; n];
+    for (c, &idx) in solo.iter().take(max_solo).enumerate() {
+        items[idx].chunk = c;
+        chunk_bytes[c] = items[idx].text.len();
+    }
+    // Any overflow mega-functions beyond `max_solo` join `heavy`.
+    heavy.extend(solo.into_iter().skip(max_solo));
+    let balance_light = max_solo > 0 || !heavy.is_empty();
     if !heavy.is_empty() {
         heavy.sort_unstable_by(|&a, &b| {
             items[b].text.len().cmp(&items[a].text.len()).then_with(|| items[a].name.cmp(items[b].name))
         });
         for idx in heavy {
-            let target = chunk_bytes
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &sz)| sz)
-                .map_or(0, |(c, _)| c);
+            let target = (shared_start..n)
+                .min_by_key(|&c| chunk_bytes[c])
+                .unwrap_or(shared_start);
             items[idx].chunk = target;
             chunk_bytes[target] += items[idx].text.len();
         }
+    }
+    let shared_total: usize = light.iter().map(|&i| items[i].text.len()).sum::<usize>()
+        + chunk_bytes[shared_start..].iter().sum::<usize>();
+    let avg_bytes = shared_total.div_ceil(shared_n.max(1));
+    for idx in light {
+        let pref = shared_start + ((fnv(items[idx].name) as usize) % shared_n.max(1));
+        let target = if !balance_light || chunk_bytes[pref] < avg_bytes {
+            pref
+        } else {
+            (shared_start..n)
+                .min_by_key(|&c| chunk_bytes[c])
+                .unwrap_or(pref)
+        };
+        items[idx].chunk = target;
+        chunk_bytes[target] += items[idx].text.len();
     }
     // An alias must name a definition in its own module, never a declaration.
     let homes: HashMap<_, _> = items.iter().map(|item| (item.name, item.chunk)).collect();
@@ -109,7 +147,11 @@ pub fn split(module: &str, n: usize) -> Vec<String> {
             .iter()
             .map(|item| item_refs(item.text, &indices))
             .collect();
-        let costs = items.iter().map(|item| import_cost(item, &attrs)).collect();
+        let costs = if import_bodies {
+            items.iter().map(|item| import_cost(item, &attrs)).collect()
+        } else {
+            std::iter::repeat_with(|| None).take(items.len()).collect()
+        };
         (references, costs)
     } else {
         let chunk_len = items.len().div_ceil(threads);
@@ -125,7 +167,7 @@ pub fn split(module: &str, n: usize) -> Vec<String> {
                         let mut cs = Vec::with_capacity(slice.len());
                         for item in slice {
                             refs.push(item_refs(item.text, indices_ref));
-                            cs.push(import_cost(item, attrs_ref));
+                            cs.push(if import_bodies { import_cost(item, attrs_ref) } else { None });
                         }
                         (refs, cs)
                     })

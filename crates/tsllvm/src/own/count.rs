@@ -87,16 +87,20 @@ impl Program {
     /// it). Parameters lent back via `self.answers` and method receivers (`this`)
     /// stay borrowed.
     pub fn infer_owned_params(&mut self, bodies: &[Body], indirect: &HashSet<String>) {
-        let candidates: Vec<&Body> = bodies
+        let mut candidates: Vec<&Body> = bodies
             .iter()
             .filter(|b| owned_param_candidate(b, indirect))
             .collect();
         if candidates.is_empty() {
             return;
         }
-        let threads = if candidates.len() >= 128 {
+        // Largest bodies first so dynamic work-stealing never hits a straggler tail.
+        candidates.sort_unstable_by(|a, b| {
+            b.blocks.len().cmp(&a.blocks.len()).then_with(|| a.name.cmp(&b.name))
+        });
+        let threads = if candidates.len() >= 64 {
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-            (candidates.len() / 64).min(cores).clamp(1, 16)
+            (candidates.len() / 32).min(cores).clamp(1, 24)
         } else {
             1
         };
@@ -130,21 +134,35 @@ impl Program {
         let (eligible, live_outs): (Vec<Vec<bool>>, Vec<Vec<Bits>>) = if threads <= 1 {
             candidates.iter().map(|b| compute_elig(b)).unzip()
         } else {
-            let chunk_len = candidates.len().div_ceil(threads);
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let cands_ref = &candidates;
             let f = &compute_elig;
-            let parts: Vec<Vec<(Vec<bool>, Vec<Bits>)>> = std::thread::scope(|s| {
-                let handles: Vec<_> = candidates
-                    .chunks(chunk_len)
-                    .map(|slice| s.spawn(move || slice.iter().map(|b| f(b)).collect()))
-                    .collect();
+            type EligItem = (usize, Vec<bool>, Vec<Bits>);
+            let parts: Vec<Vec<EligItem>> = std::thread::scope(|s| {
+                let handles: Vec<_> = std::iter::repeat_with(|| {
+                    s.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= cands_ref.len() {
+                                break;
+                            }
+                            let (e, l) = f(cands_ref[idx]);
+                            local.push((idx, e, l));
+                        }
+                        local
+                    })
+                })
+                .take(threads)
+                .collect();
                 handles.into_iter().map(|h| h.join().expect("owned_params init worker panicked")).collect()
             });
-            let mut el = Vec::with_capacity(candidates.len());
-            let mut lo = Vec::with_capacity(candidates.len());
+            let mut el = vec![Vec::new(); candidates.len()];
+            let mut lo = vec![Vec::new(); candidates.len()];
             for part in parts {
-                for (e, l) in part {
-                    el.push(e);
-                    lo.push(l);
+                for (idx, e, l) in part {
+                    el[idx] = e;
+                    lo[idx] = l;
                 }
             }
             (el, lo)
@@ -171,39 +189,41 @@ impl Program {
                     }
                 }
             } else {
-                let chunk_len = candidates.len().div_ceil(threads);
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
                 let this: &Program = self;
                 let cands_ref = &candidates;
                 let elig_ref = &eligible;
                 let lo_ref = &live_outs;
                 let updates: Vec<Vec<(String, Vec<bool>)>> = std::thread::scope(|s| {
-                    let handles: Vec<_> = (0..cands_ref.len())
-                        .step_by(chunk_len)
-                        .map(|start| {
-                            let end = (start + chunk_len).min(cands_ref.len());
-                            s.spawn(move || {
-                                let mut local = Vec::new();
-                                for idx in start..end {
-                                    if !elig_ref[idx].iter().any(|&e| e) {
-                                        continue;
-                                    }
-                                    let b = cands_ref[idx];
-                                    let returns_consume = !this.answers.contains_key(&b.name);
-                                    let must = must_consumed_at_entry(b, returns_consume, this, &lo_ref[idx]);
-                                    let mask: Vec<bool> = b
-                                        .params
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(k, &p)| elig_ref[idx][k] && must.get(p))
-                                        .collect();
-                                    if mask.iter().any(|&v| v) {
-                                        local.push((b.name.clone(), mask));
-                                    }
+                    let handles: Vec<_> = std::iter::repeat_with(|| {
+                        s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= cands_ref.len() {
+                                    break;
                                 }
-                                local
-                            })
+                                if !elig_ref[idx].iter().any(|&e| e) {
+                                    continue;
+                                }
+                                let b = cands_ref[idx];
+                                let returns_consume = !this.answers.contains_key(&b.name);
+                                let must = must_consumed_at_entry(b, returns_consume, this, &lo_ref[idx]);
+                                let mask: Vec<bool> = b
+                                    .params
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(k, &p)| elig_ref[idx][k] && must.get(p))
+                                    .collect();
+                                if mask.iter().any(|&v| v) {
+                                    local.push((b.name.clone(), mask));
+                                }
+                            }
+                            local
                         })
-                        .collect();
+                    })
+                    .take(threads)
+                    .collect();
                     handles.into_iter().map(|h| h.join().expect("owned_params fixpt worker panicked")).collect()
                 });
                 for chunk in updates {
@@ -245,16 +265,19 @@ impl Program {
     ///
     /// Expects `bodies` to already be prepared via `prepare_body`.
     pub fn infer_answers(&mut self, bodies: &[Body], indirect: &HashSet<String>) {
-        let candidates: Vec<&Body> = bodies
+        let mut candidates: Vec<&Body> = bodies
             .iter()
             .filter(|b| answer_candidate(b, indirect))
             .collect();
         if candidates.is_empty() {
             return;
         }
-        let threads = if candidates.len() >= 128 {
+        candidates.sort_unstable_by(|a, b| {
+            b.blocks.len().cmp(&a.blocks.len()).then_with(|| a.name.cmp(&b.name))
+        });
+        let threads = if candidates.len() >= 64 {
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-            (candidates.len() / 64).min(cores).clamp(1, 16)
+            (candidates.len() / 32).min(cores).clamp(1, 24)
         } else {
             1
         };
@@ -265,20 +288,28 @@ impl Program {
                     .filter_map(|b| self.answer_of(b).map(|a| (b.name.clone(), a)))
                     .collect()
             } else {
-                let chunk_len = candidates.len().div_ceil(threads);
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
                 let this: &Program = self;
+                let cands_ref = &candidates;
                 let parts: Vec<Vec<(String, (u32, Loc))>> = std::thread::scope(|s| {
-                    let handles: Vec<_> = candidates
-                        .chunks(chunk_len)
-                        .map(|slice| {
-                            s.spawn(move || {
-                                slice
-                                    .iter()
-                                    .filter_map(|b| this.answer_of(b).map(|a| (b.name.clone(), a)))
-                                    .collect()
-                            })
+                    let handles: Vec<_> = std::iter::repeat_with(|| {
+                        s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= cands_ref.len() {
+                                    break;
+                                }
+                                let b = cands_ref[idx];
+                                if let Some(a) = this.answer_of(b) {
+                                    local.push((b.name.clone(), a));
+                                }
+                            }
+                            local
                         })
-                        .collect();
+                    })
+                    .take(threads)
+                    .collect();
                     handles.into_iter().map(|h| h.join().expect("answers worker panicked")).collect()
                 });
                 let mut map = HashMap::default();
@@ -328,9 +359,19 @@ impl Program {
         bodies: &[Body],
         mutable_fields: HashSet<(String, u32)>,
     ) -> Program {
+        let (facts, effects) = if bodies.len() >= 128 {
+            std::thread::scope(|s| {
+                let hf = s.spawn(|| crate::facts::Facts::new(bodies, mutable_fields));
+                let effects = Effects::compute(a, bodies);
+                let facts = hf.join().expect("Facts::new worker panicked");
+                (facts, effects)
+            })
+        } else {
+            (crate::facts::Facts::new(bodies, mutable_fields), Effects::compute(a, bodies))
+        };
         Program {
-            facts: crate::facts::Facts::new(bodies, mutable_fields),
-            effects: Effects::compute(a, bodies),
+            facts,
+            effects,
             class: a
                 .classes
                 .iter()

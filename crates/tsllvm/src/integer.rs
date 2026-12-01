@@ -99,22 +99,10 @@ fn local_kinds(body: &Body, returns: &HashMap<String, u8>) -> Vec<u8> {
 pub fn run(bodies: &mut Vec<Body>, strings: &[String]) {
     let mut numbers = storage::returns(bodies);
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let max_threads = cores.clamp(1, 16);
-    if bodies.len() >= 128 && max_threads > 1 {
-        let chunk_len = bodies.len().div_ceil(max_threads);
-        let numbers_ref = &numbers;
-        std::thread::scope(|s| {
-            for slice in bodies.chunks_mut(chunk_len) {
-                s.spawn(move || {
-                    for body in slice {
-                        exact::run(body, numbers_ref);
-                    }
-                });
-            }
-        });
-    } else {
-        for body in bodies.iter_mut() { exact::run(body, &numbers); }
-    }
+    let max_threads = cores.clamp(1, 24);
+    crate::mir::par_for_each_lpt(bodies, max_threads, |body| {
+        exact::run(body, &numbers);
+    });
     let mut returns: HashMap<String, u8> = bodies.iter().filter(|b| b.ret.0 == Ty::BigInt && !b.returns_bits)
         .map(|b| (b.name.clone(), UNBOUNDED)).collect();
     loop {
@@ -142,23 +130,8 @@ pub fn run(bodies: &mut Vec<Body>, strings: &[String]) {
     for index in callers {
         wide::run(std::slice::from_mut(&mut bodies[index]), &returns, &numbers, strings);
     }
-    if bodies.len() >= 128 && max_threads > 1 {
-        let chunk_len = bodies.len().div_ceil(max_threads);
-        let numbers_ref = &numbers;
-        std::thread::scope(|s| {
-            for slice in bodies.chunks_mut(chunk_len) {
-                s.spawn(move || {
-                    for body in slice {
-                        number::run(body, numbers_ref);
-                        float::run(body, numbers_ref);
-                    }
-                });
-            }
-        });
-    } else {
-        for body in bodies {
-            number::run(body, &numbers);
-            float::run(body, &numbers);
-        }
-    }
+    crate::mir::par_for_each_lpt(bodies, max_threads, |body| {
+        number::run(body, &numbers);
+        float::run(body, &numbers);
+    });
 }

@@ -1081,7 +1081,7 @@ impl<'a> Emitter<'a> {
                 })
             });
         let worker_count = if can_parallel {
-            std::thread::available_parallelism().map_or(1, |n| n.get()).min(16)
+            std::thread::available_parallelism().map_or(1, |n| n.get()).min(24)
         } else {
             1
         };
@@ -1489,12 +1489,15 @@ impl<'a> Emitter<'a> {
         self.pre_seed_dedup();
         self.pre_seed_tbaa(bodies);
 
-        // Assign bodies to workers via deterministic LPT bin-packing by block
-        // count so a few multi-megabyte functions do not pile onto one core.
+        // Assign bodies to workers via deterministic LPT bin-packing by
+        // statement + block weight so multi-megabyte functions never collide.
         let mut order: Vec<(usize, usize)> = bodies
             .iter()
             .enumerate()
-            .map(|(i, b)| (i, b.blocks.len().max(1)))
+            .map(|(i, b)| {
+                let weight: usize = b.blocks.iter().map(|blk| blk.stmts.len() + 2).sum();
+                (i, weight.max(1))
+            })
             .collect();
         order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let mut bins: Vec<Vec<usize>> = vec![Vec::new(); worker_count];
@@ -2297,6 +2300,12 @@ impl<'a> Emitter<'a> {
         let (in_loop, any_loop) = loop_blocks(b);
         let entry_init = (b.is_entry || b.is_worker || b.is_module_init) && b.blocks.len() > 32 && !any_loop;
         let large_ctor = b.name.ends_with(".ctor") && b.blocks.len() > 64;
+        // Large dispatch / switch bodies (>= 256 MIR blocks) suffer superlinear
+        // LLVM register-allocation compile time and i-cache bloat when every
+        // non-loop release expands into a 4-5 block inline fast path; keep
+        // inline fast paths inside loops (`in_loop[i]`) and use compact calls
+        // on straight-line branches.
+        let large_body = b.blocks.len() >= 512;
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
             if !reachable.contains(&id)
@@ -2324,7 +2333,7 @@ impl<'a> Emitter<'a> {
                 || entry_init
                 || pads.contains(&id)
                 || !can_return[i]
-                || (large_ctor && !in_loop[i]);
+                || ((large_ctor || large_body) && !in_loop[i]);
             for s in &blk.stmts {
                 self.stmt(b, &s.kind);
             }
