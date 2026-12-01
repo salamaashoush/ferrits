@@ -1781,8 +1781,11 @@ const REGION: &str = ".region";
 /// summary describes, and no count of arguments to keep last.
 fn regionable(body: &Body) -> bool {
     // An answer-slot variant builds into storage its caller holds, which a
-    // region the call made would leave holding the region's members.
+    // region the call made would leave holding the region's members. Cold
+    // size-minimised helpers (`body.small`) stay single copies rather than
+    // duplicating into `.region` / `.out` variants.
     !body.name.ends_with(OUT)
+        && !body.small
         && !opaque(body)
         && body.argc.is_none()
         && body.env_shape.is_none()
@@ -2208,7 +2211,7 @@ fn body_regions(
 ) {
     for bi in 0..bodies.len() {
         let body = &bodies[bi];
-        if opaque(body) || body.is_entry || body.is_worker || body.is_teardown || body.name.ends_with(REGION) {
+        if opaque(body) || body.small || body.is_entry || body.is_worker || body.is_teardown || body.name.ends_with(REGION) {
             continue;
         }
         let plan = {

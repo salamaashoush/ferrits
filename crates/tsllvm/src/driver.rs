@@ -1145,6 +1145,116 @@ fn dump_repr(a: &infer::Analysis, graph: &loader::Graph<'_>) {
 /// later, which is much harder to trace back than a failure here.
 ///
 /// The error is what stopped it and has not been reported yet.
+fn prune_unreachable(
+    bodies: &mut Vec<mir::Body>,
+    b: &mut build::Builder<'_>,
+    analysis: &infer::Analysis,
+    phase: bool,
+    label: &str,
+) -> mir::Reached {
+    let tp = std::time::Instant::now();
+    let mut roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for body in bodies.iter() {
+        if body.is_entry || body.is_worker {
+            roots.insert(body.name.trim_start_matches('@').to_string());
+        }
+    }
+    let mut class_roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for name in ["Error", "CancellationError"] {
+        if analysis.classes.contains_key(name) {
+            class_roots.insert(name.to_string());
+        }
+    }
+    class_roots.extend(analysis.synth_errors.iter().cloned());
+    let mut extra: rustc_hash::FxHashMap<String, Vec<String>> = rustc_hash::FxHashMap::default();
+    let mut wasm_thunks: HashSet<String> = HashSet::default();
+    for inst in &analysis.wasm {
+        for (k, imp) in inst.module.imports.iter().enumerate() {
+            if matches!(imp.ty, crate::wasm::ExternTy::Func(_))
+                && let Some(crate::wasm::Bind::Module { file, name }) = inst.binds.get(k)
+                && let Some(key) = analysis.exports.get(*file as usize).and_then(|e| e.get(name)).and_then(|e| e.func.as_ref())
+            {
+                wasm_thunks.insert(key.clone());
+                roots.insert(format!("ts.{key}.thunk"));
+            }
+        }
+    }
+    for name in &b.fn_thunks {
+        if let Some(sig) = analysis.fns.get(name) {
+            extra
+                .entry(format!("ts.{name}.thunk"))
+                .or_default()
+                .push(sig.ll_name.trim_start_matches('@').to_string());
+        }
+    }
+    for (sym, table) in &b.witnesses {
+        let edges = extra.entry(sym.trim_start_matches('@').to_string()).or_default();
+        edges.extend(table.value.iter().map(|n| n.trim_start_matches('@').to_string()));
+        edges.extend(
+            table
+                .entries
+                .iter()
+                .chain(&table.properties)
+                .flatten()
+                .map(|n| n.trim_start_matches('@').to_string()),
+        );
+    }
+    for (view, arms) in &b.views {
+        let edges = extra.entry(format!("ts.view.{view}")).or_default();
+        edges.push(crate::mir::absent_witness(*view));
+        edges.extend(arms.iter().map(|a| a.table.trim_start_matches('@').to_string()));
+    }
+    for ((from, to), (arms, fallback)) in &b.recasts {
+        let edges = extra.entry(format!("ts.recast.{from}.{to}")).or_default();
+        edges.push(fallback.trim_start_matches('@').to_string());
+        for (src, dst) in arms {
+            edges.push(src.trim_start_matches('@').to_string());
+            edges.push(dst.trim_start_matches('@').to_string());
+        }
+    }
+    let desc_classes: rustc_hash::FxHashMap<i64, String> = analysis
+        .described_ids()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, ty)| match ty {
+            crate::ty::Ty::Class(c) => Some((i as i64, c)),
+            _ => None,
+        })
+        .collect();
+    let dispatch = |concrete: &str, base: &str, slot: u32| -> Option<String> {
+        if !crate::infer::Infer::derives_from(analysis, concrete, base) {
+            return None;
+        }
+        let ci = analysis.classes.get(base)?;
+        let m = slot.checked_sub(2).and_then(|i| ci.vslots.get(i as usize))?;
+        let sub = analysis.classes.get(concrete)?;
+        if sub.abstract_members.contains(m) {
+            return None;
+        }
+        analysis.slot_impl(concrete, m)
+    };
+    let derives = |sub: &str, base: &str| crate::infer::Infer::derives_from(analysis, sub, base);
+    let live = mir::reachable_bodies(bodies, &roots, &class_roots, &extra, &desc_classes, &dispatch, &derives);
+    let before = bodies.len();
+    bodies.retain(|b| live.bodies.contains(b.name.trim_start_matches('@')));
+    mir::prune_dead_guards(bodies, &live, &desc_classes, &derives);
+    b.fn_thunks.retain(|k| wasm_thunks.contains(k) || live.bodies.contains(&format!("ts.{k}.thunk")));
+    b.witnesses.retain(|sym, _| live.bodies.contains(sym.trim_start_matches('@')));
+    b.views.retain(|view, _| live.bodies.contains(&format!("ts.view.{view}")));
+    b.recasts.retain(|(from, to), _| live.bodies.contains(&format!("ts.recast.{from}.{to}")));
+    if phase {
+        eprintln!(
+            "  {label}: {} ms ({} of {} bodies, {} of {} classes kept)",
+            tp.elapsed().as_millis(),
+            bodies.len(),
+            before,
+            live.classes.len(),
+            analysis.class_order.len()
+        );
+    }
+    live
+}
+
 fn build_via_mir(
     graph: &loader::Graph<'_>,
     analysis: &infer::Analysis,
@@ -1161,6 +1271,11 @@ fn build_via_mir(
     // of them here has been said already.
     b.announce = true;
     let Ok(mut bodies) = b.build_all() else { return Err(Vec::new()) };
+    // Prune unreachable bodies, dead class guards and dead pure global
+    // initialisers BEFORE devirtualisation, storage planning, inlining and
+    // counting: dead closures must not become speculative targets in `devirt`,
+    // and dead library code need not be analysed or optimised.
+    let _ = prune_unreachable(&mut bodies, &mut b, analysis, phase, "reach(pre)");
     // What every `tsllvm:parallel` body touches, followed through the calls it
     // makes. Here rather than at the call it was lowered from, because that is
     // where the whole program is in hand: a recursive `join` is the shape the
@@ -1274,70 +1389,7 @@ fn build_via_mir(
     // The roots are the whole of the correctness argument: they are the
     // symbols the module names from outside a body, and the module is what the
     // linker resolves. Everything else is found from them by the walk.
-    let tp = std::time::Instant::now();
-    let mut roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for body in &bodies {
-        if body.is_entry || body.is_worker {
-            roots.insert(body.name.trim_start_matches('@').to_string());
-        }
-    }
-    // `Error` and `CancellationError`, whose instances the runtime builds
-    // rather than the program: `ts_set_error_layout` is handed their vtable so
-    // that a `throw` from C answers as one of them. No `New` names those, so
-    // nothing else here would.
-    let mut class_roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for name in ["Error", "CancellationError"] {
-        if analysis.classes.contains_key(name) {
-            class_roots.insert(name.to_string());
-        }
-    }
-    // Named native errors are allocated through the same startup registry.
-    class_roots.extend(analysis.synth_errors.iter().cloned());
-    // The thunk that presents a named function as a closure calls it by name,
-    // and the thunk is written from `fn_thunks` rather than from a body.
-    for name in &b.fn_thunks {
-        if let Some(sig) = analysis.fns.get(name) {
-            roots.insert(sig.ll_name.trim_start_matches('@').to_string());
-        }
-    }
-    // Witness entries are ordinary MIR bodies. Root the table's entries;
-    // the reachability walk discovers only the implementations they call.
-    for table in b.witnesses.values() {
-        roots.extend(table.value.iter().cloned());
-        roots.extend(table.entries.iter().chain(&table.properties).flatten().cloned());
-    }
-    let virt = |class: &str, slot: u32| -> Vec<String> {
-        let Some(ci) = analysis.classes.get(class) else { return Vec::new() };
-        let Some(m) = slot.checked_sub(2).and_then(|i| ci.vslots.get(i as usize)) else {
-            return Vec::new();
-        };
-        crate::infer::Infer::method_impls(analysis, class, m)
-    };
-    // What one class's table names, which is what makes it live.
-    let vtable = |class: &str| -> Vec<String> {
-        let Some(ci) = analysis.classes.get(class) else { return Vec::new() };
-        if !ci.polymorphic {
-            return Vec::new();
-        }
-        ci.vslots
-            .iter()
-            .filter(|slot| !ci.abstract_members.contains(slot))
-            .filter_map(|slot| analysis.slot_impl(class, slot))
-            .collect()
-    };
-    let live = mir::reachable_bodies(&bodies, &roots, &class_roots, &virt, &vtable);
-    let before = bodies.len();
-    bodies.retain(|b| live.bodies.contains(b.name.trim_start_matches('@')));
-    if phase {
-        eprintln!(
-            "  reach: {} ms ({} of {} bodies, {} of {} classes kept)",
-            tp.elapsed().as_millis(),
-            bodies.len(),
-            before,
-            live.classes.len(),
-            analysis.class_order.len()
-        );
-    }
+    let live = prune_unreachable(&mut bodies, &mut b, analysis, phase, "reach");
 
     let te = std::time::Instant::now();
     let strings = b.strings.clone();
@@ -1354,6 +1406,7 @@ fn build_via_mir(
     e.views = std::mem::take(&mut b.views);
     e.recasts = std::mem::take(&mut b.recasts);
     e.used_str_index = b.str_index_used;
+    e.live_bodies = live.bodies;
     e.fast_math = fast_math;
     e.rc_check = rc_check;
     let tc = std::time::Instant::now();

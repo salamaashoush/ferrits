@@ -665,6 +665,8 @@ impl<'a> Builder<'a> {
 
     fn unknown_shape_read(&mut self, value: &Operand, shape: u32, want: &Ty) -> R<()> {
         let slots = Ty::Dict(Arc::new(Ty::Unknown));
+        let record_in = self.temp(slots.clone(), Repr::F64);
+        let from_record = self.fresh();
         let (record, boxed) = (self.fresh(), self.fresh());
         let Some(is_record) = self.narrow_test(value, &Ty::Unknown, &slots) else {
             return err(self.file, self.span, "this program's `unknown` has no record to read an object out of");
@@ -672,9 +674,8 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: is_record, then: record, else_: boxed });
         self.start(record);
         let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
-        let source = self.into_temp(source, slots.clone(), Repr::F64);
-        let built = self.record_shape(&source, shape)?;
-        self.terminate(Term::Return(Some(built)));
+        self.emit(StmtKind::Assign(Place::Local(record_in), source));
+        self.terminate(Term::Goto(from_record));
         self.start(boxed);
         // The layout itself, or one laid out the same, is handed back as it
         // went in.
@@ -699,9 +700,8 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: given, then: found, else_: next });
             self.start(found);
             let (rv, _, _) = self.convert(RValue::Use(fields), crate::infer::rest_ty(), Repr::F64, &slots, Repr::F64);
-            let record = self.into_temp(rv, slots.clone(), Repr::F64);
-            let built = self.record_shape(&record, shape)?;
-            self.terminate(Term::Return(Some(built)));
+            self.emit(StmtKind::Assign(Place::Local(record_in), rv));
+            self.terminate(Term::Goto(from_record));
             self.start(next);
         }
         // A function, whatever its signature: every one is a closure whose
@@ -722,9 +722,8 @@ impl<'a> Builder<'a> {
             let names = self.layout_names(shape);
             self.fn_meta_used = true;
             let read = self.rt_call("ts_function_props_record", vec![function, names], slots.clone(), Repr::F64);
-            let record = self.into_temp(read, slots.clone(), Repr::F64);
-            let built = self.record_shape(&record, shape)?;
-            self.terminate(Term::Return(Some(built)));
+            self.emit(StmtKind::Assign(Place::Local(record_in), read));
+            self.terminate(Term::Goto(from_record));
             self.start(next);
         }
         // A view, and an instance whose layout here names one of its methods
@@ -761,14 +760,18 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: given, then: found, else_: next });
             self.start(found);
             let (rv, _, _) = self.convert(RValue::Use(fields), crate::infer::rest_ty(), Repr::F64, &slots, Repr::F64);
-            let record = self.into_temp(rv, slots.clone(), Repr::F64);
-            let built = self.record_shape(&record, shape)?;
-            self.terminate(Term::Return(Some(built)));
+            self.emit(StmtKind::Assign(Place::Local(record_in), rv));
+            self.terminate(Term::Goto(from_record));
             self.start(next);
         }
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Unreachable);
+        // One record reader shared by all four paths above instead of
+        // emitting a full copy of `record_shape` on each arm.
+        self.start(from_record);
+        let built = self.record_shape(&Operand::Copy(Place::Local(record_in)), shape)?;
+        self.terminate(Term::Return(Some(built)));
         Ok(())
     }
 

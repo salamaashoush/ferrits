@@ -191,6 +191,10 @@ pub struct Emitter<'a> {
     /// what `--emit-mir` and anything else that skips the walk leave it as;
     /// `live` reads that as "everything".
     pub live_classes: rustc_hash::FxHashSet<String>,
+    /// The bodies `mir::reachable_bodies` kept. Unused vtable slots emit
+    /// `null` rather than referencing pruned bodies, and virtual call
+    /// speculation considers only live implementations.
+    pub live_bodies: rustc_hash::FxHashSet<String>,
     /// The types a described `unknown` box holds anywhere in this program, in
     /// the order their ids are handed out.
     ///
@@ -446,6 +450,7 @@ impl<'a> Emitter<'a> {
             views: std::collections::BTreeMap::new(),
             recasts: std::collections::BTreeMap::new(),
             live_classes: rustc_hash::FxHashSet::default(),
+            live_bodies: rustc_hash::FxHashSet::default(),
             desc_types: Vec::new(),
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
@@ -748,8 +753,13 @@ impl<'a> Emitter<'a> {
                     return "ptr null".to_string();
                 }
                 match self.a.slot_impl(&c.name, slot) {
-                    Some(symbol) => format!("ptr {symbol}"),
-                    None => "ptr null".to_string(),
+                    Some(symbol)
+                        if self.live_bodies.is_empty()
+                            || self.live_bodies.contains(symbol.trim_start_matches('@')) =>
+                    {
+                        format!("ptr {symbol}")
+                    }
+                    _ => "ptr null".to_string(),
                 }
             }));
             // A class a published value can reach keeps its exact publish
@@ -6560,8 +6570,11 @@ impl<'a> Emitter<'a> {
         const MOST: usize = 3;
         let ci = self.a.classes.get(class)?;
         let member = ci.vslots.get(slot.checked_sub(2)? as usize)?;
-        let names = crate::infer::Infer::method_impls(self.a, class, member);
-        (names.len() >= 2 && names.len() <= MOST).then_some(names)
+        let mut names = crate::infer::Infer::method_impls(self.a, class, member);
+        if !self.live_bodies.is_empty() {
+            names.retain(|s| self.live_bodies.contains(s.trim_start_matches('@')));
+        }
+        (!names.is_empty() && names.len() <= MOST).then_some(names)
     }
 
     /// A chain of compares against the implementations, each arm a direct call.
@@ -9377,6 +9390,16 @@ impl<'a> Emitter<'a> {
                 // implementation after the compile, so if it is none of the
                 // others it is that one.
                 if let Some(names) = self.speculable(class, *slot) {
+                    if names.len() == 1 {
+                        let sym = names[0].trim_start_matches('@');
+                        if ret_ll == "void" {
+                            self.call_line("", &format!("void @{sym}({})", parts.join(", ")));
+                            return (String::new(), "void".into());
+                        }
+                        let t = self.t();
+                        self.call_line(&format!("{t} = "), &format!("{ret_ll} @{sym}({})", parts.join(", ")));
+                        return (t, ret_ll.into());
+                    }
                     return self.speculate(&f, &names, &parts, ret_ll);
                 }
                 if ret_ll == "void" {

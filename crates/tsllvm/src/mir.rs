@@ -532,66 +532,164 @@ pub fn reachable_bodies(
     bodies: &[Body],
     roots: &std::collections::BTreeSet<String>,
     class_roots: &std::collections::BTreeSet<String>,
-    impls: &dyn Fn(&str, u32) -> Vec<String>,
-    vtable: &dyn Fn(&str) -> Vec<String>,
+    extra: &HashMap<String, Vec<String>>,
+    desc_classes: &HashMap<i64, String>,
+    dispatch: &dyn Fn(&str, &str, u32) -> Option<String>,
+    derives: &dyn Fn(&str, &str) -> bool,
 ) -> Reached {
-    let mut edges: HashMap<&str, Vec<String>> = HashMap::default();
-    let mut builds: HashMap<&str, Vec<String>> = HashMap::default();
-    for body in bodies {
-        let mut names = Vec::new();
-        for blk in &body.blocks {
-            for s in &blk.stmts {
-                match &s.kind {
-                    StmtKind::Assign(p, rv) => {
-                        place_names(p, &mut names);
-                        rvalue_names(rv, impls, &mut names);
-                    }
-                    StmtKind::Eval(rv) => rvalue_names(rv, impls, &mut names),
-                    StmtKind::Dup(o) | StmtKind::Drop(o) => operand_names(o, &mut names),
-                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+    let by_name: HashMap<&str, usize> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.name.trim_start_matches('@'), i))
+        .collect();
+
+    // In `main` / worker entry bodies, pure global initialisers (empty-env
+    // static closures, or pure single-use `Object`/`Array`/`Tuple` trees of
+    // them such as `stream.promises`) have no observable effect unless some
+    // live block reads that global. Defer their edges until the global is read.
+    let mut deferred_stmts: HashMap<(usize, BlockId, usize), String> = HashMap::default();
+    let mut skip_old_reads: HashSet<(usize, BlockId, usize)> = HashSet::default();
+    for (bi, body) in bodies.iter().enumerate() {
+        if !(body.is_entry || body.is_worker) {
+            continue;
+        }
+        let mut use_count: Vec<u32> = vec![0; body.locals.len()];
+        let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; body.locals.len()];
+        let mut def_count: Vec<u32> = vec![0; body.locals.len()];
+        for (b, blk) in body.blocks.iter().enumerate() {
+            let b = b as BlockId;
+            for (i, st) in blk.stmts.iter().enumerate() {
+                let (reads, write) = statement_effects(&st.kind);
+                for l in reads {
+                    use_count[l as usize] += 1;
+                }
+                if let Some(w) = write {
+                    def_count[w as usize] += 1;
+                    def_loc[w as usize] = Some((b, i));
                 }
             }
-            match &blk.term {
-                Term::Call { func, args, dest, .. } => {
-                    callee_names(func, impls, &mut names);
-                    for a in args {
-                        operand_names(a, &mut names);
-                    }
-                    if let Some(p) = dest {
-                        place_names(p, &mut names);
-                    }
-                }
-                Term::Await { promise, dest, .. } => {
-                    operand_names(promise, &mut names);
-                    if let Some(p) = dest {
-                        place_names(p, &mut names);
-                    }
-                }
-                Term::If { cond, .. } => operand_names(cond, &mut names),
-                Term::Switch { scrutinee, arms, .. } => {
-                    operand_names(scrutinee, &mut names);
-                    for (c, _) in arms {
-                        const_names(c, &mut names);
-                    }
-                }
-                Term::Return(Some(o)) | Term::Yield { value: o, .. }
-                | Term::Throw { value: o, .. } => operand_names(o, &mut names),
-                Term::Return(None) | Term::Goto(_) | Term::Park | Term::Resume
-                | Term::Unreachable => {}
+            for l in terminator_reads(&blk.term) {
+                use_count[l as usize] += 1;
+            }
+            if let Some(w) = terminator_writes(&blk.term) {
+                def_count[w as usize] += 1;
             }
         }
-        let key = body.name.trim_start_matches('@');
-        builds.insert(key, built_classes(body));
-        edges.insert(key, names);
+        // Check if local `l` is a pure single-use tree of static closures /
+        // constants / aggregates (only before RC inserts Dup/Drop on it).
+        let is_pure_local = |start: LocalId, out: &mut Vec<(BlockId, usize)>| -> bool {
+            let mut stack = vec![start];
+            let mut seen = HashSet::default();
+            while let Some(l) = stack.pop() {
+                if !seen.insert(l) {
+                    continue;
+                }
+                if def_count[l as usize] != 1 || use_count[l as usize] != 1 {
+                    return false;
+                }
+                let Some((db, di)) = def_loc[l as usize] else { return false };
+                let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
+                    return false;
+                };
+                match rv {
+                    RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => {
+                        out.push((db, di));
+                    }
+                    RValue::Use(Operand::Const(_)) => {
+                        out.push((db, di));
+                    }
+                    RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)))
+                    | RValue::Load(Place::Local(src)) => {
+                        out.push((db, di));
+                        stack.push(*src);
+                    }
+                    RValue::Object { fields, spread, .. } if spread.is_empty() => {
+                        out.push((db, di));
+                        for f in fields {
+                            match f {
+                                Operand::Const(_) => {}
+                                Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => stack.push(*src),
+                                _ => return false,
+                            }
+                        }
+                    }
+                    RValue::Array { items, .. } | RValue::Tuple { items, .. } => {
+                        out.push((db, di));
+                        for item in items {
+                            match item {
+                                Operand::Const(_) => {}
+                                Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => stack.push(*src),
+                                _ => return false,
+                            }
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        };
+        for (b, blk) in body.blocks.iter().enumerate() {
+            let b = b as BlockId;
+            for (i, st) in blk.stmts.iter().enumerate() {
+                let StmtKind::Assign(Place::Global(g), rv) = &st.kind else { continue };
+                let mut chain: Vec<(BlockId, usize)> = Vec::new();
+                let pure = match rv {
+                    RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => true,
+                    RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))) => {
+                        is_pure_local(*src, &mut chain)
+                    }
+                    _ => false,
+                };
+                if pure {
+                    deferred_stmts.insert((bi, b, i), g.clone());
+                    for (cb, ci) in chain {
+                        deferred_stmts.insert((bi, cb, ci), g.clone());
+                    }
+                    // Ignore the `tmp = @g` read that exists solely for `drop tmp`
+                    // of the overwritten slot after `own::count`.
+                    if i > 0
+                        && let StmtKind::Assign(
+                            Place::Local(tmp),
+                            RValue::Load(Place::Global(g2))
+                            | RValue::Use(Operand::Copy(Place::Global(g2))),
+                        ) = &blk.stmts[i - 1].kind
+                        && g2 == g
+                        && use_count[*tmp as usize] == 1
+                        && blk.stmts.get(i + 1).is_some_and(|next| {
+                            matches!(
+                                &next.kind,
+                                StmtKind::Drop(Operand::Copy(Place::Local(d)) | Operand::Move(Place::Local(d)))
+                                    if d == tmp
+                            )
+                        })
+                    {
+                        skip_old_reads.insert((bi, b, i - 1));
+                    }
+                }
+            }
+        }
     }
 
-    // One fixpoint over both, because they feed each other: a live body builds
-    // a class, that class's table makes its methods live, and one of those
-    // methods builds another class.
+    // Rapid Type Analysis + block-level CFG reachability:
+    // - A virtual method is live only when BOTH its concrete class is live AND
+    //   a virtual call site on an ancestor invokes that slot.
+    // - A `then` branch guarded by `IsInstance { class: k }` or
+    //   `DescIs { ask: DescAsk::Class(k) }` is entered only once some live
+    //   class derives from `k`.
+    // - Pure static-closure stores into module globals in entry/worker bodies
+    //   are deferred until some live block reads that global.
     let mut live: HashSet<String> = HashSet::default();
     let mut classes: HashSet<String> = HashSet::default();
+    let mut live_globals: HashSet<String> = HashSet::default();
+    let mut vslots: HashSet<(String, u32)> = HashSet::default();
+    let mut visited: Vec<Vec<bool>> = bodies.iter().map(|b| vec![false; b.blocks.len()]).collect();
     let mut queue: Vec<String> = Vec::new();
-    let mut pending: Vec<String> = Vec::new();
+    let mut block_queue: Vec<(usize, BlockId)> = Vec::new();
+    let mut pending_classes: Vec<String> = Vec::new();
+    let mut pending_vslots: Vec<(String, u32)> = Vec::new();
+    let mut waiting_class: HashMap<String, Vec<(usize, BlockId)>> = HashMap::default();
+    let mut waiting_global: HashMap<String, Vec<(usize, BlockId, usize)>> = HashMap::default();
+
     for r in roots {
         if live.insert(r.clone()) {
             queue.push(r.clone());
@@ -599,41 +697,485 @@ pub fn reachable_bodies(
     }
     for c in class_roots {
         if classes.insert(c.clone()) {
-            pending.push(c.clone());
+            pending_classes.push(c.clone());
         }
     }
-    loop {
-        if let Some(name) = queue.pop() {
-            if let Some(built) = builds.get(name.as_str()) {
-                for c in built {
-                    if classes.insert(c.clone()) {
-                        pending.push(c.clone());
-                    }
+
+    let push_sym = |sym: String, live: &mut HashSet<String>, queue: &mut Vec<String>| {
+        if live.insert(sym.clone()) {
+            queue.push(sym);
+        }
+    };
+    let push_block = |bi: usize, b: BlockId, visited: &mut [Vec<bool>], bq: &mut Vec<(usize, BlockId)>| {
+        if let Some(slot) = visited[bi].get_mut(b as usize)
+            && !*slot
+        {
+            *slot = true;
+            bq.push((bi, b));
+        }
+    };
+
+    let scan_stmt = |st: &Stmt,
+                     skip_global_read: bool,
+                     live: &mut HashSet<String>,
+                     queue: &mut Vec<String>,
+                     classes: &mut HashSet<String>,
+                     pending_classes: &mut Vec<String>,
+                     vslots: &mut HashSet<(String, u32)>,
+                     pending_vslots: &mut Vec<(String, u32)>,
+                     live_globals: &mut HashSet<String>,
+                     waiting_global: &mut HashMap<String, Vec<(usize, BlockId, usize)>>,
+                     woken_stmts: &mut Vec<(usize, BlockId, usize)>| {
+        let mut names = Vec::new();
+        let mut vcs = Vec::new();
+        let mut greads = Vec::new();
+        match &st.kind {
+            StmtKind::Assign(p, rv) => {
+                place_names(p, &mut names);
+                if !skip_global_read {
+                    place_global_reads(p, false, &mut greads);
+                    rvalue_global_reads(rv, &mut greads);
+                }
+                rvalue_names(rv, &mut names, &mut vcs);
+                if let RValue::New { class, .. } | RValue::NativeNew { class } = rv
+                    && classes.insert(class.clone())
+                {
+                    pending_classes.push(class.clone());
                 }
             }
-            let Some(names) = edges.get(name.as_str()) else { continue };
+            StmtKind::Eval(rv) => {
+                rvalue_names(rv, &mut names, &mut vcs);
+                rvalue_global_reads(rv, &mut greads);
+                if let RValue::New { class, .. } | RValue::NativeNew { class } = rv
+                    && classes.insert(class.clone())
+                {
+                    pending_classes.push(class.clone());
+                }
+            }
+            StmtKind::Dup(o) | StmtKind::Drop(o) => {
+                operand_names(o, &mut names);
+                operand_global_reads(o, &mut greads);
+            }
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+        }
+        for n in names {
+            push_sym(n, live, queue);
+        }
+        for vc in vcs {
+            if vslots.insert(vc.clone()) {
+                pending_vslots.push(vc);
+            }
+        }
+        for g in greads {
+            if live_globals.insert(g.clone())
+                && let Some(ws) = waiting_global.remove(&g)
+            {
+                woken_stmts.extend(ws);
+            }
+        }
+    };
+
+    let mut woken_stmts: Vec<(usize, BlockId, usize)> = Vec::new();
+    loop {
+        if let Some((bi, b, i)) = woken_stmts.pop() {
+            let st = &bodies[bi].blocks[b as usize].stmts[i];
+            scan_stmt(
+                st,
+                false,
+                &mut live,
+                &mut queue,
+                &mut classes,
+                &mut pending_classes,
+                &mut vslots,
+                &mut pending_vslots,
+                &mut live_globals,
+                &mut waiting_global,
+                &mut woken_stmts,
+            );
+            continue;
+        }
+        if let Some((bi, b)) = block_queue.pop() {
+            let body = &bodies[bi];
+            let blk = &body.blocks[b as usize];
+            for (i, st) in blk.stmts.iter().enumerate() {
+                if let Some(g) = deferred_stmts.get(&(bi, b, i))
+                    && !live_globals.contains(g)
+                {
+                    waiting_global.entry(g.clone()).or_default().push((bi, b, i));
+                    continue;
+                }
+                let skip_read = skip_old_reads.contains(&(bi, b, i));
+                scan_stmt(
+                    st,
+                    skip_read,
+                    &mut live,
+                    &mut queue,
+                    &mut classes,
+                    &mut pending_classes,
+                    &mut vslots,
+                    &mut pending_vslots,
+                    &mut live_globals,
+                    &mut waiting_global,
+                    &mut woken_stmts,
+                );
+            }
+            let mut names = Vec::new();
+            let mut vcs = Vec::new();
+            let mut greads = Vec::new();
+            match &blk.term {
+                Term::Call { func, args, dest, .. } => {
+                    callee_names(func, &mut names, &mut vcs);
+                    callee_global_reads(func, &mut greads);
+                    for a in args {
+                        operand_names(a, &mut names);
+                        operand_global_reads(a, &mut greads);
+                    }
+                    if let Some(p) = dest {
+                        place_names(p, &mut names);
+                        place_global_reads(p, false, &mut greads);
+                    }
+                }
+                Term::Await { promise, dest, .. } => {
+                    operand_names(promise, &mut names);
+                    operand_global_reads(promise, &mut greads);
+                    if let Some(p) = dest {
+                        place_names(p, &mut names);
+                        place_global_reads(p, false, &mut greads);
+                    }
+                }
+                Term::If { cond, .. } => {
+                    operand_names(cond, &mut names);
+                    operand_global_reads(cond, &mut greads);
+                }
+                Term::Switch { scrutinee, arms, .. } => {
+                    operand_names(scrutinee, &mut names);
+                    operand_global_reads(scrutinee, &mut greads);
+                    for (c, _) in arms {
+                        const_names(c, &mut names);
+                    }
+                }
+                Term::Return(Some(o)) | Term::Yield { value: o, .. } | Term::Throw { value: o, .. } => {
+                    operand_names(o, &mut names);
+                    operand_global_reads(o, &mut greads);
+                }
+                Term::Return(None) | Term::Goto(_) | Term::Park | Term::Resume | Term::Unreachable => {}
+            }
             for n in names {
-                if live.insert(n.clone()) {
-                    queue.push(n.clone());
+                push_sym(n, &mut live, &mut queue);
+            }
+            for vc in vcs {
+                if vslots.insert(vc.clone()) {
+                    pending_vslots.push(vc);
+                }
+            }
+            for g in greads {
+                if live_globals.insert(g.clone())
+                    && let Some(ws) = waiting_global.remove(&g)
+                {
+                    woken_stmts.extend(ws);
+                }
+            }
+            if let Term::If { cond, then, else_ } = &blk.term
+                && let Some(guard_class) = block_class_guard(blk, cond)
+            {
+                push_block(bi, *else_, &mut visited, &mut block_queue);
+                if classes.iter().any(|c| derives(c, guard_class)) {
+                    push_block(bi, *then, &mut visited, &mut block_queue);
+                } else {
+                    waiting_class.entry(guard_class.to_string()).or_default().push((bi, *then));
+                }
+            } else if let Term::Switch { scrutinee, arms, default } = &blk.term
+                && block_is_desc_id(blk, scrutinee)
+            {
+                push_block(bi, *default, &mut visited, &mut block_queue);
+                for (c, target) in arms {
+                    if let Const::Int(id) = c
+                        && let Some(cls) = desc_classes.get(id)
+                    {
+                        if classes.iter().any(|live_c| derives(live_c, cls)) {
+                            push_block(bi, *target, &mut visited, &mut block_queue);
+                        } else {
+                            waiting_class.entry(cls.clone()).or_default().push((bi, *target));
+                        }
+                    } else {
+                        push_block(bi, *target, &mut visited, &mut block_queue);
+                    }
+                }
+            } else {
+                for succ in blk.term.successors() {
+                    push_block(bi, succ, &mut visited, &mut block_queue);
                 }
             }
             continue;
         }
-        let Some(class) = pending.pop() else { break };
-        // A class the program can build has a vtable, and a vtable names every
-        // one of its slots however unreachable the call through it is.
-        for n in vtable(&class) {
-            let n = n.trim_start_matches('@').to_string();
-            if live.insert(n.clone()) {
-                queue.push(n);
+        if let Some(name) = queue.pop() {
+            if let Some(&bi) = by_name.get(name.as_str()) {
+                push_block(bi, 0, &mut visited, &mut block_queue);
+            }
+            if let Some(names) = extra.get(name.as_str()) {
+                for n in names {
+                    push_sym(n.clone(), &mut live, &mut queue);
+                }
+            }
+            continue;
+        }
+        if let Some(class) = pending_classes.pop() {
+            let woken_keys: Vec<String> = waiting_class
+                .keys()
+                .filter(|k| derives(&class, k))
+                .cloned()
+                .collect();
+            for k in woken_keys {
+                if let Some(blks) = waiting_class.remove(&k) {
+                    for (bi, b) in blks {
+                        push_block(bi, b, &mut visited, &mut block_queue);
+                    }
+                }
+            }
+            for (base, slot) in &vslots {
+                if let Some(sym) = dispatch(&class, base, *slot) {
+                    push_sym(sym.trim_start_matches('@').to_string(), &mut live, &mut queue);
+                }
+            }
+            continue;
+        }
+        let Some((base, slot)) = pending_vslots.pop() else { break };
+        for class in &classes {
+            if let Some(sym) = dispatch(class, &base, slot) {
+                push_sym(sym.trim_start_matches('@').to_string(), &mut live, &mut queue);
             }
         }
     }
-    Reached { bodies: live, classes }
+    Reached { bodies: live, classes, globals: live_globals }
 }
 
-/// What a program can reach: the bodies it can enter and the classes it can
-/// build.
+/// If `cond` is a local whose last definition in `blk` is an `IsInstance` or
+/// `DescIs(Class)` test, return the tested class name.
+fn block_class_guard<'a>(blk: &'a Block, cond: &Operand) -> Option<&'a str> {
+    let target = cond.local()?;
+    for st in blk.stmts.iter().rev() {
+        let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+        if *l != target {
+            continue;
+        }
+        return match rv {
+            RValue::IsInstance { class, .. } => Some(class.as_str()),
+            RValue::DescIs { ask: DescAsk::Class(class), .. } => Some(class.as_str()),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn place_global_reads(p: &Place, load: bool, out: &mut Vec<String>) {
+    match p {
+        Place::Global(g) if load => out.push(g.clone()),
+        Place::Index { index, .. } => operand_global_reads(index, out),
+        _ => {}
+    }
+}
+
+fn operand_global_reads(o: &Operand, out: &mut Vec<String>) {
+    if let Some(p) = o.place() {
+        place_global_reads(p, true, out);
+    }
+}
+
+fn callee_global_reads(c: &Callee, out: &mut Vec<String>) {
+    match c {
+        Callee::Lambda { closure: o, .. }
+        | Callee::Virtual { recv: o, .. }
+        | Callee::Bound { witness: o, .. }
+        | Callee::Closure(o)
+        | Callee::Foreign { ptr: o, .. } => operand_global_reads(o, out),
+        Callee::Static(_) | Callee::Runtime(_) | Callee::Intrinsic(..) => {}
+    }
+}
+
+fn rvalue_global_reads(rv: &RValue, out: &mut Vec<String>) {
+    if let RValue::Load(p) = rv {
+        place_global_reads(p, true, out);
+        return;
+    }
+    let mut copy = rv.clone();
+    rvalue_operands_mut(&mut copy, &mut |o| operand_global_reads(o, out));
+}
+
+/// Whether `scrutinee` is a local whose last definition in `blk` is
+/// `RValue::DescId`, meaning its switch arms are indexed by `described_ids`.
+fn block_is_desc_id(blk: &Block, scrutinee: &Operand) -> bool {
+    let Some(target) = scrutinee.local() else { return false };
+    for st in blk.stmts.iter().rev() {
+        let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+        if *l != target {
+            continue;
+        }
+        return matches!(rv, RValue::DescId(_));
+    }
+    false
+}
+
+/// Fold `IsInstance`, `DescIs(Class)` and `DescId` switch arms for classes no
+/// live code can construct, prune their unreachable blocks, and delete pure
+/// initialisers of globals no live code ever reads.
+pub fn prune_dead_guards(
+    bodies: &mut [Body],
+    live: &Reached,
+    desc_classes: &HashMap<i64, String>,
+    derives: &dyn Fn(&str, &str) -> bool,
+) {
+    let class_live = |k: &str| live.classes.iter().any(|c| derives(c, k));
+    for body in bodies.iter_mut() {
+        let mut folded_branch = false;
+        // Identify dead pure local chains feeding unread globals in entry/worker
+        // bodies (before RC inserts Dup/Drop) as well as bare static closures.
+        let mut dead_stmts: HashSet<(BlockId, usize)> = HashSet::default();
+        if body.is_entry || body.is_worker {
+            let mut use_count: Vec<u32> = vec![0; body.locals.len()];
+            let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; body.locals.len()];
+            let mut def_count: Vec<u32> = vec![0; body.locals.len()];
+            for (b, blk) in body.blocks.iter().enumerate() {
+                let b = b as BlockId;
+                for (i, st) in blk.stmts.iter().enumerate() {
+                    let (reads, write) = statement_effects(&st.kind);
+                    for l in reads {
+                        use_count[l as usize] += 1;
+                    }
+                    if let Some(w) = write {
+                        def_count[w as usize] += 1;
+                        def_loc[w as usize] = Some((b, i));
+                    }
+                }
+                for l in terminator_reads(&blk.term) {
+                    use_count[l as usize] += 1;
+                }
+                if let Some(w) = terminator_writes(&blk.term) {
+                    def_count[w as usize] += 1;
+                }
+            }
+            let is_pure_local = |start: LocalId, out: &mut Vec<(BlockId, usize)>| -> bool {
+                let mut stack = vec![start];
+                let mut seen = HashSet::default();
+                while let Some(l) = stack.pop() {
+                    if !seen.insert(l) {
+                        continue;
+                    }
+                    if def_count[l as usize] != 1 || use_count[l as usize] != 1 {
+                        return false;
+                    }
+                    let Some((db, di)) = def_loc[l as usize] else { return false };
+                    let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
+                        return false;
+                    };
+                    match rv {
+                        RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => {
+                            out.push((db, di));
+                        }
+                        RValue::Use(Operand::Const(_)) => {
+                            out.push((db, di));
+                        }
+                        RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)))
+                        | RValue::Load(Place::Local(src)) => {
+                            out.push((db, di));
+                            stack.push(*src);
+                        }
+                        RValue::Object { fields, spread, .. } if spread.is_empty() => {
+                            out.push((db, di));
+                            for f in fields {
+                                match f {
+                                    Operand::Const(_) => {}
+                                    Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => stack.push(*src),
+                                    _ => return false,
+                                }
+                            }
+                        }
+                        RValue::Array { items, .. } | RValue::Tuple { items, .. } => {
+                            out.push((db, di));
+                            for item in items {
+                                match item {
+                                    Operand::Const(_) => {}
+                                    Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => stack.push(*src),
+                                    _ => return false,
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                true
+            };
+            for (b, blk) in body.blocks.iter().enumerate() {
+                let b = b as BlockId;
+                for (i, st) in blk.stmts.iter().enumerate() {
+                    let StmtKind::Assign(Place::Global(g), rv) = &st.kind else { continue };
+                    if live.globals.contains(g) {
+                        continue;
+                    }
+                    let mut chain = Vec::new();
+                    let pure = match rv {
+                        RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => true,
+                        RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))) => {
+                            is_pure_local(*src, &mut chain)
+                        }
+                        _ => false,
+                    };
+                    if pure {
+                        dead_stmts.insert((b, i));
+                        dead_stmts.extend(chain);
+                    }
+                }
+            }
+        }
+        for (b, blk) in body.blocks.iter_mut().enumerate() {
+            let b = b as BlockId;
+            if !dead_stmts.is_empty() {
+                let mut idx = 0usize;
+                blk.stmts.retain(|_| {
+                    let keep = !dead_stmts.contains(&(b, idx));
+                    idx += 1;
+                    keep
+                });
+            }
+            let dead_guard = if let Term::If { cond, .. } = &blk.term {
+                block_class_guard(blk, cond).is_some_and(|k| !class_live(k))
+            } else {
+                false
+            };
+            let is_desc = matches!(&blk.term, Term::Switch { scrutinee, .. } if block_is_desc_id(blk, scrutinee));
+            for st in &mut blk.stmts {
+                if let StmtKind::Assign(_, rv) = &mut st.kind
+                    && let RValue::IsInstance { class, .. }
+                    | RValue::DescIs { ask: DescAsk::Class(class), .. } = rv
+                    && !class_live(class)
+                {
+                    *rv = RValue::Use(Operand::Const(Const::Bool(false)));
+                }
+            }
+            if dead_guard
+                && let Term::If { else_, .. } = blk.term
+            {
+                blk.term = Term::Goto(else_);
+                folded_branch = true;
+            } else if is_desc
+                && let Term::Switch { arms, .. } = &mut blk.term
+            {
+                let before = arms.len();
+                arms.retain(|(c, _)| {
+                    !matches!(c, Const::Int(id) if desc_classes.get(id).is_some_and(|cls| !class_live(cls)))
+                });
+                if arms.len() != before {
+                    folded_branch = true;
+                }
+            }
+        }
+        if folded_branch {
+            clear_unreachable(body);
+        }
+    }
+}
+
+/// What a program can reach: the bodies it can enter, the classes it can
+/// build, and the module globals live code reads.
 ///
 /// The second is what decides which vtables the module carries. A class
 /// nothing constructs can be the dynamic type of no value, so its table is
@@ -642,6 +1184,7 @@ pub fn reachable_bodies(
 pub struct Reached {
     pub bodies: HashSet<String>,
     pub classes: HashSet<String>,
+    pub globals: HashSet<String>,
 }
 
 /// The classes one body allocates.
@@ -685,20 +1228,16 @@ fn const_names(c: &Const, out: &mut Vec<String>) {
     }
 }
 
-fn callee_names(c: &Callee, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut Vec<String>) {
+fn callee_names(c: &Callee, out: &mut Vec<String>, vcalls: &mut Vec<(String, u32)>) {
     match c {
         Callee::Static(n) => out.push(n.trim_start_matches('@').to_string()),
         Callee::Lambda { func, closure } => {
             out.push(func.trim_start_matches('@').to_string());
             operand_names(closure, out);
         }
-        // Every implementation the slot can reach, which is the same answer
-        // `unwinding_bodies` takes for the same question. The vtable itself
-        // names them all anyway, so this only matters for a call the
-        // devirtualiser left virtual on a class the table below missed.
         Callee::Virtual { recv, class, slot } => {
             operand_names(recv, out);
-            out.extend(impls(class, *slot).iter().map(|n| n.trim_start_matches('@').to_string()));
+            vcalls.push((class.clone(), *slot));
         }
         Callee::Bound { witness, .. } => operand_names(witness, out),
         Callee::Closure(o) => operand_names(o, out),
@@ -709,7 +1248,7 @@ fn callee_names(c: &Callee, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut 
     }
 }
 
-fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut Vec<String>) {
+fn rvalue_names(rv: &RValue, out: &mut Vec<String>, vcalls: &mut Vec<(String, u32)>) {
     match rv {
         RValue::Use(o) | RValue::Unary(_, o) | RValue::Cast { val: o, .. }
         | RValue::Len(o) | RValue::NewCell(o) | RValue::Box(o, _) | RValue::Unbox(o, _)
@@ -787,13 +1326,24 @@ fn rvalue_names(rv: &RValue, impls: &dyn Fn(&str, u32) -> Vec<String>, out: &mut
         }
         RValue::IsInstance { value, .. } | RValue::UnionTag { value, .. }
         | RValue::DescIs { value, .. } | RValue::SumGet { value, .. }
-        | RValue::SumRetag { value, .. } | RValue::IfaceNew { value, .. }
-        | RValue::ViewOf { value, .. } | RValue::Recast { value, .. } => {
+        | RValue::SumRetag { value, .. } => {
             operand_names(value, out);
+        }
+        RValue::IfaceNew { value, vtable } => {
+            operand_names(value, out);
+            out.push(vtable.trim_start_matches('@').to_string());
+        }
+        RValue::ViewOf { value, view } => {
+            operand_names(value, out);
+            out.push(format!("ts.view.{view}"));
+        }
+        RValue::Recast { value, from, to } => {
+            operand_names(value, out);
+            out.push(format!("ts.recast.{from}.{to}"));
         }
         RValue::SumNew { value, .. } => operand_names(value, out),
         RValue::Call { func, args } => {
-            callee_names(func, impls, out);
+            callee_names(func, out, vcalls);
             for a in args {
                 operand_names(a, out);
             }
