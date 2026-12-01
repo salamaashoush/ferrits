@@ -10541,6 +10541,17 @@ impl<'a> Infer<'a> {
                     // static initialisers around it, so it declares nothing
                     // here and is walked by the checker and the builder.
                     ClassElement::StaticBlock(_) => {}
+                    ClassElement::TSIndexSignature(ix) => {
+                        let key = self.resolve(&ix.parameter.type_annotation.type_annotation);
+                        let keys = self.property_key_ty(ix.span);
+                        if !self.compatible(&key, &keys) {
+                            self.err(
+                                ix.span,
+                                format!("an index signature's keys must be strings, numbers or symbols; `{key}` is not"),
+                            );
+                        }
+                        let _ = self.resolve(&ix.type_annotation.type_annotation);
+                    }
                     _ => self.err(el.span(), "unsupported class element"),
                 }
             }

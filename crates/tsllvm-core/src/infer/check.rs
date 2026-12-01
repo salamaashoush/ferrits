@@ -2456,6 +2456,34 @@ impl<'a> Infer<'a> {
                         self.a.union_walks.insert(s.right.node_id());
                         e
                     }
+                    Ty::Unknown => {
+                        if matches!(arr, Ty::Any) { Ty::Any } else { Ty::Unknown }
+                    }
+                    Ty::Shape(_) | Ty::Iface(_) if self.a.iterator_of(&arr).is_some() => {
+                        let iterator = self.a.iterator_of(&arr).unwrap();
+                        match iterator.inner() {
+                            Ty::Gen(e, ..) | Ty::Iter(e) => (**e).clone(),
+                            Ty::AsyncGen(e) => {
+                                if !s.r#await {
+                                    self.err(
+                                        s.right.span(),
+                                        format!("`for await...of` is what walks an `{arr}`; a plain `for...of` cannot"),
+                                    );
+                                }
+                                (**e).clone()
+                            }
+                            _ => match self.a.iteration_protocol(&arr).and_then(|p| self.join_types(p.yielded)) {
+                                Some(e) => e,
+                                None => {
+                                    self.err(
+                                        s.right.span(),
+                                        format!("`for...of` cannot walk `{}`, whose iterator has no `next()` returning a step", self.a.show(&arr)),
+                                    );
+                                    Ty::Error
+                                }
+                            },
+                        }
+                    }
                     other => {
                         self.err(
                             s.right.span(),

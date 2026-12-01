@@ -1818,6 +1818,55 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// `for...of` over a structural/interface iterator `{ next(): { done, value } }`.
+    fn for_of_protocol_value(
+        &mut self,
+        s: &'a ForOfStatement<'a>,
+        d: &'a VariableDeclarator<'a>,
+        iter: Operand,
+        iter_ty: &Ty,
+    ) -> R<()> {
+        let elem = self.pattern_target_ty(&d.id).unwrap_or(Ty::Unknown);
+        let (head, body_b, end) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(head));
+        self.start(head);
+        let (step, step_ty, _) =
+            self.call_member_operands(iter.clone(), iter_ty, "next", Vec::new(), s.span)?;
+        let (done, _, _) = self.dispatch_steps(step.clone(), &step_ty, Ty::Bool, Repr::Int, s.span, |b, member, finished| {
+            Ok(match finished {
+                Some(f) => (RValue::Use(Operand::Const(Const::Bool(f))), Ty::Bool, Repr::Int),
+                None => {
+                    let (rv, t, r) = b.step_field(member, "done", s.span)?;
+                    let held = b.materialise(rv, t.clone(), r);
+                    (RValue::Use(b.truthy(held, &t)), Ty::Bool, Repr::Int)
+                }
+            })
+        })?;
+        let done = self.into_temp(done, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: done, then: end, else_: body_b });
+        self.start(body_b);
+        let (val, _, _) = self.dispatch_steps(step, &step_ty, elem.clone(), Repr::F64, s.span, |b, member, finished| {
+            if finished == Some(true) {
+                return Ok((RValue::Use(zero_of(&elem, Repr::F64)), elem.clone(), Repr::F64));
+            }
+            b.step_field(member, "value", s.span)
+        })?;
+        let v = self.materialise(val, elem.clone(), Repr::F64);
+        let (v, elem, er) = if s.r#await {
+            let (rv, t, r) = self.await_sync_element(v, elem, Repr::F64)?;
+            (self.materialise(rv, t.clone(), r), t, r)
+        } else {
+            (v, elem, Repr::F64)
+        };
+        self.bind_pattern(&d.id, v, &elem, er)?;
+        self.loops.push(LoopTargets { brk: end, cont: Some(head), finally_depth: self.cleanups.len() });
+        self.stmt(&s.body)?;
+        self.loops.pop();
+        self.terminate(Term::Goto(head));
+        self.start(end);
+        Ok(())
+    }
+
     /// The throw half of `IteratorClose`: `return()` runs, an error it
     /// raises is dropped, and the body's error is what leaves.
     fn close_protocol_on_throw(&mut self, iter: Operand, class: &str) -> R<()> {
@@ -2310,6 +2359,11 @@ impl<'a> Builder<'a> {
             }
             Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_) if self.a.iterator_of(&ity).is_some() => {
                 self.delegate_protocol(subject, &ity, span, result)
+            }
+            Ty::Unknown => {
+                let iterator = self.boxed_iterator(subject)?;
+                self.delegate_sync(iterator, Ty::Unknown, SyncIterator::Iterator)?;
+                result.map(|(ty, repr)| self.undefined_as(&ty, repr)).transpose()
             }
             _ => {
                 self.delegate_snapshot(subject, ity, span)?;
@@ -2813,6 +2867,25 @@ impl<'a> Builder<'a> {
             Ty::Map(..) if !s.r#await => return self.for_of_walk(s, d, subject, &subject_ty, Walk::Entries),
             Ty::Gen(e, ..) => return self.for_of_sync(s, d, subject, Arc::unwrap_or_clone(e), SyncIterator::Generator),
             Ty::Iter(e) => return self.for_of_sync(s, d, subject, Arc::unwrap_or_clone(e), SyncIterator::Iterator),
+            Ty::Unknown => {
+                let iterator = self.boxed_iterator(subject)?;
+                let elem = if matches!(subject_ty, Ty::Any) { Ty::Any } else { Ty::Unknown };
+                return self.for_of_sync(s, d, iterator, elem, SyncIterator::Iterator);
+            }
+            Ty::Shape(_) | Ty::Iface(_) if self.a.iterator_of(&subject_ty).is_some() => {
+                let (iterator, ity_iter, _) =
+                    self.call_member_operands(subject, &subject_ty, crate::infer::ITERATOR, Vec::new(), s.span)?;
+                return match ity_iter.inner().clone() {
+                    Ty::Gen(e, ..) => self.for_of_sync(s, d, iterator, Arc::unwrap_or_clone(e), SyncIterator::Generator),
+                    Ty::Iter(e) => self.for_of_sync(s, d, iterator, Arc::unwrap_or_clone(e), SyncIterator::Iterator),
+                    Ty::AsyncGen(e) => self.for_of_async_generator(s, d, iterator, Arc::unwrap_or_clone(e), StepPair::AGEN),
+                    Ty::Class(it) => {
+                        let elem = self.pattern_target_ty(&d.id).unwrap_or(Ty::Unknown);
+                        self.for_of_protocol(s, d, iterator, elem, &it)
+                    }
+                    _ => self.for_of_protocol_value(s, d, iterator, &ity_iter),
+                };
+            }
             Ty::FormData(value) => {
                 let (rv, ty, repr) = self.formdata_iterator(subject, &Ty::Sum(value), 2, s.span)?;
                 let iterator = self.materialise(rv, ty, repr);

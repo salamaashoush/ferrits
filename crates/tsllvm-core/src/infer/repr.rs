@@ -1519,6 +1519,7 @@ impl<'a> Infer<'a> {
                     // `number` element elsewhere. Without this the loop
                     // truncated every element it walked.
                     Some(Ty::TypedArray(p)) => p.repr() == Repr::F64,
+                    Some(Ty::Shape(_) | Ty::Iface(_)) => true,
                     _ => false,
                 };
                 if let ForStatementLeft::VariableDeclaration(d) = &s.left {
