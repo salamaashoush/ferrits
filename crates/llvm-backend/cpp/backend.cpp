@@ -16,6 +16,8 @@
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/ModuleSummaryAnalysis.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -294,6 +296,86 @@ int32_t tsllvm_compile_ir(
     out.clear_error();
     set_err(err_out, std::string("writing output file '") + out_path + "': " + msg);
     return 6;
+  }
+  return 0;
+}
+
+// Emits a native object file defining a single global read-only byte array
+// symbol (e.g. `icudt78_dat`, 16-byte aligned) directly from memory without
+// invoking an external assembler or C compiler.
+int32_t tsllvm_emit_data_object(
+    const char *symbol_cstr,
+    const uint8_t *data_ptr,
+    size_t data_len,
+    uint32_t align,
+    const char *out_path,
+    const char *triple_cstr,
+    char **err_out) {
+  init_targets_once();
+
+  std::string triple_str = (triple_cstr && triple_cstr[0] != '\0')
+      ? std::string(triple_cstr)
+      : llvm::sys::getDefaultTargetTriple();
+  llvm::Triple triple(triple_str);
+
+  std::string target_err;
+  const llvm::Target *target = llvm::TargetRegistry::lookupTarget(triple, target_err);
+  if (!target) {
+    set_err(err_out, "LLVM target lookup failed for '" + triple_str + "': " + target_err);
+    return 1;
+  }
+
+  llvm::TargetOptions topts;
+  topts.DataSections = true;
+  std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
+      triple,
+      "generic",
+      "",
+      topts,
+      llvm::Reloc::PIC_,
+      std::nullopt,
+      llvm::CodeGenOptLevel::None));
+  if (!tm) {
+    set_err(err_out, "LLVM could not create TargetMachine for '" + triple_str + "'");
+    return 2;
+  }
+
+  llvm::LLVMContext ctx;
+  llvm::Module mod("data", ctx);
+  mod.setTargetTriple(triple);
+  mod.setDataLayout(tm->createDataLayout());
+
+  llvm::Constant *init = llvm::ConstantDataArray::get(
+      ctx, llvm::ArrayRef<uint8_t>(data_ptr, data_len));
+  auto *gv = new llvm::GlobalVariable(
+      mod,
+      init->getType(),
+      /*isConstant=*/true,
+      llvm::GlobalValue::ExternalLinkage,
+      init,
+      symbol_cstr);
+  gv->setAlignment(llvm::Align(align > 0 ? align : 1));
+  gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
+
+  std::error_code ec;
+  llvm::raw_fd_ostream out(out_path, ec, llvm::sys::fs::OF_None);
+  if (ec) {
+    set_err(err_out, std::string("opening data object '") + out_path + "': " + ec.message());
+    return 3;
+  }
+
+  llvm::legacy::PassManager cg_pm;
+  if (tm->addPassesToEmitFile(cg_pm, out, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+    set_err(err_out, "LLVM TargetMachine cannot emit data object for '" + triple_str + "'");
+    return 4;
+  }
+  cg_pm.run(mod);
+  out.flush();
+  if (out.has_error()) {
+    std::string msg = out.error().message();
+    out.clear_error();
+    set_err(err_out, std::string("writing data object '") + out_path + "': " + msg);
+    return 5;
   }
   return 0;
 }

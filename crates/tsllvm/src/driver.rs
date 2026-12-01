@@ -15,7 +15,7 @@ use oxc_allocator::Allocator;
 use crate::cache::{cache_root, drop_scratch, scratch_dir, sweep_paced};
 use crate::runtime::objects::{
     base_cflags, icu_data_object, program_objects, program_objects_llvm, runtime_objects,
-    shard_count, IcuSlice,
+    shard_count, IcuSlice, PrebuiltRuntime,
 };
 use crate::toolchain::Toolchain;
 use crate::{build, coro, devirt, emit, fail, icu, infer, loader, mir, shard, verify, wasm};
@@ -477,8 +477,26 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // above. In the key as everything else here is: a flag set is an
     // archive of its own.
     cflags.extend(cflags_user.iter().cloned());
-    let runtime =
-        runtime_objects(&cflags, opt, sanitize, sanitize_flags, opts.fips_module, draws_2d(ir), tc);
+    let prebuilt = PrebuiltRuntime {
+        opt,
+        lto,
+        rc_check: opts.rc_check,
+        stats: opts.stats,
+        canvas: draws_2d(ir),
+        fips_module: opts.fips_module,
+        sanitize,
+        custom_cflags: !cflags_user.is_empty(),
+    };
+    let runtime = runtime_objects(
+        &cflags,
+        opt,
+        sanitize,
+        sanitize_flags,
+        opts.fips_module,
+        draws_2d(ir),
+        Some(&prebuilt),
+        tc,
+    );
 
     // Everything that reaches the program's own module, which is the key of
     // the object cache as well as the command that fills it.

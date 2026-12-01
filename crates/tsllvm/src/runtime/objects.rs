@@ -155,6 +155,97 @@ pub fn base_cflags(opt: &str) -> Vec<String> {
 /// every flag that reaches the C, and the bytes of every runtime source and
 /// header. Miss one of those and a build links a stale runtime against fresh
 /// IR, which is a wrong answer rather than a slow build.
+/// Deterministic identity for a standard host runtime archive that can be
+/// served from a prebuilt sysroot or prebuilt cache without invoking `clang`.
+pub struct PrebuiltRuntime<'a> {
+    pub opt: &'a str,
+    pub lto: crate::driver::Lto,
+    pub rc_check: bool,
+    pub stats: bool,
+    pub canvas: bool,
+    pub fips_module: bool,
+    pub sanitize: bool,
+    pub custom_cflags: bool,
+}
+
+impl PrebuiltRuntime<'_> {
+    fn filename(&self, tc: &Toolchain) -> Option<String> {
+        if !llvm_backend::available()
+            || std::env::var_os("TSLLVM_USE_CLANG").is_some()
+            || tc.cross()
+            || tc.wasm.is_some()
+            || self.sanitize
+            || self.stats
+            || self.fips_module
+            || self.custom_cflags
+        {
+            return None;
+        }
+        let lto_tag = match self.lto {
+            crate::driver::Lto::Off => "nolto",
+            crate::driver::Lto::Thin => "thinlto",
+            crate::driver::Lto::Fat => "fatlto",
+        };
+        let opt_tag = self.opt.trim_start_matches('-');
+        let llvm_major = llvm_backend::llvm_version().split('.').next().unwrap_or("0");
+        let arch = std::env::consts::ARCH;
+        let os = std::env::consts::OS;
+        let rc_tag = if self.rc_check { "-rc" } else { "" };
+        let canvas_tag = if self.canvas { "-canvas" } else { "" };
+        Some(format!(
+            "tsruntime-{arch}-{os}-{opt_tag}-{lto_tag}{rc_tag}{canvas_tag}-llvm{llvm_major}-{}-{}.a",
+            env!("TSLLVM_VENDOR_KEY"),
+            env!("TSLLVM_NATIVE_KEY"),
+        ))
+    }
+}
+
+fn find_prebuilt_archive(name: &str) -> Option<PathBuf> {
+    if let Ok(sysroot) = std::env::var("TSLLVM_SYSROOT") {
+        let p = PathBuf::from(sysroot).join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for rel in ["sysroot", "../lib/tsllvm/sysroot"] {
+            let p = dir.join(rel).join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let cached = cache_root().join("prebuilt").join(name);
+    if cached.is_file() {
+        touch(&cached);
+        return Some(cached);
+    }
+    None
+}
+
+fn publish_prebuilt_archive(archive: &Path, name: &str) {
+    let mut dirs = vec![cache_root().join("prebuilt")];
+    if let Ok(out) = std::env::var("TSLLVM_PREBUILD_DIR")
+        && !out.is_empty()
+    {
+        dirs.push(PathBuf::from(out));
+    }
+    for dir in dirs {
+        let dest = dir.join(name);
+        if dest.is_file() || std::fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        let staging = dir.join(format!(".{name}.{}", std::process::id()));
+        let copied = std::fs::hard_link(archive, &staging)
+            .or_else(|_| std::fs::copy(archive, &staging).map(|_| ()));
+        if copied.is_ok() && std::fs::rename(&staging, &dest).is_err() {
+            let _ = std::fs::remove_file(&staging);
+        }
+    }
+}
+
 pub fn runtime_objects(
     cflags: &[String],
     opt_level: &str,
@@ -162,8 +253,15 @@ pub fn runtime_objects(
     sanitize_flags: &[&str],
     fips_module: bool,
     canvas: bool,
+    prebuilt: Option<&PrebuiltRuntime<'_>>,
     tc: &Toolchain,
 ) -> Vec<PathBuf> {
+    let prebuilt_name = prebuilt.and_then(|p| p.filename(tc));
+    if let Some(ref name) = prebuilt_name
+        && let Some(found) = find_prebuilt_archive(name)
+    {
+        return vec![found];
+    }
     let units = runtime_units(cflags, opt_level, sanitize, sanitize_flags, fips_module, canvas, tc);
     // Two caches, split by whether anyone here edits the source.
     //
@@ -197,6 +295,9 @@ pub fn runtime_objects(
     // beside them the whole time.
     if archive.is_file() {
         touch(&cache);
+        if let Some(ref name) = prebuilt_name {
+            publish_prebuilt_archive(&archive, name);
+        }
         return vec![archive];
     }
     // Only what is about to be added is swept, so a hit costs no directory
@@ -228,7 +329,13 @@ pub fn runtime_objects(
     // Another build may have won the race, in which case its archive is as
     // good as this one: the key is the content.
     if std::fs::rename(&staging, &cache).is_err() && !archive.is_file() {
+        if let Some(ref name) = prebuilt_name {
+            publish_prebuilt_archive(&staged_archive, name);
+        }
         return vec![staged_archive];
+    }
+    if let Some(ref name) = prebuilt_name {
+        publish_prebuilt_archive(&archive, name);
     }
     vec![archive]
 }
@@ -751,13 +858,23 @@ pub fn icu_data_object(
             }
         }
     }
-    let data = dir.join("icudt78l.dat");
     if let Some(keep_at) = std::env::var_os("TSLLVM_ICU_SAVE") {
         let _ = std::fs::write(PathBuf::from(keep_at), &sliced);
     }
+    let obj = dir.join("icudata.o");
+    if llvm_backend::available()
+        && !tc.cross()
+        && tc.wasm.is_none()
+        && std::env::var_os("TSLLVM_USE_CLANG").is_none()
+    {
+        if let Err(e) = llvm_backend::emit_data_object("icudt78_dat", &sliced, 16, &obj, "") {
+            fail(&format!("could not emit ICU data object via LLVM: {e}"));
+        }
+        return Some(obj);
+    }
+    let data = dir.join("icudt78l.dat");
     std::fs::write(&data, &sliced)
         .unwrap_or_else(|e| fail(&format!("writing {}: {e}", data.display())));
-    let obj = dir.join("icudata.o");
     let asm = runtime_dir().join(ICU_DATA_UNIT);
     // The build directory first on the include path, so the `.incbin` finds
     // this program's package rather than the whole one beside the assembly.

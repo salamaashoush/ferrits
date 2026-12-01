@@ -198,7 +198,7 @@ fn window_close_settles_reads_before_signal_finalizers() {
             &["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", "-g"]
         } else { &[] };
         flags.extend(sanitizers.iter().map(|flag| (*flag).to_string()));
-        let objects = runtime_objects(&flags, "-O1", sanitize, sanitizers, false, false, &tc);
+        let objects = runtime_objects(&flags, "-O1", sanitize, sanitizers, false, false, None, &tc);
         let executable = scratch.0.join(if sanitize { "finalizer-sanitized" } else { "finalizer" });
         let (compiler, arguments) = tc.cc.split_first().unwrap();
         success(Command::new(compiler).args(arguments).current_dir(&root)

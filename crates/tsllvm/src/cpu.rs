@@ -138,6 +138,14 @@ impl Config {
     /// own, and a third of a small build.
     pub fn function_attributes(&self) -> Result<String, String> {
         use std::hash::{Hash, Hasher};
+        if self.target.is_none()
+            && self.flags.is_empty()
+            && llvm_backend::available()
+            && std::env::var_os("TSLLVM_USE_CLANG").is_none()
+            && let Some(attrs) = default_host_attributes()
+        {
+            return Ok(attrs.to_string());
+        }
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         let tc = crate::toolchain::Toolchain::select(self.target.clone());
         tc.hash_into(&mut hash);
@@ -302,6 +310,18 @@ impl Config {
             disabled,
             attributes,
         })
+    }
+}
+
+fn default_host_attributes() -> Option<&'static str> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some(
+            " \"target-cpu\"=\"x86-64-v2\" \"target-features\"=\"+cmov,+crc32,+cx16,+cx8,+fxsr,+mmx,+popcnt,+sahf,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+x87\"",
+        )
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some(" \"target-cpu\"=\"generic\"")
+    } else {
+        None
     }
 }
 

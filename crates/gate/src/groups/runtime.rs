@@ -151,7 +151,7 @@ fn archive() -> PathBuf {
     let tc = Toolchain::select(None);
     let mut cflags = base_cflags("-O3");
     cflags.push("-flto".into());
-    let mut objects = runtime_objects(&cflags, "-O3", false, &[], false, false, &tc);
+    let mut objects = runtime_objects(&cflags, "-O3", false, &[], false, false, None, &tc);
     objects.remove(0)
 }
 

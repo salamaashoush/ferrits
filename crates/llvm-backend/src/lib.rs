@@ -119,6 +119,15 @@ unsafe extern "C" {
         o3_extra_tuning: i32,
         err_out: *mut *mut c_char,
     ) -> i32;
+    fn tsllvm_emit_data_object(
+        symbol_cstr: *const c_char,
+        data_ptr: *const u8,
+        data_len: usize,
+        align: u32,
+        out_path: *const c_char,
+        triple_cstr: *const c_char,
+        err_out: *mut *mut c_char,
+    ) -> i32;
     fn tsllvm_link_elf(
         argc: i32,
         argv: *const *const c_char,
@@ -227,6 +236,55 @@ pub fn compile_ir(ir: &str, out_path: &Path, opts: &CodegenOpts) -> Result<(), S
     #[cfg(not(tsllvm_has_llvm))]
     {
         let _ = (ir, out_path, opts);
+        Err("tsllvm was built without in-process LLVM backend support".to_string())
+    }
+}
+
+/// Emits a native object file defining a single constant byte-array symbol
+/// (e.g. `icudt78_dat`) directly from memory without invoking an external
+/// compiler or assembler.
+pub fn emit_data_object(
+    symbol: &str,
+    data: &[u8],
+    align: u32,
+    out_path: &Path,
+    triple: &str,
+) -> Result<(), String> {
+    #[cfg(tsllvm_has_llvm)]
+    {
+        let sym_c = CString::new(symbol.as_bytes())
+            .map_err(|_| format!("symbol contains NUL byte: {symbol:?}"))?;
+        let out_c = CString::new(out_path.to_string_lossy().as_bytes())
+            .map_err(|_| format!("output path contains NUL byte: {}", out_path.display()))?;
+        let triple_c = CString::new(triple.as_bytes())
+            .map_err(|_| "target triple contains NUL byte".to_string())?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        // SAFETY: `data` bytes remain valid for the duration of the call; all
+        // C strings are NUL-terminated; `err_ptr` is freed if non-null.
+        let rc = unsafe {
+            tsllvm_emit_data_object(
+                sym_c.as_ptr(),
+                data.as_ptr(),
+                data.len(),
+                align,
+                out_c.as_ptr(),
+                triple_c.as_ptr(),
+                &mut err_ptr,
+            )
+        };
+        if rc == 0 {
+            if !err_ptr.is_null() {
+                let _ = take_owned_cstr(err_ptr);
+            }
+            Ok(())
+        } else {
+            let msg = take_owned_cstr(err_ptr);
+            Err(if msg.is_empty() { format!("LLVM data object emit failed with code {rc}") } else { msg })
+        }
+    }
+    #[cfg(not(tsllvm_has_llvm))]
+    {
+        let _ = (symbol, data, align, out_path, triple);
         Err("tsllvm was built without in-process LLVM backend support".to_string())
     }
 }
