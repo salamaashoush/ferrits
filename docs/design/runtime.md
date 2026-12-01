@@ -100,23 +100,55 @@ custom lowering in `build/lower/*.rs` in the same commit.
      at its error ceiling), preventing any checker/infer/runtime refactor from
      silently breaking real programs.
 
-## Prioritized C → TypeScript migration queue
+## Completed C → TypeScript migrations & measured Tier-1 boundaries
 
-Candidates ranked by maintenance burden removed vs. native coupling:
+### Completed migrations (`MAX_RUNTIME_C_UNITS`: `133 → 128`)
 
 1. **`runtime/diagnostics.c` (203 LOC)** → `lib/node/diagnostics_channel.ts`
-   *(completed in this refactor; also removes `rt/diagnostics.rs`,
-   `api/diagnostics_channel.rs`, `build/lower/diagnostics.rs`, and
-   `Ty::Channel` / `Ty::TracingChannel` compiler special cases).*
+   *(also deleted `rt/diagnostics.rs`, `api/diagnostics_channel.rs`,
+   `build/lower/diagnostics.rs`, `Ty::Channel`, `Ty::TracingChannel`, and
+   added `traceSync`/`tracePromise`; uncovered and fixed two escape-analysis
+   soundness bugs in `own/storage.rs`).*
 2. **`runtime/querystring.c` (412 LOC)** → `lib/node/querystring.ts`
-   (pure string parse/stringify over `encodeURIComponent` / `decodeURIComponent`).
-3. **`runtime/path.c` (724 LOC)** → `lib/node/path.ts`
-   (pure POSIX/Win32 string manipulation; only `path.resolve` reads `process.cwd()`).
-4. **`runtime/url.c` (772 LOC)** → `lib/global/url.ts` (once internal C HTTP
-   callers only need a tiny host/port/path extractor).
-5. **`runtime/glob.c` (3,208 LOC)** → `lib/node/internal/glob.ts` over thin
-   `fs.readdir` / `fs.lstat` primitives.
-6. **`runtime/os.c` (`process.report` formatting)** → TypeScript overlay
-   writing JSON via `node:fs` + `node:os`.
-7. **`runtime/stream.c` (2,662 LOC)** & **`runtime/readline.c` (513 LOC)** →
-   TypeScript state machines over thin async fd/socket read primitives.
+   *(also deleted `rt/querystring.rs`, `api/querystring.rs`,
+   `build/lower/querystring.rs`, and added `unescapeBuffer` + `ParseOptions` /
+   `StringifyOptions`; uncovered and fixed `Object.entries`/`Object.values`
+   widened-record lowering over `unknown` in `build/lower/object.rs`).*
+3. **`runtime/module.c` (39 LOC)** → `lib/node/module.ts` (`NODE_OVERLAYS`)
+   *(also deleted `rt/module.rs` and `TsRecCompileCache`, restored Node's
+   `status,message` property order, and fixed `loader.rs` to load
+   `NODE_SOURCES` / `NODE_OVERLAYS` for `process.getBuiltinModule(...)` without
+   a top-level `import`).*
+4. **`runtime/sse.c` (316 LOC) + `runtime/eventsource.c` (395 LOC)** →
+   `lib/global/sse.ts` + `lib/global/eventsource.ts` (separate `GLOBAL_SOURCES`
+   so servers never pull `fetch`/BoringSSL; also deleted `runtime/sse.h`,
+   `rt/sse.rs`, `api/sse.rs`, `api/event.rs`'s `EventSource.prototype`, and
+   `Ty::ServerSentEvents` / `Ty::EventSource`).*
+
+### Audited and deliberately kept in Tier 1 (measured native advantage or lifecycle coupling)
+
+Before migrating any C unit, benchmark it against Node/Bun and check RC-drop
+lifecycle requirements. The following units were audited and belong in Tier 1:
+
+- **`runtime/path.c` (724 LOC)**: stack-buffer zero-intermediate-alloc byte
+  kernel (`28 ms` vs Node `135 ms` on `benchmarks/micro/nodepath.ts` — 4.8× faster).
+- **`runtime/glob.c` (3,208 LOC)**: pruned segment-machine directory walker
+  (`4 ms` vs Node `45 ms` / Bun `30 ms` on `benchmarks/micro/glob.ts` — 10× faster than Node).
+- **`runtime/readline.c` (513 LOC)**: direct fd poll + line-queue byte splitter
+  (`7 ms` vs Node `27 ms` on `benchmarks/micro/readline.ts` — 3.9× faster than Node).
+- **`runtime/url.c` (772 LOC)**: thin shim over vendored C++ `ada` WHATWG parser.
+- **`runtime/histogram.c` (444 LOC)**: `IntervalHistogram` requires a non-owning
+  RC-drop destructor (`ts_histogram_drop → tsi_repeat_cancel`) to avoid timer
+  reference cycles (`tests/leaks/event_loop_delay.ts`) plus 64-bit `tsi_repeat_new`
+  intervals (`2**32 + 1` ms); `createHistogram` and `createSlidingWindowHistogram`
+  already live in `lib/node/perf_hooks.ts`.
+- **`runtime/blob.c` (375 LOC) & `runtime/formdata.c` (536 LOC)**: directly
+  shared with `message.c`, `ws.c`, `ws_web.c`, and `clone.c` on the HTTP/WS path.
+
+### Future policy
+
+All **new** high-level Node, Web, and ECMAScript surfaces (especially new
+`node:*` utilities, option bags, iterators, and `process.report`-style JSON
+builders) must be written in TypeScript under `lib/`. Adding a new `.c` unit
+fails `just abi` (`MAX_RUNTIME_C_UNITS = 128`) unless it is a genuine Tier-1
+native primitive, OS syscall, or vendored C/C++ library shim.

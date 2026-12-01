@@ -3608,40 +3608,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The few members whose lowering is not a call with rearranged arguments.
-    fn module_custom(
-        &mut self,
-        module: &str,
-        member: &str,
-        args: Vec<Operand>,
-        ret: Ty,
-        ret_repr: Repr,
-        span: Span,
-    ) -> R<(RValue, Ty, Repr)> {
-        match (module, member) {
-            // path.join takes any number of segments, so they are packed into
-            // an array the runtime walks.
-            ("path", "join") | ("path", "resolve") => {
-                let arr = self.into_temp(
-                    RValue::Array {
-                        elem: Ty::Str,
-                        elem_repr: Repr::F64,
-                        items: args, on_stack: false
-                    },
-                    Ty::Array(Arc::new(Ty::Str)),
-                    Repr::F64,
-                );
-                let rv = self.rt_call("ts_path_join", vec![arr], ret.clone(), ret_repr);
-                Ok((rv, ret, ret_repr))
-            }
-            _ => err(self.file, 
-                span,
-                format!("`{module}.{member}` is not supported yet in the MIR builder"),
-            ),
-        }
-    }
-
-
     /// A literal of callbacks at a call site, lowered to one closure per name
     /// in the order the runtime helper takes them.
     ///
