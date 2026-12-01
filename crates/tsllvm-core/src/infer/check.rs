@@ -1395,6 +1395,24 @@ impl<'a> Infer<'a> {
         relation.compatible(got, want)
     }
 
+    /// Structural subtype check for interface `extends` property narrowing:
+    /// allows covariant sub-interfaces and optional-to-required narrowing
+    /// without mutating `viewed` or `boxed` until a value actually crosses.
+    pub fn extends_structural(&self, got: &Ty, want: &Ty) -> bool {
+        let viewed = std::cell::RefCell::new(rustc_hash::FxHashSet::default());
+        let boxed = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let widened = std::cell::RefCell::new(rustc_hash::FxHashSet::default());
+        let relation = crate::relation::TypeRelation {
+            boxed: &boxed,
+            viewed: &viewed,
+            widened: &widened,
+            no_views: false,
+            type_level: true,
+            ..self.type_relation()
+        };
+        relation.compatible(got, want)
+    }
+
     /// Whether `got as want` is a brand and nothing else: `TypeRelation::rebrand`.
     pub fn rebrand(&self, got: &Ty, want: &Ty) -> bool {
         self.type_relation().rebrand(got, want)

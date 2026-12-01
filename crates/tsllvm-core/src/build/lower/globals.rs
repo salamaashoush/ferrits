@@ -13,6 +13,19 @@ pub fn call<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     }
 }
 
+/// First-class value lowering for `globalThis.Boolean` (`(v?: unknown) => boolean`).
+pub fn boolean_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    _span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((o, ty, _)) = values.first() else {
+        return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+    };
+    let truth = b.truthy(o.clone(), ty);
+    Ok((RValue::Use(truth), Ty::Bool, Repr::Int))
+}
+
 /// `BigInt(x)`, which takes four types and turns each into a value of no
 /// fixed width.
 ///

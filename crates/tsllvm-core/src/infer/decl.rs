@@ -2304,7 +2304,9 @@ impl<'a> Infer<'a> {
         // being built is the base's member with the same fields at the same
         // offsets, and the walk that decides so has to be able to see them.
         for c in conflicts {
-            if c.own_repr == c.base_repr && self.compatible_strict(&c.own, &c.base) {
+            if (c.own_repr == c.base_repr && self.compatible_strict(&c.own, &c.base))
+                || self.extends_structural(&c.own, &c.base)
+            {
                 continue;
             }
             let (o, b, name) = (c.own, c.base, c.base_name);

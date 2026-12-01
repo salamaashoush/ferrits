@@ -2357,6 +2357,7 @@ impl<'a> Builder<'a> {
                 self.delegate_async_generator(subject, Arc::unwrap_or_clone(e), span)?;
                 result.map(|(ty, repr)| self.undefined_as(&ty, repr)).transpose()
             }
+            Ty::Never => Ok(None),
             Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_) if self.a.iterator_of(&ity).is_some() => {
                 self.delegate_protocol(subject, &ity, span, result)
             }

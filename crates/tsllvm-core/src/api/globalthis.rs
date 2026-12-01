@@ -52,5 +52,7 @@ members! {
         fn clearInterval(Timeout) -> Void = Lower::Rt("ts_clear_timeout", &[At(0)]);
         fn queueMicrotask((Fn() -> Void)) -> Void =
             Lower::Custom(crate::build::lower::globals::call);
+        opt0 Boolean(Unknown) -> Bool value crate::build::lower::globals::boolean_value =
+            Lower::Custom(crate::build::lower::globals::call);
     }
 }

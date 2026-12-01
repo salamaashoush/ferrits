@@ -307,6 +307,7 @@ impl<'a> Infer<'a> {
             }
             Ty::Array(t) | Ty::Iter(t) | Ty::Set(t) => Some(((**t).clone(), Ty::Undef)),
             Ty::Str => Some((Ty::Str, Ty::Undef)),
+            Ty::Never => Some((Ty::Never, Ty::Never)),
             Ty::Unknown => {
                 let e = if matches!(subject, Ty::Any) { Ty::Any } else { Ty::Unknown };
                 Some((e.clone(), e))
