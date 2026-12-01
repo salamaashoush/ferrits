@@ -60,6 +60,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_promise_value_ops", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_promise_release_value", "void", &["ptr", "i64"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_promise_holds", "void", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_promise_mark_handled", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // Cancellation. `ts_signal_check` raises where the signal has already
     // aborted, and so does `ts_await_value` for a task the signal cancelled,
     // which is why that one has never been `nounwind`.

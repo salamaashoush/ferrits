@@ -56,7 +56,8 @@ members! {
         // reaches into a promise's rejection tracking.
         opt1 debounce(_, Num, Opts) -> _ = Lower::Todo;
         opt1 throttle(_, Num, Opts) -> _ = Lower::Todo;
-        fn markPromiseAsHandled(_) -> Void = Lower::Todo;
+        fn markPromiseAsHandled(_) -> Void from mark_promise_ty =
+            Lower::Custom(crate::build::lower::util::mark_promise_as_handled);
         // The same walk `assert.deepStrictEqual` is, answering rather than
         // throwing. One implementation on purpose: the list of what counts as
         // equal lived in three places once, in `crypto`, and the disagreement
@@ -141,4 +142,16 @@ members! {
         fn isWeakMap(_) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
         fn isWeakSet(_) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
     }
+}
+
+fn mark_promise_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let Some(arg) = r.args().first() else {
+        return Err("`util.markPromiseAsHandled` requires a Promise argument".into());
+    };
+    if !matches!(arg.inner(), Ty::Promise(_)) {
+        return Err(format!(
+            "`util.markPromiseAsHandled` expects a `Promise`, found `{arg}`"
+        ));
+    }
+    Ok(Ty::Void)
 }

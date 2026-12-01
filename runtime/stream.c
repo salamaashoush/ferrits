@@ -1192,6 +1192,9 @@ struct TsWritable {
   // What it failed with, which is the readable's rule from the other end:
   // every write, `ready` and `closed` from then on rejects with this value.
   StreamReason reason;
+  // Lazily allocated `AbortSignal` exposed by `WritableStreamDefaultController.signal`.
+  TsSignal *signal;
+  int32_t aborted;
 };
 
 static void writable_flush(TsWritable *w);
@@ -1249,6 +1252,7 @@ void ts_writable_drop(void *p) {
   if (w->on_write) ts_closure_drop(w->on_write);
   if (w->on_close) ts_closure_drop(w->on_close);
   if (w->on_abort) ts_closure_drop(w->on_abort);
+  if (w->signal) ts_signal_drop(w->signal);
   writable_let_go(w);
   ts_free(w, (int64_t)sizeof(TsWritable));
 }
@@ -1516,6 +1520,16 @@ static void writable_fail_with(TsWritable *w, StreamReason reason, int abort) {
   }
   w->state = WRITABLE_ERRORED;
   w->reason = reason;
+  if (abort) {
+    w->aborted = 1;
+    if (w->signal && !ts_signal_aborted(w->signal)) {
+      if (w->reason.value && w->reason.ops == tsi_error_ops) {
+        ts_signal_abort(w->signal, w->reason.value, tsi_error_ops);
+      } else {
+        ts_signal_abort_default(w->signal);
+      }
+    }
+  }
   if (w->sops && w->sops->abort) {
     w->sops->abort(w->sink);
   } else if (abort && w->on_abort) {
@@ -1712,6 +1726,23 @@ TsPromise *ts_writable_abort(TsWritable *w) {
 void ts_wcontroller_error(TsWritable *w, void *reason) {
   StreamReason given = {reason, tsi_unknown_ops};
   writable_fail_with(w, reason_share(&given), 0);
+}
+
+TsSignal *ts_wcontroller_signal(TsWritable *w);
+TsSignal *ts_wcontroller_signal(TsWritable *w) {
+  if (!w) return ts_signal_new();
+  if (!w->signal) {
+    w->signal = ts_signal_new();
+    if (w->aborted) {
+      if (w->reason.value && w->reason.ops == tsi_error_ops) {
+        ts_signal_abort(w->signal, w->reason.value, tsi_error_ops);
+      } else {
+        ts_signal_abort_default(w->signal);
+      }
+    }
+  }
+  ts_signal_dup(w->signal);
+  return w->signal;
 }
 
 // ------------------------------------------------------------- the writer

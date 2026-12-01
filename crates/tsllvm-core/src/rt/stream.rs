@@ -60,9 +60,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_writable_lock", "void", &["ptr"], Flag::LOOP),
     rt("ts_writable_unlock", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_writable_close", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
-    rt("ts_writable_abort", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_writable_abort", "ptr", &["ptr"], Flag::LOOP),
     rt("ts_writable_get_writer", "ptr", &["ptr"], Flag::LOOP),
-    rt("ts_wcontroller_error", "void", &["ptr", "ptr"], f3(Flag::NOUNWIND, Flag::LOOP, Flag::UNKNOWN)),
+    rt("ts_wcontroller_error", "void", &["ptr", "ptr"], f(Flag::LOOP, Flag::UNKNOWN)),
+    rt("ts_wcontroller_signal", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // A write calls the sink, which is code the program wrote, so it unwinds.
     rt("ts_writer_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_writer_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),

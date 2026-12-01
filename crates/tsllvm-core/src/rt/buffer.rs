@@ -30,6 +30,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The length has to divide the width or node throws.
     rt("ts_buf_swap", "ptr", &["ptr", "i64"], Flag::NONE),
     rt("ts_buf_inspect", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_buf_to_json", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     // An offset outside the buffer is a `RangeError`, so both throw.
     rt("ts_buf_write_num", "i64", &["ptr", "double", "double", "i64", "i32"], Flag::NONE),
     rt("ts_buf_write_big", "i64", &["ptr", "double", "ptr", "i64", "i32"], Flag::NONE),

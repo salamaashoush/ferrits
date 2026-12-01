@@ -69,7 +69,7 @@ macro_rules! records {
                     omits: &[$($(stringify!($o)),*)?],
                     fields: || vec![$(Field {
                         optional: false,
-                        name: stringify!($f).into(),
+                        name: stringify!($f).trim_start_matches("r#").into(),
                         ty: t!(&Ty::Void, $t),
                         // Every field but a boolean is a pointer or a double,
                         // and a boolean is neither: read back at `Repr::F64` a
@@ -118,6 +118,8 @@ records! {
     GPUBlendComponentRaw { dstFactor: Str, operation: Str, srcFactor: Str }
     GPUBlendStateRaw { alpha: (Rec<GPUBlendComponentRaw>), color: (Rec<GPUBlendComponentRaw>) }
     GPUColorTargetStateRaw { blend: (Opt<(Rec<GPUBlendStateRaw>)>), format: Str, writeMask: Num }
+    // `Buffer.prototype.toJSON()`: `{ type: "Buffer", data: number[] }`.
+    BufferJson { r#type: Str, data: [Num] }
     GPUFragmentStateRaw { constantNames: [Str], constantValues: (Prim<F64>), entryPoint: Str, hasEntryPoint: Bool, module: GPUValue, targets: [(Null<(Rec<GPUColorTargetStateRaw>)>)] }
     GPUPrimitiveStateRaw { cullMode: Str, frontFace: Str, stripIndexFormat: Str, topology: Str, unclippedDepth: Bool }
     GPUMultisampleStateRaw { alphaToCoverageEnabled: Bool, count: Num, mask: Num }

@@ -86,11 +86,20 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// Whether a value of this type is, or resolves to, an array of numbers.
-    fn num_array(t: &Ty) -> bool {
+    /// Whether a value of this type is, resolves to, or is a runtime-built
+    /// record holding an array of numbers.
+    fn num_array(&self, t: &Ty) -> bool {
         match t.inner() {
             Ty::Array(e) => e.is_num(),
-            Ty::Promise(p) => Self::num_array(p),
+            Ty::Promise(p) => self.num_array(p),
+            Ty::Shape(s)
+                if self.a.shapes[*s as usize]
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("@rec ")) =>
+            {
+                self.a.shapes[*s as usize].fields.iter().any(|f| self.num_array(&f.ty))
+            }
             _ => false,
         }
     }
@@ -2157,7 +2166,7 @@ impl<'a> Infer<'a> {
                 self.rp_spreads(&c.arguments);
                 let r = self.rp_call(c);
                 let t = self.ty_at_opt(e.node_id());
-                if t.is_some_and(|t| Self::num_array(&t)) && !self.borrows_payload(e) {
+                if t.is_some_and(|t| self.num_array(&t)) && !self.borrows_payload(e) {
                     self.demote_elem();
                 }
                 // `Array.from(floats, f)` copies the typed array into an
@@ -2883,7 +2892,7 @@ impl<'a> Infer<'a> {
                 // integral anyway.
                 if matches!(prop.as_str(), "map" | "flatMap") {
                     let out = self.ty_at_opt(c.node_id());
-                    if out.is_some_and(|t| Self::num_array(&t)) {
+                    if out.is_some_and(|t| self.num_array(&t)) {
                         let arg = c.arguments.first().and_then(|a| a.as_expression());
                         if self.callback_nat_ret(arg) == Repr::F64 {
                             self.demote_elem();

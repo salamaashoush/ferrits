@@ -741,3 +741,26 @@ double ts_buf_index_of_byte(TsArray *b, double v, double offset, int32_t last) {
   if (v != v) byte = 0;
   return buf_search(b, &byte, 1, offset, last);
 }
+
+// `Buffer.prototype.toJSON()`: `{ type: "Buffer", data: number[] }`.
+// Fields in C struct are in alphabetical order (`data`, `type`).
+typedef struct {
+  TsArray *data;
+  TsString *type;
+} TsRecBufferJson;
+
+TsRecBufferJson *ts_buf_to_json(TsArray *b, const TsElemOps *ops);
+TsRecBufferJson *ts_buf_to_json(TsArray *b, const TsElemOps *ops) {
+  (void)ops;
+  int64_t n = b ? b->len : 0;
+  TsArray *arr = ts_array_new(8, n, NULL);
+  double *out = (double *)(void *)arr->data;
+  const unsigned char *src = b ? (const unsigned char *)b->data : NULL;
+  for (int64_t i = 0; i < n; i++) {
+    out[i] = (double)src[i];
+  }
+  TsRecBufferJson *r = ts_alloc((int64_t)sizeof *r);
+  r->data = arr;
+  r->type = ts_str_new_lit("Buffer");
+  return r;
+}

@@ -129,18 +129,8 @@ members! {
         fn compare(Buffer) -> Num = Lower::Rt("ts_buf_compare", &[Recv, At(0)]);
         opt1 copy(Buffer, Num, Num, Num) -> Num =
             Lower::Rt("ts_buf_copy", &[Recv, At(0), AtOr(1, I(0)), AtOr(2, I(0)), AtOrLen(3)]);
-        // Declared and not built, and the reason is the record rather than the
-        // walk. It answers `{ type: "Buffer", data: number[] }`, whose first
-        // field is named `type`, which `records!` cannot spell because it
-        // takes an `ident` and `type` is a Rust keyword, and whose second is
-        // an array of numbers, which no record here has: a record's fields are
-        // scalars and one nested record.
-        //
-        // What a program actually reaches this through is
-        // `JSON.stringify(buf)`, and that answers node's shape:
-        // `src/build/lower/json.rs` writes it where the type is known, which
-        // is the same place it decides everything else about a document.
-        opt0 toJSON() -> Str = Lower::Todo;
+        // `{ type: "Buffer", data: number[] }` in node's enumeration order.
+        opt0 toJSON() -> _ from buf_json_ty = Lower::Rt("ts_buf_to_json", &[Recv, Ops]);
 
         // One byte has no byte order, which is why these four take no suffix.
         opt1 readUInt8(Num) -> Num =
@@ -239,4 +229,8 @@ members! {
 /// encoding gets accepted in one place and refused in the other.
 pub fn enc_ty() -> Ty {
     t!(&Ty::Void, BufEnc)
+}
+
+fn buf_json_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    record::ty(r, "BufferJson")
 }

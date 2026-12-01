@@ -112,6 +112,7 @@ int32_t ts_immediate_has_ref(void *p);
 void *ts_signal_new(void);
 void *ts_signal_aborted_with(void *reason, const TsElemOps *ops);
 void *ts_signal_aborted_default(void);
+void ts_signal_abort(TsSignal *s, void *reason, const TsElemOps *ops);
 void ts_signal_abort_default(TsSignal *s);
 void *ts_signal_timeout(double ms);
 void *ts_signal_any(TsArray *signals);

@@ -941,6 +941,11 @@ void tsi_promise_handled(TsPromise *p) {
   if (p) p->handled = 1;
 }
 
+void ts_promise_mark_handled(TsPromise *p);
+void ts_promise_mark_handled(TsPromise *p) {
+  tsi_promise_handled(p);
+}
+
 // Handed over rather than lent, exactly as the string and array cases are.
 void tsi_promise_settle_ptr(TsPromise *p, void *v) {
   uint64_t bits = 0;

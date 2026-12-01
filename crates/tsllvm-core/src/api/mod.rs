@@ -976,6 +976,7 @@ macro_rules! t {
     };
     ($r:expr, Set<$inner:tt>) => { Ty::Set(Arc::new(t!($r, $inner))) };
     ($r:expr, Iter<$inner:tt>) => { Ty::Iter(Arc::new(t!($r, $inner))) };
+    ($r:expr, AsyncGen<$inner:tt>) => { Ty::AsyncGen(Arc::new(t!($r, $inner))) };
     // A callback, which every array method that takes one needs.
     ($r:expr, Fn($($p:tt),*) -> $fr:tt) => {
         Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![$(t!($r, $p)),*], t!($r, $fr))))

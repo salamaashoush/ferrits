@@ -70,11 +70,8 @@ members! {
         // signature here the table cannot spell, so `infer.rs` has the arm.
         fn pipeThrough((Transform<Elem, Elem>)) -> (Stream<Elem>) = Lower::Custom(crate::build::lower::stream::pipe_through);
 
-        // The async iterator `for await` already is. Spelling it out would
-        // answer an object with `next` on it, which is the lowering rather than
-        // the loop, and nothing here needs one yet. `ReadableStream.from` is a
-        // static rather than a member and is named where the statics are.
-        fn values() -> Void = Lower::Todo;
+        // An async iterator over the stream's chunks.
+        fn values() -> (AsyncGen<Elem>) = Lower::Rt("ts_stream_values", &[Recv]);
     }
 
     // What `read()` answers is `{ value, done }`, which is a layout rather than
@@ -138,9 +135,8 @@ members! {
     "WritableStreamDefaultController.prototype" {
         opt0 error(Unknown) -> Void =
             Lower::Rt("ts_wcontroller_error", &[Recv, AtOr(0, Lit::Undef)]);
-        // An `AbortSignal` that fires when the stream is aborted. Raising one
-        // from the runtime is what it needs and nothing does that yet.
-        prop signal() -> Void = Lower::Todo;
+        // An `AbortSignal` that fires when the writable stream is aborted or errored.
+        prop signal() -> Signal = Lower::Rt("ts_wcontroller_signal", &[Recv]);
     }
 
     "TransformStream.prototype" {
