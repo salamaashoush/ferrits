@@ -4717,6 +4717,11 @@ pub struct Infer<'a> {
     /// Shapes are reserved before their body is read; completion can replace
     /// the reservation with a callable or dictionary type.
     instantiations: HashMap<InstantiationKey, Ty>,
+    /// Active generic interface declarations currently on the instantiation
+    /// stack `(file, name, reserved_shape_idx)`, used to detect self-expanding
+    /// polymorphic towers (`Foo<T>` -> `Wrap<Foo<T>>` -> `Foo<Wrap<...>>`)
+    /// before combinatorial blowup.
+    active_generic_shapes: Vec<(FileId, String, u32)>,
     /// The generic aliases whose bodies are being read, and for each the
     /// layout reserved for it by a use of itself met on the way, if one was.
     instances_open: HashMap<InstantiationKey, Option<u32>>,
@@ -5464,6 +5469,7 @@ fn typed<'a>(
         pending_instances: Vec::new(),
         return_inference_depth: 0,
         instantiations: HashMap::default(),
+        active_generic_shapes: Vec::new(),
         instances_open: HashMap::default(),
         instances_held: HashMap::default(),
         fresh_instances: None,

@@ -4425,6 +4425,17 @@ impl<'a> Infer<'a> {
                 name.to_string(),
                 g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect(),
             );
+            if let Some(ty) = self.instantiations.get(&id) {
+                return match ty {
+                    Ty::Shape(i) | Ty::Iface(i) => {
+                        if self.a.shapes[*i as usize].fields.is_empty() {
+                            self.base_unfilled = true;
+                        }
+                        self.a.shape_ty(*i)
+                    }
+                    other => other.clone(),
+                };
+            }
             if lays_out(g.body)
                 && let Some(reserved) = self.instances_open.get(&id).copied()
             {
@@ -4472,12 +4483,18 @@ impl<'a> Infer<'a> {
                 self.instances_open.insert(id.clone(), None);
                 self.instances_held.insert(id.clone(), (self.type_container_depth, None));
             }
+            let errs_before = self.errors.len();
+            let outer_unfilled = std::mem::take(&mut self.base_unfilled);
+            let outer_unnamed = std::mem::take(&mut self.key_unnamed);
             let save = self.file;
             self.file = g.file;
             self.type_params.push(args);
             let t = self.resolve(g.body);
             self.type_params.pop();
             self.file = save;
+            let provisional = self.base_unfilled || self.key_unnamed;
+            self.base_unfilled = outer_unfilled || self.base_unfilled;
+            self.key_unnamed = outer_unnamed || self.key_unnamed;
             let reserved = if outermost { self.instances_open.remove(&id).flatten() } else { None };
             let held = if outermost { self.instances_held.remove(&id).and_then(|(_, sum)| sum) } else { None };
             if let Some(index) = held {
@@ -4499,13 +4516,34 @@ impl<'a> Infer<'a> {
                 self.alias_sums.insert(id, (answer.clone(), None));
                 return answer;
             }
-            let Some(idx) = reserved else { return t };
+            let can_cache = outermost
+                && !provisional
+                && !self.member_read_pending
+                && self.errors.len() == errs_before
+                && t != Ty::Error
+                && self.instances_held.values().all(|(_, sum)| sum.is_none());
+            let Some(idx) = reserved else {
+                if can_cache {
+                    if let Some(log) = &mut self.fresh_instances {
+                        log.push(id.clone());
+                    }
+                    self.instantiations.insert(id, t.clone());
+                }
+                return t;
+            };
             return match t.inner() {
                 Ty::Shape(built) | Ty::Iface(built) if !t.is_opt() => {
                     let mut filled = self.a.shapes[*built as usize].clone();
                     filled.name = Some(name.to_string());
                     self.a.shapes[idx as usize] = filled;
-                    self.a.shape_ty(idx)
+                    let answer = self.a.shape_ty(idx);
+                    if can_cache {
+                        if let Some(log) = &mut self.fresh_instances {
+                            log.push(id.clone());
+                        }
+                        self.instantiations.insert(id, answer.clone());
+                    }
+                    answer
                 }
                 Ty::Error => t,
                 _ => {
@@ -4547,11 +4585,19 @@ impl<'a> Infer<'a> {
                 other => other.clone(),
             };
         }
-        if self.type_params.len() > 32 {
+        let same_depth = self
+            .active_generic_shapes
+            .iter()
+            .filter(|(f, n, _)| *f == from && n == name)
+            .count();
+        let expanding_cycle = same_depth >= 1
+            && id.2.iter().any(|arg| self.ty_mentions_active_shape(arg, 0));
+        if self.type_params.len() > 32 || same_depth >= 3 || expanding_cycle {
             self.err(span, format!("`{name}` instantiates itself without end"));
             return Ty::Error;
         }
         let idx = self.a.shapes.len() as u32;
+        self.active_generic_shapes.push((from, name.to_string(), idx));
         // Declared as an interface, so it is one however many arguments it
         // was given: a generic interface whose members are all methods is what
         // a value satisfies rather than a layout it has. Reserving it without
@@ -4633,6 +4679,7 @@ impl<'a> Infer<'a> {
                 }
                 self.instantiations.insert(id, Ty::Fn(Arc::new(f.clone())));
                 self.lay_out_deferred();
+                self.active_generic_shapes.pop();
                 return Ty::Fn(Arc::new(f));
             }
         }
@@ -4703,9 +4750,61 @@ impl<'a> Infer<'a> {
         self.key_unnamed = outer_unnamed;
         self.type_params.pop();
         self.file = save;
+        self.active_generic_shapes.pop();
         let ty = built.unwrap_or_else(|| self.a.shape_ty(idx));
         self.instantiations.insert(id, ty.clone());
         ty
+    }
+
+    /// Whether `ty` transitively references a generic interface shape currently
+    /// being instantiated on `active_generic_shapes`, signaling a self-expanding
+    /// polymorphic type tower (`Foo<T> -> Wrap<Foo<T>> -> Foo<...>`).
+    fn ty_mentions_active_shape(&self, ty: &Ty, depth: usize) -> bool {
+        if depth >= 6 || self.active_generic_shapes.is_empty() {
+            return false;
+        }
+        match ty {
+            Ty::Shape(i) | Ty::Iface(i) => {
+                if self.active_generic_shapes.iter().any(|(_, _, s)| s == i) {
+                    return true;
+                }
+                if let Some((_, args)) = self.a.shape_origin.get(i) {
+                    return args.iter().any(|a| self.ty_mentions_active_shape(a, depth + 1));
+                }
+                false
+            }
+            Ty::Opt(inner, _)
+            | Ty::Array(inner)
+            | Ty::ArrayMin(inner, _)
+            | Ty::Promise(inner)
+            | Ty::Set(inner)
+            | Ty::Dict(inner)
+            | Ty::Iter(inner)
+            | Ty::AsyncGen(inner) => self.ty_mentions_active_shape(inner, depth + 1),
+            Ty::Gen(a, b, c) => {
+                self.ty_mentions_active_shape(a, depth + 1)
+                    || self.ty_mentions_active_shape(b, depth + 1)
+                    || self.ty_mentions_active_shape(c, depth + 1)
+            }
+            Ty::Map(k, v) => {
+                self.ty_mentions_active_shape(k, depth + 1)
+                    || self.ty_mentions_active_shape(v, depth + 1)
+            }
+            Ty::Tuple(t) => t
+                .iter()
+                .any(|p| self.ty_mentions_active_shape(p, depth + 1)),
+            Ty::Fn(f) => {
+                f.params.iter().any(|p| self.ty_mentions_active_shape(p, depth + 1))
+                    || self.ty_mentions_active_shape(&f.ret, depth + 1)
+                    || f.properties.is_some_and(|p| self.ty_mentions_active_shape(&Ty::Shape(p), depth + 1))
+            }
+            Ty::Sum(i) => self
+                .a
+                .sums
+                .get(*i as usize)
+                .is_some_and(|s| s.members.iter().any(|m| self.ty_mentions_active_shape(m, depth + 1))),
+            _ => false,
+        }
     }
 
     /// The fields an `extends` clause list contributes, in the order written.
