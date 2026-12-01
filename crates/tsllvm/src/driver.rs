@@ -124,8 +124,9 @@ pub struct Module {
     pub cpu: crate::cpu::Config,
     pub ir: String,
     /// When the direct `LLVMBuilderRef` emitter compiled the module straight
-    /// from MIR without generating textual `.ll`, this holds the emitted `.o`.
-    pub direct_object: Option<DirectObject>,
+    /// from MIR (single or multi-CGU) without generating textual `.ll`, this
+    /// holds the emitted `.o` / `.bc` objects.
+    pub direct_objects: Vec<DirectObject>,
     /// Runtime functions (`ts_*`) and element-ops globals (`ts_elem_*`)
     /// referenced by this module, populated by both `emit.rs` and `emit_ir.rs`.
     pub rt_symbols: Vec<String>,
@@ -404,7 +405,7 @@ fn module_impl(
 ) -> Module {
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
     let t1 = std::time::Instant::now();
-    let MirBuildOutput { ir, direct_object, rt_symbols, icu } = match build_via_mir(
+    let MirBuildOutput { ir, direct_objects, rt_symbols, icu } = match build_via_mir(
         graph,
         analysis,
         &module_name,
@@ -426,7 +427,7 @@ fn module_impl(
     Module {
         cpu: graph.compilation.cpu.clone(),
         ir,
-        direct_object: direct_object.map(DirectObject),
+        direct_objects: direct_objects.into_iter().map(DirectObject).collect(),
         rt_symbols,
         icu,
         napi: napi_link(graph),
@@ -640,8 +641,8 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     // Import small callees for optimization while emitting each symbol once;
     // splitting must not hide their bodies from pre-link vectorization.
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
-    let mut objects = if let Some(ref direct_obj) = module.direct_object {
-        vec![direct_obj.0.clone()]
+    let mut objects = if !module.direct_objects.is_empty() {
+        module.direct_objects.iter().map(|d| d.0.clone()).collect()
     } else {
         let direct_cg = direct_llvm_opts(opt, lto, sanitize, debug_symbols, cflags_user, tc);
         let n_shards = if direct_cg.is_some() { shard_count_llvm(ir) } else { shard_count(ir) };
@@ -678,6 +679,8 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
                 asm_flags: &asm_flags,
                 ldflags_user: &ldflags_user,
                 scratch: &dir,
+                opt,
+                lto,
                 strip,
                 release: opts.release,
             },
@@ -1182,11 +1185,151 @@ struct WasmLink<'a> {
     asm_flags: &'a [String],
     ldflags_user: &'a [String],
     scratch: &'a Path,
+    opt: &'a str,
+    lto: Lto,
     strip: bool,
     release: bool,
 }
 
+fn try_link_wasm_direct_lld(link: &WasmLink<'_>, w: &crate::target::Wasm, exe: &Path) -> bool {
+    if !llvm_backend::available()
+        || !llvm_backend::has_lld_wasm()
+        || std::env::var_os("TSLLVM_USE_CLANG").is_some()
+        || w.component()
+    {
+        return false;
+    }
+    let Some(sdk) = crate::toolchain::wasi_sdk() else {
+        return false;
+    };
+    let sysroot_triple = if w.threads { "wasm32-wasip1-threads" } else { "wasm32-wasip1" };
+    let rt_triple = if w.threads { "wasm32-unknown-wasip1-threads" } else { "wasm32-unknown-wasip1" };
+    let sysroot_lib = sdk.join("share/wasi-sysroot/lib").join(sysroot_triple);
+    let sysroot_eh = sysroot_lib.join("eh");
+    let crt1 = sysroot_lib.join(if w.browser { "crt1-reactor.o" } else { "crt1-command.o" });
+    if !sysroot_lib.is_dir() || !crt1.is_file() {
+        return false;
+    }
+
+    let clang_lib_root = sdk.join("lib/clang");
+    let llvm_major = llvm_backend::llvm_version().split('.').next().unwrap_or("");
+    let mut rt_found: Option<(PathBuf, PathBuf, String)> = None;
+    if let Ok(entries) = std::fs::read_dir(&clang_lib_root) {
+        let mut vers: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        vers.sort();
+        for vdir in vers.into_iter().rev() {
+            let ver = vdir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            let dir = vdir.join("lib").join(rt_triple);
+            let builtins = ["libclang_rt.builtins.a", "libclang_rt.builtins-wasm32.a"]
+                .into_iter()
+                .map(|n| dir.join(n))
+                .find(|p| p.is_file());
+            if let Some(b) = builtins {
+                rt_found = Some((dir, b, ver));
+                break;
+            }
+        }
+    }
+    let Some((rt_dir, builtins_a, sdk_clang_ver)) = rt_found else {
+        return false;
+    };
+    let sdk_major = sdk_clang_ver.split('.').next().unwrap_or("");
+    if link.lto != Lto::Off && sdk_major != llvm_major {
+        return false;
+    }
+
+    let mut extra_ld: Vec<String> = Vec::new();
+    for f in link.ldflags_user {
+        if !llvm_backend::elf_link::translate_driver_flag(f, &mut extra_ld) {
+            return false;
+        }
+    }
+
+    let mut args: Vec<String> = Vec::with_capacity(64 + link.objects.len() + link.runtime.len());
+    args.push("-m".into());
+    args.push("wasm32".into());
+    args.push(format!("-L{}", rt_dir.display()));
+    if sysroot_eh.is_dir() {
+        args.push(format!("-L{}", sysroot_eh.display()));
+    }
+    args.push(format!("-L{}", sysroot_lib.display()));
+    args.push(crt1.to_string_lossy().into_owned());
+    if w.browser {
+        args.push("--entry".into());
+        args.push("_initialize".into());
+        args.push("--export=__main_void".into());
+        args.push("--export=tsllvm_turn".into());
+        args.push("--export=__stack_pointer".into());
+    }
+    if w.threads {
+        args.push("--shared-memory".into());
+        args.push("--import-memory".into());
+        args.push("--export-memory".into());
+        args.push("--max-memory=4294967296".into());
+    }
+    for opt in crate::toolchain::WASM_BACKEND_OPTIONS {
+        args.push("-mllvm".into());
+        args.push((*opt).into());
+    }
+    if link.lto != Lto::Off {
+        let lto_o = match link.opt {
+            "-O0" => "--lto-O0",
+            "-O1" => "--lto-O1",
+            "-O2" | "-Os" => "--lto-O2",
+            _ => "--lto-O3",
+        };
+        args.push(lto_o.into());
+        if link.lto == Lto::Thin {
+            let cache = cache_root().join("thinlto");
+            args.push(format!("--thinlto-cache-dir={}", cache.display()));
+            args.push("--thinlto-cache-policy=cache_size_bytes=4g".into());
+        }
+    }
+    for o in link.objects {
+        args.push(o.to_string_lossy().into_owned());
+    }
+    for r in link.runtime {
+        args.push(r.to_string_lossy().into_owned());
+    }
+    for lib in crate::toolchain::WASM_LIBS {
+        args.push((*lib).into());
+    }
+    args.push("-lc++".into());
+    args.push("-lc++abi".into());
+    if w.threads {
+        args.push("-lpthread".into());
+    }
+    args.push("-lc".into());
+    args.push(builtins_a.to_string_lossy().into_owned());
+    args.push("-z".into());
+    args.push("stack-size=8388608".into());
+    if link.strip {
+        args.push("--strip-all".into());
+    }
+    args.extend(extra_ld);
+    args.push("-o".into());
+    args.push(exe.to_string_lossy().into_owned());
+
+    let t = std::time::Instant::now();
+    if let Err(e) = llvm_backend::link_wasm(&args) {
+        fail(&format!("wasm-ld failed to link the module: {e}"));
+    }
+    if std::env::var_os("TSLLVM_PHASES").is_some() {
+        eprintln!("link (wasm-ld): {} ms", t.elapsed().as_millis());
+    }
+    true
+}
+
 fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: &Path) {
+    if try_link_wasm_direct_lld(link, w, exe) {
+        if link.release && !w.component() {
+            wasm_opt(w, exe, link.features);
+        }
+        if w.browser {
+            write_browser_host(exe);
+        }
+        return;
+    }
     let mut cc = tc.command(false);
     if link.release
         && w.component()
@@ -1806,7 +1949,7 @@ fn prune_unreachable(
 
 struct MirBuildOutput {
     ir: String,
-    direct_object: Option<PathBuf>,
+    direct_objects: Vec<PathBuf>,
     rt_symbols: Vec<String>,
     icu: icu::Needs,
 }
@@ -2149,12 +2292,12 @@ fn build_via_mir(
             || !e.witnesses.is_empty()
             || !e.views.is_empty()
             || !e.recasts.is_empty()
-            || !e.fn_thunks.is_empty()
             || !e.fn_meta.is_empty()
             || e.used_str_index
             || used_str_char_code_at
             || !e.cyclic.id.is_empty()
             || !analysis.described.is_empty()
+            || !analysis.widened.is_empty()
             || drains_port
             || starts_worker_by_value
             || builds_unknown
@@ -2163,6 +2306,8 @@ fn build_via_mir(
             analysis,
             strings: &strings,
             bodies: &bodies,
+            envs: &e.envs,
+            fn_thunks: &e.fn_thunks,
             global_defs: &global_defs,
             module_name,
             target_attributes: &e.target_attributes,
@@ -2175,12 +2320,13 @@ fn build_via_mir(
         if crate::emit_ir::can_emit_direct(&direct_in) {
             let out_dir = cache_root().join("direct");
             let _ = std::fs::create_dir_all(&out_dir);
-            let obj_path = out_dir.join(format!("direct-{}.o", std::process::id()));
-            match crate::emit_ir::compile_direct(&direct_in, &obj_path, cg_opts) {
-                Ok((stats, rt_symbols)) => {
+            let stem = format!("direct-{}", std::process::id());
+            match crate::emit_ir::compile_direct_cgus(&direct_in, &out_dir, &stem, cg_opts) {
+                Ok((obj_paths, stats, rt_symbols)) => {
                     if phase {
                         eprintln!(
-                            "  emit+codegen (direct IRBuilder): {} ms (parse={} us, opt={} ms, emit={} ms)",
+                            "  emit+codegen (direct IRBuilder, {} CGU): {} ms (parse={} us, opt={} ms, emit={} ms)",
+                            obj_paths.len(),
                             te.elapsed().as_millis(),
                             stats.parse_us,
                             stats.opt_us / 1000,
@@ -2189,7 +2335,7 @@ fn build_via_mir(
                     }
                     return Ok(MirBuildOutput {
                         ir: String::new(),
-                        direct_object: Some(obj_path),
+                        direct_objects: obj_paths,
                         rt_symbols,
                         icu: b.icu.clone(),
                     });
@@ -2211,7 +2357,7 @@ fn build_via_mir(
     }
     Ok(MirBuildOutput {
         ir,
-        direct_object: None,
+        direct_objects: Vec::new(),
         rt_symbols,
         icu: b.icu.clone(),
     })
