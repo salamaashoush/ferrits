@@ -965,7 +965,7 @@ fn iter_slice_groups<'a>(b: &mut Builder<'a>, cx: Cx<'a>, sliding: bool) -> R<(R
     let len = b.into_temp(RValue::Len(items.clone()), Ty::Num, Repr::Int);
     let out = b.into_temp(
         RValue::Array { elem: inner_arr.clone(), elem_repr: Repr::F64, items: vec![], on_stack: false },
-        outer_arr.clone(),
+        outer_arr,
         Repr::F64,
     );
     let idx = b.temp(Ty::Num, Repr::Int);
@@ -980,10 +980,10 @@ fn iter_slice_groups<'a>(b: &mut Builder<'a>, cx: Cx<'a>, sliding: bool) -> R<(R
             Ty::Num,
             Repr::Int,
         );
-        b.into_temp(RValue::Binary(BinOp::Le, end_i, len.clone()), Ty::Bool, Repr::Int)
+        b.into_temp(RValue::Binary(BinOp::Le, end_i, len), Ty::Bool, Repr::Int)
     } else {
         b.into_temp(
-            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len.clone()),
+            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
             Ty::Bool,
             Repr::Int,
         )
@@ -992,7 +992,7 @@ fn iter_slice_groups<'a>(b: &mut Builder<'a>, cx: Cx<'a>, sliding: bool) -> R<(R
 
     b.start(body_b);
     let end_i = b.into_temp(
-        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), size_i.clone()),
+        RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), size_i),
         Ty::Num,
         Repr::Int,
     );
@@ -1000,7 +1000,7 @@ fn iter_slice_groups<'a>(b: &mut Builder<'a>, cx: Cx<'a>, sliding: bool) -> R<(R
     let end_f = b.coerce(end_i.clone(), Ty::Num, Repr::Int, Repr::F64);
     let slice = b.rt_call(
         "ts_array_slice",
-        vec![items.clone(), start_f, end_f, Operand::Const(Const::Int(1))],
+        vec![items, start_f, end_f, Operand::Const(Const::Int(1))],
         inner_arr.clone(),
         Repr::F64,
     );

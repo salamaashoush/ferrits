@@ -4761,23 +4761,23 @@ impl<'a> Builder<'a> {
                     .unwrap_or(prop);
                 let Some(sig) = self.a.classes.get(name).and_then(|c| c.methods.get(&prop)).cloned()
                 else {
-                    if let Some(m) = crate::api::object_proto_method(&base, &prop) {
-                        if let crate::api::Lower::Custom(f) = m.lower {
-                            return f(
-                                self,
-                                crate::build::lower::Cx {
-                                    member: m,
-                                    call: c,
-                                    recv: Some(recv),
-                                    recv_ty: base,
-                                    recv_repr,
-                                    ty,
-                                    repr,
-                                    span: m_span,
-                                    visible: None,
-                                },
-                            );
-                        }
+                    if let Some(m) = crate::api::object_proto_method(&base, &prop)
+                        && let crate::api::Lower::Custom(f) = m.lower
+                    {
+                        return f(
+                            self,
+                            crate::build::lower::Cx {
+                                member: m,
+                                call: c,
+                                recv: Some(recv),
+                                recv_ty: base,
+                                recv_repr,
+                                ty,
+                                repr,
+                                span: m_span,
+                                visible: None,
+                            },
+                        );
                     }
                     return err(self.file, m_span, format!("`{name}` has no method `{prop}`"));
                 };

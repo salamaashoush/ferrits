@@ -1831,7 +1831,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
         self.start(head);
         let (step, step_ty, _) =
-            self.call_member_operands(iter.clone(), iter_ty, "next", Vec::new(), s.span)?;
+            self.call_member_operands(iter, iter_ty, "next", Vec::new(), s.span)?;
         let (done, _, _) = self.dispatch_steps(step.clone(), &step_ty, Ty::Bool, Repr::Int, s.span, |b, member, finished| {
             Ok(match finished {
                 Some(f) => (RValue::Use(Operand::Const(Const::Bool(f))), Ty::Bool, Repr::Int),

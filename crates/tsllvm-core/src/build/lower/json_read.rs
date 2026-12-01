@@ -655,7 +655,6 @@ impl<'a> Builder<'a> {
         Ok(name)
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn json_reviver_ctx_body(
         &mut self,
         name: &str,
@@ -750,7 +749,7 @@ impl<'a> Builder<'a> {
             Repr::Int,
         );
         let ctx_ty = Ty::Shape(ctx_shape);
-        let ctx = self.temp(ctx_ty.clone(), Repr::F64);
+        let ctx = self.temp(ctx_ty, Repr::F64);
         let (with_src, no_src, invoke) = (self.fresh(), self.fresh(), self.fresh());
         self.terminate(Term::If { cond: has_src, then: with_src, else_: no_src });
 
