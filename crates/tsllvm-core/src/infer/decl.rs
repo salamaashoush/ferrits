@@ -5026,6 +5026,9 @@ impl<'a> Infer<'a> {
                 elems.extend(items);
                 Ok(())
             }
+            // `never[]` is always empty, so spreading it into a tuple adds zero
+            // elements regardless of position.
+            Ty::Array(elem) if **elem == Ty::Never => Ok(()),
             Ty::Array(elem) if last => {
                 *open = Some(((**elem).clone(), spread.minimum_len()));
                 Ok(())
@@ -7857,6 +7860,34 @@ impl<'a> Infer<'a> {
             if excludes_nullish { self.non_nullable(span, ty) } else { ty }
         }).collect();
         if parts.len() == 1 { return parts[0].clone(); }
+        // Intersecting arrays and non-empty array tuples (`T[] & [T, ...T[]]`,
+        // `unknown[] & [T, ...T[]]`, or `[T, ...T[]] & [T, T, ...T[]]`) keeps
+        // the narrower element type and the maximum required length.
+        if parts.iter().all(|p| !p.is_opt() && matches!(p.inner(), Ty::Array(_))) {
+            let mut min_len = 0usize;
+            let mut elem: Option<Ty> = None;
+            let mut ok = true;
+            for p in &parts {
+                min_len = min_len.max(p.minimum_len());
+                let Ty::Array(e) = p.inner() else { unreachable!() };
+                match &elem {
+                    None => elem = Some((**e).clone()),
+                    Some(cur) if *cur == **e => {}
+                    Some(cur) if matches!(cur.inner(), Ty::Any | Ty::Unknown) => {
+                        elem = Some((**e).clone());
+                    }
+                    Some(_) if matches!(e.inner(), Ty::Any | Ty::Unknown) => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && let Some(e) = elem {
+                let arr = Ty::Array(Arc::new(e));
+                return if min_len > 0 { Ty::ArrayMin(Arc::new(arr), min_len) } else { arr };
+            }
+        }
         let written: Vec<Span> = kept.iter().map(|k| spans[*k]).collect();
         if let Some(intersection) = parts.iter().skip(1)
             .try_fold(parts[0].clone(), |left, right| left.intersect_primitive(right))

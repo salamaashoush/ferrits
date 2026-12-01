@@ -4397,9 +4397,12 @@ impl<'a> Infer<'a> {
                 self.tc_expr(&m.expression, Some(&Ty::Num));
                 // A tuple read out of a record, which the check stage types as
                 // present: the store throws node's `TypeError` where it is not.
-                let obj = match obj.inner() {
-                    tuple @ Ty::Tuple(_) => tuple.clone(),
-                    _ => obj,
+                let obj = match obj {
+                    Ty::ArrayMin(arr, _) => (*arr).clone(),
+                    other => match other.inner() {
+                        tuple @ Ty::Tuple(_) => tuple.clone(),
+                        _ => other,
+                    },
                 };
                 match obj {
                     Ty::Array(e) => Arc::unwrap_or_clone(e),

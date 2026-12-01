@@ -1510,6 +1510,31 @@ impl<'a> Infer<'a> {
                         _ => (false, false),
                     }
                 };
+                // A type predicate or length guard narrowing an array to a
+                // non-empty tuple `[T, ...T[]]` (`Ty::ArrayMin`), whether
+                // directly (`V::Tuple`) or as an intersection (`T[] & [A, ...A[]]`).
+                if objects.iter().any(|m| matches!(m.inner(), Ty::Array(_)))
+                    && let Ok(t) = self.lower(span, o)
+                    && let Ty::ArrayMin(inner, min) = t.peel_opt()
+                    && let Ty::Array(narrow_elem) = inner.inner()
+                    && let Some(arr) = objects.iter().find(|m| matches!(m.inner(), Ty::Array(_)))
+                {
+                    let decl_array = match arr.peel_opt() {
+                        Ty::ArrayMin(a, _) => (**a).clone(),
+                        other => other.clone(),
+                    };
+                    let target = if matches!(narrow_elem.inner(), Ty::Unknown | Ty::Any)
+                        || *inner.inner() == decl_array
+                    {
+                        Ty::ArrayMin(Arc::new(decl_array), *min)
+                    } else if matches!(&decl_array, Ty::Array(e) if matches!(e.inner(), Ty::Unknown | Ty::Any)) {
+                        t.clone()
+                    } else {
+                        Ty::ArrayMin(Arc::new(decl_array), *min)
+                    };
+                    proved.push(target);
+                    continue;
+                }
                 // An array of `unknown`s a guard says more about, `tuple is
                 // BunTuple`, is read as what it said: its cells answer any
                 // type, tested where they are read.
@@ -1524,7 +1549,7 @@ impl<'a> Infer<'a> {
                     continue;
                 }
                 let laid: Vec<usize> = if array {
-                    (0..objects.len()).filter(|i| matches!(objects[*i].inner(), Ty::Array(_) | Ty::Tuple(_))).collect()
+                    (0..objects.len()).filter(|i| matches!(objects[*i].inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..))).collect()
                 } else if record && objects.iter().any(|m| matches!(m.inner(), Ty::Dict(_))) {
                     (0..objects.len()).filter(|i| matches!(objects[*i].inner(), Ty::Dict(_))).collect()
                 } else {
