@@ -1243,6 +1243,7 @@ void ts_region_dup(void *region);
 // bytes of the region's with no header, for a member's payload.
 void *tsi_region_of(const void *member);
 void *tsi_region_raw(void *region, size_t n);
+void *tsi_region_realloc_raw(void *region, void *old, size_t old_cap_bytes, size_t used_bytes, size_t new_bytes);
 void *ts_alloc_raw(int64_t size, int32_t kind);
 void ts_free(void *p, int64_t size);
 void ts_obj_dup(void *p);

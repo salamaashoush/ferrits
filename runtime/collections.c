@@ -311,11 +311,12 @@ static void array_region_release(void *p) {
 // Its payload is the region's, so an array whose elements are the region's
 // own members leaves nothing for the region's free to do.
 TsArray *ts_array_new_in(void *region, int64_t elem_size, int64_t len, const TsElemOps *eops, int32_t closed) {
-  // Room for the first pushes from the start, in the header's own block,
-  // which the region zeroes with it: growing out of nothing is a call.
-  const int64_t cap = len > 4 ? len : 4;
+  // Room for the first pushes from the start, in the header's own block.
+  // Only the live prefix `[0, len)` needs zeroing; slots past `len` are
+  // written before `len` advances or explicitly zeroed by `ts_array_ensure`.
+  const int64_t cap = len > 8 ? len : 8;
   const int64_t payload = (int64_t)TS_ROUND((size_t)(cap * elem_size));
-  TsArray *a = (TsArray *)(void *)((char *)ts_region_alloc(region, (int64_t)sizeof(TsArray) - TS_HDR + payload) - TS_HDR);
+  TsArray *a = (TsArray *)tsi_region_raw(region, TS_ROUND(sizeof(TsArray)) + (size_t)payload);
   a->rc = TS_RC_PERSISTENT;
   a->kind = (int32_t)(TS_OBJ_ARRAY | TS_IN_REGION);
   a->len = len;
@@ -324,6 +325,7 @@ TsArray *ts_array_new_in(void *region, int64_t elem_size, int64_t len, const TsE
   a->data = (char *)a + TS_ROUND(sizeof(TsArray));
   a->eops = eops;
   a->owner = NULL;
+  if (len > 0) memset(a->data, 0, (size_t)(len * elem_size));
   if (!closed && eops && eops->drop) ts_region_adopt(region, a, array_region_release);
   return a;
 }
@@ -447,12 +449,15 @@ __attribute__((noinline, cold)) static void grow_to(TsArray *a, int64_t cap) {
   const size_t want = (size_t)(n * a->elem_size);
   char *d;
   if ((uint32_t)a->kind & TS_IN_REGION) {
-    // The old payload stays where it is until the region goes.
-    d = tsi_region_raw(tsi_region_of(a), want);
-    if (carried) memcpy(d, a->data, carried);
-    memset(d + carried, 0, want - carried);
-    a->data = d;
-    a->cap = n;
+    // Region slabs are already faulted and bumped in O(1), so grow small
+    // arrays by 4x to halve copy chains, extend in place when at the bump
+    // tip, and skip tail zeroing (callers write or explicitly zero gaps).
+    int64_t rn = a->cap ? (a->cap < 32 ? a->cap * 4 : a->cap * 2) : 8;
+    while (rn < cap) rn *= 2;
+    const size_t rwant = (size_t)(rn * a->elem_size);
+    const size_t used = (size_t)(a->len * a->elem_size);
+    a->data = tsi_region_realloc_raw(tsi_region_of(a), a->data, carried, used, rwant);
+    a->cap = rn;
     return;
   }
   if (want <= TS_PAYLOAD_SMALL) {

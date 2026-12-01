@@ -1318,6 +1318,27 @@ void *tsi_region_raw(void *region, size_t size) {
   return raw;
 }
 
+void *tsi_region_realloc_raw(void *region, void *old, size_t old_cap_bytes, size_t used_bytes, size_t new_bytes) {
+  TsRegion *r = region;
+  const size_t old_round = TS_ROUND(old_cap_bytes);
+  const size_t new_round = TS_ROUND(new_bytes);
+  if (old && (char *)old + old_round == r->bump && (size_t)(r->limit - r->bump) >= new_round - old_round) {
+    r->bump += new_round - old_round;
+    return old;
+  }
+  char *d = tsi_region_raw(r, new_bytes);
+  if (used_bytes) {
+    if (used_bytes <= 256 && ((used_bytes | (uintptr_t)d | (uintptr_t)old) & 7u) == 0) {
+      uint64_t *dst = (uint64_t *)(void *)d;
+      const uint64_t *src = (const uint64_t *)old;
+      for (size_t i = 0, words = used_bytes >> 3; i < words; i++) dst[i] = src[i];
+    } else {
+      memcpy(d, old, used_bytes);
+    }
+  }
+  return d;
+}
+
 // A member whose fields may hold something outside the region, or whose
 // payload is its own allocation, says so here, and the region's free runs
 // `fin` on it before the blocks go.

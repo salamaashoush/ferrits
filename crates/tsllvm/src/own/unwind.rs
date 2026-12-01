@@ -23,7 +23,9 @@ use crate::ty::Repr;
 /// once it saw the callee, but not the store written for it, and a store on
 /// both sides of a branch is one it hoists above the branch, into a loop the
 /// pad was never reached from.
-pub fn pin_handler_doubles(body: &mut Body, unwinds: &dyn Fn(&Callee) -> bool) {
+/// Remove unwind edges from calls proved unable to unwind, and drop any
+/// cleanup or catch blocks that become unreachable as a result.
+pub fn prune_non_unwinding(body: &mut Body, unwinds: &dyn Fn(&Callee) -> bool) {
     let mut pruned = false;
     for block in &mut body.blocks {
         if let Term::Call { func, unwind: unwind @ Some(_), .. } = &mut block.term
@@ -36,6 +38,10 @@ pub fn pin_handler_doubles(body: &mut Body, unwinds: &dyn Fn(&Callee) -> bool) {
     if pruned {
         clear_unreachable(body);
     }
+}
+
+pub fn pin_handler_doubles(body: &mut Body, unwinds: &dyn Fn(&Callee) -> bool) {
+    prune_non_unwinding(body, unwinds);
     let mut pads = std::collections::BTreeSet::new();
     for block in &body.blocks {
         if let Term::Call { unwind: Some(pad), .. } | Term::Throw { unwind: Some(pad), .. } = block.term {

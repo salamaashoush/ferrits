@@ -248,6 +248,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     for body in &mut all {
         crate::facts::hoist_stable_loads(body, &program.facts);
         crate::facts::apply_frozen_facts(body, &program.facts);
+        crate::own::unwind::prune_non_unwinding(body, &unwinds);
         broke_trust |= crate::own::count::count(body, &program).broke_trust;
         crate::own::unwind::finish_unwind_edges(body);
         crate::own::unwind::pin_handler_doubles(body, &unwinds);
@@ -1497,6 +1498,7 @@ fn build_via_mir(
     let unwinding = may_unwind(analysis, &bodies);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
     for (i, body) in bodies.iter_mut().enumerate() {
+        crate::own::unwind::prune_non_unwinding(body, &unwinds);
         let r = crate::own::count::count_prepared(body, &program);
         broke_trust |= r.broke_trust;
         // Which unwind edges earned a landing pad is only answerable once the

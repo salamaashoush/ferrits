@@ -436,7 +436,11 @@ pub fn unwinding_bodies(
         let mut direct: Vec<String> = Vec::new();
         let mut seed = false;
         for blk in &body.blocks {
-            if matches!(blk.term, Term::Throw { .. } | Term::Resume) {
+            // `Term::Resume` only rethrows an exception that arrived on an
+            // unwind edge of this body, so it is never a root source of
+            // unwinding: a body with no throwing statement/call/await can
+            // never reach its cleanup pad.
+            if matches!(blk.term, Term::Throw { .. }) {
                 seed = true;
             }
             let callees = blk
@@ -457,7 +461,7 @@ pub fn unwinding_bodies(
                         direct.push(n.trim_start_matches('@').to_string());
                     }
                     Callee::Runtime(n) => {
-                        if crate::rt::find(n).is_some_and(|r| r.unwinds()) {
+                        if crate::rt::find(n).is_none_or(|r| r.unwinds()) {
                             seed = true;
                         }
                     }
