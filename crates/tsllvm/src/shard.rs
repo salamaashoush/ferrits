@@ -67,14 +67,72 @@ pub fn split(module: &str, n: usize) -> Vec<String> {
     }
 
     let indices: HashMap<_, _> = items.iter().enumerate().map(|(index, item)| (item.name, index)).collect();
-    let references: Vec<Vec<usize>> = items.iter().map(|item| {
-        let mut refs: Vec<_> = symbols(item.text).filter_map(|name| indices.get(name).copied()).collect();
-        refs.sort_unstable();
-        refs.dedup();
-        refs
-    }).collect();
-    let costs: Vec<_> = items.iter().map(|item| import_cost(item, &preamble)).collect();
-    let plans: Vec<_> = (0..n).map(|chunk| imports(chunk, &items, &references, &costs, &indices, &preamble)).collect();
+    let attrs = parse_attr_groups(&preamble);
+    let preamble_syms: Vec<usize> = symbols(&preamble)
+        .filter_map(|name| indices.get(name).copied())
+        .collect();
+
+    let threads = if items.len() >= 256 {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        (items.len() / 128).min(cores).clamp(1, 16)
+    } else {
+        1
+    };
+
+    type ScanPart = (Vec<Vec<usize>>, Vec<Option<ImportCost>>);
+    let (references, costs): ScanPart = if threads <= 1 {
+        let references = items
+            .iter()
+            .map(|item| item_refs(item.text, &indices))
+            .collect();
+        let costs = items.iter().map(|item| import_cost(item, &attrs)).collect();
+        (references, costs)
+    } else {
+        let chunk_len = items.len().div_ceil(threads);
+        let items_ref = &items;
+        let indices_ref = &indices;
+        let attrs_ref = &attrs;
+        let parts: Vec<ScanPart> = std::thread::scope(|s| {
+            let handles: Vec<_> = items_ref
+                .chunks(chunk_len)
+                .map(|slice| {
+                    s.spawn(move || {
+                        let mut refs = Vec::with_capacity(slice.len());
+                        let mut cs = Vec::with_capacity(slice.len());
+                        for item in slice {
+                            refs.push(item_refs(item.text, indices_ref));
+                            cs.push(import_cost(item, attrs_ref));
+                        }
+                        (refs, cs)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("shard scan worker panicked")).collect()
+        });
+        let mut references = Vec::with_capacity(items.len());
+        let mut costs = Vec::with_capacity(items.len());
+        for (r, c) in parts {
+            references.extend(r);
+            costs.extend(c);
+        }
+        (references, costs)
+    };
+
+    let plans: Vec<Imports> = if threads <= 1 {
+        (0..n).map(|chunk| imports(chunk, &items, &references, &costs, &preamble_syms)).collect()
+    } else {
+        let items_ref = &items;
+        let refs_ref = &references;
+        let costs_ref = &costs;
+        let pre_ref = &preamble_syms;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..n)
+                .map(|chunk| s.spawn(move || imports(chunk, items_ref, refs_ref, costs_ref, pre_ref)))
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("shard import worker panicked")).collect()
+        })
+    };
+
     // Which symbols are read from a piece that does not define them. Those are
     // the ones that have to be visible to the linker; the rest stay internal,
     // where the backend can still delete what nothing calls.
@@ -84,14 +142,9 @@ pub fn split(module: &str, n: usize) -> Vec<String> {
     }
 
     let per_chunk = preamble.len() + module.len() / n + 4096;
-    let mut out: Vec<String> = std::iter::repeat_with(|| {
-        let mut s = String::with_capacity(per_chunk);
-        s.push_str(&preamble);
-        s
-    })
-    .take(n)
-    .collect();
-    for (k, piece) in out.iter_mut().enumerate() {
+    let build_piece = |k: usize| -> String {
+        let mut piece = String::with_capacity(per_chunk);
+        piece.push_str(&preamble);
         for it in items.iter().filter(|it| it.chunk == k) {
             piece.push_str(&promote(it.text, escaping.contains(it.name)));
             piece.push('\n');
@@ -112,6 +165,54 @@ pub fn split(module: &str, n: usize) -> Vec<String> {
             }
             piece.push('\n');
         }
+        piece
+    };
+
+    if threads <= 1 {
+        (0..n).map(build_piece).collect()
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..n)
+                .map(|k| {
+                    let f = &build_piece;
+                    s.spawn(move || f(k))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("shard build worker panicked")).collect()
+        })
+    }
+}
+
+fn item_refs(text: &str, indices: &HashMap<&str, usize>) -> Vec<usize> {
+    let mut refs: Vec<_> = symbols(text).filter_map(|name| indices.get(name).copied()).collect();
+    refs.sort_unstable();
+    refs.dedup();
+    refs
+}
+
+struct AttrGroups<'a> {
+    noinline: HashSet<&'a str>,
+    optnone: HashSet<&'a str>,
+    alwaysinline: HashSet<&'a str>,
+}
+
+fn parse_attr_groups(preamble: &str) -> AttrGroups<'_> {
+    let mut out = AttrGroups {
+        noinline: HashSet::default(),
+        optnone: HashSet::default(),
+        alwaysinline: HashSet::default(),
+    };
+    for line in preamble.lines() {
+        let Some(rest) = line.strip_prefix("attributes ") else { continue };
+        let Some((id, body)) = rest.split_once(" = ") else { continue };
+        for attr in body.split_whitespace() {
+            match attr {
+                "noinline" => { out.noinline.insert(id); }
+                "optnone" => { out.optnone.insert(id); }
+                "alwaysinline" => { out.alwaysinline.insert(id); }
+                _ => {}
+            }
+        }
     }
     out
 }
@@ -126,23 +227,42 @@ struct ImportCost {
     always: bool,
 }
 
-fn import_cost(item: &Item, preamble: &str) -> Option<ImportCost> {
+const FUNCTION_IMPORT_BYTES: usize = 16 * 1024;
+
+fn import_cost(item: &Item, attrs: &AttrGroups<'_>) -> Option<ImportCost> {
     if !item.func { return None; }
     let head = item.text.lines().next()?;
-    let attributes = |name: &str| {
-        head.split_whitespace().any(|word| word == name || word.starts_with('#')
-            && preamble.lines().any(|line| line.strip_prefix("attributes ").is_some_and(|group| {
-                group.strip_prefix(word).is_some_and(|rest| rest.starts_with(" = "))
-                    && group.split_whitespace().any(|attribute| attribute == name)
-            })))
-    };
-    if attributes("noinline") || attributes("optnone")
-        || head.split_whitespace().any(|word| matches!(word,
-            "available_externally" | "linkonce" | "weak" | "common" | "appending"
-            | "extern_weak" | "linkonce_odr" | "weak_odr" | "dllimport" | "dllexport"
-            | "prefix" | "prologue") || word.starts_with("comdat"))
-        || item.text.contains("indirectbr ")
-    { return None; }
+    let mut always = false;
+    for word in head.split_whitespace() {
+        if word == "noinline"
+            || word == "optnone"
+            || matches!(
+                word,
+                "available_externally"
+                    | "linkonce"
+                    | "weak"
+                    | "common"
+                    | "appending"
+                    | "extern_weak"
+                    | "linkonce_odr"
+                    | "weak_odr"
+                    | "dllimport"
+                    | "dllexport"
+                    | "prefix"
+                    | "prologue"
+            )
+            || word.starts_with("comdat")
+            || (word.starts_with('#') && (attrs.noinline.contains(word) || attrs.optnone.contains(word)))
+        {
+            return None;
+        }
+        if word == "alwaysinline" || (word.starts_with('#') && attrs.alwaysinline.contains(word)) {
+            always = true;
+        }
+    }
+    if (!always && item.text.len() > FUNCTION_IMPORT_BYTES) || item.text.contains("indirectbr ") {
+        return None;
+    }
     let mut slots = HashSet::default();
     for line in item.text.lines() {
         if let Some((slot, rhs)) = line.trim().split_once(" = ")
@@ -165,19 +285,18 @@ fn import_cost(item: &Item, preamble: &str) -> Option<ImportCost> {
         { return false; }
         true
     }).count();
-    Some(ImportCost { instructions, always: attributes("alwaysinline") })
+    Some(ImportCost { instructions, always })
 }
 
-fn imports(chunk: usize, items: &[Item], references: &[Vec<usize>], costs: &[Option<ImportCost>], indices: &HashMap<&str, usize>, preamble: &str) -> Imports {
+fn imports(chunk: usize, items: &[Item], references: &[Vec<usize>], costs: &[Option<ImportCost>], preamble_syms: &[usize]) -> Imports {
     const INSTRUCTIONS: usize = 100;
-    const FUNCTION_BYTES: usize = 16 * 1024;
     const SHARD_BYTES: usize = 256 * 1024;
     let mut result = Imports { wanted: HashSet::default(), bodies: HashSet::default() };
     let mut work = std::collections::VecDeque::new();
     for (index, item) in items.iter().enumerate() {
         if item.chunk == chunk { work.extend(references[index].iter().map(|&index| (index, INSTRUCTIONS))); }
     }
-    work.extend(symbols(preamble).filter_map(|name| indices.get(name).map(|&index| (index, INSTRUCTIONS))));
+    work.extend(preamble_syms.iter().map(|&index| (index, INSTRUCTIONS)));
     let mut seen = vec![None; items.len()];
     let mut bytes = 0;
     while let Some((index, threshold)) = work.pop_front() {
@@ -187,7 +306,7 @@ fn imports(chunk: usize, items: &[Item], references: &[Vec<usize>], costs: &[Opt
         if seen[index].is_some_and(|previous| previous >= threshold) { continue; }
         seen[index] = Some(threshold);
         let Some(cost) = &costs[index] else { continue; };
-        if !cost.always && (cost.instructions > threshold || item.text.len() > FUNCTION_BYTES
+        if !cost.always && (cost.instructions > threshold || item.text.len() > FUNCTION_IMPORT_BYTES
             || !result.bodies.contains(&index) && bytes + item.text.len() > SHARD_BYTES)
         { continue; }
         if result.bodies.insert(index) { bytes += item.text.len(); }
@@ -459,20 +578,23 @@ mod tests {
 
         let text = function("Salama", "", "  ; alwaysinline\n");
         let item = Item { name: "Salama", text: &text, chunk: 0, func: true };
-        assert!(!import_cost(&item, "").unwrap().always);
+        let empty = parse_attr_groups("");
+        assert!(!import_cost(&item, &empty).unwrap().always);
     }
 
     #[test]
     fn rejects_unsupported_imports_and_keeps_block_addresses_together() {
+        let noinline_attrs = parse_attr_groups("attributes #4 = { noinline }\n");
         for attributes in ["noinline", "optnone", "comdat($Salama)", "#4"] {
             let text = function("Salama", attributes, "");
             let item = Item { name: "Salama", text: &text, chunk: 0, func: true };
-            assert!(import_cost(&item, "attributes #4 = { noinline }\n").is_none());
+            assert!(import_cost(&item, &noinline_attrs).is_none());
         }
+        let empty = parse_attr_groups("");
         for linkage in ["weak", "linkonce", "linkonce_odr", "available_externally"] {
             let text = function("Salama", "", "").replacen("internal", linkage, 1);
             let item = Item { name: "Salama", text: &text, chunk: 0, func: true };
-            assert!(import_cost(&item, "").is_none());
+            assert!(import_cost(&item, &empty).is_none());
         }
         let text = "@Salama_block = internal global ptr blockaddress(@Salama, %entry)\ndefine internal void @Salama() {\nentry:\n  ret void\n}\n";
         assert_eq!(split(text, 2), vec![text]);
@@ -488,6 +610,7 @@ mod tests {
         instructions.push_str("  %result = add i64 %w0, %w1\n");
         let text = function("Salama", "", &instructions);
         let item = Item { name: "Salama", text: &text, chunk: 0, func: true };
-        assert_eq!(import_cost(&item, "").unwrap().instructions, 2);
+        let empty = parse_attr_groups("");
+        assert_eq!(import_cost(&item, &empty).unwrap().instructions, 2);
     }
 }
