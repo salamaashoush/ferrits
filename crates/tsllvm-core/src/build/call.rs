@@ -4499,6 +4499,29 @@ impl<'a> Builder<'a> {
         // What the table does not name. `map`, `reduce` and the rest of the
         // chain are here rather than in it because fusion decides them: a
         // chain becomes one loop and no member of it is lowered on its own.
+        // Builtin types that didn't match their own surface table (`api::method`
+        // above) inherit `Object.prototype` methods (`hasOwnProperty`,
+        // `propertyIsEnumerable`, `toString`, `valueOf`). Shapes, classes, and
+        // interfaces check their own fields/methods below before falling back.
+        if !matches!(base, Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Union(_) | Ty::Sum(_))
+            && let Some(m) = crate::api::object_proto_method(&base, &prop)
+            && let crate::api::Lower::Custom(f) = m.lower
+        {
+            return f(
+                self,
+                crate::build::lower::Cx {
+                    member: m,
+                    call: c,
+                    recv: Some(recv),
+                    recv_ty: base,
+                    recv_repr,
+                    ty,
+                    repr,
+                    span: m_span,
+                    visible: None,
+                },
+            );
+        }
         match &base {
             Ty::Array(elem) => {
                 let e = (**elem).clone();
@@ -4685,6 +4708,24 @@ impl<'a> Builder<'a> {
                     .unwrap_or(prop);
                 let Some(sig) = self.a.classes.get(name).and_then(|c| c.methods.get(&prop)).cloned()
                 else {
+                    if let Some(m) = crate::api::object_proto_method(&base, &prop) {
+                        if let crate::api::Lower::Custom(f) = m.lower {
+                            return f(
+                                self,
+                                crate::build::lower::Cx {
+                                    member: m,
+                                    call: c,
+                                    recv: Some(recv),
+                                    recv_ty: base,
+                                    recv_repr,
+                                    ty,
+                                    repr,
+                                    span: m_span,
+                                    visible: None,
+                                },
+                            );
+                        }
+                    }
                     return err(self.file, m_span, format!("`{name}` has no method `{prop}`"));
                 };
                 let mut args = vec![recv.clone()];
@@ -4761,6 +4802,24 @@ impl<'a> Builder<'a> {
         }
         if let Some(rv) = self.call_field(&recv, base.clone(), &prop, c, &ty, repr)? {
             return Ok((rv, ty, repr));
+        }
+        if let Some(m) = crate::api::object_proto_method(&base, &prop)
+            && let crate::api::Lower::Custom(f) = m.lower
+        {
+            return f(
+                self,
+                crate::build::lower::Cx {
+                    member: m,
+                    call: c,
+                    recv: Some(recv),
+                    recv_ty: base,
+                    recv_repr,
+                    ty,
+                    repr,
+                    span: m_span,
+                    visible: None,
+                },
+            );
         }
         // A field holding a C function, which is what `dlopen` puts in the
         // record it answers. It is not a method and not a closure: the

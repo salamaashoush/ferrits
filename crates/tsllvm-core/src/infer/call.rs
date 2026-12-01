@@ -6627,6 +6627,9 @@ impl<'a> Infer<'a> {
             return t;
         }
         let Ty::Class(cname) = &recv else {
+            if let Some(member) = crate::api::object_proto_method(&recv, &prop) {
+                return self.tc_table_method(c, member, &recv, &prop);
+            }
             self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
                 || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
             return Ty::Error;
@@ -6641,6 +6644,9 @@ impl<'a> Infer<'a> {
         let overload_key = self.overload_owner(&cname, &prop);
         let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.methods.get(&prop)).cloned()
         else {
+            if let Some(member) = crate::api::object_proto_method(&recv, &prop) {
+                return self.tc_table_method(c, member, &recv, &prop);
+            }
             self.check_overload_set(c, &prop, &overload_key);
             self.err(m.span, format!("`{cname}` has no method `{prop}`"));
             return Ty::Error;

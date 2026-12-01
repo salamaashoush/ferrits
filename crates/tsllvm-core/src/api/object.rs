@@ -23,11 +23,15 @@ members! {
         // `Object.hasOwn` is the same question and is built. This is the older
         // spelling, and it is the one a program written against a `Record`
         // reaches for.
-        fn hasOwnProperty(Str) -> Bool = Lower::Todo;
-        fn propertyIsEnumerable(Str) -> Bool = Lower::Todo;
+        fn hasOwnProperty(Str) -> Bool =
+            Lower::Custom(crate::build::lower::object::proto_has_own);
+        fn propertyIsEnumerable(Str) -> Bool =
+            Lower::Custom(crate::build::lower::object::proto_prop_enumerable);
         fn isPrototypeOf(_) -> Bool = Lower::Todo;
-        fn toString() -> Str = Lower::Todo;
-        fn valueOf() -> _ = Lower::Todo;
+        fn toString() -> Str =
+            Lower::Custom(crate::build::lower::object::proto_to_string);
+        fn valueOf() -> _ from proto_value_of_ty =
+            Lower::Custom(crate::build::lower::object::proto_value_of);
         opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(
             "on a plain object it is `toString` under another name, which answers \
              `[object Object]` and tells a reader nothing; the members that mean something \
@@ -668,6 +672,10 @@ fn object_group_by_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Err("`Object.groupBy` callback must return a property key".into());
     }
     Ok(Ty::Dict(Arc::new(Ty::Array(Arc::new(elem)))))
+}
+
+fn proto_value_of_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(r.recv().clone())
 }
 
 pub(super) fn map_group_by_ty(r: &mut dyn Ret) -> Result<Ty, String> {

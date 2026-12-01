@@ -2465,6 +2465,99 @@ fn group_by<'a>(b: &mut Builder<'a>, cx: Cx<'a>, is_map: bool) -> R<(RValue, Ty,
     Ok((RValue::Use(out), cx.ty, Repr::F64))
 }
 
+/// `obj.hasOwnProperty(key)` (`Object.prototype.hasOwnProperty`).
+pub fn proto_has_own<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(ke) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`hasOwnProperty` takes a property name");
+    };
+    let (krv, kt, kr) = b.expr_as(ke, &Ty::Str, Repr::F64)?;
+    let key = b.materialise(krv, kt, kr);
+    let rv = b.object_has_property(recv, &cx.recv_ty, key, false)?;
+    Ok((rv, Ty::Bool, Repr::Int))
+}
+
+/// `obj.propertyIsEnumerable(key)` (`Object.prototype.propertyIsEnumerable`).
+pub fn proto_prop_enumerable<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(ke) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`propertyIsEnumerable` takes a property name");
+    };
+    let (krv, kt, kr) = b.expr_as(ke, &Ty::Str, Repr::F64)?;
+    let key = b.materialise(krv, kt, kr);
+    let inner = cx.recv_ty.inner().clone();
+    // Arrays, strings, tuples, typed arrays: `"length"` is own but non-enumerable.
+    if crate::ty::has_own_length(&inner) {
+        let len_key = Operand::Const(Const::Str(b.intern("length")));
+        let is_len = b.into_temp(
+            RValue::Binary(BinOp::Eq, key.clone(), len_key),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let not_len = b.into_temp(RValue::Unary(UnOp::Not, is_len), Ty::Bool, Repr::Int);
+        let own = b.object_has_property(recv, &cx.recv_ty, key, false)?;
+        let own = b.into_temp(own, Ty::Bool, Repr::Int);
+        return Ok((RValue::Binary(BinOp::BitAnd, not_len, own), Ty::Bool, Repr::Int));
+    }
+    // Classes with non-enumerable (`hidden`) fields (e.g. `Error.message`).
+    if let Ty::Class(ref cname) = inner
+        && let Some(ci) = b.a.classes.get(cname)
+        && !ci.hidden.is_empty()
+    {
+        let mut hidden_names: Vec<String> = ci.hidden.iter().cloned().collect();
+        hidden_names.sort();
+        let own = b.object_has_property(recv, &cx.recv_ty, key.clone(), false)?;
+        let mut ok = b.into_temp(own, Ty::Bool, Repr::Int);
+        for h in hidden_names {
+            let h_op = Operand::Const(Const::Str(b.intern(&h)));
+            let ne = b.into_temp(RValue::Binary(BinOp::Ne, key.clone(), h_op), Ty::Bool, Repr::Int);
+            ok = b.into_temp(RValue::Binary(BinOp::BitAnd, ok, ne), Ty::Bool, Repr::Int);
+        }
+        return Ok((RValue::Use(ok), Ty::Bool, Repr::Int));
+    }
+    let rv = b.object_has_property(recv, &cx.recv_ty, key, false)?;
+    Ok((rv, Ty::Bool, Repr::Int))
+}
+
+/// `obj.toString()` (`Object.prototype.toString`).
+pub fn proto_to_string<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let _recv = cx.receiver(b)?;
+    let tag = match cx.recv_ty.inner() {
+        Ty::Map(..) => "[object Map]",
+        Ty::Set(_) => "[object Set]",
+        Ty::Promise(_) => "[object Promise]",
+        Ty::ArrayBuffer => "[object ArrayBuffer]",
+        Ty::SharedArrayBuffer => "[object SharedArrayBuffer]",
+        Ty::DataView => "[object DataView]",
+        Ty::Headers => "[object Headers]",
+        Ty::Request => "[object Request]",
+        Ty::Response => "[object Response]",
+        Ty::Blob => "[object Blob]",
+        Ty::File => "[object File]",
+        Ty::FormData(_) => "[object FormData]",
+        Ty::SearchParams => "[object URLSearchParams]",
+        Ty::Controller => "[object AbortController]",
+        Ty::Signal => "[object AbortSignal]",
+        Ty::ReadableStream(_) => "[object ReadableStream]",
+        Ty::WritableStream(_) => "[object WritableStream]",
+        Ty::TransformStream(_, _) => "[object TransformStream]",
+        Ty::TextEncoder => "[object TextEncoder]",
+        Ty::TextDecoder => "[object TextDecoder]",
+        Ty::Gen(..) => "[object Generator]",
+        Ty::AsyncGen(_) => "[object AsyncGenerator]",
+        Ty::Arguments => "[object Arguments]",
+        _ => "[object Object]",
+    };
+    let s = b.intern(tag);
+    Ok((RValue::Use(Operand::Const(Const::Str(s))), Ty::Str, Repr::F64))
+}
+
+/// `obj.valueOf()` (`Object.prototype.valueOf`): returns `this`.
+pub fn proto_value_of<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    Ok(b.convert(RValue::Use(recv), cx.recv_ty, cx.recv_repr, &cx.ty, cx.repr))
+}
+
 /// Why a walk of a slot's value into `into` is refused: the slot may hold a
 /// value of a wider layout, whose property past the slot's own is of a type
 /// `into` cannot hold, and node's answer has it.

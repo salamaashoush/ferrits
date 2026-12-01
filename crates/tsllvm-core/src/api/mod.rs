@@ -1949,6 +1949,23 @@ pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {
     on_surface(recv, name, Half::Callable)
 }
 
+/// Fallback to built `Object.prototype` methods (`hasOwnProperty`,
+/// `propertyIsEnumerable`, `toString`, `valueOf`) after a receiver's own
+/// surface, fields, and class methods have been checked.
+pub fn object_proto_method(recv: &Ty, name: &str) -> Option<&'static Member> {
+    if matches!(
+        recv.inner(),
+        Ty::Null | Ty::Undef | Ty::Void | Ty::Never | Ty::Error | Ty::Any | Ty::Unknown | Ty::Module(_)
+    ) {
+        return None;
+    }
+    let m = index().get(&("Object.prototype", name, Half::Callable)).copied()?;
+    if matches!(m.lower, Lower::Todo | Lower::Refused(_)) {
+        return None;
+    }
+    Some(m)
+}
+
 /// Every surface a receiver reaches, its own before the one it inherits.
 ///
 /// The lookup order `on_surface` walks, handed out rather than walked, because
