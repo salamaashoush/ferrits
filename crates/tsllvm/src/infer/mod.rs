@@ -5509,6 +5509,8 @@ fn reuse_checked<'a>(mut checked: Option<Box<lower::Checked<'a>>>) -> Option<Box
     checked
 }
 
+type TypedErr<'a> = Box<(Vec<Error>, Carry, Option<Box<lower::Checked<'a>>>)>;
+
 /// Every expression typed, every body checked, and nothing laid out: the
 /// half of the analysis that answers what TypeScript answers.
 ///
@@ -5520,7 +5522,7 @@ fn typed<'a>(
     carry: &Carry,
     keep_going: bool,
     checked: Option<Box<lower::Checked<'a>>>,
-) -> Result<Infer<'a>, Box<(Vec<Error>, Carry, Option<Box<lower::Checked<'a>>>)>> {
+) -> Result<Infer<'a>, TypedErr<'a>> {
     let (described, rebound) = (&carry.described, carry.rebound.clone());
     let n = graph.units.len();
     let mut inf = Infer {

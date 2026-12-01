@@ -7497,10 +7497,10 @@ impl<'a> Infer<'a> {
                 self.err(c.span, "call `Array.from(...)` rather than `Array(...)`");
                 return Ty::Error;
             }
-            if self.sym_of(id).is_none() {
-                if let Some(t) = self.tc_global_fn_call(&name, c) {
-                    return t;
-                }
+            if self.sym_of(id).is_none()
+                && let Some(t) = self.tc_global_fn_call(&name, c)
+            {
+                return t;
             }
             if let Some(sym) = self.sym_of(id)
                 && let Some((file, f)) = self.local_generics.get(&sym).copied()

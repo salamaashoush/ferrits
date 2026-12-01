@@ -3951,10 +3951,9 @@ impl<'a> Builder<'a> {
         if l_big && r_big {
             return self.bigint_binary(b);
         }
-        if ((l_big || l_big_sum) && (r_num || r_big || r_big_sum))
-            || ((l_num || l_big || l_big_sum) && (r_big || r_big_sum))
-        {
-            if matches!(
+        if (((l_big || l_big_sum) && (r_num || r_big || r_big_sum))
+            || ((l_num || l_big || l_big_sum) && (r_big || r_big_sum)))
+            && matches!(
                 b.operator,
                 BinaryOperator::LessThan
                     | BinaryOperator::LessEqualThan
@@ -3964,9 +3963,9 @@ impl<'a> Builder<'a> {
                     | BinaryOperator::Inequality
                     | BinaryOperator::StrictEquality
                     | BinaryOperator::StrictInequality
-            ) {
-                return self.bigint_num_compare(b);
-            }
+            )
+        {
+            return self.bigint_num_compare(b);
         }
 
         // `+` on strings concatenates and allocates; it is not the same

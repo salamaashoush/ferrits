@@ -1503,7 +1503,8 @@ impl<'a> Emitter<'a> {
             bin.sort_unstable();
         }
 
-        let mut workers: Vec<Emitter<'a>> = (0..worker_count).map(|_| self.fork_worker()).collect();
+        let mut workers: Vec<Emitter<'a>> =
+            std::iter::repeat_with(|| self.fork_worker()).take(worker_count).collect();
         let mut worker_outputs: Vec<Vec<(usize, String, Vec<Ty>)>> = vec![Vec::new(); worker_count];
 
         std::thread::scope(|scope| {

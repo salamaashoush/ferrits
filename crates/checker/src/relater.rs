@@ -514,9 +514,9 @@ impl Checker<'_> {
             return TRUE;
         }
         if sf.intersects(TypeFlags::DEFINITELY_NON_NULLABLE) && self.flags(target).intersects(TypeFlags::UNION) {
-            let candidate = match self.ty(target).types() {
-                &[a, b] if self.flags(a).intersects(TypeFlags::NULLABLE) => Some(b),
-                &[a, b, c] if self.flags(a).intersects(TypeFlags::NULLABLE) && self.flags(b).intersects(TypeFlags::NULLABLE) => Some(c),
+            let candidate = match *self.ty(target).types() {
+                [a, b] if self.flags(a).intersects(TypeFlags::NULLABLE) => Some(b),
+                [a, b, c] if self.flags(a).intersects(TypeFlags::NULLABLE) && self.flags(b).intersects(TypeFlags::NULLABLE) => Some(c),
                 _ => None,
             };
             if let Some(c) = candidate
