@@ -1,7 +1,6 @@
 // `node:util`: the table under `tsllvm:internal/util`, plus the utilities
 // written in TypeScript over it.
 
-import { format } from "tsllvm:internal/util";
 import { NodeTypeError } from "./internal/errors.ts";
 
 export * from "tsllvm:internal/util";
@@ -79,12 +78,67 @@ export interface DebugLogger {
   enabled: boolean;
 }
 
+function formatDebugValue(v: any): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean" || v === null || v === undefined) {
+    return String(v);
+  }
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return String(v);
+  }
+}
+
+function formatDebug(fmt: string, params: any[]): string {
+  if (params.length === 0) return fmt;
+  let out = "";
+  let argIdx = 0;
+  let i = 0;
+  while (i < fmt.length) {
+    if (fmt[i] === "%" && i + 1 < fmt.length && argIdx < params.length) {
+      const next = fmt[i + 1]!;
+      if (next === "%") {
+        out += "%";
+        i += 2;
+        continue;
+      }
+      if (next === "s") {
+        out += String(params[argIdx++]!);
+        i += 2;
+        continue;
+      }
+      if (next === "d" || next === "f") {
+        out += String(Number(params[argIdx++]!));
+        i += 2;
+        continue;
+      }
+      if (next === "i") {
+        out += String(Math.trunc(Number(params[argIdx++]!)));
+        i += 2;
+        continue;
+      }
+      if (next === "j" || next === "o" || next === "O") {
+        out += formatDebugValue(params[argIdx++]!);
+        i += 2;
+        continue;
+      }
+    }
+    out += fmt[i]!;
+    i++;
+  }
+  while (argIdx < params.length) {
+    out += " " + formatDebugValue(params[argIdx++]!);
+  }
+  return out;
+}
+
 export function debuglog(section: string, cb?: (fn: DebugLogger) => void): DebugLogger {
   const upper = section.toUpperCase();
   const enabled = isDebugEnabled(section);
   const fn = (msg: string, ...params: any[]): void => {
     if (!enabled) return;
-    const text = format(msg, ...params);
+    const text = formatDebug(msg, params);
     process.stderr.write(`${upper} ${process.pid}: ${text}\n`);
   };
   const logger = Object.assign(fn, { enabled });
