@@ -22,6 +22,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_http_parser_url", "ptr", &["ptr"], R),
     rt("ts_http_parser_status_message", "ptr", &["ptr"], R),
     rt("ts_http_parser_headers", "ptr", &["ptr"], R),
+    rt("ts_http_parser_has_trailers", "i32", &["ptr"], R),
     rt("ts_http_parser_trailers", "ptr", &["ptr"], R),
     rt("ts_http_parser_error_code", "ptr", &["ptr"], R),
     rt("ts_http_parser_error_reason", "ptr", &["ptr"], R),

@@ -34,6 +34,7 @@ export type StreamHandle = ReturnType<typeof pipe.open>;
 type Callback = (err?: Error | null) => void;
 
 const noop = (): void => {};
+const emptyWriteChunks: WriteChunk<Buffer>[] = [];
 
 // libuv's codes the library tests for by number.
 const UV_EOF = -4095;
@@ -759,7 +760,38 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
   }
 
   override _write(chunk: string | Buffer, encoding: BufferEncoding, cb: Callback): void {
-    this.#writeGeneric(false, chunk, [], encoding, cb);
+    this.#writeGeneric(false, chunk, emptyWriteChunks, encoding, cb);
+  }
+
+  /// Fast single-string write bypassing Writable buffering when the socket is
+  /// completely idle; returns false to fall back to `this.write(...)`.
+  _writeDirect(data: string, isLatin1: boolean, cb: Callback): boolean {
+    if (this.connecting || this.destroyed || this.#peerEnded || this.writableEnded) return false;
+    const handle = this.#handle;
+    if (!handle || this.#writing !== null) return false;
+    const ws = this._writableState;
+    if (ws.length !== 0 || ws.writing || ws.corked || ws.ending || ws.needDrain) return false;
+    this._unrefTimer();
+    const ret = isLatin1 ? handle.writeLatin1String(data) : handle.writeUtf8String(data);
+    if (ret === 0) {
+      process.nextTick(() => cb(null));
+      return true;
+    }
+    if (ret < 0) {
+      const er = uv.errnoException(ret, "write");
+      process.nextTick(() => cb(er));
+      this.destroy(er);
+      return true;
+    }
+    // Partial kernel write: cork until `#onWrite` completes so any subsequent
+    // writes queue in order behind this pending kernel write.
+    this.cork();
+    this.#writing = (err?: Error | null) => {
+      cb(err);
+      this.uncork();
+    };
+    this.#lastWriteQueueSize = handle.writeQueueSize;
+    return true;
   }
 
   override _writev(chunks: WriteChunk<Buffer>[], cb: Callback): void {

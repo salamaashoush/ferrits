@@ -741,6 +741,45 @@ export class OutgoingMessage extends Stream {
     }
     let finishCallback: Callback | null = null;
     const socket = this.#socket;
+    if (
+      typeof data === "string"
+      && !this.finished
+      && !this.destroyed
+      && !this.strictContentLength
+      && !this._headerSent
+      && this.outputData.length === 0
+      && (this.#chunked === null || this.#chunked.length === 0)
+      && socket !== null
+      && socket._httpMessage === this
+      && socket.writable
+    ) {
+      const isLatin1 = enc === "latin1" || enc === "binary";
+      const isUtf8 = !enc || enc === "utf8" || enc === "utf-8";
+      if (isLatin1 || isUtf8) {
+        const len = isLatin1 ? data.length : byteLength(data, enc);
+        if (!this._header) {
+          this._contentLength = len;
+          this._implicitHeader();
+        }
+        if (this._header !== null && this._hasBody && (isLatin1 || len === data.length)) {
+          const payload = this.chunkedEncoding
+            ? (len > 0
+                ? this._header + len.toString(16) + crlf + data + "\r\n0\r\n" + this._trailer + crlf
+                : this._header + "0\r\n" + this._trailer + crlf)
+            : this._header + data;
+          if (callback) this.#queueEndCallback(callback);
+          this._headerSent = true;
+          this.#bytesWritten += len;
+          this.finished = true;
+          const done: Callback = (err) => this.#onFinish(err);
+          if (!socket._writeDirect(payload, true, done)) {
+            writeTo(socket, payload, "latin1", done);
+          }
+          this._finish();
+          return this;
+        }
+      }
+    }
     if (data) {
       if (this.finished) {
         this.#onError(new NodeError("ERR_STREAM_WRITE_AFTER_END", "write after end"), callback ?? nop);

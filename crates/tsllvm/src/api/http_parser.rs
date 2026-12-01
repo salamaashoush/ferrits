@@ -35,6 +35,7 @@ members! {
         prop shouldKeepAlive() -> Bool = Lower::Rt("ts_http_parser_keep_alive", &[Recv]);
         // Name and value in turn, as written: node's raw header list.
         prop headers() -> [Str] = Lower::Rt("ts_http_parser_headers", &[Recv]);
+        prop hasTrailers() -> Bool = Lower::Rt("ts_http_parser_has_trailers", &[Recv]);
         prop trailers() -> [Str] = Lower::Rt("ts_http_parser_trailers", &[Recv]);
         prop errorCode() -> Str = Lower::Rt("ts_http_parser_error_code", &[Recv]);
         prop errorReason() -> Str = Lower::Rt("ts_http_parser_error_reason", &[Recv]);

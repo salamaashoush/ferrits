@@ -273,6 +273,9 @@ pub struct Emitter<'a> {
     pub rc_check: bool,
     /// Whether anything indexed a string, so the inline form is written.
     pub used_str_index: bool,
+    /// Whether anything called `String.prototype.charCodeAt`, so the inline
+    /// ASCII fast-path thunk is written.
+    pub used_str_char_code_at: bool,
     /// Unions whose discriminant table has been emitted.
     union_tables: std::collections::BTreeSet<u32>,
     /// Constants a body asked for while it was being written, which cannot go
@@ -470,6 +473,7 @@ impl<'a> Emitter<'a> {
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
             used_str_index: false,
+            used_str_char_code_at: false,
             rc_check: false,
             retains: std::collections::BTreeMap::new(),
             fast_math: false,
@@ -621,6 +625,7 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
+        self.used_str_char_code_at = reaches_helper(bodies, |name| name == "ts_str_char_code_at");
         self.integer_returns = crate::integer::storage::returns(bodies);
         for (class, index) in crate::integer::storage::fields(bodies, self.a, &self.integer_returns, &self.witnesses, &self.envs) {
             let Some(info) = self.a.classes.get(&class) else { continue };
@@ -848,6 +853,10 @@ impl<'a> Emitter<'a> {
             self.rt_used("ts_str_index");
             m.push_str("\n@tsi_ascii_strs = external global [128 x %TsString]\n");
             m.push_str(&str_index_thunk());
+        }
+        if self.used_str_char_code_at {
+            self.rt_used("ts_str_char_code_at");
+            m.push_str(&str_char_code_at_thunk());
         }
 
         for (sym, table) in self.witnesses.clone() {
@@ -9385,6 +9394,24 @@ impl<'a> Emitter<'a> {
                     );
                     return (t, "ptr".into());
                 }
+                if *name == "ts_str_char_code_at" && args.len() == 2 {
+                    let (s, s_ll) = self.operand(b, &args[0]);
+                    let s = self.coerce(&s, &s_ll, "ptr");
+                    let (i, i_ll) = self.operand(b, &args[1]);
+                    self.used_str_char_code_at = true;
+                    let t = self.t();
+                    let (callee, arg) = if i_ll == "i64" {
+                        ("@ts.str.char_code_at.i", format!("i64 {i}"))
+                    } else {
+                        let d = self.coerce(&i, &i_ll, "double");
+                        ("@ts.str.char_code_at", format!("double {d}"))
+                    };
+                    self.call_line(
+                        &format!("{t} = "),
+                        &format!("double {callee}(ptr {s}, {arg})"),
+                    );
+                    return (t, "double".into());
+                }
                 let Some(mut sig) = rt::find(name) else {
                     panic!("internal: no runtime helper named `{name}`")
                 };
@@ -10703,6 +10730,56 @@ fn str_index_thunk() -> String {
      %c = getelementptr inbounds [128 x %TsString], ptr @tsi_ascii_strs, i64 0, i64 %z\n  \
      ret ptr %c\nslow:\n  \
      %r = call ptr @ts_str_index(ptr %s, double %i)\n  ret ptr %r\n}\n";
+    format!("{int_form}{double_form}")
+}
+
+/// `s.charCodeAt(i)` as an inlineable ASCII fast-path thunk, matching
+/// `runtime/text.c::ts_str_char_code_at`: flat strings with `len == u16len`
+/// are pure ASCII, so the byte at `data[k]` is the exact UTF-16 code unit.
+fn str_char_code_at_thunk() -> String {
+    let int_form = "\ndefine internal double @ts.str.char_code_at.i(ptr noundef %s, i64 %k) #0 {\nentry:\n  \
+     %lenp = getelementptr inbounds %TsString, ptr %s, i32 0, i32 2\n  \
+     %len = load i64, ptr %lenp\n  \
+     %u16p = getelementptr inbounds %TsString, ptr %s, i32 0, i32 6\n  \
+     %u16 = load i64, ptr %u16p\n  \
+     %flat = icmp eq i64 %len, %u16\n  \
+     %datap = getelementptr inbounds %TsString, ptr %s, i32 0, i32 3\n  \
+     %data = load ptr, ptr %datap\n  \
+     %has = icmp ne ptr %data, null\n  \
+     %inside = icmp ult i64 %k, %len\n  \
+     %a1 = and i1 %flat, %has\n  \
+     %ok = and i1 %a1, %inside\n  \
+     br i1 %ok, label %fast, label %slow\nfast:\n  \
+     %bp = getelementptr inbounds i8, ptr %data, i64 %k\n  \
+     %b = load i8, ptr %bp\n  \
+     %d = uitofp i8 %b to double\n  \
+     ret double %d\nslow:\n  \
+     %fd = sitofp i64 %k to double\n  \
+     %r = call double @ts_str_char_code_at(ptr %s, double %fd)\n  ret double %r\n}\n";
+    let double_form = "\ndefine internal double @ts.str.char_code_at(ptr noundef %s, double %i) #0 {\nentry:\n  \
+     %k = fptosi double %i to i64\n  \
+     %back = sitofp i64 %k to double\n  \
+     %whole = fcmp oeq double %back, %i\n  \
+     %lenp = getelementptr inbounds %TsString, ptr %s, i32 0, i32 2\n  \
+     %len = load i64, ptr %lenp\n  \
+     %u16p = getelementptr inbounds %TsString, ptr %s, i32 0, i32 6\n  \
+     %u16 = load i64, ptr %u16p\n  \
+     %flat = icmp eq i64 %len, %u16\n  \
+     %datap = getelementptr inbounds %TsString, ptr %s, i32 0, i32 3\n  \
+     %data = load ptr, ptr %datap\n  \
+     %has = icmp ne ptr %data, null\n  \
+     %lo = icmp sge i64 %k, 0\n  \
+     %hi = icmp slt i64 %k, %len\n  \
+     %a1 = and i1 %whole, %flat\n  \
+     %a2 = and i1 %a1, %has\n  \
+     %a3 = and i1 %a2, %lo\n  \
+     %ok = and i1 %a3, %hi\n  \
+     br i1 %ok, label %fast, label %slow\nfast:\n  \
+     %bp = getelementptr inbounds i8, ptr %data, i64 %k\n  \
+     %b = load i8, ptr %bp\n  \
+     %d = uitofp i8 %b to double\n  \
+     ret double %d\nslow:\n  \
+     %r = call double @ts_str_char_code_at(ptr %s, double %i)\n  ret double %r\n}\n";
     format!("{int_form}{double_form}")
 }
 

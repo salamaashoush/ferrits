@@ -2815,7 +2815,7 @@ function _write<W>(stream: Stream, state: WritableState<W>, input: W | string | 
   if ((state.bits & kObjectMode) === 0) {
     if (!encoding) {
       enc = (state.bits & kWDefaultUTF8Encoding) !== 0 ? "utf8" : state.defaultEncoding;
-    } else if (encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
+    } else if (encoding !== "utf8" && encoding !== "latin1" && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
       throw unknownEncoding(encoding);
     } else {
       enc = encoding as Encoding;

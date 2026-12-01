@@ -111,8 +111,10 @@ export class HTTPParser {
     const stream = this.incoming;
     if (stream !== null && !stream._skipPendingData) {
       stream.complete = true;
-      const trailers = this.handle.trailers;
-      if (trailers.length) stream._addHeaderLines(trailers, trailers.length, true);
+      if (this.handle.hasTrailers) {
+        const trailers = this.handle.trailers;
+        if (trailers.length) stream._addHeaderLines(trailers, trailers.length, true);
+      }
       if (stream._dumped && !stream._hasAnyListeners() && stream._readableState.length === 0) {
         stream._readableState._markDumpedEnded();
         if (stream._clearParserOnEnd && this.incoming === stream) this.incoming = null;

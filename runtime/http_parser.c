@@ -543,6 +543,7 @@ static TsArray *hp_arr_or_empty(TsArray *a) {
 }
 
 TsArray *ts_http_parser_headers(TsHttpParser *p) { return hp_arr_or_empty(p->headers); }
+int32_t ts_http_parser_has_trailers(TsHttpParser *p) { return p->trailers && p->trailers->len > 0 ? 1 : 0; }
 TsArray *ts_http_parser_trailers(TsHttpParser *p) { return hp_arr_or_empty(p->trailers); }
 
 TsString *ts_http_parser_error_code(TsHttpParser *p) {
