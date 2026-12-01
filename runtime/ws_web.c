@@ -478,6 +478,18 @@ void ts_ws_add_error(void *w, void *cb, double mode, const TsElemOps *ops) {
   (void)ops;
   tsi_listen_as(&((TsWs *)w)->on_error, cb, (int32_t)mode, TS_SHAPE_EVENT);
 }
+void *ts_ws_get_open(void *w) {
+  return tsi_get_handler(((TsWs *)w)->on_open, TS_SHAPE_EVENT);
+}
+void *ts_ws_get_message(void *w) {
+  return tsi_get_handler(((TsWs *)w)->on_message, TS_SHAPE_EVENT);
+}
+void *ts_ws_get_close(void *w) {
+  return tsi_get_handler(((TsWs *)w)->on_close, TS_SHAPE_EVENT);
+}
+void *ts_ws_get_error(void *w) {
+  return tsi_get_handler(((TsWs *)w)->on_error, TS_SHAPE_EVENT);
+}
 // A page never fires these, having no control frames to show, and a
 // registration is kept rather than refused: a program measuring liveness
 // with them natively sees nothing here, as it sees nothing in node.

@@ -49,21 +49,6 @@ members! {
         // and says so rather than pretending to repair something.
         fn toUSVString(Str) -> Str = Lower::Rt("ts_str_to_well_formed", &[At(0)]);
 
-        // Declared and not built, each for a reason that is not effort.
-        //
-        // These three take a function and hand back another one, and this line
-        // used to say the second half was what stopped them: a function this
-        // compiler makes at run time. That is wrong, and one program disproves
-        // it -- `function make(n) { return (x) => x + n }` answers a closure
-        // and calling it works. What stops them is the *argument*. Nobody
-        // writes `promisify` over a function a program declared; every use
-        // there is names a builtin, `promisify(fs.readFile)` and
-        // `promisify(zlib.gzip)`, and a table member is not a value here:
-        // `const f = fs.readFile` is refused by the MIR builder. Building
-        // these before that would serve the calls nobody makes.
-        fn promisify(Str) -> Str = Lower::Todo;
-        fn callbackify(Str) -> Str = Lower::Todo;
-        fn deprecate(Str, Str) -> Str = Lower::Todo;
         // Prototype surgery on a class, and a class is not a value here.
         fn inherits(Str, Str) -> Void = Lower::Todo;
         // Node 26.10's three. `debounce` and `throttle` answer a function made
@@ -79,16 +64,6 @@ members! {
         // call that was wrong.
         fn isDeepStrictEqual(_, _) -> Bool =
             Lower::Custom(crate::build::lower::assert::is_deep_strict_equal);
-        // `NODE_DEBUG` selects these at run time and the result is a function.
-        fn debuglog(Str) -> Str = Lower::Todo;
-        // `parseArgs`'s result is `{ values, positionals }` where `values`
-        // is a layout read off the `options` object written at the call: each
-        // key's `type` and `multiple` decide whether its field is a string, a
-        // boolean or an array of one. That is a shape a rule would have to
-        // intern from a nested object literal, and `api::Ret` has no way to
-        // walk one; keeping that list short is what stops it growing into a
-        // second type checker.
-        fn parseArgs(Str) -> Str = Lower::Todo;
         // Node's own `.env` reader, whose rules are written out beside the
         // parser in `runtime/text.c`. `Record<string, string>` is exactly what
         // it answers, so this one needs no rule at all.
@@ -111,9 +86,6 @@ members! {
         // array too, so `Array.isArray` agrees.
         fn getSystemErrorMap() -> (Map<Num, [Str]>) =
             Lower::Rt("ts_uv_error_map", &[]);
-        fn aborted(Str, Str) -> Str = Lower::Todo;
-        fn transferableAbortController() -> Str = Lower::Todo;
-        fn transferableAbortSignal(Str) -> Str = Lower::Todo;
     }
 
     // Each of these asks what a value is, and the checker has already

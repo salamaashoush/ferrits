@@ -63,6 +63,8 @@ enum { TS_SHAPE_ARGS = 0, TS_SHAPE_EVENT = 1 };
 int32_t tsi_listen(TsListener **head, void *cb, int32_t mode);
 // The same, for a listener that takes an event object.
 int32_t tsi_listen_as(TsListener **head, void *cb, int32_t mode, int32_t shape);
+// The callback installed by an `on*` event handler setter (retained), or NULL.
+void *tsi_get_handler(const TsListener *head, int32_t shape);
 
 // Every listener on the list, in order.
 //

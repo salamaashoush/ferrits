@@ -134,24 +134,23 @@ members! {
         // which is what the standard says and is the `TS_LISTEN_SET` mode the
         // constant below passes; a listener added with `addEventListener`
         // either side of it keeps its position.
-        set onopen((Fn(Event) -> Void)) -> Void =
+        set onopen((Null<(Fn(Event) -> Void)>)) -> Void =
             Lower::Rt("ts_ws_add_open", &[Recv, At(0), Const(F(3.0)), Ops]);
-        set onmessage((Fn(MessageEvent) -> Void)) -> Void =
+        set onmessage((Null<(Fn(MessageEvent) -> Void)>)) -> Void =
             Lower::Rt("ts_ws_add_message", &[Recv, At(0), Const(F(3.0)), Ops]);
-        set onclose((Fn(CloseEvent) -> Void)) -> Void =
+        set onclose((Null<(Fn(CloseEvent) -> Void)>)) -> Void =
             Lower::Rt("ts_ws_add_close", &[Recv, At(0), Const(F(3.0)), Ops]);
-        set onerror((Fn(ErrorEvent) -> Void)) -> Void =
+        set onerror((Null<(Fn(ErrorEvent) -> Void)>)) -> Void =
             Lower::Rt("ts_ws_add_error", &[Recv, At(0), Const(F(3.0)), Ops]);
 
-        // Reading one back, which node answers the function or null for. A
-        // listener list holds closures the runtime cannot hand back as
-        // values: what it has is the code pointer and the environment, and
-        // the type they were compiled at is the listener's rather than
-        // anything a program could name.
-        prop onopen() -> Void = Lower::Todo;
-        prop onmessage() -> Void = Lower::Todo;
-        prop onclose() -> Void = Lower::Todo;
-        prop onerror() -> Void = Lower::Todo;
+        prop onopen() -> (Null<(Fn(Event) -> Void)>) =
+            Lower::Rt("ts_ws_get_open", &[Recv]);
+        prop onmessage() -> (Null<(Fn(MessageEvent) -> Void)>) =
+            Lower::Rt("ts_ws_get_message", &[Recv]);
+        prop onclose() -> (Null<(Fn(CloseEvent) -> Void)>) =
+            Lower::Rt("ts_ws_get_close", &[Recv]);
+        prop onerror() -> (Null<(Fn(ErrorEvent) -> Void)>) =
+            Lower::Rt("ts_ws_get_error", &[Recv]);
     }
 
     // `new WebSocketServer({ port })`, which is the `ws` package's shape.

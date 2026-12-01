@@ -45,13 +45,9 @@ members! {
         // in place rather than registering a second listener, which is the
         // `TS_LISTEN_SET` mode the constant passes, and a listener added with
         // `addEventListener` either side of it keeps its position.
-        set onabort((Fn(Event) -> Void)) -> Void =
+        set onabort((Null<(Fn(Event) -> Void)>)) -> Void =
             Lower::Rt("ts_signal_add_abort", &[Recv, At(0), Const(F(3.0)), Ops]);
-        // Reading one back, which node answers the function or null for. A
-        // listener list holds closures the runtime cannot hand back as values:
-        // what it has is the code pointer and the environment, and the type
-        // they were compiled at is the listener's rather than anything a
-        // program could name.
-        prop onabort() -> Void = Lower::Todo;
+        prop onabort() -> (Null<(Fn(Event) -> Void)>) =
+            Lower::Rt("ts_signal_get_abort", &[Recv]);
     }
 }

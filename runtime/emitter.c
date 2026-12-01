@@ -72,6 +72,17 @@ static int remove_one(TsListener **head, void *cb, int shape) {
 // the position it had, so a listener registered before it still runs before
 // it. Assigning twice therefore does not deliver twice.
 static void set_handler(TsListener **head, void *cb, int shape) {
+  if (!cb || cb == tsi_null) {
+    for (; *head; head = &(*head)->next) {
+      if (!(*head)->handler || (*head)->shape != shape) continue;
+      TsListener *dead = *head;
+      *head = dead->next;
+      ts_closure_drop(dead->cb);
+      free(dead);
+      return;
+    }
+    return;
+  }
   for (TsListener *l = *head; l; l = l->next) {
     if (!l->handler || l->shape != shape) continue;
     ts_obj_dup(cb);
@@ -81,6 +92,16 @@ static void set_handler(TsListener **head, void *cb, int shape) {
     return;
   }
   add(head, cb, 0, shape, 1);
+}
+
+void *tsi_get_handler(const TsListener *head, int32_t shape) {
+  for (const TsListener *l = head; l; l = l->next) {
+    if (l->handler && l->shape == shape) {
+      ts_obj_dup(l->cb);
+      return l->cb;
+    }
+  }
+  return tsi_null;
 }
 
 // Answers whether an `off` removed anything; every other mode answers one,

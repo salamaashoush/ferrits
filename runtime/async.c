@@ -4285,6 +4285,9 @@ void ts_signal_add_abort(void *s, void *cb, double mode, const TsElemOps *ops) {
   (void)ops;
   tsi_listen_as(&((TsSignal *)s)->on_abort, cb, (int32_t)mode, TS_SHAPE_EVENT);
 }
+void *ts_signal_get_abort(void *s) {
+  return tsi_get_handler(((TsSignal *)s)->on_abort, TS_SHAPE_EVENT);
+}
 
 // What the runtime waits on a signal for, where the waiter is not a task.
 //

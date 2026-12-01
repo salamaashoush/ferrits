@@ -26,10 +26,5 @@ members! {
             Lower::Rt("ts_set_immediate", &[At(0)]);
         fn clearImmediate(Immediate) -> Void =
             Lower::Rt("ts_clear_immediate", &[At(0)]);
-
-        // Node's own `timers.promises`, which is the module a program imports
-        // as `node:timers/promises`. A namespace object is not a member, and
-        // the import is the way to it here.
-        prop promises() -> _ = Lower::Todo;
     }
 }
