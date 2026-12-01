@@ -1,5 +1,7 @@
 //! `string`.
 
+use std::sync::Arc;
+
 use super::super::*;
 use super::Cx;
 
@@ -45,4 +47,110 @@ pub fn normalize<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         (_, None) => unreachable!("an absent form is NFC"),
     };
     Ok(b.convert(rv, Ty::Str, Repr::F64, &cx.ty, cx.repr))
+}
+
+/// `String.raw(template, ...substitutions)` called as a regular function.
+///
+/// The tagged-template form `String.raw\`...\`` is lowered directly by
+/// `Builder::tagged`; this handles `String.raw({ raw: [...] }, ...subs)`,
+/// `String.raw({ raw: "str" }, ...subs)`, and `String.raw(templateStrings, ...subs)`.
+pub fn raw<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(first_arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`String.raw` expects a template object");
+    };
+    let (rv0, ty0, r0) = b.expr(first_arg)?;
+    let tpl = b.materialise(rv0, ty0.clone(), r0);
+
+    let mut sub_items: Vec<Operand> = Vec::new();
+    for arg in cx.call.arguments.iter().skip(1) {
+        let Some(expr) = arg.as_expression() else {
+            return err(b.file, cx.span, "spread in `String.raw` is not supported yet");
+        };
+        let (rv, ty, r) = b.expr(expr)?;
+        let op = b.materialise(rv, ty.clone(), r);
+        sub_items.push(b.to_string_op(op, &ty, r, expr.span())?);
+    }
+    let str_arr_ty = Ty::Array(Arc::new(Ty::Str));
+    let subs = b.into_temp(
+        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: sub_items, on_stack: false },
+        str_arr_ty.clone(),
+        Repr::F64,
+    );
+
+    let call_rv = match ty0.inner() {
+        Ty::TemplateStrings => {
+            let raw_rv = b.rt_call("ts_template_strings_raw", vec![tpl], str_arr_ty.clone(), Repr::F64);
+            let raw_op = b.materialise(raw_rv, str_arr_ty, Repr::F64);
+            b.rt_call("ts_str_raw", vec![raw_op, subs], Ty::Str, Repr::F64)
+        }
+        Ty::Shape(s) => {
+            let Some(base) = tpl.local() else {
+                return err(b.file, cx.span, "`String.raw` template must be in a local");
+            };
+            let shape = b.a.shapes[*s as usize].clone();
+            let Some((idx, field)) = shape.field("raw") else {
+                return err(b.file, cx.span, "`String.raw` template object has no `raw` property");
+            };
+            let field_ty = field.ty.clone();
+            let field_repr = field.repr;
+            let raw_op = b.into_temp(
+                RValue::Load(Place::Field { base, index: idx as u32, owner: FieldOwner::Shape(*s) }),
+                field_ty.clone(),
+                field_repr,
+            );
+            match field_ty.inner() {
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                    b.rt_call("ts_str_raw_str", vec![raw_op, subs], Ty::Str, Repr::F64)
+                }
+                Ty::Array(e) if matches!(e.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => {
+                    b.rt_call("ts_str_raw", vec![raw_op, subs], Ty::Str, Repr::F64)
+                }
+                Ty::TemplateStrings | Ty::MatchResult => {
+                    b.rt_call("ts_str_raw", vec![raw_op, subs], Ty::Str, Repr::F64)
+                }
+                Ty::Tuple(items) => {
+                    let Some(tup_base) = raw_op.local() else {
+                        return err(b.file, cx.span, "`String.raw` raw tuple must be in a local");
+                    };
+                    let shape = b.a.tuple_shape[items.as_slice()];
+                    let mut raw_elems = Vec::with_capacity(items.len());
+                    for (i, item_ty) in items.iter().enumerate() {
+                        let it = item_ty.clone();
+                        let ir = b.a.elem_repr(&it);
+                        let elem = b.into_temp(
+                            RValue::Load(Place::Field {
+                                base: tup_base,
+                                index: i as u32,
+                                owner: FieldOwner::Tuple(shape),
+                            }),
+                            it.clone(),
+                            ir,
+                        );
+                        raw_elems.push(b.to_string_op(elem, &it, ir, cx.span)?);
+                    }
+                    let raw_arr = b.into_temp(
+                        RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: raw_elems, on_stack: false },
+                        str_arr_ty,
+                        Repr::F64,
+                    );
+                    b.rt_call("ts_str_raw", vec![raw_arr, subs], Ty::Str, Repr::F64)
+                }
+                other => {
+                    return err(
+                        b.file,
+                        cx.span,
+                        format!("`String.raw` expects `raw` to be a string or string[], found `{}`", b.a.show(other)),
+                    );
+                }
+            }
+        }
+        other => {
+            return err(
+                b.file,
+                cx.span,
+                format!("`String.raw` expects an object with `raw`, found `{}`", b.a.show(other)),
+            );
+        }
+    };
+    Ok(b.convert(call_rv, Ty::Str, Repr::F64, &cx.ty, cx.repr))
 }

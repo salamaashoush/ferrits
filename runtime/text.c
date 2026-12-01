@@ -3516,3 +3516,56 @@ size_t tsi_base64_bytes(const unsigned char *in, size_t n, char *out) {
   out[o] = '\0';
   return o;
 }
+
+// `String.raw(template, ...substitutions)` for an array-like `.raw` sequence.
+TsString *ts_str_raw(TsArray *raw, TsArray *subs) {
+  int64_t n = raw ? raw->len : 0;
+  if (n <= 0) return ts_str_new_lit("");
+  int64_t sub_n = subs ? subs->len : 0;
+  int64_t cap = n + (n - 1 < sub_n ? n - 1 : sub_n);
+  TsString *stack_parts[64];
+  TsString **parts = cap <= 64 ? stack_parts : (TsString **)malloc((size_t)cap * sizeof(TsString *));
+  if (!parts) abort();
+  int64_t count = 0;
+  for (int64_t i = 0; i < n; i++) {
+    TsString *seg = (TsString *)ts_load_ptr(raw->data + i * TS_PTR);
+    if (seg) parts[count++] = seg;
+    if (i + 1 < n && i < sub_n) {
+      TsString *sub = (TsString *)ts_load_ptr(subs->data + i * TS_PTR);
+      if (sub) parts[count++] = sub;
+    }
+  }
+  TsString *res = count > 0 ? ts_str_concat_n(parts, count) : ts_str_new_lit("");
+  if (parts != stack_parts) free(parts);
+  return res;
+}
+
+// `String.raw({ raw: "str" }, ...substitutions)` where `.raw` is a string.
+TsString *ts_str_raw_str(TsString *raw, TsArray *subs) {
+  if (!raw) return ts_str_new_lit("");
+  ts_str_flatten(raw);
+  int64_t n = raw->u16len;
+  if (n <= 0) return ts_str_new_lit("");
+  int64_t sub_n = subs ? subs->len : 0;
+  int64_t cap = n + (n - 1 < sub_n ? n - 1 : sub_n);
+  TsString *stack_parts[64];
+  TsString *stack_owned[64];
+  TsString **parts = cap <= 64 ? stack_parts : (TsString **)malloc((size_t)cap * sizeof(TsString *));
+  TsString **owned = n <= 64 ? stack_owned : (TsString **)malloc((size_t)n * sizeof(TsString *));
+  if (!parts || !owned) abort();
+  int64_t count = 0;
+  for (int64_t i = 0; i < n; i++) {
+    TsString *ch = str_units(raw, i, i + 1);
+    owned[i] = ch;
+    parts[count++] = ch;
+    if (i + 1 < n && i < sub_n) {
+      TsString *sub = (TsString *)ts_load_ptr(subs->data + i * TS_PTR);
+      if (sub) parts[count++] = sub;
+    }
+  }
+  TsString *res = count > 0 ? ts_str_concat_n(parts, count) : ts_str_new_lit("");
+  for (int64_t i = 0; i < n; i++) ts_str_drop(owned[i]);
+  if (parts != stack_parts) free(parts);
+  if (owned != stack_owned) free(owned);
+  return res;
+}

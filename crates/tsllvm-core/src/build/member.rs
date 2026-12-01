@@ -1961,7 +1961,7 @@ impl<'a> Builder<'a> {
         if let Ty::Sum(u) = ot.inner() {
             let members = self.a.sums[*u as usize].members.clone();
             let all_arrays = !members.is_empty()
-                && members.iter().all(|m| matches!(m, Ty::Array(_) | Ty::MatchResult));
+                && members.iter().all(|m| matches!(m, Ty::Array(_) | Ty::MatchResult | Ty::TemplateStrings));
             let member = members
                 .iter()
                 .find(|m| matches!(m, Ty::Array(_)))
@@ -2271,7 +2271,7 @@ impl<'a> Builder<'a> {
         };
         let m_span = span;
         match ot.inner() {
-            Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::Arguments => {
+            Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::TemplateStrings | Ty::Arguments => {
                 let (elem_ty, er) = match ot.inner() {
                     // A match result is an array of the groups: the `TsArray`
                     // is its first field, so the load is an array's own. A
@@ -2280,6 +2280,7 @@ impl<'a> Builder<'a> {
                     // string, so the element type carries that rather than
                     // reading the null back as an empty string.
                     Ty::MatchResult => (Ty::Str.opt(), Repr::F64),
+                    Ty::TemplateStrings => (Ty::Str, Repr::F64),
                     // The `TsArray` behind `arguments`, whose elements are
                     // the tagged words the call passed.
                     Ty::Arguments => (Ty::Unknown, Repr::F64),

@@ -13913,9 +13913,8 @@ impl<'a> Infer<'a> {
                 let e = self.in_type_container(|this| this.type_arg(span, &n, args, 0));
                 return Some(Ty::Array(Arc::new(e)));
             }
-            // What a template tag is handed. `raw` is not carried, so
-            // reaching for it is an error rather than a wrong answer.
-            "TemplateStringsArray" => return Some(Ty::Array(Arc::new(Ty::Str))),
+            // What a template tag is handed: cooked strings plus `.raw`.
+            "TemplateStringsArray" => return Some(Ty::TemplateStrings),
             "ErrorOptions" => return Some(Ty::Shape(self.error_options_shape())),
             // What `new Event(type, init)` takes, as a type a program's
             // own event init can extend.

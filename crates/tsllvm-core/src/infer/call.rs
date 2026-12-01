@@ -1018,7 +1018,7 @@ impl<'a> Infer<'a> {
             // object and `null` in an array, and these four are objects with
             // no property of their own to list.
             Ty::BigInt | Ty::Fn(_) | Ty::Symbol | Ty::UniqueSym(_) | Ty::Void
-            | Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex | Ty::RegExp | Ty::Headers | Ty::MatchResult => None,
+            | Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex | Ty::RegExp | Ty::Headers | Ty::MatchResult | Ty::TemplateStrings => None,
             // Objects whose state is internal slots and none of it an own
             // enumerable property, and with no `toJSON`: `{}`.
             Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::DataView | Ty::Blob | Ty::File

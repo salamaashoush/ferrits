@@ -125,7 +125,7 @@ impl<'a> Infer<'a> {
             Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
             Ty::SearchParams | Ty::Headers => Ty::tuple(vec![Ty::Str, Ty::Str]),
             Ty::FormData(value) => Ty::tuple(vec![Ty::Str, Ty::Sum(*value)]),
-            Ty::MatchResult => Ty::Str,
+            Ty::MatchResult | Ty::TemplateStrings => Ty::Str,
             // Segments spread as the records they hold, which is the same
             // walk `for...of` makes over one.
             Ty::Segments(word) => {
@@ -4626,7 +4626,7 @@ impl<'a> Infer<'a> {
             self.err(t.span, format!("`{}` takes no arguments, so it cannot tag a template", id.name));
             return sig.ret;
         };
-        if *first != Ty::Array(Arc::new(Ty::Str)) {
+        if *first != Ty::TemplateStrings && *first != Ty::Array(Arc::new(Ty::Str)) {
             self.err(
                 t.span,
                 format!("a template tag takes `TemplateStringsArray` first, not `{first}`"),
@@ -5763,7 +5763,7 @@ impl<'a> Infer<'a> {
             self.read_absent.insert(node);
         }
         match obj.inner() {
-            Ty::Tuple(_) | Ty::MatchResult | Ty::Arguments | Ty::Array(_) | Ty::TypedArray(_) => {
+            Ty::Tuple(_) | Ty::MatchResult | Ty::TemplateStrings | Ty::Arguments | Ty::Array(_) | Ty::TypedArray(_) => {
                 match self.element_type(&obj, at, proven) {
                     Ok(t) => t,
                     Err(msg) => {
@@ -5817,6 +5817,7 @@ impl<'a> Infer<'a> {
                     .map(|m| match m {
                         Ty::Array(e) => Some(((**e).clone(), false)),
                         Ty::MatchResult => Some((Ty::Str, true)),
+                        Ty::TemplateStrings => Some((Ty::Str, false)),
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()
@@ -6064,6 +6065,7 @@ impl<'a> Infer<'a> {
             }
             (Ty::Map(..), "size") | (Ty::Set(_), "size") => Ty::Num,
             (Ty::MatchResult, "length")
+            | (Ty::TemplateStrings, "length")
             | (Ty::Arguments, "length")
             | (Ty::Array(_), "length")
             | (Ty::TypedArray(_), "length")

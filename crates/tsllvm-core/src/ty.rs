@@ -321,6 +321,10 @@ pub enum Ty {
     /// get is an array's methods, because a member this does not name is an
     /// error rather than a guess.
     MatchResult,
+    /// What a tagged template hands to its tag: an array of cooked strings
+    /// carrying a `.raw` `string[]` past its `TsArray` header. Word-for-word
+    /// an `Array<string>` at run time (`TS_ARRAY_TEMPLATE`).
+    TemplateStrings,
     /// `arguments`, which is the arguments a call actually passed.
     ///
     /// A `TsArray` of `unknown` at run time, built from the parameter locals
@@ -1959,6 +1963,7 @@ impl Ty {
             | Ty::Any
             | Ty::Regex
             | Ty::MatchResult
+            | Ty::TemplateStrings
             | Ty::Arguments
             | Ty::RegExp
             | Ty::Wasi
@@ -2103,7 +2108,7 @@ impl Ty {
             // A `RegExpMatchArray` is an `Array<string>`, and is one here word
             // for word: the array is its first field, and releasing one as an
             // array reaches the rest through `TS_ARRAY_MATCH`.
-            (Ty::MatchResult, Ty::Array(e)) if **e == Ty::Str => true,
+            (Ty::MatchResult | Ty::TemplateStrings, Ty::Array(e)) if **e == Ty::Str => true,
             // And a list of them is a list of `Uint8Array`s, which is what
             // `Buffer.concat` and node's `readonly Uint8Array[]` parameters
             // take. Sound where array covariance in general is not, because
@@ -2357,6 +2362,7 @@ impl std::fmt::Display for Ty {
             Ty::QuicSession => f.write_str("QuicSession"),
             Ty::SecureContext => f.write_str("SecureContext"),
             Ty::MatchResult => f.write_str("RegExpMatchArray"),
+            Ty::TemplateStrings => f.write_str("TemplateStringsArray"),
             Ty::Arguments => f.write_str("IArguments"),
             Ty::StrLit(v) => write!(f, "\"{v}\""),
             Ty::BoolLit(v) => write!(f, "{v}"),
@@ -2814,6 +2820,7 @@ pub static BUILTINS: &[Builtin] = &[
     // The dup is an array's, because the count is at an array's offset; only
     // the release differs, having the subject and the two fields to give back.
     b(Ty::MatchResult, Some("RegExpMatchArray.prototype"), ("ts_array_dup", "ts_match_drop"), "@ts_elem_match"),
+    b(Ty::TemplateStrings, Some("TemplateStringsArray.prototype"), ("ts_array_dup", "ts_array_drop"), "@ts_elem_array"),
     // The array `arguments` is, under its own name: the same `TsArray` a
     // `DataView` is held as, so an array of them releases through the array
     // pair.
@@ -3038,7 +3045,7 @@ pub fn reads_unknown_slots(got: &Ty, want: &Ty) -> bool {
 pub fn has_own_length(t: &Ty) -> bool {
     matches!(
         t,
-        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::Arguments | Ty::Tuple(_)
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Array(_) | Ty::TypedArray(_) | Ty::MatchResult | Ty::TemplateStrings | Ty::Arguments | Ty::Tuple(_)
     )
 }
 
@@ -3123,7 +3130,7 @@ pub fn object_members() -> Vec<Ty> {
 pub fn sequence_union(members: &[Ty]) -> bool {
     let element = |m: &Ty| match m {
         Ty::Array(e) => Some((**e).clone()),
-        Ty::MatchResult => Some(Ty::Str),
+        Ty::MatchResult | Ty::TemplateStrings => Some(Ty::Str),
         _ => None,
     };
     let agree = match members.first().and_then(element) {
@@ -3132,7 +3139,7 @@ pub fn sequence_union(members: &[Ty]) -> bool {
     };
     !members.is_empty()
         && !agree
-        && members.iter().all(|m| matches!(m, Ty::Tuple(_) | Ty::Array(_) | Ty::MatchResult))
+        && members.iter().all(|m| matches!(m, Ty::Tuple(_) | Ty::Array(_) | Ty::MatchResult | Ty::TemplateStrings))
 }
 
 /// The position an index written as a non-negative integer literal names.

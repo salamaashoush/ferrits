@@ -125,7 +125,7 @@ impl<'a> Infer<'a> {
             Ty::Map(k, v) => Some(Ty::tuple(vec![(**k).clone(), (**v).clone()])),
             Ty::SearchParams | Ty::Headers => Some(Ty::tuple(vec![Ty::Str, Ty::Str])),
             Ty::FormData(value) => Some(Ty::tuple(vec![Ty::Str, Ty::Sum(*value)])),
-            Ty::MatchResult => Some(Ty::Str),
+            Ty::MatchResult | Ty::TemplateStrings => Some(Ty::Str),
             Ty::Class(c) => self.a.iterator_method(c, false).map(|(_, e)| e),
             _ => None,
         }

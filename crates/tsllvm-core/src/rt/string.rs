@@ -90,4 +90,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     // outside the four being the `RangeError` node throws.
     rt("ts_str_normalize", "ptr", &["ptr", "ptr"], Flag::NONE),
     rt("ts_str_canonical", "ptr", &["ptr", "i32"], Flag::NONE),
+    rt("ts_str_raw", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_str_raw_str", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
 ];

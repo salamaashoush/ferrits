@@ -3292,7 +3292,7 @@ impl<'a> Builder<'a> {
             // out of its payload is what widens a byte into the `number` the
             // destination holds.
             src
-        } else if *st.inner() == Ty::MatchResult {
+        } else if matches!(st.inner(), Ty::MatchResult | Ty::TemplateStrings) {
             // An array of strings word for word, the first field of the match.
             let strings = Ty::Array(Arc::new(Ty::Str));
             let (rv, t, r) = self.convert(RValue::Use(src), st.clone(), Repr::F64, &strings, Repr::F64);
@@ -3975,7 +3975,7 @@ impl<'a> Builder<'a> {
                 return self.array_to_string(o, ty, &elem, span);
             }
             // A match is an array of strings word for word.
-            (Ty::MatchResult, _) => {
+            (Ty::MatchResult | Ty::TemplateStrings, _) => {
                 let strings = Ty::Array(Arc::new(Ty::Str));
                 let (rv, t, r) = self.convert(RValue::Use(o), ty.clone(), Repr::F64, &strings, Repr::F64);
                 let o = self.materialise(rv, t, r);

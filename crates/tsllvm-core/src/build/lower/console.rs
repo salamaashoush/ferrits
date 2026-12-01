@@ -781,7 +781,7 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(after));
                 self.start(after);
             }
-            Ty::Array(_) | Ty::MatchResult | Ty::TypedArray(_) => {
+            Ty::Array(_) | Ty::MatchResult | Ty::TemplateStrings | Ty::TypedArray(_) => {
                 // A typed array walks as an array does, its payload being one
                 // and its elements a `number`. What it adds is the name and
                 // the length in front of the brackets, which is what node
@@ -811,6 +811,7 @@ impl<'a> Builder<'a> {
                 let elem: Arc<Ty> = match ty.inner() {
                     Ty::Array(e) => Arc::clone(e),
                     Ty::TypedArray(p) => Arc::new(p.elem_ty()),
+                    Ty::TemplateStrings => Arc::new(Ty::Str),
                     _ => Arc::from(Box::new(Ty::Str.opt())),
                 };
                 let elem_repr = match prim {
@@ -3018,7 +3019,7 @@ fn inspectable(a: &crate::infer::Analysis, ty: &Ty, fuel: u32) -> bool {
     match ty.inner() {
         Ty::Void | Ty::Null | Ty::Undef | Ty::Any | Ty::Unknown | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)
         | Ty::Bool | Ty::BoolLit(_) | Ty::Num | Ty::NumSet(_) | Ty::BigInt | Ty::Symbol | Ty::Date
-        | Ty::RegExp | Ty::Blob | Ty::File | Ty::MatchResult | Ty::TypedArray(_) | Ty::Class(_)
+        | Ty::RegExp | Ty::Blob | Ty::File | Ty::MatchResult | Ty::TemplateStrings | Ty::TypedArray(_) | Ty::Class(_)
         | Ty::Fn(_) | Ty::Sum(_) | Ty::Union(_) => true,
         Ty::Array(e) | Ty::Dict(e) => inspectable(a, e, fuel - 1),
         // A map or a set is printed from the dense snapshots it keeps, which

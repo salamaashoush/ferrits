@@ -1860,22 +1860,34 @@ impl<'a> Builder<'a> {
             return err(self.file, t.span, format!("`{}` is not a function", id.name));
         };
         let mut items = Vec::new();
+        let mut raw_items = Vec::new();
         for q in &t.quasi.quasis {
-            let text = match &q.value.cooked {
-                Some(c) => c.as_str().to_string(),
-                None => {
-                    return err(self.file, t.span, "this template has an escape with no cooked form")
+            match &q.value.cooked {
+                Some(c) => {
+                    let i = self.intern(c.as_str());
+                    items.push(Operand::Const(Const::Str(i)));
                 }
-            };
-            let i = self.intern(&text);
-            items.push(Operand::Const(Const::Str(i)));
+                None => {
+                    items.push(Operand::Const(Const::Null));
+                }
+            }
+            let r = self.intern(q.value.raw.as_str());
+            raw_items.push(Operand::Const(Const::Str(r)));
         }
         let arr_ty = Ty::Array(Arc::new(Ty::Str));
-        let strings = self.into_temp(
+        let cooked = self.into_temp(
             RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false },
+            arr_ty.clone(),
+            Repr::F64,
+        );
+        let raw = self.into_temp(
+            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: raw_items, on_stack: false },
             arr_ty,
             Repr::F64,
         );
+        let first_ty = sig.params.first().cloned().unwrap_or(Ty::TemplateStrings);
+        let rv = self.rt_call("ts_template_strings_new", vec![cooked, raw], first_ty.clone(), Repr::F64);
+        let strings = self.materialise(rv, first_ty, Repr::F64);
         let mut args = vec![strings];
 
         let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
@@ -2755,7 +2767,7 @@ impl<'a> Builder<'a> {
             let of = at.inner().clone();
             let tags: Vec<u8> = members
                 .iter()
-                .filter(|t| matches!(t, Ty::Array(_) | Ty::Tuple(_)))
+                .filter(|t| matches!(t, Ty::Array(_) | Ty::Tuple(_) | Ty::MatchResult | Ty::TemplateStrings))
                 .filter_map(|t| self.a.slot_of(&of, t))
                 .map(|(_, t)| t)
                 .collect();
@@ -2783,7 +2795,7 @@ impl<'a> Builder<'a> {
             }
             return Ok((rv, Ty::Bool, Repr::Int));
         }
-        let yes = matches!(at.inner(), Ty::Array(_) | Ty::Tuple(_));
+        let yes = matches!(at.inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::MatchResult | Ty::TemplateStrings);
         if yes && at.nullish().is_some() {
             let absent = self.is_nullish(o, at);
             return Ok((RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int));

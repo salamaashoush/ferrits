@@ -908,6 +908,7 @@ impl<'a> Builder<'a> {
         // A match result is an array of its groups, each a string or missing.
         let src_ty = &match src_ty.inner() {
             Ty::MatchResult => Ty::Array(Arc::new(Ty::Str.opt())),
+            Ty::TemplateStrings => Ty::Array(Arc::new(Ty::Str)),
             other => other.clone(),
         };
         // A union of tuples and arrays reads the position off whichever

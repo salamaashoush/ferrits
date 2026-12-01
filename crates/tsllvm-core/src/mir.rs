@@ -3056,6 +3056,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::QuicSession
         | Ty::SecureContext
         | Ty::MatchResult
+        | Ty::TemplateStrings
         | Ty::Arguments
         | Ty::TextDecoder
         | Ty::TextEncoder

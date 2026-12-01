@@ -39,4 +39,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     // The one index in the surface that raises rather than clamping, which is
     // what `with` does and why this is not `tsi_clamp_index`.
     rt("ts_array_check_index", "i64", &["ptr", "double"], Flag::NONE).own(Own::READS),
+    rt("ts_template_strings_new", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_template_strings_raw", "ptr", &["ptr"], Flag::NOUNWIND),
 ];

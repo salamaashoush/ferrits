@@ -234,6 +234,46 @@ void ts_share_elems(void *p, void (*f)(void *)) {
   }
 }
 
+typedef struct {
+  TsArray a;
+  TsArray *raw;
+} TsTemplateStrings;
+
+// Construct a `TemplateStringsArray` carrying both the cooked strings and the
+// `.raw` array, word-compatible with `TsArray` (`string[]`) everywhere.
+TsArray *ts_template_strings_new(TsArray *cooked, TsArray *raw) {
+  TsTemplateStrings *t = tsi_bump_k(sizeof(TsTemplateStrings), TS_K_ARRAY_HDR);
+  t->a.rc = 1;
+  t->a.kind = (int32_t)(TS_OBJ_ARRAY | TS_ARRAY_TEMPLATE);
+  t->a.len = cooked ? cooked->len : 0;
+  t->a.cap = t->a.len;
+  t->a.elem_size = TS_PTR;
+  t->a.eops = &ts_elem_str;
+  t->a.owner = NULL;
+  t->a.data = t->a.cap ? tsi_payload_alloc((size_t)(t->a.cap * TS_PTR), 0) : NULL;
+  for (int64_t i = 0; i < t->a.len; i++) {
+    TsString *s = (TsString *)ts_load_ptr(cooked->data + i * TS_PTR);
+    if (s) ts_str_dup(s);
+    ts_store_ptr(t->a.data + i * TS_PTR, s);
+  }
+  if (raw) ts_array_dup(raw);
+  t->raw = raw;
+  return &t->a;
+}
+
+TsArray *ts_template_strings_raw(TsArray *a) {
+  if (!a) return ts_array_new(TS_PTR, 0, &ts_elem_str);
+  if (((uint32_t)a->kind & TS_ARRAY_TEMPLATE) != 0) {
+    TsArray *raw = ((TsTemplateStrings *)(void *)a)->raw;
+    if (raw) {
+      ts_array_dup(raw);
+      return raw;
+    }
+  }
+  ts_array_dup(a);
+  return a;
+}
+
 // The blocks an array is made of, without touching the elements.
 //
 // Normal release and cycle collection both arrive after releasing elements.
@@ -241,6 +281,16 @@ void ts_share_elems(void *p, void (*f)(void *)) {
 void tsi_array_free_blocks(TsArray *a) {
   if ((uint32_t)a->kind & TS_ARRAY_MATCH) {
     tsi_match_free_blocks(a);
+    return;
+  }
+  if ((uint32_t)a->kind & TS_ARRAY_TEMPLATE) {
+    TsTemplateStrings *t = (TsTemplateStrings *)(void *)a;
+    if (t->raw) ts_array_drop(t->raw);
+    tsi_array_payload_free(a);
+#ifdef TS_RC_CHECK
+    memset(t, TS_POISON, sizeof(TsTemplateStrings));
+#endif
+    tsi_bump_free(t, sizeof(TsTemplateStrings));
     return;
   }
   // A view frees nothing of the payload: the bytes belong to the buffer and to

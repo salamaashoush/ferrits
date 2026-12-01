@@ -2260,7 +2260,7 @@ impl<'a> Infer<'a> {
                         Some(Ty::Str)
                             | Some(Ty::Array(_))
                             | Some(Ty::TypedArray(_))
-                            | Some(Ty::MatchResult)
+                            | Some(Ty::MatchResult | Ty::TemplateStrings)
                             | Some(Ty::Tuple(_))
                             | None
                     )

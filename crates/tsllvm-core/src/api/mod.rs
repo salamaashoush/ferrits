@@ -582,7 +582,7 @@ pub fn elem_of(t: &Ty) -> Ty {
         | Ty::WritableStream(e)
         | Ty::StreamWriter(e)
         | Ty::TransformController(e) => (**e).clone(),
-        Ty::MatchResult => Ty::Str,
+        Ty::MatchResult | Ty::TemplateStrings => Ty::Str,
         // A zlib stream's chunks, either way round, which node hands over as
         // `Buffer`s.
         // A typed array's element is a number whatever its width, which is
@@ -875,6 +875,7 @@ macro_rules! t {
     ($r:expr, QuicSession) => { Ty::QuicSession };
     ($r:expr, SecureContext) => { Ty::SecureContext };
     ($r:expr, MatchResult) => { Ty::MatchResult };
+    ($r:expr, TemplateStrings) => { Ty::TemplateStrings };
     ($r:expr, Arguments) => { Ty::Arguments };
     // The Web platform's event objects, which is what `addEventListener` and
     // the `on*` setters hand a listener.
@@ -1876,6 +1877,7 @@ fn own_surfaces_of(t: &Ty) -> &'static [&'static str] {
         Ty::ErrorEvent => &["ErrorEvent.prototype"],
         Ty::CustomEvent => &["CustomEvent.prototype"],
         Ty::MatchResult => &["RegExpMatchArray.prototype"],
+        Ty::TemplateStrings => &["TemplateStringsArray.prototype"],
         // A function value's own surface. `surface_of` has no arm for one, a
         // closure carrying no builtin row, so `prototype_surface` is where it
         // was said and only a property read went through that: `f.call` and
@@ -1907,7 +1909,7 @@ fn inherited(surface: &str) -> &'static [&'static str] {
         "Uint8Array.prototype" => &["TypedArray.prototype"],
         "MessageEvent.prototype" | "CloseEvent.prototype" | "ErrorEvent.prototype"
         | "CustomEvent.prototype" => &["Event.prototype"],
-        "RegExpMatchArray.prototype" => &["Array.prototype"],
+        "RegExpMatchArray.prototype" | "TemplateStringsArray.prototype" => &["Array.prototype"],
         _ => &[],
     }
 }
@@ -1931,9 +1933,13 @@ fn on_surface(recv: &Ty, name: &str, half: Half) -> Option<&'static Member> {
 /// every member that is an array's, so `slice` answers an array and `map` is
 /// the array's own loop.
 pub fn inherited_receiver(recv: &Ty, name: &str) -> Option<Ty> {
-    let own = |half| index().contains_key(&("RegExpMatchArray.prototype", name, half));
-    (*recv.inner() == Ty::MatchResult && !own(Half::Callable) && !own(Half::Property))
-        .then(|| Ty::Array(Arc::new(Ty::Str)))
+    let surface = match recv.inner() {
+        Ty::MatchResult => "RegExpMatchArray.prototype",
+        Ty::TemplateStrings => "TemplateStringsArray.prototype",
+        _ => return None,
+    };
+    let own = |half| index().contains_key(&(surface, name, half));
+    (!own(Half::Callable) && !own(Half::Property)).then(|| Ty::Array(Arc::new(Ty::Str)))
 }
 
 pub fn method(recv: &Ty, name: &str) -> Option<&'static Member> {

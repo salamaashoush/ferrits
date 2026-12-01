@@ -2040,6 +2040,7 @@ impl<'a> Infer<'a> {
             Ty::DataView => c.global_type_of("DataView", Vec::new())?,
             Ty::Date => c.global_type_of("Date", Vec::new())?,
             Ty::RegExp => c.global_type_of("RegExp", Vec::new())?,
+            Ty::TemplateStrings => c.global_type_of("TemplateStringsArray", Vec::new())?,
             Ty::Blob => c.global_type_of("Blob", Vec::new())?,
             Ty::File => c.global_type_of("File", Vec::new())?,
             Ty::Url => c.global_type_of("URL", Vec::new())?,

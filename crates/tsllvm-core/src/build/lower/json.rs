@@ -592,6 +592,7 @@ impl<'a> Builder<'a> {
             // is written as one: its `index`, `input` and `groups` are
             // properties of an array, which JSON leaves out.
             Ty::MatchResult => return self.json_list(w, v, &Ty::Str.opt(), false, span),
+            Ty::TemplateStrings => return self.json_list(w, v, &Ty::Str, false, span),
             other => {
                 return err(
                     self.file,

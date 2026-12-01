@@ -68,6 +68,10 @@ impl<'a> Infer<'a> {
                 Some(0) => Ty::Str,
                 _ => Ty::Str.opt(),
             },
+            Ty::TemplateStrings => match at {
+                At::Pattern(_) => Ty::Str.opt(),
+                _ => maybe(Ty::Str),
+            },
             Ty::Array(e) => match at {
                 At::Pattern(_) => (**e).clone().opt(),
                 _ => maybe((**e).clone()),
@@ -114,6 +118,7 @@ impl<'a> Infer<'a> {
             Ty::Array(e) | Ty::Gen(e, ..) | Ty::Iter(e) => Ty::Array(Arc::clone(e)),
             Ty::ArrayMin(array, _) => (**array).clone(),
             Ty::MatchResult => Ty::Array(Arc::new(Ty::Str.opt())),
+            Ty::TemplateStrings => Ty::Array(Arc::new(Ty::Str)),
             // The elements it did not name, which is a tuple of its own and
             // has somewhere to put each type.
             Ty::Tuple(items) => {

@@ -176,6 +176,9 @@ static inline void tsi_rc_share(int32_t *rc) {
 // payload is the region's too: it grows inside the region and is never freed
 // on its own.
 #define TS_IN_REGION (4u << TS_ID_SHIFT)
+// The fourth says the array is a `TemplateStringsArray`, carrying its `.raw`
+// `TsArray *` past the array header, freed with it by `tsi_array_free_blocks`.
+#define TS_ARRAY_TEMPLATE (8u << TS_ID_SHIFT)
 // Where the collector has got to with this object, in Bacon and Rajan's
 // colours: black is in use, gray is being trial-decremented, white is provably
 // garbage, and purple is a candidate waiting in the buffer.
