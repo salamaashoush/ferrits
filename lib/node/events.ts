@@ -375,26 +375,29 @@ class EventEmitterBase {
       base = made;
       slot = made;
     }
-    // Listeners of two types under one name: the slot is remade as one of
-    // `Fn`s, which passes each the arguments an emit was given. Held at the
-    // first one's type instead, a `() => void` slot handed the second its
-    // arguments as nothing.
     if (slot === undefined && !base.untyped && base.count > 0) {
-      const wide = new Slot<any[]>();
-      wide.untyped = true;
-      wide.mixed = true;
-      wide.order = base.order;
-      for (let i = 0; i < base.count; i++) wide.put(base.origin(i), base.tokenAt(i), false);
-      (this.#slots ??= new Map()).set(name, wide);
-      this.#lastName = undefined;
-      base = wide;
+      base = this.#widenSlot(name, base);
     }
     if (base.count === 0) base.order = ++this.#seq;
     const token = once ? new OnceToken() : undefined;
     // As `Fn` only where it has to be one: a cast to it is an adapter.
     if (slot === undefined) base.addUntyped(listener as Fn, token, prepend);
     else slot.put(listener, token, prepend);
-    const length = base.count;
+    this.#checkMaxListeners(name, base.count);
+  }
+
+  #widenSlot(name: string | symbol, base: SlotBase): SlotBase {
+    const wide = new Slot<any[]>();
+    wide.untyped = true;
+    wide.mixed = true;
+    wide.order = base.order;
+    for (let i = 0; i < base.count; i++) wide.put(base.origin(i), base.tokenAt(i), false);
+    (this.#slots ??= new Map()).set(name, wide);
+    this.#lastName = undefined;
+    return wide;
+  }
+
+  #checkMaxListeners(name: string | symbol, length: number): void {
     const max = this.getMaxListeners();
     if (max > 0 && length > max && !this.#warned?.has(name)) {
       (this.#warned ??= new Set()).add(name);

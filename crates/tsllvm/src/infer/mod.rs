@@ -2223,12 +2223,21 @@ impl Analysis {
         match owner {
             FieldOwner::Shape(i) | FieldOwner::Tuple(i) => Some(*i),
             FieldOwner::Class(c) => self
-                .union_classes
-                .iter()
-                .position(|n| n == c)
-                .map(|k| self.shapes.len() as u32 + k as u32),
+                .union_class_ids
+                .get(c)
+                .copied()
+                .map(|k| self.shapes.len() as u32 + k),
             _ => None,
         }
+    }
+
+    /// Contiguous `[lo, hi]` `layout_id` range for `class` and all its
+    /// descendants, guaranteed by the DFS pre-order numbering in
+    /// `number_union_classes`.
+    pub fn class_id_range(&self, class: &str) -> Option<(u32, u32)> {
+        let &(lo, hi) = self.class_subtree.get(class)?;
+        let base = self.shapes.len() as u32;
+        Some((base + lo, base + hi))
     }
 
     /// The binding a name ultimately stands for, through however many files
@@ -2387,10 +2396,63 @@ impl Analysis {
     /// its `this` through a view by the number in the object's header, and
     /// an instance of any class may be the object.
     pub fn number_union_classes(&mut self) {
-        let mut names: Vec<String> = self.classes.keys().cloned().collect();
-        names.sort();
-        names.dedup();
-        self.union_classes = names;
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::default();
+        let mut roots: Vec<&str> = Vec::new();
+        for (name, info) in &self.classes {
+            match info.base.as_deref() {
+                Some(base) if self.classes.contains_key(base) && base != name.as_str() => {
+                    children.entry(base).or_default().push(name.as_str());
+                }
+                _ => roots.push(name.as_str()),
+            }
+        }
+        roots.sort_unstable();
+        for kids in children.values_mut() {
+            kids.sort_unstable();
+        }
+        let mut order: Vec<String> = Vec::with_capacity(self.classes.len());
+        let mut ids: HashMap<String, u32> = HashMap::default();
+        let mut subtree: HashMap<String, (u32, u32)> = HashMap::default();
+        fn dfs(
+            name: &str,
+            children: &HashMap<&str, Vec<&str>>,
+            order: &mut Vec<String>,
+            ids: &mut HashMap<String, u32>,
+            subtree: &mut HashMap<String, (u32, u32)>,
+        ) {
+            if ids.contains_key(name) {
+                return;
+            }
+            let lo = order.len() as u32;
+            order.push(name.to_string());
+            ids.insert(name.to_string(), lo);
+            if let Some(kids) = children.get(name) {
+                for &kid in kids {
+                    dfs(kid, children, order, ids, subtree);
+                }
+            }
+            let hi = (order.len() - 1) as u32;
+            subtree.insert(name.to_string(), (lo, hi));
+        }
+        for root in roots {
+            dfs(root, &children, &mut order, &mut ids, &mut subtree);
+        }
+        // Any remaining classes (e.g. from a malformed cyclic base chain).
+        if order.len() < self.classes.len() {
+            let mut rest: Vec<&str> = self
+                .classes
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !ids.contains_key(*k))
+                .collect();
+            rest.sort_unstable();
+            for k in rest {
+                dfs(k, &children, &mut order, &mut ids, &mut subtree);
+            }
+        }
+        self.union_classes = order;
+        self.union_class_ids = ids;
+        self.class_subtree = subtree;
     }
 }
 
@@ -2544,6 +2606,11 @@ pub struct Analysis {
     /// every run and the same in both halves. Filled once, after inference has
     /// stopped adding shapes, by `number_union_classes`.
     pub union_classes: Vec<String>,
+    /// O(1) index into `union_classes` for `Analysis::layout_id`.
+    pub union_class_ids: HashMap<String, u32>,
+    /// DFS pre-order `[lo, hi]` index interval in `union_classes` for each
+    /// class and its descendants, enabling O(1) `instanceof` range checks.
+    pub class_subtree: HashMap<String, (u32, u32)>,
     /// The types this program puts in a described `unknown` box, sorted.
     ///
     /// Empty for a program that never widens past `unknown`'s six shapes, and

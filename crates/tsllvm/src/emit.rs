@@ -117,6 +117,11 @@ fn struct_layout(fields: impl IntoIterator<Item = (u64, u64)>) -> (Vec<u64>, u64
     (offsets, (size.div_ceil(align) * align).max(1))
 }
 
+/// Structural deduplication keys for generated RC drop / finalize / cyclic-release helpers.
+type DropDedupKey = (u64, bool, Vec<(u64, String)>);
+type FinDedupKey = (bool, u64, Vec<(u64, String)>);
+type CrelDedupKey = Vec<(u64, Option<u32>, String)>;
+
 pub struct Emitter<'a> {
     a: &'a Analysis,
     strings: &'a [String],
@@ -226,6 +231,10 @@ pub struct Emitter<'a> {
     /// written once every function is emitted, because writing one can ask for
     /// another: a class holding an object holding a string.
     drops: std::collections::BTreeMap<String, FieldOwner>,
+    /// Structural deduplication map for non-polymorphic `ts.drop.*` helpers.
+    drop_dedup: HashMap<DropDedupKey, String>,
+    /// Structural deduplication map for `ts.fin.*` / `ts.rfin.*` helpers.
+    fin_dedup: HashMap<FinDedupKey, String>,
     finalizes: std::collections::BTreeMap<String, FieldOwner>,
     /// The region the allocation being emitted goes into, where its
     /// destination names one.
@@ -478,6 +487,8 @@ impl<'a> Emitter<'a> {
             retains: std::collections::BTreeMap::new(),
             fast_math: false,
             drops: std::collections::BTreeMap::new(),
+            drop_dedup: HashMap::default(),
+            fin_dedup: HashMap::default(),
             finalizes: std::collections::BTreeMap::new(),
             into_region: None,
             region_closed: false,
@@ -800,7 +811,7 @@ impl<'a> Emitter<'a> {
                 let n = entries.len();
                 let _ = writeln!(
                     m,
-                    "@vt.{name}.full = internal unnamed_addr constant {{ ptr, [{n} x ptr] }} {{ ptr @{walk}, [{n} x ptr] [{}] }}, align 8\n@vt.{name} = internal unnamed_addr alias [{n} x ptr], getelementptr inbounds ({{ ptr, [{n} x ptr] }}, ptr @vt.{name}.full, i32 0, i32 1)",
+                    "@vt.{name}.full = internal constant {{ ptr, [{n} x ptr] }} {{ ptr @{walk}, [{n} x ptr] [{}] }}, align 8\n@vt.{name} = internal alias [{n} x ptr], getelementptr inbounds ({{ ptr, [{n} x ptr] }}, ptr @vt.{name}.full, i32 0, i32 1)",
                     entries.join(", "),
                     name = c.name,
                 );
@@ -808,7 +819,7 @@ impl<'a> Emitter<'a> {
             }
             let _ = writeln!(
                 m,
-                "@vt.{} = internal unnamed_addr constant [{} x ptr] [{}]",
+                "@vt.{} = internal constant [{} x ptr] [{}]",
                 c.name,
                 entries.len(),
                 entries.join(", ")
@@ -1262,7 +1273,7 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_publish_refuse");
                 let _ = write!(
                     m,
-                    "\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n  %u = icmp eq ptr %p, null\n  br i1 %u, label %done, label %notundef\nnotundef:\n  %n = icmp eq ptr %p, {NULL_VALUE}\n  br i1 %n, label %done, label %live\nlive:\n  call void @ts_publish_refuse(ptr {message})\n  br label %done\ndone:\n  ret void\n}}\n"
+                    "\ndefine internal void @{sym}(ptr %p) optsize minsize #0 {{\nentry:\n  %u = icmp eq ptr %p, null\n  br i1 %u, label %done, label %notundef\nnotundef:\n  %n = icmp eq ptr %p, {NULL_VALUE}\n  br i1 %n, label %done, label %live\nlive:\n  call void @ts_publish_refuse(ptr {message})\n  br label %done\ndone:\n  ret void\n}}\n"
                 );
             }
             for (sym, ty) in publishes {
@@ -1754,6 +1765,9 @@ impl<'a> Emitter<'a> {
         // reference to one is in another unreachable block, which goes too.
         let reachable: HashSet<BlockId> = b.rpo().into_iter().collect();
         let can_return = can_reach_normal_exit(b);
+        let (in_loop, any_loop) = loop_blocks(b);
+        let entry_init = (b.is_entry || b.is_worker) && b.blocks.len() > 32 && !any_loop;
+        let large_ctor = b.name.ends_with(".ctor") && b.blocks.len() > 64;
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
             if !reachable.contains(&id)
@@ -1775,7 +1789,13 @@ impl<'a> Emitter<'a> {
                 }
             }
             let prev_compact = self.compact_rc;
-            self.compact_rc = b.small || b.cold || b.lazy_init || pads.contains(&id) || !can_return[i];
+            self.compact_rc = b.small
+                || b.cold
+                || b.lazy_init
+                || entry_init
+                || pads.contains(&id)
+                || !can_return[i]
+                || (large_ctor && !in_loop[i]);
             for s in &blk.stmts {
                 self.stmt(b, &s.kind);
             }
@@ -1812,7 +1832,13 @@ impl<'a> Emitter<'a> {
             (false, true) => format!("noinline {group}"),
             (false, false) => group.to_string(),
         };
-        let attrs = if b.small { format!("optsize minsize {attrs}") } else { attrs };
+        let attrs = if b.small {
+            format!("optsize minsize {attrs}")
+        } else if entry_init {
+            format!("optsize {attrs}")
+        } else {
+            attrs
+        };
         if self.has_pads {
             self.personality_used = true;
         }
@@ -2427,7 +2453,7 @@ impl<'a> Emitter<'a> {
             Some(name) => format!("ptr @{name}"),
             None => "ptr null".to_string(),
         }));
-        format!("\n@{sym} = internal unnamed_addr constant [{} x ptr] [{}]\n",
+        format!("\n@{sym} = internal constant [{} x ptr] [{}]\n",
             slots.len(), slots.join(", "))
     }
 
@@ -4394,11 +4420,139 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Byte offset of field `index` within `owner` (matching `%C.*`, `%S.*`, `%T.*`, `%Env.*`).
+    fn field_byte_offset(&self, owner: &FieldOwner, index: u32) -> Option<u64> {
+        let t = self.a.target;
+        match owner {
+            FieldOwner::Class(c) => {
+                let info = self.a.classes.get(c)?;
+                let slot = (index + self.field_bias(owner)) as usize;
+                self.class_offsets(info).get(slot).copied()
+            }
+            FieldOwner::Shape(i) => {
+                let sh = self.a.shapes.get(*i as usize)?;
+                let mut lls: Vec<(u64, u64)> =
+                    sh.fields.iter().map(|f| ll_layout(f.ty.ll_held(f.repr), t)).collect();
+                let words = crate::infer::shape_presence_words(self.a, *i);
+                if words > 0 {
+                    lls.extend(std::iter::repeat_n(ll_layout("i32", t), words as usize));
+                }
+                if crate::infer::shape_rest_slot(self.a, *i).is_some() {
+                    lls.push(ll_layout("ptr", t));
+                }
+                struct_layout(lls).0.get(index as usize).copied()
+            }
+            FieldOwner::Tuple(i) => {
+                let sh = self.a.shapes.get(*i as usize)?;
+                let lls = sh
+                    .fields
+                    .iter()
+                    .map(|f| ll_layout(f.ty.ll_repr(f.repr), t))
+                    .chain(std::iter::once(ll_layout("i64", t)));
+                struct_layout(lls).0.get(index as usize).copied()
+            }
+            FieldOwner::Env(i) => {
+                let fs = self.envs.get(*i as usize)?;
+                struct_layout(fs.iter().map(|f| ll_layout(f.ll, t))).0.get(index as usize).copied()
+            }
+            FieldOwner::Cell(_) => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Canonical non-recursive signature of releasing a single field `(ty, cell)` under `compact_rc`.
+    fn release_sig(&self, ty: &Ty, cell: bool) -> Option<String> {
+        if cell {
+            return if self.cyclic.of(&FieldOwner::Cell(ty.clone())).is_some() {
+                Some(format!("tcell:{}", sanitise_ty(&format!("{ty}"))))
+            } else if crate::own::table::runtime_counts(ty) {
+                Some(format!("cell:{}", sanitise_ty(&format!("{ty}"))))
+            } else {
+                Some("cell:plain".to_string())
+            };
+        }
+        if self.dead_builtin(ty) {
+            return None;
+        }
+        if drop_is(ty, "ts_closure_drop") && !self.rc_check {
+            return Some("rt:ts_closure_drop".to_string());
+        }
+        if let Some((_, drop)) = crate::own::table::counting_ops(ty) {
+            return Some(format!("rt:{drop}"));
+        }
+        let owner = self.layout_of(ty)?;
+        if let FieldOwner::Class(c) = &owner
+            && self.a.classes.get(c).is_some_and(|i| i.polymorphic)
+            && crate::infer::Infer::has_descendant(self.a, c)
+            && !self.cyclic.is_candidate(&owner)
+            && !self.a.deferred_targets.contains(c)
+        {
+            return Some(format!("vdrop:{c}"));
+        }
+        Some(format!("drop:{}", drop_symbol(&self.representative(&owner))))
+    }
+
+    /// Canonical structural key for a `ts.drop.*` helper when it needs no
+    /// vtable, deferred, or widened-shape dispatch.
+    fn drop_dedup_key(&self, owner: &FieldOwner) -> Option<DropDedupKey> {
+        match owner {
+            FieldOwner::Class(c) => {
+                if crate::infer::Infer::has_descendant(self.a, c)
+                    || self.a.deferred_targets.contains(c)
+                    || crate::infer::Infer::native_of(self.a, c).is_some()
+                {
+                    return None;
+                }
+            }
+            FieldOwner::Shape(i) => {
+                if self.a.widened.get(i).is_some_and(|ws| ws.iter().any(|w| w != i)) {
+                    return None;
+                }
+            }
+            FieldOwner::Tuple(_) | FieldOwner::Env(_) => {}
+            _ => return None,
+        }
+        let (fields, size) = self.layout_fields(owner);
+        let mut sigs = Vec::with_capacity(fields.len());
+        for (idx, ty, cell) in fields {
+            let off = self.field_byte_offset(owner, idx)?;
+            if let Some(sig) = self.release_sig(&ty, cell) {
+                sigs.push((off, sig));
+            }
+        }
+        Some((size, self.cyclic.is_candidate(owner), sigs))
+    }
+
+    /// Canonical structural key for a `ts.fin.*` / `ts.rfin.*` helper.
+    fn fin_dedup_key(&self, owner: &FieldOwner, in_region: bool) -> Option<FinDedupKey> {
+        if !matches!(owner, FieldOwner::Class(_) | FieldOwner::Shape(_) | FieldOwner::Tuple(_) | FieldOwner::Env(_)) {
+            return None;
+        }
+        let (fields, size) = self.layout_fields(owner);
+        let mut sigs = Vec::with_capacity(fields.len());
+        for (idx, ty, cell) in fields {
+            let off = self.field_byte_offset(owner, idx)?;
+            if let Some(sig) = self.release_sig(&ty, cell) {
+                sigs.push((off, sig));
+            }
+        }
+        Some((in_region, size, sigs))
+    }
+
     /// The symbol for a layout's release, recorded so the body is written.
     fn layout_drop(&mut self, owner: &FieldOwner) -> String {
-        let owner = &self.representative(owner);
-        let sym = drop_symbol(owner);
-        self.drops.insert(sym.clone(), owner.clone());
+        let owner = self.representative(owner);
+        if let Some(key) = self.drop_dedup_key(&owner) {
+            if let Some(existing) = self.drop_dedup.get(&key) {
+                return existing.clone();
+            }
+            let sym = drop_symbol(&owner);
+            self.drop_dedup.insert(key, sym.clone());
+            self.drops.insert(sym.clone(), owner);
+            return sym;
+        }
+        let sym = drop_symbol(&owner);
+        self.drops.insert(sym.clone(), owner);
         sym
     }
 
@@ -4415,12 +4569,21 @@ impl<'a> Emitter<'a> {
     /// layout has a counted field: what the fields hold, released, and the
     /// block left to the region.
     fn region_finalize(&mut self, owner: &FieldOwner) -> Option<String> {
-        let owner = &self.representative(owner);
-        if self.layout_fields(owner).0.is_empty() {
+        let owner = self.representative(owner);
+        if self.layout_fields(&owner).0.is_empty() {
             return None;
         }
-        let sym = finalize_symbol(owner).replacen("ts.fin.", "ts.rfin.", 1);
-        self.finalizes.insert(sym.clone(), owner.clone());
+        if let Some(key) = self.fin_dedup_key(&owner, true) {
+            if let Some(existing) = self.fin_dedup.get(&key) {
+                return Some(existing.clone());
+            }
+            let sym = finalize_symbol(&owner).replacen("ts.fin.", "ts.rfin.", 1);
+            self.fin_dedup.insert(key, sym.clone());
+            self.finalizes.insert(sym.clone(), owner);
+            return Some(sym);
+        }
+        let sym = finalize_symbol(&owner).replacen("ts.fin.", "ts.rfin.", 1);
+        self.finalizes.insert(sym.clone(), owner);
         Some(sym)
     }
 
@@ -4442,9 +4605,18 @@ impl<'a> Emitter<'a> {
     /// The symbol for a layout's finaliser, which is its release with the
     /// count already known to have reached zero.
     fn layout_finalize(&mut self, owner: &FieldOwner) -> String {
-        let owner = &self.representative(owner);
-        let sym = finalize_symbol(owner);
-        self.finalizes.insert(sym.clone(), owner.clone());
+        let owner = self.representative(owner);
+        if let Some(key) = self.fin_dedup_key(&owner, false) {
+            if let Some(existing) = self.fin_dedup.get(&key) {
+                return existing.clone();
+            }
+            let sym = finalize_symbol(&owner);
+            self.fin_dedup.insert(key, sym.clone());
+            self.finalizes.insert(sym.clone(), owner);
+            return sym;
+        }
+        let sym = finalize_symbol(&owner);
+        self.finalizes.insert(sym.clone(), owner);
         sym
     }
 
@@ -4981,7 +5153,7 @@ impl<'a> Emitter<'a> {
         }
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}done:\n  ret void\n}}\n")
+        format!("\ndefine internal void @{sym}(ptr %p) optsize minsize #0 {{\nentry:\n{body}done:\n  ret void\n}}\n")
     }
 
     /// The walk `publish` runs over a value of this type, or `null` where the
@@ -5256,7 +5428,7 @@ impl<'a> Emitter<'a> {
         }
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        format!("\ndefine internal void @{sym}(ptr %p) #0 {{\nentry:\n{body}done:\n  ret void\n}}\n")
+        format!("\ndefine internal void @{sym}(ptr %p) optsize minsize #0 {{\nentry:\n{body}done:\n  ret void\n}}\n")
     }
 
     /// The walk for a type that has one, or `null` for a value that is its own
@@ -5365,7 +5537,7 @@ impl<'a> Emitter<'a> {
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
         format!(
-            "\ndefine internal ptr @{sym}(ptr %p, ptr %memo) #0 {{\nentry:\n{body}same:\n  ret ptr %p\n}}\n"
+            "\ndefine internal ptr @{sym}(ptr %p, ptr %memo) optsize minsize #0 {{\nentry:\n{body}same:\n  ret ptr %p\n}}\n"
         )
     }
 
@@ -6054,12 +6226,13 @@ impl<'a> Emitter<'a> {
             count: usize,
         }
         let mut meta: Vec<Option<TraceMeta>> = Vec::new();
+        let mut crel_dedup: HashMap<CrelDedupKey, String> = HashMap::default();
         for slot in &table {
             match slot {
                 Some(owner) => {
-                    bodies.push_str(&self.layout_cyclic_release_body(owner));
                     let (fields, size) = self.layout_fields(owner);
                     if matches!(owner, FieldOwner::Closure) {
+                        bodies.push_str(&self.layout_cyclic_release_body(owner));
                         bodies.push_str(&self.closure_trace_body());
                         meta.push(Some(TraceMeta {
                             trace_fn: Some(trace_symbol(owner)),
@@ -6069,6 +6242,28 @@ impl<'a> Emitter<'a> {
                             count: 0,
                         }));
                     } else {
+                        let crel_key: Option<CrelDedupKey> = fields
+                            .iter()
+                            .map(|(i, ty, cell)| {
+                                let off = self.field_byte_offset(owner, *i)?;
+                                let followed = self.cyclic.followed_child(owner, *i, ty, *cell);
+                                let sig = self.release_sig(ty, *cell).unwrap_or_default();
+                                Some((off, followed, sig))
+                            })
+                            .collect();
+                        let crel = if let Some(key) = crel_key {
+                            if let Some(existing) = crel_dedup.get(&key) {
+                                existing.clone()
+                            } else {
+                                let sym = crelease_symbol(owner);
+                                crel_dedup.insert(key, sym.clone());
+                                bodies.push_str(&self.layout_cyclic_release_body(owner));
+                                sym
+                            }
+                        } else {
+                            bodies.push_str(&self.layout_cyclic_release_body(owner));
+                            crelease_symbol(owner)
+                        };
                         let start = field_descs.len();
                         let ll_ty = self.layout_name(owner);
                         for (i, ty, cell) in fields {
@@ -6081,7 +6276,7 @@ impl<'a> Emitter<'a> {
                         let count = field_descs.len() - start;
                         meta.push(Some(TraceMeta {
                             trace_fn: None,
-                            crel: crelease_symbol(owner),
+                            crel,
                             size,
                             start,
                             count,
@@ -7925,6 +8120,28 @@ impl<'a> Emitter<'a> {
             }
             RValue::IsInstance { value, base, class } => {
                 let (obj, _) = self.operand(b, value);
+                let desc = self.descendants(class);
+                if desc.is_empty() {
+                    return ("false".to_string(), "i1".into());
+                }
+                if crate::infer::Infer::native_of(self.a, base).is_none()
+                    && desc.len() >= 3
+                    && let Some((lo, hi)) = self.a.class_id_range(class)
+                {
+                    let hdr = self.t();
+                    self.line(format!("{hdr} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
+                    let kind = self.t();
+                    self.line(format!("{kind} = load i32, ptr {hdr}"));
+                    let shifted = self.t();
+                    self.line(format!("{shifted} = lshr i32 {kind}, 8"));
+                    let id = self.t();
+                    self.line(format!("{id} = and i32 {shifted}, 524287"));
+                    let delta = self.t();
+                    self.line(format!("{delta} = sub i32 {id}, {lo}"));
+                    let ok = self.t();
+                    self.line(format!("{ok} = icmp ule i32 {delta}, {}", hi - lo));
+                    return (ok, "i1".into());
+                }
                 let tag = self.tbaa(&format!("ts.vtable.{base}"));
                 let vt = self.t();
                 if crate::infer::Infer::native_of(self.a, base).is_some() {
@@ -7959,7 +8176,7 @@ impl<'a> Emitter<'a> {
                 // Every class that answers yes is known here, so this is an
                 // identity test against their vtables rather than a walk.
                 let mut acc: Option<String> = None;
-                for c in self.descendants(class) {
+                for c in desc {
                     let eq = self.t();
                     self.line(format!("{eq} = icmp eq ptr {vt}, @vt.{c}"));
                     acc = Some(match acc {
@@ -10347,6 +10564,58 @@ fn can_reach_normal_exit(b: &Body) -> Vec<bool> {
         }
     }
     can
+}
+
+/// Blocks belonging to any cycle in `b`'s CFG (detected via RPO back-edges),
+/// plus whether `b` has any loop at all.
+fn loop_blocks(b: &Body) -> (Vec<bool>, bool) {
+    let n = b.blocks.len();
+    let mut rpo_pos = vec![usize::MAX; n];
+    for (pos, id) in b.rpo().into_iter().enumerate() {
+        if (id as usize) < n {
+            rpo_pos[id as usize] = pos;
+        }
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut back_edges: Vec<(usize, usize)> = Vec::new();
+    for (u, blk) in b.blocks.iter().enumerate() {
+        if rpo_pos[u] == usize::MAX {
+            continue;
+        }
+        for s in blk.term.successors() {
+            let v = s as usize;
+            if v < n && rpo_pos[v] != usize::MAX {
+                preds[v].push(u);
+                if rpo_pos[v] <= rpo_pos[u] {
+                    back_edges.push((u, v));
+                }
+            }
+        }
+    }
+    let mut in_loop = vec![false; n];
+    if back_edges.is_empty() {
+        return (in_loop, false);
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    for (tail, head) in back_edges {
+        in_loop[head] = true;
+        if !in_loop[tail] {
+            in_loop[tail] = true;
+            stack.push(tail);
+        }
+        while let Some(cur) = stack.pop() {
+            if cur == head {
+                continue;
+            }
+            for &p in &preds[cur] {
+                if !in_loop[p] {
+                    in_loop[p] = true;
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    (in_loop, true)
 }
 
 fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
