@@ -33,9 +33,7 @@ mod integer;
 /// meet however many sets a program has.
 pub const MD_RANGE: u32 = 1;
 pub const MD_EMPTY: u32 = 2;
-pub const MD_COLD: u32 = 3;
-/// The same weights the other way round: the `else` is the cold edge.
-pub const MD_WARM: u32 = 4;
+pub use crate::mir::{MD_COLD, MD_WARM};
 
 /// The access tag of alias set `n`. Its type node is the one below it.
 fn tbaa_tag(n: u32) -> u32 {
@@ -11099,11 +11097,7 @@ fn eops_symbol(ty: &Ty) -> String {
 }
 
 /// A bound method's parameter list, in the form a closure is called with.
-pub fn sanitise_ty(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
-}
+pub use crate::ty::sanitise_ty;
 
 fn const_ll(c: &Const) -> String {
     match c {
@@ -11506,21 +11500,7 @@ fn napi_field(o: &mut String, t: &mut usize, v: &str, at: u32) -> String {
 /// union naming one is refused at the import: two members answering the same
 /// tag would be a switch with two cases on one value, which is a wrong answer
 /// rather than a slow one.
-pub(crate) fn napi_value_tag(ty: &Ty) -> Option<i32> {
-    Some(match ty.inner() {
-        Ty::Null => 1,
-        Ty::Bool | Ty::BoolLit(_) => 2,
-        Ty::Num | Ty::NumSet(_) => 3,
-        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => 4,
-        Ty::Shape(_) | Ty::Addon(_) | Ty::Dict(_) => 5,
-        Ty::Array(_) => 6,
-        Ty::Fn(_) => 7,
-        Ty::TypedArray(_) | Ty::ArrayBuffer => 10,
-        Ty::Date => 11,
-        Ty::BigInt => 12,
-        _ => return None,
-    })
-}
+use crate::ty::napi_value_tag;
 
 fn napi_tmp(o: &mut String, t: &mut usize, line: String) -> String {
     use std::fmt::Write as _;

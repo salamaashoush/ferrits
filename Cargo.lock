@@ -989,16 +989,29 @@ dependencies = [
 name = "tsllvm"
 version = "0.1.0"
 dependencies = [
- "checker",
  "llvm-backend",
- "miniz_oxide",
+ "oxc_allocator",
+ "oxc_resolver",
+ "oxc_span",
+ "rustc-hash",
+ "serde_json",
+ "tsllvm-core",
+ "tsllvm-runtime",
+ "tsllvm-support",
+ "usage-rs",
+]
+
+[[package]]
+name = "tsllvm-core"
+version = "0.1.0"
+dependencies = [
+ "checker",
  "num-bigint 0.4.8",
  "num-traits",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
  "oxc_parser",
- "oxc_regular_expression",
  "oxc_resolver",
  "oxc_semantic",
  "oxc_span",
@@ -1007,8 +1020,27 @@ dependencies = [
  "rustc-hash",
  "serde_json",
  "sqlcheck",
+ "tsllvm-runtime",
+ "tsllvm-support",
+]
+
+[[package]]
+name = "tsllvm-runtime"
+version = "0.1.0"
+dependencies = [
+ "llvm-backend",
+ "miniz_oxide",
+ "tsllvm-support",
+]
+
+[[package]]
+name = "tsllvm-support"
+version = "0.1.0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_regular_expression",
+ "rustc-hash",
  "toml",
- "usage-rs",
 ]
 
 [[package]]

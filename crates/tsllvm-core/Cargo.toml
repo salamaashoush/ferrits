@@ -1,0 +1,28 @@
+[package]
+name = "tsllvm-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oxc_allocator.workspace = true
+oxc_ast.workspace = true
+oxc_ast_visit.workspace = true
+oxc_parser.workspace = true
+oxc_semantic.workspace = true
+oxc_span.workspace = true
+oxc_syntax.workspace = true
+oxc_resolver.workspace = true
+rustc-hash.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+serde_json.workspace = true
+sqlcheck.workspace = true
+pgcheck.workspace = true
+checker.workspace = true
+tsllvm-support.workspace = true
+tsllvm-runtime.workspace = true
+
+[lints]
+workspace = true

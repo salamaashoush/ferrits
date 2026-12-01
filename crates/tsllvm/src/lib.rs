@@ -1,56 +1,21 @@
 //! tsllvm: TypeScript compiled to a native binary.
 //!
 //! The pipeline is `driver`, in the order a build goes through it, and the
-//! command line in `main.rs` is a composition of its stages. Everything below
-//! `driver` is the compiler proper: the loader, the checker, the mid-level
-//! representation and its passes, the emitter, and the runtime it links.
+//! command line in `main.rs` is a composition of its stages. Lower compiler
+//! stages live in workspace crates (`tsllvm-support`, `tsllvm-runtime`,
+//! `tsllvm-core`, `checker`, `llvm-backend`) and are re-exported here so
+//! `gate` and integration tests see one cohesive compiler API.
 
 pub mod abi;
-pub mod browser;
-pub mod api;
-pub mod build;
-pub mod cache;
-pub mod config;
-pub mod compilation;
-pub mod cpu;
-pub mod features;
-mod fold;
-mod generators;
-pub mod coro;
-pub mod devirt;
 pub mod driver;
-pub mod forward;
 pub mod emit;
 #[cfg(tsllvm_has_llvm)]
 pub mod emit_ir;
-pub mod icu;
-pub mod infer;
-mod inline;
-mod integer;
-pub mod intl;
-pub mod loader;
-pub mod mir;
-pub mod own;
-mod facts;
-pub mod regex;
-mod relation;
-pub mod rt;
-pub mod runtime;
-pub mod shard;
-pub mod target;
 pub mod testrun;
-pub mod toolchain;
-pub mod ty;
-pub mod verify;
-pub mod wasm;
 
-pub use cache::cache_root;
-pub use runtime::pack::runtime_dir;
-
-/// A sentence on stderr and exit status 1. Every path that cannot go on ends
-/// here, which is why nothing in the compiler unwinds: `fail` exits and the
-/// scratch directories it leaves are swept by age.
-pub fn fail(msg: &str) -> ! {
-    eprintln!("tsllvm: {msg}");
-    std::process::exit(1);
-}
+pub use tsllvm_core::{
+    api, build, compilation, coro, devirt, facts, features, fold, forward, generators, infer,
+    inline, integer, intl, loader, mir, own, relation, rt, ty, verify, wasm,
+};
+pub use tsllvm_runtime::{browser, cpu, runtime, runtime_dir, toolchain};
+pub use tsllvm_support::{cache, cache_root, config, fail, icu, options, regex, shard, target};

@@ -1,19 +1,37 @@
-# The workspace: five crates under `crates/`, and what they share.
+# The workspace: compiler stages and support crates under `crates/`.
 #
-# `tsllvm` is the compiler and the only default member, so `cargo build
-# --release` at the root builds it and nothing else; `checker` is TypeScript's
-# type checker ported over oxc's syntax, holding nothing of the compiler, so
-# that answering what `tsc` answers is a property of one crate; `gate` is the
-# runner behind `just check`, run through the `cargo gate` alias in `.cargo/`. The
-# two small ones exist so that `unsafe_code = "forbid"` below can stay exactly
-# what it says: checking a program's SQL while compiling means calling sqlite
-# and postgres's own parser, and a `forbid` cannot be lifted by an `allow`, so
-# `sqlcheck` and `pgcheck` hold those calls behind a crate boundary.
+# - `tsllvm-support`: target descriptions, cache primitives, `tsllvm.toml`
+#   config, build options, ICU slicing, IR sharding, and static regexes (zero
+#   LLVM or frontend dependencies).
+# - `tsllvm-runtime`: packed runtime sources (`runtime.pack`), modular archive
+#   compilation, `rustc`-style sysroot discovery/building, toolchain probing,
+#   CPU feature resolution, and browser execution.
+# - `tsllvm-core`: module loader, layout inference, API/runtime surface tables,
+#   MIR construction, Perceus ownership/RC passes, MIR optimisations, and
+#   WebAssembly IR lowering (zero LLVM dependency).
+# - `tsllvm` (the only default member, so `cargo build --release` builds it and
+#   nothing else): LLVM IR / direct `LLVMBuilderRef` emission, driver pipeline,
+#   test runner, ABI verification, and CLI binary, re-exporting lower stages.
+# - `checker`: TypeScript's type checker ported over oxc's syntax.
+# - `llvm-backend`, `sqlcheck`, `pgcheck`: small FFI boundary crates that isolate
+#   LLVM/LLD, sqlite, and postgres C/C++ calls so `unsafe_code = "forbid"` holds
+#   everywhere else in the workspace.
+# - `gate`: the test and conformance runner behind `just check` (`cargo gate`).
 #
 # Every version is pinned here, once, and a member writes `workspace = true`.
 [workspace]
 resolver = "3"
-members = ["crates/tsllvm", "crates/checker", "crates/sqlcheck", "crates/pgcheck", "crates/llvm-backend", "crates/gate"]
+members = [
+    "crates/tsllvm-support",
+    "crates/tsllvm-runtime",
+    "crates/tsllvm-core",
+    "crates/tsllvm",
+    "crates/checker",
+    "crates/sqlcheck",
+    "crates/pgcheck",
+    "crates/llvm-backend",
+    "crates/gate",
+]
 default-members = ["crates/tsllvm"]
 exclude = ["crates/tsllvm/vendor/oxc-resolver"]
 
@@ -65,6 +83,9 @@ sqlcheck = { path = "crates/sqlcheck" }
 pgcheck = { path = "crates/pgcheck" }
 llvm-backend = { path = "crates/llvm-backend" }
 checker = { path = "crates/checker" }
+tsllvm-support = { path = "crates/tsllvm-support" }
+tsllvm-runtime = { path = "crates/tsllvm-runtime" }
+tsllvm-core = { path = "crates/tsllvm-core" }
 tsllvm = { path = "crates/tsllvm" }
 
 # The compiler contains no `unsafe`, and this is what keeps it that way. Every
@@ -146,4 +167,14 @@ strip = "symbols"
 # and every program it compiles on every run; the compiler's is not, because
 # what the gate reaches in it is tables and a clang invocation.
 [profile.dev.package.gate]
+opt-level = 3
+
+# Build scripts (notably `tsllvm-runtime/build.rs`, which deflates 36 MB of
+# runtime and `lib/` sources via pure-Rust `miniz_oxide`) default to
+# `opt-level = 0` in both dev and release profiles. Optimising build scripts
+# slashes `runtime/` rebuild latency without changing any target artifact.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
 opt-level = 3

@@ -660,7 +660,7 @@ pub fn cached(sources: &[(PathBuf, u64)], root: &Path, configuration: &str) -> P
     // The compiler's own identity, because the runtime it carries is part of
     // what the binary is: a change under `runtime/` moves this key.
     configuration.hash(&mut h);
-    env!("TSLLVM_PACK_KEY").hash(&mut h);
+    crate::runtime::pack::pack_key().hash(&mut h);
     root.join(format!("t-{:016x}", h.finish()))
 }
 
