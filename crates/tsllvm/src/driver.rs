@@ -1695,13 +1695,26 @@ fn prune_unreachable(
             _ => None,
         }
     };
+    let rt_ret_map = {
+        static RT_RETS: std::sync::OnceLock<rustc_hash::FxHashMap<&'static str, Vec<crate::ty::Ty>>> =
+            std::sync::OnceLock::new();
+        RT_RETS.get_or_init(|| {
+            let mut map: rustc_hash::FxHashMap<&'static str, Vec<crate::ty::Ty>> = Default::default();
+            for m in crate::api::all() {
+                if let crate::api::Lower::Rt(func, _) = m.lower {
+                    let ret = (m.ret)(&crate::ty::Ty::Void);
+                    if !matches!(ret, crate::ty::Ty::Void | crate::ty::Ty::Num | crate::ty::Ty::Bool | crate::ty::Ty::Str) {
+                        map.entry(func).or_default().push(ret);
+                    }
+                }
+            }
+            map
+        })
+    };
     let collect_rt_builtins = |rt_name: &str, out: &mut HashSet<crate::ty::Ty>| {
-        for m in crate::api::all() {
-            if let crate::api::Lower::Rt(func, _) = m.lower
-                && func == rt_name
-            {
-                let ret = (m.ret)(&crate::ty::Ty::Void);
-                collect_builtins(&ret, out);
+        if let Some(rets) = rt_ret_map.get(rt_name) {
+            for ret in rets {
+                collect_builtins(ret, out);
             }
         }
     };

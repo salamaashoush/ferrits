@@ -42,9 +42,69 @@ pub struct Checked<'a> {
     raised: rustc_hash::FxHashMap<Ty, (checker::TypeId, bool)>,
     /// Whether a raise since this was cleared handed over a stand-in.
     opaque: bool,
+    /// Whether `declare_host` created any round-local stand-in that cannot be
+    /// rebound in a later `analyze()` round.
+    pub(super) host_standing: bool,
+    /// Named API records raised during `declare_host`, rebound to the new
+    /// round's interned shape ids when this `Checked` is reused.
+    host_records: Vec<(checker::TypeId, String, bool)>,
+    /// Whether `host_records` have been rebound for the current `Infer` round.
+    host_rebound: bool,
+}
+
+/// Whether a `Ty` carries no round-local shape, sum, union, or class ids and
+/// therefore denotes the exact same type across `analyze()` rounds.
+pub(super) fn is_round_invariant(t: &Ty) -> bool {
+    match t {
+        Ty::Shape(_) | Ty::Iface(_) | Ty::Sum(_) | Ty::Union(_) => false,
+        Ty::Class(c) => matches!(
+            c.as_str(),
+            "Error"
+                | "AggregateError"
+                | "CancellationError"
+                | "TypeError"
+                | "RangeError"
+                | "ReferenceError"
+                | "SyntaxError"
+                | "URIError"
+                | "EvalError"
+                | "DOMException"
+                | "SuppressedError"
+                | "ErrnoException"
+        ),
+        Ty::Opt(inner, _)
+        | Ty::Array(inner)
+        | Ty::ArrayMin(inner, _)
+        | Ty::Dict(inner)
+        | Ty::Set(inner)
+        | Ty::Promise(inner)
+        | Ty::Iter(inner)
+        | Ty::AsyncGen(inner)
+        | Ty::Group(inner) => is_round_invariant(inner),
+        Ty::Indexed { object, value } => is_round_invariant(object) && is_round_invariant(value),
+        Ty::Gen(e, r, n) => is_round_invariant(e) && is_round_invariant(r) && is_round_invariant(n),
+        Ty::Map(k, v) => is_round_invariant(k) && is_round_invariant(v),
+        Ty::Tuple(items) => items.as_slice().iter().all(is_round_invariant),
+        Ty::Fn(f) => {
+            f.params.iter().all(is_round_invariant)
+                && is_round_invariant(&f.ret)
+                && f.this_param.as_ref().is_none_or(|tp| is_round_invariant(tp))
+        }
+        _ => true,
+    }
 }
 
 impl<'a> Checked<'a> {
+    pub(super) fn reset_round(&mut self) {
+        self.lowering.clear();
+        self.standing.retain(|t, _| is_round_invariant(t));
+        self.standing_for.retain(|_, t| is_round_invariant(t));
+        self.raising.clear();
+        self.raised.retain(|t, _| is_round_invariant(t));
+        self.opaque = false;
+        self.host_rebound = self.host_records.is_empty();
+    }
+
     pub fn new(graph: &'a Graph<'a>, unchecked_index: bool) -> Self {
         let mut files = checker::parse_libs(Some("esnext"), &[]);
         files.extend(checker::parse_node_types());
@@ -99,7 +159,7 @@ impl<'a> Checked<'a> {
             }
         }
         checker.set_module_resolutions(resolutions);
-        Checked { checker, file_of, unit_of, lowering: Vec::new(), standing: Default::default(), standing_for: Default::default(), raising: Vec::new(), raised: Default::default(), opaque: false }
+        Checked { checker, file_of, unit_of, lowering: Vec::new(), standing: Default::default(), standing_for: Default::default(), raising: Vec::new(), raised: Default::default(), opaque: false, host_standing: false, host_records: Vec::new(), host_rebound: true }
     }
 }
 
@@ -108,6 +168,60 @@ impl<'a> Infer<'a> {
         if self.checked.is_none() {
             self.checked = Some(Box::new(Checked::new(self.graph, self.unchecked_index)));
             self.declare_host();
+            let mut records = Vec::new();
+            let mut unreusable = false;
+            let entries: Vec<(Ty, checker::TypeId)> = self
+                .checked
+                .as_ref()
+                .expect("made above")
+                .standing
+                .iter()
+                .map(|(t, &tid)| (t.clone(), tid))
+                .collect();
+            for (t, tid) in entries {
+                if is_round_invariant(&t) {
+                    continue;
+                }
+                match &t {
+                    Ty::Shape(id) | Ty::Iface(id) => {
+                        if let Some(rec) = self
+                            .a
+                            .shapes
+                            .get(*id as usize)
+                            .and_then(|s| s.name.as_deref())
+                            .and_then(|n| n.strip_prefix("@rec "))
+                        {
+                            records.push((tid, rec.to_string(), matches!(t, Ty::Iface(_))));
+                        } else {
+                            unreusable = true;
+                        }
+                    }
+                    _ => {
+                        unreusable = true;
+                    }
+                }
+            }
+            let c = self.checked.as_mut().expect("made above");
+            c.host_records = records;
+            c.host_standing = unreusable;
+            c.host_rebound = true;
+        } else if !self.checked.as_ref().expect("some").host_rebound {
+            let records = self.checked.as_ref().expect("some").host_records.clone();
+            self.checked.as_mut().expect("some").host_rebound = true;
+            for (tid, name, is_iface) in records {
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let ty = self.record_ty(&name);
+                self.quiet = quiet;
+                if let Some(ty) = ty {
+                    let bound = match (ty, is_iface) {
+                        (Ty::Shape(id), true) => Ty::Iface(id),
+                        (other, _) => other,
+                    };
+                    let c = self.checked.as_mut().expect("some");
+                    c.standing.insert(bound.clone(), tid);
+                    c.standing_for.insert(tid, bound);
+                }
+            }
         }
         self.checked.as_mut().expect("made above")
     }

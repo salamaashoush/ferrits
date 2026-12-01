@@ -415,6 +415,9 @@ pub struct Emitter<'a> {
     /// The scope a conversion closes on the way out of a throw. `%mark` inside
     /// a wrapper, and whatever local a member read opened its own scope into.
     napi_mark: String,
+    /// Precomputed live descendants of each class (including itself), in
+    /// `class_order`, shared across parallel workers.
+    descendants_cache: std::sync::Arc<HashMap<String, Vec<String>>>,
 }
 
 /// LLVM name for a local's slot.
@@ -476,6 +479,7 @@ impl<'a> Emitter<'a> {
             napi_settles: HashMap::default(),
             napi_callbacks: HashMap::default(),
             napi_mark: "%mark".to_string(),
+            descendants_cache: std::sync::Arc::new(HashMap::default()),
             used_rt: BTreeSet::new(),
             function_properties: true,
             drains_loop: true,
@@ -669,6 +673,7 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
+        self.precompute_descendants();
         self.used_str_char_code_at = reaches_helper(bodies, |name| name == "ts_str_char_code_at");
         self.integer_returns = crate::integer::storage::returns(bodies);
         for (class, index) in crate::integer::storage::fields(bodies, self.a, &self.integer_returns, &self.witnesses, &self.envs) {
@@ -1070,11 +1075,7 @@ impl<'a> Emitter<'a> {
             1
         };
         if worker_count > 1 {
-            let emitted = self.emit_bodies_parallel(bodies, worker_count);
-            for def in std::mem::take(&mut self.deferred_globals).into_values() {
-                m.push_str(&def);
-            }
-            m.push_str(&emitted);
+            self.emit_bodies_parallel(bodies, worker_count, &mut m);
         } else {
             for b in bodies {
                 let text = self.function(b);
@@ -1473,7 +1474,7 @@ impl<'a> Emitter<'a> {
     /// Pre-seed deduplicated drop/finalize maps and TBAA IDs deterministically,
     /// then emit `bodies` across `worker_count` threads in LPT-balanced bins
     /// and reassemble in exact original body order for bit-for-bit reproducibility.
-    fn emit_bodies_parallel(&mut self, bodies: &[Body], worker_count: usize) -> String {
+    fn emit_bodies_parallel(&mut self, bodies: &[Body], worker_count: usize, m: &mut String) {
         self.pre_seed_dedup();
         self.pre_seed_tbaa(bodies);
 
@@ -1549,11 +1550,15 @@ impl<'a> Emitter<'a> {
             self.missed_tbaa
         );
 
-        let mut combined = String::with_capacity(total_bytes);
-        for text in ordered_texts {
-            combined.push_str(&text);
+        let deferred = std::mem::take(&mut self.deferred_globals);
+        let deferred_bytes: usize = deferred.values().map(String::len).sum();
+        m.reserve(deferred_bytes + total_bytes);
+        for def in deferred.into_values() {
+            m.push_str(&def);
         }
-        combined
+        for text in ordered_texts {
+            m.push_str(&text);
+        }
     }
 
     fn pre_seed_dedup(&mut self) {
@@ -1786,7 +1791,7 @@ impl<'a> Emitter<'a> {
             live_bodies: self.live_bodies.clone(),
             live_builtins: self.live_builtins.clone(),
             live_descs: self.live_descs.clone(),
-            compact_rc: false,
+            compact_rc: self.compact_rc,
             vdrops: BTreeSet::new(),
             desc_types: self.desc_types.clone(),
             desc_tests: BTreeSet::new(),
@@ -1851,6 +1856,7 @@ impl<'a> Emitter<'a> {
             napi_settles: HashMap::default(),
             napi_callbacks: HashMap::default(),
             napi_mark: "%mark".to_string(),
+            descendants_cache: std::sync::Arc::clone(&self.descendants_cache),
         }
     }
 
@@ -3044,18 +3050,36 @@ impl<'a> Emitter<'a> {
         self.live_classes.is_empty() || self.live_classes.contains(class)
     }
 
+    fn precompute_descendants(&mut self) {
+        let mut map: HashMap<String, Vec<String>> = HashMap::default();
+        for name in &self.a.class_order {
+            if !self.live(name) {
+                continue;
+            }
+            let mut cur = Some(name.as_str());
+            while let Some(k) = cur {
+                map.entry(k.to_string()).or_default().push(name.clone());
+                cur = self.a.classes.get(k).and_then(|c| c.base.as_deref());
+            }
+        }
+        self.descendants_cache = std::sync::Arc::new(map);
+    }
+
     fn descendants(&self, class: &str) -> Vec<String> {
+        if !self.descendants_cache.is_empty() {
+            return self.descendants_cache.get(class).cloned().unwrap_or_default();
+        }
         self.a
             .class_order
             .iter()
             .filter(|name| self.live(name))
             .filter(|name| {
-                let mut cur = Some((*name).clone());
+                let mut cur = Some(name.as_str());
                 while let Some(k) = cur {
                     if k == class {
                         return true;
                     }
-                    cur = self.a.classes.get(&k).and_then(|c| c.base.clone());
+                    cur = self.a.classes.get(k).and_then(|c| c.base.as_deref());
                 }
                 false
             })

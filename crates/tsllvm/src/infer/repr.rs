@@ -676,32 +676,32 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn rp_fn_instances(&mut self) {
+        let mut by_file: HashMap<FileId, HashMap<NodeId, GenericSyntax<'a>>> = HashMap::default();
         for inst in self.a.instances.clone() {
             if inst.scope == 0 {
                 continue;
             }
-            let save_file = self.file;
-            let save_scope = self.scope;
-            self.file = inst.file;
-            self.scope = inst.scope;
-            let body = &self.graph.unit(inst.file).program.body;
-            let tops = crate::loader::top_level(body);
-            let found = tops
-                .iter()
-                .filter_map(|t| t.as_fn())
-                .find(|f| f.node_id() == inst.node)
-                .map(GenericSyntax::Fn)
-                .or_else(|| {
-                    tops.iter()
-                        .filter_map(|t| t.as_arrow())
-                        .find(|(a, _)| a.node_id() == inst.node)
-                        .map(|(a, _)| GenericSyntax::Arrow(a))
-                });
-            if let Some(g) = found {
-                self.rp_generic_body(g, inst.key.clone());
+            let by_node = by_file.entry(inst.file).or_insert_with(|| {
+                let body = &self.graph.unit(inst.file).program.body;
+                let mut map = HashMap::default();
+                for t in crate::loader::top_level(body) {
+                    if let Some(f) = t.as_fn() {
+                        map.insert(f.node_id(), GenericSyntax::Fn(f));
+                    } else if let Some((a, _)) = t.as_arrow() {
+                        map.insert(a.node_id(), GenericSyntax::Arrow(a));
+                    }
+                }
+                map
+            });
+            if let Some(&g) = by_node.get(&inst.node) {
+                let save_file = self.file;
+                let save_scope = self.scope;
+                self.file = inst.file;
+                self.scope = inst.scope;
+                self.rp_generic_body(g, inst.key);
+                self.scope = save_scope;
+                self.file = save_file;
             }
-            self.scope = save_scope;
-            self.file = save_file;
         }
     }
 
@@ -1060,25 +1060,41 @@ impl<'a> Infer<'a> {
     /// Joins the representation of each overridden method across a hierarchy.
     /// Demotion is monotone, so repeating this to a fixed point terminates.
     pub(super) fn unify_virtual_reprs(&mut self) {
-        let names = self.a.class_order.clone();
-        for name in &names {
-            let c = self.a.classes[name].clone();
+        // Build parent -> direct children once in O(C) so each (root, slot)
+        // walks only its own subtree rather than scanning every class pair.
+        let mut children: HashMap<String, Vec<String>> = HashMap::default();
+        for name in &self.a.class_order {
+            if let Some(base) = self.a.classes.get(name).and_then(|c| c.base.as_ref()) {
+                children.entry(base.clone()).or_default().push(name.clone());
+            }
+        }
+        let mut work: Vec<(String, VSlot)> = Vec::new();
+        for name in &self.a.class_order {
+            let c = &self.a.classes[name];
             if !c.polymorphic {
                 continue;
             }
-            for slot in &c.vslots.clone() {
-                // Collect the join over every class in the hierarchy that has
-                // an entry for this slot.
-                let mut ret = Repr::Int;
-                let mut params: Vec<Repr> = Vec::new();
-                let mut holders: Vec<String> = Vec::new();
-                for other in &names {
-                    if !Self::derives_from(&self.a, other, name)
-                        && !Self::derives_from(&self.a, name, other)
-                    {
-                        continue;
-                    }
-                    let Some(sig) = self.a.slot_sig(other, slot) else { continue };
+            let base_vslots = c.base.as_ref().and_then(|b| self.a.classes.get(b)).map(|b| &b.vslots);
+            for slot in &c.vslots {
+                // Only process from the highest polymorphic class in the chain
+                // that owns this slot; every descendant is covered by that walk.
+                if base_vslots.is_some_and(|bv| bv.contains(slot)) {
+                    continue;
+                }
+                work.push((name.clone(), slot.clone()));
+            }
+        }
+        let mut stack: Vec<String> = Vec::new();
+        let mut holders: Vec<String> = Vec::new();
+        let mut params: Vec<Repr> = Vec::new();
+        for (root, slot) in work {
+            let mut ret = Repr::Int;
+            params.clear();
+            holders.clear();
+            // Include any ancestors above `root` that carry a signature for `slot`.
+            let mut anc = self.a.classes.get(&root).and_then(|c| c.base.clone());
+            while let Some(a) = anc {
+                if let Some(sig) = self.a.slot_sig(&a, &slot) {
                     ret = ret.join(sig.ret_repr);
                     if params.len() < sig.param_repr.len() {
                         params.resize(sig.param_repr.len(), Repr::Int);
@@ -1086,27 +1102,48 @@ impl<'a> Infer<'a> {
                     for (i, r) in sig.param_repr.iter().enumerate() {
                         params[i] = params[i].join(*r);
                     }
-                    holders.push(other.clone());
+                    holders.push(a.clone());
                 }
-                for h in holders {
-                    let Some(sig) = self.a.classes.get_mut(&h).and_then(|c| match slot {
-                        VSlot::Method(n) => c.methods.get_mut(n),
-                        VSlot::Get(n) => c.getters.get_mut(n),
-                        VSlot::Set(n) => c.setters.get_mut(n),
-                    }) else {
-                        continue;
-                    };
-                    if sig.ret_repr != ret {
-                        sig.ret_repr = ret;
-                        self.changed = true;
+                anc = self.a.classes.get(&a).and_then(|c| c.base.clone());
+            }
+            // Walk `root` and all its descendants.
+            stack.clear();
+            stack.push(root);
+            while let Some(cur) = stack.pop() {
+                if let Some(sig) = self.a.slot_sig(&cur, &slot) {
+                    ret = ret.join(sig.ret_repr);
+                    if params.len() < sig.param_repr.len() {
+                        params.resize(sig.param_repr.len(), Repr::Int);
                     }
-                    for (i, r) in sig.param_repr.iter_mut().enumerate() {
-                        if let Some(j) = params.get(i)
-                            && *r != *j
-                        {
-                            *r = *j;
-                            self.changed = true;
-                        }
+                    for (i, r) in sig.param_repr.iter().enumerate() {
+                        params[i] = params[i].join(*r);
+                    }
+                    holders.push(cur.clone());
+                }
+                if let Some(kids) = children.get(&cur) {
+                    for k in kids {
+                        stack.push(k.clone());
+                    }
+                }
+            }
+            for h in &holders {
+                let Some(sig) = self.a.classes.get_mut(h).and_then(|c| match &slot {
+                    VSlot::Method(n) => c.methods.get_mut(n),
+                    VSlot::Get(n) => c.getters.get_mut(n),
+                    VSlot::Set(n) => c.setters.get_mut(n),
+                }) else {
+                    continue;
+                };
+                if sig.ret_repr != ret {
+                    sig.ret_repr = ret;
+                    self.changed = true;
+                }
+                for (i, r) in sig.param_repr.iter_mut().enumerate() {
+                    if let Some(j) = params.get(i)
+                        && *r != *j
+                    {
+                        *r = *j;
+                        self.changed = true;
                     }
                 }
             }

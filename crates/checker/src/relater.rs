@@ -282,24 +282,28 @@ impl Checker<'_> {
         if s.intersects(TypeFlags::ES_SYMBOL_LIKE) && t.intersects(TypeFlags::ES_SYMBOL) {
             return true;
         }
-        let (ss, ts) = (self.ty(source).symbol, self.ty(target).symbol);
-        if s.intersects(TypeFlags::ENUM)
-            && t.intersects(TypeFlags::ENUM)
-            && let (Some(a), Some(b)) = (ss, ts)
-            && self.symbols.get(a).name == self.symbols.get(b).name
-            && self.is_enum_type_related_to(a, b)
+        if s.intersects(TypeFlags::ENUM | TypeFlags::ENUM_LITERAL)
+            && t.intersects(TypeFlags::ENUM | TypeFlags::ENUM_LITERAL)
         {
-            return true;
-        }
-        if s.intersects(TypeFlags::ENUM_LITERAL)
-            && t.intersects(TypeFlags::ENUM_LITERAL)
-            && let (Some(a), Some(b)) = (ss, ts)
-        {
-            if s.intersects(TypeFlags::UNION) && t.intersects(TypeFlags::UNION) && self.is_enum_type_related_to(a, b) {
+            let (ss, ts) = (self.ty(source).symbol, self.ty(target).symbol);
+            if s.intersects(TypeFlags::ENUM)
+                && t.intersects(TypeFlags::ENUM)
+                && let (Some(a), Some(b)) = (ss, ts)
+                && self.symbols.get(a).name == self.symbols.get(b).name
+                && self.is_enum_type_related_to(a, b)
+            {
                 return true;
             }
-            if s.intersects(TypeFlags::LITERAL) && t.intersects(TypeFlags::LITERAL) && same_value(self) && self.is_enum_type_related_to(a, b) {
-                return true;
+            if s.intersects(TypeFlags::ENUM_LITERAL)
+                && t.intersects(TypeFlags::ENUM_LITERAL)
+                && let (Some(a), Some(b)) = (ss, ts)
+            {
+                if s.intersects(TypeFlags::UNION) && t.intersects(TypeFlags::UNION) && self.is_enum_type_related_to(a, b) {
+                    return true;
+                }
+                if s.intersects(TypeFlags::LITERAL) && t.intersects(TypeFlags::LITERAL) && same_value(self) && self.is_enum_type_related_to(a, b) {
+                    return true;
+                }
             }
         }
         if s.intersects(TypeFlags::UNDEFINED) && t.intersects(TypeFlags::UNDEFINED | TypeFlags::VOID) {
@@ -394,11 +398,23 @@ impl Checker<'_> {
         if !self.flags(t).intersects(TypeFlags::UNION) {
             return false;
         }
-        let types = self.ty(t).types().to_vec();
-        types.len() >= 3
-            && self.flags(types[0]).intersects(TypeFlags::UNDEFINED)
-            && self.flags(types[1]).intersects(TypeFlags::NULL)
-            && types.iter().any(|m| self.is_empty_anonymous_object_type(*m))
+        let len = {
+            let types = self.ty(t).types();
+            if types.len() < 3
+                || !self.flags(types[0]).intersects(TypeFlags::UNDEFINED)
+                || !self.flags(types[1]).intersects(TypeFlags::NULL)
+            {
+                return false;
+            }
+            types.len()
+        };
+        for i in 2..len {
+            let m = self.ty(t).types()[i];
+            if self.is_empty_anonymous_object_type(m) {
+                return true;
+            }
+        }
+        false
     }
 
     // ------------------------------------------------------------ keys
@@ -498,10 +514,9 @@ impl Checker<'_> {
             return TRUE;
         }
         if sf.intersects(TypeFlags::DEFINITELY_NON_NULLABLE) && self.flags(target).intersects(TypeFlags::UNION) {
-            let types = self.ty(target).types().to_vec();
-            let candidate = match types.as_slice() {
-                [a, b] if self.flags(*a).intersects(TypeFlags::NULLABLE) => Some(*b),
-                [a, b, c] if self.flags(*a).intersects(TypeFlags::NULLABLE) && self.flags(*b).intersects(TypeFlags::NULLABLE) => Some(*c),
+            let candidate = match self.ty(target).types() {
+                &[a, b] if self.flags(a).intersects(TypeFlags::NULLABLE) => Some(b),
+                &[a, b, c] if self.flags(a).intersects(TypeFlags::NULLABLE) && self.flags(b).intersects(TypeFlags::NULLABLE) => Some(c),
                 _ => None,
             };
             if let Some(c) = candidate
@@ -603,7 +618,9 @@ impl Checker<'_> {
     fn should_normalize_intersection(&mut self, t: TypeId) -> bool {
         let mut instantiable = false;
         let mut nullable_or_empty = false;
-        for m in self.ty(t).types().to_vec() {
+        let len = self.ty(t).types().len();
+        for i in 0..len {
+            let m = self.ty(t).types()[i];
             instantiable = instantiable || self.flags(m).intersects(TypeFlags::INSTANTIABLE);
             nullable_or_empty = nullable_or_empty || self.flags(m).intersects(TypeFlags::NULLABLE) || self.is_empty_anonymous_object_type(m);
             if instantiable && nullable_or_empty {
@@ -731,8 +748,14 @@ impl Checker<'_> {
             return self.is_weak_type(base);
         }
         if self.flags(t).intersects(TypeFlags::INTERSECTION) {
-            let members = self.ty(t).types().to_vec();
-            return members.into_iter().all(|m| self.is_weak_type(m));
+            let len = self.ty(t).types().len();
+            for i in 0..len {
+                let m = self.ty(t).types()[i];
+                if !self.is_weak_type(m) {
+                    return false;
+                }
+            }
+            return true;
         }
         false
     }
@@ -761,7 +784,9 @@ impl Checker<'_> {
             return self.is_known_property(base, name);
         }
         if tf.intersects(TypeFlags::UNION_OR_INTERSECTION) && self.is_excess_property_check_target(target) {
-            for t in self.ty(target).types().to_vec() {
+            let len = self.ty(target).types().len();
+            for i in 0..len {
+                let t = self.ty(target).types()[i];
                 if self.is_known_property(t, name) {
                     return true;
                 }
@@ -1091,11 +1116,15 @@ impl Checker<'_> {
     }
 
     fn some_type_related_to_type(&mut self, r: &mut Relater, source: TypeId, target: TypeId, is: u8) -> Ternary {
-        let types = self.ty(source).types().to_vec();
-        if self.flags(source).intersects(TypeFlags::UNION) && types.contains(&target) {
-            return TRUE;
-        }
-        for t in types {
+        let len = {
+            let types = self.ty(source).types();
+            if self.flags(source).intersects(TypeFlags::UNION) && self.sorted_types_contains(types, target) {
+                return TRUE;
+            }
+            types.len()
+        };
+        for i in 0..len {
+            let t = self.ty(source).types()[i];
             let related = self.is_related_to_ex(r, t, target, RF_SOURCE, is);
             if related != FALSE {
                 return related;
@@ -1106,18 +1135,25 @@ impl Checker<'_> {
 
     fn each_type_related_to_type(&mut self, r: &mut Relater, source: TypeId, target: TypeId, is: u8) -> Ternary {
         let mut result = TRUE;
-        let types = self.ty(source).types().to_vec();
+        let len = self.ty(source).types().len();
         let stripped = self.undefined_stripped_target_if_needed(source, target);
-        let stripped_types = if self.flags(stripped).intersects(TypeFlags::UNION) { self.ty(stripped).types().to_vec() } else { Vec::new() };
-        for (i, t) in types.iter().enumerate() {
-            if !stripped_types.is_empty() && types.len() >= stripped_types.len() && types.len().is_multiple_of(stripped_types.len()) {
-                let related = self.is_related_to_ex(r, *t, stripped_types[i % stripped_types.len()], RF_BOTH, is);
+        let stripped_len = if self.flags(stripped).intersects(TypeFlags::UNION) {
+            self.ty(stripped).types().len()
+        } else {
+            0
+        };
+        let try_stripped = stripped_len > 0 && len >= stripped_len && len.is_multiple_of(stripped_len);
+        for i in 0..len {
+            let t = self.ty(source).types()[i];
+            if try_stripped {
+                let st = self.ty(stripped).types()[i % stripped_len];
+                let related = self.is_related_to_ex(r, t, st, RF_BOTH, is);
                 if related != FALSE {
                     result &= related;
                     continue;
                 }
             }
-            let related = self.is_related_to_ex(r, *t, target, RF_SOURCE, is);
+            let related = self.is_related_to_ex(r, t, target, RF_SOURCE, is);
             if related == FALSE {
                 return FALSE;
             }
@@ -1176,8 +1212,9 @@ impl Checker<'_> {
                 }
             }
         }
-        let types = self.ty(target).types().to_vec();
-        for t in types {
+        let len = self.ty(target).types().len();
+        for i in 0..len {
+            let t = self.ty(target).types()[i];
             let related = self.is_related_to_ex(r, source, t, RF_TARGET, is);
             if related != FALSE {
                 return related;
@@ -1188,7 +1225,9 @@ impl Checker<'_> {
 
     fn type_related_to_each_type(&mut self, r: &mut Relater, source: TypeId, target: TypeId, is: u8) -> Ternary {
         let mut result = TRUE;
-        for t in self.ty(target).types().to_vec() {
+        let len = self.ty(target).types().len();
+        for i in 0..len {
+            let t = self.ty(target).types()[i];
             let related = self.is_related_to_ex(r, source, t, RF_TARGET, is);
             if related == FALSE {
                 return FALSE;
@@ -1200,7 +1239,9 @@ impl Checker<'_> {
 
     fn each_type_related_to_some_type(&mut self, r: &mut Relater, source: TypeId, target: TypeId) -> Ternary {
         let mut result = TRUE;
-        for t in self.ty(source).types().to_vec() {
+        let len = self.ty(source).types().len();
+        for i in 0..len {
+            let t = self.ty(source).types()[i];
             let related = self.type_related_to_some_type(r, t, target, IS_NONE);
             if related == FALSE {
                 return FALSE;
@@ -1246,20 +1287,14 @@ impl Checker<'_> {
         let save_expanding = r.expanding;
         if rf & RF_SOURCE != 0 {
             r.source_stack.push(source);
-            if r.expanding & 1 == 0 {
-                let stack = r.source_stack.clone();
-                if self.is_deeply_nested_type(source, &stack, 3) {
-                    r.expanding |= 1;
-                }
+            if r.expanding & 1 == 0 && self.is_deeply_nested_type(source, &r.source_stack, 3) {
+                r.expanding |= 1;
             }
         }
         if rf & RF_TARGET != 0 {
             r.target_stack.push(target);
-            if r.expanding & 2 == 0 {
-                let stack = r.target_stack.clone();
-                if self.is_deeply_nested_type(target, &stack, 3) {
-                    r.expanding |= 2;
-                }
+            if r.expanding & 2 == 0 && self.is_deeply_nested_type(target, &r.target_stack, 3) {
+                r.expanding |= 2;
             }
         }
         let save_reliability = self.relation_caches.reliability_flags;

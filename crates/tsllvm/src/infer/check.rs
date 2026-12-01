@@ -1470,12 +1470,11 @@ impl<'a> Infer<'a> {
                     grew = true;
                 }
             }
-            let known: Vec<u32> = viewed.iter().copied().collect();
             for i in &layouts {
                 if viewed.contains(i) {
                     continue;
                 }
-                let twin = self.a.layout_twins[*i as usize].iter().any(|v| known.contains(v));
+                let twin = self.a.layout_twins[*i as usize].iter().any(|v| viewed.contains(v));
                 if twin {
                     viewed.insert(*i);
                     grew = true;

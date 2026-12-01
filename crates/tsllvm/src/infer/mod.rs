@@ -1753,133 +1753,242 @@ impl Analysis {
         if self.viewed.is_empty() {
             return;
         }
-        // The mapping reads only the set, so a copy of it answers while
-        // the rest is rewritten.
-        let mut a = std::mem::take(self);
-        let views = Analysis { viewed: a.viewed.clone(), ..Default::default() };
-        let map = |t: &Ty| views.viewed_ty(t);
-        for t in a.ty.values_mut() {
-            *t = map(t);
+        fn contains_viewed(viewed: &HashSet<u32>, t: &Ty) -> bool {
+            match t {
+                Ty::Shape(i) => viewed.contains(i),
+                Ty::Opt(inner, _)
+                | Ty::Array(inner)
+                | Ty::ArrayMin(inner, _)
+                | Ty::Dict(inner)
+                | Ty::Set(inner)
+                | Ty::Promise(inner)
+                | Ty::Iter(inner)
+                | Ty::AsyncGen(inner) => contains_viewed(viewed, inner),
+                Ty::Indexed { object, value } => contains_viewed(viewed, object) || contains_viewed(viewed, value),
+                Ty::Gen(e, r, n) => contains_viewed(viewed, e) || contains_viewed(viewed, r) || contains_viewed(viewed, n),
+                Ty::Map(k, v) => contains_viewed(viewed, k) || contains_viewed(viewed, v),
+                Ty::Tuple(items) => items.as_slice().iter().any(|e| contains_viewed(viewed, e)),
+                Ty::Fn(f) => {
+                    f.params.iter().any(|p| contains_viewed(viewed, p))
+                        || contains_viewed(viewed, &f.ret)
+                        || f.this_param.as_ref().is_some_and(|tp| contains_viewed(viewed, tp))
+                }
+                _ => false,
+            }
         }
-        for t in a.scoped_ty.values_mut() {
-            *t = map(t);
+        fn rewrite(viewed: &HashSet<u32>, t: &mut Ty) {
+            if !contains_viewed(viewed, t) {
+                return;
+            }
+            match t {
+                Ty::Shape(i) if viewed.contains(i) => *t = Ty::Iface(*i),
+                Ty::Opt(inner, _)
+                | Ty::Array(inner)
+                | Ty::ArrayMin(inner, _)
+                | Ty::Dict(inner)
+                | Ty::Set(inner)
+                | Ty::Promise(inner)
+                | Ty::Iter(inner)
+                | Ty::AsyncGen(inner) => rewrite(viewed, Arc::make_mut(inner)),
+                Ty::Indexed { object, value } => {
+                    rewrite(viewed, Arc::make_mut(object));
+                    rewrite(viewed, Arc::make_mut(value));
+                }
+                Ty::Gen(e, r, n) => {
+                    rewrite(viewed, Arc::make_mut(e));
+                    rewrite(viewed, Arc::make_mut(r));
+                    rewrite(viewed, Arc::make_mut(n));
+                }
+                Ty::Map(k, v) => {
+                    rewrite(viewed, Arc::make_mut(k));
+                    rewrite(viewed, Arc::make_mut(v));
+                }
+                Ty::Tuple(items) => {
+                    let mut out = crate::ty::TupleTy::default();
+                    let required = items.required_count();
+                    for (i, e) in items.as_slice().iter().enumerate() {
+                        let mut elem = e.clone();
+                        rewrite(viewed, &mut elem);
+                        out.push(elem, i >= required);
+                    }
+                    *items = out;
+                }
+                Ty::Fn(f) => {
+                    let g = Arc::make_mut(f);
+                    for p in &mut g.params {
+                        rewrite(viewed, p);
+                    }
+                    rewrite(viewed, &mut g.ret);
+                    if let Some(tp) = &mut g.this_param {
+                        rewrite(viewed, Arc::make_mut(tp));
+                    }
+                }
+                _ => {}
+            }
         }
-        for t in a.var_ty.values_mut() {
-            *t = map(t);
+        let viewed = std::mem::take(&mut self.viewed);
+        for t in self.ty.values_mut() {
+            rewrite(&viewed, t);
         }
-        for t in a.scoped_var_ty.values_mut() {
-            *t = map(t);
+        for t in self.scoped_ty.values_mut() {
+            rewrite(&viewed, t);
         }
-        for t in a.narrow_call.values_mut() {
-            *t = map(t);
+        for t in self.var_ty.values_mut() {
+            rewrite(&viewed, t);
         }
-        for rests in a.rest_members.values_mut() {
+        for t in self.scoped_var_ty.values_mut() {
+            rewrite(&viewed, t);
+        }
+        for t in self.narrow_call.values_mut() {
+            rewrite(&viewed, t);
+        }
+        for rests in self.rest_members.values_mut() {
             for (member, rest) in rests {
-                *member = map(member);
-                *rest = map(rest);
+                rewrite(&viewed, member);
+                rewrite(&viewed, rest);
             }
         }
-        for made in a.spread_members.values_mut() {
+        for made in self.spread_members.values_mut() {
             for (member, layout, _) in made {
-                *member = map(member);
-                *layout = map(layout);
+                rewrite(&viewed, member);
+                rewrite(&viewed, layout);
             }
         }
-        for s in a.fns.values_mut() {
-            s.params = s.params.iter().map(&map).collect();
-            s.ret = map(&s.ret);
-            s.yields = map(&s.yields);
+        for s in self.fns.values_mut() {
+            for p in &mut s.params {
+                rewrite(&viewed, p);
+            }
+            rewrite(&viewed, &mut s.ret);
+            rewrite(&viewed, &mut s.yields);
         }
-        for c in a.classes.values_mut() {
+        for c in self.classes.values_mut() {
             for f in c.fields.iter_mut().chain(c.statics.iter_mut()) {
-                f.ty = map(&f.ty);
+                rewrite(&viewed, &mut f.ty);
             }
             for s in c.methods.values_mut().chain(c.getters.values_mut()).chain(c.setters.values_mut()) {
-                s.params = s.params.iter().map(&map).collect();
-                s.ret = map(&s.ret);
-                s.yields = map(&s.yields);
+                for p in &mut s.params {
+                    rewrite(&viewed, p);
+                }
+                rewrite(&viewed, &mut s.ret);
+                rewrite(&viewed, &mut s.yields);
             }
             if let Some(ctor) = &mut c.ctor {
-                *ctor = ctor.iter().map(&map).collect();
+                for p in ctor {
+                    rewrite(&viewed, p);
+                }
             }
-            if let Some(surface) = &mut c.constructor_surface
-                && let Ty::Fn(f) = map(&Ty::Fn(Arc::new(surface.clone())))
-            {
-                *surface = Arc::unwrap_or_clone(f);
+            if let Some(surface) = &mut c.constructor_surface {
+                for p in &mut surface.params {
+                    rewrite(&viewed, p);
+                }
+                rewrite(&viewed, &mut surface.ret);
+                if let Some(tp) = &mut surface.this_param {
+                    rewrite(&viewed, Arc::make_mut(tp));
+                }
             }
         }
-        for sh in &mut a.shapes {
-            sh.index_value = sh.index_value.as_ref().map(map);
+        for sh in &mut self.shapes {
+            if let Some(v) = &mut sh.index_value {
+                rewrite(&viewed, v);
+            }
             for f in &mut sh.fields {
-                f.ty = map(&f.ty);
+                rewrite(&viewed, &mut f.ty);
             }
         }
-        for set in &mut a.fn_sets {
+        for set in &mut self.fn_sets {
             for o in set {
-                o.params = o.params.iter().map(&map).collect();
-                o.ret = map(&o.ret);
+                for p in &mut o.params {
+                    rewrite(&viewed, p);
+                }
+                rewrite(&viewed, &mut o.ret);
             }
         }
-        for set in a.overloads.values_mut() {
+        for set in self.overloads.values_mut() {
             for o in set {
-                o.params = o.params.iter().map(&map).collect();
-                o.ret = map(&o.ret);
+                for p in &mut o.params {
+                    rewrite(&viewed, p);
+                }
+                rewrite(&viewed, &mut o.ret);
             }
         }
-        for l in a.lambdas.values_mut() {
-            l.params = l.params.iter().map(&map).collect();
-            l.ret = map(&l.ret);
-            l.captures_this = l.captures_this.as_ref().map(map);
-            l.this_param = l.this_param.as_ref().map(map);
-        }
-        for s in &mut a.sums {
-            s.members = s.members.iter().map(map).collect();
-        }
-        for (p, q) in a.ports.values_mut() {
-            *p = p.as_ref().map(map);
-            *q = q.as_ref().map(map);
-        }
-        for (p, q) in a.channels.values_mut() {
-            *p = p.as_ref().map(map);
-            *q = q.as_ref().map(map);
-        }
-        for (p, q) in a.worklet_ports.values_mut() {
-            *p = p.as_ref().map(map);
-            *q = q.as_ref().map(map);
-        }
-        for t in a.worklet_port_types.values_mut() {
-            *t = map(t);
-        }
-        for t in a.spread_elems.values_mut() {
-            *t = map(t);
-        }
-        for t in a.tuple_receivers.values_mut() {
-            *t = map(t);
-        }
-        for g in a.ext_globals.values_mut() {
-            g.ty = map(&g.ty);
-        }
-        for e in &mut a.ext_bodies {
-            e.recv = map(&e.recv);
-            e.margs = e.margs.iter().map(&map).collect();
-        }
-        for s in a.class_base_signatures.values_mut() {
-            if let Ty::Fn(f) = map(&Ty::Fn(Arc::new(s.clone()))) {
-                *s = Arc::unwrap_or_clone(f);
+        for l in self.lambdas.values_mut() {
+            for p in &mut l.params {
+                rewrite(&viewed, p);
+            }
+            rewrite(&viewed, &mut l.ret);
+            if let Some(t) = &mut l.captures_this {
+                rewrite(&viewed, t);
+            }
+            if let Some(t) = &mut l.this_param {
+                rewrite(&viewed, t);
             }
         }
-        a.tuple_shape = a
-            .tuple_shape
-            .iter()
-            .map(|(k, v)| (k.iter().map(&map).collect(), *v))
+        for s in &mut self.sums {
+            for m in &mut s.members {
+                rewrite(&viewed, m);
+            }
+        }
+        for (p, q) in self.ports.values_mut() {
+            if let Some(t) = p { rewrite(&viewed, t); }
+            if let Some(t) = q { rewrite(&viewed, t); }
+        }
+        for (p, q) in self.channels.values_mut() {
+            if let Some(t) = p { rewrite(&viewed, t); }
+            if let Some(t) = q { rewrite(&viewed, t); }
+        }
+        for (p, q) in self.worklet_ports.values_mut() {
+            if let Some(t) = p { rewrite(&viewed, t); }
+            if let Some(t) = q { rewrite(&viewed, t); }
+        }
+        for t in self.worklet_port_types.values_mut() {
+            rewrite(&viewed, t);
+        }
+        for t in self.spread_elems.values_mut() {
+            rewrite(&viewed, t);
+        }
+        for t in self.tuple_receivers.values_mut() {
+            rewrite(&viewed, t);
+        }
+        for g in self.ext_globals.values_mut() {
+            rewrite(&viewed, &mut g.ty);
+        }
+        for e in &mut self.ext_bodies {
+            rewrite(&viewed, &mut e.recv);
+            for m in &mut e.margs {
+                rewrite(&viewed, m);
+            }
+        }
+        for s in self.class_base_signatures.values_mut() {
+            for p in &mut s.params {
+                rewrite(&viewed, p);
+            }
+            rewrite(&viewed, &mut s.ret);
+            if let Some(tp) = &mut s.this_param {
+                rewrite(&viewed, Arc::make_mut(tp));
+            }
+        }
+        self.tuple_shape = std::mem::take(&mut self.tuple_shape)
+            .into_iter()
+            .map(|(mut k, v)| {
+                for t in &mut k {
+                    rewrite(&viewed, t);
+                }
+                (k, v)
+            })
             .collect();
-        let value_views = a.value_views.get_mut().unwrap();
-        *value_views = value_views.iter()
-            .map(|(producer, from, to)| (*producer, map(from), map(to))).collect();
-        for answer in a.module_methods.get_mut().unwrap().values_mut() {
-            *answer = map(answer);
+        let value_views = self.value_views.get_mut().unwrap();
+        *value_views = std::mem::take(value_views)
+            .into_iter()
+            .map(|(producer, mut from, mut to)| {
+                rewrite(&viewed, &mut from);
+                rewrite(&viewed, &mut to);
+                (producer, from, to)
+            })
+            .collect();
+        for answer in self.module_methods.get_mut().unwrap().values_mut() {
+            rewrite(&viewed, answer);
         }
-        *self = a;
+        self.viewed = viewed;
     }
 
     /// A type as a reader would write it, which is what an error has to say.
@@ -5243,13 +5352,15 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
 
     let mut settled_inf: Option<Infer<'a>> = None;
     let mut last_err: Option<Vec<Error>> = None;
+    let mut reusable_checked: Option<Box<lower::Checked<'a>>> = None;
 
     for round in 0..6 {
         rounds = round + 1;
         let ta = std::time::Instant::now();
+        let reused = reusable_checked.is_some();
         let mut found = Carry::default();
-        let inf = match typed(graph, opts, &carry, false) {
-            Ok(inf) => {
+        let inf = match typed(graph, opts, &carry, false, reusable_checked.take()) {
+            Ok(mut inf) => {
                 found.rebound = inf.rebinds_found();
                 found.widened = inf.widenings_found();
                 found.refined = inf.refinements_found();
@@ -5257,6 +5368,7 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
                 found.absent = inf.absent_found.clone();
                 found.described = inf.boxed_types();
                 if !inf.errors.is_empty() {
+                    reusable_checked = reuse_checked(inf.checked.take());
                     last_err = Some(inf.errors);
                     None
                 } else {
@@ -5265,13 +5377,18 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
                 }
             }
             Err(failed) => {
-                let (errors, c) = *failed;
+                let (errors, c, chk) = *failed;
                 found = c;
+                reusable_checked = reuse_checked(chk);
                 last_err = Some(errors);
                 None
             }
         };
-        pass_a_ms += ta.elapsed().as_millis();
+        let round_ms = ta.elapsed().as_millis();
+        pass_a_ms += round_ms;
+        if phase {
+            eprintln!("    infer round {round}: {round_ms} ms (checker_reused={reused})");
+        }
 
         let fresh = decided_under.as_ref() != Some(&carry.widened) && !found.described.is_empty();
         let described = if carry.described.is_empty() || fresh {
@@ -5295,6 +5412,9 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         if converged || round == 5 {
             settled_inf = inf;
             break;
+        }
+        if let Some(mut inf) = inf {
+            reusable_checked = reuse_checked(inf.checked.take());
         }
         carry.described = described;
         carry.rebound.extend(std::mem::take(&mut found.rebound));
@@ -5379,6 +5499,16 @@ pub(crate) enum Refinement {
 
 pub(crate) type Refined = HashMap<NodeId, Refinement>;
 
+fn reuse_checked<'a>(mut checked: Option<Box<lower::Checked<'a>>>) -> Option<Box<lower::Checked<'a>>> {
+    if let Some(c) = checked.as_mut() {
+        if c.host_standing {
+            return None;
+        }
+        c.reset_round();
+    }
+    checked
+}
+
 /// Every expression typed, every body checked, and nothing laid out: the
 /// half of the analysis that answers what TypeScript answers.
 ///
@@ -5389,13 +5519,14 @@ fn typed<'a>(
     opts: Options,
     carry: &Carry,
     keep_going: bool,
-) -> Result<Infer<'a>, Box<(Vec<Error>, Carry)>> {
+    checked: Option<Box<lower::Checked<'a>>>,
+) -> Result<Infer<'a>, Box<(Vec<Error>, Carry, Option<Box<lower::Checked<'a>>>)>> {
     let (described, rebound) = (&carry.described, carry.rebound.clone());
     let n = graph.units.len();
     let mut inf = Infer {
         evaluated: graph.evaluated(),
         graph,
-        checked: None,
+        checked,
         pattern_parents: HashMap::default(),
         this_dropped: false,
         binds_arguments: Vec::new(),
@@ -5892,7 +6023,7 @@ fn typed<'a>(
     // recovery type as often as about the program.
     if !inf.errors.is_empty() && !keep_going && std::env::var("TSLLVM_NO_CHECKPOINT").is_err() {
         let carry = Carry { described: inf.boxed_types(), rebound: inf.rebinds_found(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found(), absent: inf.absent_found.clone() };
-        return Err(Box::new((inf.errors, carry)));
+        return Err(Box::new((inf.errors, carry, inf.checked.take())));
     }
 
     // Every statement the program writes out, prepared by sqlite against the
@@ -5964,12 +6095,20 @@ fn typed<'a>(
 /// compiler does not make.
 pub fn probe<'a>(graph: &'a Graph<'a>, opts: Options) -> (Analysis, Vec<Error>) {
     crate::own::table::set_native_classes(HashMap::default());
-    let first = typed(graph, opts, &Carry::default(), true);
+    let mut first = typed(graph, opts, &Carry::default(), true, None);
     let carry = match &first {
         Ok(inf) => Carry { described: inf.boxed_types(), rebound: HashMap::default(), widened: inf.widenings_found(), refined: inf.refinements_found(), refused: inf.refusals_found(), absent: inf.absent_found.clone() },
         Err(failed) => Carry { described: failed.1.described.clone(), rebound: HashMap::default(), widened: failed.1.widened.clone(), refined: failed.1.refined.clone(), refused: failed.1.refused.clone(), absent: failed.1.absent.clone() },
     };
-    let settled = if carry.described.is_empty() && carry.widened.is_empty() && carry.refined.is_empty() && carry.absent.is_empty() { first } else { typed(graph, opts, &carry, true) };
+    let settled = if carry.described.is_empty() && carry.widened.is_empty() && carry.refined.is_empty() && carry.absent.is_empty() {
+        first
+    } else {
+        let chk = match &mut first {
+            Ok(inf) => reuse_checked(inf.checked.take()),
+            Err(failed) => reuse_checked(failed.2.take()),
+        };
+        typed(graph, opts, &carry, true, chk)
+    };
     match settled {
         Ok(inf) => (inf.a, inf.errors),
         Err(failed) => (Analysis::default(), failed.0),

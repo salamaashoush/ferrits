@@ -146,26 +146,46 @@ fn bounds_params_with_uninit(
         widths[l as usize] = Some(params.get(i).copied().flatten().unwrap_or(FULL));
     }
     for &l in uninit { widths[l as usize] = Some(FULL); }
+    if !widths.iter().any(Option::is_none) {
+        return widths;
+    }
     for finish_cycles in [false, true] {
-        if finish_cycles { for width in &mut widths { if width.is_none() { *width = Some(FULL); } } }
+        if finish_cycles {
+            let mut filled = false;
+            for width in &mut widths {
+                if width.is_none() {
+                    *width = Some(FULL);
+                    filled = true;
+                }
+            }
+            if !filled {
+                break;
+            }
+        }
         loop {
             let mut changed = false;
             for block in &body.blocks {
                 for stmt in &block.stmts {
-                    if let StmtKind::Assign(Place::Local(l), rv) = &stmt.kind
-                        && let Some(width) = if let RValue::Call { func, .. } = rv { Some(call_width(func, returns)) }
+                    if let StmtKind::Assign(Place::Local(l), rv) = &stmt.kind {
+                        if widths[*l as usize] == Some(FULL) {
+                            continue;
+                        }
+                        if let Some(width) = if let RValue::Call { func, .. } = rv { Some(call_width(func, returns)) }
                             else if body.locals[*l as usize].repr == Repr::F64 && !exact(rv) { Some(FULL) }
                             else { value_with(rv, &widths, field) }
-                    {
-                        let slot = &mut widths[*l as usize];
-                        let joined = Some(slot.map_or(width, |old| old.join(width)));
-                        if *slot != joined {
-                            *slot = joined;
-                            changed = true;
+                        {
+                            let slot = &mut widths[*l as usize];
+                            let joined = Some(slot.map_or(width, |old| old.join(width)));
+                            if *slot != joined {
+                                *slot = joined;
+                                changed = true;
+                            }
                         }
                     }
                 }
-                if let Some(l) = crate::mir::terminator_writes(&block.term) {
+                if let Some(l) = crate::mir::terminator_writes(&block.term)
+                    && widths[l as usize] != Some(FULL)
+                {
                     let width = if let Term::Call { func, .. } = &block.term { call_width(func, returns) } else { FULL };
                     let slot = &mut widths[l as usize];
                     let joined = Some(slot.map_or(width, |old| old.join(width)));
