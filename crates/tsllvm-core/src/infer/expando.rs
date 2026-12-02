@@ -185,8 +185,12 @@ impl<'a> Infer<'a> {
             return None;
         }
         let base = self.graph.unit(self.file).sym_base;
-        let local = SymbolId::from_usize(sym.index().checked_sub(base)?);
+        let idx = sym.index().checked_sub(base)?;
         let sem = self.sem();
+        if idx >= sem.scoping().symbols_len() {
+            return None;
+        }
+        let local = SymbolId::from_usize(idx);
         let span = e.span();
         let named = sem.scoping().get_resolved_reference_ids(local).iter().any(|&r| {
             let at = sem.nodes().kind(sem.scoping().get_reference(r).node_id()).span();

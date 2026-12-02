@@ -127,6 +127,13 @@ pub(crate) struct KeyProperty {
 #[derive(Default)]
 pub(crate) struct RelationCaches {
     results: [FxHashMap<RelationKey, u8>; 5],
+    /// Pairs currently on the call stack of an active `check_type_related_to`
+    /// call (per relation). Nested re-entrant comparisons (e.g. constraint
+    /// checks inside `instantiate_signature_in_context_of`) observe outer
+    /// active pairs as `MAYBE` instead of recursing without bound.
+    active: [FxHashSet<RelationKey>; 5],
+    /// Nesting depth of re-entrant `check_type_related_to` calls.
+    depth: u32,
     enum_relation: FxHashMap<(SymbolId, SymbolId), bool>,
     key_properties: FxHashMap<TypeId, Option<KeyProperty>>,
     single_bases: FxHashMap<TypeId, Option<TypeId>>,
@@ -215,6 +222,9 @@ impl Checker<'_> {
 
     /// `checkTypeRelatedTo`, without an error node.
     fn check_type_related_to(&mut self, source: TypeId, target: TypeId, relation: Relation) -> bool {
+        if self.relation_caches.depth >= 50 {
+            return true;
+        }
         let size = self.relation_caches.results[relation.index()].len() as i64;
         let mut r = Relater {
             relation,
@@ -226,7 +236,9 @@ impl Checker<'_> {
             overflow: false,
             count: (16_000_000 - size) / 8,
         };
+        self.relation_caches.depth += 1;
         let result = self.is_related_to_ex(&mut r, source, target, RF_BOTH, IS_NONE);
+        self.relation_caches.depth -= 1;
         if r.overflow {
             let (key, _) = self.relation_key(source, target, IS_NONE, relation == Relation::Identity, false);
             self.relation_caches.results[relation.index()].insert(key, RR_FAILED | RR_COMPLEXITY_OVERFLOW);
@@ -1269,12 +1281,12 @@ impl Checker<'_> {
             r.overflow = true;
             return FALSE;
         }
-        if r.maybe_set.contains(&id) {
+        if r.maybe_set.contains(&id) || self.relation_caches.active[r.relation.index()].contains(&id) {
             return MAYBE;
         }
         if constrained {
             let (broadest, _) = self.relation_key(source, target, is, r.relation == Relation::Identity, true);
-            if r.maybe_set.contains(&broadest) {
+            if r.maybe_set.contains(&broadest) || self.relation_caches.active[r.relation.index()].contains(&broadest) {
                 return MAYBE;
             }
         }
@@ -1284,6 +1296,7 @@ impl Checker<'_> {
         let maybe_start = r.maybe_keys.len();
         r.maybe_keys.push(id.clone());
         r.maybe_set.insert(id.clone());
+        let inserted_active = self.relation_caches.active[r.relation.index()].insert(id.clone());
         let save_expanding = r.expanding;
         if rf & RF_SOURCE != 0 {
             r.source_stack.push(source);
@@ -1302,6 +1315,9 @@ impl Checker<'_> {
         let result = if r.expanding == 3 { MAYBE } else { self.structured_type_related_to(r, source, target, is) };
         let propagating = self.relation_caches.reliability_flags;
         self.relation_caches.reliability_flags |= save_reliability;
+        if inserted_active {
+            self.relation_caches.active[r.relation.index()].remove(&id);
+        }
         if rf & RF_SOURCE != 0 {
             r.source_stack.pop();
         }
@@ -1310,7 +1326,9 @@ impl Checker<'_> {
         }
         r.expanding = save_expanding;
         if result != FALSE {
-            if result == TRUE || (r.source_stack.is_empty() && r.target_stack.is_empty()) {
+            if result == TRUE
+                || (r.source_stack.is_empty() && r.target_stack.is_empty() && self.relation_caches.depth == 1)
+            {
                 self.reset_maybe_stack(r, maybe_start, propagating, result == TRUE || result == MAYBE);
             }
         } else {

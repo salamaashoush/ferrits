@@ -105,12 +105,20 @@ impl<'a> Infer<'a> {
                 vals.push(e);
             }
         }
-        let one = self.agreed(&args)?;
-        Some(match kind {
-            Empty::Array => Ty::Array(Arc::new(one)),
-            Empty::Set => Ty::Set(Arc::new(one)),
-            Empty::Map => Ty::Map(Arc::new(one), Arc::new(self.agreed(&vals)?)),
-        })
+        // An argument written into `root` (`arr.push([])` / `arr[i] = []`) is
+        // not itself being bound to `root`; clearing `bound_to` while typing
+        // the write arguments prevents an empty container written into `root`
+        // from recursing back into `filled_with` for `root`.
+        let saved = self.bound_to.take();
+        let one = self.agreed(&args);
+        let result = match (kind, one) {
+            (Empty::Array, Some(one)) => Some(Ty::Array(Arc::new(one))),
+            (Empty::Set, Some(one)) => Some(Ty::Set(Arc::new(one))),
+            (Empty::Map, Some(one)) => self.agreed(&vals).map(|v| Ty::Map(Arc::new(one), Arc::new(v))),
+            _ => None,
+        };
+        self.bound_to = saved;
+        result
     }
 
     /// The binding, and every parameter the value is handed to.

@@ -1160,8 +1160,8 @@ fn dts_resolver(code: &oxc_resolver::Resolver) -> oxc_resolver::Resolver {
             .collect(),
         extension_alias: vec![
             (".js".into(), vec![".d.ts".into(), ".ts".into(), ".tsx".into(), ".js".into()]),
-            (".mjs".into(), vec![".d.mts".into(), ".mts".into(), ".mjs".into()]),
-            (".cjs".into(), vec![".d.cts".into(), ".cts".into(), ".cjs".into()]),
+            (".mjs".into(), vec![".d.mts".into(), ".d.ts".into(), ".mts".into(), ".ts".into(), ".mjs".into()]),
+            (".cjs".into(), vec![".d.cts".into(), ".d.ts".into(), ".cts".into(), ".ts".into(), ".cjs".into()]),
         ],
         main_fields: vec!["source".into(), "types".into(), "typings".into(), "module".into()],
         condition_names: std::iter::once("types".into()).chain(code.options().condition_names.iter().filter(|s| s.as_str() != "types").cloned()).collect(),
@@ -1750,13 +1750,23 @@ impl<'a> Loader<'a> {
             }
             self.timing.resolve += t.elapsed();
         }
-        let path = match resolved {
+        let mut path = match resolved {
             Ok(r) => r.into_path_buf(),
             Err(e) => {
                 self.err(from, span, format!("cannot resolve `{spec}` from {}: {e}", shortest(file)));
                 return None;
             }
         };
+        // In a dual ESM+CJS package, a `.d.ts` writes extensionless re-exports
+        // (`export { default as alphaFrag } from './alpha.frag'`), and
+        // `SOURCE_EXTS` tries `.js` (CJS) before `.mjs` (ESM). Prefer the
+        // sibling `.mjs` when one sits right beside the resolved `.js`.
+        if declaration_file(file)
+            && path.extension().is_some_and(|e| e == "js")
+            && path.with_extension("mjs").is_file()
+        {
+            path = path.with_extension("mjs");
+        }
         if path.extension().is_some_and(|e| e == WASM_EXT) {
             return self.add_wasm(&path, from, span).map(Dep::Wasm);
         }
@@ -1862,11 +1872,13 @@ impl<'a> Loader<'a> {
         let decl = match found.ok().map(|r| absolute(r.path())).filter(usable) {
             Some(p) => p,
             // TypeScript's algorithm looks beside the file, and a package may
-            // keep its declarations somewhere else entirely. `tsc` never needs
+            // keep its declarations somewhere else entirely, or ship a single
+            // `Foo.d.ts` beside dual `Foo.mjs` / `Foo.cjs` entry files (where
+            // `resolve_dts` only tries `.d.mts` / `.d.cts`). `tsc` never needs
             // that answer, because it reads the entry declaration and never
             // opens the `.js` at all; a compiler that has to compile the `.js`
             // does.
-            None => match self.parallel_dts(&code) {
+            None => match self.parallel_dts(&code).or_else(|| sibling_dts(&code)) {
                 Some(p) => p,
                 None => return,
             },
@@ -1939,10 +1951,10 @@ impl<'a> Loader<'a> {
     /// otherwise be, `dist/types` being under `dist`. It fails closed: no file
     /// at the rewritten path is the answer this had before.
     fn parallel_dts(&self, code: &Path) -> Option<PathBuf> {
-        let want = match code.extension()?.to_str()? {
-            "js" | "jsx" => "d.ts",
-            "mjs" => "d.mts",
-            "cjs" => "d.cts",
+        let wants: &[&str] = match code.extension()?.to_str()? {
+            "js" | "jsx" => &["d.ts"],
+            "mjs" => &["d.mts", "d.ts"],
+            "cjs" => &["d.cts", "d.ts"],
             _ => return None,
         };
         for (code_root, decl_root) in &self.dts_roots {
@@ -1950,9 +1962,12 @@ impl<'a> Loader<'a> {
                 continue;
             }
             let Ok(rel) = code.strip_prefix(code_root) else { continue };
-            let at = decl_root.join(rel).with_extension("").with_extension(want);
-            if at.is_file() {
-                return Some(at);
+            let base = decl_root.join(rel).with_extension("");
+            for want in wants {
+                let at = base.with_extension(want);
+                if at.is_file() {
+                    return Some(at);
+                }
             }
         }
         None
@@ -3468,6 +3483,27 @@ fn proto_key<'a>(program: &'a Program<'a>) -> Option<Span> {
 fn untyped(p: &Path) -> bool {
     p.extension()
         .is_some_and(|e| matches!(e.to_string_lossy().as_ref(), "js" | "jsx" | "mjs" | "cjs"))
+}
+
+/// A sibling declaration file sitting directly beside an untyped `.js`/`.mjs`/`.cjs`
+/// file. Dual ESM+CJS packages (e.g. Rollup/esbuild builds) routinely emit
+/// `Foo.mjs` + `Foo.js` + `Foo.d.ts`, where `resolve_dts` only probes `.d.mts`
+/// for `.mjs`.
+fn sibling_dts(code: &Path) -> Option<PathBuf> {
+    let wants: &[&str] = match code.extension()?.to_str()? {
+        "js" | "jsx" => &["d.ts"],
+        "mjs" => &["d.mts", "d.ts"],
+        "cjs" => &["d.cts", "d.ts"],
+        _ => return None,
+    };
+    let base = code.with_extension("");
+    for want in wants {
+        let at = base.with_extension(want);
+        if at.is_file() {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// A path as short as it can be said, which is relative to where the compiler

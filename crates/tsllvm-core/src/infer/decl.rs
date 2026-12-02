@@ -6332,8 +6332,12 @@ impl<'a> Infer<'a> {
             return Some(a);
         }
         let base = self.graph.unit(self.file).sym_base;
-        let local = SymbolId::from_usize(sym.index().checked_sub(base)?);
+        let idx = sym.index().checked_sub(base)?;
         let sem = self.sem();
+        if idx >= sem.scoping().symbols_len() {
+            return None;
+        }
+        let local = SymbolId::from_usize(idx);
         let declared = sem.scoping().symbol_declaration(local);
         let nodes = sem.nodes();
         let d = std::iter::once(nodes.kind(declared)).chain(nodes.ancestor_kinds(declared)).find_map(|k| match k {
@@ -6395,8 +6399,12 @@ impl<'a> Infer<'a> {
     /// The annotation a parameter's binding was declared with.
     fn param_annotation(&self, sym: SymbolId) -> Option<&'a TSType<'a>> {
         let base = self.graph.unit(self.file).sym_base;
-        let local = SymbolId::from_usize(sym.index().checked_sub(base)?);
+        let idx = sym.index().checked_sub(base)?;
         let sem = self.sem();
+        if idx >= sem.scoping().symbols_len() {
+            return None;
+        }
+        let local = SymbolId::from_usize(idx);
         let declared = sem.scoping().symbol_declaration(local);
         let nodes = sem.nodes();
         let param = std::iter::once(nodes.kind(declared)).chain(nodes.ancestor_kinds(declared)).find_map(|k| match k {
@@ -9665,13 +9673,40 @@ impl<'a> Infer<'a> {
                     }
                     return;
                 };
-                let written: Vec<&'a TSType<'a>> = match &h.type_arguments {
-                    Some(a) => a.params.iter().collect(),
-                    None => Vec::new(),
+                let local = class.id.as_ref().map_or("", |id| id.name.as_str());
+                let (args, _) = match &h.type_arguments {
+                    Some(a) => {
+                        let written: Vec<&'a TSType<'a>> = a.params.iter().collect();
+                        (self.bind_type_args(class.span, &g.name, g.file, &g.params, TypeArgs::Written(&written)), false)
+                    }
+                    None => {
+                        // A `.mjs`/`.js` class erases `extends Base<A, B>`; read the
+                        // heritage type arguments from its paired `.d.ts` class when present.
+                        let dts_heritage = self.class_typed_by(local).and_then(|(d, dc)| {
+                            let ta = dc.heritage.as_ref()?.type_arguments.as_deref()?;
+                            Some((d, dc, ta))
+                        });
+                        if let Some((d, dc, ta)) = dts_heritage {
+                            let save = self.file;
+                            self.file = d;
+                            let own = dc.type_parameters.as_ref().map(|ps| self.own_type_params(ps));
+                            let pushed = own.is_some();
+                            if let Some(sc) = own {
+                                self.type_params.push(sc);
+                            }
+                            let written: Vec<&'a TSType<'a>> = ta.params.iter().collect();
+                            let bound = self.bind_type_args(class.span, &g.name, g.file, &g.params, TypeArgs::Written(&written));
+                            if pushed {
+                                self.type_params.pop();
+                            }
+                            self.file = save;
+                            (bound, true)
+                        } else {
+                            (self.bind_type_args(class.span, &g.name, g.file, &g.params, TypeArgs::Written(&[])), false)
+                        }
+                    }
                 };
-                let Some(args) =
-                    self.bind_type_args(class.span, &g.name, g.file, &g.params, TypeArgs::Written(&written))
-                else {
+                let Some(args) = args else {
                     return;
                 };
                 let Some(k) = self.instantiate_class(class.span, &g, args, false) else { return };
@@ -10237,13 +10272,19 @@ impl<'a> Infer<'a> {
                         };
                         let is_get = m.kind == MethodDefinitionKind::Get;
                         let prefix = if is_get { "get$" } else { "set$" };
-                        let params = self.param_types(&f.params);
-                        // Unannotated, the getter's answer is what its body
-                        // returns, which `infer_members` reads as it does an
-                        // instance getter's.
-                        let ret = match (&f.return_type, is_get) {
-                            (Some(a), true) => self.resolve(&a.type_annotation),
-                            _ => Ty::Void,
+                        let (params, ret) = match self.declared_member(declared, m) {
+                            Some((p, r, _)) => (p, if is_get { r.unwrap_or(Ty::Void) } else { Ty::Void }),
+                            None => {
+                                let p = self.param_types(&f.params);
+                                // Unannotated, the getter's answer is what its body
+                                // returns, which `infer_members` reads as it does an
+                                // instance getter's.
+                                let r = match (&f.return_type, is_get) {
+                                    (Some(a), true) => self.resolve(&a.type_annotation),
+                                    _ => Ty::Void,
+                                };
+                                (p, r)
+                            }
                         };
                         let n = params.len();
                         let key = format!("{name}.static.{prefix}{pname}");
@@ -10326,15 +10367,15 @@ impl<'a> Infer<'a> {
                                 .push(over);
                             continue;
                         }
-                        let ((params, ret), again) = self.provisionally(|me| match me.declared_member(declared, m) {
-                            Some((p, r)) => (p, r.unwrap_or(Ty::Void)),
+                        let ((params, ret, min_args), again) = self.provisionally(|me| match me.declared_member(declared, m) {
+                            Some((p, r, min)) => (p, r.unwrap_or(Ty::Void), min),
                             None => {
                                 let p = me.param_types(&f.params);
                                 let r = match &f.return_type {
                                     Some(a) => me.resolve(&a.type_annotation),
                                     None => Ty::Void,
                                 };
-                                (p, r)
+                                (p, r, required_args(&f.params))
                             }
                         });
                         let n = params.len();
@@ -10360,7 +10401,7 @@ impl<'a> Infer<'a> {
                             FnSig {
                                 function_kind: crate::ty::FunctionKind::NonConstructor,
                                 reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
-                                min_args: required_args(&f.params),
+                                min_args,
                                 rest: f.params.rest.is_some(),
                                 is_async: f.r#async,
                                 is_generator: f.generator,
@@ -10430,15 +10471,15 @@ impl<'a> Infer<'a> {
                             }
                             continue;
                         }
-                        let ((params, ret_ann), again) = self.provisionally(|me| match me.declared_member(declared, m) {
-                            Some(pair) => pair,
+                        let ((params, ret_ann, min_args), again) = self.provisionally(|me| match me.declared_member(declared, m) {
+                            Some(triple) => triple,
                             None => {
                                 let p = me.param_types(&f.params);
                                 let r = f
                                     .return_type
                                     .as_ref()
                                     .map(|a| me.resolve(&a.type_annotation));
-                                (p, r)
+                                (p, r, required_args(&f.params))
                             }
                         });
                         if again
@@ -10517,7 +10558,7 @@ impl<'a> Infer<'a> {
                                     }
                                 }
                                 ctor_repr = vec![Repr::Int; params.len()];
-                                ctor_min = required_args(&f.params);
+                                ctor_min = min_args;
                                 ctor_rest = f.params.rest.is_some();
                                 ctor_length = f.params.items.iter().take_while(|p| p.initializer.is_none()).count();
                                 ctor = Some(params);
@@ -10580,7 +10621,7 @@ impl<'a> Infer<'a> {
                                     FnSig {
                                         function_kind: if f.generator { crate::ty::FunctionKind::Generator } else { crate::ty::FunctionKind::NonConstructor },
                                         reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
-                                        min_args: required_args(&f.params),
+                                        min_args,
                                         rest: f.params.rest.is_some(),
                                         is_async: f.r#async,
                                         is_generator: f.generator,
@@ -11295,6 +11336,21 @@ impl<'a> Infer<'a> {
         self.typed_by_in(self.file, name)
     }
 
+    /// All overload declarations of `name` in the file this one is typed by.
+    fn typed_by_all(&self, name: &str) -> Option<(FileId, Vec<&'a Function<'a>>)> {
+        let d = self.graph.unit(self.file).types?;
+        let body = &self.graph.unit(d).program.body;
+        let decls: Vec<&'a Function<'a>> = crate::loader::top_level(body)
+            .iter()
+            .filter_map(|t| {
+                let f = t.as_fn()?;
+                let id = f.id.as_ref()?;
+                (id.name.as_str() == name).then_some(f)
+            })
+            .collect();
+        (!decls.is_empty()).then_some((d, decls))
+    }
+
     /// The same, for a file that is not the one being walked. `specialise_plain`
     /// asks about a callee's own file rather than the caller's.
     pub(super) fn typed_by_in(
@@ -11322,10 +11378,22 @@ impl<'a> Infer<'a> {
     fn class_typed_by(&self, name: &str) -> Option<(FileId, &'a Class<'a>)> {
         let d = self.graph.unit(self.file).types?;
         let body = &self.graph.unit(d).program.body;
-        crate::loader::top_level(body).iter().find_map(|t| {
-            let (c, n) = t.as_class()?;
-            (n == name).then_some((d, c))
-        })
+        let items = crate::loader::top_level(body);
+        items
+            .iter()
+            .find_map(|t| {
+                let (c, n) = t.as_class()?;
+                (n == name).then_some((d, c))
+            })
+            .or_else(|| {
+                // Bundlers (esbuild/Rollup) lower classes with static blocks or
+                // static initialisers as `const _Foo = class _Foo { ... }; let Foo = _Foo;`.
+                let bare = name.strip_prefix('_')?;
+                items.iter().find_map(|t| {
+                    let (c, n) = t.as_class()?;
+                    (n == bare).then_some((d, c))
+                })
+            })
     }
 
     /// The fields a constructor body defines with `Object.defineProperty(this,
@@ -11405,34 +11473,152 @@ impl<'a> Infer<'a> {
         &mut self,
         declared: Option<(FileId, &'a Class<'a>)>,
         m: &'a MethodDefinition<'a>,
-    ) -> Option<(Vec<Ty>, Option<Ty>)> {
+    ) -> Option<(Vec<Ty>, Option<Ty>, usize)> {
         let (d, c) = declared?;
         let want = prop_name(&m.key);
         let ctor = m.kind == MethodDefinitionKind::Constructor;
-        let decl = c.body.body.iter().find_map(|el| {
-            let ClassElement::MethodDefinition(dm) = el else { return None };
-            (dm.kind == m.kind
-                && dm.r#static == m.r#static
-                && (ctor || prop_name(&dm.key) == want))
-            .then_some(dm)
-        })?;
-        let what = if ctor { "constructor".to_string() } else { want.unwrap_or_default() };
-        if decl.value.params.items.len() != m.value.params.items.len() {
-            self.err(
-                m.span,
-                format!(
-                    "`{what}` takes {} parameters and its declaration declares {}",
-                    m.value.params.items.len(),
-                    decl.value.params.items.len()
-                ),
-            );
+        let decls: Vec<&'a MethodDefinition<'a>> = c
+            .body
+            .body
+            .iter()
+            .filter_map(|el| {
+                let ClassElement::MethodDefinition(dm) = el else { return None };
+                (dm.kind == m.kind
+                    && dm.r#static == m.r#static
+                    && (ctor || prop_name(&dm.key) == want))
+                .then_some(&**dm)
+            })
+            .collect();
+        if decls.is_empty() {
+            return None;
         }
+        let what = if ctor { "constructor".to_string() } else { want.unwrap_or_default() };
+        let impl_fixed = m.value.params.items.len();
+        let impl_rest = m.value.params.rest.is_some();
         let save = self.file;
         self.file = d;
-        let p = self.param_types(&decl.value.params);
-        let r = decl.value.return_type.as_ref().map(|a| self.resolve(&a.type_annotation));
+        // If the `.d.ts` class itself is generic, bind its type parameters to
+        // their defaults/constraints while reading member signatures.
+        let own_class = c.type_parameters.as_ref().map(|ps| self.own_type_params(ps));
+        let pushed_class = own_class.is_some();
+        if let Some(sc) = own_class {
+            self.type_params.push(sc);
+        }
+        let result = self.match_declared_overloads(
+            m.span,
+            &what,
+            impl_fixed,
+            impl_rest,
+            &decls.iter().map(|dm| &*dm.value).collect::<Vec<_>>(),
+        );
+        if pushed_class {
+            self.type_params.pop();
+        }
         self.file = save;
-        Some((p, r))
+        Some(result)
+    }
+
+    /// Match an untyped JS function/method implementation against one or more
+    /// overload signatures from its paired `.d.ts` file (with `self.file`
+    /// already set to the `.d.ts` file).
+    fn match_declared_overloads(
+        &mut self,
+        span: Span,
+        what: &str,
+        impl_fixed: usize,
+        impl_rest: bool,
+        decls: &[&'a Function<'a>],
+    ) -> (Vec<Ty>, Option<Ty>, usize) {
+        let min_args = decls
+            .iter()
+            .map(|d| required_args(&d.params))
+            .min()
+            .unwrap_or(0)
+            .min(if impl_rest { usize::MAX } else { impl_fixed });
+        // Resolve each overload's parameters and return type.
+        let mut resolved: Vec<(Vec<Ty>, bool, Option<Ty>)> = Vec::with_capacity(decls.len());
+        for decl in decls {
+            let own = decl.type_parameters.as_ref().map(|ps| self.own_type_params(ps));
+            let pushed = own.is_some();
+            if let Some(sc) = own {
+                self.type_params.push(sc);
+            }
+            let p = self.param_types(&decl.params);
+            let r = decl.return_type.as_ref().map(|a| self.resolve(&a.type_annotation));
+            if pushed {
+                self.type_params.pop();
+            }
+            resolved.push((p, decl.params.rest.is_some(), r));
+        }
+        // Return type: join non-None return types across overloads.
+        let rets: Vec<Ty> = resolved.iter().filter_map(|(_, _, r)| r.clone()).collect();
+        let ret = if rets.is_empty() {
+            None
+        } else {
+            self.join_types(rets.clone()).or_else(|| rets.into_iter().next())
+        };
+        // A JS implementation written `(...args)` dispatching over `.d.ts`
+        // overloads accepts any overload's argument tuple via its rest array.
+        if impl_rest && impl_fixed == 0 {
+            let elem = if resolved.len() == 1 && resolved[0].1 && resolved[0].0.len() == 1 {
+                resolved[0].0[0].clone()
+            } else {
+                Ty::Array(Arc::new(Ty::Unknown))
+            };
+            return (vec![elem], ret, min_args);
+        }
+        // Single exact-arity overload with matching rest flag: use directly.
+        if resolved.len() == 1 {
+            let (ref p, decl_rest, _) = resolved[0];
+            let decl_fixed = if decl_rest { p.len().saturating_sub(1) } else { p.len() };
+            if decl_fixed == impl_fixed && decl_rest == impl_rest {
+                return (p.clone(), ret, min_args);
+            }
+            // JS implementation ignoring unused trailing parameters.
+            if impl_fixed <= decl_fixed && !impl_rest {
+                return (p[..impl_fixed].to_vec(), ret, min_args);
+            }
+            if !decl_rest && !impl_rest && impl_fixed != decl_fixed {
+                self.err(
+                    span,
+                    format!("`{what}` takes {impl_fixed} parameters and its declaration declares {decl_fixed}"),
+                );
+            }
+            return (p.clone(), ret, min_args);
+        }
+        // Multiple overloads in `.d.ts`: combine parameter types positionally
+        // across all overloads up to `impl_fixed`.
+        let max_fixed = resolved
+            .iter()
+            .map(|(p, r, _)| if *r { p.len().saturating_sub(1) } else { p.len() })
+            .max()
+            .unwrap_or(0);
+        let any_rest = resolved.iter().any(|(_, r, _)| *r);
+        let mut params = Vec::with_capacity(impl_fixed + usize::from(impl_rest));
+        for i in 0..impl_fixed {
+            let mut at: Vec<Ty> = Vec::new();
+            for (p, r, _) in &resolved {
+                let fixed = if *r { p.len().saturating_sub(1) } else { p.len() };
+                if i < fixed {
+                    at.push(p[i].clone());
+                } else if *r && let Some(Ty::Array(el)) = p.last().map(Ty::inner) {
+                    at.push((**el).clone());
+                } else {
+                    at.push(Ty::Undef);
+                }
+            }
+            let ty = self.join_types(at).unwrap_or(Ty::Unknown);
+            params.push(ty);
+        }
+        if impl_rest {
+            params.push(Ty::Array(Arc::new(Ty::Unknown)));
+        } else if impl_fixed > max_fixed && !any_rest {
+            self.err(
+                span,
+                format!("`{what}` takes {impl_fixed} parameters and its declaration declares at most {max_fixed}"),
+            );
+        }
+        (params, ret, min_args)
     }
 
     /// The type a declared class gives one field, in the declaration's scope.
@@ -11548,7 +11734,16 @@ impl<'a> Infer<'a> {
                 // to be able to tell a global from a local to know it is
                 // capturing one.
                 self.a.is_global.insert(sym);
-                if v.kind == VariableDeclarationKind::Const && let Some(init) = &d.init {
+                if (v.kind == VariableDeclarationKind::Const
+                    || (!self.written(sym)
+                        && d.init.as_ref().is_some_and(|e| {
+                            matches!(
+                                e.without_parentheses(),
+                                Expression::Identifier(_) | Expression::ClassExpression(_)
+                            )
+                        })))
+                    && let Some(init) = &d.init
+                {
                     self.const_initializers.insert(sym, ConstInitializer {
                         file: self.file, expression: init, annotation: d.type_annotation.as_deref(),
                     });
@@ -12029,27 +12224,19 @@ impl<'a> Infer<'a> {
             // a declaration the signature comes from there. The types are
             // resolved with `file` set to the declaration's, because a name it
             // uses is in scope there and not here.
-            let (params, declared) = match self.typed_by(&local) {
-                Some((d, decl)) => {
-                    if decl.params.items.len() != f.params.items.len() {
-                        self.err(
-                            f.span,
-                            format!(
-                                "`{local}` takes {} parameters and its declaration declares {}",
-                                f.params.items.len(),
-                                decl.params.items.len()
-                            ),
-                        );
-                    }
+            let (params, declared, min_args) = match self.typed_by_all(&local) {
+                Some((d, decls)) => {
                     let save = self.file;
                     self.file = d;
-                    let p = self.param_types(&decl.params);
-                    let r = match &decl.return_type {
-                        Some(a) => self.resolve(&a.type_annotation),
-                        None => Ty::Void,
-                    };
+                    let (p, r, min) = self.match_declared_overloads(
+                        f.span,
+                        &local,
+                        f.params.items.len(),
+                        f.params.rest.is_some(),
+                        &decls,
+                    );
                     self.file = save;
-                    (p, r)
+                    (p, r.unwrap_or(Ty::Void), min)
                 }
                 // Nothing describes this one but the calls that reach it,
                 // which in a whole-program compiler are all in hand.
@@ -12071,7 +12258,7 @@ impl<'a> Infer<'a> {
                     if again {
                         self.deferred_sigs.push((DeferredSig::Fn(name.clone()), self.file, f));
                     }
-                    (p, r)
+                    (p, r, required_args(&f.params))
                 }
             };
             // The body returns `T`; callers see `Promise<T>`. A generator's
@@ -12115,7 +12302,7 @@ impl<'a> Infer<'a> {
                 FnSig {
                     function_kind: GenericSyntax::Fn(f).function_kind(),
                     reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
-                    min_args: required_args(&f.params),
+                    min_args,
                     rest: f.params.rest.is_some(),
                     is_async: f.r#async,
                     is_generator: f.generator,
