@@ -11,6 +11,11 @@
 import { availableParallelism } from "node:os";
 import { gpu, type GPU } from "tsllvm:webgpu";
 import { mediaDevices, type MediaDevices } from "tsllvm:media/stream";
+import { serial, type Serial } from "tsllvm:hardware/serial";
+import { requestMIDIAccess, type MIDIAccess, type MIDIOptions } from "tsllvm:hardware/midi";
+import { hid, type HID } from "tsllvm:hardware/hid";
+import { usb, type USB } from "tsllvm:hardware/usb";
+import { bluetooth, type Bluetooth } from "tsllvm:hardware/bluetooth";
 import {
   getGamepads,
   Gamepad,
@@ -57,6 +62,11 @@ export class Navigator {
   get userAgent(): string { return `tsllvm/${process.version.slice(1)}`; }
   get gpu(): GPU { return gpu; }
   get mediaDevices(): MediaDevices { return mediaDevices; }
+  get serial(): Serial { return serial; }
+  get hid(): HID { return hid; }
+  get usb(): USB { return usb; }
+  get bluetooth(): Bluetooth { return bluetooth; }
+  requestMIDIAccess(options?: MIDIOptions): Promise<MIDIAccess> { return requestMIDIAccess(options); }
   getGamepads(): (Gamepad | null)[] { return getGamepads(); }
 }
 

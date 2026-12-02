@@ -2116,3 +2116,12 @@ void *ts_uv_spawn_exception(double err, TsString *file, TsArray *args) {
   const TsSysCall at = {.syscall = syscall, .path = path, .args = args};
   return tsi_system_error(msg, (int)-err, &at);
 }
+
+void tsi_buf_grow(TsBuf *b, size_t need) {
+  size_t want = b->cap ? b->cap * 2 : 1024;
+  while (want < b->len + need) want *= 2;
+  char *fresh = realloc(b->data, want);
+  if (!fresh) trap("out of memory growing a buffer");
+  b->data = fresh;
+  b->cap = want;
+}

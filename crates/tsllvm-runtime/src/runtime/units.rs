@@ -212,7 +212,7 @@ impl Unit {
             || n.starts_with("video_")
             || n.starts_with("h264_")
             || n.starts_with("image_")
-            || matches!(n, "media.c" | "vaapi.c" | "sinc.c")
+            || matches!(n, "media.c" | "hardware.c" | "vaapi.c" | "sinc.c")
         {
             return Component::Media;
         }
@@ -1178,6 +1178,7 @@ pub const WASM_ABSENT: &[(&str, &str)] = &[
     ("audio_device.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("audio_worklet.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("media.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
+    ("hardware.c", "Web hardware APIs in a WebAssembly build: not built yet; in a page they will use the browser's own"),
     ("codec_audio.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("codec_audio_encode.c", "WebCodecs in a WebAssembly build: not built yet; in a page it will be the page's own"),
     ("sinc.c", "Web Audio in a WebAssembly build: not built yet; in a page it will be the page's own"),
@@ -1336,7 +1337,7 @@ pub const RUNTIME_UNITS: [&str; 128] = [
     "core.c", "fallback.c", "cycle.c", "atomics.c", "text.c", "symbol.c", "encoding.c", "collections.c", "bytes.c", "arraybuffer.c",
     "bigint.c", "buffer.c", "blob.c", "formdata.c", "except.c", "personality.c", "crypto.c", "subtle.c", "tls.c", "zlib.c", "http2.c",
     "poll.c", "pool.c", "sys.c", "os.c", "path.c", "fs.c", "fswatch.c", "addr.c", "emitter.c", "event.c", "net.c", "dgram.c", "dns.c", "stream.c", "message.c", "http.c", "httpc.c", "fetch_web.c", "dom.c", "dom_api.c", "ws.c", "ws_web.c",
-    "url.c", "json.c", "order.c", "async.c", "frame.c", "math.c", "date.c", "inspect.c", "buf.c", "table.c", "fds.c",
+    "url.c", "json.c", "order.c", "async.c", "frame.c", "math.c", "date.c", "inspect.c", "hardware.c", "table.c", "fds.c",
     "regex.c", "regexp.c", "readline.c", "wasm.c", "wasi.c", "wasi1.c", "wasi2.c", "wasi3.c", "wasi3_http.c", "wasi3_send.c", "tui.c", "pty.c", "assert.c",
     // `fs.glob`, its two siblings and `path.matchesGlob`: minimatch and node's
     // walk over it. Its own unit because a segment that is not a plain string

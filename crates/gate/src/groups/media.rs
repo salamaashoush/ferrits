@@ -108,6 +108,7 @@ const WEBCODECS_OWNED: &[&str] = &[
 ];
 
 const MEDIA_CAPTURE: &str = "tests/window/media_capture.ts";
+const HARDWARE_APIS: &str = "tests/window/hardware.ts";
 
 fn run_native_media(ctx: &Ctx, p: &Program) -> Outcome {
     let built = match build::build(ctx, p, &["--rc-check"]) {
@@ -130,5 +131,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     }));
     let cap = Program::load(&ctx.root, &ctx.root.join(MEDIA_CAPTURE));
     out.push(Check::new(GROUP, cap.name.clone(), move |ctx| run_native_media(ctx, &cap)));
+    let hw = Program::load(&ctx.root, &ctx.root.join(HARDWARE_APIS));
+    out.push(Check::new(GROUP, hw.name.clone(), move |ctx| run_native_media(ctx, &hw)));
     out
 }

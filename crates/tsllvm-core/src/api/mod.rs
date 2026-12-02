@@ -1241,6 +1241,7 @@ pub static MODULES: &[&str] = &[
     "tsllvm:webgpu/raw",
     "tsllvm:canvas/raw",
     "tsllvm:audio/raw",
+    "tsllvm:hardware/raw",
     // `node:fs`'s descriptor operations as promises, for `lib/node/fs.ts`
     // alone; `INTERNAL_NS` is what keeps a program from naming it.
     "tsllvm:internal/fd",

@@ -1,0 +1,76 @@
+export {
+  Serial,
+  SerialPort,
+  serial,
+  createSerialLoopback,
+  type ParityType,
+  type FlowControlType,
+  type SerialPortFilter,
+  type SerialPortRequestOptions,
+  type SerialOptions,
+  type SerialPortInfo,
+  type SerialOutputSignals,
+  type SerialInputSignals,
+} from "./serial.ts";
+
+export {
+  MIDIAccess,
+  MIDIPort,
+  MIDIInput,
+  MIDIOutput,
+  MIDIMessageEvent,
+  MIDIConnectionEvent,
+  MIDIStreamParser,
+  requestMIDIAccess,
+  type MIDIPortType,
+  type MIDIPortDeviceState,
+  type MIDIPortConnectionState,
+  type MIDIOptions,
+  type MIDIMessageEventInit,
+  type MIDIConnectionEventInit,
+} from "./midi.ts";
+
+export {
+  HID,
+  HIDDevice,
+  HIDInputReportEvent,
+  HIDConnectionEvent,
+  parseHIDReportDescriptor,
+  hid,
+  type HIDDeviceFilter,
+  type HIDDeviceRequestOptions,
+  type HIDReportItem,
+  type HIDReportInfo,
+  type HIDCollectionInfo,
+} from "./hid.ts";
+
+export {
+  USB,
+  USBDevice,
+  USBConnectionEvent,
+  USBInTransferResult,
+  USBOutTransferResult,
+  usb,
+  type USBTransferStatus,
+  type USBRequestType,
+  type USBRecipient,
+  type USBDirection,
+  type USBDeviceFilter,
+  type USBDeviceRequestOptions,
+  type USBControlTransferParameters,
+} from "./usb.ts";
+
+export {
+  Bluetooth,
+  BluetoothDevice,
+  BluetoothRemoteGATTServer,
+  BluetoothRemoteGATTService,
+  BluetoothRemoteGATTCharacteristic,
+  BluetoothUUID,
+  bluetooth,
+  type BluetoothServiceUUID,
+  type BluetoothCharacteristicUUID,
+  type BluetoothLEScanFilter,
+  type RequestDeviceOptions,
+  type BluetoothCharacteristicProperties,
+} from "./bluetooth.ts";
