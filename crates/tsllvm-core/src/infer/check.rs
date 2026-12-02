@@ -16,7 +16,7 @@ struct PendingMember<'a> {
 /// Whether a method's own body returns a value anywhere, nested functions and
 /// classes having returns of their own. One that does not answers `void`
 /// whatever any type turns out to be, so it is settled once read.
-fn returns_a_value(method: &MethodDefinition<'_>) -> bool {
+fn fn_returns_a_value(f: &Function<'_>) -> bool {
     use oxc_ast_visit::Visit;
     struct Returns(bool);
     impl<'a> Visit<'a> for Returns {
@@ -28,10 +28,14 @@ fn returns_a_value(method: &MethodDefinition<'_>) -> bool {
         fn visit_class(&mut self, _: &Class<'a>) {}
     }
     let mut found = Returns(false);
-    if let Some(body) = &method.value.body {
+    if let Some(body) = &f.body {
         found.visit_function_body(body);
     }
     found.0
+}
+
+fn returns_a_value(method: &MethodDefinition<'_>) -> bool {
+    fn_returns_a_value(&method.value)
 }
 
 /// The mark in a class's settled set that says every member is.
@@ -48,18 +52,29 @@ fn member_key(a: &Analysis, class: &str, name: &str, body: &MemberBody<'_>) -> S
             });
             sig.map_or_else(|| format!("{class}\0{name}"), |sig| sig.ll_name.clone())
         }
+        MemberBody::Es5Method(_) => {
+            let sig = a.classes.get(class).and_then(|info| info.methods.get(name));
+            sig.map_or_else(|| format!("{class}\0{name}"), |sig| sig.ll_name.clone())
+        }
         MemberBody::Static(_, fkey) => format!("static\0{fkey}"),
-        MemberBody::Field(_) | MemberBody::JsField(..) => format!("{class}\0{name}"),
+        MemberBody::Field(_) | MemberBody::JsField(..) | MemberBody::Es5JsField(_) => {
+            format!("{class}\0{name}")
+        }
         MemberBody::StaticField(_) => format!("{class}\0static\0{name}"),
     }
 }
 
 enum MemberBody<'a> {
     Method(&'a MethodDefinition<'a>),
+    /// An ES5 prototype method (`F.prototype.m = function(...) { ... }`).
+    Es5Method(&'a Function<'a>),
     Field(&'a Expression<'a>),
     /// An unannotated JS class field inferred from `this.<name> = <rhs>`
     /// assignments inside the class's constructor and methods.
     JsField(&'a Class<'a>, bool),
+    /// An unannotated field of an ES5 prototype class inferred from
+    /// `this.<name> = <rhs>` inside its constructor and prototype methods.
+    Es5JsField(bool),
     /// A static method or getter, whose signature is in `fns` under this key.
     Static(&'a MethodDefinition<'a>, String),
     /// A static field's initialiser, which runs where the class is
@@ -112,7 +127,14 @@ impl<'a> Infer<'a> {
         }
         for top in &tops {
             match top {
-                crate::loader::Top::Fn(f) => self.tc_function(f),
+                crate::loader::Top::Fn(f) => {
+                    if f.id.as_ref().and_then(|id| self.binding_sym(id)).is_some_and(|s| {
+                        self.a.es5_ctor_syms.contains_key(&s) || self.a.null_proto_ctors.contains(&s)
+                    }) {
+                        continue;
+                    }
+                    self.tc_function(f);
+                }
                 crate::loader::Top::Class(c, name) => self.tc_class(c, name),
                 // A generic arrow has no body to check here for the reason a
                 // generic function has none: each set of type arguments a call
@@ -121,6 +143,16 @@ impl<'a> Infer<'a> {
                 crate::loader::Top::Arrow(..) => {}
                 crate::loader::Top::Stmt(other) => self.tc_stmt(other),
             }
+        }
+        let es5_owned: Vec<String> = self
+            .a
+            .es5_classes
+            .iter()
+            .filter(|(_, e)| e.file == self.file)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for cname in es5_owned {
+            self.tc_es5_class(&cname);
         }
     }
 
@@ -336,6 +368,7 @@ impl<'a> Infer<'a> {
     ) -> Option<Ty> {
         let info = self.a.classes.get(class_key)?.clone();
         let prev_elsewhere = std::mem::replace(&mut self.runs_elsewhere, true);
+        let prev_pending = std::mem::replace(&mut self.member_read_pending, false);
         let prev_field = self
             .inferring_js_field
             .replace((class_key.to_string(), field_name.to_string()));
@@ -382,6 +415,76 @@ impl<'a> Infer<'a> {
             }
         }
         self.inferring_js_field = prev_field;
+        self.member_read_pending = prev_pending;
+        self.runs_elsewhere = prev_elsewhere;
+        if collected.is_empty() {
+            return None;
+        }
+        let mut ty = self.join_types(collected)?;
+        if (optional || !in_ctor) && !matches!(ty, Ty::Undef | Ty::Any | Ty::Unknown) {
+            ty = ty.opt_with(Nullish::UNDEF);
+        }
+        Some(ty)
+    }
+
+    fn infer_es5_js_field_ty(
+        &mut self,
+        class_key: &str,
+        field_name: &str,
+        optional: bool,
+    ) -> Option<Ty> {
+        let es5 = self.a.es5_classes.get(class_key)?.clone();
+        let info = self.a.classes.get(class_key)?.clone();
+        let unit = self.graph.unit(es5.file);
+        let nodes = unit.semantic.nodes();
+        let prev_elsewhere = std::mem::replace(&mut self.runs_elsewhere, true);
+        let prev_pending = std::mem::replace(&mut self.member_read_pending, false);
+        let prev_field = self
+            .inferring_js_field
+            .replace((class_key.to_string(), field_name.to_string()));
+        let mut collected: Vec<Ty> = Vec::new();
+        let mut in_ctor = false;
+        let mut sources: Vec<(bool, &'a Function<'a>, Vec<Ty>)> = Vec::new();
+        if let Some(local) = unit.local_node_id(es5.ctor_node)
+            && let oxc_ast::AstKind::Function(f) = nodes.kind(local)
+        {
+            sources.push((true, f, info.ctor.clone().unwrap_or_default()));
+        }
+        for (mname, fn_node) in &es5.methods {
+            if let Some(local) = unit.local_node_id(*fn_node)
+                && let oxc_ast::AstKind::Function(f) = nodes.kind(local)
+            {
+                let params = info
+                    .methods
+                    .get(mname)
+                    .map(|s| s.params.clone())
+                    .unwrap_or_default();
+                sources.push((false, f, params));
+            }
+        }
+        for (is_ctor, f, params) in sources {
+            let Some(body) = &f.body else { continue };
+            let rhs_ids = crate::infer::decl::collect_js_field_rhs_ids(body, field_name);
+            if rhs_ids.is_empty() {
+                continue;
+            }
+            if is_ctor {
+                in_ctor = true;
+            }
+            self.bind_params(&f.params, &params);
+            let prev_async = std::mem::replace(&mut self.in_async, f.r#async);
+            self.tc_seq(&body.statements);
+            self.in_async = prev_async;
+            for id in rhs_ids {
+                if let Some(t) = self.a.ty.get(&id).cloned()
+                    && !matches!(t, Ty::Error | Ty::Void | Ty::Never)
+                {
+                    collected.push(t.widen_lits());
+                }
+            }
+        }
+        self.inferring_js_field = prev_field;
+        self.member_read_pending = prev_pending;
         self.runs_elsewhere = prev_elsewhere;
         if collected.is_empty() {
             return None;
@@ -572,6 +675,99 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+            // Enqueue ES5 prototype classes (`function F(...) {}` + `F.prototype.m = fn`)
+            // for method return inference, `this.<field>` inference, and static field inference.
+            let es5_keys: Vec<_> = self
+                .a
+                .class_order
+                .iter()
+                .filter(|key| !seen.contains(*key) && self.a.es5_classes.contains_key(*key))
+                .filter(|key| only.is_none_or(|o| o == key.as_str()))
+                .filter(|key| !self.settled_members.get(*key).is_some_and(|set| set.contains(EVERY_MEMBER)))
+                .cloned()
+                .collect();
+            for key in es5_keys {
+                seen.insert(key.clone());
+                let es5 = self.a.es5_classes[&key].clone();
+                let file = es5.file;
+                self.file = file;
+                self.scope = 0;
+                self.type_params.clear();
+                let unit = self.graph.unit(file);
+                let nodes = unit.semantic.nodes();
+                let Some(info) = self.a.classes.get(&key).cloned() else { continue };
+                for (mname, fn_node) in &es5.methods {
+                    let Some(local) = unit.local_node_id(*fn_node) else { continue };
+                    let oxc_ast::AstKind::Function(f) = nodes.kind(local) else { continue };
+                    if f.return_type.is_some() || f.generator {
+                        continue;
+                    }
+                    let body = MemberBody::Es5Method(f);
+                    if self.settled_members.get(&key).is_some_and(|set| {
+                        !set.is_empty() && set.contains(&member_key(&self.a, &key, mname, &body))
+                    }) {
+                        continue;
+                    }
+                    if let Some(sig) = info.methods.get(mname)
+                        && matches!(sig.ret, Ty::Void | Ty::Error)
+                    {
+                        self.pending_member_returns.insert(sig.ll_name.clone());
+                    }
+                    pending.push(PendingMember {
+                        file,
+                        scope: 0,
+                        class: key.clone(),
+                        name: mname.clone(),
+                        body,
+                    });
+                    added = true;
+                }
+                for field in &info.fields {
+                    if !matches!(field.ty, Ty::Error) {
+                        continue;
+                    }
+                    if info.field_origins.get(&field.name).is_some_and(|o| o != &key) {
+                        continue;
+                    }
+                    let body = MemberBody::Es5JsField(field.optional);
+                    if self.settled_members.get(&key).is_some_and(|set| {
+                        !set.is_empty() && set.contains(&member_key(&self.a, &key, &field.name, &body))
+                    }) {
+                        continue;
+                    }
+                    pending.push(PendingMember {
+                        file,
+                        scope: 0,
+                        class: key.clone(),
+                        name: field.name.clone(),
+                        body,
+                    });
+                    added = true;
+                }
+                let writes = crate::infer::decl::collect_js_static_writes(unit.program, &es5.local);
+                for field in &info.statics {
+                    if !matches!(field.ty, Ty::Error) {
+                        continue;
+                    }
+                    let Some((_, init)) = writes.iter().find(|(n, _)| n == &field.name) else {
+                        continue;
+                    };
+                    let body = MemberBody::StaticField(init);
+                    if self.settled_members.get(&key).is_some_and(|set| {
+                        !set.is_empty() && set.contains(&member_key(&self.a, &key, &field.name, &body))
+                    }) {
+                        continue;
+                    }
+                    pending.push(PendingMember {
+                        file,
+                        scope: 0,
+                        class: key.clone(),
+                        name: field.name.clone(),
+                        body,
+                    });
+                    added = true;
+                }
+            }
             // Each flattened view names its implementation, including newly
             // registered generic instances.
             for (class, info) in &self.a.classes {
@@ -611,7 +807,12 @@ impl<'a> Infer<'a> {
                         if !matches!(sig.ret, Ty::Void | Ty::Error) { return false; }
                         Some(sig.clone())
                     }
-                    MemberBody::Field(_) | MemberBody::JsField(..) => {
+                    MemberBody::Es5Method(_) => {
+                        let Some(sig) = info.methods.get(&member.name) else { retry.insert(member.class.clone()); return false };
+                        if !matches!(sig.ret, Ty::Void | Ty::Error) { return false; }
+                        Some(sig.clone())
+                    }
+                    MemberBody::Field(_) | MemberBody::JsField(..) | MemberBody::Es5JsField(_) => {
                         let Some((_, field)) = info.field(&member.name) else { retry.insert(member.class.clone()); return false };
                         if !matches!(field.ty, Ty::Error) { return false; }
                         None
@@ -652,9 +853,23 @@ impl<'a> Infer<'a> {
                         self.in_async = prev_async;
                         found
                     }
+                    MemberBody::Es5Method(func) => {
+                        let sig = signature.as_ref().expect("es5 method signature");
+                        self.bind_params(&func.params, &sig.params);
+                        let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+                        let outer = self.inferring_member.replace(sig.ll_name.clone());
+                        let found = func.body.as_ref()
+                            .and_then(|body| self.body_return_ty(func.node_id(), &body.statements, None));
+                        self.inferring_member = outer;
+                        self.in_async = prev_async;
+                        found
+                    }
                     MemberBody::Field(init) => Some(self.in_body_elsewhere(init, None)),
                     MemberBody::JsField(class, optional) => {
                         self.infer_js_field_ty(&member.class, class, &member.name, optional)
+                    }
+                    MemberBody::Es5JsField(optional) => {
+                        self.infer_es5_js_field_ty(&member.class, &member.name, optional)
                     }
                     MemberBody::StaticField(init) => Some(self.tc_expr(init, None)),
                 };
@@ -667,9 +882,12 @@ impl<'a> Infer<'a> {
                     }
                     // Only where nothing could change it: a body that returns
                     // no value. A join that came back empty is tried again.
-                    if let MemberBody::Method(method) | MemberBody::Static(method, _) = &member.body
-                        && !returns_a_value(method)
-                    {
+                    let no_value_return = match &member.body {
+                        MemberBody::Method(method) | MemberBody::Static(method, _) => !returns_a_value(method),
+                        MemberBody::Es5Method(func) => !fn_returns_a_value(func),
+                        _ => false,
+                    };
+                    if no_value_return {
                         self.settled_members.entry(member.class.clone()).or_default().insert(member_key(&self.a, &member.class, &member.name, &member.body));
                     } else {
                         retry.insert(member.class.clone());
@@ -826,6 +1044,62 @@ impl<'a> Infer<'a> {
             // by `infer_params`, so its unannotated internal helpers have no
             // live call sites and must not block the program.
             if !self.code.contains(&p.file) {
+                continue;
+            }
+            // In untyped JavaScript files (`.js`/`.mjs`/`.cjs`), parameters
+            // cannot carry TypeScript annotations; fall back to `any` when no
+            // call site reached a parameter or heterogeneous call sites clashed
+            // (matching `tsc --allowJs`).
+            if self.graph.unit(p.file).program.source_type.is_javascript() {
+                match &p.kind {
+                    PendingKind::Fn => {
+                        if let Some(sig) = self.a.fns.get_mut(&p.key) {
+                            for s in &p.slots {
+                                let t = if s.clash.is_some() { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
+                                let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
+                                if let Some(slot) = sig.params.get_mut(s.at) {
+                                    *slot = settled;
+                                }
+                            }
+                        }
+                    }
+                    PendingKind::Method => {
+                        let mut touched: Vec<String> = Vec::new();
+                        for (cname, info) in self.a.classes.iter_mut() {
+                            for sig in info.methods.values_mut() {
+                                if sig.ll_name != p.key {
+                                    continue;
+                                }
+                                for s in &p.slots {
+                                    let t = if s.clash.is_some() { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
+                                    let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
+                                    if let Some(slot) = sig.params.get_mut(s.at) {
+                                        *slot = settled;
+                                    }
+                                }
+                                touched.push(cname.clone());
+                            }
+                        }
+                        for cname in touched {
+                            self.forget_members(&cname);
+                        }
+                    }
+                    PendingKind::Ctor(cname) => {
+                        if let Some(info) = self.a.classes.get_mut(cname)
+                            && let Some(params) = &mut info.ctor
+                        {
+                            for s in &p.slots {
+                                let t = if s.clash.is_some() { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
+                                let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
+                                if let Some(slot) = params.get_mut(s.at) {
+                                    *slot = settled;
+                                }
+                            }
+                        }
+                        self.forget_members(cname);
+                    }
+                }
+                self.unsettled.remove(&p.key);
                 continue;
             }
             self.file = p.file;
@@ -1113,6 +1387,61 @@ impl<'a> Infer<'a> {
         }
         let Some(cname) = self.class_key(name).cloned() else { return };
         self.tc_class_body(class, &cname);
+    }
+
+    fn tc_es5_class(&mut self, cname: &str) {
+        let Some(es5) = self.a.es5_classes.get(cname).cloned() else { return };
+        let Some(info) = self.a.classes.get(cname).cloned() else { return };
+        let unit = self.graph.unit(es5.file);
+        let nodes = unit.semantic.nodes();
+        if let Some(local) = unit.local_node_id(es5.ctor_node)
+            && let oxc_ast::AstKind::Function(ctor_fn) = nodes.kind(local)
+            && let Some(body) = &ctor_fn.body
+            && !(self.probing && self.unsettled.contains(&format!("ctor:{cname}")))
+        {
+            let params = info.ctor.clone().unwrap_or_default();
+            self.this_sym.push(Ty::Class(cname.to_string()));
+            self.cur_class = Some(cname.to_string());
+            self.bind_params(&ctor_fn.params, &params);
+            let prev = self.cur_fn.replace(FnKey::Ctor(cname.to_string()));
+            self.tc_seq(&body.statements);
+            self.cur_fn = prev;
+            self.cur_class = None;
+            self.this_sym.pop();
+        }
+        for (mname, fn_node) in &es5.methods {
+            let Some(local) = unit.local_node_id(*fn_node) else { continue };
+            let oxc_ast::AstKind::Function(f) = nodes.kind(local) else { continue };
+            let Some(body) = &f.body else { continue };
+            let Some(sig) = info.methods.get(mname).cloned() else { continue };
+            if self.probing && self.unsettled.contains(&sig.ll_name) {
+                continue;
+            }
+            self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
+            self.this_sym.push(Ty::Class(cname.to_string()));
+            self.cur_class = Some(cname.to_string());
+            self.bind_params(&f.params, &sig.params);
+            let prev = self.cur_fn.replace(FnKey::Method(cname.to_string(), mname.clone()));
+            let prev_yield = std::mem::replace(
+                &mut self.yield_ty,
+                sig.is_generator.then(|| sig.yields.clone()),
+            );
+            let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+            self.tc_seq(&body.statements);
+            let answered = {
+                let ex = self.exhaustive_in(self.file);
+                always_returns(&body.statements, &ex)
+            };
+            if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
+                self.err(f.span, "not all code paths return a value");
+            }
+            self.yield_ty = prev_yield;
+            self.in_async = prev_async;
+            self.cur_fn = prev;
+            self.cur_class = None;
+            self.this_sym.pop();
+            self.binds_arguments.pop();
+        }
     }
 
     /// One class body, against the name its members were read into.

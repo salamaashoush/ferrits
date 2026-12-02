@@ -23,12 +23,12 @@ members! {
         // `Object.hasOwn` is the same question and is built. This is the older
         // spelling, and it is the one a program written against a `Record`
         // reaches for.
-        fn hasOwnProperty(Str) -> Bool =
+        fn hasOwnProperty(Str) -> Bool value crate::build::lower::object::proto_has_own_value =
             Lower::Custom(crate::build::lower::object::proto_has_own);
-        fn propertyIsEnumerable(Str) -> Bool =
+        fn propertyIsEnumerable(Str) -> Bool value crate::build::lower::object::proto_prop_enumerable_value =
             Lower::Custom(crate::build::lower::object::proto_prop_enumerable);
         fn isPrototypeOf(_) -> Bool = Lower::Refused(PROTO);
-        fn toString() -> Str =
+        fn toString() -> Str value crate::build::lower::object::proto_to_string_value =
             Lower::Custom(crate::build::lower::object::proto_to_string);
         fn valueOf() -> _ from proto_value_of_ty =
             Lower::Custom(crate::build::lower::object::proto_value_of);
@@ -462,9 +462,16 @@ fn has_own_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// it. A signature that is a rest has one parameter and it is the array, which
 /// is `Function`'s shape and so `pipe`'s.
 fn applied_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    let Ty::Fn(f) = r.recv().inner() else {
+    let Ty::Fn(f) = r.recv().inner().clone() else {
         return Err("`call` and `apply` are on a function".into());
     };
+    if let (Some(this), Some(given)) = (&f.this_param, r.args().first().cloned())
+        && **this == Ty::Any
+        && !matches!(given.inner(), Ty::Undef | Ty::Null | Ty::Void)
+    {
+        let box_ty = if *given.inner() == Ty::Regex { Ty::RegExp } else { given };
+        let _ = r.compatible(&box_ty, &Ty::Unknown);
+    }
     Ok(f.ret.clone())
 }
 

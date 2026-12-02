@@ -86,10 +86,20 @@ impl<'a> Builder<'a> {
         this: &Ty,
     ) -> R<(Operand, Ty)> {
         let Some(first) = first else {
+            if *this == Ty::Any {
+                let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, this, Repr::F64);
+                return Ok((self.materialise(rv, this.clone(), Repr::F64), this.clone()));
+            }
             return Ok((Operand::Const(Const::Undef), this.clone()));
         };
-        let (rv, t, r) = self.expr(first)?;
-        if matches!(t.inner(), Ty::Undef | Ty::Null | Ty::Void) {
+        let (rv, t, r) = if *this == Ty::Any
+            && let Some(i) = self.regex_at(first)
+        {
+            self.compiled_regexp(i)
+        } else {
+            self.expr(first)?
+        };
+        if *this != Ty::Any && matches!(t.inner(), Ty::Undef | Ty::Null | Ty::Void) {
             self.into_temp(rv, t, r);
             return Ok((Operand::Const(Const::Undef), this.clone()));
         }

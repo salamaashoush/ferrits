@@ -552,9 +552,13 @@ impl Member {
             }
             None => {}
         }
-        Some(Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(
+        let mut ft = crate::ty::FnTy::with_rest(
             params, (self.ret)(&Ty::Void), self.min, false,
-        ))))
+        );
+        if self.surface.ends_with(".prototype") {
+            ft.this_param = Some(Arc::new(Ty::Any));
+        }
+        Some(Ty::Fn(Arc::new(ft)))
     }
 
     /// `Ty::Void` is the receiver for a module function, which has none.

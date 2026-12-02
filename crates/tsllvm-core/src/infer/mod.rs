@@ -51,7 +51,7 @@ pub mod extend;
 mod fill;
 use fill::Empty;
 mod expando;
-mod proto;
+pub(crate) mod proto;
 mod keylog;
 pub mod probe;
 mod lower;
@@ -2630,6 +2630,23 @@ pub struct LocalCall {
     pub sig: crate::ty::FnTy,
 }
 
+/// Metadata for an ES5 prototype class (`function F(...) {}` + `F.prototype.m = fn`).
+#[derive(Debug, Clone)]
+pub struct Es5Class {
+    pub file: FileId,
+    pub local: String,
+    pub ctor_sym: SymbolId,
+    pub ctor_node: NodeId,
+    /// `(method_name, fn_expr_node_id)` for `F.prototype.m = function(...) { ... }`.
+    pub methods: Vec<(String, NodeId)>,
+    /// `(alias_name, target_name)` for `F.prototype.alias = F.prototype.target`.
+    pub aliases: Vec<(String, String)>,
+    /// Static self-aliases like `EventEmitter.EventEmitter = EventEmitter`.
+    pub self_aliases: Vec<String>,
+    /// `(prop_name, rhs_node_id)` for static writes `F.prop = expr` (excluding `prototype` and self-aliases).
+    pub statics: Vec<(String, NodeId)>,
+}
+
 #[derive(Default)]
 pub struct Analysis {
     pub ty: HashMap<NodeId, Ty>,
@@ -2931,6 +2948,20 @@ pub struct Analysis {
     /// program that reads `F.prototype`; what it means for `new F` was
     /// settled while compiling.
     pub prototype_writes: HashSet<NodeId>,
+    /// Units detected as CommonJS modules (no ESM import/export, writing
+    /// `module.exports` or `exports.<name>`).
+    pub cjs_units: HashSet<FileId>,
+    /// Empty ES5 constructors whose prototype is `Object.create(null)`
+    /// (`new Events()` lowers as a null-prototype `Record<string, any>`).
+    pub null_proto_ctors: HashSet<SymbolId>,
+    /// ES5 prototype classes keyed by their `ClassInfo` name.
+    pub es5_classes: HashMap<String, Es5Class>,
+    /// Constructor `SymbolId` -> `ClassInfo` name for ES5 prototype classes.
+    pub es5_ctor_syms: HashMap<SymbolId, String>,
+    /// Assignment `NodeId`s that belong to ES5 prototype class definitions
+    /// (`F.prototype.m = ...`, `F.prototype = Object.create(null)`, `F.F = F`)
+    /// and emit nothing at runtime.
+    pub es5_skipped_writes: HashSet<NodeId>,
     /// A `const` whose initialiser only defines one of them and answers it,
     /// `(function () { function F() {} F.prototype = P; return F })()`: the
     /// class, which is the value, by the binding.
@@ -5840,7 +5871,9 @@ fn typed<'a>(
         inf.refuse_augmentations(body);
         inf.declare_types(body);
         if !graph.unit(f).declaration {
+            inf.detect_cjs_unit(body);
             inf.declare_classes(body);
+            inf.declare_es5_classes(body);
         }
     }
     for f in graph.order.clone() {
@@ -5974,6 +6007,7 @@ fn typed<'a>(
         inf.define_types(body);
         inf.declare_consts(body, ConstStage::Types);
         inf.define_classes(body);
+        inf.define_es5_classes(body);
         inf.collect_fns(body);
         inf.collect_exports(body);
         // An addon's exports, whose signatures were collected with every other

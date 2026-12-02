@@ -1517,6 +1517,14 @@ impl<'a> Infer<'a> {
             }
             Expression::UnaryExpression(u) => {
                 if u.operator == UnaryOperator::Typeof
+                    && self.a.cjs_units.contains(&self.file)
+                    && let Expression::Identifier(id) = u.argument.without_parentheses()
+                    && matches!(id.name.as_str(), "module" | "exports")
+                    && self.sym_of(id).is_none()
+                {
+                    return Ty::Str;
+                }
+                if u.operator == UnaryOperator::Typeof
                     && self.graph.evaluator(self.file).configuration_type(&u.argument).is_some()
                 {
                     return Ty::Str;
@@ -1957,6 +1965,18 @@ impl<'a> Infer<'a> {
                 self.either(c.span, &a, &b)
             }
             Expression::AssignmentExpression(a) => {
+                if self.a.es5_skipped_writes.contains(&a.node_id()) {
+                    return Ty::Void;
+                }
+                if a.operator == AssignmentOperator::Assign
+                    && self.a.cjs_units.contains(&self.file)
+                    && super::proto::cjs_export_target(&a.left, |id| self.sym_of(id).is_some())
+                {
+                    if self.class_value(&a.right).is_none() {
+                        self.tc_expr(&a.right, None);
+                    }
+                    return Ty::Void;
+                }
                 // `X.prototype.m = f` and `globalThis.n = v`, which are what a
                 // polyfill does when its guard did not fold. Both used to be
                 // refused as an undefined identifier: `String` is not a value
@@ -5110,6 +5130,18 @@ impl<'a> Infer<'a> {
         self.a.global_name(e, |id| self.sym_of(id))
     }
 
+    pub(super) fn prototype_surface_of(&self, e: &'a Expression<'a>) -> Option<&'static str> {
+        let Expression::StaticMemberExpression(m) = e.without_parentheses() else { return None };
+        if m.property.name != "prototype" {
+            return None;
+        }
+        let Expression::Identifier(id) = m.object.without_parentheses() else { return None };
+        if self.sym_of(id).is_some() {
+            return None;
+        }
+        crate::api::surface_name(&format!("{}.prototype", id.name))
+    }
+
     /// Which of the four shapes `delete x` was written on.
     ///
     /// The object is type-checked here rather than by the caller, so the error
@@ -5367,6 +5399,17 @@ impl<'a> Infer<'a> {
         if matches!(&m.object, Expression::Super(_)) {
             return self.tc_super_member(m, &prop);
         }
+        if self.a.cjs_units.contains(&self.file)
+            && let Expression::Identifier(id) = m.object.without_parentheses()
+            && self.sym_of(id).is_none()
+        {
+            if id.name == "module" && prop == "exports" {
+                return Ty::Bool;
+            }
+            if id.name == "exports" {
+                return Ty::Any;
+            }
+        }
         if let Some(dep) = self.module_of(&m.object) {
             return self.module_member_ty(dep, &prop, m.span, m.node_id());
         }
@@ -5393,6 +5436,11 @@ impl<'a> Infer<'a> {
         }
         if let Some(c) = self.class_value(&m.object) {
             return self.static_member_ty(&c, &prop, m.span);
+        }
+        if let Some(surface) = self.prototype_surface_of(&m.object)
+            && let Some(ty) = crate::api::find(surface, &prop).and_then(|member| self.api_value_type(member, m.span))
+        {
+            return ty;
         }
         if let Some(g) = self.global_name(&m.object) {
             if let Some(ty) = crate::api::find(&g, &prop).and_then(|member| self.api_value_type(member, m.span)) {

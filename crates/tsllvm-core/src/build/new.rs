@@ -535,6 +535,23 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn new_expr(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // An empty ES5 constructor with `F.prototype = Object.create(null)`
+        // lowers directly as a null-prototype dictionary (`Object.create(null)`).
+        if let Expression::Identifier(id) = n.callee.without_parentheses()
+            && let Some(sym) = self.sym_of_ref(id)
+            && self.a.null_proto_ctors.contains(&sym)
+        {
+            let ty = self.node_ty(n.node_id());
+            let value = match ty.inner() {
+                Ty::Dict(v) => (**v).clone(),
+                _ => Ty::Unknown,
+            };
+            let made = self.dict_new(&value, ty.clone());
+            let made = self.into_temp(made, ty.clone(), Repr::F64);
+            let mark = self.rt_call("ts_map_set_null_proto", vec![made.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(mark));
+            return Ok((RValue::Use(made), ty, Repr::F64));
+        }
         // A function whose prototype the program set: the object, then the
         // function run with it as `this`.
         if let Expression::Identifier(id) = n.callee.without_parentheses()

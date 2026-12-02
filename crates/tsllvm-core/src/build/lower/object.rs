@@ -2886,6 +2886,165 @@ fn group_by<'a>(b: &mut Builder<'a>, cx: Cx<'a>, is_map: bool) -> R<(RValue, Ty,
     Ok((RValue::Use(out), cx.ty, Repr::F64))
 }
 
+/// `Object.prototype.hasOwnProperty` held as a value (`has.call(obj, key)`).
+pub fn proto_has_own_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((recv, _, _)) = values.first() else {
+        return err(b.file, span, "`hasOwnProperty` needs a receiver");
+    };
+    let Some((key, _, _)) = values.get(1) else {
+        return err(b.file, span, "`hasOwnProperty` takes a property name");
+    };
+    let rv = b.object_has_property(recv.clone(), &Ty::Unknown, key.clone(), false)?;
+    Ok((rv, Ty::Bool, Repr::Int))
+}
+
+/// `Object.prototype.propertyIsEnumerable` held as a value.
+pub fn proto_prop_enumerable_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((recv, _, _)) = values.first() else {
+        return err(b.file, span, "`propertyIsEnumerable` needs a receiver");
+    };
+    let Some((key, _, _)) = values.get(1) else {
+        return err(b.file, span, "`propertyIsEnumerable` takes a property name");
+    };
+    let tag = b.into_temp(RValue::SumTag(recv.clone()), Ty::Num, Repr::Int);
+    let out = b.temp(Ty::Bool, Repr::Int);
+    let join = b.fresh();
+    let slots = b.a.tagged_slots(&Ty::Unknown).expect("unknown slots");
+    for (member, _, slot_tag) in slots {
+        let cond = b.into_temp(
+            RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(slot_tag)))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (hit, next) = (b.fresh(), b.fresh());
+        b.terminate(Term::If { cond, then: hit, else_: next });
+        b.start(hit);
+        if crate::ty::has_own_length(&member) {
+            let len_key = Operand::Const(Const::Str(b.intern("length")));
+            let is_len = b.into_temp(RValue::Binary(BinOp::Eq, key.clone(), len_key), Ty::Bool, Repr::Int);
+            let not_len = b.into_temp(RValue::Unary(UnOp::Not, is_len), Ty::Bool, Repr::Int);
+            let inner = b.tagged_member_read(&Ty::Unknown, &member, recv.clone(), Repr::F64);
+            let own = b.object_has_property(inner, &member, key.clone(), false)?;
+            let own = b.into_temp(own, Ty::Bool, Repr::Int);
+            b.emit(StmtKind::Assign(Place::Local(out), RValue::Binary(BinOp::BitAnd, not_len, own)));
+        } else if member == Ty::Described {
+            let own = b.described_has_property(recv, &Ty::Unknown, key.clone(), false)?;
+            b.emit(StmtKind::Assign(Place::Local(out), own));
+        } else {
+            let inner = b.tagged_member_read(&Ty::Unknown, &member, recv.clone(), Repr::F64);
+            let own = b.object_has_property(inner, &member, key.clone(), false)?;
+            b.emit(StmtKind::Assign(Place::Local(out), own));
+        }
+        b.terminate(Term::Goto(join));
+        b.start(next);
+    }
+    b.terminate(Term::Unreachable);
+    b.start(join);
+    Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int))
+}
+
+fn object_to_string_tag(ty: &Ty) -> String {
+    match ty.inner() {
+        Ty::Undef | Ty::Void => "[object Undefined]".into(),
+        Ty::Null => "[object Null]".into(),
+        Ty::Bool => "[object Boolean]".into(),
+        Ty::Num => "[object Number]".into(),
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => "[object String]".into(),
+        Ty::Array(_) | Ty::Tuple(_) => "[object Array]".into(),
+        Ty::Fn(_) => "[object Function]".into(),
+        Ty::Regex | Ty::RegExp => "[object RegExp]".into(),
+        Ty::Date => "[object Date]".into(),
+        Ty::Map(..) => "[object Map]".into(),
+        Ty::Set(_) => "[object Set]".into(),
+        Ty::Promise(_) => "[object Promise]".into(),
+        Ty::ArrayBuffer => "[object ArrayBuffer]".into(),
+        Ty::SharedArrayBuffer => "[object SharedArrayBuffer]".into(),
+        Ty::DataView => "[object DataView]".into(),
+        Ty::TypedArray(p) => format!(
+            "[object {}]",
+            if *p == crate::ty::Prim::U8B { "Uint8Array" } else { p.name() }
+        ),
+        Ty::Headers => "[object Headers]".into(),
+        Ty::Request => "[object Request]".into(),
+        Ty::Response => "[object Response]".into(),
+        Ty::Blob => "[object Blob]".into(),
+        Ty::File => "[object File]".into(),
+        Ty::FormData(_) => "[object FormData]".into(),
+        Ty::SearchParams => "[object URLSearchParams]".into(),
+        Ty::Controller => "[object AbortController]".into(),
+        Ty::Signal => "[object AbortSignal]".into(),
+        Ty::ReadableStream(_) => "[object ReadableStream]".into(),
+        Ty::WritableStream(_) => "[object WritableStream]".into(),
+        Ty::TransformStream(_, _) => "[object TransformStream]".into(),
+        Ty::TextEncoder => "[object TextEncoder]".into(),
+        Ty::TextDecoder => "[object TextDecoder]".into(),
+        Ty::Gen(..) => "[object Generator]".into(),
+        Ty::AsyncGen(_) => "[object AsyncGenerator]".into(),
+        Ty::Arguments => "[object Arguments]".into(),
+        Ty::Class(c) if c == "Error" || c.ends_with("Error") => "[object Error]".into(),
+        _ => "[object Object]".into(),
+    }
+}
+
+/// `Object.prototype.toString` held as a value (`Object.prototype.toString.call(x)`).
+pub fn proto_to_string_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((recv, _, _)) = values.first() else {
+        return err(b.file, span, "`toString` needs a receiver");
+    };
+    let out = b.temp(Ty::Str, Repr::F64);
+    let default_s = b.intern("[object Object]");
+    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(default_s)))));
+    let join = b.fresh();
+    let is_undef = b.is_undefined(recv.clone(), &Ty::Unknown);
+    let (undef_bb, check_tag) = (b.fresh(), b.fresh());
+    b.terminate(Term::If { cond: is_undef, then: undef_bb, else_: check_tag });
+    b.start(undef_bb);
+    let undef_s = b.intern("[object Undefined]");
+    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(undef_s)))));
+    b.terminate(Term::Goto(join));
+    b.start(check_tag);
+    let tag = b.into_temp(RValue::SumTag(recv.clone()), Ty::Num, Repr::Int);
+    let slots = b.a.tagged_slots(&Ty::Unknown).expect("unknown slots");
+    for (member, _, slot_tag) in slots {
+        let cond = b.into_temp(
+            RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(slot_tag)))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (hit, next) = (b.fresh(), b.fresh());
+        b.terminate(Term::If { cond, then: hit, else_: next });
+        b.start(hit);
+        if member == Ty::Described {
+            b.desc_switch(recv, None, join, |_, _| true, |b, _, holder| {
+                let s = b.intern(&object_to_string_tag(holder));
+                b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(s)))));
+                Ok(())
+            })?;
+            b.terminate(Term::Goto(join));
+        } else {
+            let s = b.intern(&object_to_string_tag(&member));
+            b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(s)))));
+            b.terminate(Term::Goto(join));
+        }
+        b.start(next);
+    }
+    b.terminate(Term::Goto(join));
+    b.start(join);
+    Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64))
+}
+
 /// `obj.hasOwnProperty(key)` (`Object.prototype.hasOwnProperty`).
 pub fn proto_has_own<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;

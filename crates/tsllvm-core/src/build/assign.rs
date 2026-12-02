@@ -1368,6 +1368,13 @@ impl<'a> Builder<'a> {
         // Taken rather than read, because the right hand side is built from
         // here and an assignment inside it answers for itself.
         let discard = std::mem::take(&mut self.discard);
+        if self.a.es5_skipped_writes.contains(&a.node_id())
+            || (a.operator == AssignmentOperator::Assign
+                && self.a.cjs_units.contains(&self.file)
+                && crate::infer::proto::cjs_export_target(&a.left, |id| self.sym_of_ref(id).is_some()))
+        {
+            return Ok(discarded());
+        }
         if a.operator == AssignmentOperator::Assign
             && matches!(&a.left, AssignmentTarget::ArrayAssignmentTarget(_) | AssignmentTarget::ObjectAssignmentTarget(_))
         {

@@ -2106,6 +2106,19 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_new(&mut self, n: &'a NewExpression<'a>, hint: Option<&Ty>) -> Ty {
+        // An empty ES5 constructor with `F.prototype = Object.create(null)`
+        // constructs a null-prototype dictionary (`Object.create(null)`).
+        if let Expression::Identifier(id) = n.callee.without_parentheses()
+            && let Some(sym) = self.sym_of(id)
+            && self.a.null_proto_ctors.contains(&sym)
+        {
+            for arg in &n.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.tc_expr(e, None);
+                }
+            }
+            return Ty::Dict(Arc::new(Ty::Any));
+        }
         // A function whose prototype the program set: an object of its
         // class, with the function run over it.
         if let Expression::Identifier(id) = n.callee.without_parentheses()

@@ -459,6 +459,12 @@ impl Eval<'_, '_> {
                 if path == "Tsllvm" {
                     return Some(true);
                 }
+                if let Some((surface, member)) = path.rsplit_once('.')
+                    && let Some(entry) = api::find(surface, member)
+                    && !entry.is_property
+                {
+                    return Some(entry.lower.unbuilt(surface, member).is_none());
+                }
                 api::global_typeof(&path).map(|t| t != "undefined")
             }
         }

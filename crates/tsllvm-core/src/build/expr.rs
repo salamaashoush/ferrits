@@ -4785,6 +4785,15 @@ impl<'a> Builder<'a> {
 
     fn unary(&mut self, u: &'a UnaryExpression<'a>) -> R<(RValue, Ty, Repr)> {
         if u.operator == UnaryOperator::Typeof
+            && self.a.cjs_units.contains(&self.file)
+            && let Expression::Identifier(id) = u.argument.without_parentheses()
+            && matches!(id.name.as_str(), "module" | "exports")
+            && self.sym_of_ref(id).is_none()
+        {
+            let value = self.intern("object");
+            return Ok((RValue::Use(Operand::Const(Const::Str(value))), Ty::Str, Repr::F64));
+        }
+        if u.operator == UnaryOperator::Typeof
             && let Some(word) = self.graph.evaluator(self.file).configuration_type(&u.argument)
         {
             let value = self.intern(word);

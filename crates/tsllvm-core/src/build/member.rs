@@ -744,6 +744,18 @@ impl<'a> Builder<'a> {
             let i = self.intern(&text);
             return Ok((RValue::Use(Operand::Const(Const::Str(i))), Ty::Str, Repr::F64));
         }
+        if self.a.cjs_units.contains(&self.file)
+            && let Expression::Identifier(id) = m.object.without_parentheses()
+            && self.sym_of_ref(id).is_none()
+        {
+            if id.name == "module" && prop == "exports" {
+                return Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int));
+            }
+            if id.name == "exports" {
+                let (rv, t, r) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &Ty::Any, Repr::F64);
+                return Ok((rv, t, r));
+            }
+        }
         if let Some(module) = self.module_of(&m.object) {
             return self.module_property(module, prop, m.span, m.node_id());
         }
@@ -817,6 +829,11 @@ impl<'a> Builder<'a> {
         // `Int32Array.BYTES_PER_ELEMENT` is. Reached through the same path a
         // module's property is, because a static surface and a module differ
         // only in whether a program may import one.
+        if let Some(surface) = self.prototype_surface_of(&m.object)
+            && let Some(member) = crate::api::find(surface, prop).filter(|m| m.has_value())
+        {
+            return self.api_as_value(member, m.span);
+        }
         if let Some(global) = self.global_name(&m.object)
             && let Some(member) = crate::api::find(&global, prop).filter(|m| m.has_value())
         {

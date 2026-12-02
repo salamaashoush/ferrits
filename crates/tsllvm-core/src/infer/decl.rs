@@ -760,9 +760,12 @@ impl<'a> Infer<'a> {
                 _ => {}
             }
         }
+        if self.a.cjs_units.contains(&self.file) {
+            self.collect_cjs_exports(body);
+        }
     }
 
-    fn record_export(&mut self, name: &str, e: Export<'a>, span: Span, from: Option<FileId>) {
+    pub(super) fn record_export(&mut self, name: &str, e: Export<'a>, span: Span, from: Option<FileId>) {
         if e.is_empty() {
             match from {
                 Some(f) => {
@@ -798,7 +801,7 @@ impl<'a> Infer<'a> {
 
     /// What a name in this file names, gathered from every scope it could be
     /// in. A class is both a value and a type, so this is not a first match.
-    fn local_export(&mut self, name: &str) -> Export<'a> {
+    pub(super) fn local_export(&mut self, name: &str) -> Export<'a> {
         let file = self.file as usize;
         // A variable declared here shadows a class of the same spelling, and
         // the class it shadows is a builtin: every file's scope has `Error`
@@ -9413,11 +9416,16 @@ impl<'a> Infer<'a> {
         for (class, local) in &classes {
             let Some(name) = self.class_key(local).cloned() else { continue };
             if is_decl
-                && self
+                && (self
                     .a
                     .class_declarations
                     .get(&name)
                     .is_some_and(|(owner, _, _)| *owner != self.file)
+                    || self
+                        .a
+                        .es5_classes
+                        .get(&name)
+                        .is_some_and(|e| e.file != self.file))
             {
                 continue;
             }
@@ -9427,11 +9435,16 @@ impl<'a> Infer<'a> {
         for (class, local) in &classes {
             let Some(name) = self.class_key(local).cloned() else { continue };
             if is_decl
-                && self
+                && (self
                     .a
                     .class_declarations
                     .get(&name)
                     .is_some_and(|(owner, _, _)| *owner != self.file)
+                    || self
+                        .a
+                        .es5_classes
+                        .get(&name)
+                        .is_some_and(|e| e.file != self.file))
             {
                 continue;
             }
@@ -11551,7 +11564,7 @@ impl<'a> Infer<'a> {
     /// function's are. `constructor(message)` in a published `.js` is the case
     /// it missed: `parser.d.ts` says `constructor(message: string)` and
     /// nothing was reading it.
-    fn class_typed_by(&self, name: &str) -> Option<(FileId, &'a Class<'a>)> {
+    pub(super) fn class_typed_by(&self, name: &str) -> Option<(FileId, &'a Class<'a>)> {
         let d = self.graph.unit(self.file).types?;
         let body = &self.graph.unit(d).program.body;
         let items = crate::loader::top_level(body);
@@ -12304,6 +12317,11 @@ impl<'a> Infer<'a> {
                 self.err(f.span, "function needs a name");
                 continue;
             };
+            if let Some(sym) = self.binding_sym(id)
+                && (self.a.es5_ctor_syms.contains_key(&sym) || self.a.null_proto_ctors.contains(&sym))
+            {
+                continue;
+            }
             self.defer_to(id.name.as_str());
             let local = id.name.as_str().to_string();
             // An overload signature: recorded as one of the call shapes the
@@ -14980,6 +14998,46 @@ pub(super) fn collect_js_this_writes(class: &Class<'_>) -> Vec<(String, bool)> {
         }
         let Some(body) = &m.value.body else { continue };
         finder.in_ctor = m.kind == MethodDefinitionKind::Constructor;
+        finder.visit_function_body(body);
+    }
+    finder.found
+}
+
+/// Discover `this.<field> = ...` assignments across an arbitrary list of
+/// `(body, is_ctor)` function bodies (used by ES5 prototype classes).
+pub(super) fn discover_js_fields_in_bodies<'a>(
+    bodies: impl IntoIterator<Item = (&'a FunctionBody<'a>, bool)>,
+) -> Vec<(String, bool)> {
+    use oxc_ast_visit::Visit;
+    struct Finder {
+        in_ctor: bool,
+        found: Vec<(String, bool)>,
+    }
+    impl<'a> Visit<'a> for Finder {
+        fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
+            if matches!(
+                expr.operator,
+                AssignmentOperator::Assign
+                    | AssignmentOperator::LogicalNullish
+                    | AssignmentOperator::LogicalOr
+            ) && let AssignmentTarget::StaticMemberExpression(sm) = &expr.left
+                && matches!(sm.object.without_parentheses(), Expression::ThisExpression(_))
+            {
+                let name = sm.property.name.as_str();
+                if let Some(slot) = self.found.iter_mut().find(|(n, _)| n == name) {
+                    slot.1 |= self.in_ctor;
+                } else {
+                    self.found.push((name.to_string(), self.in_ctor));
+                }
+            }
+            oxc_ast_visit::walk::walk_assignment_expression(self, expr);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_class(&mut self, _: &Class<'a>) {}
+    }
+    let mut finder = Finder { in_ctor: false, found: Vec::new() };
+    for (body, is_ctor) in bodies {
+        finder.in_ctor = is_ctor;
         finder.visit_function_body(body);
     }
     finder.found

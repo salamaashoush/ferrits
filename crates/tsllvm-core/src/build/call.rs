@@ -1943,8 +1943,14 @@ impl<'a> Builder<'a> {
         // through a local or a value, hands over `undefined`, which is what
         // JavaScript gives a method called off its object; a call through
         // a member replaces it with the object.
-        if f.this_param.is_some() {
-            args.insert(0, Operand::Const(Const::Undef));
+        if let Some(this) = &f.this_param {
+            let undef = if **this == Ty::Any {
+                let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, this, Repr::F64);
+                self.materialise(rv, (**this).clone(), Repr::F64)
+            } else {
+                Operand::Const(Const::Undef)
+            };
+            args.insert(0, undef);
         }
         Ok((args, packed.count))
     }
@@ -1959,12 +1965,16 @@ impl<'a> Builder<'a> {
         recv: Operand,
         recv_ty: &Ty,
     ) {
-        if f.this_param.is_none() {
+        let Some(this) = &f.this_param else {
+            return;
+        };
+        if **this == Ty::Any {
+            let (rv, _, _) = self.convert(RValue::Use(recv), recv_ty.clone(), Repr::F64, this, Repr::F64);
+            args[0] = self.materialise(rv, (**this).clone(), Repr::F64);
             return;
         }
         // The object as it is: the body reads it through its own view by
         // the layout number in its header, whichever layout that is.
-        let _ = recv_ty;
         args[0] = recv;
     }
 
@@ -3019,6 +3029,11 @@ impl<'a> Builder<'a> {
             let env = self.body.new_local(Ty::Undef, Repr::F64, None);
             self.body.params.push(env);
             let mut values = Vec::new();
+            if let Some(this_ty) = &signature.this_param {
+                let this_local = self.body.new_local((**this_ty).clone(), Repr::F64, Some("this".into()));
+                self.body.params.push(this_local);
+                values.push((Operand::Copy(Place::Local(this_local)), (**this_ty).clone(), Repr::F64));
+            }
             for (i, ty) in signature.params.iter().enumerate() {
                 // A parameter the caller may leave off arrives as the absence
                 // a call pads with.
@@ -3068,7 +3083,16 @@ impl<'a> Builder<'a> {
             // as the type that signature gives it.
             Some(lower) => {
                 let mut taken = Vec::with_capacity(values.len());
-                for ((value, ty, repr), want) in values.iter().zip(&signature.params) {
+                let param_values = if let Some(this_want) = &signature.this_param {
+                    if let Some((value, ty, repr)) = values.first() {
+                        let (rv, ty, repr) = self.convert(RValue::Use(value.clone()), ty.clone(), *repr, this_want, Repr::F64);
+                        taken.push((self.materialise(rv, ty.clone(), repr), ty, repr));
+                    }
+                    &values[1..]
+                } else {
+                    values
+                };
+                for ((value, ty, repr), want) in param_values.iter().zip(&signature.params) {
                     let (rv, ty, repr) = self.convert(RValue::Use(value.clone()), ty.clone(), *repr, want, Repr::F64);
                     taken.push((self.materialise(rv, ty.clone(), repr), ty, repr));
                 }
@@ -3095,14 +3119,19 @@ impl<'a> Builder<'a> {
         let span = self.span;
         let this = match receiver {
             Some(_) => None,
-            None => target.this_param.as_ref().map(|_| Ty::Undef),
+            None => target.this_param.as_deref().cloned(),
         };
-        let (_, _, taken, count) =
-            self.start_adapter_body_with(symbol, target, receiver.unwrap_or(Ty::Undef), None, this);
+        let (_, this_local, taken, count) =
+            self.start_adapter_body_with(symbol, target, receiver.unwrap_or(Ty::Undef), None, this.clone());
         let input = super::lambda::AdapterInput { sig: target, taken: &taken, count };
         let given = self.adapter_arguments(&input, target, &[]);
-        let values: Vec<(Operand, Ty, Repr)> =
-            given.into_iter().zip(&target.params).map(|(value, ty)| (value, ty.clone(), Repr::F64)).collect();
+        let mut values: Vec<(Operand, Ty, Repr)> = Vec::new();
+        if member.surface.ends_with(".prototype")
+            && let Some(tl) = this_local
+        {
+            values.push((Operand::Copy(Place::Local(tl)), this.unwrap_or(Ty::Any), Repr::F64));
+        }
+        values.extend(given.into_iter().zip(&target.params).map(|(value, ty)| (value, ty.clone(), Repr::F64)));
         let (rv, ty, repr) = self.api_call_held(member, &values, ret, span)?;
         Ok(self.finish_adapter_body(rv, ty, repr, &target.ret))
     }
@@ -3985,9 +4014,15 @@ impl<'a> Builder<'a> {
             // A global that is a class is a value, as the checker reads it.
             None if self.a.class_scope.get(self.file as usize)
                 .is_some_and(|scope| scope.contains_key(id.name.as_str())) => None,
-            None => crate::api::libs::global_name(id.name.as_str())
-                .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(&id.name)))
-                .or_else(|| crate::api::normalise(id.name.as_str()).map(Dep::Builtin)),
+            None => if self.a.cjs_units.contains(&self.file)
+                && matches!(id.name.as_str(), "module" | "exports")
+            {
+                None
+            } else {
+                crate::api::libs::global_name(id.name.as_str())
+                    .and_then(|_| self.graph.unit(self.file).dep(&crate::api::global_library_key(&id.name)))
+                    .or_else(|| crate::api::normalise(id.name.as_str()).map(Dep::Builtin))
+            },
         }
     }
 
@@ -4056,6 +4091,18 @@ impl<'a> Builder<'a> {
 
     pub(in crate::build) fn global_name(&self, e: &'a Expression<'a>) -> Option<String> {
         self.a.global_name(e, |id| self.sym_of_ref(id))
+    }
+
+    pub(in crate::build) fn prototype_surface_of(&self, e: &'a Expression<'a>) -> Option<&'static str> {
+        let Expression::StaticMemberExpression(m) = e.without_parentheses() else { return None };
+        if m.property.name != "prototype" {
+            return None;
+        }
+        let Expression::Identifier(id) = m.object.without_parentheses() else { return None };
+        if self.sym_of_ref(id).is_some() {
+            return None;
+        }
+        crate::api::surface_name(&format!("{}.prototype", id.name))
     }
 
     pub(in crate::build) fn namespace_of(&self, e: &'a Expression<'a>) -> Option<&'static str> {

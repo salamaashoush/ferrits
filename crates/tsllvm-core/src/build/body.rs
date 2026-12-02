@@ -1011,7 +1011,99 @@ impl<'a> Builder<'a> {
             let built = self.one_class(class, &cname);
             out.extend(self.kept(built).unwrap_or_default());
         }
+        let es5_owned: Vec<String> = self
+            .a
+            .es5_classes
+            .iter()
+            .filter(|(_, e)| e.file == self.file)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for cname in es5_owned {
+            let built = self.one_es5_class(&cname);
+            out.extend(self.kept(built).unwrap_or_default());
+        }
         Ok(out)
+    }
+
+    fn one_es5_class(&mut self, cname: &str) -> R<Vec<Body>> {
+        let Some(es5) = self.a.es5_classes.get(cname).cloned() else { return Ok(Vec::new()) };
+        let Some(info) = self.a.classes.get(cname).cloned() else { return Ok(Vec::new()) };
+        let unit = self.graph.unit(es5.file);
+        let nodes = unit.semantic.nodes();
+        let mut out = Vec::new();
+
+        for (mname, fn_node) in &es5.methods {
+            let Some(local) = unit.local_node_id(*fn_node) else { continue };
+            let oxc_ast::AstKind::Function(f) = nodes.kind(local) else { continue };
+            let Some(fbody) = &f.body else { continue };
+            let Some(sig) = info.methods.get(mname).cloned() else { continue };
+            if sig.ll_name != format!("@ts.{cname}.{mname}") {
+                continue;
+            }
+            let built = self.build_method(cname, &sig, &f.params, fbody, f.span);
+            out.extend(self.kept(built));
+        }
+
+        if info.has_ctor
+            && let Some(local) = unit.local_node_id(es5.ctor_node)
+            && let oxc_ast::AstKind::Function(ctor_fn) = nodes.kind(local)
+            && let Some(fbody) = &ctor_fn.body
+        {
+            let built = self.build_es5_ctor(cname, ctor_fn, fbody);
+            out.extend(self.kept(built));
+        }
+
+        Ok(out)
+    }
+
+    fn build_es5_ctor(
+        &mut self,
+        cname: &str,
+        ctor_fn: &'a Function<'a>,
+        fbody: &'a FunctionBody<'a>,
+    ) -> R<Body> {
+        let info = self.a.classes[cname].clone();
+        self.body = Body::new(format!("ts.{cname}.ctor"), (Ty::Void, Repr::Int));
+        self.body.self_class = Some(cname.to_string());
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+
+        let this = self.body.new_local(
+            Ty::Class(cname.to_string()),
+            Repr::F64,
+            Some("this".into()),
+        );
+        self.body.params.push(this);
+        self.this_local = Some(this);
+
+        let params = info.ctor.clone().unwrap_or_default();
+        for (i, p) in ctor_fn.params.items.iter().enumerate() {
+            let ty = params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+            self.bind_param(&p.pattern, p.initializer.as_deref(), ty, repr);
+        }
+        if let Some(rest) = &ctor_fn.params.rest {
+            let i = ctor_fn.params.items.len();
+            let ty = params.get(i).cloned().unwrap_or(Ty::Void);
+            let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+            let l = self.bind_param(&rest.rest.argument, None, ty, repr);
+            self.own_rest(&rest.rest.argument, l);
+        }
+        self.reserve_argc(info.ctor_takes_argc());
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+        self.create_param_cells();
+        self.flush_param_cells();
+        self.unpack_params()?;
+        self.parameter_defaults(&ctor_fn.params, &params, &info.ctor_repr)?;
+        self.scoped(&fbody.statements)?;
+        self.terminate(Term::Return(None));
+        self.this_local = None;
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
 
     /// One body per instantiation of a generic class.

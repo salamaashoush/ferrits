@@ -132,11 +132,21 @@ impl<'a> Builder<'a> {
                 // of an extension and emits nothing: the body is a function of
                 // its own, built once per receiver by `build_extensions`, and
                 // there is no prototype object here to store into.
-                if let Expression::AssignmentExpression(a) = &e.expression
-                    && let AssignmentTarget::StaticMemberExpression(m) = &a.left
-                    && self.is_ext_write(m)
-                {
-                    return Ok(());
+                if let Expression::AssignmentExpression(a) = &e.expression {
+                    if self.a.es5_skipped_writes.contains(&a.node_id()) {
+                        return Ok(());
+                    }
+                    if a.operator == AssignmentOperator::Assign
+                        && self.a.cjs_units.contains(&self.file)
+                        && crate::infer::proto::cjs_export_target(&a.left, |id| self.sym_of_ref(id).is_some())
+                    {
+                        return Ok(());
+                    }
+                    if let AssignmentTarget::StaticMemberExpression(m) = &a.left
+                        && self.is_ext_write(m)
+                    {
+                        return Ok(());
+                    }
                 }
                 // An assignment written as a statement answers with what it
                 // stored, and nobody reads it. Saying so here is what stops

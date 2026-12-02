@@ -19,8 +19,73 @@
 
 use std::sync::Arc;
 use super::*;
-use super::decl::{blank_class, method_receiver};
+use super::decl::{blank_class, discover_js_fields_in_bodies, field_name, method_receiver};
 use oxc_ast::AstKind;
+
+/// Whether `left` is a CommonJS export write (`module.exports = ...`,
+/// `module.exports.<prop> = ...`, or `exports.<prop> = ...`) where `module` /
+/// `exports` is not lexically shadowed.
+pub fn cjs_export_target(
+    left: &AssignmentTarget<'_>,
+    is_bound: impl Fn(&IdentifierReference<'_>) -> bool,
+) -> bool {
+    let AssignmentTarget::StaticMemberExpression(m) = left else { return false };
+    match m.object.without_parentheses() {
+        Expression::Identifier(id) => {
+            if is_bound(id) {
+                return false;
+            }
+            (id.name == "module" && m.property.name == "exports") || id.name == "exports"
+        }
+        Expression::StaticMemberExpression(inner) => {
+            matches!(inner.object.without_parentheses(), Expression::Identifier(id) if id.name == "module" && !is_bound(id))
+                && inner.property.name == "exports"
+        }
+        _ => false,
+    }
+}
+
+/// Walk module-level statements including `if (...) { ... }` blocks for
+/// top-level assignments (the UMD/CJS guard pattern).
+fn walk_top_stmts<'a>(stmts: &'a [Statement<'a>], f: &mut impl FnMut(&'a Statement<'a>)) {
+    for stmt in stmts {
+        f(stmt);
+        match stmt {
+            Statement::BlockStatement(b) => walk_top_stmts(&b.body, f),
+            Statement::IfStatement(i) => {
+                walk_top_stmt(&i.consequent, f);
+                if let Some(alt) = &i.alternate {
+                    walk_top_stmt(alt, f);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn walk_top_stmt<'a>(stmt: &'a Statement<'a>, f: &mut impl FnMut(&'a Statement<'a>)) {
+    f(stmt);
+    match stmt {
+        Statement::BlockStatement(b) => walk_top_stmts(&b.body, f),
+        Statement::IfStatement(i) => {
+            walk_top_stmt(&i.consequent, f);
+            if let Some(alt) = &i.alternate {
+                walk_top_stmt(alt, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_object_create_null(expr: &Expression<'_>) -> bool {
+    let Expression::CallExpression(c) = expr.without_parentheses() else { return false };
+    let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { return false };
+    let Expression::Identifier(o) = m.object.without_parentheses() else { return false };
+    o.name == "Object"
+        && m.property.name == "create"
+        && c.arguments.len() == 1
+        && matches!(c.arguments[0].as_expression().map(Expression::without_parentheses), Some(Expression::NullLiteral(_)))
+}
 
 /// `Object.create(p)` with the global `Object` and an identifier argument.
 fn create_argument<'a>(c: &'a CallExpression<'a>) -> Option<&'a IdentifierReference<'a>> {
@@ -442,6 +507,499 @@ impl<'a> Infer<'a> {
             }
         }
         (made.1, once)
+    }
+
+    /// Detect whether `self.file` is a CommonJS module (no ESM import/export
+    /// statements, and either `.cjs` or writes `module.exports` / `exports.<name>`).
+    pub(super) fn detect_cjs_unit(&mut self, body: &'a [Statement<'a>]) {
+        let unit = self.graph.unit(self.file);
+        if unit.declaration || unit.json {
+            return;
+        }
+        let has_esm = body.iter().any(|s| {
+            matches!(
+                s,
+                Statement::ImportDeclaration(_)
+                    | Statement::ExportNamedDeclaration(_)
+                    | Statement::ExportDefaultDeclaration(_)
+                    | Statement::ExportAllDeclaration(_)
+                    | Statement::ExportFromDeclaration(_)
+                    | Statement::ExportDeclaration(_)
+            )
+        });
+        if has_esm {
+            return;
+        }
+        if unit.program.source_type.is_commonjs() {
+            self.a.cjs_units.insert(self.file);
+            return;
+        }
+        let mut found = false;
+        walk_top_stmts(body, &mut |stmt| {
+            if found {
+                return;
+            }
+            if let Statement::ExpressionStatement(es) = stmt
+                && let Expression::AssignmentExpression(a) = es.expression.without_parentheses()
+                && a.operator == AssignmentOperator::Assign
+                && cjs_export_target(&a.left, |id| self.sym_of(id).is_some())
+            {
+                found = true;
+            }
+        });
+        if found {
+            self.a.cjs_units.insert(self.file);
+        }
+    }
+
+    /// Collect exports from CommonJS `module.exports = ...` and `exports.<name> = ...`
+    /// assignments in `self.file`.
+    pub(super) fn collect_cjs_exports(&mut self, body: &'a [Statement<'a>]) {
+        let mut assigns: Vec<&'a AssignmentExpression<'a>> = Vec::new();
+        walk_top_stmts(body, &mut |stmt| {
+            if let Statement::ExpressionStatement(es) = stmt
+                && let Expression::AssignmentExpression(a) = es.expression.without_parentheses()
+                && a.operator == AssignmentOperator::Assign
+                && cjs_export_target(&a.left, |id| self.sym_of(id).is_some())
+            {
+                assigns.push(a);
+            }
+        });
+        for a in assigns {
+            let AssignmentTarget::StaticMemberExpression(m) = &a.left else { continue };
+            let is_module_exports = matches!(m.object.without_parentheses(), Expression::Identifier(id) if id.name == "module" && self.sym_of(id).is_none())
+                && m.property.name == "exports";
+            if is_module_exports {
+                match a.right.without_parentheses() {
+                    Expression::Identifier(id) => {
+                        let name = id.name.as_str();
+                        let e = self.local_export(name);
+                        if !e.is_empty() {
+                            let class_name = e.class.clone();
+                            self.record_export("default", e.clone(), a.span, None);
+                            if let Some(cname) = class_name
+                                && let Some(es5) = self.a.es5_classes.get(&cname).cloned()
+                            {
+                                for alias in &es5.self_aliases {
+                                    self.record_export(alias, e.clone(), a.span, None);
+                                }
+                            }
+                        }
+                    }
+                    Expression::ObjectExpression(obj) => {
+                        for prop in &obj.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
+                            let Some(exported) = p.key.static_name() else { continue };
+                            if let Expression::Identifier(id) = p.value.without_parentheses() {
+                                let e = self.local_export(id.name.as_str());
+                                if !e.is_empty() {
+                                    self.record_export(exported.as_ref(), e, p.span, None);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                // `exports.<prop> = <Ident>` or `module.exports.<prop> = <Ident>`
+                let prop = m.property.name.as_str();
+                if let Expression::Identifier(id) = a.right.without_parentheses() {
+                    let e = self.local_export(id.name.as_str());
+                    if !e.is_empty() {
+                        self.record_export(prop, e, a.span, None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Discover ES5 prototype classes (`function F(...) {}` + `F.prototype.m = fn`,
+    /// `new F(...)` with `this.<field> = ...`, or paired `.d.ts` `declare class F`)
+    /// and null-prototype dictionary constructors (`function Events() {}` +
+    /// `Events.prototype = Object.create(null)`).
+    pub(super) fn declare_es5_classes(&mut self, body: &'a [Statement<'a>]) {
+        if !self.graph.unit(self.file).program.source_type.is_javascript() {
+            return;
+        }
+        let file = self.file as usize;
+        struct Cand<'a> {
+            local: String,
+            sym: SymbolId,
+            func: &'a Function<'a>,
+            null_proto_assign: Option<NodeId>,
+            proto_obj_assign: bool,
+            methods: Vec<(String, NodeId, NodeId)>,
+            aliases: Vec<(String, String, NodeId)>,
+            self_aliases: Vec<(String, NodeId)>,
+            statics: Vec<(String, NodeId)>,
+            new_called: bool,
+        }
+        let mut cands: Vec<Cand<'a>> = Vec::new();
+        let mut by_sym: HashMap<SymbolId, usize> = HashMap::default();
+        for f in crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()) {
+            if f.r#async || f.generator || f.body.is_none() {
+                continue;
+            }
+            let Some(id) = &f.id else { continue };
+            let local = id.name.as_str().to_string();
+            if self.a.class_scope[file].contains_key(&local) {
+                continue;
+            }
+            let Some(sym) = self.binding_sym(id) else { continue };
+            let idx = cands.len();
+            by_sym.insert(sym, idx);
+            cands.push(Cand {
+                local,
+                sym,
+                func: f,
+                null_proto_assign: None,
+                proto_obj_assign: false,
+                methods: Vec::new(),
+                aliases: Vec::new(),
+                self_aliases: Vec::new(),
+                statics: Vec::new(),
+                new_called: false,
+            });
+        }
+        if cands.is_empty() {
+            return;
+        }
+        // Scan all `new F(...)` calls in the file.
+        for node in self.sem().nodes().iter() {
+            if let AstKind::NewExpression(n) = node.kind()
+                && let Expression::Identifier(id) = n.callee.without_parentheses()
+                && let Some(sym) = self.sym_of(id)
+                && let Some(&idx) = by_sym.get(&sym)
+            {
+                cands[idx].new_called = true;
+            }
+        }
+        // Scan top-level statements (including guarded `if (...) { ... }`) for
+        // `F.prototype = ...`, `F.prototype.m = ...`, and `F.prop = ...`.
+        let mut assigns: Vec<&'a AssignmentExpression<'a>> = Vec::new();
+        walk_top_stmts(body, &mut |stmt| {
+            if let Statement::ExpressionStatement(es) = stmt
+                && let Expression::AssignmentExpression(a) = es.expression.without_parentheses()
+                && a.operator == AssignmentOperator::Assign
+            {
+                assigns.push(a);
+            }
+        });
+        for a in assigns {
+            let AssignmentTarget::StaticMemberExpression(m) = &a.left else { continue };
+            // Case 1: `F.prototype = ...` or `F.<static> = ...`
+            if let Expression::Identifier(id) = m.object.without_parentheses()
+                && let Some(sym) = self.sym_of(id)
+                && let Some(&idx) = by_sym.get(&sym)
+            {
+                let prop = m.property.name.as_str();
+                if prop == "prototype" {
+                    if is_object_create_null(&a.right) {
+                        cands[idx].null_proto_assign = Some(a.node_id());
+                    } else if matches!(a.right.without_parentheses(), Expression::Identifier(_)) {
+                        cands[idx].proto_obj_assign = true;
+                    }
+                } else if let Expression::Identifier(rhs_id) = a.right.without_parentheses()
+                    && self.sym_of(rhs_id) == Some(sym)
+                {
+                    cands[idx].self_aliases.push((prop.to_string(), a.node_id()));
+                } else if !cands[idx].statics.iter().any(|(n, _)| n == prop) {
+                    cands[idx].statics.push((prop.to_string(), a.right.node_id()));
+                }
+                continue;
+            }
+            // Case 2: `F.prototype.<prop> = ...`
+            if let Expression::StaticMemberExpression(inner) = m.object.without_parentheses()
+                && inner.property.name == "prototype"
+                && let Expression::Identifier(id) = inner.object.without_parentheses()
+                && let Some(sym) = self.sym_of(id)
+                && let Some(&idx) = by_sym.get(&sym)
+            {
+                let mname = m.property.name.as_str().to_string();
+                match a.right.without_parentheses() {
+                    Expression::FunctionExpression(fe)
+                        if !fe.r#async && !fe.generator && fe.body.is_some() =>
+                    {
+                        cands[idx].methods.push((mname, fe.node_id(), a.node_id()));
+                    }
+                    Expression::StaticMemberExpression(rm) => {
+                        if let Expression::StaticMemberExpression(rinner) = rm.object.without_parentheses()
+                            && rinner.property.name == "prototype"
+                            && let Expression::Identifier(rid) = rinner.object.without_parentheses()
+                            && self.sym_of(rid) == Some(sym)
+                        {
+                            cands[idx].aliases.push((
+                                mname,
+                                rm.property.name.as_str().to_string(),
+                                a.node_id(),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for c in cands {
+            if c.proto_obj_assign {
+                continue;
+            }
+            let empty_body = c.func.body.as_ref().is_some_and(|b| b.statements.is_empty());
+            if let Some(assign_node) = c.null_proto_assign
+                && empty_body
+                && c.methods.is_empty()
+                && c.aliases.is_empty()
+            {
+                self.a.null_proto_ctors.insert(c.sym);
+                self.a.es5_skipped_writes.insert(assign_node);
+                continue;
+            }
+            let has_this_fields = c
+                .func
+                .body
+                .as_ref()
+                .is_some_and(|b| !discover_js_fields_in_bodies([(&**b, true)]).is_empty());
+            let declared_pair = self.class_typed_by(&c.local).and_then(|(d, dc)| {
+                dc.id.as_ref().map(|id| (d, id.name.as_str().to_string()))
+            });
+            let is_es5 = !c.methods.is_empty()
+                || !c.aliases.is_empty()
+                || (c.new_called && has_this_fields)
+                || declared_pair.is_some();
+            if !is_es5 {
+                continue;
+            }
+            let preferred = declared_pair
+                .as_ref()
+                .map(|(_, dn)| dn.as_str())
+                .unwrap_or(c.local.as_str());
+            if crate::api::has_surface(&format!("{preferred}.prototype")) {
+                self.taken.insert(preferred.to_string());
+            }
+            let name = self.unique(preferred);
+            self.a.class_scope[file].insert(c.local.clone(), name.clone());
+            if let Some((d, dn)) = declared_pair {
+                self.a.class_scope[d as usize].insert(dn, name.clone());
+            }
+            self.a.class_order.push(name.clone());
+            self.forget_members(&name);
+            self.a.classes.insert(name.clone(), blank_class(name.clone()));
+            self.a.es5_ctor_syms.insert(c.sym, name.clone());
+            for &(_, _, assign_node) in &c.methods {
+                self.a.es5_skipped_writes.insert(assign_node);
+            }
+            for &(_, _, assign_node) in &c.aliases {
+                self.a.es5_skipped_writes.insert(assign_node);
+            }
+            for &(_, assign_node) in &c.self_aliases {
+                self.a.es5_skipped_writes.insert(assign_node);
+            }
+            if let Some(assign_node) = c.null_proto_assign {
+                self.a.es5_skipped_writes.insert(assign_node);
+            }
+            self.a.es5_classes.insert(
+                name,
+                Es5Class {
+                    file: self.file,
+                    local: c.local,
+                    ctor_sym: c.sym,
+                    ctor_node: c.func.node_id(),
+                    methods: c.methods.into_iter().map(|(m, fn_n, _)| (m, fn_n)).collect(),
+                    aliases: c.aliases.into_iter().map(|(a, t, _)| (a, t)).collect(),
+                    self_aliases: c.self_aliases.into_iter().map(|(p, _)| p).collect(),
+                    statics: c.statics,
+                },
+            );
+        }
+    }
+
+    /// Populate fields, constructor signature, prototype methods, aliases, and
+    /// statics for every ES5 prototype class owned by `self.file`.
+    pub(super) fn define_es5_classes(&mut self, _body: &'a [Statement<'a>]) {
+        let owned: Vec<(String, Es5Class)> = self
+            .a
+            .es5_classes
+            .iter()
+            .filter(|(_, info)| info.file == self.file)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if owned.is_empty() {
+            return;
+        }
+        for (cname, es5) in owned {
+            let unit = self.graph.unit(self.file);
+            let Some(ctor_local) = unit.local_node_id(es5.ctor_node) else { continue };
+            let AstKind::Function(ctor_fn) = unit.semantic.nodes().kind(ctor_local) else { continue };
+            let Some(ctor_body) = &ctor_fn.body else { continue };
+
+            let declared = self.class_typed_by(&es5.local);
+            let mut fields: Vec<Field> = Vec::new();
+            let mut statics: Vec<Field> = Vec::new();
+            let mut methods: HashMap<String, FnSig> = HashMap::default();
+
+            // Import any `.d.ts` property / static property declarations first.
+            if let Some((d, dc)) = declared {
+                let save = self.file;
+                self.file = d;
+                let own = dc.type_parameters.as_ref().map(|ps| self.own_type_params(ps));
+                let pushed = own.is_some();
+                if let Some(sc) = own {
+                    self.type_params.push(sc);
+                }
+                for el in &dc.body.body {
+                    let ClassElement::PropertyDefinition(dp) = el else { continue };
+                    let Some(pname) = field_name(&dp.key) else { continue };
+                    let mut ty = match &dp.type_annotation {
+                        Some(a) => self.resolve(&a.type_annotation),
+                        None => Ty::Error,
+                    };
+                    if dp.optional && !dp.definite && ty != Ty::Error {
+                        ty = ty.opt();
+                    }
+                    let target = if dp.r#static { &mut statics } else { &mut fields };
+                    if !target.iter().any(|f| f.name == pname) {
+                        target.push(Field { name: pname, ty, repr: Repr::F64, optional: dp.optional });
+                    }
+                }
+                if pushed {
+                    self.type_params.pop();
+                }
+                self.file = save;
+            }
+
+            // Constructor signature.
+            let mut ctor_params: Vec<Ty> = Vec::new();
+            let mut missing_ctor: Vec<(usize, Span, bool)> = Vec::new();
+            for (i, p) in ctor_fn.params.items.iter().enumerate() {
+                if let Some(ann) = &p.type_annotation {
+                    ctor_params.push(self.resolve(&ann.type_annotation));
+                } else {
+                    ctor_params.push(Ty::Error);
+                    missing_ctor.push((i, p.span, false));
+                }
+            }
+            let ctor_rest = ctor_fn.params.rest.is_some();
+            if let Some(rest) = &ctor_fn.params.rest {
+                let i = ctor_params.len();
+                if let Some(ann) = &rest.type_annotation {
+                    ctor_params.push(self.resolve(&ann.type_annotation));
+                } else {
+                    ctor_params.push(Ty::Error);
+                    missing_ctor.push((i, rest.span, true));
+                }
+            }
+            if !missing_ctor.is_empty() {
+                self.defer_ctor_params(cname.clone(), missing_ctor);
+            }
+            let ctor_repr = vec![Repr::F64; ctor_params.len()];
+            let has_ctor = !ctor_body.statements.is_empty();
+
+            // Collect bodies for JS `this.<field>` discovery.
+            let mut bodies: Vec<(&'a FunctionBody<'a>, bool)> = vec![(ctor_body, true)];
+            let mut method_fns: Vec<(String, &'a Function<'a>)> = Vec::new();
+            let nodes = self.graph.unit(self.file).semantic.nodes();
+            for (mname, fn_node) in &es5.methods {
+                let Some(local) = self.graph.unit(self.file).local_node_id(*fn_node) else { continue };
+                let AstKind::Function(f) = nodes.kind(local) else { continue };
+                if let Some(mb) = &f.body {
+                    bodies.push((mb, false));
+                    method_fns.push((mname.clone(), f));
+                }
+            }
+            for (fname, in_ctor) in discover_js_fields_in_bodies(bodies) {
+                if !fields.iter().any(|f| f.name == fname) {
+                    fields.push(Field {
+                        name: fname,
+                        ty: Ty::Error,
+                        repr: Repr::F64,
+                        optional: !in_ctor,
+                    });
+                }
+            }
+            for (sname, _) in &es5.statics {
+                if !statics.iter().any(|f| f.name == *sname) {
+                    statics.push(Field {
+                        name: sname.clone(),
+                        ty: Ty::Error,
+                        repr: Repr::F64,
+                        optional: false,
+                    });
+                }
+            }
+
+            // Prototype methods.
+            for (mname, f) in method_fns {
+                let mut params: Vec<Ty> = Vec::new();
+                let mut missing: Vec<(usize, Span, bool)> = Vec::new();
+                for (i, p) in f.params.items.iter().enumerate() {
+                    if let Some(ann) = &p.type_annotation {
+                        params.push(self.resolve(&ann.type_annotation));
+                    } else {
+                        params.push(Ty::Error);
+                        missing.push((i, p.span, false));
+                    }
+                }
+                let mut rest = f.params.rest.is_some();
+                if let Some(rp) = &f.params.rest {
+                    let i = params.len();
+                    if let Some(ann) = &rp.type_annotation {
+                        params.push(self.resolve(&ann.type_annotation));
+                    } else {
+                        params.push(Ty::Error);
+                        missing.push((i, rp.span, true));
+                    }
+                }
+                let reads_arguments = GenericSyntax::Fn(f).reads_arguments();
+                rest = super::argument_tail(&mut params, rest, reads_arguments);
+                let ll_name = format!("@ts.{cname}.{mname}");
+                if !missing.is_empty() {
+                    self.defer_method_params(ll_name.clone(), missing);
+                }
+                let param_repr = vec![Repr::F64; params.len()];
+                let ret = f
+                    .return_type
+                    .as_ref()
+                    .map(|a| self.resolve(&a.type_annotation))
+                    .unwrap_or(Ty::Void);
+                methods.insert(
+                    mname,
+                    FnSig {
+                        params,
+                        min_args: 0,
+                        rest,
+                        ret,
+                        yields: Ty::Void,
+                        sent: Ty::Unknown,
+                        param_repr,
+                        ret_repr: Repr::F64,
+                        is_async: f.r#async,
+                        is_generator: f.generator,
+                        receiver: None,
+                        reads_arguments,
+                        ll_name,
+                        function_kind: crate::ty::FunctionKind::NonConstructor,
+                        predicate: None,
+                        properties: None,
+                    },
+                );
+            }
+            for (alias, target) in &es5.aliases {
+                if let Some(sig) = methods.get(target).cloned() {
+                    methods.insert(alias.clone(), sig);
+                }
+            }
+
+            if let Some(info) = self.a.classes.get_mut(&cname) {
+                info.fields = fields;
+                info.statics = statics;
+                info.methods = methods;
+                info.ctor = Some(ctor_params);
+                info.ctor_min = 0;
+                info.ctor_rest = ctor_rest;
+                info.ctor_repr = ctor_repr;
+                info.ctor_length = ctor_fn.params.items.len();
+                info.has_ctor = has_ctor;
+            }
+        }
     }
 }
 
