@@ -156,6 +156,14 @@ impl TypeRelation<'_> {
                     Ty::Shape(shape) | Ty::Iface(shape) => self.a.shapes[*shape as usize].fields.iter()
                         .all(|field| self.compatible(&field.ty, &Ty::Unknown)
                             && (field.name.starts_with("@@") || self.compatible(&field.ty, value))),
+                    Ty::Class(c) => self.a.classes.get(c).is_some_and(|ci| {
+                        ci.fields.iter().all(|field| {
+                            field.name.starts_with('#')
+                                || field.name.starts_with("@@")
+                                || (self.compatible(&field.ty, &Ty::Unknown)
+                                    && self.compatible(&field.ty, value))
+                        })
+                    }),
                     Ty::Dict(held) => self.compatible(held, value),
                     _ => false,
                 };

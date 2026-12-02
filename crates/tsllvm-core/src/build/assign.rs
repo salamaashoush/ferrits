@@ -1878,15 +1878,18 @@ impl<'a> Builder<'a> {
                         };
                         let held = self.into_temp(self.sum_get(&of, &member, o.clone()), member, Repr::F64);
                         let base = held.local().expect("`into_temp` answers a local");
-                        let len = self.into_temp(RValue::Len(held), Ty::Num, Repr::Int);
                         let nonneg = self.into_temp(
                             RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
                             Ty::Bool,
                             Repr::Int,
                         );
-                        let below = self.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
-                        let mut in_range =
-                            self.into_temp(RValue::Binary(BinOp::BitAnd, nonneg, below), Ty::Bool, Repr::Int);
+                        let mut in_range = if prim.is_some() {
+                            let len = self.into_temp(RValue::Len(held.clone()), Ty::Num, Repr::Int);
+                            let below = self.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
+                            self.into_temp(RValue::Binary(BinOp::BitAnd, nonneg, below), Ty::Bool, Repr::Int)
+                        } else {
+                            nonneg
+                        };
                         if let Some(w) = whole.clone() {
                             let ok = self.integral(w, Repr::F64);
                             in_range =
@@ -1898,6 +1901,7 @@ impl<'a> Builder<'a> {
                         let stored = match prim {
                             Some(p) => RValue::Use(self.to_elem(p, v.clone())),
                             None => {
+                                self.ensure_capacity(held, idx.clone());
                                 let et = arr_elem.expect("array arm");
                                 let er = self.elem_r(&et);
                                 self.convert(RValue::Use(v.clone()), vt.clone(), vr, &et, er).0

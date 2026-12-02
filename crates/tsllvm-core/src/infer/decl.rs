@@ -8349,6 +8349,7 @@ impl<'a> Infer<'a> {
         // The layouts that contributed a name, so a join that is one of them
         // can answer that one rather than a copy of it under a fresh index.
         let mut contributors: Vec<u32> = Vec::new();
+        let mut force_iface = false;
         // A class joined with object types it already has every member of,
         // `AnyOf & { readonly input: unknown }` where `AnyOf` declares
         // `input`: a predicate's narrowing, which adds no member and so no
@@ -8411,9 +8412,57 @@ impl<'a> Infer<'a> {
                     idx
                 }
                 Ty::Class(class) => {
-                    let joined = parts.iter().map(|part| self.a.show(part).to_string()).collect::<Vec<_>>().join(" & ");
-                    self.err(*t, format!("`&` joins object types; `{joined}` needs an intersection view that preserves class `{class}`"));
-                    return Ty::Error;
+                    // Intersecting a class with an extra structural contract
+                    // (`Batcher & { _updateMaxTextures(n: number): void }`) builds
+                    // a structural interface view combining the class's public
+                    // fields, getters, and methods with the extra members.
+                    if let Some(info) = self.a.classes.get(class).cloned()
+                        && (!info.fields.is_empty()
+                            || !info.methods.is_empty()
+                            || !info.getters.is_empty()
+                            || info.has_ctor)
+                    {
+                        let mut cfields: Vec<Field> = Vec::new();
+                        let mut cur = Some(class.clone());
+                        let mut depth = 0;
+                        while let Some(cname) = cur {
+                            if depth > 64 { break; }
+                            depth += 1;
+                            let Some(ci) = self.a.classes.get(&cname) else { break };
+                            for f in &ci.fields {
+                                if !f.name.starts_with('#') && !cfields.iter().any(|x| x.name == f.name) {
+                                    cfields.push(f.clone());
+                                }
+                            }
+                            for (gname, gsig) in &ci.getters {
+                                if !gname.starts_with('#') && !cfields.iter().any(|x| x.name == *gname) {
+                                    cfields.push(Field {
+                                        optional: false,
+                                        name: gname.clone(),
+                                        ty: gsig.ret.clone(),
+                                        repr: gsig.ret_repr,
+                                    });
+                                }
+                            }
+                            for (mname, msig) in &ci.methods {
+                                if !mname.starts_with('#') && !cfields.iter().any(|x| x.name == *mname) {
+                                    cfields.push(Field {
+                                        optional: false,
+                                        name: mname.clone(),
+                                        ty: Ty::Fn(Arc::new(msig.as_value())),
+                                        repr: Repr::F64,
+                                    });
+                                }
+                            }
+                            cur = ci.base.clone();
+                        }
+                        force_iface = true;
+                        self.intern_spelled(cfields)
+                    } else {
+                        let joined = parts.iter().map(|part| self.a.show(part).to_string()).collect::<Vec<_>>().join(" & ");
+                        self.err(*t, format!("`&` joins object types; `{joined}` needs an intersection view that preserves class `{class}`"));
+                        return Ty::Error;
+                    }
                 }
                 // What has no representation is refused where a value would
                 // need one, and an alias read only to check it holds none:
@@ -8563,7 +8612,8 @@ impl<'a> Infer<'a> {
         // Unless the brands differ, which is that same example: the join asks
         // for what `Brand<T>` asks for and `Defect` alone does not, so it is a
         // layout of its own, and one that begins the way `Defect` does.
-        if let [only] = contributors[..]
+        if !force_iface
+            && let [only] = contributors[..]
             && self.a.shapes[only as usize].fields.len() == fields.len()
             // By name rather than in order: the join reads each part in the
             // order it enumerates and the layout is in the order it lays out,
@@ -8581,6 +8631,9 @@ impl<'a> Infer<'a> {
             }
             let (fields, iface) = (own.fields.clone(), own.iface);
             return Ty::Shape(self.intern_ordered(fields, iface, brands));
+        }
+        if force_iface {
+            return Ty::Iface(self.intern_branded(fields, true, brands));
         }
         Ty::Shape(self.intern_branded(fields, false, brands))
     }

@@ -3306,9 +3306,20 @@ impl<'a> Infer<'a> {
                         self.err(o.span, format!("missing property `{}`", f.name));
                         ok = false;
                     }
+                    let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                    let is_iface = match i {
+                        Ty::Iface(si) => Some(*si),
+                        Ty::Shape(si)
+                            if self.a.shapes[*si as usize].iface
+                                || self.a.shapes[*si as usize].name.is_some() =>
+                        {
+                            Some(*si)
+                        }
+                        _ => None,
+                    };
                     for g in &fields {
                         if w.field(&g.name).is_none() {
-                            if self.asserted_literal != Some(o.node_id()) {
+                            if self.asserted_literal != Some(o.node_id()) && !(is_js && is_iface.is_some()) {
                                 // `tsc`'s own words, TS2353, the type named
                                 // as it prints one.
                                 let named = self.a.show(i);
@@ -3316,6 +3327,8 @@ impl<'a> Infer<'a> {
                                     "Object literal may only specify known properties, and '{}' does not exist in type '{named}'",
                                     g.name
                                 ));
+                            } else if let Some(si) = is_iface {
+                                self.viewed.borrow_mut().insert(si);
                             }
                             ok = false;
                         }
@@ -4534,6 +4547,25 @@ impl<'a> Infer<'a> {
                         return Ty::Error;
                     }
                 }
+                // In JS units, `as SubInterface` casts are erased; writing a
+                // subtype property on a structural interface view dispatches
+                // through `view_property_set`.
+                if let Some(si) = match obj.inner() {
+                    Ty::Iface(si) => Some(*si),
+                    Ty::Shape(si)
+                        if self.a.shapes[*si as usize].iface
+                            || self.a.shapes[*si as usize].name.is_some() =>
+                    {
+                        Some(*si)
+                    }
+                    _ => None,
+                } && self.graph.unit(self.file).program.source_type.is_javascript()
+                    && self.a.shapes[si as usize].field(prop).is_none()
+                {
+                    self.viewed.borrow_mut().insert(si);
+                    self.a.cast_reads.insert(m.node_id());
+                    return Ty::Any;
+                }
                 // A property the table declares a write half for. `url.hash =
                 // "x"` has no field to store into: it is a call, and what it
                 // takes is the setter's parameter rather than the getter's
@@ -4701,6 +4733,18 @@ impl<'a> Infer<'a> {
                         tuple @ Ty::Tuple(_) => tuple.clone(),
                         _ => other,
                     },
+                };
+                let obj = if self.graph.unit(self.file).program.source_type.is_javascript()
+                    && obj.is_opt()
+                    && match obj.inner() {
+                        Ty::Array(_) | Ty::TypedArray(_) | Ty::Tuple(_) => true,
+                        Ty::Sum(u) => crate::ty::typed_array_union_elem(&self.a.sums[*u as usize].members).is_some(),
+                        _ => false,
+                    }
+                {
+                    obj.inner().clone()
+                } else {
+                    obj
                 };
                 match obj {
                     Ty::Array(e) => Arc::unwrap_or_clone(e),
@@ -5755,6 +5799,27 @@ impl<'a> Infer<'a> {
             self.compatible(obj.inner(), &Ty::Unknown);
             self.a.indexed_reads.insert(m.node_id());
             return (**value).clone().opt();
+        }
+        // In JS units, `as SubInterface` casts are erased; reading a subtype
+        // property on a structural interface view (`Instruction`, `BindResource`)
+        // dispatches dynamically through `view_property_get`.
+        if let Some(si) = match obj.inner() {
+            Ty::Iface(si) => Some(*si),
+            Ty::Shape(si)
+                if self.a.shapes[*si as usize].iface
+                    || self.a.shapes[*si as usize].name.is_some() =>
+            {
+                Some(*si)
+            }
+            _ => None,
+        } && self.graph.unit(self.file).program.source_type.is_javascript()
+            && self.a.shapes[si as usize].field(&prop).is_none()
+            && crate::api::property_on(obj.inner(), &prop).is_none()
+            && crate::api::method(obj.inner(), &prop).is_none()
+        {
+            self.viewed.borrow_mut().insert(si);
+            self.a.cast_reads.insert(m.node_id());
+            return Ty::Any;
         }
         // What the member is where the chain reaches it, on the value that
         // is there; the chain's own `undefined` is added once, at its root.
