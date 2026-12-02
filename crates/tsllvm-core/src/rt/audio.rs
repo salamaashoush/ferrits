@@ -90,6 +90,13 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `audio_device.c`: the hardware, which only a realtime context asks for.
     rt("ts_audio_device_probe", "i32", &["ptr"], Flag::NONE),
     rt("ts_audio_device_open", "i32", &["ptr", "double"], Flag::NONE),
+    rt("ts_audio_device_list", "ptr", &[], Flag::NONE),
+    rt("ts_audio_device_capture_open", "ptr", &["double", "double", "double"], Flag::NONE),
+    rt("ts_audio_device_capture_read", "double", &["ptr", "ptr"], Flag::NONE),
+    rt("ts_audio_device_capture_close", "void", &["ptr"], Flag::NONE),
+    rt("ts_audio_device_camera_open", "ptr", &["double", "double", "double", "double"], Flag::NONE),
+    rt("ts_audio_device_camera_read", "double", &["ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_audio_device_camera_close", "void", &["ptr"], Flag::NONE),
     // `audio.c`: contexts, nodes and the graph.
     rt("ts_audio_dispatcher", "void", &["ptr"], Flag::LOOP),
     rt("ts_audio_next", "i32", &["ptr"], Flag::LOOP),

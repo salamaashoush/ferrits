@@ -11,6 +11,7 @@
 
 import * as raw from "tsllvm:audio/raw";
 import { fileURLToPath } from "node:url";
+import { MediaStream, MediaStreamTrack, type AudioTrackSink } from "tsllvm:media/stream";
 
 export type AudioContextState = "suspended" | "running" | "closed" | "interrupted";
 export type AudioContextLatencyCategory = "balanced" | "interactive" | "playback";
@@ -1405,6 +1406,10 @@ interface Decode {
   failure: ((error: DOMException) => void) | null;
 }
 
+interface ScriptHandler {
+  _process(buffer: number): void;
+}
+
 export class BaseAudioContext extends EventTarget {
   readonly _handle: AudioValue;
   readonly _id: number;
@@ -1415,7 +1420,7 @@ export class BaseAudioContext extends EventTarget {
   _nextRequest = 1;
   _resolvers = new Map<number, (ok: boolean) => void>();
   _decodes = new Map<number, Decode>();
-  _scripts = new Map<number, ScriptProcessorNode>();
+  _scripts = new Map<number, ScriptHandler>();
   // Each `AudioWorkletNode` whose processor is still running, which is
   // Chrome's pending activity: held here until it finishes, so a node the
   // program dropped still hears its `processorerror`.
@@ -2045,6 +2050,181 @@ export class AudioContext extends BaseAudioContext {
       return Promise.reject(domException("InvalidStateError", "Cannot close a closed AudioContext."));
     }
     return this._request(STATE_CLOSED).then(() => undefined);
+  }
+
+  createMediaElementSource(mediaElement: HTMLMediaElement): MediaElementAudioSourceNode {
+    return new MediaElementAudioSourceNode(this, { mediaElement });
+  }
+
+  createMediaStreamSource(mediaStream: MediaStream): MediaStreamAudioSourceNode {
+    return new MediaStreamAudioSourceNode(this, { mediaStream });
+  }
+
+  createMediaStreamTrackSource(mediaStreamTrack: MediaStreamTrack): MediaStreamTrackAudioSourceNode {
+    return new MediaStreamTrackAudioSourceNode(this, { mediaStreamTrack });
+  }
+
+  createMediaStreamDestination(): MediaStreamAudioDestinationNode {
+    return new MediaStreamAudioDestinationNode(this);
+  }
+}
+
+export interface HTMLMediaElement {
+  src?: string;
+  srcObject?: MediaStream | null;
+  _audioStream?: MediaStream | null;
+}
+
+export interface MediaElementAudioSourceOptions {
+  mediaElement: HTMLMediaElement;
+}
+
+export interface MediaStreamAudioSourceOptions {
+  mediaStream: MediaStream;
+}
+
+export interface MediaStreamTrackAudioSourceOptions {
+  mediaStreamTrack: MediaStreamTrack;
+}
+
+class TrackPullNode extends AudioNode {
+  private readonly _size = 256;
+  private readonly _channels: number;
+  private readonly _output: AudioBuffer;
+  private _queue: Float32Array[][] = [];
+  private _queueOffset = 0;
+  private _track: MediaStreamTrack | null = null;
+  private _sink: AudioTrackSink | null = null;
+
+  constructor(context: AudioContext, track: MediaStreamTrack | null, channels: number) {
+    const ch = Math.max(1, Math.min(32, channels));
+    super(context, raw.nodeNew(context._handle, NODE_SCRIPT, 256, 0, ch));
+    this._channels = ch;
+    this._output = new AudioBuffer({ numberOfChannels: ch, length: 256, sampleRate: context.sampleRate });
+    context._scripts.set(raw.nodeId(this._handle), this);
+    if (track !== null) this._attachTrack(track);
+  }
+
+  protected _attachTrack(track: MediaStreamTrack): void {
+    this._track = track;
+    const sink: AudioTrackSink = (planes) => {
+      if (planes.length === 0 || planes[0]!.length === 0) return;
+      // Keep latency bounded to ~200ms if reader falls behind.
+      if (this._queue.length > 64) {
+        this._queue.shift();
+        this._queueOffset = 0;
+      }
+      this._queue.push(planes);
+    };
+    this._sink = sink;
+    track._addAudioSink(sink);
+  }
+
+  _process(buffer: number): void {
+    raw.scriptBegin(this._handle, buffer, null);
+    const size = this._size;
+    const ch = this._channels;
+    for (let c = 0; c < ch; c++) this._output.getChannelData(c).fill(0);
+    let written = 0;
+    while (written < size && this._queue.length > 0) {
+      const head = this._queue[0]!;
+      const headLen = head[0]!.length;
+      const avail = headLen - this._queueOffset;
+      const take = Math.min(size - written, avail);
+      for (let c = 0; c < ch; c++) {
+        const srcPlane = head[Math.min(c, head.length - 1)]!;
+        const dstPlane = this._output.getChannelData(c);
+        for (let i = 0; i < take; i++) {
+          dstPlane[written + i] = srcPlane[this._queueOffset + i] ?? 0;
+        }
+      }
+      written += take;
+      this._queueOffset += take;
+      if (this._queueOffset >= headLen) {
+        this._queue.shift();
+        this._queueOffset = 0;
+      }
+    }
+    raw.scriptEnd(this._handle, buffer, this._output._data);
+  }
+}
+
+export class MediaStreamTrackAudioSourceNode extends TrackPullNode {
+  constructor(context: AudioContext, options: MediaStreamTrackAudioSourceOptions) {
+    if (options.mediaStreamTrack.kind !== "audio") {
+      throw domException("InvalidStateError", "MediaStreamTrackAudioSourceNode requires an audio MediaStreamTrack.");
+    }
+    const ch = options.mediaStreamTrack.getSettings().channelCount ?? 2;
+    super(context, options.mediaStreamTrack, ch);
+  }
+}
+
+export class MediaStreamAudioSourceNode extends TrackPullNode {
+  readonly mediaStream: MediaStream;
+
+  constructor(context: AudioContext, options: MediaStreamAudioSourceOptions) {
+    const audioTracks = options.mediaStream.getAudioTracks();
+    const first = audioTracks.length > 0 ? audioTracks[0]! : null;
+    const ch = first !== null ? (first.getSettings().channelCount ?? 2) : 2;
+    super(context, first, ch);
+    this.mediaStream = options.mediaStream;
+  }
+}
+
+export class MediaElementAudioSourceNode extends TrackPullNode {
+  readonly mediaElement: HTMLMediaElement;
+
+  constructor(context: AudioContext, options: MediaElementAudioSourceOptions) {
+    const stream = options.mediaElement.srcObject ?? options.mediaElement._audioStream ?? null;
+    const tracks = stream !== null ? stream.getAudioTracks() : [];
+    const first = tracks.length > 0 ? tracks[0]! : null;
+    const ch = first !== null ? (first.getSettings().channelCount ?? 2) : 2;
+    super(context, first, ch);
+    this.mediaElement = options.mediaElement;
+  }
+}
+
+export class MediaStreamAudioDestinationNode extends AudioNode {
+  readonly stream: MediaStream;
+  private readonly _track: MediaStreamTrack;
+  private readonly _size = 256;
+  private readonly _channels: number;
+  private readonly _input: AudioBuffer;
+  private readonly _output: AudioBuffer;
+  private readonly _silentTap: GainNode;
+  private _timestampUs = 0;
+
+  constructor(context: AudioContext, options: AudioNodeOptions = {}) {
+    const ch = options.channelCount !== undefined ? Math.max(1, Math.min(32, uint32(options.channelCount))) : 2;
+    super(context, raw.nodeNew(context._handle, NODE_SCRIPT, 256, ch, 1));
+    this._channels = ch;
+    this._input = new AudioBuffer({ numberOfChannels: ch, length: 256, sampleRate: context.sampleRate });
+    this._output = new AudioBuffer({ numberOfChannels: 1, length: 256, sampleRate: context.sampleRate });
+    this._track = new MediaStreamTrack("audio", "AudioContext Destination", {
+      sampleRate: context.sampleRate,
+      channelCount: ch,
+    });
+    this.stream = new MediaStream([this._track]);
+    context._scripts.set(raw.nodeId(this._handle), this);
+    // Keep this destination pulled by the audio graph through a silent tap so
+    // graphs connected only to MediaStreamAudioDestinationNode still render.
+    this._silentTap = new GainNode(context, { gain: 0 });
+    this.connect(this._silentTap);
+    this._silentTap.connect(context.destination);
+    this._applyOptions(options, ch, "explicit", "speakers");
+  }
+
+  _process(buffer: number): void {
+    raw.scriptBegin(this._handle, buffer, this._input._data);
+    if (this._track.readyState === "live") {
+      const planes: Float32Array[] = [];
+      for (let c = 0; c < this._channels; c++) {
+        planes.push(this._input.getChannelData(c).slice());
+      }
+      this._track._pushAudio(planes, this._context.sampleRate, this._timestampUs);
+      this._timestampUs += Math.round((this._size * 1_000_000) / this._context.sampleRate);
+    }
+    raw.scriptEnd(this._handle, buffer, this._output._data);
   }
 }
 

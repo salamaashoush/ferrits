@@ -11,8 +11,10 @@
 //! much of it is built is a number this group holds: a declaration joins its
 //! list once every member it declares is built.
 
+use crate::build::{self, RunSpec};
 use crate::ctx::Ctx;
-use crate::sched::Check;
+use crate::program::Program;
+use crate::sched::{Check, Outcome};
 
 use super::audio::page_fixtures;
 use super::canvas::{Standard, coverage};
@@ -105,10 +107,28 @@ const WEBCODECS_OWNED: &[&str] = &[
     "VideoTransferCharacteristics",
 ];
 
+const MEDIA_CAPTURE: &str = "tests/window/media_capture.ts";
+
+fn run_native_media(ctx: &Ctx, p: &Program) -> Outcome {
+    let built = match build::build(ctx, p, &["--rc-check"]) {
+        Ok(exe) => exe,
+        Err(e) => return Outcome::Fail(format!("compile: {}", build::head(&e, 4))),
+    };
+    let spec = RunSpec { timeout: ctx.timeout, ..RunSpec::default() };
+    let out = build::run(ctx, p, &built, &spec);
+    let text = out.stdout_str();
+    if !out.ok() {
+        return Outcome::Fail(format!("exit {}\n{}", out.shell_status(), build::head(&text, 4)));
+    }
+    Outcome::Pass(text.lines().last().unwrap_or("").to_string())
+}
+
 pub fn checks(ctx: &Ctx) -> Vec<Check> {
     let mut out = page_fixtures(ctx, GROUP, "tests/media");
     out.push(Check::new(GROUP, "every member of the pinned WebCodecs IDL", |ctx| {
         coverage(ctx, &WEBCODECS)
     }));
+    let cap = Program::load(&ctx.root, &ctx.root.join(MEDIA_CAPTURE));
+    out.push(Check::new(GROUP, cap.name.clone(), move |ctx| run_native_media(ctx, &cap)));
     out
 }

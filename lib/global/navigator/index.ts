@@ -10,6 +10,7 @@
 
 import { availableParallelism } from "node:os";
 import { gpu, type GPU } from "tsllvm:webgpu";
+import { mediaDevices, type MediaDevices } from "tsllvm:media/stream";
 import {
   getGamepads,
   Gamepad,
@@ -55,6 +56,7 @@ export class Navigator {
   // bun and deno name themselves here; node's is `Node.js/26`.
   get userAgent(): string { return `tsllvm/${process.version.slice(1)}`; }
   get gpu(): GPU { return gpu; }
+  get mediaDevices(): MediaDevices { return mediaDevices; }
   getGamepads(): (Gamepad | null)[] { return getGamepads(); }
 }
 

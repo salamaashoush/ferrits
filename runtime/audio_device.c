@@ -9,9 +9,13 @@
 
 #include "audio.h"
 
+#include "collections.h"
 #include "except.h"
+#include "media.h"
+#include "text.h"
 
 #include <SDL3/SDL.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -184,4 +188,213 @@ int32_t ts_audio_device_open(TsAudioValue *context, double latency) {
   tsi_audio_attach(e, &sdl_device);
   SDL_ResumeAudioStreamDevice(d->stream);
   return 1;
+}
+
+// ---- Media Capture (microphone & camera via SDL3) --------------------------
+
+static void push_device_entry(TsArray *out, const char *kind, uint32_t id, const char *name) {
+  char buf[512];
+  int n = snprintf(buf, sizeof buf, "%s\t%u\t%s", kind, (unsigned)id, name ? name : "");
+  if (n < 0) return;
+  TsString *s = ts_str_new_lit(buf);
+  ts_store_ptr(ts_array_push_slot(out), s);
+}
+
+TsArray *ts_audio_device_list(void) {
+  TsArray *out = ts_array_new(sizeof(void *), 0, &ts_elem_str);
+  if (acquire()) {
+    int count = 0;
+    SDL_AudioDeviceID *rec = SDL_GetAudioRecordingDevices(&count);
+    if (rec) {
+      for (int i = 0; i < count; i++)
+        push_device_entry(out, "audioinput", (uint32_t)rec[i], SDL_GetAudioDeviceName(rec[i]));
+      SDL_free(rec);
+    }
+    count = 0;
+    SDL_AudioDeviceID *play = SDL_GetAudioPlaybackDevices(&count);
+    if (play) {
+      for (int i = 0; i < count; i++)
+        push_device_entry(out, "audiooutput", (uint32_t)play[i], SDL_GetAudioDeviceName(play[i]));
+      SDL_free(play);
+    }
+    release();
+  }
+  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+  if (SDL_InitSubSystem(SDL_INIT_CAMERA)) {
+    int count = 0;
+    SDL_CameraID *cams = SDL_GetCameras(&count);
+    if (cams) {
+      for (int i = 0; i < count; i++)
+        push_device_entry(out, "videoinput", (uint32_t)cams[i], SDL_GetCameraName(cams[i]));
+      SDL_free(cams);
+    }
+    SDL_QuitSubSystem(SDL_INIT_CAMERA);
+  }
+  return out;
+}
+
+typedef struct {
+  SDL_AudioStream *stream;
+  bool closed;
+} AudioCapture;
+
+static void capture_release(void *state) {
+  AudioCapture *cap = state;
+  if (!cap) return;
+  if (!cap->closed) {
+    cap->closed = true;
+    if (cap->stream) SDL_DestroyAudioStream(cap->stream);
+    cap->stream = NULL;
+    release();
+  }
+  free(cap);
+}
+
+TsMediaValue *ts_audio_device_capture_open(double device_id, double sample_rate, double channels) {
+  if (!acquire()) return tsi_null;
+  int rate = (sample_rate >= 8000 && sample_rate <= 384000) ? (int)sample_rate : 48000;
+  int ch = (channels >= 1 && channels <= 8) ? (int)channels : 1;
+  SDL_AudioDeviceID id = device_id > 0 ? (SDL_AudioDeviceID)(uint32_t)device_id
+                                       : SDL_AUDIO_DEVICE_DEFAULT_RECORDING;
+  const SDL_AudioSpec spec = {.format = SDL_AUDIO_F32, .channels = ch, .freq = rate};
+  SDL_AudioStream *stream = SDL_OpenAudioDeviceStream(id, &spec, NULL, NULL);
+  if (!stream) {
+    release();
+    return tsi_null;
+  }
+  AudioCapture *cap = calloc(1, sizeof *cap);
+  if (!cap) {
+    SDL_DestroyAudioStream(stream);
+    release();
+    return tsi_null;
+  }
+  cap->stream = stream;
+  SDL_ResumeAudioStreamDevice(stream);
+  return tsi_media_value(cap, capture_release);
+}
+
+double ts_audio_device_capture_read(TsMediaValue *handle, TsArray *out) {
+  if (!handle || (void *)handle == tsi_null || !out) return 0;
+  tsi_view_validate(out);
+  AudioCapture *cap = handle->state;
+  if (!cap || cap->closed || !cap->stream || out->len <= 0) return 0;
+  int max_bytes = (int)(out->len * (int64_t)sizeof(float));
+  int got = SDL_GetAudioStreamData(cap->stream, out->data, max_bytes);
+  if (got <= 0) return 0;
+  return (double)(got / (int)sizeof(float));
+}
+
+void ts_audio_device_capture_close(TsMediaValue *handle) {
+  if (!handle || (void *)handle == tsi_null) return;
+  AudioCapture *cap = handle->state;
+  if (!cap || cap->closed) return;
+  cap->closed = true;
+  if (cap->stream) SDL_DestroyAudioStream(cap->stream);
+  cap->stream = NULL;
+  release();
+}
+
+typedef struct {
+  SDL_Camera *camera;
+  bool closed;
+} CameraCapture;
+
+static void camera_release(void *state) {
+  CameraCapture *cam = state;
+  if (!cam) return;
+  if (!cam->closed) {
+    cam->closed = true;
+    if (cam->camera) SDL_CloseCamera(cam->camera);
+    cam->camera = NULL;
+    SDL_QuitSubSystem(SDL_INIT_CAMERA);
+  }
+  free(cam);
+}
+
+TsMediaValue *ts_audio_device_camera_open(double device_id, double width, double height, double fps) {
+  SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+  if (!SDL_InitSubSystem(SDL_INIT_CAMERA)) return tsi_null;
+  SDL_CameraID id = device_id > 0 ? (SDL_CameraID)(uint32_t)device_id : 0;
+  if (id == 0) {
+    int count = 0;
+    SDL_CameraID *cams = SDL_GetCameras(&count);
+    if (!cams || count <= 0) {
+      if (cams) SDL_free(cams);
+      SDL_QuitSubSystem(SDL_INIT_CAMERA);
+      return tsi_null;
+    }
+    id = cams[0];
+    SDL_free(cams);
+  }
+  SDL_CameraSpec spec;
+  memset(&spec, 0, sizeof spec);
+  bool has_spec = false;
+  if (width > 0 && height > 0) {
+    spec.format = SDL_PIXELFORMAT_RGBA32;
+    spec.width = (int)width;
+    spec.height = (int)height;
+    spec.framerate_numerator = fps > 0 ? (int)fps : 30;
+    spec.framerate_denominator = 1;
+    has_spec = true;
+  }
+  SDL_Camera *camera = SDL_OpenCamera(id, has_spec ? &spec : NULL);
+  if (!camera && has_spec) camera = SDL_OpenCamera(id, NULL);
+  if (!camera) {
+    SDL_QuitSubSystem(SDL_INIT_CAMERA);
+    return tsi_null;
+  }
+  CameraCapture *cam = calloc(1, sizeof *cam);
+  if (!cam) {
+    SDL_CloseCamera(camera);
+    SDL_QuitSubSystem(SDL_INIT_CAMERA);
+    return tsi_null;
+  }
+  cam->camera = camera;
+  return tsi_media_value(cam, camera_release);
+}
+
+double ts_audio_device_camera_read(TsMediaValue *handle, TsArray *out, TsArray *meta) {
+  if (!handle || (void *)handle == tsi_null || !out || !meta) return 0;
+  tsi_view_validate(out);
+  tsi_view_validate(meta);
+  CameraCapture *cam = handle->state;
+  if (!cam || cam->closed || !cam->camera || meta->len < 3) return 0;
+  Uint64 ts_ns = 0;
+  SDL_Surface *frame = SDL_AcquireCameraFrame(cam->camera, &ts_ns);
+  if (!frame) return 0;
+  SDL_Surface *rgba = frame->format == SDL_PIXELFORMAT_RGBA32
+                          ? frame
+                          : SDL_ConvertSurface(frame, SDL_PIXELFORMAT_RGBA32);
+  if (!rgba) {
+    SDL_ReleaseCameraFrame(cam->camera, frame);
+    return 0;
+  }
+  int w = rgba->w;
+  int h = rgba->h;
+  double info[3] = {(double)w, (double)h, (double)(ts_ns / 1000)};
+  memcpy(meta->data, info, sizeof info);
+  int64_t need = (int64_t)w * (int64_t)h * 4;
+  double status = -1;
+  if (out->len >= need && rgba->pixels) {
+    uint8_t *dst = (uint8_t *)out->data;
+    const uint8_t *src = (const uint8_t *)rgba->pixels;
+    size_t row = (size_t)w * 4;
+    for (int y = 0; y < h; y++) {
+      memcpy(dst + (size_t)y * row, src + (size_t)y * (size_t)rgba->pitch, row);
+    }
+    status = 1;
+  }
+  if (rgba != frame) SDL_DestroySurface(rgba);
+  SDL_ReleaseCameraFrame(cam->camera, frame);
+  return status;
+}
+
+void ts_audio_device_camera_close(TsMediaValue *handle) {
+  if (!handle || (void *)handle == tsi_null) return;
+  CameraCapture *cam = handle->state;
+  if (!cam || cam->closed) return;
+  cam->closed = true;
+  if (cam->camera) SDL_CloseCamera(cam->camera);
+  cam->camera = NULL;
+  SDL_QuitSubSystem(SDL_INIT_CAMERA);
 }

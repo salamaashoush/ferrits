@@ -131,6 +131,19 @@ members! {
         // The hardware.
         fn deviceProbe((Prim<F64>)) -> Bool = Lower::Rt("ts_audio_device_probe", &[At(0)]);
         fn deviceOpen(AudioValue, Num) -> Bool = Lower::Rt("ts_audio_device_open", &[At(0), At(1)]);
+        fn deviceList() -> [Str] = Lower::Rt("ts_audio_device_list", &[]);
+        fn captureOpen(Num, Num, Num) -> (Null<MediaValue>) =
+            Lower::Rt("ts_audio_device_capture_open", &[At(0), At(1), At(2)]);
+        fn captureRead(MediaValue, (Prim<F32>)) -> Num =
+            Lower::Rt("ts_audio_device_capture_read", &[At(0), At(1)]);
+        fn captureClose(MediaValue) -> Void =
+            Lower::Rt("ts_audio_device_capture_close", &[At(0)]);
+        fn cameraOpen(Num, Num, Num, Num) -> (Null<MediaValue>) =
+            Lower::Rt("ts_audio_device_camera_open", &[At(0), At(1), At(2), At(3)]);
+        fn cameraRead(MediaValue, (Prim<U8>), (Prim<F64>)) -> Num =
+            Lower::Rt("ts_audio_device_camera_read", &[At(0), At(1), At(2)]);
+        fn cameraClose(MediaValue) -> Void =
+            Lower::Rt("ts_audio_device_camera_close", &[At(0)]);
 
         // Contexts, nodes and the graph.
         fn dispatcher((Fn() -> Void)) -> Void = Lower::Rt("ts_audio_dispatcher", &[At(0)]);
