@@ -940,10 +940,27 @@ impl<'a> Infer<'a> {
         self.lambda_n += 1;
         let names = body.reads_arguments();
         let reads_arguments = !is_arrow && names;
-        let min = match (spread, &hint_fn) {
+        let mut min = match (spread, &hint_fn) {
             (Some(_), Some(f)) => f.min_args.max(crate::infer::decl::type_min_args(params, ptys.len())),
             _ => crate::infer::decl::type_min_args(params, ptys.len()),
         };
+        // In JS units, untyped functions routinely implement default parameters
+        // via body checks (`void 0 === t && (t = 0)`) after transpilation;
+        // trailing `any`/optional parameters accept omitted arguments as `undefined`.
+        if self.graph.unit(self.file).program.source_type.is_javascript()
+            && hint_fn.is_none()
+            && spread.is_none()
+        {
+            while min > 0 {
+                let p_ann = params.items.get(min - 1).and_then(|it| it.type_annotation.as_ref());
+                let p_ty = ptys.get(min - 1);
+                if p_ann.is_none() && p_ty.is_some_and(|t| matches!(t, Ty::Any) || t.is_opt()) {
+                    min -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
         let rest = super::argument_tail(&mut ptys, params.rest.is_some() && spread.is_none(), reads_arguments);
         let np = ptys.len();
         let scope = self.scope;

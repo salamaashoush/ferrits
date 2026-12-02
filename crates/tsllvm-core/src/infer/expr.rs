@@ -2769,7 +2769,20 @@ impl<'a> Infer<'a> {
                     && spread_dict.is_none()
                     && self.graph.unit(self.file).program.source_type.is_javascript()
                 {
-                    self.settled_container(o.node_id(), Empty::Dict)
+                    let is_param_default = self
+                        .graph
+                        .unit(self.file)
+                        .local_node_id(o.node_id())
+                        .is_some_and(|lid| {
+                            matches!(
+                                self.sem().nodes().parent_kind(lid),
+                                oxc_ast::AstKind::FormalParameter(_)
+                            )
+                        });
+                    self.settled_container(o.node_id(), Empty::Dict).or_else(|| {
+                        (o.properties.is_empty() && !is_param_default)
+                            .then(|| Ty::Dict(Arc::new(Ty::Any)))
+                    })
                 } else {
                     None
                 };

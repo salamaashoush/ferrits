@@ -3258,8 +3258,25 @@ impl<'a> Infer<'a> {
                             sig
                         })
                         .collect();
-                    let one = sigs.len() == 1;
                     let mut sigs = sigs;
+                    // When an interface method has multiple overloads and some
+                    // reference unsupported/errored types (e.g. WebGL overloads
+                    // beside 2D/WebGPU overloads on `ICanvas.getContext`), drop
+                    // the errored overloads so the valid ones remain callable.
+                    if sigs.len() > 1 {
+                        let valid: Vec<_> = sigs
+                            .iter()
+                            .filter(|s| {
+                                !s.ret.any_part(&mut |t: &Ty| *t == Ty::Error)
+                                    && !s.params.iter().any(|p| p.any_part(&mut |t: &Ty| *t == Ty::Error))
+                            })
+                            .cloned()
+                            .collect();
+                        if !valid.is_empty() {
+                            sigs = valid;
+                        }
+                    }
+                    let one = sigs.len() == 1;
                     let widest = if one { sigs.pop() } else { self.widest_signature(sigs) };
                     let Some(sig) = widest else {
                         self.err(

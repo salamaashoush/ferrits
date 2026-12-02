@@ -1204,6 +1204,7 @@ impl<'a> Infer<'a> {
         }
         self.probing = false;
         self.quiet = quiet;
+        let mut js_settled_any = false;
         for p in std::mem::take(&mut self.pending) {
             // A file reached only for its types is never evaluated or walked
             // by `infer_params`, so its unannotated internal helpers have no
@@ -1216,6 +1217,7 @@ impl<'a> Infer<'a> {
             // call site reached a parameter or heterogeneous call sites clashed
             // (matching `tsc --allowJs`).
             if self.graph.unit(p.file).program.source_type.is_javascript() {
+                js_settled_any = true;
                 match &p.kind {
                     PendingKind::Fn => {
                         if let Some(sig) = self.a.fns.get_mut(&p.key) {
@@ -1231,7 +1233,7 @@ impl<'a> Infer<'a> {
                     PendingKind::Method => {
                         let mut touched: Vec<String> = Vec::new();
                         for (cname, info) in self.a.classes.iter_mut() {
-                            for sig in info.methods.values_mut() {
+                            for sig in info.methods.values_mut().chain(info.setters.values_mut()) {
                                 if sig.ll_name != p.key {
                                     continue;
                                 }
@@ -1282,6 +1284,14 @@ impl<'a> Infer<'a> {
                     (None, None) => self.err(s.span, "parameter needs a type annotation"),
                     (None, Some(_)) => {}
                 }
+            }
+        }
+        if js_settled_any {
+            self.infer_members();
+            for f in self.code.clone() {
+                self.file = f;
+                let body = &self.graph.unit(f).program.body;
+                self.infer_returns(body);
             }
         }
         self.file = file;
@@ -2363,7 +2373,7 @@ impl<'a> Infer<'a> {
             // pointers safely.
             if self.graph.unit(self.file).program.source_type.is_javascript()
                 && *got == Ty::Null
-                && want.is_ptr()
+                && want.inner().is_ptr()
             {
                 return;
             }

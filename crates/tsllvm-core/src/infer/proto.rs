@@ -1381,7 +1381,7 @@ impl<'a> Infer<'a> {
                                         .or_else(|| (i == 0).then(|| decl_ty.clone()).flatten())
                                         .unwrap_or_else(|| {
                                             missing.push((i, item.span, false));
-                                            Ty::Error
+                                            super::PENDING
                                         });
                                     params.push(pty);
                                 }
@@ -1465,13 +1465,20 @@ impl<'a> Infer<'a> {
                                     {
                                         t.clone()
                                     } else if let Some(init) = &item.initializer {
-                                        self.literal_default_ty(init).unwrap_or_else(|| {
+                                        let inferred = self.literal_default_ty(init).or_else(|| {
+                                            let Expression::NewExpression(ne) = init.without_parentheses() else {
+                                                return None;
+                                            };
+                                            let cname = self.class_value(&ne.callee)?;
+                                            Some(Ty::Class(cname).opt_with(crate::ty::Nullish::UNDEF))
+                                        });
+                                        inferred.unwrap_or_else(|| {
                                             missing.push((i, item.span, false));
-                                            Ty::Error
+                                            super::PENDING
                                         })
                                     } else {
                                         missing.push((i, item.span, false));
-                                        Ty::Error
+                                        super::PENDING
                                     };
                                     params.push(pty);
                                 }
@@ -1487,7 +1494,7 @@ impl<'a> Infer<'a> {
                                         last.clone()
                                     } else {
                                         missing.push((i, rp.span, true));
-                                        Ty::Error
+                                        Ty::Array(std::sync::Arc::new(super::PENDING))
                                     };
                                     params.push(rty);
                                 }

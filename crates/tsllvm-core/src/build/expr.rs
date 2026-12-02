@@ -6638,7 +6638,12 @@ impl<'a> Builder<'a> {
         if let Ty::Opt(held, _) = ty
             && !held.is_num()
         {
-            let absent = self.is_nullish(o, ty);
+            let check_ty = if held.is_ptr() {
+                held.as_ref().clone().opt_with(crate::ty::Nullish::BOTH)
+            } else {
+                ty.clone()
+            };
+            let absent = self.is_nullish(o, &check_ty);
             return self.into_temp(RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int);
         }
         let opt_num = ty.is_opt() && ty.inner().is_num();
