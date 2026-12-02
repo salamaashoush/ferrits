@@ -123,41 +123,44 @@ struct TsSkiaImage {
 /// The sprites one mesh holds, which is what a sixteen-bit index reaches.
 static constexpr size_t kMeshQuads = 65535 / 4;
 
-/// `drawImage` calls not yet drawn: one image, whole, at positions and
-/// uniform scales. Drawn as one triangle mesh with the image as its shader,
-/// which Graphite makes one draw however many sprites it holds. A
-/// `drawImageRect` each was a draw, a clip visit, a paint key and a bind
-/// group each, 12,900 instructions a sprite against raylib's 800 for the same
-/// frame, and Graphite's `drawAtlas` turned out to be that loop inside.
+/// `drawImage` and `fillRect` calls not yet drawn: one image (or solid
+/// rectangles where `image` is null), transformed into device space at
+/// submission time with per-quad vertex colors carrying `fillStyle` and
+/// `globalAlpha`. Drawn as one triangle mesh with the image as its shader,
+/// which Graphite makes one draw however many sprites or tiles it holds.
 ///
-/// The batch keeps none of the context's state. Every call that changes the
-/// alpha, compositing, smoothing, filter, transform, clip or fill draws the
-/// batch first (`drawing` in `runtime/canvas.c`), so what the batch was
-/// opened under is the surface's own for as long as it is open, and a sprite
-/// joining it compares the image and nothing else.
+/// Transforms (`translate`/`rotate`/`scale`/`transform`/`setTransform`),
+/// clip-free `save`/`restore`, solid `fillStyle` changes, and `globalAlpha`
+/// changes do not flush the batch, so a 2D game rendering thousands of
+/// atlas sprites, UI panels, or colored particles collapses into one draw.
 struct SpriteBatch {
-  // An image's sprites, or rectangles in the fill colour where `image` is
-  // null.
+  // An image's sprites, or rectangles in per-quad fill colours where `image`
+  // is null.
   sk_sp<SkImage> image;
   bool open = false;
   size_t count = 0;
   size_t capacity = 0;
-  // Four corners a sprite, and the point of the image each samples.
+  // Four device-space corners a quad, the texel each samples, and per-vertex
+  // unpremultiplied color (alpha modulation for images, fill color for rects).
   std::unique_ptr<SkPoint[]> positions;
   std::unique_ptr<SkPoint[]> texs;
+  std::unique_ptr<SkColor[]> colors;
 
-  /// Room for one more sprite, and where its corners go.
+  /// Room for one more quad, and where its corners go.
   size_t add() {
     if (count == capacity) {
       const size_t grown = capacity ? capacity * 2 : 256;
       std::unique_ptr<SkPoint[]> p(new SkPoint[grown * 4]);
       std::unique_ptr<SkPoint[]> t(new SkPoint[grown * 4]);
+      std::unique_ptr<SkColor[]> c(new SkColor[grown * 4]);
       if (count) {
         std::memcpy(p.get(), positions.get(), count * 4 * sizeof(SkPoint));
         std::memcpy(t.get(), texs.get(), count * 4 * sizeof(SkPoint));
+        std::memcpy(c.get(), colors.get(), count * 4 * sizeof(SkColor));
       }
       positions = std::move(p);
       texs = std::move(t);
+      colors = std::move(c);
       capacity = grown;
     }
     return 4 * count++;
@@ -218,6 +221,8 @@ struct TsSkiaSurface {
   TsSkiaImage snapshot;
   uint32_t snapshotGeneration = 0;
   SpriteBatch batch;
+  int clipDepth = 0;
+  std::vector<int> savedClipDepths;
   // The family the program asked for, kept because the shaper's fallback is
   // looked up relative to it rather than to whatever the last run resolved
   // to.
@@ -382,22 +387,24 @@ void ts_skia_settle(TsSkiaSurface *s) {
   if (!s || !s->batch.open) return;
   SpriteBatch &batch = s->batch;
   SkPaint paint;
+  paint.setColor(SK_ColorWHITE);
   if (batch.image) {
-    paint.setAlphaf(s->alpha);
     paint.setShader(batch.image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, s->sampling));
-  } else {
-    paint.setColor4f(s->fill.getColor4f());
   }
   paint.setBlendMode(s->fill.getBlendMode_or(SkBlendMode::kSrcOver));
   const uint16_t *indices = quad_indices();
+  s->canvas->save();
+  s->canvas->resetMatrix();
   for (size_t start = 0; start < batch.count; start += kMeshQuads) {
     const size_t quads = std::min(batch.count - start, kMeshQuads);
     sk_sp<SkVertices> mesh = SkVertices::MakeCopy(SkVertices::kTriangles_VertexMode,
         static_cast<int>(quads * 4), batch.positions.get() + start * 4,
-        batch.image ? batch.texs.get() + start * 4 : nullptr, nullptr,
+        batch.image ? batch.texs.get() + start * 4 : nullptr,
+        batch.colors.get() + start * 4,
         static_cast<int>(quads * 6), indices);
     s->canvas->drawVertices(mesh, SkBlendMode::kModulate, paint);
   }
+  s->canvas->restore();
   batch.count = 0;
   batch.open = false;
   batch.image = nullptr;
@@ -449,6 +456,8 @@ int32_t ts_skia_surface_retarget(TsSkiaContext *context, TsSkiaSurface *s, WGPUT
   s->width = width;
   s->height = height;
   s->snapshot = TsSkiaImage();
+  s->clipDepth = 0;
+  s->savedClipDepths.clear();
   return 1;
 }
 
@@ -471,6 +480,8 @@ int32_t ts_skia_surface_resize(TsSkiaSurface *s, int32_t width, int32_t height) 
   s->height = height;
   s->snapshot = TsSkiaImage();
   s->path.reset();
+  s->clipDepth = 0;
+  s->savedClipDepths.clear();
   return 1;
 }
 
@@ -678,10 +689,16 @@ void ts_skia_fill_rect(TsSkiaSurface *surface, double x, double y, double w, dou
   const SkRect r = SkRect::MakeXYWH(x, y, w, h).makeSorted();
   const size_t at = batch.add();
   SkPoint *p = batch.positions.get() + at;
-  p[0] = {r.fLeft, r.fTop};
-  p[1] = {r.fRight, r.fTop};
-  p[2] = {r.fRight, r.fBottom};
-  p[3] = {r.fLeft, r.fBottom};
+  p[0] = {r.fLeft + tx, r.fTop + ty};
+  p[1] = {r.fRight + tx, r.fTop + ty};
+  p[2] = {r.fRight + tx, r.fBottom + ty};
+  p[3] = {r.fLeft + tx, r.fBottom + ty};
+  const SkColor color = fill.getColor();
+  SkColor *c = batch.colors.get() + at;
+  c[0] = color;
+  c[1] = color;
+  c[2] = color;
+  c[3] = color;
 }
 
 void ts_skia_stroke_rect(TsSkiaSurface *surface, double x, double y, double w, double h) {
@@ -1065,11 +1082,24 @@ void ts_skia_set_lang(TsSkiaSurface *s, const char *tag, size_t length) {
 }
 
 void ts_skia_save(TsSkiaSurface *surface) {
-  if (surface && surface->canvas) surface->canvas->save();
+  if (surface && surface->canvas) {
+    surface->savedClipDepths.push_back(surface->clipDepth);
+    surface->canvas->save();
+  }
 }
 
 void ts_skia_restore(TsSkiaSurface *surface) {
-  if (surface && surface->canvas) surface->canvas->restore();
+  if (surface && surface->canvas) {
+    if (!surface->savedClipDepths.empty()) {
+      const int prev = surface->savedClipDepths.back();
+      surface->savedClipDepths.pop_back();
+      if (prev != surface->clipDepth) {
+        ts_skia_settle(surface);
+        surface->clipDepth = prev;
+      }
+    }
+    surface->canvas->restore();
+  }
 }
 
 void ts_skia_translate(TsSkiaSurface *surface, double x, double y) {
@@ -1304,7 +1334,10 @@ void ts_skia_stroke_path(TsSkiaSurface *s, TsSkiaPath *p) {
 }
 
 void ts_skia_clip_path(TsSkiaSurface *s, TsSkiaPath *p, int32_t evenOdd) {
-  if (s && s->canvas) s->canvas->clipPath(drawable(s, p, evenOdd), true);
+  if (s && s->canvas) {
+    s->clipDepth++;
+    s->canvas->clipPath(drawable(s, p, evenOdd), true);
+  }
 }
 
 int32_t ts_skia_point_in_path(TsSkiaSurface *s, TsSkiaPath *p, double x, double y,
@@ -1803,7 +1836,11 @@ void ts_skia_draw_image(TsSkiaSurface *s, TsSkiaImage *image, double sx, double 
   const bool part = !sampling.useCubic && sampling.filter == SkFilterMode::kNearest
       && sampling.mipmap == SkMipmapMode::kNone && sx == std::floor(sx) && sy == std::floor(sy)
       && sw == std::floor(sw) && sh == std::floor(sh);
-  if ((whole || part) && ordered_blend(blend) && !s->fill.getImageFilter()) {
+  const SkMatrix matrix = s->canvas->getTotalMatrix();
+  SkScalar msx, msy, mtx, mty;
+  const bool batchable_matrix = !matrix.hasPerspective()
+      && (part || scales_and_moves(s->canvas, &msx, &msy, &mtx, &mty));
+  if ((whole || part) && batchable_matrix && ordered_blend(blend) && !s->fill.getImageFilter()) {
     SpriteBatch &batch = s->batch;
     if (batch.open && batch.image.get() != drawn) ts_skia_settle(s);
     if (!batch.open) {
@@ -1819,6 +1856,9 @@ void ts_skia_draw_image(TsSkiaSurface *s, TsSkiaImage *image, double sx, double 
     p[1] = {right, top};
     p[2] = {right, bottom};
     p[3] = {left, bottom};
+    if (!matrix.isIdentity()) {
+      matrix.mapPoints(p, 4);
+    }
     const float u0 = static_cast<float>(sx), v0 = static_cast<float>(sy);
     const float u1 = static_cast<float>(sx + sw), v1 = static_cast<float>(sy + sh);
     SkPoint *t = batch.texs.get() + at;
@@ -1826,6 +1866,14 @@ void ts_skia_draw_image(TsSkiaSurface *s, TsSkiaImage *image, double sx, double 
     t[1] = {u1, v0};
     t[2] = {u1, v1};
     t[3] = {u0, v1};
+    const float clamped = s->alpha < 0.0f ? 0.0f : (s->alpha > 1.0f ? 1.0f : s->alpha);
+    const uint8_t a8 = static_cast<uint8_t>(std::lround(clamped * 255.0f));
+    const SkColor color = SkColorSetARGB(a8, 255, 255, 255);
+    SkColor *c = batch.colors.get() + at;
+    c[0] = color;
+    c[1] = color;
+    c[2] = color;
+    c[3] = color;
     return;
   }
   ts_skia_settle(s);

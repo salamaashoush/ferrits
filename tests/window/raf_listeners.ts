@@ -57,6 +57,19 @@ async function main(): Promise<void> {
       "addEventListener delivers resized event once (no duplicate dispatch)");
 
     window.removeEventListener("resized", onResize);
+
+    // 3. Game-window ergonomics: devicePixelRatio, min/max size, mouse grab, drainEvents
+    check(window.devicePixelRatio === window.scale && window.devicePixelRatio > 0,
+      "devicePixelRatio mirrors window.scale");
+    window.setMinSize(64, 64);
+    window.setMaxSize(1920, 1080);
+    window.setMouseGrab(false);
+    check(window.mouseGrabbed === false, "mouseGrabbed reflects grab state");
+    window.resize(180, 120);
+    await window.nextFrame();
+    const batch = window.drainEvents(true);
+    check(Array.isArray(batch), "drainEvents returns an array");
+    check(window.pollEvent() === null, "drainEvents empties the event queue");
   } finally {
     clearTimeout(timeout);
     window.close();

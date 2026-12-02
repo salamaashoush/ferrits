@@ -871,7 +871,8 @@ double ts_window_flags(double id) {
   SDL_WindowFlags flags = SDL_GetWindowFlags(window);
   return (!(flags & SDL_WINDOW_HIDDEN) ? 1 : 0) | ((flags & SDL_WINDOW_INPUT_FOCUS) ? 2 : 0)
       | ((flags & SDL_WINDOW_MINIMIZED) ? 4 : 0) | ((flags & SDL_WINDOW_MAXIMIZED) ? 8 : 0)
-      | ((flags & SDL_WINDOW_FULLSCREEN) ? 16 : 0) | (SDL_GetWindowRelativeMouseMode(window) ? 32 : 0);
+      | ((flags & SDL_WINDOW_FULLSCREEN) ? 16 : 0) | (SDL_GetWindowRelativeMouseMode(window) ? 32 : 0)
+      | (SDL_GetWindowMouseGrab(window) ? 64 : 0);
 #endif
 }
 
@@ -900,15 +901,17 @@ void ts_window_set_title(double id, TsString *title) {
 }
 
 void ts_window_action(double id, double operation, double a, double b) {
-  int op = integer(operation, 0, 11), first = 0, second = 0;
-  if (op == 0 || op == 9) {
-    first = integer(a, op == 0 ? 1 : INT_MIN, INT_MAX);
-    second = integer(b, op == 0 ? 1 : INT_MIN, INT_MAX);
+  int op = integer(operation, 0, 14), first = 0, second = 0;
+  if (op == 0 || op == 9 || op == 13 || op == 14) {
+    int lo = op == 0 ? 1 : (op == 9 ? INT_MIN : 0);
+    first = integer(a, lo, INT_MAX);
+    second = integer(b, lo, INT_MAX);
   }
   if (op == 10 && !(a >= 0 && a <= 1)) tsi_throw_named("RangeError", "opacity must be between zero and one");
 #ifdef TS_BROWSER
   int32_t error = 0;
-  tsi_web_window_action(require(id)->window, op, op == 0 || op == 9 ? first : a, op == 0 || op == 9 ? second : b, &error);
+  int int_pair = op == 0 || op == 9 || op == 13 || op == 14;
+  tsi_web_window_action(require(id)->window, op, int_pair ? first : a, int_pair ? second : b, &error);
   tsi_js_check(error);
 #else
   TsiWindow *held = tsi_window_acquire_id(id);
@@ -929,6 +932,9 @@ void ts_window_action(double id, double operation, double a, double b) {
       ok = SDL_SetWindowOpacity(window, (float)a);
       break;
     case 11: ok = SDL_SetWindowRelativeMouseMode(window, a != 0); break;
+    case 12: ok = SDL_SetWindowMouseGrab(window, a != 0); break;
+    case 13: ok = SDL_SetWindowMinimumSize(window, first, second); break;
+    case 14: ok = SDL_SetWindowMaximumSize(window, first, second); break;
   }
   finish_native(held, ok);
 #endif

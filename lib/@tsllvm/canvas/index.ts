@@ -14,7 +14,8 @@
 
 import * as raw from "tsllvm:canvas/raw";
 import { GPUAdapterInfo, GPUCanvasContext, GPUDevice, GPUTextureUsage, gpu,
-  type GPUExternalImageCopy, type GPUQueue, type GPUTexture } from "tsllvm:webgpu";
+  type GPUCanvasAlphaMode, type GPUExternalImageCopy, type GPUPresentMode,
+  type GPUQueue, type GPUTexture } from "tsllvm:webgpu";
 import type { Window } from "tsllvm:window";
 import { DOMMatrix, type DOMMatrix2DInit, type DOMPointInit } from "tsllvm:geometry";
 import { parseColour, serialiseColour } from "./colour.ts";
@@ -1757,7 +1758,7 @@ export class ImageBitmapRenderingContext {
 /// texture the swapchain handed out, and the same swapchain presents it.
 export class CanvasSurface {
   private _skia: SkiaValue;
-  private _context: GPUCanvasContext;
+  private _context: GPUCanvasContext | null;
   private _texture: GPUTexture | null = null;
   private _2d: CanvasRenderingContext2D | null = null;
   private _width = 0;
@@ -1766,7 +1767,7 @@ export class CanvasSurface {
   /// use for WebGPU work of its own beside the 2D drawing.
   readonly device: GPUDevice;
 
-  constructor(context: GPUCanvasContext, device: GPUDevice, skia: SkiaValue) {
+  constructor(context: GPUCanvasContext | null, device: GPUDevice, skia: SkiaValue) {
     this._context = context;
     this.device = device;
     this._skia = skia;
@@ -1795,10 +1796,28 @@ export class CanvasSurface {
   /// canvas and its state survives every frame, so the context here is made
   /// once and pointed at the frame's own surface.
   begin(width: number, height: number): CanvasRenderingContext2D {
+    if (this._context === null) {
+      throw domError("InvalidStateError", "overlay surface has no window context; use beginTexture()");
+    }
     this._width = width;
     this._height = height;
     const texture = this._context.getCurrentTexture();
     this._texture = texture;
+    return this._target(texture, width, height);
+  }
+
+  /// Targets any WebGPU `GPUTexture` on `canvasDevice()` directly for zero-copy
+  /// 2D HUD compositing over a 3D WebGPU render pass, followed by `present()`.
+  beginTexture(texture: GPUTexture): CanvasRenderingContext2D {
+    const width = texture.width;
+    const height = texture.height;
+    this._width = width;
+    this._height = height;
+    this._texture = texture;
+    return this._target(texture, width, height);
+  }
+
+  private _target(texture: GPUTexture, width: number, height: number): CanvasRenderingContext2D {
     const context = this._2d;
     if (context !== null) {
       raw.retarget(this._skia, context._handle, texture._handle, width, height);
@@ -1830,11 +1849,26 @@ export function canvasDevice(): GPUDevice {
     new GPUAdapterInfo(raw.contextAdapter(skia)));
 }
 
+export interface CanvasSurfaceOptions {
+  presentMode?: GPUPresentMode;
+  alphaMode?: GPUCanvasAlphaMode;
+}
+
+/// Creates a zero-copy 2D HUD overlay surface on `canvasDevice()`. Call
+/// `overlay.beginTexture(texture)` after submitting a WebGPU 3D pass into
+/// `texture`, draw HUD elements with the returned `CanvasRenderingContext2D`,
+/// and call `overlay.present()` to flush Skia's commands onto the shared queue.
+export function createOverlay(): CanvasSurface {
+  const skia = raw.sharedContext();
+  return new CanvasSurface(null, canvasDevice(), skia);
+}
+
 /// The 2D context of a window, with the WebGPU surface under it configured
 /// to be drawn into rather than rendered to by a pipeline. The device is the
 /// one every canvas on this thread shares, so an `OffscreenCanvas` drawn
 /// into beforehand can be drawn into the window.
-export async function getContext(window: Window): Promise<CanvasSurface> {
+export async function getContext(window: Window,
+    options: CanvasSurfaceOptions = {}): Promise<CanvasSurface> {
   const skia = raw.sharedContext();
   const device = canvasDevice();
   const context = gpu.getContext(window);
@@ -1844,7 +1878,8 @@ export async function getContext(window: Window): Promise<CanvasSurface> {
     // Skia renders into it and a program may sample it, which is the usage
     // a page's canvas has too.
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-    alphaMode: "opaque",
+    alphaMode: options.alphaMode ?? "opaque",
+    presentMode: options.presentMode,
   });
   return new CanvasSurface(context, device, skia);
 }

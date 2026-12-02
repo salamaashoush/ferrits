@@ -335,7 +335,7 @@ void ts_canvas_resize(TsSkiaValue *surface, double width, double height) {
 }
 
 void ts_canvas_set_fill(TsSkiaValue *s, double colour) {
-  skia.set_fill(SURFACE(s), (uint32_t)colour);
+  skia.set_fill(batching(s), (uint32_t)colour);
 }
 
 void ts_canvas_set_stroke(TsSkiaValue *s, double colour, double width) {
@@ -392,11 +392,11 @@ double ts_canvas_measure_text(TsSkiaValue *s, TsString *text) {
   return skia.measure_text(SURFACE(s), tsi_bytes(text), (size_t)text->len);
 }
 
-void ts_canvas_save(TsSkiaValue *s) { skia.save(SURFACE(s)); }
-void ts_canvas_restore(TsSkiaValue *s) { skia.restore(SURFACE(s)); }
-void ts_canvas_translate(TsSkiaValue *s, double x, double y) { skia.translate(SURFACE(s), x, y); }
-void ts_canvas_rotate(TsSkiaValue *s, double radians) { skia.rotate(SURFACE(s), radians); }
-void ts_canvas_scale(TsSkiaValue *s, double x, double y) { skia.scale(SURFACE(s), x, y); }
+void ts_canvas_save(TsSkiaValue *s) { skia.save(batching(s)); }
+void ts_canvas_restore(TsSkiaValue *s) { skia.restore(batching(s)); }
+void ts_canvas_translate(TsSkiaValue *s, double x, double y) { skia.translate(batching(s), x, y); }
+void ts_canvas_rotate(TsSkiaValue *s, double radians) { skia.rotate(batching(s), radians); }
+void ts_canvas_scale(TsSkiaValue *s, double x, double y) { skia.scale(batching(s), x, y); }
 
 // ---- paths -------------------------------------------------------------
 //
@@ -539,7 +539,7 @@ void ts_canvas_set_line_style(TsSkiaValue *s, double cap, double join, double mi
   skia.set_line_style(SURFACE(s), (int32_t)cap, (int32_t)join, miter);
 }
 
-void ts_canvas_set_alpha(TsSkiaValue *s, double alpha) { skia.set_alpha(SURFACE(s), alpha); }
+void ts_canvas_set_alpha(TsSkiaValue *s, double alpha) { skia.set_alpha(batching(s), alpha); }
 
 void ts_canvas_set_text_align(TsSkiaValue *s, double align, double baseline) {
   skia.set_text_align(SURFACE(s), align, baseline);
@@ -578,15 +578,15 @@ void ts_canvas_flush(TsSkiaValue *context) {
 
 void ts_canvas_transform(TsSkiaValue *s, double a, double b, double c, double d,
     double e, double f) {
-  skia.transform(SURFACE(s), a, b, c, d, e, f);
+  skia.transform(batching(s), a, b, c, d, e, f);
 }
 
 void ts_canvas_set_transform(TsSkiaValue *s, double a, double b, double c, double d,
     double e, double f) {
-  skia.set_transform(SURFACE(s), a, b, c, d, e, f);
+  skia.set_transform(batching(s), a, b, c, d, e, f);
 }
 
-void ts_canvas_reset_transform(TsSkiaValue *s) { skia.reset_transform(SURFACE(s)); }
+void ts_canvas_reset_transform(TsSkiaValue *s) { skia.reset_transform(batching(s)); }
 
 void ts_canvas_get_transform(TsSkiaValue *s, TsArray *out) {
   if (!out || out->elem_size != (int64_t)sizeof(double) || out->len < 6) {

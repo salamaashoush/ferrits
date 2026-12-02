@@ -123,6 +123,7 @@ export class Window {
   get pixelWidth(): number { return raw.dimension(this.handle, 2); }
   get pixelHeight(): number { return raw.dimension(this.handle, 3); }
   get scale(): number { return raw.dimension(this.handle, 4); }
+  get devicePixelRatio(): number { return this.scale; }
   get x(): number { return raw.dimension(this.handle, 5); }
   get y(): number { return raw.dimension(this.handle, 6); }
   get title(): string { return raw.title(this.handle); }
@@ -133,6 +134,7 @@ export class Window {
   get maximized(): boolean { return (raw.flags(this.handle) & 8) !== 0; }
   get fullscreen(): boolean { return (raw.flags(this.handle) & 16) !== 0; }
   get pointerLocked(): boolean { return (raw.flags(this.handle) & 32) !== 0; }
+  get mouseGrabbed(): boolean { return (raw.flags(this.handle) & 64) !== 0; }
   get cursor(): string { return raw.cursor(this.handle); }
   set cursor(value: WindowCursor) { raw.setCursor(this.handle, value); }
   get capabilities(): WindowCapabilities {
@@ -163,6 +165,11 @@ export class Window {
   setPosition(x: number, y: number): void { raw.action(this.handle, 9, x, y); }
   setOpacity(value: number): void { raw.action(this.handle, 10, value, 0); }
   setPointerLock(value: boolean): Promise<void> { return raw.mode(this.handle, 1, value); }
+  requestPointerLock(): Promise<void> { return this.setPointerLock(true); }
+  exitPointerLock(): Promise<void> { return this.setPointerLock(false); }
+  setMouseGrab(value: boolean): void { raw.action(this.handle, 12, value ? 1 : 0, 0); }
+  setMinSize(width: number, height: number): void { raw.action(this.handle, 13, width, height); }
+  setMaxSize(width: number, height: number): void { raw.action(this.handle, 14, width, height); }
 
   startTextInput(x: number, y: number, width: number, height: number, cursor: number = 0): void {
     raw.textInput(this.handle, true, x, y, width, height, cursor);
@@ -172,6 +179,55 @@ export class Window {
   async writeClipboard(value: string): Promise<void> { await raw.writeClipboard(this.handle, value); }
 
   pollEvent(): WindowEvent | null { return raw.pollEvent(this.handle); }
+
+  /// Drains all currently queued events in a single synchronous batch (zero
+  /// per-event promise overhead). When `coalescePointerMove` is true (default),
+  /// consecutive `pointerMove` events from the same pointer/device with equal
+  /// button state are coalesced by summing `deltaX`/`deltaY` and keeping the
+  /// latest coordinates and timestamp.
+  drainEvents(coalescePointerMove: boolean = true): WindowEvent[] {
+    const out: WindowEvent[] = [];
+    for (;;) {
+      const ev = raw.pollEvent(this.handle);
+      if (ev === null) break;
+      if (coalescePointerMove && ev.type === "pointerMove" && out.length > 0) {
+        const prev = out[out.length - 1]!;
+        if (prev.type === "pointerMove" && prev.deviceId === ev.deviceId
+            && prev.pointerId === ev.pointerId && prev.buttons === ev.buttons) {
+          out[out.length - 1] = {
+            type: ev.type,
+            timeStamp: ev.timeStamp,
+            windowId: ev.windowId,
+            x: ev.x,
+            y: ev.y,
+            deltaX: prev.deltaX + ev.deltaX,
+            deltaY: prev.deltaY + ev.deltaY,
+            deltaUnit: ev.deltaUnit,
+            width: ev.width,
+            height: ev.height,
+            code: ev.code,
+            key: ev.key,
+            text: ev.text,
+            button: ev.button,
+            buttons: ev.buttons,
+            modifiers: ev.modifiers,
+            repeat: ev.repeat,
+            start: ev.start,
+            length: ev.length,
+            candidates: ev.candidates,
+            candidateIndex: ev.candidateIndex,
+            candidateHorizontal: ev.candidateHorizontal,
+            pointerId: ev.pointerId,
+            deviceId: ev.deviceId,
+            pressure: ev.pressure,
+          };
+          continue;
+        }
+      }
+      out.push(ev);
+    }
+    return out;
+  }
   nextEvent(signal?: AbortSignal): Promise<WindowEvent | null> { return raw.nextEvent(this.handle, signal ?? null); }
   async *events(signal?: AbortSignal): AsyncGenerator<WindowEvent> {
     while (!this.closed) {

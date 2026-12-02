@@ -1705,6 +1705,8 @@ class Host {
         if (!w.focusable) throw new DOMException("the window is not focusable", "InvalidStateError");
         (w.textEnabled && w.textInput ? w.textInput : w.canvas).focus(); return;
       case 10: w.canvas.style.opacity = String(a); return;
+      case 13: w.canvas.style.minWidth = a > 0 ? `${a}px` : ""; w.canvas.style.minHeight = b > 0 ? `${b}px` : ""; return;
+      case 14: w.canvas.style.maxWidth = a > 0 ? `${a}px` : ""; w.canvas.style.maxHeight = b > 0 ? `${b}px` : ""; return;
       default: throw new DOMException("this window control is not available in a page", "NotSupportedError");
     }
   }
