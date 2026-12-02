@@ -472,7 +472,10 @@ pointing at freed memory.
 
 - `drawFocusIfNeeded` is declared and draws nothing, correctly: its
   parameter is `never`, there being no element a program here could pass.
-- `ImageData` with `pixelFormat: "rgba-float16"`, whose `data` is a union of
-  two typed arrays; indexing one is a compile error today. It is refused by
-  name at run time until the compiler indexes the union.
-- A canvas in `display-p3` or of `float16` pixels, both refused by name.
+
+`display-p3`, `float16` canvases, `ImageData` with `pixelFormat: "rgba-float16"`
+(`Uint8ClampedArray | Float16Array` with full compiler TypedArray-union indexing),
+`OffscreenCanvas` 2D rendering inside `Worker` threads (`tests/canvas/worker.ts`),
+and HDR `OffscreenCanvas` WebGPU (`rgba16float`, `display-p3`,
+`toneMapping: { mode: "extended" }`) -> 2D interop (`tests/canvas/external_texture.ts`,
+`tests/canvas/hdr_p3.ts`) are all built and verified live under `--rc-check`.

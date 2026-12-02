@@ -205,4 +205,19 @@ Ordered from cleanest OS layer to heaviest:
 | **WebGPU Animometer `bundles` (20k tris, e2e)** | — | `0.99 ms` | **`0.71 ms`** | **1.39× faster vs Chrome** |
 | **Minimal CLI Binary (`examples/hello.ts --release`)** | 44 KB | — | **44,376 bytes (44 KB)** | **0 B bloat** |
 
-Ledger updated (`just ledger`): **6,060 built / 9,133 members** (`docs/ledger.md`, `site/src/data/ledger.json`, `docs/roadmap.md`).
+Ledger updated (`just ledger`): **6,063 built / 9,136 members** (`docs/ledger.md`, `site/src/data/ledger.json`, `docs/roadmap.md`).
+
+- [x] **Full Graphics, Web & TypeScript Stack Completion**:
+  - **Compiler Core — Full TypedArray Union Indexing & Generic Object Web Streams**:
+    - Enabled indexing reads, assignments (`=`), compound assignments (`+=`, `-=`, `*=`, bitwise, `**`), and `++`/`--` on TypedArray unions (such as `Uint8ClampedArray | Float16Array` for `ImageData.data`) across `ty.rs`, `infer/expr.rs`, `build/member.rs`, `build/assign.rs`, and `build/expr.rs` (`tests/conformance/typed_array_union_index.ts`).
+    - Generalized `ReadableStream<T>`, `WritableStream<T>`, and `TransformStream<I, O>` in `infer/call.rs` + `runtime/stream.c` to carry any non-optional counted pointer chunk type (classes, shapes, builtins like `VideoFrame`/`AudioData`, and unions/sums like `VideoFrame | AudioData`), verified against Node and under `--rc-check` (`tests/conformance/stream_object_chunks.ts`).
+  - **Wide-Gamut (`display-p3`) & HDR (`float16` / `rgba-float16`) Canvas 2D + `ImageData`**:
+    - Extended `runtime/skia.cc`, `runtime/canvas.c`, and `lib/@tsllvm/canvas/index.ts` with `colorSpace: "display-p3"`, `colorType: "float16"`, and `ImageData` (`Uint8ClampedArray | Float16Array`, `pixelFormat: "rgba-unorm8" | "rgba-float16"`), verified live on RTX 5090 under `--rc-check` (`tests/canvas/hdr_p3.ts`).
+  - **Native `GPUDevice.importExternalTexture` + 100% WebGPU & WebCodecs IDL Coverage**:
+    - Implemented native `GPUDevice.importExternalTexture` and `GPUBindGroupLayout` / `GPUBindGroup` `externalTexture` (`texture_external` in WGSL) over Dawn's `wgpuDeviceCreateExternalTexture`, removing the last `ELSEWHERE` exception in `crates/gate/src/groups/webgpu/mod.rs` (**100% of all 694 pinned `webgpu.idl` members on their exact standard interfaces**).
+    - Unlocked HDR `OffscreenCanvas.getContext("webgpu")` (`rgba16float`, `display-p3`, `toneMapping: { mode: "extended" }`) and Display P3 Skia texture wrapping (`tests/canvas/external_texture.ts`).
+    - Added all 6 `ImageDecoder` declarations to `WEBCODECS_OWNED` in `crates/gate/src/groups/media.rs` (**100% of all pinned WebCodecs IDL declarations**).
+  - **W3C Insertable Streams, Canvas Capture, Standard DOM Input Events & Worker Graphics**:
+    - Added pure-TS `MediaStreamTrackProcessor`, `MediaStreamTrackGenerator`, `CanvasCaptureMediaStreamTrack`, and `captureCanvasStream` (`lib/@tsllvm/media/streams.ts`, exposed globally via `lib/global/media/index.ts`).
+    - Added pure-TS standard W3C DOM input events (`UIEvent`, `KeyboardEvent`, `MouseEvent`, `PointerEvent`, `WheelEvent`, `FocusEvent`, `GamepadEvent`, `toDOMEvent`) in `lib/@tsllvm/window/events.ts`.
+    - Verified live RTX 5090 worker-thread WebGPU compute (`tests/webgpu/worker.ts`) and worker-thread `OffscreenCanvas` 2D rendering (`tests/canvas/worker.ts`) under `--rc-check`.

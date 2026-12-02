@@ -115,7 +115,8 @@ against real video frames remain verification work.
 The count is the gate's, not prose, and so is the checking: `just check
 webgpu` reads the pinned `webgpu.idl` and writes a TypeScript program that
 names every member it declares, which the compiler then checks.
-**694 members across 139 declarations, two of them checked in a page.**
+**All 694 members across 139 declarations live on their exact standard
+interfaces (zero `ELSEWHERE` exceptions).**
 
 Reaching a member as a type rather than calling it is what makes that
 possible: `GPUDevice["createBuffer"]` needs no arguments and no device, so
@@ -176,19 +177,25 @@ context makes on the configured device, with `COPY_SRC` and
 over its `canvas`, so a window's context answers the window and an
 offscreen one the canvas, each by identity.
 
-Four things the surface declares and refuses by name rather than answering
+Three things the surface declares and refuses by name rather than answering
 approximately:
 
 - `GPUShaderModuleDescriptor.compilationHints`, which Dawn's C surface has
   nothing behind.
 - `GPURequestAdapterOptions.xrCompatible`, there being no session to be
   compatible with.
-- A canvas configuration whose colour space is not `srgb` or whose tone
-  mapping is not `standard`, which the pinned Dawn declines through
-  `SurfaceColorManagement`.
-- A bind group layout entry naming an external texture, on a desktop: there
-  is no image source to import one from, so the layout would describe a
-  binding nothing could fill. A page lays one out and fills it.
+- A windowed swapchain configuration whose colour space is not `srgb` or whose
+  tone mapping is not `standard`, which the pinned Dawn declines through
+  `SurfaceColorManagement`. (`OffscreenCanvas.getContext("webgpu")` supports
+  `rgba16float`, `display-p3`, and `toneMapping: { mode: "extended" }`
+  directly, verified in `tests/canvas/external_texture.ts`.)
+
+`GPUDevice.importExternalTexture` and `GPUBindGroupLayout` / `GPUBindGroup`
+`externalTexture` (`texture_external` in WGSL) are built natively over Dawn's
+`wgpuDeviceCreateExternalTexture` for `VideoFrame`, `OffscreenCanvas`,
+`ImageBitmap`, and `ImageData` (`tests/canvas/external_texture.ts`), while
+`tsllvm:webgpu/browser` provides the browser `JsValue` helpers beside them.
+Worker-thread WebGPU compute is verified in `tests/webgpu/worker.ts`.
 
 `GPUDevice.lost` settles rather than rejects and carries the reason Dawn
 reports; `onuncapturederror` and `addEventListener` both reach the one

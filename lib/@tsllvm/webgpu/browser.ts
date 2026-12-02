@@ -8,8 +8,15 @@
 
 import * as raw from "tsllvm:webgpu/raw";
 import { GPUExternalTexture, type GPUDevice, type GPUQueue, type GPUExtent3D,
-  type GPUExternalTextureDescriptor, type GPUImageSource, type GPUOrigin2D,
+  type GPUObjectDescriptorBase, type GPUImageSource, type GPUOrigin2D,
   type GPUCopyExternalImageDestInfo } from "./index";
+
+/// The page's half of `GPUExternalTextureDescriptor`: its source is a page's
+/// video or frame by `JsValue` handle.
+export interface GPUExternalPageTextureDescriptor extends GPUObjectDescriptorBase {
+  source: GPUImageSource;
+  colorSpace?: "srgb" | "display-p3";
+}
 
 /// The page's half of `GPUCopyExternalImageSourceInfo`: its source is a
 /// page's image, video or canvas, by handle.
@@ -27,7 +34,7 @@ function size32(value: number): number {
 }
 
 export function importExternalTexture(device: GPUDevice,
-    descriptor: GPUExternalTextureDescriptor): GPUExternalTexture {
+    descriptor: GPUExternalPageTextureDescriptor): GPUExternalTexture {
   const label = (descriptor.label ?? "").toWellFormed();
   const source = descriptor.source.raw as JsValue;
   return new GPUExternalTexture(raw.importExternalTexture(device._handle, source,

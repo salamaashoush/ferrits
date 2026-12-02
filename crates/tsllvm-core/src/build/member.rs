@@ -1903,6 +1903,99 @@ impl<'a> Builder<'a> {
                 return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
             }
         }
+        // A union of typed arrays (e.g. `Uint8ClampedArray | Float16Array` for
+        // `ImageData.data`): evaluate the index expression once, then switch on
+        // the sum tag to load from the active typed array at its native width.
+        if let Ty::Sum(u) = ot.inner()
+            && crate::ty::typed_array_union_elem(&self.a.sums[*u as usize].members).is_some()
+        {
+            let of = ot.inner().clone();
+            let members = self.a.sums[*u as usize].members.clone();
+            let (irv, it, ir) = self.expr(index)?;
+            let num = it.is_num();
+            let raw_idx = self.materialise(irv, it, ir);
+            let whole = (ir == Repr::F64 && num).then(|| raw_idx.clone());
+            let idx = self.to_int(raw_idx);
+            let out = self.temp(ty.clone(), repr);
+            let join = self.fresh();
+            let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+            let mut arms: Vec<(Const, BlockId)> = Vec::new();
+            let mut plan: Vec<(BlockId, Ty, crate::ty::Prim)> = Vec::new();
+            for m in &members {
+                let Ty::TypedArray(prim) = m else { continue };
+                let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
+                let b = self.fresh();
+                arms.push((Const::Int(i64::from(t)), b));
+                plan.push((b, m.clone(), *prim));
+            }
+            let default = self.fresh();
+            self.terminate(Term::Switch { scrutinee: tag, arms, default });
+            let checked_opt = ty.is_opt() || matches!(ty, Ty::Unknown | Ty::Any);
+            for (b, m, prim) in plan {
+                self.start(b);
+                let read = self.sum_get(&of, &m, o.clone());
+                let held = self.into_temp(read, m, Repr::F64);
+                let base = held.local().expect("`into_temp` answers a local");
+                if !checked_opt || self.proved_in_range(node) {
+                    self.bounds_check(held, idx.clone(), node, whole.clone());
+                    let load = RValue::Load(Place::Index { base, index: Box::new(idx.clone()) });
+                    let (load, elem_ty, er) = self.elem_after_load(prim, load);
+                    let (rv, t, r) = self.convert(load, elem_ty, er, &ty, repr);
+                    let v = self.materialise(rv, t, r);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+                    self.terminate(Term::Goto(join));
+                    continue;
+                }
+                let len = self.into_temp(RValue::Len(held), Ty::Num, Repr::Int);
+                let below = self.into_temp(
+                    RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let above = self.into_temp(
+                    RValue::Binary(BinOp::Lt, idx.clone(), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let mut in_range =
+                    self.into_temp(RValue::Binary(BinOp::BitAnd, below, above), Ty::Bool, Repr::Int);
+                if let Some(w) = whole.clone() {
+                    let ok = self.integral(w, Repr::F64);
+                    in_range = self.into_temp(
+                        RValue::Binary(BinOp::BitAnd, in_range, ok),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                }
+                let have = self.fresh();
+                let missing = self.fresh();
+                self.terminate(Term::If { cond: in_range, then: have, else_: missing });
+                self.start(have);
+                let load = RValue::Load(Place::Index { base, index: Box::new(idx.clone()) });
+                let (load, elem_ty, er) = self.elem_after_load(prim, load);
+                let (rv, t, r) = self.convert(load, elem_ty, er, &ty, repr);
+                let v = self.materialise(rv, t, r);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+                self.terminate(Term::Goto(join));
+                self.start(missing);
+                let (rv, t, r) = self.convert(
+                    RValue::Use(Operand::Const(Const::Undef)),
+                    Ty::Undef,
+                    Repr::F64,
+                    &ty,
+                    repr,
+                );
+                let v = self.materialise(rv, t, r);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+                self.terminate(Term::Goto(join));
+            }
+            self.start(default);
+            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(invalid));
+            self.terminate(Term::Unreachable);
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+        }
         // A union of sequences that disagree about the element: a switch over
         // the tag, each arm reading its member at that member's own type and
         // converting to the union the read was typed as.

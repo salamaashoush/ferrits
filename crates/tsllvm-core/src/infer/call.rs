@@ -1288,9 +1288,13 @@ impl<'a> Infer<'a> {
     /// What a stream carries, off the type argument where one is written.
     ///
     /// Bytes by default, because that is what a body is. A chunk has to be a
-    /// counted pointer, since it travels through a promise and the promise is
-    /// given the pair that releases it, so a stream of numbers is refused by
-    /// name rather than answered wrongly.
+    /// non-nullable counted pointer (`ptr` ABI with a `TsElemOps` pair), since
+    /// `runtime/stream.c` queues chunks as `void *`, retains/releases them
+    /// through `chunk_ops`, and hands `chunk_ops` to the promise a read
+    /// answers. Strings, typed arrays, classes, object shapes, builtins
+    /// (`VideoFrame`, `AudioData`, ...), and non-optional unions/sums of
+    /// counted values all satisfy this; unboxed primitives like `number` or
+    /// `boolean` are refused by name rather than answered wrongly.
     fn chunk_arg(&mut self, n: &'a NewExpression<'a>, at: usize, what: &str) -> Ty {
         let Some(a) = &n.type_arguments else {
             return Ty::TypedArray(crate::ty::Prim::U8);
@@ -1299,15 +1303,18 @@ impl<'a> Infer<'a> {
             return Ty::TypedArray(crate::ty::Prim::U8);
         };
         let t = self.resolve(p);
-        match t {
-            Ty::Str | Ty::TypedArray(_) => t,
-            other => {
-                self.err(
-                    n.span,
-                    format!("a `{what}` carries `Uint8Array` or `string` chunks here; this one says {}", self.a.show(&other)),
-                );
-                Ty::TypedArray(crate::ty::Prim::U8)
-            }
+        let ok = !t.is_opt()
+            && !matches!(t.inner(), Ty::Awaitable(_) | Ty::Addon(_))
+            && crate::own::table::runtime_counts(&t)
+            && t.ll_held(crate::ty::Repr::F64) == "ptr";
+        if ok {
+            t
+        } else {
+            self.err(
+                n.span,
+                format!("a `{what}` carries counted object/string/typed-array chunks here; this one says {}", self.a.show(&t)),
+            );
+            Ty::TypedArray(crate::ty::Prim::U8)
         }
     }
 

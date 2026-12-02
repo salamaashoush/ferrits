@@ -1,6 +1,13 @@
 import { strictEqual } from "node:assert";
-import { MediaStream, MediaStreamTrack, MediaRecorder, type BlobEvent } from "tsllvm:media";
-import { VideoFrame } from "tsllvm:webcodecs";
+import {
+  MediaStream,
+  MediaStreamTrack,
+  MediaRecorder,
+  MediaStreamTrackProcessor,
+  MediaStreamTrackGenerator,
+  type BlobEvent,
+} from "tsllvm:media";
+import { VideoFrame, AudioData } from "tsllvm:webcodecs";
 import { AudioContext } from "tsllvm:audio";
 
 async function main(): Promise<void> {
@@ -174,6 +181,56 @@ async function main(): Promise<void> {
   videoTrack.stop();
   strictEqual(stream.active, false);
   await ctx.close();
+
+  // 7. MediaStreamTrackGenerator + MediaStreamTrackProcessor (video & audio insertable streams)
+  const vGen = new MediaStreamTrackGenerator({ kind: "video" });
+  const vProc = new MediaStreamTrackProcessor({ track: vGen, maxBufferSize: 2 });
+  const vWriter = vGen.writable.getWriter();
+  const vReader = vProc.readable.getReader();
+  const vPx = new Uint8Array(8 * 8 * 4);
+  for (let i = 0; i < 8 * 8; i++) {
+    vPx[i * 4] = 90;
+    vPx[i * 4 + 1] = 180;
+    vPx[i * 4 + 2] = 45;
+    vPx[i * 4 + 3] = 255;
+  }
+  await vWriter.write(new VideoFrame(vPx, { format: "RGBA", codedWidth: 8, codedHeight: 8, timestamp: 1234 }));
+  const vRead = await vReader.read();
+  strictEqual(vRead.done, false);
+  strictEqual(vRead.value instanceof VideoFrame, true);
+  const gotVf = vRead.value as VideoFrame;
+  strictEqual(gotVf.codedWidth, 8);
+  strictEqual(gotVf.timestamp, 1234);
+  gotVf.close();
+  await vWriter.close();
+  const vEnd = await vReader.read();
+  strictEqual(vEnd.done, true);
+
+  const aGen = new MediaStreamTrackGenerator({ kind: "audio" });
+  const aProc = new MediaStreamTrackProcessor({ track: aGen });
+  const aWriter = aGen.writable.getWriter();
+  const aReader = aProc.readable.getReader();
+  const adSamples = new Float32Array(256);
+  adSamples.fill(0.5);
+  await aWriter.write(new AudioData({
+    format: "f32-planar",
+    sampleRate: 48000,
+    numberOfFrames: 256,
+    numberOfChannels: 1,
+    timestamp: 5000,
+    data: adSamples,
+  }));
+  const aRead = await aReader.read();
+  strictEqual(aRead.done, false);
+  strictEqual(aRead.value instanceof AudioData, true);
+  const gotAd = aRead.value as AudioData;
+  strictEqual(gotAd.numberOfFrames, 256);
+  strictEqual(gotAd.sampleRate, 48000);
+  gotAd.close();
+  await aWriter.close();
+  const aEnd = await aReader.read();
+  strictEqual(aEnd.done, true);
+
   console.log("media capture & recorder: ok");
 }
 

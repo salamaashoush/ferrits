@@ -6,4 +6,7 @@ export {
   MediaDevices,
   MediaRecorder,
   BlobEvent,
+  MediaStreamTrackProcessor,
+  MediaStreamTrackGenerator,
+  CanvasCaptureMediaStreamTrack,
 } from "tsllvm:media";

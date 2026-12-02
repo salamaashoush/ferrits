@@ -138,5 +138,7 @@ TsArray *ts_gpu_features(TsGpuValue *value);
 double ts_gpu_limit(TsGpuValue *value, TsString *name);
 double ts_gpu_adapter_number(TsGpuValue *adapter, double field);
 TsArray *ts_gpu_wgsl_features(TsGpuValue *instance);
+TsGpuValue *ts_gpu_create_external_texture(TsGpuValue *device, TsGpuValue *view,
+    TsString *label, double width, double height, TsString *color_space);
 
 #endif

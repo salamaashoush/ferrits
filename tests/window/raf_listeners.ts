@@ -1,4 +1,13 @@
-import { Window, coalesceWindowEvents, type WindowEvent } from "tsllvm:window";
+import {
+  Window,
+  coalesceWindowEvents,
+  KeyboardEvent,
+  PointerEvent,
+  WheelEvent,
+  FocusEvent,
+  toDOMEvent,
+  type WindowEvent,
+} from "tsllvm:window";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);
@@ -117,6 +126,28 @@ async function main(): Promise<void> {
       "coalesceWindowEvents sums deltaX/deltaY and keeps latest position/timestamp");
     check(coalesced[1]!.buttons === 2 && coalesced[1]!.deltaX === 1, "button mask change starts a new event");
     check(coalesced[2]!.type === "keyDown", "intervening keyDown is preserved");
+
+    // 2d. Standard W3C DOM input Event classes & toDOMEvent() adapter
+    const domKey = toDOMEvent(baseEv({ type: "keyDown", code: "KeyW", key: "W", modifiers: 1 | 2, repeat: true }));
+    check(domKey instanceof KeyboardEvent, "keyDown converts to KeyboardEvent");
+    if (domKey instanceof KeyboardEvent) {
+      check(domKey.type === "keydown" && domKey.code === "KeyW" && domKey.key === "W", "KeyboardEvent fields match");
+      check(domKey.shiftKey && domKey.ctrlKey && !domKey.altKey && !domKey.metaKey, "modifier bitmask decoded");
+      check(domKey.getModifierState("Control") && domKey.getModifierState("Shift"), "getModifierState works");
+      check(domKey.repeat === true, "repeat flag preserved");
+    }
+    const domPtr = toDOMEvent(baseEv({ type: "pointerMove", x: 42, y: 84, deltaX: 5, deltaY: -3, buttons: 1, pressure: 0.75 }));
+    check(domPtr instanceof PointerEvent, "pointerMove converts to PointerEvent");
+    if (domPtr instanceof PointerEvent) {
+      check(domPtr.clientX === 42 && domPtr.clientY === 84 && domPtr.movementX === 5 && domPtr.movementY === -3,
+        "PointerEvent coordinates and deltas match");
+      check(domPtr.pressure === 0.75 && domPtr.getCoalescedEvents().length === 1, "PointerEvent pressure & coalesced");
+    }
+    const domWheel = toDOMEvent(baseEv({ type: "wheel", deltaX: 0, deltaY: -120, deltaUnit: "line" }));
+    check(domWheel instanceof WheelEvent && domWheel.deltaMode === WheelEvent.DOM_DELTA_LINE && domWheel.deltaY === -120,
+      "wheel converts to WheelEvent");
+    const domFocus = toDOMEvent(baseEv({ type: "focus" }));
+    check(domFocus instanceof FocusEvent && domFocus.type === "focus", "focus converts to FocusEvent");
 
     // 3. Game-window ergonomics: devicePixelRatio, min/max size, mouse grab, drainEvents
     check(window.devicePixelRatio === window.scale && window.devicePixelRatio > 0,

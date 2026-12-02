@@ -109,6 +109,8 @@ members! {
         fn getBindGroupLayout(GPUValue, Num) -> GPUValue = Lower::Rt("ts_gpu_bind_group_layout", &[At(0), At(1)]);
         fn importExternalTexture(GPUValue, JsValue, Str, Str) -> GPUValue =
             Lower::Rt("ts_gpu_import_external_texture", &[At(0), At(1), At(2), At(3)]);
+        fn createExternalTexture(GPUValue, GPUValue, Str, Num, Num, Str) -> GPUValue =
+            Lower::Rt("ts_gpu_create_external_texture", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
         fn copyExternalImage(GPUValue, JsValue, (Rec<GPUExternalCopyRaw>), (Rec<GPUTextureCopyRaw>), (Rec<GPUExtentRaw>)) -> Void =
             Lower::Rt("ts_gpu_copy_external_image", &[At(0), At(1), At(2), At(3), At(4)]);
         fn setImmediates(GPUValue, Num, ArrayBuffer, Num, Num) -> Void =

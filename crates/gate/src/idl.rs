@@ -556,7 +556,10 @@ fn member(text: &str) -> Result<Option<Member>, String> {
     let text = match ["getter ", "setter ", "deleter "].iter().find_map(|p| text.strip_prefix(p)) {
         Some(rest) => {
             let open = matching(rest).ok_or_else(|| format!("a special operation with no arguments: {text}"))?;
-            if last_word(&rest[..open]).is_none() || rest[..open].trim_end().ends_with(')') {
+            let head = rest[..open].trim();
+            // An unnamed special operation (`getter ImageTrack (unsigned long index)`)
+            // carries only its return type before `(`, with no operation name.
+            if head.is_empty() || head.ends_with(')') || !head.contains(char::is_whitespace) {
                 return Ok(None);
             }
             rest.to_string()

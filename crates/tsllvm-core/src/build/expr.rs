@@ -6745,6 +6745,20 @@ impl<'a> Builder<'a> {
                     let wr = self.node_repr(node);
                     return Ok(self.convert(rv, t, r, &want, wr));
                 }
+                if let Some(Ty::Sum(sum_id)) = obj
+                    && crate::ty::typed_array_union_elem(&self.a.sums[sum_id as usize].members) == Some(Ty::Num)
+                {
+                    let op = if u.operator == oxc_syntax::operator::UpdateOperator::Increment {
+                        BinOp::Add
+                    } else {
+                        BinOp::Sub
+                    };
+                    let (rv, t, r) = self.typed_union_index_rmw(m, sum_id, Some(op), None, !u.prefix)?;
+                    let node = u.node_id();
+                    let want = self.node_ty(node);
+                    let wr = self.node_repr(node);
+                    return Ok(self.convert(rv, t, r, &want, wr));
+                }
                 self.index_place(m, m.node_id())?
             }
             Upd::Other => {

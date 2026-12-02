@@ -502,7 +502,7 @@ void tsi_stream_discard(TsStream *s) {
 }
 
 int tsi_stream_whole(const TsStream *s) {
-  if (!s || s->chunk_ops == &ts_elem_str || s->state == STREAM_ERRORED) return 0;
+  if (!s || s->chunk_ops != &ts_elem_array || s->state == STREAM_ERRORED) return 0;
   return s->state != STREAM_OPEN || s->closing;
 }
 
@@ -520,7 +520,7 @@ char *tsi_stream_take_all(TsStream *s, int64_t *n) {
   // it was given: `closing` is the source saying there is no more, and the
   // state does not follow until the queue has run out. Only a stream still
   // being filled has nothing to say.
-  if (!s || (s->state == STREAM_OPEN && !s->closing)) return NULL;
+  if (!s || s->chunk_ops != &ts_elem_array || (s->state == STREAM_OPEN && !s->closing)) return NULL;
   s->disturbed = 1;
   int64_t total = 0;
   for (StreamChunk *c = s->head; c; c = c->next) {

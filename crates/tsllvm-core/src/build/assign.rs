@@ -331,6 +331,146 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(answer), Ty::Num, Repr::F64))
     }
 
+    /// Compound read-modify-write (`+=`, `-=`, `++`, `--`, etc.) on an indexed
+    /// element of a union of numeric typed arrays (e.g. `Uint8ClampedArray | Float16Array`).
+    pub(in crate::build) fn typed_union_index_rmw(
+        &mut self,
+        m: &'a ComputedMemberExpression<'a>,
+        sum_id: u32,
+        bin: Option<BinOp>,
+        rhs: Option<&'a Expression<'a>>,
+        want_old: bool,
+    ) -> R<(RValue, Ty, Repr)> {
+        let of = Ty::Sum(sum_id);
+        let members = self.a.sums[sum_id as usize].members.clone();
+        let (orv, ot, or_) = self.expr(&m.object)?;
+        let o = self.materialise(orv, ot, or_);
+        let (irv, it, ir) = self.expr(&m.expression)?;
+        let num = it.is_num();
+        let raw_idx = self.materialise(irv, it, ir);
+        let whole = (ir == Repr::F64 && num).then(|| raw_idx.clone());
+        let idx = self.to_int(raw_idx);
+
+        // Read the current element (or NaN if out of range) before evaluating `rhs`.
+        let old = self.temp(Ty::Num, Repr::F64);
+        let read_join = self.fresh();
+        let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+        let mut read_arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut read_plan: Vec<(BlockId, Ty, crate::ty::Prim)> = Vec::new();
+        for member in &members {
+            let Ty::TypedArray(prim) = member else { continue };
+            let Some((_, t)) = self.a.slot_of(&of, member) else { continue };
+            let b = self.fresh();
+            read_arms.push((Const::Int(i64::from(t)), b));
+            read_plan.push((b, member.clone(), *prim));
+        }
+        let read_default = self.fresh();
+        self.terminate(Term::Switch { scrutinee: tag.clone(), arms: read_arms, default: read_default });
+        for (b, member, prim) in read_plan {
+            self.start(b);
+            let held = self.into_temp(self.sum_get(&of, &member, o.clone()), member, Repr::F64);
+            let base = held.local().expect("`into_temp` answers a local");
+            let len = self.into_temp(RValue::Len(held), Ty::Num, Repr::Int);
+            let nonneg = self.into_temp(
+                RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let below = self.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
+            let mut in_range = self.into_temp(RValue::Binary(BinOp::BitAnd, nonneg, below), Ty::Bool, Repr::Int);
+            if let Some(w) = whole.clone() {
+                let ok = self.integral(w, Repr::F64);
+                in_range = self.into_temp(RValue::Binary(BinOp::BitAnd, in_range, ok), Ty::Bool, Repr::Int);
+            }
+            let have = self.fresh();
+            let missing = self.fresh();
+            self.terminate(Term::If { cond: in_range, then: have, else_: missing });
+            self.start(have);
+            let rv = RValue::Load(Place::Index { base, index: Box::new(idx.clone()) });
+            let (widened, _, _) = self.convert(rv, Ty::Num, prim.repr(), &Ty::Num, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(old), widened));
+            self.terminate(Term::Goto(read_join));
+            self.start(missing);
+            self.emit(StmtKind::Assign(
+                Place::Local(old),
+                RValue::Use(Operand::Const(Const::F64(f64::NAN.to_bits()))),
+            ));
+            self.terminate(Term::Goto(read_join));
+        }
+        self.start(read_default);
+        let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(invalid));
+        self.terminate(Term::Unreachable);
+        self.start(read_join);
+
+        let rhs = match rhs {
+            Some(e) => {
+                let (rrv, rt, rr) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+                self.materialise(rrv, rt, rr)
+            }
+            None => Operand::Const(Const::F64(1.0f64.to_bits())),
+        };
+        let current = Operand::Copy(Place::Local(old));
+        let res = match bin {
+            None => {
+                let rv = RValue::Call { func: Callee::Intrinsic("llvm.pow.f64".into(), "double"), args: vec![current, rhs] };
+                self.into_temp(rv, Ty::Num, Repr::F64)
+            }
+            Some(bin) if is_bitwise(bin) => {
+                let (rv, t, r) =
+                    self.bitwise(bin, (current, Ty::Num, Repr::F64), (rhs, Ty::Num, Repr::F64), Ty::Num, Repr::Int);
+                let (rv, t, r) = self.convert(rv, t, r, &Ty::Num, Repr::F64);
+                self.materialise(rv, t, r)
+            }
+            Some(bin) => self.into_temp(RValue::Binary(bin, current, rhs), Ty::Num, Repr::F64),
+        };
+
+        // Store back into the active typed array if in bounds.
+        let store_join = self.fresh();
+        let mut store_arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut store_plan: Vec<(BlockId, Ty, crate::ty::Prim)> = Vec::new();
+        for member in &members {
+            let Ty::TypedArray(prim) = member else { continue };
+            let Some((_, t)) = self.a.slot_of(&of, member) else { continue };
+            let b = self.fresh();
+            store_arms.push((Const::Int(i64::from(t)), b));
+            store_plan.push((b, member.clone(), *prim));
+        }
+        let store_default = self.fresh();
+        self.terminate(Term::Switch { scrutinee: tag, arms: store_arms, default: store_default });
+        for (b, member, prim) in store_plan {
+            self.start(b);
+            let held = self.into_temp(self.sum_get(&of, &member, o.clone()), member, Repr::F64);
+            let base = held.local().expect("`into_temp` answers a local");
+            let len = self.into_temp(RValue::Len(held), Ty::Num, Repr::Int);
+            let nonneg = self.into_temp(
+                RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let below = self.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
+            let mut in_range = self.into_temp(RValue::Binary(BinOp::BitAnd, nonneg, below), Ty::Bool, Repr::Int);
+            if let Some(w) = whole.clone() {
+                let ok = self.integral(w, Repr::F64);
+                in_range = self.into_temp(RValue::Binary(BinOp::BitAnd, in_range, ok), Ty::Bool, Repr::Int);
+            }
+            let do_store = self.fresh();
+            self.terminate(Term::If { cond: in_range, then: do_store, else_: store_join });
+            self.start(do_store);
+            let stored = self.to_elem(prim, res.clone());
+            self.emit(StmtKind::Assign(Place::Index { base, index: Box::new(idx.clone()) }, RValue::Use(stored)));
+            self.terminate(Term::Goto(store_join));
+        }
+        self.start(store_default);
+        let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(invalid));
+        self.terminate(Term::Unreachable);
+        self.start(store_join);
+
+        let answer = if want_old { Operand::Copy(Place::Local(old)) } else { res };
+        Ok((RValue::Use(answer), Ty::Num, Repr::F64))
+    }
+
     /// `&&=`, `||=` and `??=` into a typed array. An element that is there is
     /// a number, never nullish, so `??=` leaves it; past the end the read is
     /// `undefined`, and the store the right side would make is dropped the way
@@ -1508,6 +1648,79 @@ impl<'a> Builder<'a> {
                 let bin = compound_binop(a.operator);
                 let (rv, t, r) = self.typed_index_rmw(m, prim, bin, Some(&a.right), false)?;
                 return Ok(self.convert(rv, t, r, &want, wr));
+            }
+            if let Some(Ty::Sum(u)) = obj_ty
+                && let Some(elem_ty) = crate::ty::typed_array_union_elem(&self.a.sums[u as usize].members)
+            {
+                let node = a.node_id();
+                let want = self.node_ty(node);
+                let wr = self.node_repr(node);
+                if a.operator == AssignmentOperator::Assign {
+                    let of = Ty::Sum(u);
+                    let members = self.a.sums[u as usize].members.clone();
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let o = self.materialise(orv, ot, or_);
+                    let (irv, it, ir) = self.expr(&m.expression)?;
+                    let num = it.is_num();
+                    let raw_idx = self.materialise(irv, it, ir);
+                    let whole = (ir == Repr::F64 && num).then(|| raw_idx.clone());
+                    let idx = self.to_int(raw_idx);
+                    let rr = self.node_repr(a.right.node_id());
+                    let (vrv, vt, vr) = self.expr_as(&a.right, &elem_ty, rr)?;
+                    let v = self.materialise(vrv, vt.clone(), vr);
+                    let join = self.fresh();
+                    let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
+                    let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                    let mut plan: Vec<(BlockId, Ty, crate::ty::Prim)> = Vec::new();
+                    for member in &members {
+                        let Ty::TypedArray(prim) = member else { continue };
+                        let Some((_, t)) = self.a.slot_of(&of, member) else { continue };
+                        let b = self.fresh();
+                        arms.push((Const::Int(i64::from(t)), b));
+                        plan.push((b, member.clone(), *prim));
+                    }
+                    let default = self.fresh();
+                    self.terminate(Term::Switch { scrutinee: tag, arms, default });
+                    for (b, member, prim) in plan {
+                        self.start(b);
+                        let held = self.into_temp(self.sum_get(&of, &member, o.clone()), member, Repr::F64);
+                        let base = held.local().expect("`into_temp` answers a local");
+                        let len = self.into_temp(RValue::Len(held), Ty::Num, Repr::Int);
+                        let nonneg = self.into_temp(
+                            RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let below = self.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
+                        let mut in_range =
+                            self.into_temp(RValue::Binary(BinOp::BitAnd, nonneg, below), Ty::Bool, Repr::Int);
+                        if let Some(w) = whole.clone() {
+                            let ok = self.integral(w, Repr::F64);
+                            in_range =
+                                self.into_temp(RValue::Binary(BinOp::BitAnd, in_range, ok), Ty::Bool, Repr::Int);
+                        }
+                        let do_store = self.fresh();
+                        self.terminate(Term::If { cond: in_range, then: do_store, else_: join });
+                        self.start(do_store);
+                        let stored = self.to_elem(prim, v.clone());
+                        self.emit(StmtKind::Assign(
+                            Place::Index { base, index: Box::new(idx.clone()) },
+                            RValue::Use(stored),
+                        ));
+                        self.terminate(Term::Goto(join));
+                    }
+                    self.start(default);
+                    let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(invalid));
+                    self.terminate(Term::Unreachable);
+                    self.start(join);
+                    return Ok(self.convert(RValue::Use(v), vt, vr, &want, wr));
+                }
+                if elem_ty == Ty::Num {
+                    let bin = compound_binop(a.operator);
+                    let (rv, t, r) = self.typed_union_index_rmw(m, u, bin, Some(&a.right), false)?;
+                    return Ok(self.convert(rv, t, r, &want, wr));
+                }
             }
         }
         // An element of an array read before it is written, which every

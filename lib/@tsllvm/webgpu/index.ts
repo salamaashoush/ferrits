@@ -100,7 +100,7 @@ export interface GPUBindGroupLayoutEntry {
 // external texture never mentions the browser.
 export interface GPUImageSource { readonly raw: object; }
 export interface GPUExternalTextureDescriptor extends GPUObjectDescriptorBase {
-  source: GPUImageSource;
+  source: GPUCopyExternalImageSource;
   colorSpace?: "srgb" | "display-p3";
 }
 export interface GPUOrigin2DDict { x?: number; y?: number; }
@@ -983,6 +983,35 @@ export class GPUDevice extends GPUObject {
     }
     return new GPUBindGroup(raw.createBindGroup(this._handle, label, descriptor.layout._handle, resources, bindings), label);
   }
+  importExternalTexture(descriptor: GPUExternalTextureDescriptor): GPUExternalTexture {
+    const label = (descriptor.label ?? "").toWellFormed();
+    const colorSpace = descriptor.colorSpace ?? "srgb";
+    if (colorSpace !== "srgb" && colorSpace !== "display-p3") {
+      throw new TypeError("Invalid PredefinedColorSpace");
+    }
+    const source = descriptor.source;
+    const width = source._externalWidth();
+    const height = source._externalHeight();
+    if (width <= 0 || height <= 0) {
+      throw new DOMException("External texture source has zero size", "OperationError");
+    }
+    const texture = this.createTexture({
+      label,
+      size: [width, height],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    this.queue.copyExternalImageToTexture(
+      { source },
+      { texture, colorSpace, premultipliedAlpha: true },
+      [width, height],
+    );
+    const view = texture.createView();
+    return new GPUExternalTexture(
+      raw.createExternalTexture(this._handle, view._handle, label, width, height, colorSpace),
+      label,
+    );
+  }
   pushErrorScope(filter: GPUErrorFilter): void { raw.pushErrorScope(this._handle, filter); }
   async popErrorScope(): Promise<GPUError | null> {
     const error = await raw.popErrorScope(this._handle);
@@ -1131,9 +1160,12 @@ export class GPUCanvasContext<C = GPUCanvasTarget> {
       throw new TypeError(format + " is not a canvas format");
     }
     const colorSpace = configuration.colorSpace ?? "srgb";
+    if (colorSpace !== "srgb" && colorSpace !== "display-p3") {
+      throw new TypeError("Invalid PredefinedColorSpace");
+    }
     const toneMappingMode = configuration.toneMapping?.mode ?? "standard";
-    if (colorSpace !== "srgb" || toneMappingMode !== "standard") {
-      throw new TypeError("an offscreen canvas here is srgb with standard tone mapping");
+    if (toneMappingMode !== "standard" && toneMappingMode !== "extended") {
+      throw new TypeError("Invalid GPUCanvasToneMappingMode");
     }
     const formats: GPUTextureFormat[] = [];
     for (const view of configuration.viewFormats ?? []) formats.push(view);
@@ -1152,6 +1184,9 @@ export class GPUCanvasContext<C = GPUCanvasTarget> {
   /// Whether what the texture holds is opaque, which the standard says of
   /// `alphaMode: "opaque"` whatever the alpha channel was written as.
   _opaque(): boolean { return (this.settings?.alphaMode ?? "opaque") === "opaque"; }
+
+  /// Whether the offscreen canvas was configured in Display P3.
+  _displayP3(): boolean { return this.settings?.colorSpace === "display-p3"; }
 
   /// The canvas took the texture: the next `getCurrentTexture` makes another.
   _expire(): void { this.forget(); }

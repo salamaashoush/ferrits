@@ -411,3 +411,22 @@ export class Window {
     raw.close(this.handle);
   }
 }
+
+export {
+  UIEvent,
+  KeyboardEvent,
+  MouseEvent,
+  PointerEvent,
+  WheelEvent,
+  FocusEvent,
+  GamepadEvent,
+  toDOMEvent,
+  type UIEventInit,
+  type EventModifierInit,
+  type KeyboardEventInit,
+  type MouseEventInit,
+  type PointerEventInit,
+  type WheelEventInit,
+  type FocusEventInit,
+  type GamepadEventInit,
+} from "./events.ts";

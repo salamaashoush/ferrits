@@ -3110,7 +3110,23 @@ pub fn sequence_union(members: &[Ty]) -> bool {
     };
     !members.is_empty()
         && !agree
-        && members.iter().all(|m| matches!(m, Ty::Tuple(_) | Ty::Array(_) | Ty::MatchResult | Ty::TemplateStrings))
+        && members.iter().all(|m| {
+            matches!(m, Ty::Tuple(_) | Ty::Array(_) | Ty::MatchResult | Ty::TemplateStrings | Ty::TypedArray(_))
+        })
+}
+
+/// Element type when every member of a union is a typed array sharing the same
+/// JavaScript element type (`number` or `bigint`), e.g. `Uint8ClampedArray | Float16Array`.
+pub fn typed_array_union_elem(members: &[Ty]) -> Option<Ty> {
+    let first = match members.first()? {
+        Ty::TypedArray(p) => p.elem_ty(),
+        _ => return None,
+    };
+    if members.iter().all(|m| matches!(m, Ty::TypedArray(p) if p.elem_ty() == first)) {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 /// The position an index written as a non-negative integer literal names.

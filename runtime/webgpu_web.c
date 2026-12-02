@@ -534,6 +534,14 @@ TsGpuValue *ts_gpu_import_external_texture(TsGpuValue *device, TsJsValue *source
   return gpu_wrap(tsi_js_wrap(handle), TSI_GPU_EXTERNAL_TEXTURE, device);
 }
 
+TsGpuValue *ts_gpu_create_external_texture(TsGpuValue *device, TsGpuValue *view,
+    TsString *label, double width, double height, TsString *color_space) {
+  (void)view; (void)label; (void)width; (void)height; (void)color_space;
+  (void)gpu_handle(device, TSI_GPU_DEVICE);
+  tsi_throw_dom("NotSupportedError",
+      "Use importExternalTexture from tsllvm:webgpu/browser for browser image sources");
+}
+
 void ts_gpu_copy_external_image(TsGpuValue *queue, TsJsValue *source,
     TsRecGPUExternalCopyRaw *layout, TsRecGPUTextureCopyRaw *destination,
     TsRecGPUExtentRaw *size) {

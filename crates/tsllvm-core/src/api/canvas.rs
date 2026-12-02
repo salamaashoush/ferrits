@@ -144,6 +144,10 @@ members! {
         fn image((Prim<U8>)) -> SkiaValue = Lower::Rt("ts_canvas_image", &[At(0)]);
         fn imagePixels((Prim<U8C>), Num, Num) -> SkiaValue =
             Lower::Rt("ts_canvas_image_pixels", &[At(0), At(1), At(2)]);
+        fn imagePixelsCs((Prim<U8C>), Num, Num, Num) -> SkiaValue =
+            Lower::Rt("ts_canvas_image_pixels_cs", &[At(0), At(1), At(2), At(3)]);
+        fn imagePixelsF16((Prim<F16>), Num, Num, Num) -> SkiaValue =
+            Lower::Rt("ts_canvas_image_pixels_f16", &[At(0), At(1), At(2), At(3)]);
         fn imageWidth(SkiaValue) -> Num = Lower::Rt("ts_canvas_image_width", &[At(0)]);
         fn imageHeight(SkiaValue) -> Num = Lower::Rt("ts_canvas_image_height", &[At(0)]);
         fn drawImage(SkiaValue, SkiaValue, Num, Num, Num, Num, Num, Num, Num, Num) -> Void =
@@ -152,12 +156,12 @@ members! {
         fn putPixels(SkiaValue, SkiaValue, Num, Num, Num, Num, Num, Num) -> Void =
             Lower::Rt("ts_canvas_put_pixels",
                 &[At(0), At(1), At(2), At(3), At(4), At(5), At(6), At(7)]);
-        fn readPixels(SkiaValue, Num, Num, Num, Num, (Prim<U8C>)) -> Num =
+        fn readPixels(SkiaValue, Num, Num, Num, Num, (Prim<U8C>), Num) -> Num =
             Lower::Rt("ts_canvas_read_pixels",
-                &[At(0), At(1), At(2), At(3), At(4), At(5)]);
-        fn readPixelsF16(SkiaValue, Num, Num, Num, Num, (Prim<F16>)) -> Num =
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+        fn readPixelsF16(SkiaValue, Num, Num, Num, Num, (Prim<F16>), Num) -> Num =
             Lower::Rt("ts_canvas_read_pixels_f16",
-                &[At(0), At(1), At(2), At(3), At(4), At(5)]);
+                &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
 
         // The context every canvas on this thread shares, on a device the
         // runtime made, and the canvases a program makes rather than a
@@ -165,7 +169,7 @@ members! {
         fn sharedContext() -> SkiaValue = Lower::Rt("ts_canvas_shared_context", &[]);
         fn contextDevice(SkiaValue) -> GPUValue = Lower::Rt("ts_canvas_context_device", &[At(0)]);
         fn contextAdapter(SkiaValue) -> GPUValue = Lower::Rt("ts_canvas_context_adapter", &[At(0)]);
-        fn offscreen(SkiaValue, Num, Num, Bool, Bool) -> SkiaValue =
+        fn offscreen(SkiaValue, Num, Num, Bool, Num) -> SkiaValue =
             Lower::Rt("ts_canvas_offscreen", &[At(0), At(1), At(2), At(3), At(4)]);
         fn retarget(SkiaValue, SkiaValue, GPUValue, Num, Num) -> Void =
             Lower::Rt("ts_canvas_retarget", &[At(0), At(1), At(2), At(3), At(4)]);

@@ -26,3 +26,14 @@ export {
 } from "./recorder.ts";
 
 export { WebmMuxer, type WebmVideoTrack, type WebmAudioTrack } from "./webm.ts";
+
+export {
+  MediaStreamTrackProcessor,
+  MediaStreamTrackGenerator,
+  CanvasCaptureMediaStreamTrack,
+  captureCanvasStream,
+  type MediaStreamTrackProcessorInit,
+  type MediaStreamTrackGeneratorInit,
+  type MediaStreamFrame,
+  type CapturableCanvas,
+} from "./streams.ts";

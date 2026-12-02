@@ -135,25 +135,21 @@ export interface CanvasRenderingContext2DSettings {
 /// is what `getContextAttributes` answers.
 function settledSettings(given: CanvasRenderingContext2DSettings | null | undefined):
     CanvasRenderingContext2DSettings {
-  const settings: CanvasRenderingContext2DSettings = {
+  const colorSpace = given?.colorSpace ?? "srgb";
+  if (colorSpace !== "srgb" && colorSpace !== "display-p3") {
+    throw new TypeError("Unknown canvas colorSpace '" + String(colorSpace) + "'");
+  }
+  const colorType = given?.colorType ?? "unorm8";
+  if (colorType !== "unorm8" && colorType !== "float16") {
+    throw new TypeError("Unknown canvas colorType '" + String(colorType) + "'");
+  }
+  return {
     alpha: given?.alpha ?? true,
     desynchronized: given?.desynchronized ?? false,
-    colorSpace: given?.colorSpace ?? "srgb",
-    colorType: given?.colorType ?? "unorm8",
+    colorSpace,
+    colorType,
     willReadFrequently: given?.willReadFrequently ?? false,
   };
-  // The two this build draws in one way only are refused by name rather than
-  // drawn in the other: a wide-gamut canvas drawn as sRGB would be a
-  // different picture with no error to say so.
-  if (settings.colorSpace !== "srgb") {
-    throw domError("NotSupportedError",
-      "a canvas in " + settings.colorSpace + " is not built; this build draws in srgb");
-  }
-  if (settings.colorType !== "unorm8") {
-    throw domError("NotSupportedError",
-      "a canvas of " + settings.colorType + " pixels is not built; this build draws in unorm8");
-  }
-  return settings;
 }
 
 /// The 2D drawing state and every member the standard gives a context, which
@@ -885,9 +881,16 @@ class CanvasContextState {
     if (typeof widthOrData === "number") {
       const w = Math.abs(Math.trunc(widthOrData)), h = Math.abs(Math.trunc(height ?? 0));
       if (w === 0 || h === 0) throw domError("IndexSizeError", "an ImageData has a positive size");
-      return new ImageData(w, h, settings);
+      const resolved: ImageDataSettings = {
+        colorSpace: settings?.colorSpace ?? this._settings.colorSpace ?? "srgb",
+        pixelFormat: settings?.pixelFormat ?? (this._settings.colorType === "float16" ? "rgba-float16" : "rgba-unorm8"),
+      };
+      return new ImageData(w, h, resolved);
     }
-    return new ImageData(widthOrData.width, widthOrData.height);
+    return new ImageData(widthOrData.width, widthOrData.height, {
+      colorSpace: widthOrData.colorSpace,
+      pixelFormat: widthOrData.pixelFormat,
+    });
   }
 
   /// The pixels under a rectangle, which waits for the device.
@@ -902,10 +905,18 @@ class CanvasContextState {
     sx = Math.trunc(sx); sy = Math.trunc(sy); sw = Math.trunc(sw); sh = Math.trunc(sh);
     if (sw === 0 || sh === 0) throw domError("IndexSizeError", "that rectangle is empty");
     const width = Math.abs(sw), height = Math.abs(sh);
-    const data = new ImageData(width, height, settings);
+    const resolved: ImageDataSettings = {
+      colorSpace: settings?.colorSpace ?? this._settings.colorSpace ?? "srgb",
+      pixelFormat: settings?.pixelFormat ?? (this._settings.colorType === "float16" ? "rgba-float16" : "rgba-unorm8"),
+    };
+    const data = new ImageData(width, height, resolved);
     const x = sw < 0 ? sx + sw : sx;
     const y = sh < 0 ? sy + sh : sy;
-    if (raw.readPixels(this._handle, x, y, width, height, data.data) === 0) {
+    const p3 = data.colorSpace === "display-p3" ? 1 : 0;
+    const ok = data.data instanceof Float16Array
+      ? raw.readPixelsF16(this._handle, x, y, width, height, data.data, p3)
+      : raw.readPixels(this._handle, x, y, width, height, data.data, p3);
+    if (ok === 0) {
       throw domError("OperationError", "the device could not read those pixels back");
     }
     return data;
@@ -926,7 +937,7 @@ class CanvasContextState {
     if (x + w > data.width) w = data.width - x;
     if (y + h > data.height) h = data.height - y;
     if (w <= 0 || h <= 0) return;
-    const image = raw.imagePixels(data.data, data.width, data.height);
+    const image = imageDataHandle(data);
     raw.putPixels(this._handle, image, dx, dy, x, y, w, h);
   }
 
@@ -1244,53 +1255,75 @@ export interface ImageDataSettings {
 }
 
 export type ImageDataPixelFormat = "rgba-unorm8" | "rgba-float16";
+export type ImageDataArray = Uint8ClampedArray | Float16Array;
 
-/// Settings an `ImageData` is made with, refused by name where this build
-/// cannot hold what they ask for.
-function checkImageSettings(settings: ImageDataSettings | undefined): PredefinedColorSpace {
-  const space = settings?.colorSpace ?? "srgb";
-  if (space !== "srgb") {
-    throw domError("NotSupportedError",
-      "ImageData in " + space + " is not built; this build reads and writes srgb");
+function resolveColorSpace(space: PredefinedColorSpace | undefined): PredefinedColorSpace {
+  const s = space ?? "srgb";
+  if (s !== "srgb" && s !== "display-p3") {
+    throw new TypeError("Unknown ImageData colorSpace '" + String(s) + "'");
   }
-  if ((settings?.pixelFormat ?? "rgba-unorm8") !== "rgba-unorm8") {
-    throw domError("NotSupportedError",
-      "ImageData with pixelFormat rgba-float16 is not built: its data is a union of two "
-      + "typed arrays, which this compiler does not index yet");
-  }
-  return space;
+  return s;
 }
 
-/// Pixels a program owns, in the standard's order and unpremultiplied.
+function resolvePixelFormat(format: ImageDataPixelFormat | undefined): ImageDataPixelFormat {
+  const f = format ?? "rgba-unorm8";
+  if (f !== "rgba-unorm8" && f !== "rgba-float16") {
+    throw new TypeError("Unknown ImageData pixelFormat '" + String(f) + "'");
+  }
+  return f;
+}
+
+function imageDataHandle(data: ImageData): SkiaValue {
+  const p3 = data.colorSpace === "display-p3" ? 1 : 0;
+  if (data.data instanceof Float16Array) {
+    return raw.imagePixelsF16(data.data, data.width, data.height, p3);
+  }
+  return raw.imagePixelsCs(data.data, data.width, data.height, p3);
+}
+
+/// Pixels a program owns, in the standard's order and unpremultiplied
+/// (`rgba-unorm8` over `Uint8ClampedArray` or `rgba-float16` over `Float16Array`,
+/// in `srgb` or `display-p3`).
 export class ImageData {
-  readonly data: Uint8ClampedArray;
+  readonly data: ImageDataArray;
   readonly width: number;
   readonly height: number;
-  readonly pixelFormat: ImageDataPixelFormat = "rgba-unorm8";
+  readonly pixelFormat: ImageDataPixelFormat;
   readonly colorSpace: PredefinedColorSpace;
 
   constructor(sw: number, sh: number, settings?: ImageDataSettings);
-  constructor(data: Uint8ClampedArray, sw: number, sh?: number, settings?: ImageDataSettings);
-  constructor(widthOrData: number | Uint8ClampedArray, widthOrHeight: number,
+  constructor(data: ImageDataArray, sw: number, sh?: number, settings?: ImageDataSettings);
+  constructor(widthOrData: number | ImageDataArray, widthOrHeight: number,
       heightOrSettings?: number | ImageDataSettings, settings?: ImageDataSettings) {
     if (typeof widthOrData === "number") {
       const given = typeof heightOrSettings === "number" ? undefined : heightOrSettings;
-      this.colorSpace = checkImageSettings(given);
+      this.colorSpace = resolveColorSpace(given?.colorSpace);
+      this.pixelFormat = resolvePixelFormat(given?.pixelFormat);
       const w = Math.trunc(widthOrData), h = Math.trunc(widthOrHeight);
       if (w <= 0 || h <= 0) throw domError("IndexSizeError", "an ImageData has a positive size");
       this.width = w;
       this.height = h;
-      this.data = new Uint8ClampedArray(w * h * 4);
+      this.data = this.pixelFormat === "rgba-float16"
+        ? new Float16Array(w * h * 4)
+        : new Uint8ClampedArray(w * h * 4);
       return;
     }
-    this.colorSpace = checkImageSettings(settings);
+    const givenSettings = typeof heightOrSettings === "number" ? settings : heightOrSettings;
+    this.colorSpace = resolveColorSpace(givenSettings?.colorSpace);
+    const isF16 = widthOrData instanceof Float16Array;
+    const expectedFmt: ImageDataPixelFormat = isF16 ? "rgba-float16" : "rgba-unorm8";
+    if (givenSettings?.pixelFormat !== undefined && givenSettings.pixelFormat !== expectedFmt) {
+      throw domError("InvalidStateError",
+        "ImageData pixelFormat does not match the provided typed array");
+    }
+    this.pixelFormat = expectedFmt;
     const w = Math.trunc(widthOrHeight);
     if (w <= 0) throw domError("IndexSizeError", "an ImageData has a positive width");
     if (widthOrData.length === 0 || widthOrData.length % 4 !== 0) {
       throw domError("InvalidStateError", "those bytes are not whole pixels");
     }
-    const given = typeof heightOrSettings === "number" ? heightOrSettings : undefined;
-    const rows = given === undefined ? widthOrData.length / 4 / w : Math.trunc(given);
+    const givenH = typeof heightOrSettings === "number" ? heightOrSettings : undefined;
+    const rows = givenH === undefined ? widthOrData.length / 4 / w : Math.trunc(givenH);
     if (!Number.isInteger(rows) || rows <= 0 || widthOrData.length !== w * rows * 4) {
       throw domError("IndexSizeError", "those bytes do not fill that rectangle");
     }
@@ -1303,7 +1336,7 @@ export class ImageData {
   _externalHeight(): number { return this.height; }
 
   _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void {
-    copyImage(raw.imagePixels(this.data, this.width, this.height), queue, copy);
+    copyImage(imageDataHandle(this), queue, copy);
   }
 }
 
@@ -1337,7 +1370,7 @@ export async function createImageBitmap(image: ImageBitmapSource,
     options?: ImageBitmapOptions): Promise<ImageBitmap> {
   let handle: SkiaValue;
   if (image instanceof ImageData) {
-    handle = raw.imagePixels(image.data, image.width, image.height);
+    handle = imageDataHandle(image);
   } else if (image instanceof ImageBitmap) {
     handle = image._live();
   } else if (image instanceof OffscreenCanvas) {
@@ -1568,7 +1601,7 @@ export class OffscreenCanvas {
   private _gpu: GPUCanvasContext<OffscreenCanvas> | null = null;
   private _surfaceHandle: SkiaValue | null = null;
   private _raster = false;
-  private _opaque = false;
+  private _surfaceFlags = 0;
   private readonly _events = new EventTarget();
   oncontextlost: ((event: Event) => void) | null = null;
   oncontextrestored: ((event: Event) => void) | null = null;
@@ -1615,7 +1648,9 @@ export class OffscreenCanvas {
       if (this._2d !== null) return this._2d;
       const settings = settledSettings(options);
       this._raster = settings.willReadFrequently === true;
-      this._opaque = settings.alpha === false;
+      this._surfaceFlags = (settings.alpha === false ? 1 : 0)
+        | (settings.colorSpace === "display-p3" ? 2 : 0)
+        | (settings.colorType === "float16" ? 4 : 0);
       this._2d = new OffscreenCanvasRenderingContext2D(this._surface(), this, settings);
       return this._2d;
     }
@@ -1623,7 +1658,7 @@ export class OffscreenCanvas {
       if (this._2d !== null) return null;
       if (this._bitmap !== null) return this._bitmap;
       this._raster = true;
-      this._opaque = options?.alpha === false;
+      this._surfaceFlags = options?.alpha === false ? 1 : 0;
       this._bitmap = new ImageBitmapRenderingContext(this);
       return this._bitmap;
     }
@@ -1685,7 +1720,7 @@ export class OffscreenCanvas {
     const existing = this._surfaceHandle;
     if (existing !== null) return existing;
     const made = raw.offscreen(raw.sharedContext(), Math.max(1, this._width),
-      Math.max(1, this._height), this._raster, this._opaque);
+      Math.max(1, this._height), this._raster, this._surfaceFlags);
     this._surfaceHandle = made;
     return made;
   }
@@ -1704,7 +1739,8 @@ export class OffscreenCanvas {
     const gpuContext = this._gpu;
     if (gpuContext !== null) {
       const texture = gpuContext._offscreenTexture();
-      return texture === null ? null : raw.textureImage(texture._handle, gpuContext._opaque() ? 1 : 0);
+      const flags = (gpuContext._opaque() ? 1 : 0) | (gpuContext._displayP3() ? 2 : 0);
+      return texture === null ? null : raw.textureImage(texture._handle, flags);
     }
     const surface = this._surfaceHandle;
     return surface === null ? null : raw.snapshot(surface);
@@ -1763,6 +1799,7 @@ export class CanvasSurface {
   private _2d: CanvasRenderingContext2D | null = null;
   private _width = 0;
   private _height = 0;
+  private _presentListeners: ((surface: CanvasSurface) => void)[] = [];
   /// The device every canvas on this thread draws on, which a program may
   /// use for WebGPU work of its own beside the 2D drawing.
   readonly device: GPUDevice;
@@ -1831,7 +1868,22 @@ export class CanvasSurface {
 
   present(): void {
     raw.flush(this._skia);
+    if (this._presentListeners.length > 0) {
+      const list = this._presentListeners.slice();
+      for (let i = 0; i < list.length; i++) list[i]!(this);
+    }
     this._texture = null;
+  }
+
+  _context2d(): CanvasRenderingContext2D | null { return this._2d; }
+
+  _addPresentListener(listener: (surface: CanvasSurface) => void): void {
+    if (this._presentListeners.indexOf(listener) < 0) this._presentListeners.push(listener);
+  }
+
+  _removePresentListener(listener: (surface: CanvasSurface) => void): void {
+    const idx = this._presentListeners.indexOf(listener);
+    if (idx >= 0) this._presentListeners.splice(idx, 1);
   }
 
 }

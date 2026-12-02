@@ -65,20 +65,12 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     out
 }
 
-/// A member the package puts somewhere other than on the interface that
-/// declares it, and where it is checked instead. `importExternalTexture`
-/// takes a video, which only a page has, and its handle is a `JsValue` that a
-/// native build refuses to name at all. So it is a free function in
-/// `tsllvm:webgpu/browser`, and the page fixture is what holds it to
-/// existing. `copyExternalImageToTexture` is on `GPUQueue`: a desktop has
-/// `tsllvm:canvas`'s images to copy.
-const ELSEWHERE: &[idl::Elsewhere] = &[
-    idl::Elsewhere {
-        owner: "GPUDevice",
-        member: "importExternalTexture",
-        why: "a free function in `tsllvm:webgpu/browser`, named by the page fixture",
-    },
-];
+/// Every member of the pinned `webgpu.idl` lives on the exact interface the
+/// standard declares it on (`GPUDevice.importExternalTexture` and
+/// `GPUQueue.copyExternalImageToTexture` are both implemented natively over
+/// `VideoFrame`, `OffscreenCanvas`, `ImageBitmap`, and `ImageData`, while
+/// `tsllvm:webgpu/browser` provides the browser `JsValue` helpers beside them).
+const ELSEWHERE: &[idl::Elsewhere] = &[];
 
 /// The TypeScript standing for an IDL interface this package does not declare
 /// under that name. `Navigator` and `WorkerNavigator` are a page's two hosts

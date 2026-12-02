@@ -4436,6 +4436,11 @@ impl<'a> Infer<'a> {
                     // The store truncates to the element width, which is what
                     // `ToUint8` does, so any `number` is assignable.
                     Ty::TypedArray(p) => p.elem_ty(),
+                    Ty::Sum(u)
+                        if let Some(elem) = crate::ty::typed_array_union_elem(&self.a.sums[u as usize].members) =>
+                    {
+                        elem
+                    }
                     other => {
                         let o = self.a.show(&other);
                         self.err(m.span, format!("cannot index into `{o}`"));
@@ -4498,6 +4503,11 @@ impl<'a> Infer<'a> {
                 match obj.inner() {
                     Ty::Array(el) => (**el).clone(),
                     Ty::TypedArray(prim) => prim.elem_ty(),
+                    Ty::Sum(u)
+                        if let Some(elem) = crate::ty::typed_array_union_elem(&self.a.sums[*u as usize].members) =>
+                    {
+                        elem
+                    }
                     _ => Ty::Num,
                 }
             }
@@ -5907,7 +5917,8 @@ impl<'a> Infer<'a> {
             // element and the read is their union. A router's result is two
             // tuple shapes, and `result[0]` is what every dispatch reads.
             Ty::Sum(u)
-                if crate::ty::plain_index(&m.expression)
+                if (crate::ty::plain_index(&m.expression)
+                    || crate::ty::typed_array_union_elem(&self.a.sums[*u as usize].members).is_some())
                     && crate::ty::sequence_union(&self.a.sums[*u as usize].members) =>
             {
                 let members = self.a.sums[*u as usize].members.clone();

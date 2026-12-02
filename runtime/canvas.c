@@ -108,6 +108,7 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(set_stroke_paint, void, (TsSkiaSurface *s, TsSkiaPaint *paint)) \
   X(image_decode, TsSkiaImage *, (const uint8_t *bytes, size_t n)) \
   X(image_pixels, TsSkiaImage *, (const uint8_t *bytes, size_t n, int32_t w, int32_t h)) \
+  X(image_pixels_ex, TsSkiaImage *, (const uint8_t *bytes, size_t n, int32_t w, int32_t h, int32_t flags)) \
   X(image_free, void, (TsSkiaImage *image)) \
   X(image_width, int32_t, (TsSkiaImage *image)) \
   X(image_height, int32_t, (TsSkiaImage *image)) \
@@ -115,7 +116,8 @@ typedef struct TsSkiaImage TsSkiaImage;
   X(put_pixels, void, (TsSkiaSurface *s, TsSkiaImage *i, double dx, double dy, double sx, double sy, double sw, double sh)) \
   X(read_pixels, int32_t, (TsSkiaSurface *s, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t *out)) \
   X(read_pixels_f16, int32_t, (TsSkiaSurface *s, int32_t x, int32_t y, int32_t w, int32_t h, void *out)) \
-  X(surface_offscreen, TsSkiaSurface *, (TsSkiaContext *c, int32_t w, int32_t h, int32_t raster, int32_t opaque)) \
+  X(read_pixels_cs, int32_t, (TsSkiaSurface *s, int32_t x, int32_t y, int32_t w, int32_t h, int32_t flags, void *out)) \
+  X(surface_offscreen, TsSkiaSurface *, (TsSkiaContext *c, int32_t w, int32_t h, int32_t raster, int32_t flags)) \
   X(surface_snapshot, TsSkiaImage *, (TsSkiaSurface *s)) \
   X(surface_transfer, TsSkiaImage *, (TsSkiaSurface *s)) \
   X(surface_show, void, (TsSkiaSurface *s, TsSkiaImage *image)) \
@@ -765,6 +767,38 @@ TsSkiaValue *ts_canvas_image_pixels(TsArray *bytes, double width, double height)
   return value;
 }
 
+TsSkiaValue *ts_canvas_image_pixels_cs(TsArray *bytes, double width, double height, double displayP3) {
+  pthread_once(&skia_once, load_skia);
+  if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
+  if (!bytes || bytes->elem_size != 1) {
+    tsi_throw_named("TypeError", "Pixels want a Uint8ClampedArray");
+  }
+  tsi_view_validate(bytes);
+  const int32_t flags = displayP3 != 0 ? 2 : 0;
+  TsSkiaImage *image = skia.image_pixels_ex((const uint8_t *)bytes->data, (size_t)bytes->len,
+      (int32_t)width, (int32_t)height, flags);
+  if (!image) tsi_throw_named("TypeError", "These pixels do not fill that rectangle");
+  TsSkiaValue *value = new_skia(TSI_SKIA_IMAGE, NULL);
+  value->handle.image = image;
+  return value;
+}
+
+TsSkiaValue *ts_canvas_image_pixels_f16(TsArray *pixels, double width, double height, double displayP3) {
+  pthread_once(&skia_once, load_skia);
+  if (skia_load_error) tsi_throw_dom("NotSupportedError", skia_load_error);
+  if (!pixels || pixels->elem_size != 2) {
+    tsi_throw_named("TypeError", "Half-float pixels want a Float16Array");
+  }
+  tsi_view_validate(pixels);
+  const int32_t flags = 1 | (displayP3 != 0 ? 2 : 0);
+  TsSkiaImage *image = skia.image_pixels_ex((const uint8_t *)pixels->data,
+      (size_t)pixels->len * 2, (int32_t)width, (int32_t)height, flags);
+  if (!image) tsi_throw_named("TypeError", "These pixels do not fill that rectangle");
+  TsSkiaValue *value = new_skia(TSI_SKIA_IMAGE, NULL);
+  value->handle.image = image;
+  return value;
+}
+
 double ts_canvas_image_width(TsSkiaValue *image) {
   require_skia(image, TSI_SKIA_IMAGE);
   return skia.image_width(image->handle.image);
@@ -792,7 +826,7 @@ void ts_canvas_put_pixels(TsSkiaValue *s, TsSkiaValue *image, double dx, double 
 /// loop is pumped until it lands. A frame that calls this stalls, the same
 /// way a page's does.
 double ts_canvas_read_pixels(TsSkiaValue *s, double x, double y, double width, double height,
-    TsArray *out) {
+    TsArray *out, double displayP3) {
   if (!out || out->elem_size != 1) {
     tsi_throw_named("TypeError", "Reading pixels wants a Uint8ClampedArray");
   }
@@ -801,7 +835,8 @@ double ts_canvas_read_pixels(TsSkiaValue *s, double x, double y, double width, d
   if (w <= 0 || h <= 0 || out->len < (int64_t)w * h * 4) {
     tsi_throw_named("TypeError", "That array does not hold this rectangle's pixels");
   }
-  return skia.read_pixels(SURFACE(s), (int32_t)x, (int32_t)y, w, h, (uint8_t *)out->data);
+  const int32_t flags = displayP3 != 0 ? 2 : 0;
+  return skia.read_pixels_cs(SURFACE(s), (int32_t)x, (int32_t)y, w, h, flags, (void *)out->data);
 }
 
 // ---- the shared context, and canvases off the screen ---------------------
@@ -900,10 +935,10 @@ TsGpuValue *ts_canvas_context_adapter(TsSkiaValue *context) {
 }
 
 TsSkiaValue *ts_canvas_offscreen(TsSkiaValue *context, double width, double height,
-    int32_t raster, int32_t opaque) {
+    int32_t raster, double flags) {
   require_skia(context, TSI_SKIA_CONTEXT);
   TsSkiaSurface *surface = skia.surface_offscreen(context->handle.context, (int32_t)width,
-      (int32_t)height, raster, opaque);
+      (int32_t)height, raster, (int32_t)flags);
   if (!surface) tsi_throw_dom("OperationError", "Skia could not make a canvas of that size");
   TsSkiaValue *value = new_skia(TSI_SKIA_SURFACE, context);
   value->handle.surface = surface;
@@ -957,7 +992,7 @@ TsArray *ts_canvas_encode_image(TsSkiaValue *image, double type, double quality)
 }
 
 double ts_canvas_read_pixels_f16(TsSkiaValue *s, double x, double y, double width,
-    double height, TsArray *out) {
+    double height, TsArray *out, double displayP3) {
   if (!out || out->elem_size != 2) {
     tsi_throw_named("TypeError", "Reading half floats wants a Float16Array");
   }
@@ -966,7 +1001,8 @@ double ts_canvas_read_pixels_f16(TsSkiaValue *s, double x, double y, double widt
   if (w <= 0 || h <= 0 || out->len < (int64_t)w * h * 4) {
     tsi_throw_named("TypeError", "That array does not hold this rectangle's pixels");
   }
-  return skia.read_pixels_f16(SURFACE(s), (int32_t)x, (int32_t)y, w, h, (void *)out->data);
+  const int32_t flags = 1 | (displayP3 != 0 ? 2 : 0);
+  return skia.read_pixels_cs(SURFACE(s), (int32_t)x, (int32_t)y, w, h, flags, (void *)out->data);
 }
 
 /// `createImageBitmap`'s options applied: the source rectangle, the size it
@@ -986,12 +1022,12 @@ TsSkiaValue *ts_canvas_image_derive(TsSkiaValue *context, TsSkiaValue *image, Ts
 
 /// A WebGPU texture as an image the 2D context draws, on the context of the
 /// texture's own device. The image holds the texture.
-TsSkiaValue *ts_canvas_texture_image(TsGpuValue *texture, double opaque) {
+TsSkiaValue *ts_canvas_texture_image(TsGpuValue *texture, double flags) {
   TsGpuValue *device = tsi_gpu_texture_device(texture);
   TsSkiaValue *context = device_context(device);
   ts_gpu_drop(device);
   TsSkiaImage *image = skia.image_from_texture(context->handle.context,
-      tsi_gpu_texture_handle(texture), opaque != 0);
+      tsi_gpu_texture_handle(texture), (int32_t)flags);
   if (!image) {
     tsi_throw_dom("InvalidStateError", "That texture cannot be read as an image");
   }

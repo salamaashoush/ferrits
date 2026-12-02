@@ -556,8 +556,12 @@ int32_t ts_skia_surface_resize(TsSkiaSurface *s, int32_t width, int32_t height) 
   if (!s || !s->owner || width <= 0 || height <= 0) return 0;
   ts_skia_settle(s);
   const bool opaque = s->surface && s->surface->imageInfo().alphaType() == kOpaque_SkAlphaType;
-  const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
-      opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  const SkColorType colorType = s->surface ? s->surface->imageInfo().colorType() : kRGBA_8888_SkColorType;
+  sk_sp<SkColorSpace> colorSpace = s->surface && s->surface->imageInfo().colorSpace()
+      ? s->surface->imageInfo().refColorSpace()
+      : SkColorSpace::MakeSRGB();
+  const SkImageInfo info = SkImageInfo::Make(width, height, colorType,
+      opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, std::move(colorSpace));
   sk_sp<SkSurface> surface = s->raster
       ? SkSurfaces::Raster(info)
       : SkSurfaces::RenderTarget(s->owner->recorder.get(), info);
@@ -2206,14 +2210,22 @@ TsSkiaImage *ts_skia_image_decode(const uint8_t *bytes, size_t count) {
   return held;
 }
 
+static sk_sp<SkColorSpace> canvas_color_space(bool displayP3) {
+  return displayP3
+      ? SkColorSpace::MakeRGB(SkNamedTransferFn::kSRGB, SkNamedGamut::kDisplayP3)
+      : SkColorSpace::MakeSRGB();
+}
+
 /// An image over pixels a program already has, which is what `ImageData`
-/// is: unpremultiplied, eight bits a channel, in the order the standard
-/// says.
-TsSkiaImage *ts_skia_image_pixels(const uint8_t *bytes, size_t count, int32_t width,
-    int32_t height) {
+/// is: unpremultiplied RGBA8 or RGBA-F16, in sRGB or Display-P3.
+TsSkiaImage *ts_skia_image_pixels_ex(const uint8_t *bytes, size_t count, int32_t width,
+    int32_t height, int32_t flags) {
   if (!bytes || width <= 0 || height <= 0) return nullptr;
-  const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
-      kUnpremul_SkAlphaType);
+  const bool f16 = (flags & 1) != 0;
+  const bool p3 = (flags & 2) != 0;
+  const SkImageInfo info = SkImageInfo::Make(width, height,
+      f16 ? kRGBA_F16_SkColorType : kRGBA_8888_SkColorType,
+      kUnpremul_SkAlphaType, canvas_color_space(p3));
   if (count < info.computeMinByteSize()) return nullptr;
   sk_sp<SkData> data = SkData::MakeWithCopy(bytes, info.computeMinByteSize());
   sk_sp<SkImage> image = SkImages::RasterFromData(info, std::move(data), info.minRowBytes());
@@ -2221,6 +2233,11 @@ TsSkiaImage *ts_skia_image_pixels(const uint8_t *bytes, size_t count, int32_t wi
   TsSkiaImage *held = new TsSkiaImage();
   held->image = std::move(image);
   return held;
+}
+
+TsSkiaImage *ts_skia_image_pixels(const uint8_t *bytes, size_t count, int32_t width,
+    int32_t height) {
+  return ts_skia_image_pixels_ex(bytes, count, width, height, 0);
 }
 
 void ts_skia_image_free(TsSkiaImage *image) {
@@ -2444,10 +2461,10 @@ static bool read_back(TsSkiaContext *context, const SkImage *image, const SkSurf
 /// `getImageData`'s pixels, as eight bits a channel or as half floats. A
 /// canvas in memory is read where it is; one on the device waits for it.
 static bool read_surface(TsSkiaSurface *s, int32_t x, int32_t y, int32_t width, int32_t height,
-    SkColorType type, void *out) {
+    SkColorType type, bool displayP3, void *out) {
   if (!s || !s->surface || !out || width <= 0 || height <= 0) return false;
   const SkImageInfo info = SkImageInfo::Make(width, height, type, kUnpremul_SkAlphaType,
-      SkColorSpace::MakeSRGB());
+      canvas_color_space(displayP3));
   if (s->raster) {
     // Outside the canvas is transparent black, which is what a read that
     // starts off the edge answers and `readPixels` leaves untouched.
@@ -2459,14 +2476,22 @@ static bool read_surface(TsSkiaSurface *s, int32_t x, int32_t y, int32_t width, 
       info.minRowBytes());
 }
 
+int32_t ts_skia_read_pixels_cs(TsSkiaSurface *s, int32_t x, int32_t y, int32_t width,
+    int32_t height, int32_t flags, void *out) {
+  const bool f16 = (flags & 1) != 0;
+  const bool p3 = (flags & 2) != 0;
+  return read_surface(s, x, y, width, height,
+      f16 ? kRGBA_F16_SkColorType : kRGBA_8888_SkColorType, p3, out);
+}
+
 int32_t ts_skia_read_pixels(TsSkiaSurface *s, int32_t x, int32_t y, int32_t width,
     int32_t height, uint8_t *out) {
-  return read_surface(s, x, y, width, height, kRGBA_8888_SkColorType, out);
+  return read_surface(s, x, y, width, height, kRGBA_8888_SkColorType, false, out);
 }
 
 int32_t ts_skia_read_pixels_f16(TsSkiaSurface *s, int32_t x, int32_t y, int32_t width,
     int32_t height, void *out) {
-  return read_surface(s, x, y, width, height, kRGBA_F16_SkColorType, out);
+  return read_surface(s, x, y, width, height, kRGBA_F16_SkColorType, false, out);
 }
 
 /// An image as the canvas drawing it can use it.
@@ -2481,13 +2506,18 @@ static sk_sp<SkImage> image_for(TsSkiaSurface *s, TsSkiaImage *image) {
 // that one can be drawn into another in the order the program asked.
 
 /// A canvas the program made, on the device or, where `willReadFrequently`
-/// asked for it, in memory. `opaque` is `alpha: false`, whose pixels start
-/// opaque black rather than transparent.
+/// asked for it, in memory. `flags`: bit 0 = opaque (`alpha: false`),
+/// bit 1 = `display-p3`, bit 2 = `float16`.
 TsSkiaSurface *ts_skia_surface_offscreen(TsSkiaContext *context, int32_t width, int32_t height,
-    int32_t raster, int32_t opaque) {
+    int32_t raster, int32_t flags) {
   if (!context || width <= 0 || height <= 0) return nullptr;
-  const SkImageInfo info = SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
-      opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  const bool opaque = (flags & 1) != 0;
+  const bool p3 = (flags & 2) != 0;
+  const bool f16 = (flags & 4) != 0;
+  const SkImageInfo info = SkImageInfo::Make(width, height,
+      f16 ? kRGBA_F16_SkColorType : kRGBA_8888_SkColorType,
+      opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType,
+      canvas_color_space(p3));
   sk_sp<SkSurface> surface = raster
       ? SkSurfaces::Raster(info)
       : SkSurfaces::RenderTarget(context->recorder.get(), info);
@@ -2600,7 +2630,7 @@ void *ts_skia_surface_encode(TsSkiaSurface *s, int32_t type, double quality) {
       kUnpremul_SkAlphaType, SkColorSpace::MakeSRGB());
   SkBitmap bitmap;
   if (!bitmap.tryAllocPixels(info)) return nullptr;
-  if (!read_surface(s, 0, 0, s->width, s->height, kRGBA_8888_SkColorType, bitmap.getPixels())) {
+  if (!read_surface(s, 0, 0, s->width, s->height, kRGBA_8888_SkColorType, false, bitmap.getPixels())) {
     return nullptr;
   }
   SkPixmap pixels;
@@ -2678,11 +2708,16 @@ TsSkiaImage *ts_skia_image_derive(TsSkiaContext *context, TsSkiaImage *image, do
 /// A WebGPU texture as an image the context can draw. `opaque` is a canvas
 /// configured with `alphaMode: "opaque"`, whose alpha the standard ignores.
 TsSkiaImage *ts_skia_image_from_texture(TsSkiaContext *context, WGPUTexture texture,
-    int32_t opaque) {
+    int32_t flags) {
   if (!context || !texture) return nullptr;
   skgpu::graphite::BackendTexture backend = skgpu::graphite::BackendTextures::MakeDawn(texture);
+  int32_t opaque = flags & 1;
+  int32_t displayP3 = (flags & 2) != 0;
+  sk_sp<SkColorSpace> cs = displayP3
+      ? SkColorSpace::MakeRGB(SkNamedTransferFn::kSRGB, SkNamedGamut::kDisplayP3)
+      : SkColorSpace::MakeSRGB();
   sk_sp<SkImage> image = SkImages::WrapTexture(context->recorder.get(), backend,
-      opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB(),
+      opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, std::move(cs),
       skgpu::Origin::kTopLeft, SkImages::GenerateMipmapsFromBase::kNo);
   if (!image) return nullptr;
   TsSkiaImage *out = new TsSkiaImage();

@@ -222,9 +222,9 @@ __attribute__((noinline)) static void gpu_free(TsGpuValue *value) {
     case TSI_GPU_BUNDLE: tsi_gpu.RenderBundleRelease(value->handle.bundle); break;
     case TSI_GPU_QUERY_SET: tsi_gpu.QuerySetRelease(value->handle.query_set); break;
     case TSI_GPU_PIPELINE_LAYOUT: tsi_gpu.PipelineLayoutRelease(value->handle.pipeline_layout); break;
-    // A native build has no image source to import one from, so nothing
-    // ever reaches this arm; the enumeration is shared with the page's.
-    case TSI_GPU_EXTERNAL_TEXTURE: break;
+    case TSI_GPU_EXTERNAL_TEXTURE:
+      if (value->handle.external_texture) tsi_gpu.ExternalTextureRelease(value->handle.external_texture);
+      break;
     case TSI_GPU_CANVAS: break;
   }
   if (value->cleanup) value->cleanup(value);
@@ -742,6 +742,7 @@ void ts_gpu_set_label(TsGpuValue *value, TsString *label) {
     case TSI_GPU_BUNDLE: tsi_gpu.RenderBundleSetLabel(value->handle.bundle, text); return;
     case TSI_GPU_QUERY_SET: tsi_gpu.QuerySetSetLabel(value->handle.query_set, text); return;
     case TSI_GPU_PIPELINE_LAYOUT: tsi_gpu.PipelineLayoutSetLabel(value->handle.pipeline_layout, text); return;
+    case TSI_GPU_EXTERNAL_TEXTURE: tsi_gpu.ExternalTextureSetLabel(value->handle.external_texture, text); return;
     default: tsi_throw_named("TypeError", "This WebGPU object has no label");
   }
 }
@@ -941,6 +942,42 @@ TsGpuValue *ts_gpu_import_external_texture(TsGpuValue *device, TsJsValue *source
   tsi_gpu_require(device, TSI_GPU_DEVICE);
   tsi_throw_dom("NotSupportedError",
       "GPUDevice.importExternalTexture needs a browser image source");
+}
+
+// Native `GPUDevice.importExternalTexture` over a `GPUTextureView` populated
+// from a `VideoFrame`, `OffscreenCanvas`, `ImageBitmap`, or `ImageData` in
+// `color_space`. Keeping `view` as the parent retains the backing view,
+// texture, and device for the exact lifetime of the external texture.
+TsGpuValue *ts_gpu_create_external_texture(TsGpuValue *device, TsGpuValue *view,
+    TsString *label, double width, double height, TsString *color_space) {
+  tsi_gpu_require(device, TSI_GPU_DEVICE);
+  tsi_gpu_require(view, TSI_GPU_TEXTURE_VIEW);
+  if (!tsi_gpu_text_is(color_space, "srgb") && !tsi_gpu_text_is(color_space, "display-p3"))
+    tsi_throw_named("TypeError", "Invalid PredefinedColorSpace");
+  uint32_t w = tsi_gpu_flags(width);
+  uint32_t h = tsi_gpu_flags(height);
+  if (w == 0 || h == 0)
+    tsi_throw_dom("OperationError", "External texture dimensions must be positive");
+  static const float identity_transfer[7] = {1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  static const float identity_gamut[9] = {
+      1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+  WGPUExternalTextureDescriptor desc = WGPU_EXTERNAL_TEXTURE_DESCRIPTOR_INIT;
+  desc.label = gpu_label(label);
+  desc.plane0 = view->handle.texture_view;
+  desc.cropOrigin = (WGPUOrigin2D){0, 0};
+  desc.cropSize = (WGPUExtent2D){w, h};
+  desc.apparentSize = (WGPUExtent2D){w, h};
+  // `plane0` is already in `colorSpace` (converted by `copyExternalImageToTexture`),
+  // so skip Dawn's transfer-function and gamut roundtrip in the fragment shader.
+  desc.doYuvToRgbConversionOnly = WGPU_TRUE;
+  desc.srcTransferFunctionParameters = identity_transfer;
+  desc.dstTransferFunctionParameters = identity_transfer;
+  desc.gamutConversionMatrix = identity_gamut;
+  WGPUExternalTexture handle = tsi_gpu.DeviceCreateExternalTexture(device->handle.device, &desc);
+  if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU external texture");
+  TsGpuValue *value = tsi_gpu_new(TSI_GPU_EXTERNAL_TEXTURE, view);
+  value->handle.external_texture = handle;
+  return value;
 }
 
 [[noreturn]] void ts_gpu_copy_external_image(TsGpuValue *queue, TsJsValue *source,
@@ -1543,9 +1580,10 @@ TsGpuValue *ts_gpu_bind_group_layout(TsGpuValue *pipeline, double index) {
   return value;
 }
 
-// Five numbers an entry: the binding, which of the three resources it holds,
+// Five numbers an entry: the binding, which of the four resources it holds,
 // and a buffer's offset, size and whether the size was written.
-static WGPUBindGroupEntry gpu_binding(TsArray *resources, TsArray *bindings, int64_t index) {
+static WGPUBindGroupEntry gpu_binding(TsArray *resources, TsArray *bindings, int64_t index,
+    WGPUExternalTextureBindingEntry *ext_slot) {
   TsGpuValue *resource;
   memcpy(&resource, resources->data + (size_t)index * sizeof(resource), sizeof(resource));
   WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
@@ -1559,6 +1597,16 @@ static WGPUBindGroupEntry gpu_binding(TsArray *resources, TsArray *bindings, int
   if (kind == 2) {
     tsi_gpu_require(resource, TSI_GPU_SAMPLER);
     entry.sampler = resource->handle.sampler;
+    return entry;
+  }
+  if (kind == 3) {
+    tsi_gpu_require(resource, TSI_GPU_EXTERNAL_TEXTURE);
+    if (ext_slot) {
+      WGPUExternalTextureBindingEntry init = WGPU_EXTERNAL_TEXTURE_BINDING_ENTRY_INIT;
+      init.externalTexture = resource->handle.external_texture;
+      *ext_slot = init;
+      entry.nextInChain = &ext_slot->chain;
+    }
     return entry;
   }
   if (kind != 0) tsi_throw_named("TypeError", "Invalid WebGPU binding resource");
@@ -1580,6 +1628,7 @@ TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label,
       (uint64_t)entries->len > SIZE_MAX / sizeof(WGPUBindGroupLayoutEntry))
     tsi_throw_named("TypeError", "Invalid WebGPU bind group layout entries");
   size_t count = (size_t)entries->len;
+  bool has_external = false;
   // Converted before anything is allocated, so a refused enum leaks nothing.
   for (size_t i = 0; i < count; i++) {
     TsRecGPUBindGroupLayoutEntryRaw *source = ts_load_ptr(entries->data + i * sizeof(void *));
@@ -1603,13 +1652,15 @@ TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label,
         (void)tsi_gpu_texture_view_dimension(source->viewDimension);
         break;
       case 4:
-        tsi_throw_dom("NotSupportedError",
-            "A GPUExternalTexture binding needs a browser image source");
+        has_external = true;
+        break;
       default: tsi_throw_named("TypeError", "Invalid WebGPU binding layout resource");
     }
   }
   WGPUBindGroupLayoutEntry *layout = count
       ? tsi_xalloc_uninit_k(count * sizeof(*layout), TS_K_MISC) : NULL;
+  WGPUExternalTextureBindingLayout *ext_layouts = (count && has_external)
+      ? tsi_xalloc_uninit_k(count * sizeof(*ext_layouts), TS_K_MISC) : NULL;
   for (size_t i = 0; i < count; i++) {
     TsRecGPUBindGroupLayoutEntryRaw *source = ts_load_ptr(entries->data + i * sizeof(void *));
     WGPUBindGroupLayoutEntry item = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
@@ -1627,6 +1678,12 @@ TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label,
         item.texture.viewDimension = tsi_gpu_texture_view_dimension(source->viewDimension);
         item.texture.multisampled = source->multisampled;
         break;
+      case 4: {
+        WGPUExternalTextureBindingLayout init = WGPU_EXTERNAL_TEXTURE_BINDING_LAYOUT_INIT;
+        ext_layouts[i] = init;
+        item.nextInChain = &ext_layouts[i].chain;
+        break;
+      }
       default:
         item.storageTexture.access = tsi_gpu_storage_texture_access(source->access);
         item.storageTexture.format = tsi_gpu_texture_format(source->format);
@@ -1640,6 +1697,7 @@ TsGpuValue *ts_gpu_create_bind_group_layout(TsGpuValue *device, TsString *label,
   descriptor.entryCount = count;
   descriptor.entries = layout;
   WGPUBindGroupLayout handle = tsi_gpu.DeviceCreateBindGroupLayout(device->handle.device, &descriptor);
+  if (ext_layouts) { tsi_stat_release(count * sizeof(*ext_layouts)); free(ext_layouts); }
   if (layout) { tsi_stat_release(count * sizeof(*layout)); free(layout); }
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU bind group layout");
   TsGpuValue *value = tsi_gpu_new(TSI_GPU_BIND_GROUP_LAYOUT, device);
@@ -1657,16 +1715,25 @@ TsGpuValue *ts_gpu_create_bind_group(TsGpuValue *device, TsString *label,
       (uint64_t)resources->len > SIZE_MAX / sizeof(WGPUBindGroupEntry))
     tsi_throw_named("TypeError", "Invalid WebGPU bindings");
   // Convert before allocating: WebIDL failures must not leak descriptor arrays.
-  for (int64_t i = 0; i < resources->len; i++) (void)gpu_binding(resources, bindings, i);
+  bool has_external = false;
+  for (int64_t i = 0; i < resources->len; i++) {
+    (void)gpu_binding(resources, bindings, i, NULL);
+    if (gpu_array_number(bindings, i * 5 + 1) == 3) has_external = true;
+  }
   WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
   descriptor.label = gpu_label(label);
   descriptor.layout = layout->handle.bind_group_layout;
   size_t count = (size_t)resources->len;
   WGPUBindGroupEntry *entries = count ? tsi_xalloc_uninit_k(count * sizeof(*entries), TS_K_MISC) : NULL;
-  for (size_t i = 0; i < count; i++) entries[i] = gpu_binding(resources, bindings, (int64_t)i);
+  WGPUExternalTextureBindingEntry *ext_entries = (count && has_external)
+      ? tsi_xalloc_uninit_k(count * sizeof(*ext_entries), TS_K_MISC) : NULL;
+  for (size_t i = 0; i < count; i++) {
+    entries[i] = gpu_binding(resources, bindings, (int64_t)i, ext_entries ? &ext_entries[i] : NULL);
+  }
   descriptor.entryCount = count;
   descriptor.entries = entries;
   WGPUBindGroup handle = tsi_gpu.DeviceCreateBindGroup(device->handle.device, &descriptor);
+  if (ext_entries) { tsi_stat_release(count * sizeof(*ext_entries)); free(ext_entries); }
   if (entries) { tsi_stat_release(count * sizeof(*entries)); free(entries); }
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU bind group");
   TsGpuValue *value = tsi_gpu_new(TSI_GPU_BIND_GROUP, device);

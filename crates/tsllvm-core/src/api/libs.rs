@@ -232,6 +232,9 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("MediaDevices", "lib/global/media/index.ts"),
     ("MediaRecorder", "lib/global/media/index.ts"),
     ("BlobEvent", "lib/global/media/index.ts"),
+    ("MediaStreamTrackProcessor", "lib/global/media/index.ts"),
+    ("MediaStreamTrackGenerator", "lib/global/media/index.ts"),
+    ("CanvasCaptureMediaStreamTrack", "lib/global/media/index.ts"),
     // Web Audio, which a page has on the global object and node does not
     // have at all. `tsllvm:audio` is the same classes under a specifier.
     ("AnalyserNode", "lib/global/webaudio/index.ts"),

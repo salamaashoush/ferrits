@@ -70,7 +70,8 @@
   X(TextureAddRef) X(DeviceCreateErrorTexture) X(DeviceGetLostFuture) X(InstanceWaitAny) X(DeviceTick) \
   X(ShaderModuleGetCompilationInfo) X(DeviceCreateRenderPipelineAsync) X(DeviceCreateComputePipelineAsync) \
   X(DeviceCreateBindGroupLayout) X(ComputePassEncoderSetImmediates) \
-  X(RenderPassEncoderSetImmediates) X(RenderBundleEncoderSetImmediates)
+  X(RenderPassEncoderSetImmediates) X(RenderBundleEncoderSetImmediates) \
+  X(DeviceCreateExternalTexture) X(ExternalTextureRelease) X(ExternalTextureSetLabel)
 
 typedef struct {
 #define GPU_MEMBER(name) WGPUProc##name name;
@@ -121,6 +122,7 @@ struct TsGpuValue {
     WGPURenderBundle bundle;
     WGPUQuerySet query_set;
     WGPUPipelineLayout pipeline_layout;
+    WGPUExternalTexture external_texture;
   } handle;
   TsiLoopSource *source;
   size_t pending;

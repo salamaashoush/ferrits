@@ -106,6 +106,8 @@ void ts_canvas_pattern_transform(TsSkiaValue *paint, TsArray *matrix);
 
 TsSkiaValue *ts_canvas_image(TsArray *bytes);
 TsSkiaValue *ts_canvas_image_pixels(TsArray *bytes, double width, double height);
+TsSkiaValue *ts_canvas_image_pixels_cs(TsArray *bytes, double width, double height, double displayP3);
+TsSkiaValue *ts_canvas_image_pixels_f16(TsArray *pixels, double width, double height, double displayP3);
 double ts_canvas_image_width(TsSkiaValue *image);
 double ts_canvas_image_height(TsSkiaValue *image);
 void ts_canvas_draw_image(TsSkiaValue *surface, TsSkiaValue *image,
@@ -114,15 +116,15 @@ void ts_canvas_draw_image(TsSkiaValue *surface, TsSkiaValue *image,
 void ts_canvas_put_pixels(TsSkiaValue *surface, TsSkiaValue *image, double dx, double dy,
     double sx, double sy, double sw, double sh);
 double ts_canvas_read_pixels(TsSkiaValue *surface, double x, double y, double width,
-    double height, TsArray *out);
+    double height, TsArray *out, double displayP3);
 double ts_canvas_read_pixels_f16(TsSkiaValue *surface, double x, double y, double width,
-    double height, TsArray *out);
+    double height, TsArray *out, double displayP3);
 
 TsSkiaValue *ts_canvas_shared_context(void);
 TsGpuValue *ts_canvas_context_device(TsSkiaValue *context);
 TsGpuValue *ts_canvas_context_adapter(TsSkiaValue *context);
 TsSkiaValue *ts_canvas_offscreen(TsSkiaValue *context, double width, double height,
-    int32_t raster, int32_t opaque);
+    int32_t raster, double flags);
 void ts_canvas_retarget(TsSkiaValue *context, TsSkiaValue *surface, TsGpuValue *texture,
     double width, double height);
 void ts_canvas_resize(TsSkiaValue *surface, double width, double height);
