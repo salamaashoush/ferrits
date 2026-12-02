@@ -16,8 +16,9 @@ import * as raw from "tsllvm:canvas/raw";
 import { GPUAdapterInfo, GPUCanvasContext, GPUDevice, GPUTextureUsage, gpu,
   type GPUCanvasAlphaMode, type GPUExternalImageCopy, type GPUPresentMode,
   type GPUQueue, type GPUTexture } from "tsllvm:webgpu";
-import type { Window } from "tsllvm:window";
-import { DOMMatrix, type DOMMatrix2DInit, type DOMPointInit } from "tsllvm:geometry";
+import type { Window, WindowEvent, WindowEventListenerOptions } from "tsllvm:window";
+import { toDOMEvent } from "../window/events.ts";
+import { DOMMatrix, DOMRect, type DOMMatrix2DInit, type DOMPointInit } from "tsllvm:geometry";
 import { parseColour, serialiseColour } from "./colour.ts";
 import { parseFont, type Font } from "./font.ts";
 
@@ -1934,4 +1935,215 @@ export async function getContext(window: Window,
     presentMode: options.presentMode,
   });
   return new CanvasSurface(context, device, skia);
+}
+
+export interface WindowCanvasStyle {
+  width: string;
+  height: string;
+  cursor: string;
+  touchAction: string;
+}
+
+/// Maps a standard DOM event type name back to the underlying `WindowEvent`
+/// type(s) emitted by `Window`.
+function windowEventKindsFor(domType: string): string[] {
+  switch (domType) {
+    case "pointermove":
+    case "mousemove":
+      return ["pointerMove"];
+    case "pointerdown":
+    case "mousedown":
+      return ["pointerDown"];
+    case "pointerup":
+    case "mouseup":
+      return ["pointerUp"];
+    case "wheel":
+      return ["pointerWheel"];
+    case "keydown":
+      return ["keyDown"];
+    case "keyup":
+      return ["keyUp"];
+    case "focus":
+    case "blur":
+      return ["focus"];
+    case "resize":
+      return ["resize"];
+    case "close":
+      return ["close"];
+    default:
+      return [domType];
+  }
+}
+
+/// Real on-screen hardware-accelerated canvas backed by a live SDL3 `Window`
+/// and its Dawn Vulkan swapchain (`getContext("webgpu")` or `getContext("2d")`).
+///
+/// Implements the standard Web `<canvas>` / `HTMLCanvasElement` shape so
+/// WebGPU, Canvas 2D, PixiJS, and Three.js render directly to a real desktop
+/// window instead of an `OffscreenCanvas`.
+export class WindowCanvas {
+  readonly window: Window;
+  readonly style: WindowCanvasStyle;
+  private _kind: "none" | "2d" | "webgpu" = "none";
+  private _gpuContext: GPUCanvasContext | null = null;
+  private _surface: CanvasSurface | null = null;
+  private _2d: CanvasRenderingContext2D | null = null;
+  private _2dSurfaceOptions: CanvasSurfaceOptions = {};
+  private _domWrappers = new Map<string, { listener: (ev: Event) => void; kind: string; wrapped: (ev: WindowEvent) => void }[]>();
+
+  constructor(window: Window, options: CanvasSurfaceOptions = {}) {
+    this.window = window;
+    this._2dSurfaceOptions = options;
+    this.style = {
+      width: `${window.width}px`,
+      height: `${window.height}px`,
+      cursor: "default",
+      touchAction: "none",
+    };
+  }
+
+  get width(): number { return this.window.pixelWidth; }
+  set width(value: number) {
+    const px = Math.max(1, Math.trunc(value));
+    const scale = this.window.devicePixelRatio || 1;
+    const logicalW = Math.max(1, Math.round(px / scale));
+    if (logicalW !== this.window.width) {
+      this.window.resize(logicalW, this.window.height);
+      this.style.width = `${logicalW}px`;
+    }
+  }
+
+  get height(): number { return this.window.pixelHeight; }
+  set height(value: number) {
+    const px = Math.max(1, Math.trunc(value));
+    const scale = this.window.devicePixelRatio || 1;
+    const logicalH = Math.max(1, Math.round(px / scale));
+    if (logicalH !== this.window.height) {
+      this.window.resize(this.window.width, logicalH);
+      this.style.height = `${logicalH}px`;
+    }
+  }
+
+  get clientWidth(): number { return this.window.width; }
+  get clientHeight(): number { return this.window.height; }
+  get offsetWidth(): number { return this.window.width; }
+  get offsetHeight(): number { return this.window.height; }
+
+  getBoundingClientRect(): DOMRect {
+    return new DOMRect(0, 0, this.window.width, this.window.height);
+  }
+
+  getContext(type: "webgpu"): GPUCanvasContext | null;
+  getContext(type: "2d", options?: CanvasRenderingContext2DSettings): CanvasRenderingContext2D | null;
+  getContext(
+    type: string,
+    options?: CanvasRenderingContext2DSettings,
+  ): GPUCanvasContext | CanvasRenderingContext2D | null {
+    if (type === "webgpu") {
+      if (this._kind === "2d") return null;
+      this._kind = "webgpu";
+      if (this._gpuContext === null) {
+        this._gpuContext = gpu.getContext(this.window);
+      }
+      return this._gpuContext;
+    }
+    if (type === "2d") {
+      if (this._kind === "webgpu") return null;
+      this._kind = "2d";
+      if (this._surface === null) {
+        const skia = raw.sharedContext();
+        const device = canvasDevice();
+        const ctx = gpu.getContext(this.window);
+        const alphaMode: GPUCanvasAlphaMode =
+          options?.alpha === false ? "opaque" : (this._2dSurfaceOptions.alphaMode ?? "opaque");
+        ctx.configure({
+          device,
+          format: gpu.getPreferredCanvasFormat(),
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+          alphaMode,
+          presentMode: this._2dSurfaceOptions.presentMode,
+        });
+        this._surface = new CanvasSurface(ctx, device, skia);
+      }
+      return this.beginFrame();
+    }
+    return null;
+  }
+
+  /// Acquires the current desktop swapchain frame for 2D rendering. Called
+  /// automatically by `getContext("2d")`; call once per frame in a 2D loop
+  /// followed by `present()`.
+  beginFrame(): CanvasRenderingContext2D {
+    const surface = this._surface;
+    if (surface === null) {
+      throw domError("InvalidStateError", "WindowCanvas has no 2D context; call getContext(\"2d\") first");
+    }
+    const ctx = surface.begin(this.window.pixelWidth, this.window.pixelHeight);
+    this._2d = ctx;
+    return ctx;
+  }
+
+  /// Flushes pending 2D Skia Graphite draws to the window's swapchain.
+  present(): void {
+    if (this._surface !== null) {
+      this._surface.present();
+    }
+  }
+
+  requestAnimationFrame(cb: (timestamp: number) => void): number {
+    return this.window.requestAnimationFrame(cb);
+  }
+
+  cancelAnimationFrame(id: number): void {
+    this.window.cancelAnimationFrame(id);
+  }
+
+  addEventListener(type: string, listener: (ev: Event) => void, options?: WindowEventListenerOptions): void {
+    const kinds = windowEventKindsFor(type);
+    let bucket = this._domWrappers.get(type);
+    if (bucket === undefined) {
+      bucket = [];
+      this._domWrappers.set(type, bucket);
+    }
+    for (let i = 0; i < kinds.length; i++) {
+      const kind = kinds[i]!;
+      const wrapped = (wev: WindowEvent): void => {
+        const domEv = toDOMEvent(wev);
+        if (domEv !== null && (domEv.type === type || (type === "mousemove" && domEv.type === "pointermove") || (type === "mousedown" && domEv.type === "pointerdown") || (type === "mouseup" && domEv.type === "pointerup"))) {
+          listener(domEv);
+        }
+      };
+      bucket.push({ listener, kind, wrapped });
+      this.window.addEventListener(kind, wrapped, options);
+    }
+  }
+
+  removeEventListener(type: string, listener: (ev: Event) => void): void {
+    const bucket = this._domWrappers.get(type);
+    if (bucket === undefined) return;
+    for (let i = bucket.length - 1; i >= 0; i--) {
+      if (bucket[i]!.listener === listener) {
+        const entry = bucket[i]!;
+        this.window.removeEventListener(entry.kind, entry.wrapped);
+        bucket.splice(i, 1);
+      }
+    }
+  }
+
+  close(): void {
+    this._domWrappers.clear();
+    this._2d = null;
+    this._surface = null;
+    if (this._gpuContext !== null) {
+      this._gpuContext.unconfigure();
+      this._gpuContext = null;
+    }
+    this.window.close();
+  }
+}
+
+/// Wraps a real native SDL3 `Window` as a standard Web `<canvas>` supporting
+/// `getContext("webgpu")` and `getContext("2d")` directly on its hardware swapchain.
+export function createWindowCanvas(window: Window, options: CanvasSurfaceOptions = {}): WindowCanvas {
+  return new WindowCanvas(window, options);
 }
