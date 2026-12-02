@@ -86,6 +86,61 @@ function capability(mask: number, field: number): WindowCapability {
 
 export type WindowFrameCallback = (timeStamp: number) => void;
 export type WindowEventListener = (event: WindowEvent) => void;
+export interface WindowEventListenerOptions {
+  once?: boolean;
+  signal?: AbortSignal;
+}
+
+interface ListenerEntry {
+  fn: WindowEventListener;
+  once: boolean;
+}
+
+/// Coalesces consecutive `pointerMove` events from the same pointer/device
+/// with matching button masks by summing `deltaX`/`deltaY` and keeping the
+/// latest coordinates and timestamp.
+export function coalesceWindowEvents(events: WindowEvent[]): WindowEvent[] {
+  const out: WindowEvent[] = [];
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i]!;
+    if (ev.type === "pointerMove" && out.length > 0) {
+      const prev = out[out.length - 1]!;
+      if (prev.type === "pointerMove" && prev.deviceId === ev.deviceId
+          && prev.pointerId === ev.pointerId && prev.buttons === ev.buttons) {
+        out[out.length - 1] = {
+          type: ev.type,
+          timeStamp: ev.timeStamp,
+          windowId: ev.windowId,
+          x: ev.x,
+          y: ev.y,
+          deltaX: prev.deltaX + ev.deltaX,
+          deltaY: prev.deltaY + ev.deltaY,
+          deltaUnit: ev.deltaUnit,
+          width: ev.width,
+          height: ev.height,
+          code: ev.code,
+          key: ev.key,
+          text: ev.text,
+          button: ev.button,
+          buttons: ev.buttons,
+          modifiers: ev.modifiers,
+          repeat: ev.repeat,
+          start: ev.start,
+          length: ev.length,
+          candidates: ev.candidates,
+          candidateIndex: ev.candidateIndex,
+          candidateHorizontal: ev.candidateHorizontal,
+          pointerId: ev.pointerId,
+          deviceId: ev.deviceId,
+          pressure: ev.pressure,
+        };
+        continue;
+      }
+    }
+    out.push(ev);
+  }
+  return out;
+}
 
 interface RafEntry {
   id: number;
@@ -98,7 +153,7 @@ export class Window {
   private rafQueue: RafEntry[] = [];
   private rafPumping = false;
   private rafAbort: AbortController | null = null;
-  private listeners = new Map<string, WindowEventListener[]>();
+  private listeners = new Map<string, ListenerEntry[]>();
   private eventPumping = false;
   private eventAbort: AbortController | null = null;
 
@@ -186,47 +241,13 @@ export class Window {
   /// button state are coalesced by summing `deltaX`/`deltaY` and keeping the
   /// latest coordinates and timestamp.
   drainEvents(coalescePointerMove: boolean = true): WindowEvent[] {
-    const out: WindowEvent[] = [];
+    const rawEvents: WindowEvent[] = [];
     for (;;) {
       const ev = raw.pollEvent(this.handle);
       if (ev === null) break;
-      if (coalescePointerMove && ev.type === "pointerMove" && out.length > 0) {
-        const prev = out[out.length - 1]!;
-        if (prev.type === "pointerMove" && prev.deviceId === ev.deviceId
-            && prev.pointerId === ev.pointerId && prev.buttons === ev.buttons) {
-          out[out.length - 1] = {
-            type: ev.type,
-            timeStamp: ev.timeStamp,
-            windowId: ev.windowId,
-            x: ev.x,
-            y: ev.y,
-            deltaX: prev.deltaX + ev.deltaX,
-            deltaY: prev.deltaY + ev.deltaY,
-            deltaUnit: ev.deltaUnit,
-            width: ev.width,
-            height: ev.height,
-            code: ev.code,
-            key: ev.key,
-            text: ev.text,
-            button: ev.button,
-            buttons: ev.buttons,
-            modifiers: ev.modifiers,
-            repeat: ev.repeat,
-            start: ev.start,
-            length: ev.length,
-            candidates: ev.candidates,
-            candidateIndex: ev.candidateIndex,
-            candidateHorizontal: ev.candidateHorizontal,
-            pointerId: ev.pointerId,
-            deviceId: ev.deviceId,
-            pressure: ev.pressure,
-          };
-          continue;
-        }
-      }
-      out.push(ev);
+      rawEvents.push(ev);
     }
-    return out;
+    return coalescePointerMove ? coalesceWindowEvents(rawEvents) : rawEvents;
   }
   nextEvent(signal?: AbortSignal): Promise<WindowEvent | null> { return raw.nextEvent(this.handle, signal ?? null); }
   async *events(signal?: AbortSignal): AsyncGenerator<WindowEvent> {
@@ -300,15 +321,27 @@ export class Window {
     }
   }
 
-  /// Standard DOM-style event listeners over the window's native event stream.
-  addEventListener(type: string, listener: WindowEventListener): void {
+  /// Standard DOM-style event listeners over the window's native event stream,
+  /// supporting `{ once, signal }`.
+  addEventListener(type: string, listener: WindowEventListener,
+      options?: WindowEventListenerOptions): void {
     if (this.closed) return;
+    const signal = options?.signal;
+    if (signal !== undefined && signal.aborted) return;
     let list = this.listeners.get(type);
     if (list === undefined) {
       list = [];
       this.listeners.set(type, list);
     }
-    if (list.indexOf(listener) < 0) list.push(listener);
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!.fn === listener) return;
+    }
+    list.push({ fn: listener, once: options?.once === true });
+    if (signal !== undefined) {
+      signal.addEventListener("abort", () => {
+        this.removeEventListener(type, listener);
+      }, { once: true });
+    }
     if (!this.eventPumping) {
       this.eventPumping = true;
       void this.pumpEvents();
@@ -318,8 +351,12 @@ export class Window {
   removeEventListener(type: string, listener: WindowEventListener): void {
     const list = this.listeners.get(type);
     if (list === undefined) return;
-    const idx = list.indexOf(listener);
-    if (idx >= 0) list.splice(idx, 1);
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!.fn === listener) {
+        list.splice(i, 1);
+        break;
+      }
+    }
     if (list.length === 0) this.listeners.delete(type);
     if (this.listeners.size === 0 && this.eventAbort !== null) {
       this.eventAbort.abort();
@@ -346,7 +383,9 @@ export class Window {
           const snapshot = list.slice();
           for (let i = 0; i < snapshot.length; i++) {
             if (this.closed) break;
-            snapshot[i]!(ev);
+            const entry = snapshot[i]!;
+            if (entry.once) this.removeEventListener(ev.type, entry.fn);
+            entry.fn(ev);
           }
         }
       }

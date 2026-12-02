@@ -210,6 +210,10 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("HIDConnectionEvent", "lib/global/hardware/index.ts"),
     ("USB", "lib/global/hardware/index.ts"),
     ("USBDevice", "lib/global/hardware/index.ts"),
+    ("USBConfiguration", "lib/global/hardware/index.ts"),
+    ("USBInterface", "lib/global/hardware/index.ts"),
+    ("USBAlternateInterface", "lib/global/hardware/index.ts"),
+    ("USBEndpoint", "lib/global/hardware/index.ts"),
     ("USBConnectionEvent", "lib/global/hardware/index.ts"),
     ("USBInTransferResult", "lib/global/hardware/index.ts"),
     ("USBOutTransferResult", "lib/global/hardware/index.ts"),
@@ -218,6 +222,7 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("BluetoothRemoteGATTServer", "lib/global/hardware/index.ts"),
     ("BluetoothRemoteGATTService", "lib/global/hardware/index.ts"),
     ("BluetoothRemoteGATTCharacteristic", "lib/global/hardware/index.ts"),
+    ("BluetoothRemoteGATTDescriptor", "lib/global/hardware/index.ts"),
     ("BluetoothUUID", "lib/global/hardware/index.ts"),
     // Media Capture & Streams + MediaRecorder (`tsllvm:media`).
     ("MediaStream", "lib/global/media/index.ts"),

@@ -57,9 +57,18 @@ async function main(): Promise<void> {
     try { context.getCurrentTexture(); } catch (error) { refused = error instanceof DOMException; }
     check(refused, "an unconfigured context has no current texture");
 
-    context.configure({ device, format, alphaMode: "opaque" });
+    context.configure({ device, format, alphaMode: "opaque", presentMode: "fifo" });
     await window.nextFrame();
-    check(context.getCurrentTexture().width === window.pixelWidth, "a context configures again");
+    check(context.getCurrentTexture().width === window.pixelWidth, "a context configures again with presentMode fifo");
+
+    let badPresentMode = false;
+    try {
+      const invalidMode = JSON.parse('"bogus"') as "fifo";
+      context.configure({ device, format, presentMode: invalidMode });
+    } catch (error) {
+      badPresentMode = error instanceof TypeError;
+    }
+    check(badPresentMode, "invalid presentMode throws TypeError");
     context.unconfigure();
   } finally {
     clearTimeout(timeout);

@@ -123,7 +123,7 @@ TsPromise *ts_gpu_render_pipeline_async(TsGpuValue *device,
   callback.callback = gpu_render_pipeline_ready;
   callback.userdata1 = tsi_gpu_pending(device, promise);
   tsi_gpu.DeviceCreateRenderPipelineAsync(device->handle.device, &descriptor, callback);
-  tsi_bump_free(arena.data, arena.capacity);
+  gpu_render_release(&arena);
   return promise;
 }
 
@@ -169,6 +169,6 @@ TsPromise *ts_gpu_compute_pipeline_async(TsGpuValue *device,
   callback.callback = gpu_compute_pipeline_ready;
   callback.userdata1 = tsi_gpu_pending(device, promise);
   tsi_gpu.DeviceCreateComputePipelineAsync(device->handle.device, &descriptor, callback);
-  tsi_bump_free(arena.data, arena.capacity);
+  gpu_render_release(&arena);
   return promise;
 }

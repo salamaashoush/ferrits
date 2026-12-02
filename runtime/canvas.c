@@ -375,7 +375,7 @@ void ts_canvas_stroke_rect(TsSkiaValue *s, double x, double y, double w, double 
 }
 
 void ts_canvas_fill_circle(TsSkiaValue *s, double x, double y, double radius) {
-  skia.fill_circle(SURFACE(s), x, y, radius);
+  skia.fill_circle(batching(s), x, y, radius);
 }
 
 void ts_canvas_fill_round_rect(TsSkiaValue *s, double x, double y, double w, double h, double r) {
@@ -384,7 +384,7 @@ void ts_canvas_fill_round_rect(TsSkiaValue *s, double x, double y, double w, dou
 
 void ts_canvas_fill_text(TsSkiaValue *s, TsString *text, double x, double y, double maxWidth) {
   if (!text) return;
-  skia.fill_text(SURFACE(s), tsi_bytes(text), (size_t)text->len, x, y, maxWidth);
+  skia.fill_text(batching(s), tsi_bytes(text), (size_t)text->len, x, y, maxWidth);
 }
 
 double ts_canvas_measure_text(TsSkiaValue *s, TsString *text) {
@@ -435,7 +435,7 @@ TsSkiaValue *ts_canvas_path(void) {
   return value;
 }
 
-void ts_canvas_begin_path(TsSkiaValue *s) { skia.begin_path(SURFACE(s)); }
+void ts_canvas_begin_path(TsSkiaValue *s) { skia.begin_path(batching(s)); }
 
 void ts_canvas_move_to(TsSkiaValue *s, TsSkiaValue *p, double x, double y) {
   skia.move_to(surface_or_null(s), path_of(p), x, y);
@@ -514,8 +514,13 @@ TsSkiaValue *ts_canvas_path_from(TsString *svg, TsSkiaValue *other) {
   return value;
 }
 
+static TsSkiaSurface *batching_or_null(TsSkiaValue *value) {
+  if (!value || (void *)value == tsi_null) return NULL;
+  return batching(value);
+}
+
 void ts_canvas_fill_path(TsSkiaValue *s, TsSkiaValue *p, int32_t evenOdd) {
-  skia.fill_path(drawing_or_null(s), path_of(p), evenOdd);
+  skia.fill_path(batching_or_null(s), path_of(p), evenOdd);
 }
 
 void ts_canvas_stroke_path(TsSkiaValue *s, TsSkiaValue *p) {

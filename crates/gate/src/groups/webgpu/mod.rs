@@ -190,7 +190,7 @@ fn fixture(ctx: &Ctx, p: &Program, windowed: bool) -> Outcome {
     }
     // The example draws six hundred frames by default, which is ten seconds
     // of vertical blanks; the gate wants the paths, not the soak.
-    let env = vec![
+    let mut env = vec![
         ("TSLLVM_DAWN_LIBRARY".to_string(), dawn),
         ("TSLLVM_FRAMES".to_string(), "30".to_string()),
         ("TSLLVM_CUBES".to_string(), "2000".to_string()),
@@ -199,6 +199,9 @@ fn fixture(ctx: &Ctx, p: &Program, windowed: bool) -> Outcome {
         ("TSLLVM_TETRIS_DEMO".to_string(), "1".to_string()),
         ("TSLLVM_LEVEL".to_string(), "12".to_string()),
     ];
+    if let Ok(skia) = std::env::var("TSLLVM_SKIA_LIBRARY") {
+        env.push(("TSLLVM_SKIA_LIBRARY".to_string(), skia));
+    }
     let spec = RunSpec { env: &env, timeout: ctx.timeout, ..RunSpec::default() };
     let out = build::run(ctx, p, &built, &spec);
     if out.timed_out {

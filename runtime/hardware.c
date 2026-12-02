@@ -1,10 +1,10 @@
 // Thin Tier-1 OS hardware syscall and dlopen shims for WebSerial, WebHID,
-// WebMIDI (ALSA RawMIDI via dlopen), WebUSB (libusb-1.0 via dlopen), and
-// Web Bluetooth (BlueZ D-Bus via dlopen).
+// WebMIDI (ALSA RawMIDI + ALSA Sequencer via dlopen), WebUSB (libusb-1.0
+// via dlopen), and Web Bluetooth (BlueZ D-Bus via dlopen).
 //
 // All WebIDL classes, Promises, Streams, EventTarget dispatch, HID report
-// descriptor parsing, MIDI running-status parsing, and GATT UUID handling
-// live in TypeScript under `lib/@tsllvm/hardware/`.
+// descriptor parsing, MIDI framing, USB descriptor trees, and GATT UUID
+// canonicalization live in TypeScript under `lib/@tsllvm/hardware/`.
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -44,7 +44,7 @@ static bool read_small_file(const char *path, char *buf, size_t cap) {
   return true;
 }
 
-// ---- WebSerial (POSIX termios + PTY loopback) ------------------------------
+// ---- WebSerial (POSIX termios + Linux BOTHER arbitrary baud + PTY) ---------
 
 typedef struct {
   int fd;
@@ -62,7 +62,8 @@ static void fd_release(void *state) {
   free(h);
 }
 
-static speed_t baud_to_speed(int baud) {
+static speed_t baud_to_speed(int baud, bool *exact) {
+  *exact = true;
   switch (baud) {
     case 50: return B50;
     case 75: return B75;
@@ -100,9 +101,43 @@ static speed_t baud_to_speed(int baud) {
 #ifdef B2000000
     case 2000000: return B2000000;
 #endif
-    default: return B115200;
+    default:
+      *exact = false;
+      return B115200;
   }
 }
+
+#ifdef __linux__
+// Linux `struct termios2` + `TCGETS2`/`TCSETS2` for arbitrary baud rates
+// (e.g. 31250 MIDI, 74880 ESP8266, 250000 DMX512) without header conflicts
+// against `<termios.h>`.
+typedef struct {
+  uint32_t c_iflag;
+  uint32_t c_oflag;
+  uint32_t c_cflag;
+  uint32_t c_lflag;
+  uint8_t c_line;
+  uint8_t c_cc[19];
+  uint32_t c_ispeed;
+  uint32_t c_ospeed;
+} TsLinuxTermios2;
+
+#define TS_TCGETS2 _IOR('T', 0x2A, TsLinuxTermios2)
+#define TS_TCSETS2 _IOW('T', 0x2B, TsLinuxTermios2)
+#define TS_BOTHER 0010000u
+#define TS_CBAUD 0010017u
+
+static void try_set_custom_baud(int fd, uint32_t baud) {
+  TsLinuxTermios2 tio2;
+  memset(&tio2, 0, sizeof tio2);
+  if (ioctl(fd, TS_TCGETS2, &tio2) != 0) return;
+  tio2.c_cflag &= ~TS_CBAUD;
+  tio2.c_cflag |= TS_BOTHER;
+  tio2.c_ispeed = baud;
+  tio2.c_ospeed = baud;
+  (void)ioctl(fd, TS_TCSETS2, &tio2);
+}
+#endif
 
 TsArray *ts_hw_serial_list(void) {
   TsArray *out = ts_array_new(sizeof(void *), 0, &ts_elem_str);
@@ -149,14 +184,15 @@ TsMediaValue *ts_hw_serial_open(TsString *path_str, double baud, double data_bit
   struct termios tio;
   if (tcgetattr(fd, &tio) == 0) {
     cfmakeraw(&tio);
-    speed_t spd = baud_to_speed((int)baud);
+    bool exact = false;
+    speed_t spd = baud_to_speed((int)baud, &exact);
     cfsetispeed(&tio, spd);
     cfsetospeed(&tio, spd);
     tio.c_cflag &= ~(tcflag_t)(CSIZE | CSTOPB | PARENB | PARODD);
     tio.c_cflag |= (data_bits == 7) ? CS7 : CS8;
     if (stop_bits == 2) tio.c_cflag |= CSTOPB;
-    if ((int)parity == 1) tio.c_cflag |= PARENB;                  // even
-    else if ((int)parity == 2) tio.c_cflag |= (PARENB | PARODD);  // odd
+    if ((int)parity == 1) tio.c_cflag |= PARENB;
+    else if ((int)parity == 2) tio.c_cflag |= (PARENB | PARODD);
 #ifdef CRTSCTS
     if ((int)flow_control == 1) tio.c_cflag |= CRTSCTS;
     else tio.c_cflag &= ~(tcflag_t)CRTSCTS;
@@ -167,6 +203,11 @@ TsMediaValue *ts_hw_serial_open(TsString *path_str, double baud, double data_bit
     tio.c_cc[VMIN] = 0;
     tio.c_cc[VTIME] = 0;
     tcsetattr(fd, TCSANOW, &tio);
+#ifdef __linux__
+    if (!exact && baud >= 50 && baud <= 4000000) {
+      try_set_custom_baud(fd, (uint32_t)baud);
+    }
+#endif
   }
   FdHandle *h = calloc(1, sizeof *h);
   if (!h) {
@@ -236,7 +277,7 @@ int32_t ts_hw_serial_signals_set(TsMediaValue *handle, double mask_d, double val
   }
   if (mask & 3) {
     int status = 0;
-    if (ioctl(h->fd, TIOCMGET, &status) != 0) return 1; // PTYs may not support modem lines
+    if (ioctl(h->fd, TIOCMGET, &status) != 0) return 1;
     if (mask & 1) {
       if (vals & 1) status |= TIOCM_DTR;
       else status &= ~TIOCM_DTR;
@@ -273,7 +314,7 @@ void ts_hw_serial_close(TsMediaValue *handle) {
   h->fd = -1;
 }
 
-// ---- WebHID (Linux hidraw) -------------------------------------------------
+// ---- WebHID (Linux hidraw + pre-open sysfs report_descriptor) --------------
 
 TsArray *ts_hw_hid_list(void) {
   TsArray *out = ts_array_new(sizeof(void *), 0, &ts_elem_str);
@@ -306,6 +347,29 @@ TsArray *ts_hw_hid_list(void) {
   closedir(dir);
 #endif
   return out;
+}
+
+TsArray *ts_hw_hid_sysfs_descriptor(TsString *path_str) {
+#ifdef __linux__
+  const char *path = tsi_cstr(path_str);
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  if (strncmp(base, "hidraw", 6) != 0) return ts_array_new(1, 0, NULL);
+  char sys_path[512];
+  snprintf(sys_path, sizeof sys_path, "/sys/class/hidraw/%s/device/report_descriptor", base);
+  int fd = open(sys_path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return ts_array_new(1, 0, NULL);
+  uint8_t buf[HID_MAX_DESCRIPTOR_SIZE];
+  ssize_t n = read(fd, buf, sizeof buf);
+  close(fd);
+  if (n <= 0) return ts_array_new(1, 0, NULL);
+  TsArray *out = ts_array_new(1, (int64_t)n, NULL);
+  memcpy(out->data, buf, (size_t)n);
+  return out;
+#else
+  (void)path_str;
+  return ts_array_new(1, 0, NULL);
+#endif
 }
 
 TsMediaValue *ts_hw_hid_open(TsString *path_str) {
@@ -378,7 +442,7 @@ double ts_hw_hid_feature_recv(TsMediaValue *handle, double report_id, TsArray *o
 #endif
 }
 
-// ---- WebMIDI (ALSA RawMIDI via dlopen("libasound.so.2")) -------------------
+// ---- WebMIDI (ALSA RawMIDI + ALSA Sequencer via dlopen("libasound.so.2")) --
 
 typedef struct {
   void *lib;
@@ -398,8 +462,34 @@ typedef struct {
   int (*rawmidi_close)(void *rmidi);
   ssize_t (*rawmidi_read)(void *rmidi, void *buf, size_t bytes);
   ssize_t (*rawmidi_write)(void *rmidi, const void *buf, size_t bytes);
+  // ALSA Sequencer (software / PipeWire / DAW MIDI ports)
+  int (*seq_open)(void **seq, const char *name, int streams, int mode);
+  int (*seq_close)(void *seq);
+  size_t (*seq_client_info_sizeof)(void);
+  void (*seq_client_info_set_client)(void *info, int client);
+  int (*seq_client_info_get_client)(const void *info);
+  const char *(*seq_client_info_get_name)(const void *info);
+  int (*seq_query_next_client)(void *seq, void *info);
+  size_t (*seq_port_info_sizeof)(void);
+  void (*seq_port_info_set_client)(void *info, int client);
+  void (*seq_port_info_set_port)(void *info, int port);
+  int (*seq_port_info_get_port)(const void *info);
+  const char *(*seq_port_info_get_name)(const void *info);
+  unsigned int (*seq_port_info_get_capability)(const void *info);
+  int (*seq_query_next_port)(void *seq, void *info);
+  int (*seq_create_simple_port)(void *seq, const char *name, unsigned int caps, unsigned int type);
+  int (*seq_connect_from)(void *seq, int my_port, int src_client, int src_port);
+  int (*seq_connect_to)(void *seq, int my_port, int dest_client, int dest_port);
+  int (*seq_event_input)(void *seq, void **ev);
+  int (*seq_event_input_pending)(void *seq, int fetch_sequencer);
+  int (*seq_event_output_direct)(void *seq, void *ev);
+  int (*midi_event_new)(size_t bufsize, void **rdev);
+  void (*midi_event_free)(void *dev);
+  long (*midi_event_encode)(void *dev, const unsigned char *buf, long count, void *ev);
+  long (*midi_event_decode)(void *dev, unsigned char *buf, long count, const void *ev);
   bool tried;
   bool ok;
+  bool has_seq;
 } AlsaApi;
 
 static AlsaApi alsa;
@@ -428,69 +518,196 @@ static bool load_alsa(void) {
   LOAD(rawmidi_write, "snd_rawmidi_write");
 #undef LOAD
   alsa.ok = true;
+#define LOAD_OPT(f, sym) (*(void **)(&alsa.f) = dlsym(alsa.lib, sym))
+  if (LOAD_OPT(seq_open, "snd_seq_open")
+      && LOAD_OPT(seq_close, "snd_seq_close")
+      && LOAD_OPT(seq_client_info_sizeof, "snd_seq_client_info_sizeof")
+      && LOAD_OPT(seq_client_info_set_client, "snd_seq_client_info_set_client")
+      && LOAD_OPT(seq_client_info_get_client, "snd_seq_client_info_get_client")
+      && LOAD_OPT(seq_client_info_get_name, "snd_seq_client_info_get_name")
+      && LOAD_OPT(seq_query_next_client, "snd_seq_query_next_client")
+      && LOAD_OPT(seq_port_info_sizeof, "snd_seq_port_info_sizeof")
+      && LOAD_OPT(seq_port_info_set_client, "snd_seq_port_info_set_client")
+      && LOAD_OPT(seq_port_info_set_port, "snd_seq_port_info_set_port")
+      && LOAD_OPT(seq_port_info_get_port, "snd_seq_port_info_get_port")
+      && LOAD_OPT(seq_port_info_get_name, "snd_seq_port_info_get_name")
+      && LOAD_OPT(seq_port_info_get_capability, "snd_seq_port_info_get_capability")
+      && LOAD_OPT(seq_query_next_port, "snd_seq_query_next_port")
+      && LOAD_OPT(seq_create_simple_port, "snd_seq_create_simple_port")
+      && LOAD_OPT(seq_connect_from, "snd_seq_connect_from")
+      && LOAD_OPT(seq_connect_to, "snd_seq_connect_to")
+      && LOAD_OPT(seq_event_input, "snd_seq_event_input")
+      && LOAD_OPT(seq_event_input_pending, "snd_seq_event_input_pending")
+      && LOAD_OPT(seq_event_output_direct, "snd_seq_event_output_direct")
+      && LOAD_OPT(midi_event_new, "snd_midi_event_new")
+      && LOAD_OPT(midi_event_free, "snd_midi_event_free")
+      && LOAD_OPT(midi_event_encode, "snd_midi_event_encode")
+      && LOAD_OPT(midi_event_decode, "snd_midi_event_decode")) {
+    alsa.has_seq = true;
+  }
+#undef LOAD_OPT
   return true;
 }
 
 TsArray *ts_hw_midi_list(void) {
   TsArray *out = ts_array_new(sizeof(void *), 0, &ts_elem_str);
   if (!load_alsa()) return out;
+  // 1. Hardware RawMIDI cards
   void *info = calloc(1, alsa.rawmidi_info_sizeof());
-  if (!info) return out;
-  int card = -1;
-  while (alsa.card_next(&card) >= 0 && card >= 0) {
-    char ctl_name[32];
-    snprintf(ctl_name, sizeof ctl_name, "hw:%d", card);
-    void *ctl = NULL;
-    if (alsa.ctl_open(&ctl, ctl_name, 0) < 0) continue;
-    int dev = -1;
-    while (alsa.ctl_rawmidi_next_device(ctl, &dev) >= 0 && dev >= 0) {
-      for (int stream = 0; stream <= 1; stream++) {
-        // ALSA SND_RAWMIDI_STREAM_OUTPUT = 0, SND_RAWMIDI_STREAM_INPUT = 1
-        alsa.rawmidi_info_set_device(info, (unsigned)dev);
-        alsa.rawmidi_info_set_stream(info, stream);
-        alsa.rawmidi_info_set_subdevice(info, 0);
-        if (alsa.ctl_rawmidi_info(ctl, info) < 0) continue;
-        unsigned subs = alsa.rawmidi_info_get_subdevices_count(info);
-        for (unsigned s = 0; s < subs; s++) {
-          alsa.rawmidi_info_set_subdevice(info, s);
+  if (info) {
+    int card = -1;
+    while (alsa.card_next(&card) >= 0 && card >= 0) {
+      char ctl_name[32];
+      snprintf(ctl_name, sizeof ctl_name, "hw:%d", card);
+      void *ctl = NULL;
+      if (alsa.ctl_open(&ctl, ctl_name, 0) < 0) continue;
+      int dev = -1;
+      while (alsa.ctl_rawmidi_next_device(ctl, &dev) >= 0 && dev >= 0) {
+        for (int stream = 0; stream <= 1; stream++) {
+          alsa.rawmidi_info_set_device(info, (unsigned)dev);
+          alsa.rawmidi_info_set_stream(info, stream);
+          alsa.rawmidi_info_set_subdevice(info, 0);
           if (alsa.ctl_rawmidi_info(ctl, info) < 0) continue;
-          const char *sub_name = alsa.rawmidi_info_get_subdevice_name(info);
-          const char *dev_name = alsa.rawmidi_info_get_name(info);
-          const char *label = (sub_name && sub_name[0]) ? sub_name : (dev_name ? dev_name : "");
-          char row[512];
-          snprintf(row, sizeof row, "%s\thw:%d,%d,%u\t%s\tALSA",
-              stream == 1 ? "input" : "output", card, dev, s, label);
-          push_str(out, row);
+          unsigned subs = alsa.rawmidi_info_get_subdevices_count(info);
+          for (unsigned s = 0; s < subs; s++) {
+            alsa.rawmidi_info_set_subdevice(info, s);
+            if (alsa.ctl_rawmidi_info(ctl, info) < 0) continue;
+            const char *sub_name = alsa.rawmidi_info_get_subdevice_name(info);
+            const char *dev_name = alsa.rawmidi_info_get_name(info);
+            const char *label = (sub_name && sub_name[0]) ? sub_name : (dev_name ? dev_name : "");
+            char row[512];
+            snprintf(row, sizeof row, "%s\thw:%d,%d,%u\t%s\tALSA",
+                stream == 1 ? "input" : "output", card, dev, s, label);
+            push_str(out, row);
+          }
         }
       }
+      alsa.ctl_close(ctl);
     }
-    alsa.ctl_close(ctl);
+    free(info);
   }
-  free(info);
+  // 2. ALSA Sequencer ports (software synths, PipeWire MIDI, DAWs, Midi Through)
+  if (alsa.has_seq) {
+    void *seq = NULL;
+    // SND_SEQ_OPEN_DUPLEX = 3, SND_SEQ_NONBLOCK = 1
+    if (alsa.seq_open(&seq, "default", 3, 1) >= 0 && seq) {
+      void *cinfo = calloc(1, alsa.seq_client_info_sizeof());
+      void *pinfo = calloc(1, alsa.seq_port_info_sizeof());
+      if (cinfo && pinfo) {
+        alsa.seq_client_info_set_client(cinfo, -1);
+        while (alsa.seq_query_next_client(seq, cinfo) >= 0) {
+          int client = alsa.seq_client_info_get_client(cinfo);
+          if (client == 0) continue; // skip System client
+          const char *cname = alsa.seq_client_info_get_name(cinfo);
+          alsa.seq_port_info_set_client(pinfo, client);
+          alsa.seq_port_info_set_port(pinfo, -1);
+          while (alsa.seq_query_next_port(seq, pinfo) >= 0) {
+            int port = alsa.seq_port_info_get_port(pinfo);
+            unsigned caps = alsa.seq_port_info_get_capability(pinfo);
+            const char *pname = alsa.seq_port_info_get_name(pinfo);
+            // READ|SUBS_READ = 0x21 (can receive from it -> MIDIInput)
+            if ((caps & 0x21u) == 0x21u) {
+              char row[512];
+              snprintf(row, sizeof row, "input\tseq:%d:%d\t%s\t%s",
+                  client, port, pname ? pname : "", cname ? cname : "ALSA-Seq");
+              push_str(out, row);
+            }
+            // WRITE|SUBS_WRITE = 0x42 (can send to it -> MIDIOutput)
+            if ((caps & 0x42u) == 0x42u) {
+              char row[512];
+              snprintf(row, sizeof row, "output\tseq:%d:%d\t%s\t%s",
+                  client, port, pname ? pname : "", cname ? cname : "ALSA-Seq");
+              push_str(out, row);
+            }
+          }
+        }
+      }
+      free(cinfo);
+      free(pinfo);
+      alsa.seq_close(seq);
+    }
+  }
   return out;
 }
 
 typedef struct {
+  bool is_seq;
   void *rmidi;
+  void *seq;
+  void *codec;
+  int my_port;
+  int peer_client;
+  int peer_port;
   bool closed;
 } MidiHandle;
 
 static void midi_release(void *state) {
   MidiHandle *h = state;
   if (!h) return;
-  if (!h->closed && h->rmidi && alsa.ok) {
-    alsa.rawmidi_close(h->rmidi);
-    h->rmidi = NULL;
+  if (!h->closed && alsa.ok) {
     h->closed = true;
+    if (h->is_seq) {
+      if (h->codec) alsa.midi_event_free(h->codec);
+      if (h->seq) alsa.seq_close(h->seq);
+    } else if (h->rmidi) {
+      alsa.rawmidi_close(h->rmidi);
+    }
   }
   free(h);
 }
 
+// Subset of `snd_seq_event_t` header (Linux ALSA ABI: 28 bytes on x86_64/arm64)
+typedef struct {
+  uint8_t type;
+  uint8_t flags;
+  uint8_t tag;
+  uint8_t queue;
+  uint32_t time_sec;
+  uint32_t time_nsec;
+  uint8_t src_client;
+  uint8_t src_port;
+  uint8_t dst_client;
+  uint8_t dst_port;
+  uint8_t data[16];
+} TsSeqEvent;
+
 TsMediaValue *ts_hw_midi_open(TsString *id_str, int32_t is_output) {
   if (!load_alsa()) return tsi_null;
   const char *name = tsi_cstr(id_str);
+  if (strncmp(name, "seq:", 4) == 0 && alsa.has_seq) {
+    int client = 0, port = 0;
+    if (sscanf(name + 4, "%d:%d", &client, &port) != 2) return tsi_null;
+    void *seq = NULL;
+    if (alsa.seq_open(&seq, "default", is_output ? 1 : 2, 1) < 0 || !seq) return tsi_null;
+    unsigned caps = is_output ? 0x21u : 0x42u;
+    int my_port = alsa.seq_create_simple_port(seq, "tsllvm", caps, 0x02u /* MIDI_GENERIC */);
+    if (my_port < 0) {
+      alsa.seq_close(seq);
+      return tsi_null;
+    }
+    int rc = is_output ? alsa.seq_connect_to(seq, my_port, client, port)
+                       : alsa.seq_connect_from(seq, my_port, client, port);
+    void *codec = NULL;
+    if (rc < 0 || alsa.midi_event_new(4096, &codec) < 0 || !codec) {
+      if (codec) alsa.midi_event_free(codec);
+      alsa.seq_close(seq);
+      return tsi_null;
+    }
+    MidiHandle *h = calloc(1, sizeof *h);
+    if (!h) {
+      alsa.midi_event_free(codec);
+      alsa.seq_close(seq);
+      return tsi_null;
+    }
+    h->is_seq = true;
+    h->seq = seq;
+    h->codec = codec;
+    h->my_port = my_port;
+    h->peer_client = client;
+    h->peer_port = port;
+    return tsi_media_value(h, midi_release);
+  }
   void *handle = NULL;
-  // SND_RAWMIDI_NONBLOCK = 0x0002
   int rc = is_output ? alsa.rawmidi_open(NULL, &handle, name, 2)
                      : alsa.rawmidi_open(&handle, NULL, name, 2);
   if (rc < 0 || !handle) return tsi_null;
@@ -507,8 +724,17 @@ double ts_hw_midi_read(TsMediaValue *handle, TsArray *out) {
   if (!handle || (void *)handle == tsi_null || !out || !alsa.ok) return -1;
   tsi_view_validate(out);
   MidiHandle *h = handle->state;
-  if (!h || h->closed || !h->rmidi) return -1;
+  if (!h || h->closed) return -1;
   if (out->len <= 0) return 0;
+  if (h->is_seq) {
+    if (!h->seq || !h->codec) return -1;
+    if (alsa.seq_event_input_pending(h->seq, 1) <= 0) return 0;
+    void *ev = NULL;
+    if (alsa.seq_event_input(h->seq, &ev) < 0 || !ev) return 0;
+    long n = alsa.midi_event_decode(h->codec, (unsigned char *)out->data, (long)out->len, ev);
+    return n > 0 ? (double)n : 0;
+  }
+  if (!h->rmidi) return -1;
   ssize_t n = alsa.rawmidi_read(h->rmidi, out->data, (size_t)out->len);
   if (n < 0) return (n == -EAGAIN || n == -EWOULDBLOCK) ? 0 : -1;
   return (double)n;
@@ -518,8 +744,24 @@ double ts_hw_midi_write(TsMediaValue *handle, TsArray *data) {
   if (!handle || (void *)handle == tsi_null || !data || !alsa.ok) return -1;
   tsi_view_validate(data);
   MidiHandle *h = handle->state;
-  if (!h || h->closed || !h->rmidi) return -1;
+  if (!h || h->closed) return -1;
   if (data->len <= 0) return 0;
+  if (h->is_seq) {
+    if (!h->seq || !h->codec) return -1;
+    TsSeqEvent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.queue = 253; // SND_SEQ_QUEUE_DIRECT
+    ev.src_port = (uint8_t)h->my_port;
+    ev.dst_client = (uint8_t)h->peer_client;
+    ev.dst_port = (uint8_t)h->peer_port;
+    long enc = alsa.midi_event_encode(h->codec, (const unsigned char *)data->data, (long)data->len, &ev);
+    if (enc <= 0) return 0;
+    if (ev.type != 255 /* SND_SEQ_EVENT_NONE */) {
+      if (alsa.seq_event_output_direct(h->seq, &ev) < 0) return -1;
+    }
+    return (double)enc;
+  }
+  if (!h->rmidi) return -1;
   ssize_t n = alsa.rawmidi_write(h->rmidi, data->data, (size_t)data->len);
   return n < 0 ? -1 : (double)n;
 }
@@ -529,8 +771,15 @@ void ts_hw_midi_close(TsMediaValue *handle) {
   MidiHandle *h = handle->state;
   if (!h || h->closed) return;
   h->closed = true;
-  if (h->rmidi) alsa.rawmidi_close(h->rmidi);
-  h->rmidi = NULL;
+  if (h->is_seq) {
+    if (h->codec) alsa.midi_event_free(h->codec);
+    if (h->seq) alsa.seq_close(h->seq);
+    h->codec = NULL;
+    h->seq = NULL;
+  } else if (h->rmidi) {
+    alsa.rawmidi_close(h->rmidi);
+    h->rmidi = NULL;
+  }
 }
 
 // ---- WebUSB (libusb-1.0 via dlopen("libusb-1.0.so.0")) ---------------------
@@ -553,6 +802,53 @@ typedef struct {
 } UsbDeviceDesc;
 
 typedef struct {
+  uint8_t bLength;
+  uint8_t bDescriptorType;
+  uint8_t bEndpointAddress;
+  uint8_t bmAttributes;
+  uint16_t wMaxPacketSize;
+  uint8_t bInterval;
+  uint8_t bRefresh;
+  uint8_t bSynchAddress;
+  const unsigned char *extra;
+  int extra_length;
+} UsbEndpointDesc;
+
+typedef struct {
+  uint8_t bLength;
+  uint8_t bDescriptorType;
+  uint8_t bInterfaceNumber;
+  uint8_t bAlternateSetting;
+  uint8_t bNumEndpoints;
+  uint8_t bInterfaceClass;
+  uint8_t bInterfaceSubClass;
+  uint8_t bInterfaceProtocol;
+  uint8_t iInterface;
+  const UsbEndpointDesc *endpoint;
+  const unsigned char *extra;
+  int extra_length;
+} UsbInterfaceDesc;
+
+typedef struct {
+  const UsbInterfaceDesc *altsetting;
+  int num_altsetting;
+} UsbInterface;
+
+typedef struct {
+  uint8_t bLength;
+  uint8_t bDescriptorType;
+  uint16_t wTotalLength;
+  uint8_t bNumInterfaces;
+  uint8_t bConfigurationValue;
+  uint8_t iConfiguration;
+  uint8_t bmAttributes;
+  uint8_t MaxPower;
+  const UsbInterface *interface;
+  const unsigned char *extra;
+  int extra_length;
+} UsbConfigDesc;
+
+typedef struct {
   void *lib;
   void *ctx;
   int (*init)(void **ctx);
@@ -561,8 +857,11 @@ typedef struct {
   uint8_t (*get_bus_number)(void *dev);
   uint8_t (*get_device_address)(void *dev);
   int (*get_device_descriptor)(void *dev, UsbDeviceDesc *desc);
+  int (*get_config_descriptor)(void *dev, uint8_t config_index, UsbConfigDesc **config);
+  void (*free_config_descriptor)(UsbConfigDesc *config);
   int (*open)(void *dev, void **handle);
   void (*close)(void *handle);
+  int (*set_auto_detach_kernel_driver)(void *handle, int enable);
   int (*get_string_descriptor_ascii)(void *handle, uint8_t idx, unsigned char *data, int length);
   int (*set_configuration)(void *handle, int config);
   int (*claim_interface)(void *handle, int iface);
@@ -595,6 +894,8 @@ static bool load_libusb(void) {
   LOAD(get_bus_number, "libusb_get_bus_number");
   LOAD(get_device_address, "libusb_get_device_address");
   LOAD(get_device_descriptor, "libusb_get_device_descriptor");
+  LOAD(get_config_descriptor, "libusb_get_config_descriptor");
+  LOAD(free_config_descriptor, "libusb_free_config_descriptor");
   LOAD(open, "libusb_open");
   LOAD(close, "libusb_close");
   LOAD(get_string_descriptor_ascii, "libusb_get_string_descriptor_ascii");
@@ -608,6 +909,7 @@ static bool load_libusb(void) {
   LOAD(bulk_transfer, "libusb_bulk_transfer");
   LOAD(interrupt_transfer, "libusb_interrupt_transfer");
 #undef LOAD
+  *(void **)(&usb_api.set_auto_detach_kernel_driver) = dlsym(usb_api.lib, "libusb_set_auto_detach_kernel_driver");
   if (usb_api.init(&usb_api.ctx) != 0) return false;
   usb_api.ok = true;
   return true;
@@ -652,6 +954,53 @@ TsArray *ts_hw_usb_list(void) {
   return out;
 }
 
+TsArray *ts_hw_usb_configs(TsString *bus_addr_str) {
+  TsArray *out = ts_array_new(sizeof(void *), 0, &ts_elem_str);
+  if (!load_libusb()) return out;
+  unsigned want_bus = 0, want_addr = 0;
+  if (sscanf(tsi_cstr(bus_addr_str), "%u:%u", &want_bus, &want_addr) != 2) return out;
+  void **list = NULL;
+  ssize_t cnt = usb_api.get_device_list(usb_api.ctx, &list);
+  if (cnt < 0 || !list) return out;
+  for (ssize_t i = 0; i < cnt; i++) {
+    if (usb_api.get_bus_number(list[i]) != want_bus || usb_api.get_device_address(list[i]) != want_addr) continue;
+    UsbDeviceDesc d;
+    if (usb_api.get_device_descriptor(list[i], &d) != 0) break;
+    for (uint8_t c = 0; c < d.bNumConfigurations; c++) {
+      UsbConfigDesc *cfg = NULL;
+      if (usb_api.get_config_descriptor(list[i], c, &cfg) != 0 || !cfg) continue;
+      char row[256];
+      snprintf(row, sizeof row, "cfg\t%u", (unsigned)cfg->bConfigurationValue);
+      push_str(out, row);
+      for (uint8_t k = 0; k < cfg->bNumInterfaces; k++) {
+        const UsbInterface *ifc = &cfg->interface[k];
+        for (int a = 0; a < ifc->num_altsetting; a++) {
+          const UsbInterfaceDesc *alt = &ifc->altsetting[a];
+          snprintf(row, sizeof row, "alt\t%u\t%u\t%u\t%u\t%u",
+              (unsigned)alt->bInterfaceNumber, (unsigned)alt->bAlternateSetting,
+              (unsigned)alt->bInterfaceClass, (unsigned)alt->bInterfaceSubClass,
+              (unsigned)alt->bInterfaceProtocol);
+          push_str(out, row);
+          for (uint8_t e = 0; e < alt->bNumEndpoints; e++) {
+            const UsbEndpointDesc *ep = &alt->endpoint[e];
+            unsigned num = ep->bEndpointAddress & 0x0fu;
+            const char *dir = (ep->bEndpointAddress & 0x80u) ? "in" : "out";
+            unsigned xfer = ep->bmAttributes & 0x03u;
+            const char *type = xfer == 1 ? "isochronous" : (xfer == 2 ? "bulk" : (xfer == 3 ? "interrupt" : "control"));
+            snprintf(row, sizeof row, "ep\t%u\t%s\t%s\t%u",
+                num, dir, type, (unsigned)(ep->wMaxPacketSize & 0x07ffu));
+            push_str(out, row);
+          }
+        }
+      }
+      usb_api.free_config_descriptor(cfg);
+    }
+    break;
+  }
+  usb_api.free_device_list(list, 1);
+  return out;
+}
+
 typedef struct {
   void *dev;
   bool closed;
@@ -685,6 +1034,9 @@ TsMediaValue *ts_hw_usb_open(TsString *bus_addr_str) {
   }
   usb_api.free_device_list(list, 1);
   if (!opened) return tsi_null;
+  if (usb_api.set_auto_detach_kernel_driver) {
+    (void)usb_api.set_auto_detach_kernel_driver(opened, 1);
+  }
   UsbHandle *h = calloc(1, sizeof *h);
   if (!h) {
     usb_api.close(opened);
@@ -779,15 +1131,22 @@ typedef struct {
   void (*error_init)(TsDBusError *err);
   void (*error_free)(TsDBusError *err);
   void *(*bus_get)(int type, TsDBusError *err);
+  void (*bus_add_match)(void *conn, const char *rule, TsDBusError *err);
+  void (*bus_remove_match)(void *conn, const char *rule, TsDBusError *err);
   void *(*msg_new_method_call)(const char *dest, const char *path, const char *iface, const char *method);
   void (*msg_unref)(void *msg);
+  int (*msg_is_signal)(void *msg, const char *iface, const char *name);
+  const char *(*msg_get_path)(void *msg);
   void *(*conn_send_with_reply_and_block)(void *conn, void *msg, int timeout_ms, TsDBusError *err);
+  int (*conn_read_write)(void *conn, int timeout_ms);
+  void *(*conn_pop_message)(void *conn);
   int (*iter_init)(void *msg, TsDBusIter *iter);
   int (*iter_get_arg_type)(TsDBusIter *iter);
   void (*iter_recurse)(TsDBusIter *iter, TsDBusIter *sub);
   int (*iter_next)(TsDBusIter *iter);
   void (*iter_get_basic)(TsDBusIter *iter, void *val);
   void (*iter_init_append)(void *msg, TsDBusIter *iter);
+  int (*iter_append_basic)(TsDBusIter *iter, int type, const void *val);
   int (*iter_open_container)(TsDBusIter *iter, int type, const char *sig, TsDBusIter *sub);
   int (*iter_close_container)(TsDBusIter *iter, TsDBusIter *sub);
   int (*iter_append_fixed_array)(TsDBusIter *iter, int elem_type, const void *val, int n_elems);
@@ -807,15 +1166,22 @@ static bool load_dbus(void) {
   LOAD(error_init, "dbus_error_init");
   LOAD(error_free, "dbus_error_free");
   LOAD(bus_get, "dbus_bus_get");
+  LOAD(bus_add_match, "dbus_bus_add_match");
+  LOAD(bus_remove_match, "dbus_bus_remove_match");
   LOAD(msg_new_method_call, "dbus_message_new_method_call");
   LOAD(msg_unref, "dbus_message_unref");
+  LOAD(msg_is_signal, "dbus_message_is_signal");
+  LOAD(msg_get_path, "dbus_message_get_path");
   LOAD(conn_send_with_reply_and_block, "dbus_connection_send_with_reply_and_block");
+  LOAD(conn_read_write, "dbus_connection_read_write");
+  LOAD(conn_pop_message, "dbus_connection_pop_message");
   LOAD(iter_init, "dbus_message_iter_init");
   LOAD(iter_get_arg_type, "dbus_message_iter_get_arg_type");
   LOAD(iter_recurse, "dbus_message_iter_recurse");
   LOAD(iter_next, "dbus_message_iter_next");
   LOAD(iter_get_basic, "dbus_message_iter_get_basic");
   LOAD(iter_init_append, "dbus_message_iter_init_append");
+  LOAD(iter_append_basic, "dbus_message_iter_append_basic");
   LOAD(iter_open_container, "dbus_message_iter_open_container");
   LOAD(iter_close_container, "dbus_message_iter_close_container");
   LOAD(iter_append_fixed_array, "dbus_message_iter_append_fixed_array");
@@ -829,7 +1195,7 @@ static void *bluez_get_objects(void) {
   if (!load_dbus()) return NULL;
   TsDBusError err;
   dbus_api.error_init(&err);
-  void *conn = dbus_api.bus_get(1 /* DBUS_BUS_SYSTEM */, &err);
+  void *conn = dbus_api.bus_get(1, &err);
   if (!conn || err.name) {
     dbus_api.error_free(&err);
     return NULL;
@@ -847,25 +1213,30 @@ static void *bluez_get_objects(void) {
   return reply;
 }
 
-int32_t ts_hw_bt_available(void) {
+static bool bluez_find_adapter(char *out_path, size_t cap) {
   void *reply = bluez_get_objects();
-  if (!reply) return 0;
-  int found = 0;
+  if (!reply) return false;
+  bool found = false;
   TsDBusIter root, objs;
   if (dbus_api.iter_init(reply, &root) && dbus_api.iter_get_arg_type(&root) == 'a') {
     dbus_api.iter_recurse(&root, &objs);
-    while (dbus_api.iter_get_arg_type(&objs) == 'e') {
+    while (!found && dbus_api.iter_get_arg_type(&objs) == 'e') {
       TsDBusIter entry, ifaces;
       dbus_api.iter_recurse(&objs, &entry);
-      if (dbus_api.iter_next(&entry) && dbus_api.iter_get_arg_type(&entry) == 'a') {
+      const char *obj_path = NULL;
+      if (dbus_api.iter_get_arg_type(&entry) == 'o') dbus_api.iter_get_basic(&entry, &obj_path);
+      if (obj_path && dbus_api.iter_next(&entry) && dbus_api.iter_get_arg_type(&entry) == 'a') {
         dbus_api.iter_recurse(&entry, &ifaces);
-        while (dbus_api.iter_get_arg_type(&ifaces) == 'e') {
+        while (!found && dbus_api.iter_get_arg_type(&ifaces) == 'e') {
           TsDBusIter ie;
           dbus_api.iter_recurse(&ifaces, &ie);
           const char *iface = NULL;
           if (dbus_api.iter_get_arg_type(&ie) == 's') {
             dbus_api.iter_get_basic(&ie, &iface);
-            if (iface && strcmp(iface, "org.bluez.Adapter1") == 0) found = 1;
+            if (iface && strcmp(iface, "org.bluez.Adapter1") == 0) {
+              snprintf(out_path, cap, "%s", obj_path);
+              found = true;
+            }
           }
           dbus_api.iter_next(&ifaces);
         }
@@ -875,6 +1246,32 @@ int32_t ts_hw_bt_available(void) {
   }
   dbus_api.msg_unref(reply);
   return found;
+}
+
+int32_t ts_hw_bt_available(void) {
+  char path[128];
+  return bluez_find_adapter(path, sizeof path) ? 1 : 0;
+}
+
+int32_t ts_hw_bt_discover(int32_t start) {
+  char adapter[128];
+  if (!bluez_find_adapter(adapter, sizeof adapter)) return 0;
+  TsDBusError err;
+  dbus_api.error_init(&err);
+  void *conn = dbus_api.bus_get(1, &err);
+  if (!conn || err.name) {
+    dbus_api.error_free(&err);
+    return 0;
+  }
+  void *msg = dbus_api.msg_new_method_call("org.bluez", adapter,
+      "org.bluez.Adapter1", start ? "StartDiscovery" : "StopDiscovery");
+  if (!msg) return 0;
+  void *reply = dbus_api.conn_send_with_reply_and_block(conn, msg, 3000, &err);
+  dbus_api.msg_unref(msg);
+  int ok = (reply != NULL && err.name == NULL) ? 1 : 0;
+  if (err.name) dbus_api.error_free(&err);
+  if (reply) dbus_api.msg_unref(reply);
+  return ok;
 }
 
 static void collect_str_array(TsDBusIter *var_iter, char *out, size_t cap) {
@@ -1002,6 +1399,7 @@ TsArray *ts_hw_bt_gatt_list(TsString *dev_path_str) {
           const char *kind = NULL;
           if (iface && strcmp(iface, "org.bluez.GattService1") == 0) kind = "service";
           else if (iface && strcmp(iface, "org.bluez.GattCharacteristic1") == 0) kind = "char";
+          else if (iface && strcmp(iface, "org.bluez.GattDescriptor1") == 0) kind = "desc";
           if (kind && dbus_api.iter_next(&ie) && dbus_api.iter_get_arg_type(&ie) == 'a') {
             char uuid[64] = "", parent[256] = "", fl[256] = "";
             TsDBusIter props;
@@ -1017,7 +1415,8 @@ TsArray *ts_hw_bt_gatt_list(TsString *dev_path_str) {
                   const char *v = NULL;
                   dbus_api.iter_get_basic(&var, &v);
                   if (v) snprintf(uuid, sizeof uuid, "%s", v);
-                } else if (strcmp(key, "Service") == 0 && dbus_api.iter_get_arg_type(&var) == 'o') {
+                } else if ((strcmp(key, "Service") == 0 || strcmp(key, "Characteristic") == 0)
+                    && dbus_api.iter_get_arg_type(&var) == 'o') {
                   const char *v = NULL;
                   dbus_api.iter_get_basic(&var, &v);
                   if (v) snprintf(parent, sizeof parent, "%s", v);
@@ -1041,7 +1440,7 @@ TsArray *ts_hw_bt_gatt_list(TsString *dev_path_str) {
   return out;
 }
 
-double ts_hw_bt_gatt_read(TsString *char_path_str, TsArray *out) {
+double ts_hw_bt_gatt_read(TsString *path_str, int32_t is_descriptor, TsArray *out) {
   if (!load_dbus() || !out) return -1;
   tsi_view_validate(out);
   TsDBusError err;
@@ -1051,8 +1450,8 @@ double ts_hw_bt_gatt_read(TsString *char_path_str, TsArray *out) {
     dbus_api.error_free(&err);
     return -1;
   }
-  void *msg = dbus_api.msg_new_method_call("org.bluez", tsi_cstr(char_path_str),
-      "org.bluez.GattCharacteristic1", "ReadValue");
+  const char *iface = is_descriptor ? "org.bluez.GattDescriptor1" : "org.bluez.GattCharacteristic1";
+  void *msg = dbus_api.msg_new_method_call("org.bluez", tsi_cstr(path_str), iface, "ReadValue");
   if (!msg) return -1;
   TsDBusIter args, dict;
   dbus_api.iter_init_append(msg, &args);
@@ -1084,7 +1483,7 @@ double ts_hw_bt_gatt_read(TsString *char_path_str, TsArray *out) {
   return got;
 }
 
-int32_t ts_hw_bt_gatt_write(TsString *char_path_str, TsArray *data) {
+int32_t ts_hw_bt_gatt_write(TsString *path_str, int32_t is_descriptor, TsArray *data, int32_t with_response) {
   if (!load_dbus() || !data) return 0;
   tsi_view_validate(data);
   TsDBusError err;
@@ -1094,8 +1493,8 @@ int32_t ts_hw_bt_gatt_write(TsString *char_path_str, TsArray *data) {
     dbus_api.error_free(&err);
     return 0;
   }
-  void *msg = dbus_api.msg_new_method_call("org.bluez", tsi_cstr(char_path_str),
-      "org.bluez.GattCharacteristic1", "WriteValue");
+  const char *iface = is_descriptor ? "org.bluez.GattDescriptor1" : "org.bluez.GattCharacteristic1";
+  void *msg = dbus_api.msg_new_method_call("org.bluez", tsi_cstr(path_str), iface, "WriteValue");
   if (!msg) return 0;
   TsDBusIter args, arr, dict;
   dbus_api.iter_init_append(msg, &args);
@@ -1104,6 +1503,17 @@ int32_t ts_hw_bt_gatt_write(TsString *char_path_str, TsArray *data) {
   dbus_api.iter_append_fixed_array(&arr, 'y', &ptr, (int)data->len);
   dbus_api.iter_close_container(&args, &arr);
   dbus_api.iter_open_container(&args, 'a', "{sv}", &dict);
+  if (!is_descriptor) {
+    TsDBusIter entry, var;
+    const char *key = "type";
+    const char *val = with_response ? "request" : "command";
+    dbus_api.iter_open_container(&dict, 'e', NULL, &entry);
+    dbus_api.iter_append_basic(&entry, 's', &key);
+    dbus_api.iter_open_container(&entry, 'v', "s", &var);
+    dbus_api.iter_append_basic(&var, 's', &val);
+    dbus_api.iter_close_container(&entry, &var);
+    dbus_api.iter_close_container(&dict, &entry);
+  }
   dbus_api.iter_close_container(&args, &dict);
   void *reply = dbus_api.conn_send_with_reply_and_block(conn, msg, 5000, &err);
   dbus_api.msg_unref(msg);
@@ -1111,4 +1521,87 @@ int32_t ts_hw_bt_gatt_write(TsString *char_path_str, TsArray *data) {
   if (err.name) dbus_api.error_free(&err);
   if (reply) dbus_api.msg_unref(reply);
   return ok;
+}
+
+int32_t ts_hw_bt_gatt_notify(TsString *char_path_str, int32_t enable) {
+  if (!load_dbus()) return 0;
+  const char *path = tsi_cstr(char_path_str);
+  TsDBusError err;
+  dbus_api.error_init(&err);
+  void *conn = dbus_api.bus_get(1, &err);
+  if (!conn || err.name) {
+    dbus_api.error_free(&err);
+    return 0;
+  }
+  char rule[512];
+  snprintf(rule, sizeof rule,
+      "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='%s'",
+      path);
+  if (enable) {
+    dbus_api.bus_add_match(conn, rule, &err);
+    if (err.name) dbus_api.error_free(&err);
+  } else {
+    dbus_api.bus_remove_match(conn, rule, &err);
+    if (err.name) dbus_api.error_free(&err);
+  }
+  void *msg = dbus_api.msg_new_method_call("org.bluez", path,
+      "org.bluez.GattCharacteristic1", enable ? "StartNotify" : "StopNotify");
+  if (!msg) return 0;
+  void *reply = dbus_api.conn_send_with_reply_and_block(conn, msg, 5000, &err);
+  dbus_api.msg_unref(msg);
+  int ok = (reply != NULL && err.name == NULL) ? 1 : 0;
+  if (err.name) dbus_api.error_free(&err);
+  if (reply) dbus_api.msg_unref(reply);
+  return ok;
+}
+
+double ts_hw_bt_gatt_poll(TsString *char_path_str, TsArray *out) {
+  if (!load_dbus() || !out) return -1;
+  tsi_view_validate(out);
+  const char *want_path = tsi_cstr(char_path_str);
+  TsDBusError err;
+  dbus_api.error_init(&err);
+  void *conn = dbus_api.bus_get(1, &err);
+  if (!conn || err.name) {
+    dbus_api.error_free(&err);
+    return -1;
+  }
+  dbus_api.conn_read_write(conn, 0);
+  for (;;) {
+    void *msg = dbus_api.conn_pop_message(conn);
+    if (!msg) break;
+    if (dbus_api.msg_is_signal(msg, "org.freedesktop.DBus.Properties", "PropertiesChanged")) {
+      const char *mpath = dbus_api.msg_get_path(msg);
+      if (mpath && strcmp(mpath, want_path) == 0) {
+        TsDBusIter root, props;
+        if (dbus_api.iter_init(msg, &root) && dbus_api.iter_next(&root)
+            && dbus_api.iter_get_arg_type(&root) == 'a') {
+          dbus_api.iter_recurse(&root, &props);
+          while (dbus_api.iter_get_arg_type(&props) == 'e') {
+            TsDBusIter pe, var, arr;
+            dbus_api.iter_recurse(&props, &pe);
+            const char *key = NULL;
+            if (dbus_api.iter_get_arg_type(&pe) == 's') dbus_api.iter_get_basic(&pe, &key);
+            if (key && strcmp(key, "Value") == 0 && dbus_api.iter_next(&pe)
+                && dbus_api.iter_get_arg_type(&pe) == 'v') {
+              dbus_api.iter_recurse(&pe, &var);
+              if (dbus_api.iter_get_arg_type(&var) == 'a') {
+                dbus_api.iter_recurse(&var, &arr);
+                const uint8_t *bytes = NULL;
+                int n = 0;
+                dbus_api.iter_get_fixed_array(&arr, &bytes, &n);
+                int64_t copy = n < out->len ? n : out->len;
+                if (copy > 0 && bytes) memcpy(out->data, bytes, (size_t)copy);
+                dbus_api.msg_unref(msg);
+                return (double)(copy >= 0 ? copy : 0);
+              }
+            }
+            dbus_api.iter_next(&props);
+          }
+        }
+      }
+    }
+    dbus_api.msg_unref(msg);
+  }
+  return -1;
 }

@@ -2,6 +2,7 @@ typedef struct {
   char *data;
   size_t used;
   size_t capacity;
+  alignas(max_align_t) char inline_buf[1024];
 } GpuRenderArena;
 
 static bool gpu_present(const void *value) { return value && value != tsi_null; }
@@ -20,9 +21,21 @@ static void *gpu_render_alloc(GpuRenderArena *arena, size_t count, size_t size) 
 }
 
 static void gpu_render_reserve(GpuRenderArena *arena) {
-  arena->capacity = arena->used ? arena->used : 1;
-  arena->data = tsi_bump_k(arena->capacity, TS_K_MISC);
+  size_t need = arena->used ? arena->used : 1;
+  if (need <= sizeof(arena->inline_buf)) {
+    arena->data = arena->inline_buf;
+    arena->capacity = sizeof(arena->inline_buf);
+  } else {
+    arena->capacity = need;
+    arena->data = tsi_bump_k(arena->capacity, TS_K_MISC);
+  }
   arena->used = 0;
+}
+
+static void gpu_render_release(GpuRenderArena *arena) {
+  if (arena->data && arena->data != arena->inline_buf) {
+    tsi_bump_free(arena->data, arena->capacity);
+  }
 }
 
 static size_t gpu_render_count(TsArray *array, size_t element_size) {
@@ -216,7 +229,7 @@ TsGpuValue *ts_gpu_create_render_pipeline(TsGpuValue *device, TsRecGPURenderPipe
   gpu_render_reserve(&arena);
   WGPURenderPipelineDescriptor descriptor = gpu_render_descriptor(&arena, input);
   WGPURenderPipeline handle = tsi_gpu.DeviceCreateRenderPipeline(device->handle.device, &descriptor);
-  tsi_bump_free(arena.data, arena.capacity);
+  gpu_render_release(&arena);
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU render pipeline");
   TsGpuValue *value = tsi_gpu_new(TSI_GPU_RENDER_PIPELINE, device);
   value->handle.render_pipeline = handle;
@@ -308,7 +321,7 @@ TsGpuValue *ts_gpu_begin_render_pass(TsGpuValue *encoder, TsRecGPURenderPassDesc
     tsi_gpu.CommandEncoderInjectValidationError(encoder->handle.encoder,
         (WGPUStringView){"Explicit texture slice or query index is out of range", WGPU_STRLEN});
   WGPURenderPassEncoder handle = tsi_gpu.CommandEncoderBeginRenderPass(encoder->handle.encoder, &descriptor);
-  tsi_bump_free(arena.data, arena.capacity);
+  gpu_render_release(&arena);
   if (!handle) tsi_throw_dom("OperationError", "Cannot begin WebGPU render pass");
   TsGpuValue *value = tsi_gpu_new(TSI_GPU_RENDER_PASS, encoder);
   value->handle.render_pass = handle;
@@ -338,7 +351,7 @@ TsGpuValue *ts_gpu_create_bundle_encoder(TsGpuValue *device, TsRecGPURenderBundl
   }
   descriptor.colorFormats = formats;
   WGPURenderBundleEncoder handle = tsi_gpu.DeviceCreateRenderBundleEncoder(device->handle.device, &descriptor);
-  tsi_bump_free(arena.data, arena.capacity);
+  gpu_render_release(&arena);
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU render bundle encoder");
   TsGpuValue *value = tsi_gpu_new(TSI_GPU_BUNDLE_ENCODER, device);
   value->handle.bundle_encoder = handle;
@@ -512,7 +525,7 @@ void ts_gpu_execute_bundles(TsGpuValue *pass, TsArray *bundles) {
     handles[i] = bundle->handle.bundle;
   }
   tsi_gpu.RenderPassEncoderExecuteBundles(pass->handle.render_pass, count, handles);
-  tsi_bump_free(arena.data, arena.capacity);
+  gpu_render_release(&arena);
 }
 
 void ts_gpu_render_end(TsGpuValue *pass) {
@@ -602,7 +615,7 @@ TsGpuValue *ts_gpu_create_pipeline_layout(TsGpuValue *device, TsString *label,
   }
   descriptor.bindGroupLayouts = handles;
   WGPUPipelineLayout handle = tsi_gpu.DeviceCreatePipelineLayout(device->handle.device, &descriptor);
-  tsi_bump_free(arena.data, arena.capacity);
+  gpu_render_release(&arena);
   if (!handle) tsi_throw_dom("OperationError", "Cannot create WebGPU pipeline layout");
   TsGpuValue *value = tsi_gpu_new(TSI_GPU_PIPELINE_LAYOUT, device);
   value->handle.pipeline_layout = handle;

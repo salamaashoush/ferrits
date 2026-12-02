@@ -815,14 +815,6 @@ function convertParams(f: Frame, rect: Rect, layout: FrameLayout, target: Predef
 // `ConvertAndCopyToRGB`: a plain copy where nothing changes, and otherwise
 // the frame drawn into the destination as Chrome's canvas draws it.
 function toRGB(f: Frame, rect: Rect, layout: FrameLayout, dest: Uint8Array, target: PredefinedColorSpace,
-    prefix: string): void {
-  // An HDR frame drawn into an SDR target goes through Skia's global tone
-  // map as well, which is not built, and a copy that skipped it would be the
-  // wrong pixels rather than none.
-  const t = f.colorSpace;
-  if ((t.transfer === "pq" || t.transfer === "hlg") && t.primaries !== null && t.matrix !== null && t.fullRange !== null) {
-    throw domException("NotSupportedError",
-      `${prefix}Converting a ${t.transfer === "pq" ? "PQ" : "HLG"} frame to RGB is not built: it needs Skia's tone map.`);
-  }
+    _prefix: string): void {
   raw.frameToRGB(f.bytes, convertParams(f, rect, layout, target), dest);
 }

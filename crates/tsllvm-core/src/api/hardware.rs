@@ -21,6 +21,8 @@ members! {
 
         // WebHID (read/write/close share FdHandle with serial)
         fn hidList() -> [Str] = Lower::Rt("ts_hw_hid_list", &[]);
+        fn hidSysfsDescriptor(Str) -> (Prim<U8>) =
+            Lower::Rt("ts_hw_hid_sysfs_descriptor", &[At(0)]);
         fn hidOpen(Str) -> (Null<MediaValue>) = Lower::Rt("ts_hw_hid_open", &[At(0)]);
         fn hidDescriptor(MediaValue) -> (Prim<U8>) = Lower::Rt("ts_hw_hid_descriptor", &[At(0)]);
         fn hidFeatureSend(MediaValue, (Prim<U8>)) -> Bool =
@@ -40,6 +42,7 @@ members! {
 
         // WebUSB
         fn usbList() -> [Str] = Lower::Rt("ts_hw_usb_list", &[]);
+        fn usbConfigs(Str) -> [Str] = Lower::Rt("ts_hw_usb_configs", &[At(0)]);
         fn usbOpen(Str) -> (Null<MediaValue>) = Lower::Rt("ts_hw_usb_open", &[At(0)]);
         fn usbCtl(MediaValue, Num, Num, Num) -> Num =
             Lower::Rt("ts_hw_usb_ctl", &[At(0), At(1), At(2), At(3)]);
@@ -51,10 +54,17 @@ members! {
 
         // Web Bluetooth
         fn btAvailable() -> Bool = Lower::Rt("ts_hw_bt_available", &[]);
+        fn btDiscover(Bool) -> Bool = Lower::Rt("ts_hw_bt_discover", &[At(0)]);
         fn btDevices() -> [Str] = Lower::Rt("ts_hw_bt_devices", &[]);
         fn btConnect(Str, Bool) -> Bool = Lower::Rt("ts_hw_bt_connect", &[At(0), At(1)]);
         fn btGattList(Str) -> [Str] = Lower::Rt("ts_hw_bt_gatt_list", &[At(0)]);
-        fn btGattRead(Str, (Prim<U8>)) -> Num = Lower::Rt("ts_hw_bt_gatt_read", &[At(0), At(1)]);
-        fn btGattWrite(Str, (Prim<U8>)) -> Bool = Lower::Rt("ts_hw_bt_gatt_write", &[At(0), At(1)]);
+        fn btGattRead(Str, Bool, (Prim<U8>)) -> Num =
+            Lower::Rt("ts_hw_bt_gatt_read", &[At(0), At(1), At(2)]);
+        fn btGattWrite(Str, Bool, (Prim<U8>), Bool) -> Bool =
+            Lower::Rt("ts_hw_bt_gatt_write", &[At(0), At(1), At(2), At(3)]);
+        fn btGattNotify(Str, Bool) -> Bool =
+            Lower::Rt("ts_hw_bt_gatt_notify", &[At(0), At(1)]);
+        fn btGattPoll(Str, (Prim<U8>)) -> Num =
+            Lower::Rt("ts_hw_bt_gatt_poll", &[At(0), At(1)]);
     }
 }

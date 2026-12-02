@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 5967,
+      "built": 6060,
       "declared": 1046,
       "undeclared": 910,
       "no-type": 183,
       "no-module": 165,
       "unclear": 769,
-      "total": 9040
+      "total": 9133
     },
     "realms": {
       "ecmascript": {
@@ -72,13 +72,13 @@
         "total": 3135
       },
       "tsllvm": {
-        "built": 3450,
+        "built": 3543,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 4369
+        "total": 4462
       }
     },
     "editions": {
@@ -65973,6 +65973,42 @@
       "realm": "tsllvm",
       "group": "tsllvm:audio",
       "surface": "tsllvm:audio",
+      "name": "MediaElementAudioSourceNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "MediaStreamAudioDestinationNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "MediaStreamAudioSourceNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
+      "name": "MediaStreamTrackAudioSourceNode",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio",
+      "surface": "tsllvm:audio",
       "name": "OfflineAudioCompletionEvent",
       "kind": "class",
       "verdict": "built",
@@ -66100,6 +66136,60 @@
       "group": "tsllvm:audio/raw",
       "surface": "tsllvm:audio/raw",
       "name": "biquadType",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "cameraClose",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "cameraOpen",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "cameraRead",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "captureClose",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "captureOpen",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "captureRead",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -66316,6 +66406,15 @@
       "group": "tsllvm:audio/raw",
       "surface": "tsllvm:audio/raw",
       "name": "deviceClose",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:audio/raw",
+      "surface": "tsllvm:audio/raw",
+      "name": "deviceList",
       "kind": "method",
       "verdict": "built",
       "source": "table"
@@ -67071,6 +67170,15 @@
       "realm": "tsllvm",
       "group": "tsllvm:canvas",
       "surface": "tsllvm:canvas",
+      "name": "_copySkiaImageToTexture",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:canvas",
+      "surface": "tsllvm:canvas",
       "name": "canvasDevice",
       "kind": "function",
       "verdict": "built",
@@ -67081,6 +67189,15 @@
       "group": "tsllvm:canvas",
       "surface": "tsllvm:canvas",
       "name": "createImageBitmap",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:canvas",
+      "surface": "tsllvm:canvas",
+      "name": "createOverlay",
       "kind": "function",
       "verdict": "built",
       "source": "package"
@@ -92962,6 +93079,654 @@
     },
     {
       "realm": "tsllvm",
+      "group": "tsllvm:hardware/bluetooth",
+      "surface": "tsllvm:hardware/bluetooth",
+      "name": "Bluetooth",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/bluetooth",
+      "surface": "tsllvm:hardware/bluetooth",
+      "name": "BluetoothDevice",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/bluetooth",
+      "surface": "tsllvm:hardware/bluetooth",
+      "name": "BluetoothRemoteGATTCharacteristic",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/bluetooth",
+      "surface": "tsllvm:hardware/bluetooth",
+      "name": "BluetoothRemoteGATTDescriptor",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/bluetooth",
+      "surface": "tsllvm:hardware/bluetooth",
+      "name": "BluetoothRemoteGATTServer",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/bluetooth",
+      "surface": "tsllvm:hardware/bluetooth",
+      "name": "BluetoothRemoteGATTService",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/bluetooth",
+      "surface": "tsllvm:hardware/bluetooth",
+      "name": "BluetoothUUID",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/bluetooth",
+      "surface": "tsllvm:hardware/bluetooth",
+      "name": "bluetooth",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/hid",
+      "surface": "tsllvm:hardware/hid",
+      "name": "HID",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/hid",
+      "surface": "tsllvm:hardware/hid",
+      "name": "HIDConnectionEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/hid",
+      "surface": "tsllvm:hardware/hid",
+      "name": "HIDDevice",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/hid",
+      "surface": "tsllvm:hardware/hid",
+      "name": "HIDInputReportEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/hid",
+      "surface": "tsllvm:hardware/hid",
+      "name": "hid",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/hid",
+      "surface": "tsllvm:hardware/hid",
+      "name": "parseHIDReportDescriptor",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/midi",
+      "surface": "tsllvm:hardware/midi",
+      "name": "MIDIAccess",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/midi",
+      "surface": "tsllvm:hardware/midi",
+      "name": "MIDIConnectionEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/midi",
+      "surface": "tsllvm:hardware/midi",
+      "name": "MIDIInput",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/midi",
+      "surface": "tsllvm:hardware/midi",
+      "name": "MIDIMessageEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/midi",
+      "surface": "tsllvm:hardware/midi",
+      "name": "MIDIOutput",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/midi",
+      "surface": "tsllvm:hardware/midi",
+      "name": "MIDIPort",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/midi",
+      "surface": "tsllvm:hardware/midi",
+      "name": "MIDIStreamParser",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/midi",
+      "surface": "tsllvm:hardware/midi",
+      "name": "requestMIDIAccess",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/midi",
+      "surface": "tsllvm:hardware/midi",
+      "name": "validateMIDISend",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "btAvailable",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "btConnect",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "btDevices",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "btDiscover",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "btGattList",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "btGattNotify",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "btGattPoll",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "btGattRead",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "btGattWrite",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "hidDescriptor",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "hidFeatureRecv",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "hidFeatureSend",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "hidList",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "hidOpen",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "hidSysfsDescriptor",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "midiClose",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "midiList",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "midiOpen",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "midiRead",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "midiWrite",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "serialClose",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "serialList",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "serialOpen",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "serialPtyOpen",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "serialRead",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "serialSignalsGet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "serialSignalsSet",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "serialWrite",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "usbClose",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "usbConfigs",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "usbControl",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "usbCtl",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "usbList",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "usbOpen",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/raw",
+      "surface": "tsllvm:hardware/raw",
+      "name": "usbTransfer",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/serial",
+      "surface": "tsllvm:hardware/serial",
+      "name": "Serial",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/serial",
+      "surface": "tsllvm:hardware/serial",
+      "name": "SerialPort",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/serial",
+      "surface": "tsllvm:hardware/serial",
+      "name": "createSerialLoopback",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/serial",
+      "surface": "tsllvm:hardware/serial",
+      "name": "serial",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/usb",
+      "surface": "tsllvm:hardware/usb",
+      "name": "USB",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/usb",
+      "surface": "tsllvm:hardware/usb",
+      "name": "USBAlternateInterface",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/usb",
+      "surface": "tsllvm:hardware/usb",
+      "name": "USBConfiguration",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/usb",
+      "surface": "tsllvm:hardware/usb",
+      "name": "USBConnectionEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/usb",
+      "surface": "tsllvm:hardware/usb",
+      "name": "USBDevice",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/usb",
+      "surface": "tsllvm:hardware/usb",
+      "name": "USBEndpoint",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/usb",
+      "surface": "tsllvm:hardware/usb",
+      "name": "USBInTransferResult",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/usb",
+      "surface": "tsllvm:hardware/usb",
+      "name": "USBInterface",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/usb",
+      "surface": "tsllvm:hardware/usb",
+      "name": "USBOutTransferResult",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:hardware/usb",
+      "surface": "tsllvm:hardware/usb",
+      "name": "usb",
+      "kind": "value",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
       "group": "tsllvm:internal/fd",
       "surface": "tsllvm:internal/fd",
       "name": "close",
@@ -93767,6 +94532,69 @@
       "surface": "tsllvm:math/linear",
       "name": "wrap",
       "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:media",
+      "surface": "tsllvm:media",
+      "name": "WebmMuxer",
+      "kind": "export",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:media/stream",
+      "surface": "tsllvm:media/stream",
+      "name": "MediaDeviceInfo",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:media/stream",
+      "surface": "tsllvm:media/stream",
+      "name": "MediaDevices",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:media/stream",
+      "surface": "tsllvm:media/stream",
+      "name": "MediaStream",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:media/stream",
+      "surface": "tsllvm:media/stream",
+      "name": "MediaStreamTrack",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:media/stream",
+      "surface": "tsllvm:media/stream",
+      "name": "MediaStreamTrackEvent",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:media/stream",
+      "surface": "tsllvm:media/stream",
+      "name": "mediaDevices",
+      "kind": "value",
       "verdict": "built",
       "source": "package"
     },
@@ -105702,6 +106530,15 @@
       "surface": "tsllvm:window",
       "name": "Window",
       "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:window",
+      "surface": "tsllvm:window",
+      "name": "coalesceWindowEvents",
+      "kind": "function",
       "verdict": "built",
       "source": "package"
     },

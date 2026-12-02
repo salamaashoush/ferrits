@@ -100,9 +100,22 @@ struct TsSkiaContext {
   struct Shaped {
     sk_sp<SkTextBlob> blob;
     SkScalar advance = 0;
+    // Single-run glyph data for zero-divergence TextBatch merging of consecutive
+    // `fillText` calls into one Graphite drawTextBlob call.
+    bool singleRun = false;
+    SkFont runFont;
+    std::vector<SkGlyphID> glyphs;
+    std::vector<SkPoint> positions;
   };
   std::unordered_map<std::string, Shaped> shaped;
   std::unordered_map<std::string, Shaped> shapedBefore;
+  uint64_t shapedEpoch = 1;
+  // Reusable key scratch buffer so shape_text cache hits do zero heap allocations.
+  std::string shapeKeyScratch;
+  // Lazily-built 256x256 mipmapped anti-aliased white circle mask + shader so
+  // hundreds/thousands of filled circles coalesce into a single GPU draw call.
+  sk_sp<SkImage> circleMask;
+  sk_sp<SkShader> circleShader;
 };
 
 /// A decoded image, which is `ImageBitmap` and what `drawImage` draws.
@@ -134,10 +147,11 @@ static constexpr size_t kMeshQuads = 65535 / 4;
 /// changes do not flush the batch, so a 2D game rendering thousands of
 /// atlas sprites, UI panels, or colored particles collapses into one draw.
 struct SpriteBatch {
-  // An image's sprites, or rectangles in per-quad fill colours where `image`
-  // is null.
+  // An image's sprites, the context's circle mask (`isCircle == true`), or
+  // solid rectangles where `image` is null.
   sk_sp<SkImage> image;
   bool open = false;
+  bool isCircle = false;
   size_t count = 0;
   size_t capacity = 0;
   // Four device-space corners a quad, the texel each samples, and per-vertex
@@ -196,6 +210,14 @@ struct TsSkiaSurface {
   // `moveTo` and `lineTo` adds to. A `Path2D` is one of these on its own.
   SkPathBuilder path;
   SkPathFillType fillType = SkPathFillType::kWinding;
+  // Fast path for the common `beginPath(); arc(x, y, r, 0, 2*PI); fill()/stroke()`
+  // idiom: avoids SkPathBuilder/SkPath construction and routes directly to
+  // Graphite's analytic `drawCircle`, materialising into `path` on demand if
+  // any other path verb or hit-test reads the path.
+  enum class FastPath : uint8_t { Empty, Circle, Materialised };
+  FastPath fastPath = FastPath::Empty;
+  double fastX = 0, fastY = 0, fastR = 0, fastStart = 0, fastEnd = 0;
+  bool fastCounter = false;
   // Where `fillText` puts the string relative to the point it is given,
   // which the standard spells as two enumerations rather than as offsets.
   int textAlign = 0;
@@ -221,8 +243,46 @@ struct TsSkiaSurface {
   TsSkiaImage snapshot;
   uint32_t snapshotGeneration = 0;
   SpriteBatch batch;
+  // Consecutive `fillText` calls sharing the same fill paint, font, and CTM
+  // merge into one SkTextBlob so 100 HUD labels become 1 Graphite draw call.
+  struct TextBatch {
+    bool open = false;
+    size_t count = 0;
+    SkFont font;
+    sk_sp<SkTextBlob> firstBlob;
+    float firstX = 0, firstY = 0;
+    std::vector<SkGlyphID> glyphs;
+    std::vector<SkPoint> positions;
+  } textBatch;
   int clipDepth = 0;
-  std::vector<int> savedClipDepths;
+  // Cached 2D affine CTM [a, b, c, d, e, f] (x' = a*x + c*y + e, y' = b*x + d*y + f)
+  // kept in sync with `canvas`'s matrix so hot draw paths (`drawImage`, `fillRect`,
+  // batched circles) avoid `getTotalMatrix()`, `getLocalToDevice()`, and
+  // `SkMatrix::computeTypeMask()` on every draw call.
+  float ctm[6] = {1, 0, 0, 1, 0, 0};
+  bool ctmIdentity = true;
+  bool ctmAxisAligned = true;
+  struct SavedFrame {
+    int clipDepth;
+    float ctm[6];
+    bool ctmIdentity;
+    bool ctmAxisAligned;
+  };
+  std::vector<SavedFrame> savedFrames;
+  // Cached hot paint flags updated on state changes instead of per-draw SkPaint queries.
+  SkColor spriteColor = SK_ColorWHITE;
+  bool batchableBlend = true;
+  bool circleBatchBlend = true;
+  bool hasImageFilter = false;
+  // Cached font metrics + 1-entry inline MRU text cache for hot HUD labels.
+  uint64_t textStateGen = 1;
+  SkFontMetrics cachedFontMetrics = {};
+  bool fontMetricsValid = false;
+  uint64_t mruGen = 0;
+  size_t mruLen = 0;
+  char mruText[64] = {};
+  const TsSkiaContext::Shaped *mruShaped = nullptr;
+  uint64_t shapedEpoch = 0;
   // The family the program asked for, kept because the shaper's fallback is
   // looked up relative to it rather than to whatever the last run resolved
   // to.
@@ -383,18 +443,60 @@ static const uint16_t *quad_indices() {
 /// but `drawImage` and `fillRect` comes here first, through
 /// `runtime/canvas.c`, so what the program drew stays in the order it drew
 /// it.
+static void unlink_batched(TsSkiaSurface *s) {
+  if (!s || !s->owner) return;
+  std::vector<TsSkiaSurface *> &list = s->owner->batched;
+  for (size_t i = 0; i < list.size(); i++) {
+    if (list[i] == s) {
+      list[i] = list.back();
+      list.pop_back();
+      break;
+    }
+  }
+}
+
+static void settle_text_batch(TsSkiaSurface *s) {
+  if (!s || !s->textBatch.open) return;
+  auto &tb = s->textBatch;
+  if (s->canvas) {
+    if (tb.count == 1 && tb.firstBlob) {
+      s->canvas->drawTextBlob(tb.firstBlob.get(), tb.firstX, tb.firstY, s->fill);
+    } else if (!tb.glyphs.empty()) {
+      SkTextBlobBuilder builder;
+      const auto &run = builder.allocRunPos(tb.font, static_cast<int>(tb.glyphs.size()));
+      memcpy(run.glyphs, tb.glyphs.data(), tb.glyphs.size() * sizeof(SkGlyphID));
+      memcpy(run.points(), tb.positions.data(), tb.positions.size() * sizeof(SkPoint));
+      sk_sp<SkTextBlob> merged = builder.make();
+      if (merged) s->canvas->drawTextBlob(merged.get(), 0, 0, s->fill);
+    }
+  }
+  tb.open = false;
+  tb.count = 0;
+  tb.firstBlob = nullptr;
+  tb.glyphs.clear();
+  tb.positions.clear();
+  if (!s->batch.open) unlink_batched(s);
+}
+
 void ts_skia_settle(TsSkiaSurface *s) {
-  if (!s || !s->batch.open) return;
+  if (!s) return;
+  if (s->textBatch.open) settle_text_batch(s);
+  if (!s->batch.open) return;
   SpriteBatch &batch = s->batch;
   SkPaint paint;
   paint.setColor(SK_ColorWHITE);
-  if (batch.image) {
+  if (batch.isCircle && s->owner && s->owner->circleShader) {
+    paint.setShader(s->owner->circleShader);
+  } else if (batch.image) {
     paint.setShader(batch.image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, s->sampling));
   }
   paint.setBlendMode(s->fill.getBlendMode_or(SkBlendMode::kSrcOver));
   const uint16_t *indices = quad_indices();
-  s->canvas->save();
-  s->canvas->resetMatrix();
+  const bool needReset = !s->ctmIdentity;
+  if (needReset) {
+    s->canvas->save();
+    s->canvas->resetMatrix();
+  }
   for (size_t start = 0; start < batch.count; start += kMeshQuads) {
     const size_t quads = std::min(batch.count - start, kMeshQuads);
     sk_sp<SkVertices> mesh = SkVertices::MakeCopy(SkVertices::kTriangles_VertexMode,
@@ -404,32 +506,19 @@ void ts_skia_settle(TsSkiaSurface *s) {
         static_cast<int>(quads * 6), indices);
     s->canvas->drawVertices(mesh, SkBlendMode::kModulate, paint);
   }
-  s->canvas->restore();
+  if (needReset) {
+    s->canvas->restore();
+  }
   batch.count = 0;
   batch.open = false;
+  batch.isCircle = false;
   batch.image = nullptr;
-  if (s->owner) {
-    std::vector<TsSkiaSurface *> &list = s->owner->batched;
-    for (size_t i = 0; i < list.size(); i++) {
-      if (list[i] == s) {
-        list[i] = list.back();
-        list.pop_back();
-        break;
-      }
-    }
-  }
+  unlink_batched(s);
 }
 
 void ts_skia_surface_free(TsSkiaSurface *surface) {
-  if (surface && surface->owner && surface->batch.open) {
-    std::vector<TsSkiaSurface *> &list = surface->owner->batched;
-    for (size_t i = 0; i < list.size(); i++) {
-      if (list[i] == surface) {
-        list[i] = list.back();
-        list.pop_back();
-        break;
-      }
-    }
+  if (surface && surface->owner && (surface->batch.open || surface->textBatch.open)) {
+    unlink_batched(surface);
   }
   delete surface;
 }
@@ -457,7 +546,7 @@ int32_t ts_skia_surface_retarget(TsSkiaContext *context, TsSkiaSurface *s, WGPUT
   s->height = height;
   s->snapshot = TsSkiaImage();
   s->clipDepth = 0;
-  s->savedClipDepths.clear();
+  s->savedFrames.clear();
   return 1;
 }
 
@@ -480,8 +569,12 @@ int32_t ts_skia_surface_resize(TsSkiaSurface *s, int32_t width, int32_t height) 
   s->height = height;
   s->snapshot = TsSkiaImage();
   s->path.reset();
+  s->fastPath = TsSkiaSurface::FastPath::Empty;
   s->clipDepth = 0;
-  s->savedClipDepths.clear();
+  s->savedFrames.clear();
+  s->ctm[0] = 1; s->ctm[1] = 0; s->ctm[2] = 0; s->ctm[3] = 1; s->ctm[4] = 0; s->ctm[5] = 0;
+  s->ctmIdentity = true;
+  s->ctmAxisAligned = true;
   return 1;
 }
 
@@ -495,6 +588,7 @@ static void apply_alpha(TsSkiaSurface *s) {
 
 void ts_skia_set_fill(TsSkiaSurface *surface, uint32_t colour) {
   if (!surface) return;
+  if (surface->textBatch.open) settle_text_batch(surface);
   surface->fillPaint = nullptr;
   surface->fillColour = colour;
   surface->fill.setColor(colour);
@@ -550,6 +644,8 @@ void ts_skia_set_font(TsSkiaSurface *surface, const char *family, size_t length,
   if (face) surface->font.setTypeface(face);
   surface->font.setSize(static_cast<SkScalar>(size));
   surface->family = chosen;
+  surface->fontMetricsValid = false;
+  surface->textStateGen++;
 }
 
 void ts_skia_clear(TsSkiaSurface *surface, uint32_t colour) {
@@ -649,6 +745,104 @@ static bool ordered_blend(SkBlendMode blend) {
       || blend == SkBlendMode::kPlus || blend == SkBlendMode::kDstOver;
 }
 
+static SkImage *circle_mask_for(TsSkiaContext *ctx) {
+  if (!ctx || !ctx->recorder) return nullptr;
+  if (ctx->circleMask) return ctx->circleMask.get();
+  // 256x256 mipmapped white anti-aliased circle (r = 124, 4px gutter to prevent
+  // edge bleed) so filled circles coalesce into a single GPU SpriteBatch draw.
+  const SkImageInfo info = SkImageInfo::Make(256, 256, kRGBA_8888_SkColorType,
+      kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+  sk_sp<SkSurface> raster = SkSurfaces::Raster(info);
+  if (!raster) return nullptr;
+  SkCanvas *c = raster->getCanvas();
+  c->clear(SK_ColorTRANSPARENT);
+  SkPaint p;
+  p.setAntiAlias(true);
+  p.setColor(SK_ColorWHITE);
+  c->drawCircle(128.0f, 128.0f, 124.0f, p);
+  sk_sp<SkImage> snap = raster->makeImageSnapshot();
+  if (!snap) return nullptr;
+  sk_sp<SkImage> tex = SkImages::TextureFromImage(ctx->recorder.get(), snap.get(),
+      SkImage::RequiredProperties{.fMipmapped = true});
+  if (!tex) return nullptr;
+  ctx->circleShader = tex->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+      SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear));
+  ctx->circleMask = std::move(tex);
+  return ctx->circleMask.get();
+}
+
+static bool try_batch_circle(TsSkiaSurface *s, double x, double y, double r) {
+  if (!s->owner || s->raster || r <= 0 || !std::isfinite(x) || !std::isfinite(y)
+      || !std::isfinite(r)) {
+    return false;
+  }
+  if (s->fillPaint || s->hasImageFilter || !s->circleBatchBlend
+      || s->fill.getMaskFilter() || s->fill.getColorFilter()) {
+    return false;
+  }
+  float maxScale;
+  if (s->ctmIdentity) {
+    maxScale = 1.0f;
+  } else if (s->ctmAxisAligned) {
+    const float sx = std::fabs(s->ctm[0]);
+    const float sy = std::fabs(s->ctm[3]);
+    maxScale = sx > sy ? sx : sy;
+  } else {
+    const float sx = std::hypotf(s->ctm[0], s->ctm[1]);
+    const float sy = std::hypotf(s->ctm[2], s->ctm[3]);
+    maxScale = sx > sy ? sx : sy;
+  }
+  if (r * maxScale > 124.0 || maxScale <= 0.0f) return false;
+  SkImage *mask = circle_mask_for(s->owner);
+  if (!mask) return false;
+  if (s->textBatch.open) settle_text_batch(s);
+  SpriteBatch &batch = s->batch;
+  if (batch.open && (!batch.isCircle || batch.image.get() != mask)) ts_skia_settle(s);
+  if (!batch.open) {
+    batch.open = true;
+    batch.isCircle = true;
+    batch.image = sk_ref_sp(mask);
+    s->owner->batched.push_back(s);
+  }
+  const float pad = static_cast<float>(r * (128.0 / 124.0));
+  const float cx = static_cast<float>(x), cy = static_cast<float>(y);
+  const float left = cx - pad, top = cy - pad, right = cx + pad, bottom = cy + pad;
+  const size_t at = batch.add();
+  SkPoint *p = batch.positions.get() + at;
+  if (s->ctmIdentity) {
+    p[0] = {left, top};
+    p[1] = {right, top};
+    p[2] = {right, bottom};
+    p[3] = {left, bottom};
+  } else if (s->ctmAxisAligned) {
+    const float sx = s->ctm[0], sy = s->ctm[3], tx = s->ctm[4], ty = s->ctm[5];
+    const float dl = left * sx + tx, dr = right * sx + tx;
+    const float dt = top * sy + ty, db = bottom * sy + ty;
+    p[0] = {dl, dt};
+    p[1] = {dr, dt};
+    p[2] = {dr, db};
+    p[3] = {dl, db};
+  } else {
+    const float a = s->ctm[0], b = s->ctm[1], c = s->ctm[2], d = s->ctm[3], e = s->ctm[4], f = s->ctm[5];
+    p[0] = {a * left + c * top + e,     b * left + d * top + f};
+    p[1] = {a * right + c * top + e,    b * right + d * top + f};
+    p[2] = {a * right + c * bottom + e, b * right + d * bottom + f};
+    p[3] = {a * left + c * bottom + e,  b * left + d * bottom + f};
+  }
+  SkPoint *t = batch.texs.get() + at;
+  t[0] = {0.0f, 0.0f};
+  t[1] = {256.0f, 0.0f};
+  t[2] = {256.0f, 256.0f};
+  t[3] = {0.0f, 256.0f};
+  const SkColor color = s->fill.getColor();
+  SkColor *col = batch.colors.get() + at;
+  col[0] = color;
+  col[1] = color;
+  col[2] = color;
+  col[3] = color;
+  return true;
+}
+
 /// `fillRect`. A rectangle on whole pixels under a transform that only moves
 /// by whole pixels covers every pixel it touches entirely, so drawn with or
 /// without antialiasing it is the same pixels: those join the context's
@@ -657,42 +851,52 @@ static bool ordered_blend(SkBlendMode blend) {
 void ts_skia_fill_rect(TsSkiaSurface *surface, double x, double y, double w, double h) {
   if (!surface || !surface->canvas) return;
   const SkPaint &fill = surface->fill;
-  const SkBlendMode blend = fill.getBlendMode_or(SkBlendMode::kSrcOver);
-  SkScalar sx, sy, tx, ty;
-  const bool axis = scales_and_moves(surface->canvas, &sx, &sy, &tx, &ty);
-  if (axis && !fill.getImageFilter() && !fill.getMaskFilter()) {
-    const SkRect device = SkRect::MakeLTRB(x * sx + tx, y * sy + ty, (x + w) * sx + tx,
-        (y + h) * sy + ty).makeSorted();
-    if (device.contains(SkRect::Make(surface->canvas->getBaseLayerSize()))) {
+  const bool axis = surface->ctmAxisAligned;
+  const float sx = surface->ctm[0], sy = surface->ctm[3];
+  const float tx = surface->ctm[4], ty = surface->ctm[5];
+  if (axis && !surface->hasImageFilter && !fill.getMaskFilter()) {
+    const float x0 = static_cast<float>(x) * sx + tx;
+    const float y0 = static_cast<float>(y) * sy + ty;
+    const float x1 = static_cast<float>(x + w) * sx + tx;
+    const float y1 = static_cast<float>(y + h) * sy + ty;
+    const float dl = x0 < x1 ? x0 : x1, dr = x0 < x1 ? x1 : x0;
+    const float dt = y0 < y1 ? y0 : y1, db = y0 < y1 ? y1 : y0;
+    if (dl <= 0.0f && dt <= 0.0f && dr >= static_cast<float>(surface->width)
+        && db >= static_cast<float>(surface->height) && surface->width > 0 && surface->height > 0) {
       ts_skia_settle(surface);
       surface->canvas->drawPaint(fill);
       return;
     }
   }
-  const bool aligned = axis && sx == 1 && sy == 1
+  const bool aligned = axis && sx == 1.0f && sy == 1.0f
       && tx == std::floor(tx) && ty == std::floor(ty)
       && x == std::floor(x) && y == std::floor(y) && w == std::floor(w) && h == std::floor(h)
       && std::fabs(x) < 1e6 && std::fabs(y) < 1e6 && std::fabs(w) < 1e6 && std::fabs(h) < 1e6;
-  if (!aligned || fill.getShader() || fill.getImageFilter() || fill.getMaskFilter()
-      || fill.getColorFilter() || !ordered_blend(blend) || !surface->owner) {
+  if (!aligned || surface->fillPaint || surface->hasImageFilter || fill.getMaskFilter()
+      || fill.getColorFilter() || !surface->batchableBlend || !surface->owner) {
     ts_skia_settle(surface);
     surface->canvas->drawRect(SkRect::MakeXYWH(x, y, w, h), fill);
     return;
   }
   if (w == 0 || h == 0) return;
+  if (surface->textBatch.open) settle_text_batch(surface);
   SpriteBatch &batch = surface->batch;
-  if (batch.open && batch.image) ts_skia_settle(surface);
+  if (batch.open && (batch.image || batch.isCircle)) ts_skia_settle(surface);
   if (!batch.open) {
     batch.open = true;
+    batch.isCircle = false;
     surface->owner->batched.push_back(surface);
   }
-  const SkRect r = SkRect::MakeXYWH(x, y, w, h).makeSorted();
+  const float x0 = static_cast<float>(x) + tx, x1 = static_cast<float>(x + w) + tx;
+  const float y0 = static_cast<float>(y) + ty, y1 = static_cast<float>(y + h) + ty;
+  const float l = x0 < x1 ? x0 : x1, r = x0 < x1 ? x1 : x0;
+  const float t = y0 < y1 ? y0 : y1, b = y0 < y1 ? y1 : y0;
   const size_t at = batch.add();
   SkPoint *p = batch.positions.get() + at;
-  p[0] = {r.fLeft + tx, r.fTop + ty};
-  p[1] = {r.fRight + tx, r.fTop + ty};
-  p[2] = {r.fRight + tx, r.fBottom + ty};
-  p[3] = {r.fLeft + tx, r.fBottom + ty};
+  p[0] = {l, t};
+  p[1] = {r, t};
+  p[2] = {r, b};
+  p[3] = {l, b};
   const SkColor color = fill.getColor();
   SkColor *c = batch.colors.get() + at;
   c[0] = color;
@@ -708,9 +912,10 @@ void ts_skia_stroke_rect(TsSkiaSurface *surface, double x, double y, double w, d
 }
 
 void ts_skia_fill_circle(TsSkiaSurface *surface, double x, double y, double radius) {
-  if (surface && surface->canvas) {
-    surface->canvas->drawCircle(x, y, radius, surface->fill);
-  }
+  if (!surface || !surface->canvas) return;
+  if (try_batch_circle(surface, x, y, radius)) return;
+  if (surface->batch.open) ts_skia_settle(surface);
+  surface->canvas->drawCircle(x, y, radius, surface->fill);
 }
 
 void ts_skia_fill_round_rect(TsSkiaSurface *surface, double x, double y, double w, double h,
@@ -750,6 +955,9 @@ public:
         fRunStart = fGlyphs;
         fGlyphs += info.glyphCount;
         fPositions = run.points();
+        fRunGlyphs = run.glyphs;
+        fRunFont = info.fFont;
+        fRunCount++;
         return {run.glyphs, run.points(), nullptr, fClusters.data(), fPen};
     }
 
@@ -769,6 +977,10 @@ public:
             }
             fPen.fX += shift;
         }
+        if (fRunCount == 1 && fRunGlyphs && fPositions && info.glyphCount > 0) {
+            fSingleGlyphs.assign(fRunGlyphs, fRunGlyphs + info.glyphCount);
+            fSinglePositions.assign(fPositions, fPositions + info.glyphCount);
+        }
         fPen += info.fAdvance;
         (void)fRunStart;
     }
@@ -783,12 +995,21 @@ public:
 
     sk_sp<SkTextBlob> blob() { return fBuilder.make(); }
     SkScalar advance() const { return fPen.fX; }
+    bool isSingleRun() const { return fRunCount == 1 && !fSingleGlyphs.empty(); }
+    const SkFont &singleFont() const { return fRunFont; }
+    std::vector<SkGlyphID> takeSingleGlyphs() { return std::move(fSingleGlyphs); }
+    std::vector<SkPoint> takeSinglePositions() { return std::move(fSinglePositions); }
 
 private:
     SkTextBlobBuilder fBuilder;
     std::vector<uint32_t> fClusters;
     SkPoint fPen{0, 0};
     SkPoint *fPositions = nullptr;
+    SkGlyphID *fRunGlyphs = nullptr;
+    SkFont fRunFont;
+    size_t fRunCount = 0;
+    std::vector<SkGlyphID> fSingleGlyphs;
+    std::vector<SkPoint> fSinglePositions;
     size_t fGlyphs = 0;
     size_t fRunStart = 0;
     SkScalar fWordSpacing = 0;
@@ -817,13 +1038,13 @@ static void text_features(const TsSkiaSurface *s, std::vector<SkShaper::Feature>
     }
 }
 
-/// The string shaped, as a blob and the width it took.
-static sk_sp<SkTextBlob> shape_uncached(TsSkiaSurface *s, const char *text, size_t length,
-    SkScalar *advance);
+/// The string shaped, as a blob, advance, and single-run glyph vectors.
+static TsSkiaContext::Shaped shape_uncached(TsSkiaSurface *s, const char *text, size_t length);
 
-/// What shaping reads, as bytes: the face, the font's size and rendering
-/// settings, every text property of the context, and the text itself.
-static std::string shape_key(const TsSkiaSurface *s, const char *text, size_t length) {
+/// What shaping reads, as bytes: written into `out` (reusing its capacity) so
+/// hot `fillText` cache hits never heap-allocate.
+static void fill_shape_key(const TsSkiaSurface *s, const char *text, size_t length,
+    std::string &out) {
   struct Settings {
     uint32_t face;
     SkScalar size, scaleX, skewX, letterSpacing, wordSpacing;
@@ -846,50 +1067,70 @@ static std::string shape_key(const TsSkiaSurface *s, const char *text, size_t le
   settings.subpixel = font.isSubpixel();
   settings.linear = font.isLinearMetrics();
   settings.embolden = font.isEmbolden();
-  std::string key(reinterpret_cast<const char *>(&settings), sizeof settings);
-  key.append(s->lang.c_str(), s->lang.size());
-  key.push_back('\0');
-  key.append(text, length);
-  return key;
+  out.clear();
+  out.reserve(sizeof settings + s->lang.size() + 1 + length);
+  out.append(reinterpret_cast<const char *>(&settings), sizeof settings);
+  out.append(s->lang.c_str(), s->lang.size());
+  out.push_back('\0');
+  out.append(text, length);
 }
 
-/// The string shaped, from the context's cache where it was shaped before.
-static sk_sp<SkTextBlob> shape_text(TsSkiaSurface *s, const char *text, size_t length,
-    SkScalar *advance) {
-  *advance = 0;
+/// The string shaped, from the surface's inline MRU or context's cache,
+/// returning a borrowed entry pointer so cache hits do zero heap allocations
+/// and zero atomic refcount traffic.
+static const TsSkiaContext::Shaped *shape_text_entry(TsSkiaSurface *s, const char *text,
+    size_t length) {
   TsSkiaContext *owner = s->owner;
   if (!owner || length == 0) return nullptr;
-  const std::string key = shape_key(s, text, length);
+  if (s->mruShaped && s->mruGen == s->textStateGen && s->shapedEpoch == owner->shapedEpoch
+      && s->mruLen == length && length <= sizeof(s->mruText)
+      && memcmp(s->mruText, text, length) == 0) {
+    return s->mruShaped;
+  }
+  std::string &key = owner->shapeKeyScratch;
+  fill_shape_key(s, text, length, key);
   auto found = owner->shaped.find(key);
   if (found != owner->shaped.end()) {
-    *advance = found->second.advance;
-    return found->second.blob;
+    if (length <= sizeof(s->mruText)) {
+      s->mruGen = s->textStateGen;
+      s->shapedEpoch = owner->shapedEpoch;
+      s->mruLen = length;
+      memcpy(s->mruText, text, length);
+      s->mruShaped = &found->second;
+    }
+    return &found->second;
   }
   auto before = owner->shapedBefore.find(key);
   TsSkiaContext::Shaped shaped;
   if (before != owner->shapedBefore.end()) {
     shaped = before->second;
   } else {
-    shaped.blob = shape_uncached(s, text, length, &shaped.advance);
+    shaped = shape_uncached(s, text, length);
   }
   if (owner->shaped.size() >= 2048) {
     owner->shapedBefore = std::move(owner->shaped);
     owner->shaped.clear();
+    owner->shapedEpoch++;
   }
-  owner->shaped.emplace(key, shaped);
-  *advance = shaped.advance;
-  return shaped.blob;
+  auto [it, _] = owner->shaped.emplace(key, std::move(shaped));
+  if (length <= sizeof(s->mruText)) {
+    s->mruGen = s->textStateGen;
+    s->shapedEpoch = owner->shapedEpoch;
+    s->mruLen = length;
+    memcpy(s->mruText, text, length);
+    s->mruShaped = &it->second;
+  }
+  return &it->second;
 }
 
-static sk_sp<SkTextBlob> shape_uncached(TsSkiaSurface *s, const char *text, size_t length,
-    SkScalar *advance) {
-    *advance = 0;
+static TsSkiaContext::Shaped shape_uncached(TsSkiaSurface *s, const char *text, size_t length) {
+    TsSkiaContext::Shaped result;
     TsSkiaContext *owner = s->owner;
-    if (!owner || !owner->shaper || length == 0) return nullptr;
+    if (!owner || !owner->shaper || length == 0) return result;
 
     std::unique_ptr<SkShaper::FontRunIterator> fonts =
         SkShaper::MakeFontMgrRunIterator(text, length, s->font, owner->fonts);
-    if (!fonts) return nullptr;
+    if (!fonts) return result;
     const uint8_t level = s->direction == 1 ? 1 : 0;
     std::unique_ptr<SkShaper::BiDiRunIterator> bidi =
         owner->unicode ? SkShapers::unicode::BidiRunIterator(owner->unicode, text, length, level)
@@ -904,7 +1145,7 @@ static sk_sp<SkTextBlob> shape_uncached(TsSkiaSurface *s, const char *text, size
     } else {
         language = std::make_unique<SkShaper::TrivialLanguageRunIterator>(s->lang.c_str(), length);
     }
-    if (!bidi || !script || !language) return nullptr;
+    if (!bidi || !script || !language) return result;
 
     std::vector<SkShaper::Feature> features;
     text_features(s, features, length);
@@ -920,8 +1161,15 @@ static sk_sp<SkTextBlob> shape_uncached(TsSkiaSurface *s, const char *text, size
     handler.setWordSpacing(s->wordSpacing, text, length);
     owner->shaper->shape(SkSpan<const char>(text, length), *fonts, *bidi, *script, *language,
         SkSpan<const SkShaper::Feature>(features.data(), features.size()), options, &handler);
-    *advance = handler.advance();
-    return handler.blob();
+    result.advance = handler.advance();
+    result.blob = handler.blob();
+    if (handler.isSingleRun()) {
+        result.singleRun = true;
+        result.runFont = handler.singleFont();
+        result.glyphs = handler.takeSingleGlyphs();
+        result.positions = handler.takeSinglePositions();
+    }
+    return result;
 }
 
 
@@ -931,7 +1179,15 @@ static sk_sp<SkTextBlob> shape_uncached(TsSkiaSurface *s, const char *text, size
 /// `start` and `end` follow `direction`, which is what makes a right to left
 /// paragraph align the way the standard says rather than the way a
 /// left to right one does.
-static void place_text(const TsSkiaSurface *s, SkScalar width, double *x, double *y) {
+static const SkFontMetrics &metrics_of(TsSkiaSurface *s) {
+    if (!s->fontMetricsValid) {
+        s->font.getMetrics(&s->cachedFontMetrics);
+        s->fontMetricsValid = true;
+    }
+    return s->cachedFontMetrics;
+}
+
+static void place_text(TsSkiaSurface *s, SkScalar width, double *x, double *y) {
     int align = s->textAlign;
     if (align == 3) align = s->direction == 1 ? 1 : 0;   // start
     if (align == 4) align = s->direction == 1 ? 0 : 1;   // end
@@ -940,8 +1196,8 @@ static void place_text(const TsSkiaSurface *s, SkScalar width, double *x, double
         case 2: *x -= width / 2; break;  // centre
         default: break;                  // left
     }
-    SkFontMetrics metrics;
-    s->font.getMetrics(&metrics);
+    if (s->textBaseline == 3) return;    // alphabetic (default): no font metrics needed
+    const SkFontMetrics &metrics = metrics_of(s);
     switch (s->textBaseline) {
         case 0: *y -= metrics.fAscent; break;                           // top
         case 1: *y -= (metrics.fAscent + metrics.fDescent) / 2; break;  // middle
@@ -957,34 +1213,67 @@ static void place_text(const TsSkiaSurface *s, SkScalar width, double *x, double
 /// standard asks for where a narrower face is not to hand; a `maxWidth` that
 /// is not positive draws nothing at all.
 static void draw_text(TsSkiaSurface *s, const char *text, size_t length, double x, double y,
-    double maxWidth, const SkPaint &paint) {
+    double maxWidth, const SkPaint &paint, bool canBatch) {
     if (!std::isnan(maxWidth) && !(maxWidth > 0)) return;
-    SkScalar advance = 0;
-    sk_sp<SkTextBlob> blob = shape_text(s, text, length, &advance);
-    if (!blob) return;
+    if (s->batch.open) ts_skia_settle(s);
+    const TsSkiaContext::Shaped *shaped = shape_text_entry(s, text, length);
+    if (!shaped || !shaped->blob) return;
+    const SkScalar advance = shaped->advance;
     if (!std::isnan(maxWidth) && advance > maxWidth) {
+        if (s->textBatch.open) settle_text_batch(s);
         double left = 0, top = y;
         place_text(s, static_cast<SkScalar>(maxWidth), &left, &top);
         SkAutoCanvasRestore restore(s->canvas, true);
         s->canvas->translate(static_cast<SkScalar>(x + left), static_cast<SkScalar>(top));
         s->canvas->scale(static_cast<SkScalar>(maxWidth / advance), 1);
-        s->canvas->drawTextBlob(blob, 0, 0, paint);
+        s->canvas->drawTextBlob(shaped->blob.get(), 0, 0, paint);
         return;
     }
     place_text(s, advance, &x, &y);
-    s->canvas->drawTextBlob(blob, static_cast<SkScalar>(x), static_cast<SkScalar>(y), paint);
+    if (canBatch && shaped->singleRun && s->owner && !s->hasImageFilter && !s->fillPaint
+        && s->batchableBlend && !s->fill.getMaskFilter() && !s->fill.getColorFilter()) {
+        auto &tb = s->textBatch;
+        if (tb.open && tb.font != shaped->runFont) settle_text_batch(s);
+        const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+        if (!tb.open) {
+            tb.open = true;
+            tb.count = 1;
+            tb.font = shaped->runFont;
+            tb.firstBlob = shaped->blob;
+            tb.firstX = fx;
+            tb.firstY = fy;
+            tb.glyphs.clear();
+            tb.positions.clear();
+            s->owner->batched.push_back(s);
+        } else {
+            tb.count++;
+        }
+        const size_t n = shaped->glyphs.size();
+        const size_t oldSize = tb.glyphs.size();
+        tb.glyphs.resize(oldSize + n);
+        tb.positions.resize(oldSize + n);
+        memcpy(tb.glyphs.data() + oldSize, shaped->glyphs.data(), n * sizeof(SkGlyphID));
+        const SkPoint *srcPos = shaped->positions.data();
+        SkPoint *dstPos = tb.positions.data() + oldSize;
+        for (size_t i = 0; i < n; i++) {
+            dstPos[i] = {srcPos[i].fX + fx, srcPos[i].fY + fy};
+        }
+        return;
+    }
+    if (s->textBatch.open) settle_text_batch(s);
+    s->canvas->drawTextBlob(shaped->blob.get(), static_cast<SkScalar>(x), static_cast<SkScalar>(y), paint);
 }
 
 void ts_skia_fill_text(TsSkiaSurface *surface, const char *text, size_t length,
     double x, double y, double maxWidth) {
   if (!surface || !surface->canvas) return;
-  draw_text(surface, text, length, x, y, maxWidth, surface->fill);
+  draw_text(surface, text, length, x, y, maxWidth, surface->fill, true);
 }
 
 void ts_skia_stroke_text(TsSkiaSurface *surface, const char *text, size_t length,
     double x, double y, double maxWidth) {
   if (!surface || !surface->canvas) return;
-  draw_text(surface, text, length, x, y, maxWidth, surface->stroke);
+  draw_text(surface, text, length, x, y, maxWidth, surface->stroke, false);
 }
 
 /// The metrics `TextMetrics` carries, written into the caller's array in the
@@ -1000,11 +1289,11 @@ void ts_skia_stroke_text(TsSkiaSurface *surface, const char *text, size_t length
 void ts_skia_text_metrics(TsSkiaSurface *surface, const char *text, size_t length,
     double *out) {
   if (!surface || !out) return;
-  SkScalar advance = 0;
-  sk_sp<SkTextBlob> blob = shape_text(surface, text, length, &advance);
+  const TsSkiaContext::Shaped *shaped = shape_text_entry(surface, text, length);
+  const SkScalar advance = shaped ? shaped->advance : 0;
+  const SkTextBlob *blob = shaped ? shaped->blob.get() : nullptr;
   const SkRect bounds = blob ? blob->bounds() : SkRect::MakeEmpty();
-  SkFontMetrics metrics;
-  surface->font.getMetrics(&metrics);
+  const SkFontMetrics &metrics = metrics_of(surface);
   double dx = 0, dy = 0;
   place_text(surface, advance, &dx, &dy);
   // `dy` moved the alphabetic baseline to where the chosen one is, so in the
@@ -1030,9 +1319,8 @@ void ts_skia_text_metrics(TsSkiaSurface *surface, const char *text, size_t lengt
 
 double ts_skia_measure_text(TsSkiaSurface *surface, const char *text, size_t length) {
   if (!surface) return 0;
-  SkScalar advance = 0;
-  shape_text(surface, text, length, &advance);
-  return advance;
+  const TsSkiaContext::Shaped *shaped = shape_text_entry(surface, text, length);
+  return shaped ? shaped->advance : 0;
 }
 
 /// The rest of what the standard keeps about text, as one crossing: a page
@@ -1074,44 +1362,98 @@ void ts_skia_set_text_style(TsSkiaSurface *s, double letterSpacing, double wordS
       s->font.setLinearMetrics(false);
       break;
   }
+  s->fontMetricsValid = false;
+  s->textStateGen++;
 }
 
 /// `lang`, which the shaper reads to pick between a script's variants.
 void ts_skia_set_lang(TsSkiaSurface *s, const char *tag, size_t length) {
-  if (s) s->lang = SkString(tag, length);
+  if (s) {
+    s->lang = SkString(tag, length);
+    s->textStateGen++;
+  }
+}
+
+static inline void update_ctm_flags(TsSkiaSurface *s) {
+  s->ctmAxisAligned = (s->ctm[1] == 0.0f && s->ctm[2] == 0.0f);
+  s->ctmIdentity = s->ctmAxisAligned && s->ctm[0] == 1.0f && s->ctm[3] == 1.0f
+      && s->ctm[4] == 0.0f && s->ctm[5] == 0.0f;
+}
+
+static inline void concat_ctm(TsSkiaSurface *s, float a, float b, float c, float d, float e, float f) {
+  const float oa = s->ctm[0], ob = s->ctm[1], oc = s->ctm[2], od = s->ctm[3], oe = s->ctm[4], of = s->ctm[5];
+  s->ctm[0] = oa * a + oc * b;
+  s->ctm[1] = ob * a + od * b;
+  s->ctm[2] = oa * c + oc * d;
+  s->ctm[3] = ob * c + od * d;
+  s->ctm[4] = oa * e + oc * f + oe;
+  s->ctm[5] = ob * e + od * f + of;
+  update_ctm_flags(s);
 }
 
 void ts_skia_save(TsSkiaSurface *surface) {
   if (surface && surface->canvas) {
-    surface->savedClipDepths.push_back(surface->clipDepth);
+    if (surface->textBatch.open) settle_text_batch(surface);
+    TsSkiaSurface::SavedFrame frame;
+    frame.clipDepth = surface->clipDepth;
+    memcpy(frame.ctm, surface->ctm, sizeof frame.ctm);
+    frame.ctmIdentity = surface->ctmIdentity;
+    frame.ctmAxisAligned = surface->ctmAxisAligned;
+    surface->savedFrames.push_back(frame);
     surface->canvas->save();
   }
 }
 
 void ts_skia_restore(TsSkiaSurface *surface) {
   if (surface && surface->canvas) {
-    if (!surface->savedClipDepths.empty()) {
-      const int prev = surface->savedClipDepths.back();
-      surface->savedClipDepths.pop_back();
-      if (prev != surface->clipDepth) {
+    if (surface->textBatch.open) settle_text_batch(surface);
+    if (!surface->savedFrames.empty()) {
+      const TsSkiaSurface::SavedFrame prev = surface->savedFrames.back();
+      surface->savedFrames.pop_back();
+      if (prev.clipDepth != surface->clipDepth) {
         ts_skia_settle(surface);
-        surface->clipDepth = prev;
+        surface->clipDepth = prev.clipDepth;
       }
+      memcpy(surface->ctm, prev.ctm, sizeof surface->ctm);
+      surface->ctmIdentity = prev.ctmIdentity;
+      surface->ctmAxisAligned = prev.ctmAxisAligned;
     }
     surface->canvas->restore();
   }
 }
 
 void ts_skia_translate(TsSkiaSurface *surface, double x, double y) {
-  if (surface && surface->canvas) surface->canvas->translate(x, y);
+  if (surface && surface->canvas) {
+    if (surface->textBatch.open) settle_text_batch(surface);
+    const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+    surface->ctm[4] += surface->ctm[0] * fx + surface->ctm[2] * fy;
+    surface->ctm[5] += surface->ctm[1] * fx + surface->ctm[3] * fy;
+    update_ctm_flags(surface);
+    surface->canvas->translate(fx, fy);
+  }
 }
 
 void ts_skia_rotate(TsSkiaSurface *surface, double radians) {
-  if (surface && surface->canvas) surface->canvas->rotate(radians * 180.0 / 3.14159265358979323846);
+  if (surface && surface->canvas) {
+    if (surface->textBatch.open) settle_text_batch(surface);
+    const float c = static_cast<float>(std::cos(radians));
+    const float si = static_cast<float>(std::sin(radians));
+    concat_ctm(surface, c, si, -si, c, 0.0f, 0.0f);
+    surface->canvas->rotate(radians * 180.0 / 3.14159265358979323846);
+  }
 }
 
 void ts_skia_scale(TsSkiaSurface *surface, double x, double y) {
-  if (surface && surface->canvas) surface->canvas->scale(x, y);
+  if (surface && surface->canvas) {
+    if (surface->textBatch.open) settle_text_batch(surface);
+    const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+    surface->ctm[0] *= fx;
+    surface->ctm[1] *= fx;
+    surface->ctm[2] *= fy;
+    surface->ctm[3] *= fy;
+    update_ctm_flags(surface);
+    surface->canvas->scale(fx, fy);
+  }
 }
 
 // ---- paths -----------------------------------------------------------
@@ -1121,9 +1463,25 @@ void ts_skia_scale(TsSkiaSurface *surface, double x, double y) {
 // its own and every member below takes whichever the caller named: passing
 // null means the context's own.
 
+static void arc_into(SkPathBuilder *builder, double x, double y, double rx, double ry,
+    double rotation, double start, double end, bool counter);
+
+static void materialize_fast_path(TsSkiaSurface *surface) {
+  if (!surface) return;
+  if (surface->fastPath == TsSkiaSurface::FastPath::Circle) {
+    surface->fastPath = TsSkiaSurface::FastPath::Materialised;
+    arc_into(&surface->path, surface->fastX, surface->fastY, surface->fastR, surface->fastR,
+        0, surface->fastStart, surface->fastEnd, surface->fastCounter);
+  } else {
+    surface->fastPath = TsSkiaSurface::FastPath::Materialised;
+  }
+}
+
 static SkPathBuilder *builder_of(TsSkiaSurface *surface, TsSkiaPath *path) {
   if (path) return &path->builder;
-  return surface ? &surface->path : nullptr;
+  if (!surface) return nullptr;
+  materialize_fast_path(surface);
+  return &surface->path;
 }
 
 /// The arc the standard describes, in the terms Skia takes it.
@@ -1182,7 +1540,12 @@ TsSkiaPath *ts_skia_path_new(void) { return new TsSkiaPath(); }
 void ts_skia_path_free(TsSkiaPath *path) { delete path; }
 
 void ts_skia_begin_path(TsSkiaSurface *surface) {
-  if (surface) surface->path.reset();
+  if (surface) {
+    if (surface->fastPath == TsSkiaSurface::FastPath::Materialised) {
+      surface->path.reset();
+    }
+    surface->fastPath = TsSkiaSurface::FastPath::Empty;
+  }
 }
 
 void ts_skia_move_to(TsSkiaSurface *s, TsSkiaPath *p, double x, double y) {
@@ -1229,6 +1592,21 @@ void ts_skia_arc_to(TsSkiaSurface *s, TsSkiaPath *p, double x1, double y1,
 
 void ts_skia_arc(TsSkiaSurface *s, TsSkiaPath *p, double x, double y, double radius,
     double start, double end, int32_t counter) {
+  if (!p && s && s->fastPath == TsSkiaSurface::FastPath::Empty && radius > 0
+      && std::isfinite(x) && std::isfinite(y) && std::isfinite(radius)
+      && std::isfinite(start) && std::isfinite(end)) {
+    const double sweep = counter ? (start - end) : (end - start);
+    if (sweep >= 2 * M_PI - 1e-6) {
+      s->fastPath = TsSkiaSurface::FastPath::Circle;
+      s->fastX = x;
+      s->fastY = y;
+      s->fastR = radius;
+      s->fastStart = start;
+      s->fastEnd = end;
+      s->fastCounter = counter != 0;
+      return;
+    }
+  }
   arc_into(builder_of(s, p), x, y, radius, radius, 0, start, end, counter != 0);
 }
 
@@ -1326,11 +1704,26 @@ static SkPath drawable(TsSkiaSurface *s, TsSkiaPath *p, int32_t evenOdd) {
 }
 
 void ts_skia_fill_path(TsSkiaSurface *s, TsSkiaPath *p, int32_t evenOdd) {
-  if (s && s->canvas) s->canvas->drawPath(drawable(s, p, evenOdd), s->fill);
+  if (!s || !s->canvas) return;
+  if (!p && s->fastPath == TsSkiaSurface::FastPath::Circle) {
+    if (try_batch_circle(s, s->fastX, s->fastY, s->fastR)) return;
+    if (s->batch.open) ts_skia_settle(s);
+    s->canvas->drawCircle(static_cast<SkScalar>(s->fastX), static_cast<SkScalar>(s->fastY),
+        static_cast<SkScalar>(s->fastR), s->fill);
+    return;
+  }
+  if (s->batch.open) ts_skia_settle(s);
+  s->canvas->drawPath(drawable(s, p, evenOdd), s->fill);
 }
 
 void ts_skia_stroke_path(TsSkiaSurface *s, TsSkiaPath *p) {
-  if (s && s->canvas) s->canvas->drawPath(drawable(s, p, 0), s->stroke);
+  if (!s || !s->canvas) return;
+  if (!p && s->fastPath == TsSkiaSurface::FastPath::Circle && !s->stroke.getPathEffect()) {
+    s->canvas->drawCircle(static_cast<SkScalar>(s->fastX), static_cast<SkScalar>(s->fastY),
+        static_cast<SkScalar>(s->fastR), s->stroke);
+    return;
+  }
+  s->canvas->drawPath(drawable(s, p, 0), s->stroke);
 }
 
 void ts_skia_clip_path(TsSkiaSurface *s, TsSkiaPath *p, int32_t evenOdd) {
@@ -1368,18 +1761,34 @@ static SkMatrix matrix_of(double a, double b, double c, double d, double e, doub
 
 void ts_skia_transform(TsSkiaSurface *s, double a, double b, double c, double d,
     double e, double f) {
-  if (s && s->canvas) s->canvas->concat(matrix_of(a, b, c, d, e, f));
+  if (s && s->canvas) {
+    if (s->textBatch.open) settle_text_batch(s);
+    concat_ctm(s, static_cast<float>(a), static_cast<float>(b), static_cast<float>(c),
+        static_cast<float>(d), static_cast<float>(e), static_cast<float>(f));
+    s->canvas->concat(matrix_of(a, b, c, d, e, f));
+  }
 }
 
 void ts_skia_set_transform(TsSkiaSurface *s, double a, double b, double c, double d,
     double e, double f) {
   if (!s || !s->canvas) return;
+  if (s->textBatch.open) settle_text_batch(s);
+  s->ctm[0] = static_cast<float>(a); s->ctm[1] = static_cast<float>(b);
+  s->ctm[2] = static_cast<float>(c); s->ctm[3] = static_cast<float>(d);
+  s->ctm[4] = static_cast<float>(e); s->ctm[5] = static_cast<float>(f);
+  update_ctm_flags(s);
   s->canvas->resetMatrix();
   s->canvas->concat(matrix_of(a, b, c, d, e, f));
 }
 
 void ts_skia_reset_transform(TsSkiaSurface *s) {
-  if (s && s->canvas) s->canvas->resetMatrix();
+  if (s && s->canvas) {
+    if (s->textBatch.open) settle_text_batch(s);
+    s->ctm[0] = 1; s->ctm[1] = 0; s->ctm[2] = 0; s->ctm[3] = 1; s->ctm[4] = 0; s->ctm[5] = 0;
+    s->ctmIdentity = true;
+    s->ctmAxisAligned = true;
+    s->canvas->resetMatrix();
+  }
 }
 
 /// The current transform, in the order `DOMMatrix` reads it.
@@ -1440,6 +1849,9 @@ void ts_skia_set_composite(TsSkiaSurface *s, int32_t mode) {
       ? COMPOSITE[mode] : SkBlendMode::kSrcOver;
   s->fill.setBlendMode(blend);
   s->stroke.setBlendMode(blend);
+  s->batchableBlend = ordered_blend(blend);
+  s->circleBatchBlend = (blend == SkBlendMode::kSrcOver || blend == SkBlendMode::kPlus
+      || blend == SkBlendMode::kDstOver);
 }
 
 /// The drop shadow both paints carry.
@@ -1459,6 +1871,7 @@ static void apply_shadow(TsSkiaSurface *s) {
     chain = SkImageFilters::DropShadow(
         s->shadowX, s->shadowY, sigma, sigma, s->shadowColour, std::move(chain));
   }
+  s->hasImageFilter = (chain != nullptr);
   s->fill.setImageFilter(chain);
   s->stroke.setImageFilter(chain);
 }
@@ -1574,10 +1987,23 @@ void ts_skia_set_shadow(TsSkiaSurface *s, uint32_t colour, double blur, double x
 /// `reset()`: the drawing state, the path and the pixels, all as they were.
 void ts_skia_reset(TsSkiaSurface *s) {
   if (!s || !s->canvas) return;
+  ts_skia_settle(s);
   s->canvas->restoreToCount(1);
   s->canvas->resetMatrix();
   s->canvas->clear(SK_ColorTRANSPARENT);
+  s->clipDepth = 0;
+  s->savedFrames.clear();
+  s->ctm[0] = 1; s->ctm[1] = 0; s->ctm[2] = 0; s->ctm[3] = 1; s->ctm[4] = 0; s->ctm[5] = 0;
+  s->ctmIdentity = true;
+  s->ctmAxisAligned = true;
+  s->spriteColor = SK_ColorWHITE;
+  s->batchableBlend = true;
+  s->circleBatchBlend = true;
+  s->hasImageFilter = false;
+  s->fontMetricsValid = false;
+  s->textStateGen++;
   s->path.reset();
+  s->fastPath = TsSkiaSurface::FastPath::Empty;
   s->fill = SkPaint();
   s->stroke = SkPaint();
   s->fillPaint = nullptr;
@@ -1751,6 +2177,7 @@ static TsSkiaContext *context_for(TsSkiaSurface *s) {
 
 void ts_skia_set_fill_paint(TsSkiaSurface *s, TsSkiaPaint *paint) {
   if (!s) return;
+  if (s->textBatch.open) settle_text_batch(s);
   s->fillPaint = paint;
   s->fill.setShader(shader_of(context_for(s), paint, s->sampling));
   // A shader paints its own colours, so what is left of the paint's colour
@@ -1830,21 +2257,18 @@ void ts_skia_draw_image(TsSkiaSurface *s, TsSkiaImage *image, double sx, double 
   // with smoothing off. No filter or shadow, which would apply to the batch
   // as one layer rather than to each sprite; and a blend the hardware does
   // in order, so that sprites in one draw overlap as they would have in two.
-  const SkBlendMode blend = s->fill.getBlendMode_or(SkBlendMode::kSrcOver);
   const bool whole = sx == 0 && sy == 0 && sw == drawn->width() && sh == drawn->height();
   const SkSamplingOptions &sampling = s->sampling;
-  const bool part = !sampling.useCubic && sampling.filter == SkFilterMode::kNearest
+  const bool part = !whole && !sampling.useCubic && sampling.filter == SkFilterMode::kNearest
       && sampling.mipmap == SkMipmapMode::kNone && sx == std::floor(sx) && sy == std::floor(sy)
       && sw == std::floor(sw) && sh == std::floor(sh);
-  const SkMatrix matrix = s->canvas->getTotalMatrix();
-  SkScalar msx, msy, mtx, mty;
-  const bool batchable_matrix = !matrix.hasPerspective()
-      && (part || scales_and_moves(s->canvas, &msx, &msy, &mtx, &mty));
-  if ((whole || part) && batchable_matrix && ordered_blend(blend) && !s->fill.getImageFilter()) {
+  if ((whole || part) && (part || s->ctmAxisAligned) && s->batchableBlend && !s->hasImageFilter) {
+    if (s->textBatch.open) settle_text_batch(s);
     SpriteBatch &batch = s->batch;
-    if (batch.open && batch.image.get() != drawn) ts_skia_settle(s);
+    if (batch.open && (batch.isCircle || batch.image.get() != drawn)) ts_skia_settle(s);
     if (!batch.open) {
       batch.open = true;
+      batch.isCircle = false;
       batch.image = held ? std::move(held) : sk_ref_sp(drawn);
       s->owner->batched.push_back(s);
     }
@@ -1852,12 +2276,25 @@ void ts_skia_draw_image(TsSkiaSurface *s, TsSkiaImage *image, double sx, double 
     const float left = static_cast<float>(dx), top = static_cast<float>(dy);
     const float right = static_cast<float>(dx + dw), bottom = static_cast<float>(dy + dh);
     SkPoint *p = batch.positions.get() + at;
-    p[0] = {left, top};
-    p[1] = {right, top};
-    p[2] = {right, bottom};
-    p[3] = {left, bottom};
-    if (!matrix.isIdentity()) {
-      matrix.mapPoints(p, 4);
+    if (s->ctmIdentity) {
+      p[0] = {left, top};
+      p[1] = {right, top};
+      p[2] = {right, bottom};
+      p[3] = {left, bottom};
+    } else if (s->ctmAxisAligned) {
+      const float msx = s->ctm[0], msy = s->ctm[3], mtx = s->ctm[4], mty = s->ctm[5];
+      const float dl = left * msx + mtx, dr = right * msx + mtx;
+      const float dt = top * msy + mty, db = bottom * msy + mty;
+      p[0] = {dl, dt};
+      p[1] = {dr, dt};
+      p[2] = {dr, db};
+      p[3] = {dl, db};
+    } else {
+      const float a = s->ctm[0], b = s->ctm[1], c = s->ctm[2], d = s->ctm[3], e = s->ctm[4], f = s->ctm[5];
+      p[0] = {a * left + c * top + e,     b * left + d * top + f};
+      p[1] = {a * right + c * top + e,    b * right + d * top + f};
+      p[2] = {a * right + c * bottom + e, b * right + d * bottom + f};
+      p[3] = {a * left + c * bottom + e,  b * left + d * bottom + f};
     }
     const float u0 = static_cast<float>(sx), v0 = static_cast<float>(sy);
     const float u1 = static_cast<float>(sx + sw), v1 = static_cast<float>(sy + sh);
@@ -1866,9 +2303,7 @@ void ts_skia_draw_image(TsSkiaSurface *s, TsSkiaImage *image, double sx, double 
     t[1] = {u1, v0};
     t[2] = {u1, v1};
     t[3] = {u0, v1};
-    const float clamped = s->alpha < 0.0f ? 0.0f : (s->alpha > 1.0f ? 1.0f : s->alpha);
-    const uint8_t a8 = static_cast<uint8_t>(std::lround(clamped * 255.0f));
-    const SkColor color = SkColorSetARGB(a8, 255, 255, 255);
+    const SkColor color = s->spriteColor;
     SkColor *c = batch.colors.get() + at;
     c[0] = color;
     c[1] = color;
@@ -1923,7 +2358,10 @@ void ts_skia_set_line_style(TsSkiaSurface *s, int32_t cap, int32_t join, double 
 /// the context rather than in each colour.
 void ts_skia_set_alpha(TsSkiaSurface *s, double alpha) {
   if (!s) return;
+  if (s->textBatch.open) settle_text_batch(s);
   s->alpha = static_cast<float>(alpha < 0 ? 0 : (alpha > 1 ? 1 : alpha));
+  const uint8_t a8 = static_cast<uint8_t>(std::lround(s->alpha * 255.0f));
+  s->spriteColor = SkColorSetARGB(a8, 255, 255, 255);
   apply_alpha(s);
 }
 

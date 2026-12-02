@@ -13,6 +13,10 @@ export {
   HIDConnectionEvent,
   USB,
   USBDevice,
+  USBConfiguration,
+  USBInterface,
+  USBAlternateInterface,
+  USBEndpoint,
   USBConnectionEvent,
   USBInTransferResult,
   USBOutTransferResult,
@@ -21,5 +25,6 @@ export {
   BluetoothRemoteGATTServer,
   BluetoothRemoteGATTService,
   BluetoothRemoteGATTCharacteristic,
+  BluetoothRemoteGATTDescriptor,
   BluetoothUUID,
 } from "tsllvm:hardware";

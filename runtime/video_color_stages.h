@@ -117,6 +117,15 @@ STAGES_ATTR static void STAGES_NAME(const Steps *s, const uint8_t *src, int src_
         g = G;
         b = B;
       }
+      if (s->tone_map) {
+        const float v = H(mx)(r, H(mx)(g, b));
+        if (v > 0.0f) {
+          const float k = MAD(v, s->tone_map_inv_peak2, 1.0f) / (1.0f + v);
+          r *= k;
+          g *= k;
+          b *= k;
+        }
+      }
       if (s->dst_ootf) H(ootf)(s->dst_ootf_y, &r, &g, &b);
       if (s->encode) {
         r = H(transfer)(&s->dst_inv, dst_type, r);

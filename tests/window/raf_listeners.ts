@@ -1,4 +1,4 @@
-import { Window, type WindowEvent } from "tsllvm:window";
+import { Window, coalesceWindowEvents, type WindowEvent } from "tsllvm:window";
 
 function check(value: boolean, message: string): void {
   if (!value) throw new Error(message);
@@ -57,6 +57,66 @@ async function main(): Promise<void> {
       "addEventListener delivers resized event once (no duplicate dispatch)");
 
     window.removeEventListener("resized", onResize);
+
+    // 2b. addEventListener { once: true } and { signal }
+    let onceCalls = 0;
+    let abortedCalls = 0;
+    const ac = new AbortController();
+    window.addEventListener("resized", () => { onceCalls += 1; }, { once: true });
+    window.addEventListener("resized", () => { abortedCalls += 1; }, { signal: ac.signal });
+    ac.abort();
+    window.resize(170, 115);
+    await window.nextFrame();
+    window.resize(175, 118);
+    await window.nextFrame();
+    let tries2 = 0;
+    while (onceCalls === 0 && tries2++ < 10) {
+      await new Promise<void>((r) => setTimeout(r, 10));
+    }
+    check(onceCalls === 1, "{ once: true } listener fires exactly once");
+    check(abortedCalls === 0, "{ signal } listener does not fire after abort");
+
+    // 2c. coalesceWindowEvents merges consecutive matching pointerMove deltas
+    const baseEv = (over: Partial<WindowEvent>): WindowEvent => ({
+      type: "pointerMove",
+      timeStamp: 1,
+      windowId: 1,
+      x: 0,
+      y: 0,
+      deltaX: 0,
+      deltaY: 0,
+      deltaUnit: "pixel",
+      width: 0,
+      height: 0,
+      code: "",
+      key: "",
+      text: "",
+      button: 0,
+      buttons: 0,
+      modifiers: 0,
+      repeat: false,
+      start: 0,
+      length: 0,
+      candidates: [],
+      candidateIndex: 0,
+      candidateHorizontal: false,
+      pointerId: 1n,
+      deviceId: 1n,
+      pressure: 0,
+      ...over,
+    });
+    const coalesced = coalesceWindowEvents([
+      baseEv({ timeStamp: 10, x: 5, y: 6, deltaX: 2, deltaY: -1, buttons: 1 }),
+      baseEv({ timeStamp: 12, x: 9, y: 10, deltaX: 4, deltaY: 5, buttons: 1 }),
+      baseEv({ timeStamp: 13, x: 9, y: 10, deltaX: 1, deltaY: 1, buttons: 2 }), // button change splits
+      baseEv({ type: "keyDown", timeStamp: 14, code: "KeyW", key: "w" }),       // keyDown splits
+      baseEv({ timeStamp: 15, x: 12, y: 13, deltaX: 3, deltaY: 2, buttons: 2 }),
+    ]);
+    check(coalesced.length === 4, "coalesceWindowEvents merges only adjacent matching pointerMove events");
+    check(coalesced[0]!.deltaX === 6 && coalesced[0]!.deltaY === 4 && coalesced[0]!.x === 9 && coalesced[0]!.timeStamp === 12,
+      "coalesceWindowEvents sums deltaX/deltaY and keeps latest position/timestamp");
+    check(coalesced[1]!.buttons === 2 && coalesced[1]!.deltaX === 1, "button mask change starts a new event");
+    check(coalesced[2]!.type === "keyDown", "intervening keyDown is preserved");
 
     // 3. Game-window ergonomics: devicePixelRatio, min/max size, mouse grab, drainEvents
     check(window.devicePixelRatio === window.scale && window.devicePixelRatio > 0,

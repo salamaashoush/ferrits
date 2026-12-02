@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **5967** built
+- **6060** built
 - **1046** declared and refused by name
 - **910** refused, and not in the API table at all
 - **183** on a type that does not exist here
 - **165** on a module this compiler does not implement
 - **769** known to the checker, no probe could call them
-- 9040 members in all
+- 9133 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -2536,16 +2536,16 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ## tsllvm:
 
-### `tsllvm:audio`: 33 of 33 built
+### `tsllvm:audio`: 37 of 37 built
 
 
-### `tsllvm:audio/raw`: 100 of 100 built
+### `tsllvm:audio/raw`: 107 of 107 built
 
 
 ### `tsllvm:build`: 2 of 2 built
 
 
-### `tsllvm:canvas`: 15 of 15 built
+### `tsllvm:canvas`: 17 of 17 built
 
 
 ### `tsllvm:canvas/raw`: 85 of 85 built
@@ -3451,6 +3451,24 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `tsllvm:geometry`: 8 of 8 built
 
 
+### `tsllvm:hardware/bluetooth`: 8 of 8 built
+
+
+### `tsllvm:hardware/hid`: 6 of 6 built
+
+
+### `tsllvm:hardware/midi`: 9 of 9 built
+
+
+### `tsllvm:hardware/raw`: 35 of 35 built
+
+
+### `tsllvm:hardware/serial`: 4 of 4 built
+
+
+### `tsllvm:hardware/usb`: 10 of 10 built
+
+
 ### `tsllvm:internal/fd`: 7 of 7 built
 
 
@@ -3500,6 +3518,12 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 
 ### `tsllvm:math/linear`: 13 of 13 built
+
+
+### `tsllvm:media`: 1 of 1 built
+
+
+### `tsllvm:media/stream`: 6 of 6 built
 
 
 ### `tsllvm:parallel`: 16 of 16 built
@@ -3599,7 +3623,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `tsllvm:webgpu/raw`: 90 of 90 built
 
 
-### `tsllvm:window`: 1 of 1 built
+### `tsllvm:window`: 2 of 2 built
 
 
 ### `tsllvm:window/gamepad`: 5 of 5 built

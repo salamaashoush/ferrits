@@ -70,6 +70,21 @@ export function parseHIDReportDescriptor(bytes: Uint8Array): HIDCollectionInfo[]
   let physicalMin = 0;
   let physicalMax = 0;
   let unitExponent = 0;
+  let unitCode = 0;
+
+  interface GlobalState {
+    usagePage: number;
+    reportId: number;
+    reportSize: number;
+    reportCount: number;
+    logicalMin: number;
+    logicalMax: number;
+    physicalMin: number;
+    physicalMax: number;
+    unitExponent: number;
+    unitCode: number;
+  }
+  const globalStack: GlobalState[] = [];
 
   let localUsages: number[] = [];
   let localUsageMin = 0;
@@ -105,16 +120,35 @@ export function parseHIDReportDescriptor(bytes: Uint8Array): HIDCollectionInfo[]
     i += size;
 
     if (itemType === 1) {
-      // Global items
+      // Global items (including Push=0xA and Pop=0xB per USB HID 1.11 Section 6.2.2.7)
       if (tag === 0) usagePage = val;
       else if (tag === 1) logicalMin = signExtend(val, size);
       else if (tag === 2) logicalMax = signExtend(val, size);
       else if (tag === 3) physicalMin = signExtend(val, size);
       else if (tag === 4) physicalMax = signExtend(val, size);
       else if (tag === 5) unitExponent = signExtend(val, size);
+      else if (tag === 6) unitCode = val;
       else if (tag === 7) reportSize = val;
       else if (tag === 8) reportId = val;
       else if (tag === 9) reportCount = val;
+      else if (tag === 0x0a) {
+        globalStack.push({
+          usagePage, reportId, reportSize, reportCount,
+          logicalMin, logicalMax, physicalMin, physicalMax, unitExponent, unitCode,
+        });
+      } else if (tag === 0x0b && globalStack.length > 0) {
+        const g = globalStack.pop()!;
+        usagePage = g.usagePage;
+        reportId = g.reportId;
+        reportSize = g.reportSize;
+        reportCount = g.reportCount;
+        logicalMin = g.logicalMin;
+        logicalMax = g.logicalMax;
+        physicalMin = g.physicalMin;
+        physicalMax = g.physicalMax;
+        unitExponent = g.unitExponent;
+        unitCode = g.unitCode;
+      }
     } else if (itemType === 2) {
       // Local items
       if (tag === 0) localUsages.push(size <= 2 ? ((usagePage << 16) | val) : val);
@@ -230,6 +264,13 @@ export class HIDDevice extends EventTarget {
     this.vendorId = vendorId;
     this.productId = productId;
     this.productName = productName;
+    // Populate collections pre-open from sysfs report_descriptor (W3C WebHID)
+    const preDesc = raw.hidSysfsDescriptor(path);
+    if (preDesc.byteLength > 0) {
+      this._collections = parseHIDReportDescriptor(preDesc);
+      this._usesReportIds = this._collections.some((c) =>
+        c.inputReports.some((r) => r.reportId !== 0));
+    }
   }
 
   get opened(): boolean { return this._handle !== null; }
@@ -323,6 +364,17 @@ function matchesHidFilter(dev: HIDDevice, filters: HIDDeviceFilter[]): boolean {
     const f = filters[i]!;
     if (f.vendorId !== undefined && dev.vendorId !== f.vendorId) continue;
     if (f.productId !== undefined && dev.productId !== f.productId) continue;
+    if (f.usagePage !== undefined || f.usage !== undefined) {
+      let matched = false;
+      for (let c = 0; c < dev.collections.length; c++) {
+        const col = dev.collections[c]!;
+        if (f.usagePage !== undefined && col.usagePage !== f.usagePage) continue;
+        if (f.usage !== undefined && col.usage !== f.usage) continue;
+        matched = true;
+        break;
+      }
+      if (!matched) continue;
+    }
     return true;
   }
   return false;

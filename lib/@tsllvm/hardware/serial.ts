@@ -187,6 +187,12 @@ export class SerialPort extends EventTarget {
   }
 
   async close(): Promise<void> {
+    if (this._readable !== null && this._readable.locked) {
+      throw new TypeError("Cannot close a SerialPort while its readable stream is locked.");
+    }
+    if (this._writable !== null && this._writable.locked) {
+      throw new TypeError("Cannot close a SerialPort while its writable stream is locked.");
+    }
     if (this._readTimer !== null) {
       clearInterval(this._readTimer);
       this._readTimer = null;

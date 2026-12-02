@@ -127,6 +127,8 @@ export class MediaRecorder extends EventTarget {
   private _videoConfigured = false;
   private _audioConfigured = false;
   private _videoFrameCount = 0;
+  private _pauseStartedUs = -1;
+  private _pausedOffsetUs = 0;
 
   static isTypeSupported(mimeType: string): boolean {
     return parseMimeType(mimeType) !== null;
@@ -183,6 +185,11 @@ export class MediaRecorder extends EventTarget {
     this._videoConfigured = false;
     this._audioConfigured = false;
     this._videoFrameCount = 0;
+    this._pauseStartedUs = -1;
+    this._pausedOffsetUs = 0;
+
+    const isOpusRate = (r: number): boolean =>
+      r === 8000 || r === 12000 || r === 16000 || r === 24000 || r === 48000;
 
     if (audioTrackSpec !== null && this._audioTrack !== null) {
       const encoder = new AudioEncoder({
@@ -199,27 +206,47 @@ export class MediaRecorder extends EventTarget {
       const sink: AudioTrackSink = (channels, sampleRate, timestampUs) => {
         if (this._state !== "recording") return;
         const chCount = Math.min(2, Math.max(1, channels.length));
-        const frames = channels[0]!.length;
-        if (frames <= 0) return;
+        const inFrames = channels[0]!.length;
+        if (inFrames <= 0) return;
+        const targetRate = isOpusRate(sampleRate) ? sampleRate : 48000;
+        const outFrames = targetRate === sampleRate
+          ? inFrames
+          : Math.max(1, Math.round((inFrames * targetRate) / sampleRate));
         if (!this._audioConfigured) {
           this._audioConfigured = true;
           encoder.configure({
             codec: "opus",
-            sampleRate,
+            sampleRate: targetRate,
             numberOfChannels: chCount,
             bitrate: this.audioBitsPerSecond,
           });
         }
-        const planar = new Float32Array(frames * chCount);
-        for (let c = 0; c < chCount; c++) {
-          planar.set(channels[c]!, c * frames);
+        const planar = new Float32Array(outFrames * chCount);
+        if (targetRate === sampleRate) {
+          for (let c = 0; c < chCount; c++) {
+            planar.set(channels[c]!, c * outFrames);
+          }
+        } else {
+          const ratio = (inFrames - 1) / Math.max(1, outFrames - 1);
+          for (let c = 0; c < chCount; c++) {
+            const src = channels[c]!;
+            const base = c * outFrames;
+            for (let i = 0; i < outFrames; i++) {
+              const pos = i * ratio;
+              const lo = Math.floor(pos);
+              const hi = Math.min(inFrames - 1, lo + 1);
+              const frac = pos - lo;
+              planar[base + i] = src[lo]! * (1 - frac) + src[hi]! * frac;
+            }
+          }
         }
+        const adjustedTs = Math.max(0, timestampUs - this._pausedOffsetUs);
         const data = new AudioData({
           format: "f32-planar",
-          sampleRate,
-          numberOfFrames: frames,
+          sampleRate: targetRate,
+          numberOfFrames: outFrames,
           numberOfChannels: chCount,
-          timestamp: timestampUs,
+          timestamp: adjustedTs,
           data: planar,
         });
         encoder.encode(data);
@@ -282,6 +309,7 @@ export class MediaRecorder extends EventTarget {
     }
     if (this._state === "paused") return;
     this._state = "paused";
+    this._pauseStartedUs = Math.round(performance.now() * 1000);
     this._emitSimple("pause");
   }
 
@@ -290,6 +318,10 @@ export class MediaRecorder extends EventTarget {
       throw new DOMException("Failed to execute 'resume' on 'MediaRecorder': The MediaRecorder's state is 'inactive'.", "InvalidStateError");
     }
     if (this._state === "recording") return;
+    if (this._pauseStartedUs >= 0) {
+      this._pausedOffsetUs += Math.max(0, Math.round(performance.now() * 1000) - this._pauseStartedUs);
+      this._pauseStartedUs = -1;
+    }
     this._state = "recording";
     this._emitSimple("resume");
   }

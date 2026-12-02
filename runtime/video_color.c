@@ -165,10 +165,11 @@ bool tsi_color_is_target(const TsiColorSpace *cs, int target) {
 enum { AT_OPAQUE, AT_PREMUL, AT_UNPREMUL };
 
 typedef struct Steps {
-  bool unpremul, linearize, src_ootf, gamut, dst_ootf, encode, premul;
+  bool unpremul, linearize, src_ootf, gamut, tone_map, dst_ootf, encode, premul;
   skcms_TransferFunction src_tf, dst_inv;
   float matrix[9];
   float src_ootf_y[4], dst_ootf_y[4];
+  float tone_map_inv_peak2;
 } Steps;
 
 // `set_ootf_Y`: the luminance weights of linear Rec. 2020 as `cs` reads them.
@@ -195,13 +196,18 @@ static void make_steps(const Space *src, int src_at, const Space *dst, int dst_a
   static const skcms_TransferFunction hlgish = {-3.0f, 2.0f, 2.0f, 1 / 0.17883277f, 0.28466892f, 0.55991073f, 0.0f};
   const skcms_TFType src_type = skcms_TransferFunction_getType(&src->tf);
   switch (src_type) {
-    case skcms_TFType_PQ:
-      scale *= 10000.f / src->tf.a;
+    case skcms_TFType_PQ: {
+      const float peak = 10000.f / src->tf.a;
+      scale *= peak;
       s->src_tf = pqish;
       s->linearize = true;
+      s->tone_map = true;
+      s->tone_map_inv_peak2 = 1.0f / (peak * peak);
       break;
-    case skcms_TFType_HLG:
-      scale *= src->tf.b / src->tf.a;
+    }
+    case skcms_TFType_HLG: {
+      const float peak = src->tf.b / src->tf.a;
+      scale *= peak;
       s->linearize = true;
       s->src_tf = hlgish;
       s->src_tf.f = 1 / 12.f - 1.f;
@@ -210,7 +216,10 @@ static void make_steps(const Space *src, int src_at, const Space *dst, int dst_a
         s->src_ootf_y[3] = src->tf.c - 1.f;
         ootf_y(src, s->src_ootf_y);
       }
+      s->tone_map = true;
+      s->tone_map_inv_peak2 = 1.0f / (peak * peak);
       break;
+    }
     default:
       s->linearize = !same_tf(&src->tf, &LINEAR_TF);
       if (s->linearize) s->src_tf = src->tf;

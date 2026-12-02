@@ -1,12 +1,13 @@
 // W3C Web Bluetooth API (`navigator.bluetooth`, `Bluetooth`, `BluetoothDevice`,
 // `BluetoothRemoteGATTServer`, `BluetoothRemoteGATTService`,
-// `BluetoothRemoteGATTCharacteristic`, `BluetoothUUID`) over BlueZ D-Bus
-// primitives in `runtime/hardware.c`.
+// `BluetoothRemoteGATTCharacteristic`, `BluetoothRemoteGATTDescriptor`,
+// `BluetoothUUID`) over BlueZ D-Bus primitives in `runtime/hardware.c`.
 
 import * as raw from "tsllvm:hardware/raw";
 
 export type BluetoothServiceUUID = number | string;
 export type BluetoothCharacteristicUUID = number | string;
+export type BluetoothDescriptorUUID = number | string;
 
 const STANDARD_SERVICES = new Map<string, number>([
   ["generic_access", 0x1800],
@@ -37,6 +38,18 @@ const STANDARD_CHARS = new Map<string, number>([
   ["report", 0x2a4d],
 ]);
 
+const STANDARD_DESCS = new Map<string, number>([
+  ["gatt.characteristic_extended_properties", 0x2900],
+  ["gatt.characteristic_user_description", 0x2901],
+  ["gatt.client_characteristic_configuration", 0x2902],
+  ["gatt.server_characteristic_configuration", 0x2903],
+  ["gatt.characteristic_presentation_format", 0x2904],
+  ["gatt.characteristic_aggregate_format", 0x2905],
+  ["report_reference", 0x2908],
+]);
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 export const BluetoothUUID = {
   canonicalUUID(alias: number): string {
     const hex = (alias >>> 0).toString(16).padStart(8, "0");
@@ -47,7 +60,7 @@ export const BluetoothUUID = {
     const lower = name.toLowerCase();
     const mapped = STANDARD_SERVICES.get(lower);
     if (mapped !== undefined) return BluetoothUUID.canonicalUUID(mapped);
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(lower)) return lower;
+    if (UUID_RE.test(lower)) return lower;
     throw new TypeError(`Invalid Bluetooth service UUID '${name}'`);
   },
   getCharacteristic(name: BluetoothCharacteristicUUID): string {
@@ -55,8 +68,16 @@ export const BluetoothUUID = {
     const lower = name.toLowerCase();
     const mapped = STANDARD_CHARS.get(lower);
     if (mapped !== undefined) return BluetoothUUID.canonicalUUID(mapped);
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(lower)) return lower;
+    if (UUID_RE.test(lower)) return lower;
     throw new TypeError(`Invalid Bluetooth characteristic UUID '${name}'`);
+  },
+  getDescriptor(name: BluetoothDescriptorUUID): string {
+    if (typeof name === "number") return BluetoothUUID.canonicalUUID(name);
+    const lower = name.toLowerCase();
+    const mapped = STANDARD_DESCS.get(lower);
+    if (mapped !== undefined) return BluetoothUUID.canonicalUUID(mapped);
+    if (UUID_RE.test(lower)) return lower;
+    throw new TypeError(`Invalid Bluetooth descriptor UUID '${name}'`);
   },
 };
 
@@ -84,20 +105,61 @@ export interface BluetoothCharacteristicProperties {
   readonly writableAuxiliaries: boolean;
 }
 
+export class BluetoothRemoteGATTDescriptor {
+  readonly characteristic: BluetoothRemoteGATTCharacteristic;
+  readonly uuid: string;
+  private readonly _path: string;
+  private _value: DataView | null = null;
+
+  constructor(characteristic: BluetoothRemoteGATTCharacteristic, path: string, uuid: string) {
+    this.characteristic = characteristic;
+    this._path = path;
+    this.uuid = uuid.toLowerCase();
+  }
+
+  get value(): DataView | null { return this._value; }
+
+  async readValue(): Promise<DataView> {
+    const buf = new Uint8Array(512);
+    const n = raw.btGattRead(this._path, true, buf);
+    if (n < 0) throw new DOMException("GATT descriptor read failed.", "NetworkError");
+    const slice = buf.slice(0, n);
+    const dv = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);
+    this._value = dv;
+    return dv;
+  }
+
+  async writeValue(value: Uint8Array | ArrayBuffer): Promise<void> {
+    const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+    if (!raw.btGattWrite(this._path, true, bytes, true)) {
+      throw new DOMException("GATT descriptor write failed.", "NetworkError");
+    }
+  }
+}
+
 export class BluetoothRemoteGATTCharacteristic extends EventTarget {
   readonly service: BluetoothRemoteGATTService;
   readonly uuid: string;
   readonly properties: BluetoothCharacteristicProperties;
   private readonly _path: string;
+  private readonly _descriptors: BluetoothRemoteGATTDescriptor[];
   private _value: DataView | null = null;
+  private _notifyTimer: ReturnType<typeof setInterval> | null = null;
 
   oncharacteristicvaluechanged: ((ev: Event) => void) | null = null;
 
-  constructor(service: BluetoothRemoteGATTService, path: string, uuid: string, flags: string[]) {
+  constructor(
+    service: BluetoothRemoteGATTService,
+    path: string,
+    uuid: string,
+    flags: string[],
+    descriptors: BluetoothRemoteGATTDescriptor[],
+  ) {
     super();
     this.service = service;
     this._path = path;
     this.uuid = uuid.toLowerCase();
+    this._descriptors = descriptors;
     const has = (f: string): boolean => flags.indexOf(f) >= 0;
     this.properties = {
       broadcast: has("broadcast"),
@@ -114,9 +176,23 @@ export class BluetoothRemoteGATTCharacteristic extends EventTarget {
 
   get value(): DataView | null { return this._value; }
 
+  async getDescriptor(descriptor: BluetoothDescriptorUUID): Promise<BluetoothRemoteGATTDescriptor> {
+    const target = BluetoothUUID.getDescriptor(descriptor);
+    for (let i = 0; i < this._descriptors.length; i++) {
+      if (this._descriptors[i]!.uuid === target) return this._descriptors[i]!;
+    }
+    throw new DOMException(`No descriptor matching '${target}' found.`, "NotFoundError");
+  }
+
+  async getDescriptors(descriptor?: BluetoothDescriptorUUID): Promise<BluetoothRemoteGATTDescriptor[]> {
+    if (descriptor === undefined) return this._descriptors.slice();
+    const target = BluetoothUUID.getDescriptor(descriptor);
+    return this._descriptors.filter((d) => d.uuid === target);
+  }
+
   async readValue(): Promise<DataView> {
     const buf = new Uint8Array(512);
-    const n = raw.btGattRead(this._path, buf);
+    const n = raw.btGattRead(this._path, false, buf);
     if (n < 0) {
       throw new DOMException("GATT read operation failed.", "NetworkError");
     }
@@ -130,26 +206,57 @@ export class BluetoothRemoteGATTCharacteristic extends EventTarget {
   }
 
   async writeValue(value: Uint8Array | ArrayBuffer): Promise<void> {
-    const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
-    if (!raw.btGattWrite(this._path, bytes)) {
-      throw new DOMException("GATT write operation failed.", "NetworkError");
-    }
+    await this.writeValueWithResponse(value);
   }
 
   async writeValueWithResponse(value: Uint8Array | ArrayBuffer): Promise<void> {
-    await this.writeValue(value);
+    const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+    if (!raw.btGattWrite(this._path, false, bytes, true)) {
+      throw new DOMException("GATT writeWithResponse failed.", "NetworkError");
+    }
   }
 
   async writeValueWithoutResponse(value: Uint8Array | ArrayBuffer): Promise<void> {
-    await this.writeValue(value);
+    const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+    if (!raw.btGattWrite(this._path, false, bytes, false)) {
+      throw new DOMException("GATT writeWithoutResponse failed.", "NetworkError");
+    }
   }
 
   async startNotifications(): Promise<BluetoothRemoteGATTCharacteristic> {
+    if (this._notifyTimer !== null) return this;
+    if (!raw.btGattNotify(this._path, true)) {
+      throw new DOMException("Failed to start GATT notifications.", "NotSupportedError");
+    }
+    const scratch = new Uint8Array(512);
+    this._notifyTimer = setInterval(() => {
+      if (!this.service.device.gatt.connected) {
+        this._stopPolling();
+        return;
+      }
+      const n = raw.btGattPoll(this._path, scratch);
+      if (n >= 0) {
+        const slice = scratch.slice(0, n);
+        this._value = new DataView(slice.buffer, slice.byteOffset, slice.byteLength);
+        const ev = new Event("characteristicvaluechanged");
+        if (this.oncharacteristicvaluechanged !== null) this.oncharacteristicvaluechanged(ev);
+        this.dispatchEvent(ev);
+      }
+    }, 10);
     return this;
   }
 
   async stopNotifications(): Promise<BluetoothRemoteGATTCharacteristic> {
+    this._stopPolling();
+    raw.btGattNotify(this._path, false);
     return this;
+  }
+
+  _stopPolling(): void {
+    if (this._notifyTimer !== null) {
+      clearInterval(this._notifyTimer);
+      this._notifyTimer = null;
+    }
   }
 }
 
@@ -218,6 +325,7 @@ export class BluetoothRemoteGATTServer {
     const rows = raw.btGattList(this._path);
     const svcRows: { path: string; uuid: string }[] = [];
     const charRows: { path: string; uuid: string; parent: string; flags: string[] }[] = [];
+    const descRows: { path: string; uuid: string; parent: string }[] = [];
     for (let i = 0; i < rows.length; i++) {
       const p = rows[i]!.split("\t");
       if (p[0] === "service") {
@@ -229,6 +337,8 @@ export class BluetoothRemoteGATTServer {
           parent: p[3] ?? "",
           flags: (p[4] ?? "").split(",").filter((s) => s.length > 0),
         });
+      } else if (p[0] === "desc") {
+        descRows.push({ path: p[1] ?? "", uuid: p[2] ?? "", parent: p[3] ?? "" });
       }
     }
     const filterUuid = service !== undefined ? BluetoothUUID.getService(service) : null;
@@ -240,9 +350,16 @@ export class BluetoothRemoteGATTServer {
       const svc = new BluetoothRemoteGATTService(this.device, s.path, s.uuid, chars);
       for (let j = 0; j < charRows.length; j++) {
         const c = charRows[j]!;
-        if (c.parent === s.path) {
-          chars.push(new BluetoothRemoteGATTCharacteristic(svc, c.path, c.uuid, c.flags));
+        if (c.parent !== s.path) continue;
+        const descs: BluetoothRemoteGATTDescriptor[] = [];
+        const ch = new BluetoothRemoteGATTCharacteristic(svc, c.path, c.uuid, c.flags, descs);
+        for (let k = 0; k < descRows.length; k++) {
+          const d = descRows[k]!;
+          if (d.parent === c.path) {
+            descs.push(new BluetoothRemoteGATTDescriptor(ch, d.path, d.uuid));
+          }
         }
+        chars.push(ch);
       }
       out.push(svc);
     }
@@ -330,10 +447,25 @@ export class Bluetooth extends EventTarget {
     if (!acceptAll && (filters === undefined || filters.length === 0)) {
       throw new TypeError("Failed to execute 'requestDevice' on 'Bluetooth': Either 'filters' or 'acceptAllDevices: true' must be specified.");
     }
-    const all = await this.getDevices();
-    for (let i = 0; i < all.length; i++) {
-      if (acceptAll || (filters !== undefined && matchesBtFilters(all[i]!, filters))) {
-        return all[i]!;
+    const check = async (): Promise<BluetoothDevice | null> => {
+      const all = await this.getDevices();
+      for (let i = 0; i < all.length; i++) {
+        if (acceptAll || (filters !== undefined && matchesBtFilters(all[i]!, filters))) {
+          return all[i]!;
+        }
+      }
+      return null;
+    };
+    const immediate = await check();
+    if (immediate !== null) return immediate;
+    // Trigger active BlueZ LE discovery briefly if no cached match was found
+    if (raw.btDiscover(true)) {
+      try {
+        await new Promise<void>((r) => setTimeout(r, 400));
+        const discovered = await check();
+        if (discovered !== null) return discovered;
+      } finally {
+        raw.btDiscover(false);
       }
     }
     throw new DOMException("No matching Bluetooth device found.", "NotFoundError");

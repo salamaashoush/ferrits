@@ -30,7 +30,7 @@ compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 ECMAScript                    779        56          26       11          0       80    952
 Web APIs                      233         8          75      123          0      145    584
 node modules and globals     1505        63         809       49        165      544   3135
-tsllvm: modules              3450       919           0        0          0        0   4369
+tsllvm: modules              3543       919           0        0          0        0   4462
 
 wasm32-wasip1               2262 of 2458 built members compile, 196 refused by name, 0 failed
 wasm32-wasip2               2415 of 2458 built members compile, 43 refused by name, 0 failed
@@ -107,14 +107,20 @@ node:wasi                      3 of 5 built
 node:worker_threads           16 of 37 built
 node:zlib                    233 of 358 built
 
-tsllvm:audio                  33 of 33 built
-tsllvm:audio/raw             100 of 100 built
+tsllvm:audio                  37 of 37 built
+tsllvm:audio/raw             107 of 107 built
 tsllvm:build                   2 of 2 built
-tsllvm:canvas                 15 of 15 built
+tsllvm:canvas                 17 of 17 built
 tsllvm:canvas/raw             85 of 85 built
 tsllvm:dom                   131 of 131 built
 tsllvm:dom/raw              1660 of 2551 built
 tsllvm:geometry                8 of 8 built
+tsllvm:hardware/bluetooth      8 of 8 built
+tsllvm:hardware/hid            6 of 6 built
+tsllvm:hardware/midi           9 of 9 built
+tsllvm:hardware/raw           35 of 35 built
+tsllvm:hardware/serial         4 of 4 built
+tsllvm:hardware/usb           10 of 10 built
 tsllvm:internal/fd             7 of 7 built
 tsllvm:internal/http2_session     2 of 2 built
 tsllvm:internal/http_parser     3 of 3 built
@@ -132,6 +138,8 @@ tsllvm:math/fixed              1 of 1 built
 tsllvm:math/geometry           8 of 8 built
 tsllvm:math/integer            9 of 9 built
 tsllvm:math/linear            13 of 13 built
+tsllvm:media                   1 of 1 built
+tsllvm:media/stream            6 of 6 built
 tsllvm:parallel               16 of 16 built
 tsllvm:pty                     7 of 7 built
 tsllvm:raylib                 32 of 32 built
@@ -155,7 +163,7 @@ tsllvm:webcodecs/raw          34 of 34 built
 tsllvm:webgpu                 42 of 42 built
 tsllvm:webgpu/browser          2 of 2 built
 tsllvm:webgpu/raw             90 of 90 built
-tsllvm:window                  1 of 1 built
+tsllvm:window                  2 of 2 built
 tsllvm:window/gamepad          5 of 5 built
 tsllvm:window/raw             26 of 26 built
 ```

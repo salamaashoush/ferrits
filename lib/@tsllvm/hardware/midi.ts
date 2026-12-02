@@ -223,6 +223,55 @@ export class MIDIInput extends MIDIPort {
   }
 }
 
+export function validateMIDISend(bytes: Uint8Array, sysexAllowed: boolean): void {
+  let i = 0;
+  while (i < bytes.byteLength) {
+    const status = bytes[i]!;
+    if (status < 0x80) {
+      throw new TypeError(`Running status is not allowed in MIDIOutput.send (byte 0x${status.toString(16)} at index ${i}).`);
+    }
+    if (status >= 0xf8) {
+      i += 1;
+      continue;
+    }
+    if (status === 0xf0) {
+      if (!sysexAllowed) {
+        throw new DOMException("System exclusive messages are not permitted.", "InvalidAccessError");
+      }
+      i += 1;
+      let closed = false;
+      while (i < bytes.byteLength) {
+        const b = bytes[i++]!;
+        if (b === 0xf7) {
+          closed = true;
+          break;
+        }
+        if (b >= 0x80 && b < 0xf8) {
+          throw new TypeError(`Unexpected status byte 0x${b.toString(16)} inside SysEx message.`);
+        }
+      }
+      if (!closed) {
+        throw new TypeError("SysEx message is missing terminating 0xF7 byte.");
+      }
+      continue;
+    }
+    if (status === 0xf7) {
+      throw new TypeError("Unexpected SysEx end byte 0xF7 without matching 0xF0.");
+    }
+    const len = midiMessageLength(status);
+    if (i + len > bytes.byteLength) {
+      throw new TypeError(`Incomplete MIDI message for status 0x${status.toString(16)} (expected ${len} bytes).`);
+    }
+    for (let k = 1; k < len; k++) {
+      const d = bytes[i + k]!;
+      if (d >= 0x80) {
+        throw new TypeError(`MIDI data byte 0x${d.toString(16)} out of range [0x00, 0x7F].`);
+      }
+    }
+    i += len;
+  }
+}
+
 export class MIDIOutput extends MIDIPort {
   private readonly _sysex: boolean;
   private _scheduled: ReturnType<typeof setTimeout>[] = [];
@@ -235,13 +284,7 @@ export class MIDIOutput extends MIDIPort {
   send(data: number[] | Uint8Array, timestamp?: number): void {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
     if (bytes.byteLength === 0) return;
-    if (!this._sysex) {
-      for (let i = 0; i < bytes.byteLength; i++) {
-        if (bytes[i] === 0xf0 || bytes[i] === 0xf7) {
-          throw new DOMException("System exclusive messages are not permitted.", "InvalidAccessError");
-        }
-      }
-    }
+    validateMIDISend(bytes, this._sysex);
     const doSend = (): void => {
       if (this._handle === null) {
         const h = raw.midiOpen(this.id, true);

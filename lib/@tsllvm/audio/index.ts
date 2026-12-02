@@ -2091,24 +2091,30 @@ class TrackPullNode extends AudioNode {
   private readonly _size = 256;
   private readonly _channels: number;
   private readonly _output: AudioBuffer;
+  private readonly _nodeId: number;
   private _queue: Float32Array[][] = [];
   private _queueOffset = 0;
   private _track: MediaStreamTrack | null = null;
   private _sink: AudioTrackSink | null = null;
+  private _cleaned = false;
 
   constructor(context: AudioContext, track: MediaStreamTrack | null, channels: number) {
     const ch = Math.max(1, Math.min(32, channels));
     super(context, raw.nodeNew(context._handle, NODE_SCRIPT, 256, 0, ch));
     this._channels = ch;
+    this._nodeId = raw.nodeId(this._handle);
     this._output = new AudioBuffer({ numberOfChannels: ch, length: 256, sampleRate: context.sampleRate });
-    context._scripts.set(raw.nodeId(this._handle), this);
+    context._scripts.set(this._nodeId, this);
+    context.addEventListener("statechange", () => {
+      if (context.state === "closed") this._cleanup();
+    });
     if (track !== null) this._attachTrack(track);
   }
 
   protected _attachTrack(track: MediaStreamTrack): void {
     this._track = track;
     const sink: AudioTrackSink = (planes) => {
-      if (planes.length === 0 || planes[0]!.length === 0) return;
+      if (this._cleaned || planes.length === 0 || planes[0]!.length === 0) return;
       // Keep latency bounded to ~200ms if reader falls behind.
       if (this._queue.length > 64) {
         this._queue.shift();
@@ -2118,6 +2124,24 @@ class TrackPullNode extends AudioNode {
     };
     this._sink = sink;
     track._addAudioSink(sink);
+    track.addEventListener("ended", () => {
+      if (this._track !== null && this._sink !== null) {
+        this._track._removeAudioSink(this._sink);
+        this._sink = null;
+      }
+    });
+  }
+
+  private _cleanup(): void {
+    if (this._cleaned) return;
+    this._cleaned = true;
+    if (this._track !== null && this._sink !== null) {
+      this._track._removeAudioSink(this._sink);
+    }
+    this._track = null;
+    this._sink = null;
+    this._queue = [];
+    this._context._scripts.delete(this._nodeId);
   }
 
   _process(buffer: number): void {
@@ -2189,15 +2213,18 @@ export class MediaStreamAudioDestinationNode extends AudioNode {
   private readonly _track: MediaStreamTrack;
   private readonly _size = 256;
   private readonly _channels: number;
+  private readonly _nodeId: number;
   private readonly _input: AudioBuffer;
   private readonly _output: AudioBuffer;
   private readonly _silentTap: GainNode;
   private _timestampUs = 0;
+  private _cleaned = false;
 
   constructor(context: AudioContext, options: AudioNodeOptions = {}) {
     const ch = options.channelCount !== undefined ? Math.max(1, Math.min(32, uint32(options.channelCount))) : 2;
     super(context, raw.nodeNew(context._handle, NODE_SCRIPT, 256, ch, 1));
     this._channels = ch;
+    this._nodeId = raw.nodeId(this._handle);
     this._input = new AudioBuffer({ numberOfChannels: ch, length: 256, sampleRate: context.sampleRate });
     this._output = new AudioBuffer({ numberOfChannels: 1, length: 256, sampleRate: context.sampleRate });
     this._track = new MediaStreamTrack("audio", "AudioContext Destination", {
@@ -2205,13 +2232,27 @@ export class MediaStreamAudioDestinationNode extends AudioNode {
       channelCount: ch,
     });
     this.stream = new MediaStream([this._track]);
-    context._scripts.set(raw.nodeId(this._handle), this);
+    context._scripts.set(this._nodeId, this);
     // Keep this destination pulled by the audio graph through a silent tap so
     // graphs connected only to MediaStreamAudioDestinationNode still render.
     this._silentTap = new GainNode(context, { gain: 0 });
     this.connect(this._silentTap);
     this._silentTap.connect(context.destination);
     this._applyOptions(options, ch, "explicit", "speakers");
+    const detach = (): void => {
+      if (this._cleaned) return;
+      this._cleaned = true;
+      this._context._scripts.delete(this._nodeId);
+      try { this.disconnect(this._silentTap); } catch {}
+      try { this._silentTap.disconnect(); } catch {}
+    };
+    this._track.addEventListener("ended", detach);
+    context.addEventListener("statechange", () => {
+      if (context.state === "closed") {
+        detach();
+        this._track.stop();
+      }
+    });
   }
 
   _process(buffer: number): void {

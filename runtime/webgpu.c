@@ -1765,6 +1765,25 @@ void ts_gpu_set_bind_group_numbers(TsGpuValue *encoder, double index, TsGpuValue
   if (!numbers || (void *)numbers == tsi_null || numbers->elem_size != (int64_t)sizeof(double)
       || numbers->len < 0)
     tsi_throw_named("TypeError", "Invalid WebGPU dynamic offset list");
+  if (!encoder || encoder == tsi_null || encoder->kind != TS_OBJ_GPU)
+    tsi_throw_named("TypeError", "Expected a WebGPU pass or bundle encoder");
+  // Fast path: the common 1-offset dynamic uniform bind (e.g. Animometer dynamic)
+  if (__builtin_expect(start == 0.0 && length == 1.0 && numbers->len >= 1
+      && encoder->type == TSI_GPU_RENDER_PASS && index >= 0.0 && index < 0x1p32, 1)) {
+    double v0;
+    memcpy(&v0, numbers->data, sizeof v0);
+    if (__builtin_expect(v0 > -1.0 && v0 < 0x1p32, 1)) {
+      uint32_t u0 = (uint32_t)v0;
+      WGPUBindGroup binding = NULL;
+      if (group && group != tsi_null) {
+        tsi_gpu_require(group, TSI_GPU_BIND_GROUP);
+        binding = group->handle.bind_group;
+      }
+      tsi_gpu.RenderPassEncoderSetBindGroup(encoder->handle.render_pass, (uint32_t)index,
+          binding, 1, &u0);
+      return;
+    }
+  }
   uint64_t first = gpu_integer(start);
   uint32_t count = tsi_gpu_flags(length);
   if (first > (uint64_t)numbers->len || count > (uint64_t)numbers->len - first)
@@ -1787,10 +1806,6 @@ void ts_gpu_set_bind_group_numbers(TsGpuValue *encoder, double index, TsGpuValue
   if (group && group != tsi_null) {
     tsi_gpu_require(group, TSI_GPU_BIND_GROUP);
     binding = group->handle.bind_group;
-  }
-  if (!encoder || encoder == tsi_null || encoder->kind != TS_OBJ_GPU) {
-    if (heap) { tsi_stat_release(bytes); free(values); }
-    tsi_throw_named("TypeError", "Expected a WebGPU pass or bundle encoder");
   }
   switch (encoder->type) {
     case TSI_GPU_COMPUTE_PASS:
