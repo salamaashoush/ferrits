@@ -25,6 +25,14 @@ pub(in crate::build) enum Delegate {
     Async(Operand, Ty, BlockId),
 }
 
+/// What receives each key/element in a `for...in` or `for...of` loop: either a
+/// fresh `const`/`let` binding pattern or an existing mutable identifier.
+#[derive(Clone, Copy)]
+enum LoopTarget<'a> {
+    Decl(&'a BindingPattern<'a>),
+    Assign(&'a IdentifierReference<'a>),
+}
+
 impl<'a> Builder<'a> {
     /// One statement, and where it is refused the refusal is written down
     /// and the statement after it is built all the same.
@@ -2038,7 +2046,7 @@ impl<'a> Builder<'a> {
         &mut self,
         held: Operand,
         names: Operand,
-        binding: &'a BindingPattern<'a>,
+        binding: LoopTarget<'a>,
         loop_body: &'a Statement<'a>,
     ) -> R<()> {
         let order_ty = Ty::Array(Arc::new(Ty::Num)).opt();
@@ -2082,7 +2090,14 @@ impl<'a> Builder<'a> {
         self.start(visit);
         let (name, _, _) = self.convert(RValue::Use(key), Ty::Str.opt(), Repr::F64, &Ty::Str, Repr::F64);
         let name = self.into_temp(name, Ty::Str, Repr::F64);
-        self.bind_pattern(binding, name, &Ty::Str, Repr::F64)?;
+        match binding {
+            LoopTarget::Decl(pat) => self.bind_pattern(pat, name, &Ty::Str, Repr::F64)?,
+            LoopTarget::Assign(id) => {
+                let (place, vt, vr) = self.ident_place(id)?;
+                let (conv, _, _) = self.convert(RValue::Use(name), Ty::Str, Repr::F64, &vt, vr);
+                self.emit(StmtKind::Assign(place, conv));
+            }
+        }
         self.push_loop(step, end);
         self.stmt(loop_body)?;
         self.pop_loop();
@@ -3074,37 +3089,43 @@ impl<'a> Builder<'a> {
                 )
             }
         };
-        self.iterate_array(subject, elem, &d.id, &s.body, s.span, s.r#await)
+        self.iterate_array(subject, elem, LoopTarget::Decl(&d.id), &s.body, s.span, s.r#await)
     }
 
     /// `for...in` enumerates property names. A layout's are known at compile
     /// time, so the loop walks a constant array of strings; an array's are its
     /// indices, which JavaScript hands out as strings rather than numbers.
     fn for_in(&mut self, s: &'a ForInStatement<'a>) -> R<()> {
-        let ForStatementLeft::VariableDeclaration(decl) = &s.left else {
-            return err(self.file, s.span, "this for-in binding is not supported yet in the MIR builder");
-        };
-        let Some(d) = decl.declarations.first() else {
-            return err(self.file, s.span, "for-in without a binding");
+        let target = match &s.left {
+            ForStatementLeft::VariableDeclaration(decl) => {
+                let Some(d) = decl.declarations.first() else {
+                    return err(self.file, s.span, "for-in without a binding");
+                };
+                LoopTarget::Decl(&d.id)
+            }
+            ForStatementLeft::AssignmentTargetIdentifier(id) => LoopTarget::Assign(id),
+            _ => {
+                return err(self.file, s.span, "this for-in binding is not supported yet in the MIR builder");
+            }
         };
         let (rv, ot, or_) = self.expr(&s.right)?;
         let subject = self.materialise(rv, ot.clone(), or_);
 
         if let Ty::Array(_) = ot.inner() {
-            return self.for_in_array(subject, &d.id, &s.body, s.span);
+            return self.for_in_array(subject, target, &s.body, s.span);
         }
         // A record's names are the table's keys, read off the table as the
         // loop goes rather than copied out first: a layout knows its
         // properties at compile time and a record does not.
         if matches!(ot.inner(), Ty::Dict(_)) {
             let table = self.into_temp(RValue::Use(subject), ot.clone(), Repr::F64);
-            return self.for_in_walk(table, Operand::Const(Const::Undef), &d.id, &s.body);
+            return self.for_in_walk(table, Operand::Const(Const::Undef), target, &s.body);
         }
         // A layout's names are the ones the value has, in the order it
         // defined them, which is `Object.keys`'s answer.
         if let Ty::Shape(_) | Ty::Iface(_) = ot.inner() {
             let keys = self.own_keys(&subject, &ot, s.span)?;
-            return self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false);
+            return self.iterate_array(keys, Ty::Str, target, &s.body, s.span, false);
         }
         // A union of records and layouts: whichever member the tag says is
         // there, as the table a record is walked in place through or the
@@ -3159,7 +3180,7 @@ impl<'a> Builder<'a> {
             return self.for_in_walk(
                 Operand::Copy(Place::Local(table)),
                 Operand::Copy(Place::Local(names)),
-                &d.id,
+                target,
                 &s.body,
             );
         }
@@ -3171,7 +3192,7 @@ impl<'a> Builder<'a> {
         };
         let rv = array(self, &names);
         let keys = self.into_temp(rv, arr_ty, Repr::F64);
-        self.iterate_array(keys, Ty::Str, &d.id, &s.body, s.span, false)
+        self.iterate_array(keys, Ty::Str, target, &s.body, s.span, false)
     }
 
     /// The property names of a class's instance, in the order JavaScript
@@ -3218,16 +3239,22 @@ impl<'a> Builder<'a> {
     fn for_in_array(
         &mut self,
         subject: Operand,
-        binding: &'a BindingPattern<'a>,
+        binding: LoopTarget<'a>,
         body: &'a Statement<'a>,
         span: Span,
     ) -> R<()> {
-        let BindingPattern::BindingIdentifier(id) = binding else {
-            return err(self.file, span, "this for-in binding is not supported yet in the MIR builder");
+        let decl_local = match binding {
+            LoopTarget::Decl(BindingPattern::BindingIdentifier(id)) => {
+                let Some(sym) = self.sym_of(id) else { return Ok(()) };
+                let item = self.body.new_local(Ty::Str, Repr::F64, Some(id.name.to_string()));
+                self.vars.insert(sym, item);
+                Some(item)
+            }
+            LoopTarget::Assign(_) => None,
+            _ => {
+                return err(self.file, span, "this for-in binding is not supported yet in the MIR builder");
+            }
         };
-        let Some(sym) = self.sym_of(id) else { return Ok(()) };
-        let item = self.body.new_local(Ty::Str, Repr::F64, Some(id.name.to_string()));
-        self.vars.insert(sym, item);
 
         let idx = self.body.new_temp(Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(
@@ -3253,7 +3280,13 @@ impl<'a> Builder<'a> {
         self.start(body_b);
         let text =
             self.to_string_op(Operand::Copy(Place::Local(idx)), &Ty::Num, Repr::Int, span)?;
-        self.emit(StmtKind::Assign(Place::Local(item), RValue::Use(text)));
+        if let Some(item) = decl_local {
+            self.emit(StmtKind::Assign(Place::Local(item), RValue::Use(text)));
+        } else if let LoopTarget::Assign(id) = binding {
+            let (place, vt, vr) = self.ident_place(id)?;
+            let (conv, _, _) = self.convert(RValue::Use(text), Ty::Str, Repr::F64, &vt, vr);
+            self.emit(StmtKind::Assign(place, conv));
+        }
         self.stmt(body)?;
         self.terminate(Term::Goto(step_b));
         self.pop_loop();
@@ -3278,7 +3311,7 @@ impl<'a> Builder<'a> {
         &mut self,
         subject: Operand,
         elem: Ty,
-        binding: &'a BindingPattern<'a>,
+        binding: LoopTarget<'a>,
         loop_body: &'a Statement<'a>,
         span: Span,
         awaited: bool,
@@ -3288,7 +3321,7 @@ impl<'a> Builder<'a> {
         // taken apart inside the body, where the element it destructures has
         // already been read.
         let bound = match binding {
-            BindingPattern::BindingIdentifier(id) => {
+            LoopTarget::Decl(BindingPattern::BindingIdentifier(id)) => {
                 let Some(sym) = self.sym_of(id) else { return Ok(()) };
                 let var_ty = match self.var_ty(sym) {
                     Ty::Void => elem.clone(),
@@ -3365,10 +3398,17 @@ impl<'a> Builder<'a> {
                 let (conv, _, _) = self.convert(load, got, er, var_ty, *var_repr);
                 self.emit(StmtKind::Assign(Place::Local(*item), conv));
             }
-            None => {
-                let v = self.into_temp(load, got.clone(), er);
-                self.bind_pattern(binding, v, &got, er)?;
-            }
+            None => match binding {
+                LoopTarget::Decl(pat) => {
+                    let v = self.into_temp(load, got.clone(), er);
+                    self.bind_pattern(pat, v, &got, er)?;
+                }
+                LoopTarget::Assign(id) => {
+                    let (place, vt, vr) = self.ident_place(id)?;
+                    let (conv, _, _) = self.convert(load, got, er, &vt, vr);
+                    self.emit(StmtKind::Assign(place, conv));
+                }
+            },
         }
         self.stmt(loop_body)?;
         self.terminate(Term::Goto(step_b));

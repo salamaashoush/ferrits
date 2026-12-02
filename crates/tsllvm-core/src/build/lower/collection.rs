@@ -868,10 +868,12 @@ impl<'a> Builder<'a> {
             let missed = self.rt_call("ts_map_missed_str", vec![recv.clone(), key], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(missed));
         }
-        self.emit(StmtKind::Assign(
-            Place::Local(out),
-            RValue::Use(Operand::Const(Const::Undef)),
-        ));
+        let miss_rv = if ty.is_opt() || matches!(ty, Ty::Unknown | Ty::Any | Ty::Undef | Ty::Sum(_)) {
+            self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr).0
+        } else {
+            RValue::Use(zero_of(&ty, repr))
+        };
+        self.emit(StmtKind::Assign(Place::Local(out), miss_rv));
         self.terminate(Term::Goto(join));
         self.start(join);
         RValue::Use(Operand::Copy(Place::Local(out)))

@@ -3375,11 +3375,18 @@ impl<'a> Infer<'a> {
                         format!("`for...in` needs an object or an array, got `{}`", self.a.show(other)),
                     ),
                 }
-                if let ForStatementLeft::VariableDeclaration(d) = &s.left {
-                    let mutable = d.kind != VariableDeclarationKind::Const;
-                    self.bind_pattern(&d.declarations[0].id, Ty::Str, mutable);
-                } else {
-                    self.err(s.span, "`for...in` needs a `const`/`let` binding");
+                match &s.left {
+                    ForStatementLeft::VariableDeclaration(d) => {
+                        let mutable = d.kind != VariableDeclarationKind::Const;
+                        self.bind_pattern(&d.declarations[0].id, Ty::Str, mutable);
+                    }
+                    ForStatementLeft::AssignmentTargetIdentifier(id) => {
+                        let target = self.tc_ident_target(id);
+                        self.check_assign(id.span, &Ty::Str, &target);
+                    }
+                    _ => {
+                        self.err(s.span, "`for...in` needs a `const`/`let` binding");
+                    }
                 }
                 self.tc_stmt(&s.body);
             }
@@ -4303,6 +4310,23 @@ impl<'a> Infer<'a> {
                 }
                 (None, None) => match self.checked_assigned(id) {
                     Some(t) => t,
+                    None if self.graph.unit(self.file).program.source_type.is_javascript() => {
+                        let target_sym = self.binding_sym(id);
+                        let is_for_in = target_sym.is_some_and(|tsym| {
+                            self.sem().nodes().iter().any(|n| {
+                                matches!(
+                                    n.kind(),
+                                    oxc_ast::AstKind::ForInStatement(fi)
+                                        if matches!(
+                                            &fi.left,
+                                            ForStatementLeft::AssignmentTargetIdentifier(aid)
+                                                if self.sym_of(aid) == Some(tsym)
+                                        )
+                                )
+                            })
+                        });
+                        if is_for_in { Ty::Str } else { Ty::Any }
+                    }
                     None => {
                         self.err(d.span, "declaration needs a type or an initializer");
                         Ty::Error

@@ -8813,6 +8813,44 @@ impl<'a> Infer<'a> {
             }
         }
         let target = explicit.as_ref().or(hint);
+        // In JS units, `arr.reduce((acc, x) => { acc[k] = v; return acc; }, {})`
+        // uses `{}` as an untyped dictionary accumulator rather than an empty layout.
+        let js_dict_seed = if target.is_none()
+            && self.graph.unit(self.file).program.source_type.is_javascript()
+            && matches!(init.without_parentheses(), Expression::ObjectExpression(o) if o.properties.is_empty())
+            && c.arguments.first().and_then(|a| a.as_expression()).is_some_and(|cb| {
+                let first_param = match cb.without_parentheses() {
+                    Expression::ArrowFunctionExpression(f) => f.params.items.first(),
+                    Expression::FunctionExpression(f) => f.params.items.first(),
+                    _ => None,
+                };
+                if let Some(p) = first_param
+                    && let BindingPattern::BindingIdentifier(id) = &p.pattern
+                    && let Some(psym) = self.binding_sym(id)
+                {
+                    self.sem().nodes().iter().any(|n| {
+                        matches!(
+                            n.kind(),
+                            oxc_ast::AstKind::AssignmentExpression(a)
+                                if matches!(
+                                    &a.left,
+                                    AssignmentTarget::ComputedMemberExpression(cm)
+                                        if matches!(
+                                            cm.object.without_parentheses(),
+                                            Expression::Identifier(oid) if self.sym_of(oid) == Some(psym)
+                                        )
+                                )
+                        )
+                    })
+                } else {
+                    false
+                }
+            }) {
+            Some(Ty::Dict(Arc::new(Ty::Any)))
+        } else {
+            None
+        };
+        let target = target.or(js_dict_seed.as_ref());
         let seed = self.tc_expr(init, target);
         if let Some(want) = explicit {
             if seed != want && self.compatible(&seed, &want) {

@@ -4436,7 +4436,7 @@ impl<'a> Infer<'a> {
         }
     }
 
-    fn tc_ident_target(&mut self, id: &'a IdentifierReference<'a>) -> Ty {
+    pub(super) fn tc_ident_target(&mut self, id: &'a IdentifierReference<'a>) -> Ty {
         match self.sym_of(id) {
             Some(s) => {
                 if self.a.var_mut.get(&s) == Some(&false) {
@@ -4627,7 +4627,7 @@ impl<'a> Infer<'a> {
                         return t;
                     }
                     if let Ty::Class(c) = obj.inner().clone()
-                        && (matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Unknown) || k.is_num())
+                        && (matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Any | Ty::Unknown) || k.is_num())
                     {
                         let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
                         let idx_val = self.a.classes.get(&c).and_then(|ci| ci.index_value.clone());
@@ -6105,6 +6105,19 @@ impl<'a> Infer<'a> {
             }
             if let Some(name) = named {
                 return self.tc_member_of(obj.inner().clone(), &name, m.span);
+            }
+            // In JS units, indexing a class instance by a dynamic string/any key
+            // (e.g. `this[name]` in `AbstractRenderer._addSystem` or
+            // `renderer[instruction.renderPipeId]`) opens the class for dynamic
+            // property reads via `property_getter`.
+            if let Ty::Class(cname) = obj.inner()
+                && self.graph.unit(self.file).program.source_type.is_javascript()
+                && matches!(k.inner(), Ty::Str | Ty::Any | Ty::Unknown)
+            {
+                if let Some(ci) = self.a.classes.get_mut(cname) {
+                    ci.open = true;
+                }
+                return Ty::Any;
             }
             // An object literal's type read at a `string` or `number`, which `tsc`
             // takes without an index signature and answers with what any field

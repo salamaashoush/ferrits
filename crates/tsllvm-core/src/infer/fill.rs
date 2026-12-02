@@ -293,16 +293,37 @@ impl<'a> Infer<'a> {
         for _ in 0..CARRY_DEPTH {
             let mut added = false;
             for node in self.sem().nodes().iter() {
-                let AstKind::CallExpression(c) = node.kind() else { continue };
-                let Expression::Identifier(callee) = &c.callee else { continue };
-                for (at, arg) in c.arguments.iter().enumerate() {
-                    let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
-                    if !self.sym_of(id).is_some_and(|s| targets.contains(&s)) {
-                        continue;
+                match node.kind() {
+                    AstKind::CallExpression(c) => {
+                        let Expression::Identifier(callee) = &c.callee else { continue };
+                        for (at, arg) in c.arguments.iter().enumerate() {
+                            let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
+                            if !self.sym_of(id).is_some_and(|s| targets.contains(&s)) {
+                                continue;
+                            }
+                            if let Some(p) = self.param_sym(callee.name.as_str(), at) {
+                                added |= targets.insert(p);
+                            }
+                        }
                     }
-                    if let Some(p) = self.param_sym(callee.name.as_str(), at) {
-                        added |= targets.insert(p);
+                    AstKind::VariableDeclarator(d) => {
+                        let BindingPattern::BindingIdentifier(bid) = &d.id else { continue };
+                        let Some(init) = &d.init else { continue };
+                        let Some(bsym) = self.binding_sym(bid) else { continue };
+                        let refers = |e: &Expression<'a>| -> bool {
+                            matches!(e.without_parentheses(), Expression::Identifier(id) if self.sym_of(id).is_some_and(|s| targets.contains(&s)))
+                        };
+                        let carries = match init.without_parentheses() {
+                            e if refers(e) => true,
+                            Expression::ConditionalExpression(ce) => refers(&ce.consequent) || refers(&ce.alternate),
+                            Expression::LogicalExpression(le) => refers(&le.left) || refers(&le.right),
+                            _ => false,
+                        };
+                        if carries {
+                            added |= targets.insert(bsym);
+                        }
                     }
+                    _ => {}
                 }
             }
             if !added {

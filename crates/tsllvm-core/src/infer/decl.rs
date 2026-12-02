@@ -9854,6 +9854,46 @@ impl<'a> Infer<'a> {
         let held = std::mem::replace(&mut self.deferred_sigs, again);
         self.resolve_deferred_sigs();
         self.deferred_sigs = held;
+        // A local JS class created after `infer_params` has already drained
+        // `self.pending` cannot wait for top-level parameter inference: resolve
+        // any unannotated `PENDING` parameters to `any` (matching `tsc --allowJs`).
+        if self.initializers_ready && self.graph.unit(self.file).program.source_type.is_javascript() {
+            let settle_pending = |t: &mut Ty| {
+                if *t == PENDING {
+                    *t = Ty::Any;
+                } else if let Ty::Array(inner) = t
+                    && **inner == PENDING
+                {
+                    *t = Ty::Array(Arc::new(Ty::Any));
+                }
+            };
+            let mut static_keys: Vec<String> = Vec::new();
+            if let Some(ci) = self.a.classes.get_mut(&key) {
+                if let Some(ctor) = &mut ci.ctor {
+                    for p in ctor.iter_mut() { settle_pending(p); }
+                }
+                for m in ci.methods.values_mut().chain(ci.setters.values_mut()) {
+                    for p in m.params.iter_mut() { settle_pending(p); }
+                }
+                static_keys.extend(ci.static_methods.values().cloned());
+                static_keys.extend(ci.static_setters.values().cloned());
+            }
+            for fk in &static_keys {
+                if let Some(sig) = self.a.fns.get_mut(fk) {
+                    for p in sig.params.iter_mut() { settle_pending(p); }
+                }
+            }
+            let prefix = format!("{key}.");
+            self.pending.retain(|p| {
+                let drop = match &p.kind {
+                    PendingKind::Ctor(c) => c == &key,
+                    PendingKind::Method => p.key.starts_with(&prefix),
+                    PendingKind::Fn => false,
+                };
+                if drop { self.unsettled.remove(&p.key); }
+                !drop
+            });
+        }
         let captures = self.class_free_vars(class);
         for sym in &captures {
             if self.written(*sym) || self.initializing.contains(sym) {
@@ -11066,7 +11106,9 @@ impl<'a> Infer<'a> {
                             && let Some(slot) = map.get_mut(tp.name.name.as_str())
                             && let Ty::Shape(si) = slot.inner()
                             && self.a.shapes.get(*si as usize).is_some_and(|sh| {
-                                sh.fields.is_empty() && sh.index_value.is_none() && !sh.iface
+                                sh.fields.iter().all(|f| f.optional)
+                                    && sh.index_value.is_none()
+                                    && !sh.iface
                             })
                         {
                             *slot = Ty::Any;
