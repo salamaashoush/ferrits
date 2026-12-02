@@ -5349,7 +5349,7 @@ impl<'a> Builder<'a> {
         // function half is callable too, and what the slot holds then is the
         // tagged word rather than the closure.
         let callable = |t: &Ty| {
-            matches!(t.inner(), Ty::Fn(_) | Ty::Sum(_))
+            matches!(t.inner(), Ty::Fn(_) | Ty::Sum(_) | Ty::Any | Ty::Unknown)
         };
         // A field every member of a union declares, which has no one offset:
         // the read is the switch `union_field` writes and the call is through
@@ -5391,6 +5391,16 @@ impl<'a> Builder<'a> {
         if !callable(&field_ty) { return Ok(None); }
         let held = self.materialise(value, field_ty.clone(), field_repr);
         let fty = field_ty.inner().clone();
+        if matches!(fty, Ty::Any | Ty::Unknown) {
+            let any_sig = crate::ty::FnTy::any_fn();
+            let any_fn_ty = Ty::Fn(Arc::new(any_sig.clone()));
+            let (frv, ft, fr) = self.checked_narrow(RValue::Use(held), Ty::Unknown, Repr::F64, &any_fn_ty)?;
+            let fn_val = self.materialise(frv, ft, fr);
+            let (args, count) = self.closure_args(c, &any_sig)?;
+            let rv = self.closure_call_n(Callee::Closure(fn_val), args, count, Ty::Unknown, Repr::F64);
+            let (rv, _, _) = self.convert(rv, Ty::Unknown, Repr::F64, ty, repr);
+            return Ok(Some(rv));
+        }
         // One of several functions, called through whichever it holds.
         if !field_ty.is_opt() && matches!(fty, Ty::Sum(_)) && self.fn_sum(&fty).is_some() {
             let (rv, t, r) = self.fn_sum_call(c, held, &fty)?;

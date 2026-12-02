@@ -6622,6 +6622,25 @@ impl<'a> Infer<'a> {
         {
             return self.tc_fn_sum_call(c, &members);
         }
+        // A field holding `any` (e.g. `{ offset: 0, func: null }` in JS) may
+        // hold any closure at runtime; typecheck args as boxed `unknown` and
+        // invoke dynamically through `call_field`.
+        if declared.as_ref().is_some_and(|d| {
+            matches!(d.peel_opt(), Ty::Any)
+                || (self.graph.unit(self.file).program.source_type.is_javascript()
+                    && matches!(d.inner(), Ty::Unknown))
+        }) {
+            for arg in &c.arguments {
+                if let Some(e) = arg.as_expression() {
+                    let at = self.tc_expr(e, None);
+                    let _ = self.compatible(&at, &Ty::Unknown);
+                } else if let Argument::SpreadElement(sp) = arg {
+                    let at = self.tc_expr(&sp.argument, None);
+                    let _ = self.compatible(&at, &Ty::Unknown);
+                }
+            }
+            return Ty::Any;
+        }
         if let Some((ft, declared_opt)) = proved.or_else(|| self.callable_field(&recv, &prop)) {
             if ft.construct && !ft.callable_constructor {
                 self.err(c.span, "a constructor must be invoked with `new`");

@@ -27,7 +27,7 @@ impl<'a> Builder<'a> {
     /// asked for by the id the box carries. `otherwise` is what a value none
     /// of them is answers: `undefined`, or for a whole `unknown`, the read
     /// its other five shapes answer.
-    fn described_member_read(
+    pub(in crate::build) fn described_member_read(
         &mut self, subject: &Operand, of: &Ty, prop: &str, node: NodeId, span: Span, otherwise: DescribedMiss,
     ) -> R<(RValue, Ty, Repr)> {
         let (want, repr) = (&Ty::Unknown, Repr::F64);
@@ -570,6 +570,11 @@ impl<'a> Builder<'a> {
             && let Some(module) = crate::infer::global_module(m.property.name.as_str())
         {
             return Ok(self.module_word(Dep::Builtin(module)));
+        }
+        if matches!(&m.object, Expression::Identifier(g) if g.name == "globalThis" && self.sym_of_ref(g).is_none())
+            && self.node_ty(m.node_id()) == Ty::Undef
+        {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64));
         }
         // A worklet node's or processor's `port`, which the library declares
         // once for every node and the checker typed by the processor's name.

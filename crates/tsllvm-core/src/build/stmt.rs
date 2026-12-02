@@ -670,6 +670,16 @@ impl<'a> Builder<'a> {
                         Some(want) if matches!(src_ty.inner(), Ty::Sum(_) | Ty::Union(_)) => {
                             self.sum_member(src.clone(), src_ty, &name, &want, o.span)?
                         }
+                        _ if matches!(src_ty.inner(), Ty::Any | Ty::Unknown) => {
+                            self.described_member_read(
+                                &src,
+                                &Ty::Unknown,
+                                &name,
+                                prop.node_id(),
+                                o.span,
+                                crate::build::member::DescribedMiss::Runtime,
+                            )?
+                        }
                         _ => self.member_of(src.clone(), src_ty, &name, o.span)?,
                     };
                     let v = self.materialise(rv, fty.clone(), fr);

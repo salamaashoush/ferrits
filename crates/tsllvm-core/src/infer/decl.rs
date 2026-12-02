@@ -3267,8 +3267,8 @@ impl<'a> Infer<'a> {
                         let valid: Vec<_> = sigs
                             .iter()
                             .filter(|s| {
-                                !s.ret.any_part(&mut |t: &Ty| *t == Ty::Error)
-                                    && !s.params.iter().any(|p| p.any_part(&mut |t: &Ty| *t == Ty::Error))
+                                !self.ty_has_error(&s.ret)
+                                    && !s.params.iter().any(|p| self.ty_has_error(p))
                             })
                             .cloned()
                             .collect();
@@ -3312,6 +3312,26 @@ impl<'a> Infer<'a> {
 
     pub(super) fn formdata_ty(&mut self) -> Ty {
         Ty::FormData(self.intern_sum(vec![Ty::Str, Ty::File]))
+    }
+
+    fn ty_has_error(&self, t: &Ty) -> bool {
+        fn walk(a: &Analysis, t: &Ty, depth: usize) -> bool {
+            if depth > 16 { return false; }
+            if *t == Ty::Error { return true; }
+            match t {
+                Ty::Sum(u) => a.sums.get(*u as usize).is_some_and(|s| s.members.iter().any(|m| walk(a, m, depth + 1))),
+                Ty::Opt(inner, _) | Ty::Array(inner) | Ty::Dict(inner) | Ty::Set(inner) | Ty::Promise(inner) => {
+                    walk(a, inner, depth + 1)
+                }
+                Ty::Map(k, v) => walk(a, k, depth + 1) || walk(a, v, depth + 1),
+                Ty::Tuple(ts) => ts.iter().any(|x| walk(a, x, depth + 1)),
+                Ty::Fn(sig) => {
+                    walk(a, &sig.ret, depth + 1) || sig.params.iter().any(|p| walk(a, p, depth + 1))
+                }
+                _ => false,
+            }
+        }
+        walk(&self.a, t, 0)
     }
 
     /// Containers give recursion a finite representation: their element type

@@ -3179,6 +3179,11 @@ impl<'a> Infer<'a> {
                             }
                             w
                         }
+                        None if self.graph.unit(self.file).program.source_type.is_javascript()
+                            && matches!(got, Ty::Null | Ty::Undef) =>
+                        {
+                            Ty::Any
+                        }
                         None => got,
                     };
                     // A name already there is *replaced* rather than added
@@ -4009,7 +4014,7 @@ impl<'a> Infer<'a> {
                 }
                 let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
                 let js_num = |t: &Ty| t.is_num() || (t.inner().is_num() && t.nullish().is_some_and(|n| !n.null));
-                if is_js && b.operator != B::Addition && js_num(&l) && js_num(&r) {
+                if is_js && js_num(&l) && js_num(&r) {
                     return Ty::Num;
                 }
                 if !l.is_num() || !r.is_num() {
@@ -5793,6 +5798,18 @@ impl<'a> Infer<'a> {
                 return t;
             }
         }
+        // In JS units, reading an undeclared property off `globalThis`
+        // (e.g. `globalThis.__PIXI_APP_INIT__` or absent browser globals)
+        // yields `undefined`, matching Node.
+        if let Expression::Identifier(g) = &m.object
+            && g.name == "globalThis"
+            && self.sym_of(g).is_none()
+            && self.graph.unit(self.file).program.source_type.is_javascript()
+            && !crate::api::globalthis::NODE_GLOBALS.contains(&prop.as_str())
+            && crate::api::surface_name(&prop).is_none()
+        {
+            return Ty::Undef;
+        }
         let obj = self.tc_expr(&m.object, None);
         let obj = self.never_object(&m.object, obj);
         let obj = self.read_through(&m.object, obj, m.optional, m.span, "`?.`, `!`, or narrow it");
@@ -5832,6 +5849,15 @@ impl<'a> Infer<'a> {
         {
             self.viewed.borrow_mut().insert(si);
             self.a.cast_reads.insert(m.node_id());
+            return Ty::Any;
+        }
+        // In JS units, reading a property off `unknown` (e.g. a `.d.ts` `unknown`
+        // parameter or erased cast) uses the same tagged `TsUnknown` runtime box
+        // as `any` and dispatches via `described_member_read`.
+        if matches!(obj.inner(), Ty::Unknown)
+            && self.graph.unit(self.file).program.source_type.is_javascript()
+        {
+            self.a.any_reads.insert(m.node_id());
             return Ty::Any;
         }
         // What the member is where the chain reaches it, on the value that
@@ -6840,6 +6866,11 @@ impl<'a> Infer<'a> {
             // what comes back is an `unknown`: `"k" in u` is what lets a
             // program read `u.k`, as `tsc` types it.
             (Ty::Described, _) => Ty::Unknown,
+            // In JS units, destructuring or reading properties off `unknown`
+            // uses the same tagged `TsUnknown` runtime dispatch as `any`.
+            (Ty::Unknown, _) if self.graph.unit(self.file).program.source_type.is_javascript() => {
+                Ty::Any
+            }
             // A receiver an error has already been reported for. Saying so
             // again at every use is how one undefined name produced four
             // errors, three of them about the recovery type.

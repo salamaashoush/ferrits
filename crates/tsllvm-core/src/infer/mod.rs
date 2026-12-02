@@ -1419,7 +1419,7 @@ impl Analysis {
     /// A declared data field, shared by flow analysis and representation inference.
     pub fn declared_field(&self, ty: &Ty, name: &str) -> Option<&Field> {
         match ty.inner() {
-            Ty::Shape(i) => self.shapes.get(*i as usize)?.field(name).map(|(_, f)| f),
+            Ty::Shape(i) | Ty::Iface(i) => self.shapes.get(*i as usize)?.field(name).map(|(_, f)| f),
             Ty::Class(c) => self.classes.get(c)?.field(name).map(|(_, f)| f),
             _ => None,
         }

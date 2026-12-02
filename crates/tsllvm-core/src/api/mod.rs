@@ -2068,6 +2068,29 @@ pub fn global_typeof(name: &str) -> Option<&'static str> {
         ("document", "undefined"),
         ("self", "undefined"),
         ("location", "undefined"),
+        // Browser DOM classes absent in a non-browser runtime (matching Node),
+        // folded so `globalThis.HTMLCanvasElement && x instanceof HTMLCanvasElement`
+        // kills the dead browser branch at compile time.
+        ("HTMLCanvasElement", "undefined"),
+        ("HTMLImageElement", "undefined"),
+        ("HTMLVideoElement", "undefined"),
+        ("SVGImageElement", "undefined"),
+        ("HTMLElement", "undefined"),
+        ("Element", "undefined"),
+        ("Node", "undefined"),
+        ("Image", "undefined"),
+        ("DOMParser", "undefined"),
+        ("WebGLRenderingContext", "undefined"),
+        ("WebGL2RenderingContext", "undefined"),
+        ("FileReader", "undefined"),
+        // Platform globals present in this runtime.
+        ("OffscreenCanvas", "function"),
+        ("ImageBitmap", "function"),
+        ("VideoFrame", "function"),
+        ("AudioData", "function"),
+        ("GPUDevice", "function"),
+        ("GPUAdapter", "function"),
+        ("WebAssembly", "object"),
     ];
     TABLE.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
 }

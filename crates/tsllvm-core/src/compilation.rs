@@ -190,7 +190,9 @@ impl Bindings {
                 if matches!(g.name.as_str(), "globalThis" | "global")
                     && g.reference_id.get().and_then(|id| semantic.scoping().get_reference(id).symbol_id()).is_none() =>
             {
-                crate::infer::global_module(name).map(String::from)
+                crate::infer::global_module(name)
+                    .map(String::from)
+                    .or_else(|| api::global_typeof(name).map(|_| name.to_string()))
             }
             object => Some(format!("{}.{name}", self.path_of(object, semantic)?)),
         }
