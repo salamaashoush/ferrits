@@ -2620,7 +2620,7 @@ impl<'a> Builder<'a> {
             let (rv, _, repr) = self.convert(RValue::Use(v), got, r, &plain, Repr::F64);
             return Ok((rv, want.clone(), repr));
         }
-        if *got.inner() == Ty::Unknown
+        if matches!(got.inner(), Ty::Unknown | Ty::Any)
             && !self.guarded
             && let Some(adapted) = self.unknown_as(&v, want, Repr::F64)
         {
@@ -2629,7 +2629,7 @@ impl<'a> Builder<'a> {
         // A union with a member an `unknown` holds differently, a tuple it
         // holds as an array or a `string[]` it holds as cells, passes a tag
         // test, and a copy of the word would then read one as the other.
-        if *got.inner() == Ty::Unknown
+        if matches!(got.inner(), Ty::Unknown | Ty::Any)
             && !self.guarded
             && matches!(want.inner(), Ty::Sum(_))
             && self.a.tagged_members(want.inner()).is_some_and(|ms| ms.iter().any(crate::ty::read_from_unknown_by_conversion))

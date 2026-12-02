@@ -4928,6 +4928,11 @@ pub struct Infer<'a> {
     /// the parameters are, so this is kept the way a generic function's
     /// declaration is.
     generic_methods: HashMap<(String, String), (FileId, &'a MethodDefinition<'a>)>,
+    /// Generic `.d.ts` method declarations overlaid onto a single erased JS
+    /// runtime implementation, keyed by `Class.method` or `Class.static.method`.
+    /// Call sites instantiate these to narrow the erased `any` result via
+    /// `Analysis::narrow_call`.
+    dts_generic_members: HashMap<String, Vec<GenericMember<'a>>>,
     /// What each class instantiation bound its own type parameters to, under
     /// the name it is registered as. A generic method on a generic class reads
     /// its signature in the declaration's scope, where `T` is the class's and
@@ -5765,6 +5770,7 @@ fn typed<'a>(
         class_instances: HashMap::default(),
         shape_classes: HashMap::default(),
         generic_methods: HashMap::default(),
+        dts_generic_members: HashMap::default(),
         class_args: HashMap::default(),
         method_instances: HashMap::default(),
         pending_methods: Vec::new(),

@@ -371,9 +371,10 @@ impl<'a> Builder<'a> {
                     self.each_class_layout(&receiver, &class, false, |b, held| {
                         let of = Ty::Class(held.to_string());
                         let info = &b.a.classes[held];
+                        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                         let names: Vec<String> = info.fields.iter().map(|f| f.name.clone())
                             .chain(info.getters.keys().cloned())
-                            .filter(|name| !name.starts_with('#') && !name.starts_with("@@"))
+                            .filter(|name| !name.starts_with('#') && !name.starts_with("@@") && seen.insert(name.clone()))
                             .collect();
                         for name in names {
                             let Some(member) = b.a.data_member(&of, &name) else { continue };
@@ -385,6 +386,35 @@ impl<'a> Builder<'a> {
                             b.start(found);
                             let (rv, ty, repr) = b.member_value(receiver.clone(), &of, &name, &member)?;
                             let (rv, ty, repr) = b.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
+                            let result = b.materialise(rv, ty, repr);
+                            b.terminate(Term::Return(Some(result)));
+                            b.start(next);
+                        }
+                        let method_names: Vec<String> = info.methods.keys()
+                            .filter(|mname| {
+                                !mname.starts_with('#')
+                                    && !mname.starts_with("@@")
+                                    && !seen.contains(*mname)
+                                    && !info.abstract_members.iter().any(|s| matches!(s, crate::infer::VSlot::Method(n) if n == *mname))
+                            })
+                            .cloned()
+                            .collect();
+                        for mname in method_names {
+                            let text = Operand::Const(Const::Str(b.intern(&mname)));
+                            let test = b.rt_call("ts_str_eq", vec![key.clone(), text], Ty::Bool, Repr::Int);
+                            let cond = b.into_temp(test, Ty::Bool, Repr::Int);
+                            let (found, next) = (b.fresh(), b.fresh());
+                            b.terminate(Term::If { cond, then: found, else_: next });
+                            b.start(found);
+                            let (rv, ty, repr) = b.class_method_value(
+                                held,
+                                &mname,
+                                receiver.clone(),
+                                &Ty::Unknown,
+                                Repr::F64,
+                                b.span,
+                                crate::build::witness::MethodThis::Object,
+                            )?;
                             let result = b.materialise(rv, ty, repr);
                             b.terminate(Term::Return(Some(result)));
                             b.start(next);

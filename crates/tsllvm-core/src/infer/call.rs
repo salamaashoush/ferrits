@@ -2399,6 +2399,7 @@ impl<'a> Infer<'a> {
                     Some(Ty::Array(t)) => (**t).clone(),
                     _ => match self.filled_with(super::fill::Empty::Array) {
                         Some(Ty::Array(t)) => Arc::unwrap_or_clone(t),
+                        _ if self.graph.unit(self.file).program.source_type.is_javascript() => Ty::Any,
                         _ => {
                             self.err(
                                 n.span,
@@ -3899,6 +3900,15 @@ impl<'a> Infer<'a> {
                 if let Some(t) = self.settled_container(n.node_id(), kind) {
                     return t;
                 }
+                // In JS units, callers cannot write `new Map<K, V>()` or `new Set<T>()`;
+                // fall back to `Map<any, any>` / `Set<any>` (matching `tsc --allowJs`).
+                if self.graph.unit(self.file).program.source_type.is_javascript() {
+                    return if cname == "Set" {
+                        Ty::Set(Arc::new(Ty::Any))
+                    } else {
+                        Ty::Map(Arc::new(Ty::Any), Arc::new(Ty::Any))
+                    };
+                }
                 let which = if cname == "Set" {
                     "`new Set` needs a type argument here"
                 } else {
@@ -3957,7 +3967,11 @@ impl<'a> Infer<'a> {
         if cname == "Array" {
             let elem = match &n.type_arguments {
                 Some(a) => self.resolve(&a.params[0]),
-                None => Ty::Num,
+                None => match hint.map(Ty::inner) {
+                    Some(Ty::Array(el)) => (**el).clone(),
+                    _ if self.graph.unit(self.file).program.source_type.is_javascript() => Ty::Any,
+                    _ => Ty::Num,
+                },
             };
             for arg in &n.arguments {
                 if let Some(e) = arg.as_expression() {
@@ -5301,7 +5315,9 @@ impl<'a> Infer<'a> {
         // returns nothing and what a call to one answers is the state
         // machine, exactly as for a free `function*`.
         let out = self.inferred_call_result(&sg);
-        let picked = self.matching_overload_set(c, prop, &format!("{cls}.static.{prop}"));
+        let static_key = format!("{cls}.static.{prop}");
+        let picked = self.matching_overload_set(c, prop, &static_key);
+        let dts_narrow = self.matching_dts_generic(c, &static_key, &sg, hint);
         let answered = self.tc_call_args_min(c, &sg.params, sg.min_args, out.clone(), &what);
         // The overload the call matched answers, as an instance
         // method's does, and the builder reads the implementation's
@@ -5312,6 +5328,13 @@ impl<'a> Infer<'a> {
                 self.record_narrow_result(c.node_id(), c.span, &out, &narrow);
                 return Some(narrow);
             }
+        }
+        if let Some(narrow) = dts_narrow
+            && narrow != out
+            && !matches!(narrow, Ty::Error | Ty::Any | Ty::Unknown)
+        {
+            self.record_narrow_result(c.node_id(), c.span, &out, &narrow);
+            return Some(narrow);
         }
         Some(answered)
     }
@@ -6767,6 +6790,8 @@ impl<'a> Infer<'a> {
         // the overload instead gave `node:test`'s sync callback the
         // async overload's shape and ran its hooks a tick late.
         let picked = self.matching_overload_set(c, &prop, &overload_key);
+        let dts_key = self.dts_generic_owner(&cname, &prop);
+        let dts_narrow = self.matching_dts_generic(c, &dts_key, &sig, hint);
         let answered = self.tc_sig_call(c, &sig, &what);
         let own = Ty::Class(cname.clone());
         if self.a.methods_returning_this.contains(&sig.ll_name) && answered != own {
@@ -6777,6 +6802,13 @@ impl<'a> Infer<'a> {
             let ret = self.inferred_call_result(&sig);
             let narrow = overload_result(&sig, &picked);
             if narrow != ret {
+                self.record_narrow_result(c.node_id(), c.span, &ret, &narrow);
+                return narrow;
+            }
+        }
+        if let Some(narrow) = dts_narrow {
+            let ret = self.inferred_call_result(&sig);
+            if narrow != ret && !matches!(narrow, Ty::Error | Ty::Any | Ty::Unknown) {
                 self.record_narrow_result(c.node_id(), c.span, &ret, &narrow);
                 return narrow;
             }
@@ -8665,6 +8697,64 @@ impl<'a> Infer<'a> {
             at = self.a.classes.get(&name).and_then(|ci| ci.base.clone());
         }
         format!("{cname}.{prop}")
+    }
+
+    fn dts_generic_owner(&self, cname: &str, prop: &str) -> String {
+        let mut at = Some(cname.to_string());
+        while let Some(name) = at {
+            let key = format!("{name}.{prop}");
+            if self.dts_generic_members.contains_key(&key) {
+                return key;
+            }
+            at = self.a.classes.get(&name).and_then(|ci| ci.base.clone());
+        }
+        format!("{cname}.{prop}")
+    }
+
+    /// Instantiate a generic `.d.ts` declaration overlaid onto a single erased
+    /// JS runtime method (e.g. `PoolGroupClass.get<T>(Class): T`) so the call
+    /// site recovers the instantiated return type `T`.
+    fn matching_dts_generic(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        key: &str,
+        sig: &FnSig,
+        hint: Option<&Ty>,
+    ) -> Option<Ty> {
+        let members = self.dts_generic_members.get(key)?.clone();
+        let flat = self.flat_args(c)?;
+        if flat.iter().any(|f| matches!(f, Flat::Rest(..))) {
+            return None;
+        }
+        let args: Vec<&'a Expression<'a>> = flat
+            .iter()
+            .filter_map(|f| match f {
+                Flat::Expr(e) => Some(*e),
+                _ => None,
+            })
+            .collect();
+        if args.len() != flat.len() {
+            return None;
+        }
+        let entry = Overload {
+            params: sig.params.clone(),
+            min_args: sig.min_args,
+            rest: sig.rest,
+            ret: sig.ret.clone(),
+            predicate: sig.predicate.clone(),
+        };
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let before = self.errors.len();
+        let mut found = None;
+        for member in &members {
+            if let Some(inst) = self.generic_member_fit(c, &args, member, &entry, hint, false) {
+                found = Some(inst.ret);
+                break;
+            }
+        }
+        self.errors.truncate(before);
+        self.quiet = quiet;
+        found
     }
 
     fn matching_overload_set(

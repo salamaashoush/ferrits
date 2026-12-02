@@ -2586,6 +2586,14 @@ impl<'a> Infer<'a> {
                         {
                             Ty::Array(Arc::new(Ty::Unknown))
                         }
+                        // In JS units, an unhinted empty array literal (`this._items = []`)
+                        // has no syntax for a type annotation; default to `any[]` (matching
+                        // `tsc --allowJs`) when flow-based fill inference found no narrower type.
+                        None if a.elements.is_empty()
+                            && self.graph.unit(self.file).program.source_type.is_javascript() =>
+                        {
+                            Ty::Array(Arc::new(Ty::Any))
+                        }
                         // `shims ?? []`, where `tsc` reads the literal as a
                         // `never[]`: a list that holds nothing, which beside
                         // another iterable adds nothing to walk.

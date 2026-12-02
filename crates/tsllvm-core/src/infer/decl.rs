@@ -10621,7 +10621,7 @@ impl<'a> Infer<'a> {
                         };
                         let is_get = m.kind == MethodDefinitionKind::Get;
                         let prefix = if is_get { "get$" } else { "set$" };
-                        let (params, ret) = match self.declared_member(declared, m) {
+                        let (params, ret) = match self.declared_member(declared, &name, m) {
                             Some((p, r, _)) => (p, if is_get { r.unwrap_or(Ty::Void) } else { Ty::Void }),
                             None => {
                                 let p = self.param_types(&f.params);
@@ -10717,7 +10717,7 @@ impl<'a> Infer<'a> {
                             continue;
                         }
                         let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
-                        let ((params, ret, min_args, missing), again) = self.provisionally(|me| match me.declared_member(declared, m) {
+                        let ((params, ret, min_args, missing), again) = self.provisionally(|me| match me.declared_member(declared, &name, m) {
                             Some((p, r, min)) => (p, r.unwrap_or(Ty::Void), min, Vec::new()),
                             None => {
                                 let mut missing = Vec::new();
@@ -10833,7 +10833,7 @@ impl<'a> Infer<'a> {
                         let defer_js = is_js
                             && f.body.is_some()
                             && matches!(m.kind, MethodDefinitionKind::Method | MethodDefinitionKind::Constructor);
-                        let ((params, ret_ann, min_args, missing), again) = self.provisionally(|me| match me.declared_member(declared, m) {
+                        let ((params, ret_ann, min_args, missing), again) = self.provisionally(|me| match me.declared_member(declared, &name, m) {
                             Some((p, r, min)) => (p, r, min, Vec::new()),
                             None => {
                                 let mut missing = Vec::new();
@@ -11093,29 +11093,7 @@ impl<'a> Infer<'a> {
             if let Some((d, dc)) = declared {
                 let save = self.file;
                 self.file = d;
-                let own_class = dc.type_parameters.as_ref().map(|ps| {
-                    let mut map = self.own_type_params(ps);
-                    // A generic `.d.ts` class unified with a single JS runtime class
-                    // erases its type parameters across all instantiations. A type
-                    // parameter with no default whose constraint is an empty marker
-                    // interface (`interface RendererRenderTarget {}`) would collapse
-                    // return values like `getGpuRenderTarget()` to empty `{}` and
-                    // hide every concrete subclass property; bind it to `any`.
-                    for tp in &ps.params {
-                        if tp.default.is_none()
-                            && let Some(slot) = map.get_mut(tp.name.name.as_str())
-                            && let Ty::Shape(si) = slot.inner()
-                            && self.a.shapes.get(*si as usize).is_some_and(|sh| {
-                                sh.fields.iter().all(|f| f.optional)
-                                    && sh.index_value.is_none()
-                                    && !sh.iface
-                            })
-                        {
-                            *slot = Ty::Any;
-                        }
-                    }
-                    map
-                });
+                let own_class = dc.type_parameters.as_ref().map(|ps| self.own_erased_dts_type_params(ps));
                 let pushed_class = own_class.is_some();
                 if let Some(sc) = own_class {
                     self.type_params.push(sc);
@@ -11125,6 +11103,113 @@ impl<'a> Infer<'a> {
                         && class_index_value.is_none()
                     {
                         class_index_value = Some(self.resolve(&ix.type_annotation.type_annotation));
+                        continue;
+                    }
+                    // `abstract` methods/accessors declared in `.d.ts` do not exist
+                    // in the emitted JS class body; register them as abstract virtual
+                    // slots so base class code and subclasses share the vtable.
+                    if let ClassElement::MethodDefinition(dm) = el
+                        && dm.r#type == oxc_ast::ast::MethodDefinitionType::TSAbstractMethodDefinition
+                        && !dm.r#static
+                        && let Some(mname) = self.key_name(&dm.key)
+                    {
+                        let df = &dm.value;
+                        match dm.kind {
+                            MethodDefinitionKind::Method if !methods.contains_key(&mname) => {
+                                let own_m = df.type_parameters.as_ref().map(|ps| self.own_erased_dts_type_params(ps));
+                                let pushed_m = own_m.is_some();
+                                if let Some(sc) = own_m {
+                                    self.type_params.push(sc);
+                                }
+                                let params = self.param_types(&df.params);
+                                let ret = df
+                                    .return_type
+                                    .as_ref()
+                                    .map_or(Ty::Void, |a| unwrap_async(self.resolve(&a.type_annotation), df.r#async));
+                                let predicate = self.predicate_of(df.return_type.as_deref(), &df.params);
+                                if pushed_m {
+                                    self.type_params.pop();
+                                }
+                                let n = params.len();
+                                abstract_members.push(VSlot::Method(mname.clone()));
+                                methods.insert(
+                                    mname.clone(),
+                                    FnSig {
+                                        function_kind: crate::ty::FunctionKind::NonConstructor,
+                                        reads_arguments: false,
+                                        min_args: required_args(&df.params),
+                                        rest: df.params.rest.is_some(),
+                                        is_async: df.r#async,
+                                        is_generator: df.generator,
+                                        yields: Ty::Void,
+                                        sent: Ty::Unknown,
+                                        ll_name: format!("@ts.{name}.{}", symbolic(&mname)),
+                                        params,
+                                        ret,
+                                        param_repr: vec![Repr::Int; n],
+                                        ret_repr: Repr::Int,
+                                        receiver: None,
+                                        properties: None,
+                                        predicate,
+                                    }.with_argument_tail(),
+                                );
+                            }
+                            MethodDefinitionKind::Get if !getters.contains_key(&mname) => {
+                                let ret = df
+                                    .return_type
+                                    .as_ref()
+                                    .map_or(Ty::Any, |a| self.resolve(&a.type_annotation));
+                                abstract_members.push(VSlot::Get(mname.clone()));
+                                getters.insert(
+                                    mname.clone(),
+                                    FnSig {
+                                        function_kind: crate::ty::FunctionKind::NonConstructor,
+                                        reads_arguments: false,
+                                        min_args: 0,
+                                        rest: false,
+                                        is_async: false,
+                                        is_generator: false,
+                                        yields: Ty::Void,
+                                        sent: Ty::Unknown,
+                                        ll_name: format!("@ts.{name}.get${mname}"),
+                                        params: vec![],
+                                        ret,
+                                        param_repr: vec![],
+                                        ret_repr: Repr::F64,
+                                        receiver: None,
+                                        properties: None,
+                                        predicate: None,
+                                    },
+                                );
+                            }
+                            MethodDefinitionKind::Set if !setters.contains_key(&mname) => {
+                                let params = self.param_types(&df.params);
+                                let n = params.len();
+                                abstract_members.push(VSlot::Set(mname.clone()));
+                                setters.insert(
+                                    mname.clone(),
+                                    FnSig {
+                                        function_kind: crate::ty::FunctionKind::NonConstructor,
+                                        reads_arguments: false,
+                                        min_args: n,
+                                        rest: false,
+                                        is_async: false,
+                                        is_generator: false,
+                                        yields: Ty::Void,
+                                        sent: Ty::Unknown,
+                                        ll_name: format!("@ts.{name}.set${mname}"),
+                                        params,
+                                        ret: Ty::Void,
+                                        param_repr: vec![Repr::F64; n],
+                                        ret_repr: Repr::F64,
+                                        receiver: None,
+                                        properties: None,
+                                        predicate: None,
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
                         continue;
                     }
                     let ClassElement::PropertyDefinition(dp) = el else { continue };
@@ -12111,9 +12196,48 @@ impl<'a> Infer<'a> {
     /// What a declared class says one member takes and answers, resolved in
     /// the declaration's own scope, because a type it names is in scope there
     /// and not here.
+    /// Bind type parameters for a `.d.ts` class or method erased onto a single
+    /// JS runtime implementation. Type parameters with no default whose constraint
+    /// is an empty or all-optional marker shape/interface (optionally with an
+    /// `any`/`unknown` index signature, like `PoolItem` or `RendererRenderTarget`)
+    /// widen to `any` so concrete subclass properties and constructors remain usable.
+    fn own_erased_dts_type_params(&mut self, ps: &'a TSTypeParameterDeclaration<'a>) -> HashMap<String, Ty> {
+        let mut map = self.own_type_params(ps);
+        let is_open_marker = |t: &Ty| -> bool {
+            let (si, ok_idx) = match t.inner() {
+                Ty::Shape(si) | Ty::Iface(si) => (*si, true),
+                Ty::Indexed { object, value } => match object.inner() {
+                    Ty::Shape(si) | Ty::Iface(si) => {
+                        (*si, matches!(value.inner(), Ty::Any | Ty::Unknown))
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            ok_idx
+                && self.a.shapes.get(si as usize).is_some_and(|sh| {
+                    sh.fields.iter().all(|f| f.optional)
+                        && sh
+                            .index_value
+                            .as_ref()
+                            .is_none_or(|v| matches!(v.inner(), Ty::Any | Ty::Unknown))
+                })
+        };
+        for tp in &ps.params {
+            if tp.default.is_none()
+                && let Some(slot) = map.get_mut(tp.name.name.as_str())
+                && is_open_marker(slot)
+            {
+                *slot = Ty::Any;
+            }
+        }
+        map
+    }
+
     fn declared_member(
         &mut self,
         declared: Option<(FileId, &'a Class<'a>)>,
+        class_key: &str,
         m: &'a MethodDefinition<'a>,
     ) -> Option<(Vec<Ty>, Option<Ty>, usize)> {
         let (d, c) = declared?;
@@ -12140,11 +12264,37 @@ impl<'a> Infer<'a> {
         let save = self.file;
         self.file = d;
         // If the `.d.ts` class itself is generic, bind its type parameters to
-        // their defaults/constraints while reading member signatures.
-        let own_class = c.type_parameters.as_ref().map(|ps| self.own_type_params(ps));
+        // their defaults/constraints (widening open marker constraints to `any`)
+        // while reading member signatures.
+        let own_class = c.type_parameters.as_ref().map(|ps| self.own_erased_dts_type_params(ps));
         let pushed_class = own_class.is_some();
         if let Some(sc) = own_class {
             self.type_params.push(sc);
+        }
+        // Record generic `.d.ts` method declarations beside the erased JS
+        // implementation so call sites can instantiate them and narrow the
+        // return type (e.g. `BigPool.get(BatchableGraphics)` -> `BatchableGraphics`).
+        if !ctor && m.kind == MethodDefinitionKind::Method {
+            let member_key = if m.r#static {
+                format!("{class_key}.static.{what}")
+            } else {
+                format!("{class_key}.{what}")
+            };
+            let mut gen_members = Vec::new();
+            for dm in &decls {
+                if dm.value.type_parameters.is_some()
+                    && let Some(gm) = self.generic_member(
+                        dm.value.type_parameters.as_deref(),
+                        &dm.value.params,
+                        dm.value.return_type.as_deref().map(|a| &a.type_annotation),
+                    )
+                {
+                    gen_members.push(gm);
+                }
+            }
+            if !gen_members.is_empty() {
+                self.dts_generic_members.insert(member_key, gen_members);
+            }
         }
         let result = self.match_declared_overloads(
             m.span,
@@ -12180,7 +12330,7 @@ impl<'a> Infer<'a> {
         // Resolve each overload's parameters and return type.
         let mut resolved: Vec<(Vec<Ty>, bool, Option<Ty>)> = Vec::with_capacity(decls.len());
         for decl in decls {
-            let own = decl.type_parameters.as_ref().map(|ps| self.own_type_params(ps));
+            let own = decl.type_parameters.as_ref().map(|ps| self.own_erased_dts_type_params(ps));
             let pushed = own.is_some();
             if let Some(sc) = own {
                 self.type_params.push(sc);

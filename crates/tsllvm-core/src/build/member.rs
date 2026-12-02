@@ -151,7 +151,11 @@ impl<'a> Builder<'a> {
             Ty::Shape(_) => self.a.member_has_field(t, prop),
             Ty::Class(c) => {
                 self.a.member_has_field(t, prop)
-                    || self.a.classes.get(c).is_some_and(|ci| ci.getters.contains_key(prop))
+                    || self.a.classes.get(c).is_some_and(|ci| {
+                        ci.getters.contains_key(prop)
+                            || (ci.methods.contains_key(prop)
+                                && !ci.abstract_members.iter().any(|s| matches!(s, crate::infer::VSlot::Method(n) if n == prop)))
+                    })
             }
             Ty::TypedArray(_) => {
                 matches!(prop, "length" | "byteLength" | "byteOffset" | "buffer")
