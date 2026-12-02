@@ -85,6 +85,11 @@ pub(super) fn is_round_invariant(t: &Ty) -> bool {
         Ty::Gen(e, r, n) => is_round_invariant(e) && is_round_invariant(r) && is_round_invariant(n),
         Ty::Map(k, v) => is_round_invariant(k) && is_round_invariant(v),
         Ty::Tuple(items) => items.as_slice().iter().all(is_round_invariant),
+        Ty::OpenTuple(o) => {
+            is_round_invariant(&o.array)
+                && o.head.as_slice().iter().all(is_round_invariant)
+                && is_round_invariant(&o.rest)
+        }
         Ty::Fn(f) => {
             f.params.iter().all(is_round_invariant)
                 && is_round_invariant(&f.ret)
@@ -1553,7 +1558,7 @@ impl<'a> Infer<'a> {
                     continue;
                 }
                 let laid: Vec<usize> = if array {
-                    (0..objects.len()).filter(|i| matches!(objects[*i].inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..))).collect()
+                    (0..objects.len()).filter(|i| matches!(objects[*i].inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_))).collect()
                 } else if record && objects.iter().any(|m| matches!(m.inner(), Ty::Dict(_))) {
                     (0..objects.len()).filter(|i| matches!(objects[*i].inner(), Ty::Dict(_))).collect()
                 } else {

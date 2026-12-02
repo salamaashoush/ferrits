@@ -1,4 +1,16 @@
 use std::sync::Arc;
+/// A variadic heterogeneous tuple `[T0, T1, ...U[]]`.
+///
+/// Stored at run time as `array` (`Ty::Array(union(T0, T1, U))`) while
+/// preserving per-position head types and the trailing rest element type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OpenTupleTy {
+    pub array: Ty,
+    pub head: TupleTy,
+    pub rest: Ty,
+    pub min_len: usize,
+}
+
 /// Tuple positions retain optionality separately from their value types.
 /// `[number | undefined]` requires one element; `[number?]` also admits none.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Default)]
@@ -214,6 +226,9 @@ pub enum Ty {
     /// array, shared with ordinary array operations and runtime storage.
     /// The minimum constrains assignments without changing object identity.
     ArrayMin(Arc<Ty>, usize),
+    /// A variadic heterogeneous tuple `[T0, T1, ...U[]]`, represented at run
+    /// time as `array` (`Ty::Array(union(T0, T1, U))`).
+    OpenTuple(Arc<OpenTupleTy>),
     Indexed { object: Arc<Ty>, value: Arc<Ty> },
     /// A string literal type: `"fulfilled"`. Held exactly as a `string` is, so
     /// it costs nothing at run time; what it buys is that the set of values is
@@ -1509,6 +1524,9 @@ impl Ty {
             | Ty::TransformStream(a, b) | Ty::Indexed { object: a, value: b } => a.any_part(f) || b.any_part(f),
             Ty::Gen(a, b, c) => a.any_part(f) || b.any_part(f) || c.any_part(f),
             Ty::Tuple(ts) => ts.iter().any(|t| t.any_part(f)),
+            Ty::OpenTuple(o) => {
+                o.array.any_part(f) || o.head.iter().any(|t| t.any_part(f)) || o.rest.any_part(f)
+            }
             Ty::Fn(sig) => sig.params.iter().any(|t| t.any_part(f)) || sig.ret.any_part(f),
             _ => false,
         }
@@ -1616,6 +1634,7 @@ impl Ty {
                 | Ty::Any
                 | Ty::Array(_)
                 | Ty::ArrayMin(..)
+                | Ty::OpenTuple(_)
                 | Ty::TypedArray(_)
                 | Ty::Class(_)
                 | Ty::Addon(_)
@@ -1796,6 +1815,7 @@ impl Ty {
             Ty::Any => &Ty::Unknown,
             Ty::Opt(t, _) => t.inner(),
             Ty::ArrayMin(t, _) => t.inner(),
+            Ty::OpenTuple(o) => o.array.inner(),
             Ty::Indexed { object, .. } => object.inner(),
             other => other,
         }
@@ -1806,6 +1826,7 @@ impl Ty {
     pub fn minimum_len(&self) -> usize {
         match self {
             Ty::ArrayMin(_, minimum) => *minimum,
+            Ty::OpenTuple(o) => o.min_len,
             Ty::Tuple(items) => items.required_count(),
             _ => 0,
         }
@@ -1918,6 +1939,9 @@ impl Ty {
             | Ty::RowIter(t)
             | Ty::Group(t) => t.refused(),
             Ty::Map(k, v) | Ty::TransformStream(k, v) => k.refused() || v.refused(),
+            Ty::OpenTuple(o) => {
+                o.array.refused() || o.head.iter().any(Ty::refused) || o.rest.refused()
+            }
             Ty::Gen(y, r, n) => y.refused() || r.refused() || n.refused(),
             Ty::Tuple(ts) => ts.iter().any(Ty::refused),
             Ty::Fn(f) => f.ret.refused() || f.params.iter().any(Ty::refused),
@@ -2073,9 +2097,24 @@ impl Ty {
             }
 
             // Erasing a minimum length preserves the array and its aliases.
-            (Ty::ArrayMin(a, _), w) if !matches!(w, Ty::ArrayMin(..)) => a.assignable_to(w),
+            (Ty::ArrayMin(a, _), w) if !matches!(w, Ty::ArrayMin(..) | Ty::OpenTuple(_)) => a.assignable_to(w),
             // A source must guarantee every required position in the target.
             (Ty::ArrayMin(a, am), Ty::ArrayMin(b, bm)) => am >= bm && a.assignable_to(b),
+            (Ty::OpenTuple(a), w) if !matches!(w, Ty::OpenTuple(_) | Ty::ArrayMin(..)) => a.array.assignable_to(w),
+            (Ty::OpenTuple(a), Ty::ArrayMin(b, bm)) => a.min_len >= *bm && a.array.assignable_to(b),
+            (Ty::OpenTuple(a), Ty::OpenTuple(b)) => {
+                a.min_len >= b.min_len
+                    && a.rest.assignable_to(&b.rest)
+                    && (0..a.head.len().max(b.head.len())).all(|i| {
+                        let lhs = a.head.get(i).unwrap_or(&a.rest);
+                        let rhs = b.head.get(i).unwrap_or(&b.rest);
+                        lhs.assignable_to(rhs)
+                    })
+            }
+            (Ty::Tuple(items), Ty::OpenTuple(o)) => {
+                items.required_count() >= o.min_len
+                    && items.iter().enumerate().all(|(i, t)| t.assignable_to(o.head.get(i).unwrap_or(&o.rest)))
+            }
             (Ty::Tuple(items), Ty::ArrayMin(b, minimum)) => {
                 items.required_count() >= *minimum
                     && match b.inner() {
@@ -2190,7 +2229,16 @@ impl std::fmt::Display for Ty {
                 f.write_str("[")?;
                 for _ in 0..*minimum { write!(f, "{element}, ")?; }
                 write!(f, "...{element}[]]")
-            },
+            }
+            Ty::OpenTuple(o) => {
+                f.write_str("[")?;
+                for (i, t) in o.head.iter().enumerate() {
+                    if i > 0 { f.write_str(", ")?; }
+                    write!(f, "{t}")?;
+                }
+                if !o.head.is_empty() { f.write_str(", ")?; }
+                write!(f, "...{}[]]", o.rest)
+            }
             Ty::TypedArray(p) => f.write_str(p.name()),
             Ty::Class(n) => f.write_str(n),
             Ty::Shape(i) => write!(f, "object#{i}"),

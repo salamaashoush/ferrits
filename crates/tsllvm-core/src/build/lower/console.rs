@@ -574,7 +574,7 @@ impl<'a> Builder<'a> {
         if *ty == Ty::Any { return self.ins_one(o, &Ty::Unknown, repr); }
         let composite = matches!(
             ty,
-            Ty::Array(_) | Ty::ArrayMin(..) | Ty::Tuple(_) | Ty::Map(..) | Ty::Set(_) | Ty::Dict(_)
+            Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) | Ty::Tuple(_) | Ty::Map(..) | Ty::Set(_) | Ty::Dict(_)
                 | Ty::Union(_) | Ty::Sum(_) | Ty::Indexed { .. } | Ty::Iface(_)
         );
         if composite && repr == Repr::F64 {

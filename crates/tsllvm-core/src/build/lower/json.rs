@@ -166,9 +166,13 @@ impl<'a> Builder<'a> {
         repr: Repr,
         span: Span,
     ) -> R<()> {
-        // `[A, ...A[]]` is written as the array it wraps.
+        // `[A, ...A[]]` and `[A, ...B[]]` are written as the array they wrap.
         if let Ty::ArrayMin(array, _) = ty {
             return self.json_write(w, v, &Arc::clone(array), repr, span);
+        }
+        if let Ty::OpenTuple(o) = ty {
+            let array = o.array.clone();
+            return self.json_write(w, v, &array, repr, span);
         }
         // Nullish is one answer whichever of the two it is: JSON writes `null`
         // for both in a value position, and the difference only matters for a

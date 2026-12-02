@@ -2983,6 +2983,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Described
         // Its inner type is the array it is, and an array is counted.
         | Ty::ArrayMin(..)
+        | Ty::OpenTuple(_)
         | Ty::Array(_)
         | Ty::TypedArray(_)
         // Counted before the runtime can count them, which is the staging

@@ -1119,6 +1119,21 @@ impl<'a> Infer<'a> {
                 // `T`, which is a view: the members it has are read off it and
                 // the ones it lacks are absent, the way a probe for a member a
                 // value may not have expects.
+                // An object literal cast through `unknown`/`any` into a shape
+                // whose fields it already populates — with `null`/`undefined`
+                // placeholders for pointer-typed fields (e.g. linked-list node
+                // constructors `{ prev: null, next: null } as unknown as Node`)
+                // — is allocated directly with the target shape layout rather
+                // than wrapping a mismatched temporary shape in a witness.
+                if let Ty::Shape(shape) = want.inner()
+                    && !want.is_opt()
+                    && let Some(source) = super::cast_to_any(&a.expression)
+                    && let Expression::ObjectExpression(o) = source.without_parentheses()
+                    && self.try_init_shape_through_unknown(o, *shape, &want)
+                {
+                    self.a.cast_stores.insert(a.node_id());
+                    return want;
+                }
                 if let Ty::Shape(shape) | Ty::Iface(shape) = want.inner()
                     && let Some(source) = super::cast_to_any(&a.expression)
                     && matches!(self.tc_expr(source, None).inner(), Ty::Fn(_) | Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_))
@@ -2361,6 +2376,46 @@ impl<'a> Infer<'a> {
                     }
                     return Ty::Tuple(want);
                 }
+                if let Some(Ty::OpenTuple(want)) = hint.map(Ty::peel_opt).cloned() {
+                    let elem_joined = match want.array.inner() {
+                        Ty::Array(e) => (**e).clone(),
+                        _ => Ty::Unknown,
+                    };
+                    let mut count = 0usize;
+                    let mut saw_spread = false;
+                    for (i, el) in a.elements.iter().enumerate() {
+                        if let ArrayExpressionElement::SpreadElement(sp) = el {
+                            saw_spread = true;
+                            let t = self.tc_expr(&sp.argument, None);
+                            count += t.minimum_len();
+                            let e = self.spread_elem(&t, sp.span);
+                            let expected = if i < want.head.len() { &elem_joined } else { &want.rest };
+                            self.check_assign(sp.span, &e, expected);
+                            let _ = self.compatible(&e, &elem_joined);
+                            continue;
+                        }
+                        let Some(x) = el.as_expression() else {
+                            self.err(a.span, "array holes are not supported");
+                            continue;
+                        };
+                        count += 1;
+                        let expected = if !saw_spread && i < want.head.len() {
+                            &want.head[i]
+                        } else {
+                            &want.rest
+                        };
+                        let got = self.tc_expr(x, Some(expected));
+                        self.check_assign(x.span(), &got, expected);
+                        let _ = self.compatible(&got, &elem_joined);
+                    }
+                    if count < want.min_len {
+                        self.err(
+                            a.span,
+                            format!("expected at least {} tuple element(s), got {count}", want.min_len),
+                        );
+                    }
+                    return Ty::OpenTuple(want);
+                }
                 // Through an option too: `let g: T[] | undefined` assigned
                 // `[]` wants `T`, and reading the hint without unwrapping left
                 // the literal with nothing to say and a second error naming
@@ -3305,6 +3360,41 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Check whether an object literal `o` cast through `unknown`/`any` to
+    /// `Ty::Shape(shape)` already populates `shape`'s fields (allowing `null`
+    /// or `undefined` placeholders for pointer-typed fields). When true, sets
+    /// `o`'s type directly to `want` so MIR builds `shape` directly without
+    /// routing through a witness wrapper.
+    fn try_init_shape_through_unknown(&mut self, o: &'a ObjectExpression<'a>, shape: u32, want: &Ty) -> bool {
+        let Some(sh) = self.a.shapes.get(shape as usize).cloned() else { return false };
+        if sh.iface {
+            return false;
+        }
+        let mut seen = HashSet::default();
+        for prop in &o.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else { return false };
+            if p.computed || p.kind != PropertyKind::Init {
+                return false;
+            }
+            let Some(name) = prop_name(&p.key) else { return false };
+            let Some((_, field)) = sh.field(&name) else { return false };
+            let Some(vt) = self.ty_at_opt(p.value.node_id()) else { return false };
+            if !self.compatible(&vt, &field.ty)
+                && !(matches!(vt, Ty::Null | Ty::Undef) && field.ty.is_ptr())
+            {
+                return false;
+            }
+            seen.insert(name);
+        }
+        for field in &sh.fields {
+            if !field.optional && !seen.contains(&field.name) {
+                return false;
+            }
+        }
+        self.set_ty(o.node_id(), want.clone());
+        true
+    }
+
     /// A literal that opens by spreading a union of layouts: for each member,
     /// the layout that member's properties make under what the literal
     /// writes after them, and the union of those as its type. Recorded under
@@ -3671,7 +3761,7 @@ impl<'a> Infer<'a> {
             // which the builder asks of a string's header: a primitive is not
             // an instance of anything.
             if let Expression::Identifier(id) = b.right.without_parentheses()
-                && id.name == "String"
+                && matches!(id.name.as_str(), "String" | "Number" | "Boolean")
                 && self.sym_of(id).is_none()
             {
                 return Ty::Bool;
@@ -3867,6 +3957,11 @@ impl<'a> Infer<'a> {
                     self.compatible(&r, &Ty::Unknown);
                     return Ty::Num;
                 }
+                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                let js_num = |t: &Ty| t.is_num() || (t.inner().is_num() && t.nullish().is_some_and(|n| !n.null));
+                if is_js && b.operator != B::Addition && js_num(&l) && js_num(&r) {
+                    return Ty::Num;
+                }
                 if !l.is_num() || !r.is_num() {
                     self.err(
                         b.span,
@@ -3904,6 +3999,11 @@ impl<'a> Infer<'a> {
                     self.compatible(&r, &Ty::Unknown);
                     return Ty::Num;
                 }
+                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                let js_num = |t: &Ty| t.is_num() || (t.inner().is_num() && t.nullish().is_some_and(|n| !n.null));
+                if is_js && js_num(&l) && js_num(&r) {
+                    return Ty::Num;
+                }
                 if !l.is_num() || !r.is_num() {
                     self.err(b.span, format!("bitwise operators need numbers, found `{l}` and `{r}`"));
                     return Ty::Error;
@@ -3917,8 +4017,10 @@ impl<'a> Infer<'a> {
                 // number that compares like any other. A `bigint`, a `number`,
                 // and a `number | bigint` union also order directly against
                 // each other without rounding either operand.
+                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
                 let numeric_orderable = |t: &Ty| -> bool {
                     t.is_num()
+                        || (is_js && t.inner().is_num() && t.nullish().is_some_and(|n| !n.null))
                         || *t == Ty::BigInt
                         || matches!(t, Ty::Sum(i) if {
                             let ms = &self.a.sums[*i as usize].members;
@@ -4557,6 +4659,20 @@ impl<'a> Infer<'a> {
                 // present: the store throws node's `TypeError` where it is not.
                 let obj = match obj {
                     Ty::ArrayMin(arr, _) => (*arr).clone(),
+                    Ty::OpenTuple(o) => {
+                        return match m.expression.without_parentheses() {
+                            Expression::NumericLiteral(n)
+                                if n.value >= 0.0 && n.value.fract() == 0.0 =>
+                            {
+                                let idx = n.value as usize;
+                                o.head.get(idx).cloned().unwrap_or_else(|| o.rest.clone())
+                            }
+                            _ => match o.array.inner() {
+                                Ty::Array(e) => (**e).clone(),
+                                _ => Ty::Unknown,
+                            },
+                        };
+                    }
                     other => match other.inner() {
                         tuple @ Ty::Tuple(_) => tuple.clone(),
                         _ => other,
@@ -6106,7 +6222,7 @@ impl<'a> Infer<'a> {
             self.read_absent.insert(node);
         }
         match obj.inner() {
-            Ty::Tuple(_) | Ty::MatchResult | Ty::TemplateStrings | Ty::Arguments | Ty::Array(_) | Ty::TypedArray(_) => {
+            Ty::Tuple(_) | Ty::OpenTuple(_) | Ty::MatchResult | Ty::TemplateStrings | Ty::Arguments | Ty::Array(_) | Ty::TypedArray(_) => {
                 match self.element_type(&obj, at, proven) {
                     Ok(t) => t,
                     Err(msg) => {

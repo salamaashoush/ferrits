@@ -971,6 +971,10 @@ impl<'a> Builder<'a> {
                     Ty::Array(e) => Some((**e).clone()),
                     _ => None,
                 },
+                Ty::OpenTuple(o) => match o.array.inner() {
+                    Ty::Array(e) => Some((**e).clone()),
+                    _ => None,
+                },
                 Ty::Unknown => Some(Ty::Unknown),
                 _ => None,
             }
@@ -1536,7 +1540,7 @@ impl<'a> Builder<'a> {
                 "a `{w}` cannot be read out of `{g}`: this compiler has no member \
                  of it to take the value from"
             ));
-            return (rv, ty, repr);
+            return (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr);
         }
         // A value with the methods a structural type names becomes a witness:
         // the value itself and the table of those methods bound to it. The
@@ -4180,6 +4184,14 @@ impl<'a> Builder<'a> {
             {
                 return self.string_instance_test(&b.left);
             }
+            if let Expression::Identifier(id) = b.right.without_parentheses()
+                && matches!(id.name.as_str(), "Number" | "Boolean")
+                && self.sym_of_ref(id).is_none()
+            {
+                let (lrv, lt, lr) = self.expr(&b.left)?;
+                let _ = self.materialise(lrv, lt, lr);
+                return Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int));
+            }
             if let Some(named) = self.builtin_value(&b.right) {
                 return self.instance_tag_test(&b.left, &named);
             }
@@ -4730,18 +4742,25 @@ impl<'a> Builder<'a> {
             return Ok(self.integer_float_cmp(integer, limit, op));
         }
 
-        let (l, lt, lr) = if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) && !lt.is_num() {
+        let (l, lt, lr) = if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+            && !lt.is_num()
+            && !(lt.is_opt() && lt.inner().is_num())
+        {
             let (rv, t, r) = self.to_number_op(l, &lt, lr, want_repr, b.left.span())?;
             (self.materialise(rv, t.clone(), r), t, r)
         } else {
             (l, lt, lr)
         };
-        let (r, rt, rr) = if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) && !rt.is_num() {
+        let (r, rt, rr) = if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+            && !rt.is_num()
+            && !(rt.is_opt() && rt.inner().is_num())
+        {
             let (rv, t, r) = self.to_number_op(r, &rt, rr, want_repr, b.right.span())?;
             (self.materialise(rv, t.clone(), r), t, r)
         } else {
             (r, rt, rr)
         };
+        let want_repr = if lt.is_opt() || rt.is_opt() { Repr::F64 } else { want_repr };
         let l = self.coerce(l, lt, lr, want_repr);
         let r = self.coerce(r, rt, rr, want_repr);
         Ok((RValue::Binary(op, l, r), ty, repr))
@@ -5968,11 +5987,7 @@ impl<'a> Builder<'a> {
             let falsy = match &lt {
                 Ty::Opt(held, n)
                     if l.operator == LogicalOperator::And
-                        && (matches!(
-                            held.inner(),
-                            Ty::Array(_) | Ty::Tuple(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Union(_)
-                                | Ty::Dict(_) | Ty::Map(..) | Ty::Set(_) | Ty::Fn(_)
-                        ) || (crate::ty::builtin(held).is_some() && !matches!(**held, Ty::BigInt))) =>
+                        && is_always_truthy(self.a, held.inner()) =>
                 {
                     Some(if n.null { Ty::Null.opt_with(*n) } else { Ty::Undef })
                 }
@@ -7218,7 +7233,7 @@ fn update_target<'x, 'a>(t: &'x SimpleAssignmentTarget<'a>) -> Upd<'x, 'a> {
 fn plain_answer(ty: &Ty) -> bool {
     matches!(
         ty.inner(),
-        Ty::Array(_) | Ty::Tuple(_) | Ty::Dict(_) | Ty::Shape(_) | Ty::Class(_) | Ty::Map(..) | Ty::Set(_) | Ty::Date
+        Ty::Array(_) | Ty::Tuple(_) | Ty::OpenTuple(_) | Ty::Dict(_) | Ty::Shape(_) | Ty::Class(_) | Ty::Map(..) | Ty::Set(_) | Ty::Date
     )
 }
 
@@ -7237,5 +7252,31 @@ fn literal_can_be(ty: &Ty, truthy: bool) -> bool {
         Ty::NumSet(values) => values.iter().any(|v| (*v != 0) == truthy),
         Ty::Null | Ty::Undef | Ty::Void => !truthy,
         _ => true,
+    }
+}
+
+/// Whether every value of a non-optional type is truthy in JavaScript (all
+/// objects, arrays, functions, typed arrays, and sums whose members are all
+/// always-truthy).
+fn is_always_truthy(a: &crate::infer::Analysis, ty: &Ty) -> bool {
+    match ty {
+        Ty::Array(_)
+        | Ty::TypedArray(_)
+        | Ty::Tuple(_)
+        | Ty::OpenTuple(_)
+        | Ty::Shape(_)
+        | Ty::Iface(_)
+        | Ty::Class(_)
+        | Ty::Addon(_)
+        | Ty::Union(_)
+        | Ty::Dict(_)
+        | Ty::Map(..)
+        | Ty::Set(_)
+        | Ty::Promise(_)
+        | Ty::Iter(_)
+        | Ty::AsyncGen(_)
+        | Ty::Fn(_) => true,
+        Ty::Sum(id) => a.sums.get(*id as usize).is_some_and(|s| s.members.iter().all(|m| is_always_truthy(a, m))),
+        _ => crate::ty::builtin(ty).is_some() && !matches!(ty, Ty::BigInt),
     }
 }

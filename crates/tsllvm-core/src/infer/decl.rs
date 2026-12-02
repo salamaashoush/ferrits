@@ -4854,6 +4854,11 @@ impl<'a> Infer<'a> {
             Ty::Tuple(t) => t
                 .iter()
                 .any(|p| self.ty_mentions_active_shape(p, depth + 1)),
+            Ty::OpenTuple(o) => {
+                self.ty_mentions_active_shape(&o.array, depth + 1)
+                    || o.head.iter().any(|p| self.ty_mentions_active_shape(p, depth + 1))
+                    || self.ty_mentions_active_shape(&o.rest, depth + 1)
+            }
             Ty::Fn(f) => {
                 f.params.iter().any(|p| self.ty_mentions_active_shape(p, depth + 1))
                     || self.ty_mentions_active_shape(&f.ret, depth + 1)
@@ -5105,23 +5110,36 @@ impl<'a> Infer<'a> {
     /// that array where every fixed position holds its element: the same
     /// array at run time, with a minimum length an `A[]` does not have.
     pub(super) fn close_tuple(
-        &self,
+        &mut self,
         elems: crate::ty::TupleTy,
         open: Option<(Ty, usize)>,
     ) -> Result<Ty, (String, crate::ty::TupleTy)> {
         let Some((elem, rest_minimum)) = open else { return Ok(Ty::Tuple(elems)) };
         let array = Ty::Array(Arc::new(elem.clone()));
+        let minimum = elems.required_count() + rest_minimum;
         if elems.iter().all(|e| *e == elem) {
-            let minimum = elems.required_count() + rest_minimum;
             return Ok(if minimum == 0 { array } else { Ty::ArrayMin(Arc::new(array), minimum) });
         }
-        let shown = self.a.show(&array).to_string();
-        Err((
-            format!(
-                "a tuple spread needs a tuple; `{shown}` has no length, and the positions before it do not all hold its element type, so this is neither a tuple nor that array"
-            ),
-            elems,
-        ))
+        // Variadic heterogeneous tuple `[T0, T1, ...U[]]`: stored at runtime as
+        // `Array<union(T0, T1, U)>` while retaining per-position head types and
+        // trailing rest type for indexing and destructuring.
+        let mut parts = UnionParts::default();
+        for e in elems.iter() {
+            self.collect_member(e.clone(), &mut parts);
+        }
+        self.collect_member(elem.clone(), &mut parts);
+        let joined = self.assemble_union(Span::default(), parts);
+        for e in elems.iter() {
+            let _ = self.compatible(e, &joined);
+        }
+        let _ = self.compatible(&elem, &joined);
+        let joined_array = Ty::Array(Arc::new(joined));
+        Ok(Ty::OpenTuple(Arc::new(crate::ty::OpenTupleTy {
+            array: joined_array,
+            head: elems,
+            rest: elem,
+            min_len: minimum,
+        })))
     }
 
     /// One pattern, reusing an entry when the same pattern was written before.
@@ -8740,7 +8758,7 @@ impl<'a> Infer<'a> {
         {
             return Ty::Array(Arc::new(Ty::Any));
         }
-        if !matches!(t, Ty::Array(_) | Ty::ArrayMin(..) | Ty::Tuple(_) | Ty::Error) {
+        if !matches!(t, Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) | Ty::Tuple(_) | Ty::Error) {
             let shown = self.a.show(&t).to_string();
             self.err(rest.span, format!("a rest parameter is an array or a tuple, not `{shown}`"));
         }

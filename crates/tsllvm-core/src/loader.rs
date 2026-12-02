@@ -14,6 +14,7 @@
 //! because a reference resolves through the file's own scoping table and that
 //! table cannot be renumbered.
 
+mod jsdoc;
 mod normalize;
 pub use normalize::{FORWARDED, forwarded_arity, forwarded_callee};
 
@@ -2334,6 +2335,7 @@ impl<'a> Loader<'a> {
         ambient: Option<String>,
     ) -> FileId {
         let id = self.units.len() as FileId;
+        jsdoc::apply(&mut program, source, self.alloc);
         normalize::assertions(&mut program, self.alloc);
         normalize::callees(&mut program, self.alloc);
         normalize::builtin_values(&mut program, self.alloc);

@@ -65,7 +65,7 @@ members! {
         opt0 slice((Opt<Num>), (Opt<Num>)) -> Self = Lower::Custom(crate::build::lower::array::method);
         rest concat(Self) -> Self = Lower::Custom(crate::build::lower::array::method);
         fn reverse() -> Self = Lower::Custom(crate::build::lower::array::method);
-        fn fill(Elem) -> Self = Lower::Custom(crate::build::lower::array::method);
+        opt1 fill(Elem, (Opt<Num>), (Opt<Num>)) -> Self = Lower::Custom(crate::build::lower::array::method);
 
         // ES2023's change-by-copy four. Each is the copy the name promises
         // plus the operation beside it, so `sort` and `toSorted` are one

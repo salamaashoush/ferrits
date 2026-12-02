@@ -614,6 +614,12 @@ fn map_records<E>(value: &Ty, resolve: &mut impl FnMut(&str) -> Result<Ty, E>) -
         Ty::Tuple(items) => {
             for item in items.iter_mut() { *item = map_records(item, resolve)?; }
         }
+        Ty::OpenTuple(o) => {
+            let o = Arc::make_mut(o);
+            o.array = map_records(&o.array, resolve)?;
+            for item in o.head.iter_mut() { *item = map_records(item, resolve)?; }
+            o.rest = map_records(&o.rest, resolve)?;
+        }
         Ty::Fn(function) => {
             for param in &mut Arc::make_mut(function).params { *param = map_records(param, resolve)?; }
             Arc::make_mut(function).ret = map_records(&function.ret, resolve)?;

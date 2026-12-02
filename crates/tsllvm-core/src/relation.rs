@@ -360,6 +360,27 @@ impl TypeRelation<'_> {
             (Ty::Tuple(items), Ty::ArrayMin(b, minimum)) => {
                 items.required_count() >= *minimum && self.compatible(got, b)
             }
+            (Ty::Tuple(items), Ty::OpenTuple(o)) => {
+                items.required_count() >= o.min_len
+                    && items.iter().enumerate().all(|(i, t)| {
+                        self.compatible(t, o.head.get(i).unwrap_or(&o.rest))
+                    })
+            }
+            (Ty::OpenTuple(a), Ty::OpenTuple(b)) => {
+                a.min_len >= b.min_len
+                    && self.compatible(&a.rest, &b.rest)
+                    && (0..a.head.len().max(b.head.len())).all(|i| {
+                        let lhs = a.head.get(i).unwrap_or(&a.rest);
+                        let rhs = b.head.get(i).unwrap_or(&b.rest);
+                        self.compatible(lhs, rhs)
+                    })
+            }
+            (Ty::OpenTuple(a), Ty::ArrayMin(b, bm)) => {
+                a.min_len >= *bm && self.compatible(&a.array, b)
+            }
+            (Ty::OpenTuple(a), w) if !matches!(w, Ty::OpenTuple(_) | Ty::ArrayMin(..)) => {
+                self.compatible(&a.array, w)
+            }
             // Into an `unknown` the same way, as an array of unknowns: an
             // array has a tag of its own there, and a tuple under the described
             // tag answered `Array.isArray` false where node answers true.

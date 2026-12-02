@@ -1780,6 +1780,18 @@ impl Analysis {
             Ty::Opt(inner, n) => Ty::Opt(Arc::new(self.viewed_ty(inner)), *n),
             Ty::Array(e) => Ty::Array(Arc::new(self.viewed_ty(e))),
             Ty::ArrayMin(e, minimum) => Ty::ArrayMin(Arc::new(self.viewed_ty(e)), *minimum),
+            Ty::OpenTuple(o) => {
+                let mut head = crate::ty::TupleTy::default();
+                for (i, t) in o.head.iter().enumerate() {
+                    head.push(self.viewed_ty(t), o.head.is_optional(i));
+                }
+                Ty::OpenTuple(Arc::new(crate::ty::OpenTupleTy {
+                    array: self.viewed_ty(&o.array),
+                    head,
+                    rest: self.viewed_ty(&o.rest),
+                    min_len: o.min_len,
+                }))
+            }
             Ty::Indexed { object, value } => Ty::Indexed {
                 object: Arc::new(self.viewed_ty(object)), value: Arc::new(self.viewed_ty(value)),
             },
@@ -1831,6 +1843,11 @@ impl Analysis {
                 Ty::Gen(e, r, n) => contains_viewed(viewed, e) || contains_viewed(viewed, r) || contains_viewed(viewed, n),
                 Ty::Map(k, v) => contains_viewed(viewed, k) || contains_viewed(viewed, v),
                 Ty::Tuple(items) => items.as_slice().iter().any(|e| contains_viewed(viewed, e)),
+                Ty::OpenTuple(o) => {
+                    contains_viewed(viewed, &o.array)
+                        || o.head.as_slice().iter().any(|e| contains_viewed(viewed, e))
+                        || contains_viewed(viewed, &o.rest)
+                }
                 Ty::Fn(f) => {
                     f.params.iter().any(|p| contains_viewed(viewed, p))
                         || contains_viewed(viewed, &f.ret)
@@ -1875,6 +1892,12 @@ impl Analysis {
                         out.push(elem, i >= required);
                     }
                     *items = out;
+                }
+                Ty::OpenTuple(o) => {
+                    let o = Arc::make_mut(o);
+                    rewrite(viewed, &mut o.array);
+                    o.head.iter_mut().for_each(|e| rewrite(viewed, e));
+                    rewrite(viewed, &mut o.rest);
                 }
                 Ty::Fn(f) => {
                     let g = Arc::make_mut(f);
@@ -6422,6 +6445,12 @@ fn erase_ty(t: &mut Ty) {
         Ty::Dict(v) => erase_ty(Arc::make_mut(v)),
         Ty::Indexed { object, value } => { erase_ty(Arc::make_mut(object)); erase_ty(Arc::make_mut(value)); }
         Ty::Tuple(ts) => ts.iter_mut().for_each(erase_ty),
+        Ty::OpenTuple(o) => {
+            let o = Arc::make_mut(o);
+            erase_ty(&mut o.array);
+            o.head.iter_mut().for_each(erase_ty);
+            erase_ty(&mut o.rest);
+        }
         Ty::Fn(f) => {
             Arc::make_mut(f).params.iter_mut().for_each(erase_ty);
             erase_ty(&mut Arc::make_mut(f).ret);

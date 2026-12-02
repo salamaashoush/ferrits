@@ -3556,7 +3556,7 @@ impl<'a> Infer<'a> {
             && let Some(t) = typed(self, arg.node_id())
         {
             return match t.inner() {
-                Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..) if !t.is_opt() => Some(Ty::BoolLit(true)),
+                Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) if !t.is_opt() => Some(Ty::BoolLit(true)),
                 Ty::Class(_) | Ty::Gen(..) | Ty::AsyncGen(_) | Ty::Iter(_) | Ty::Str | Ty::Num | Ty::Bool
                 | Ty::TypedArray(_) | Ty::Map(..) | Ty::Set(_) | Ty::Shape(_) => Some(Ty::BoolLit(false)),
                 _ => None,

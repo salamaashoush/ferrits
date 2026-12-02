@@ -953,25 +953,81 @@ impl<'a> Builder<'a> {
             }
             "fill" => {
                 self.require_unknown_slots(&recv);
-                let args = self.elem_args(c, elem, elem_repr)?;
-                let Some(v) = args.first().cloned() else {
+                let Some(val_expr) = c.arguments.first().and_then(|a| a.as_expression()) else {
                     return err(self.file, span, "`fill` needs a value");
                 };
-                let written = c.arguments.first().and_then(|a| a.as_expression()).map(|e| self.node_ty(e.node_id()));
+                let (vrv, vt, vr) = self.elem_as(val_expr, elem, elem_repr)?;
+                let v = self.materialise(vrv, vt, vr);
+                let written = Some(self.node_ty(val_expr.node_id()));
                 self.covariant_guard(&recv, elem, &v, written.as_ref());
+                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                // Clamp optional `start` and `end` per ECMAScript Array.prototype.fill:
+                // negative indices count from `len`, clamped into [0, len].
+                let clamp = |b: &mut Self, arg: Option<&'a Expression<'a>>, default: Operand| -> R<Operand> {
+                    let Some(expr) = arg else { return Ok(default); };
+                    let (rv, t, r) = b.expr(expr)?;
+                    let raw = b.materialise(rv, t.clone(), r);
+                    let out = b.temp(Ty::Num, Repr::Int);
+                    let compute_from = |b: &mut Self, raw: Operand, t: Ty, r: Repr| -> R<Operand> {
+                        let (nrv, nt, nr) = b.to_number_op(raw, &t, r, Repr::Int, expr.span())?;
+                        let n = b.materialise(nrv, nt, nr);
+                        let neg = b.into_temp(RValue::Binary(BinOp::Lt, n.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                        let (is_neg, is_pos, done) = (b.fresh(), b.fresh(), b.fresh());
+                        let adj = b.temp(Ty::Num, Repr::Int);
+                        b.terminate(Term::If { cond: neg, then: is_neg, else_: is_pos });
+                        b.start(is_neg);
+                        let sum = b.into_temp(RValue::Binary(BinOp::Add, len.clone(), n.clone()), Ty::Num, Repr::Int);
+                        let below = b.into_temp(RValue::Binary(BinOp::Lt, sum.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                        let (z, ok) = (b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond: below, then: z, else_: ok });
+                        b.start(z);
+                        b.emit(StmtKind::Assign(Place::Local(adj), RValue::Use(Operand::Const(Const::Int(0)))));
+                        b.terminate(Term::Goto(done));
+                        b.start(ok);
+                        b.emit(StmtKind::Assign(Place::Local(adj), RValue::Use(sum)));
+                        b.terminate(Term::Goto(done));
+                        b.start(is_pos);
+                        let over = b.into_temp(RValue::Binary(BinOp::Gt, n.clone(), len.clone()), Ty::Bool, Repr::Int);
+                        let (cap, keep) = (b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond: over, then: cap, else_: keep });
+                        b.start(cap);
+                        b.emit(StmtKind::Assign(Place::Local(adj), RValue::Use(len.clone())));
+                        b.terminate(Term::Goto(done));
+                        b.start(keep);
+                        b.emit(StmtKind::Assign(Place::Local(adj), RValue::Use(n)));
+                        b.terminate(Term::Goto(done));
+                        b.start(done);
+                        Ok(Operand::Copy(Place::Local(adj)))
+                    };
+                    if t.is_opt() || matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Undef) {
+                        let undef = b.is_undefined(raw.clone(), &t);
+                        let (use_def, use_val, join) = (b.fresh(), b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond: undef, then: use_def, else_: use_val });
+                        b.start(use_def);
+                        b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(default)));
+                        b.terminate(Term::Goto(join));
+                        b.start(use_val);
+                        let c = compute_from(b, raw, t, r)?;
+                        b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(c)));
+                        b.terminate(Term::Goto(join));
+                        b.start(join);
+                    } else {
+                        let c = compute_from(b, raw, t, r)?;
+                        b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(c)));
+                    }
+                    Ok(Operand::Copy(Place::Local(out)))
+                };
+                let start = clamp(self, c.arguments.get(1).and_then(|a| a.as_expression()), Operand::Const(Const::Int(0)))?;
+                let end = clamp(self, c.arguments.get(2).and_then(|a| a.as_expression()), len.clone())?;
                 let idx = self.body.new_temp(Ty::Num, Repr::Int);
-                self.emit(StmtKind::Assign(
-                    Place::Local(idx),
-                    RValue::Use(Operand::Const(Const::Int(0))),
-                ));
+                self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(start)));
                 let head = self.fresh();
                 let body_b = self.fresh();
                 let exit = self.fresh();
                 self.terminate(Term::Goto(head));
                 self.start(head);
-                let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
                 let more = self.into_temp(
-                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                    RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), end),
                     Ty::Bool,
                     Repr::Int,
                 );

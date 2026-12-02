@@ -153,6 +153,9 @@ impl<'a> Infer<'a> {
             self.agreed(&args)
         };
         let result = match (kind, one) {
+            (Empty::Array, _) if field.is_none() && self.array_elem_from_uses(&targets).is_some() => {
+                self.array_elem_from_uses(&targets)
+            }
             (Empty::Array, Some(one)) => Some(Ty::Array(Arc::new(one))),
             (Empty::Set, Some(one)) => Some(Ty::Set(Arc::new(one))),
             (Empty::Map, Some(one)) => self.agreed(&vals).map(|v| Ty::Map(Arc::new(one), Arc::new(v))),
@@ -161,6 +164,89 @@ impl<'a> Infer<'a> {
         };
         self.bound_to = saved;
         result
+    }
+
+    /// Infer an empty array's element type from call-argument positions or
+    /// return statements that expect `T[]` (e.g. `const list = []; register(list);`).
+    fn array_elem_from_uses(&self, targets: &HashSet<SymbolId>) -> Option<Ty> {
+        let mut found: Option<Ty> = None;
+        let mut record = |ty: &Ty| -> bool {
+            let Ty::Array(elem) = ty.inner() else { return true };
+            if matches!(**elem, Ty::Never | Ty::Void) || elem.refused() {
+                return true;
+            }
+            match &found {
+                None => {
+                    found = Some((**elem).clone());
+                    true
+                }
+                Some(prev) if prev == elem.as_ref() => true,
+                Some(_) => false,
+            }
+        };
+        for node in self.sem().nodes().iter() {
+            match node.kind() {
+                AstKind::CallExpression(c) => {
+                    for (at, arg) in c.arguments.iter().enumerate() {
+                        let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
+                        if !self.sym_of(id).is_some_and(|s| targets.contains(&s)) {
+                            continue;
+                        }
+                        let param_ty = match &c.callee {
+                            Expression::Identifier(fn_id) => {
+                                self.fn_sig(fn_id.name.as_str()).and_then(|s| s.params.get(at).cloned())
+                            }
+                            Expression::StaticMemberExpression(m) => {
+                                let prop = m.property.name.as_str();
+                                if let Some(Expression::Identifier(obj_id)) = Some(m.object.without_parentheses())
+                                    && let Some(sym) = self.sym_of(obj_id)
+                                    && let Some(obj_ty) = self.var_ty_of(sym)
+                                {
+                                    match obj_ty.inner() {
+                                        Ty::Class(cls) => self.a.classes.get(cls)
+                                            .and_then(|ci| ci.methods.get(prop))
+                                            .and_then(|s| s.params.get(at).cloned()),
+                                        Ty::Shape(sh) | Ty::Iface(sh) => self.a.shapes.get(*sh as usize)
+                                            .and_then(|s| s.field(prop))
+                                            .and_then(|(_, f)| match f.ty.inner() {
+                                                Ty::Fn(sig) => sig.params.get(at).cloned(),
+                                                _ => None,
+                                            }),
+                                        _ => None,
+                                    }
+                                } else if let Some(cls) = self.class_value(&m.object) {
+                                    self.a.classes.get(&cls)
+                                        .and_then(|ci| ci.static_methods.get(prop))
+                                        .and_then(|k| self.a.fns.get(k))
+                                        .and_then(|s| s.params.get(at).cloned())
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(pt) = param_ty && !record(&pt) {
+                            return None;
+                        }
+                    }
+                }
+                AstKind::ReturnStatement(r) => {
+                    if let Some(Expression::Identifier(id)) = r.argument.as_ref().map(|e| e.without_parentheses())
+                        && self.sym_of(id).is_some_and(|s| targets.contains(&s))
+                        && let Some(ret_ty) = self.cur_fn.as_ref().and_then(|key| match key {
+                            FnKey::Free(k) => self.a.fns.get(k).map(|s| &s.ret),
+                            FnKey::Method(cls, m) => self.a.classes.get(cls).and_then(|ci| ci.methods.get(m)).map(|s| &s.ret),
+                            _ => None,
+                        })
+                        && !record(ret_ty)
+                    {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        found.map(|e| Ty::Array(Arc::new(e)))
     }
 
     /// The binding, and every parameter the value is handed to.

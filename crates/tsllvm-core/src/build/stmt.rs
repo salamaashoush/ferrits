@@ -719,6 +719,44 @@ impl<'a> Builder<'a> {
                         self.bind_pattern(&rest.argument, v, &tup_ty, Repr::F64)?;
                         return Ok(());
                     }
+                    if let Ty::OpenTuple(o) = src_ty.peel_opt().clone()
+                        && a.elements.len() >= o.head.len()
+                        && let Ty::Array(joined) = o.array.inner().clone()
+                        && *joined != o.rest
+                    {
+                        let rest_ty = o.rest.clone();
+                        let rest_repr = self.elem_r(&rest_ty);
+                        let arr_ty = Ty::Array(Arc::new(rest_ty.clone()));
+                        let out = self.into_temp(
+                            RValue::Array { elem: rest_ty.clone(), elem_repr: rest_repr, items: Vec::new(), on_stack: false },
+                            arr_ty.clone(),
+                            Repr::F64,
+                        );
+                        let len = self.into_temp(RValue::Len(src.clone()), Ty::Num, Repr::Int);
+                        let i = self.temp(Ty::Num, Repr::Int);
+                        self.emit(StmtKind::Assign(Place::Local(i), RValue::Use(Operand::Const(Const::Int(a.elements.len() as i64)))));
+                        let (head, body_b, done) = (self.fresh(), self.fresh(), self.fresh());
+                        self.terminate(Term::Goto(head));
+                        self.start(head);
+                        let cond = self.into_temp(RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), len), Ty::Bool, Repr::Int);
+                        self.terminate(Term::If { cond, then: body_b, else_: done });
+                        self.start(body_b);
+                        let Some(base) = src.local() else {
+                            return err(self.file, rest.span, "destructuring open tuple rest needs a local");
+                        };
+                        let load = RValue::Load(Place::Index { base, index: Box::new(Operand::Copy(Place::Local(i))) });
+                        let (cv, ct, cr) = self.convert(load, (*joined).clone(), self.elem_r(&joined), &rest_ty, rest_repr);
+                        let item = self.materialise(cv, ct, cr);
+                        self.push_array(&out, item, &rest_ty, rest_repr);
+                        self.emit(StmtKind::Assign(
+                            Place::Local(i),
+                            RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(i)), Operand::Const(Const::Int(1))),
+                        ));
+                        self.terminate(Term::Goto(head));
+                        self.start(done);
+                        self.bind_pattern(&rest.argument, out, &arr_ty, Repr::F64)?;
+                        return Ok(());
+                    }
                     let Ty::Array(elem) = src_ty.inner().clone() else {
                         return err(self.file, rest.span, format!("a rest element of `{src_ty}` is not supported"));
                     };

@@ -62,6 +62,21 @@ impl<'a> Infer<'a> {
                     _ => maybe((**e).clone()),
                 }
             }
+            // `[T0, T1, ...U[]]`: fixed head positions keep their own types,
+            // trailing positions take `U` (optional past `min_len`), and
+            // computed indices read the joined array element type.
+            Ty::OpenTuple(o) => {
+                let Ty::Array(joined) = o.array.inner() else {
+                    return Err(format!("`{}` has no elements", self.a.show(obj)));
+                };
+                match at {
+                    At::Literal(i) | At::Pattern(i) if i < o.head.len() => o.head[i].clone(),
+                    At::Literal(i) | At::Pattern(i) => {
+                        if i < o.min_len { o.rest.clone() } else { maybe(o.rest.clone()) }
+                    }
+                    At::Computed => maybe((**joined).clone()),
+                }
+            }
             // A group that did not take part is missing; the whole match,
             // `RegExpExecArray`'s `0: string`, is always there.
             Ty::MatchResult => match at.position() {
@@ -117,6 +132,13 @@ impl<'a> Infer<'a> {
             Ty::Error => Ty::Error,
             Ty::Array(e) | Ty::Gen(e, ..) | Ty::Iter(e) => Ty::Array(Arc::clone(e)),
             Ty::ArrayMin(array, _) => (**array).clone(),
+            Ty::OpenTuple(o) => {
+                if from >= o.head.len() {
+                    Ty::Array(Arc::new(o.rest.clone()))
+                } else {
+                    o.array.clone()
+                }
+            }
             Ty::MatchResult => Ty::Array(Arc::new(Ty::Str.opt())),
             Ty::TemplateStrings => Ty::Array(Arc::new(Ty::Str)),
             // The elements it did not name, which is a tuple of its own and
