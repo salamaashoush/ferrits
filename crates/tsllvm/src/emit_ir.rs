@@ -360,6 +360,7 @@ pub fn compile_direct_cgus(
         cgu_loads[target] += cost;
     }
 
+    let native_classes = crate::own::table::native_classes_handle();
     type CguOutput = (PathBuf, llvm_backend::CompileStats, Vec<String>);
     let results: Vec<Result<CguOutput, String>> = std::thread::scope(|s| {
             let handles: Vec<_> = cgu_sets
@@ -367,14 +368,17 @@ pub fn compile_direct_cgus(
                 .enumerate()
                 .map(|(cgu_idx, owned)| {
                     let out_path = out_dir.join(format!("{stem}.cgu{cgu_idx}.o"));
+                    let nc = std::sync::Arc::clone(&native_classes);
                     s.spawn(move || {
-                        let (st, syms) = compile_direct_one(
-                            input,
-                            Some((cgu_idx, owned)),
-                            &out_path,
-                            opts,
-                        )?;
-                        Ok((out_path, st, syms))
+                        crate::own::table::with_native_classes(nc, || {
+                            let (st, syms) = compile_direct_one(
+                                input,
+                                Some((cgu_idx, owned)),
+                                &out_path,
+                                opts,
+                            )?;
+                            Ok((out_path, st, syms))
+                        })
                     })
                 })
                 .collect();

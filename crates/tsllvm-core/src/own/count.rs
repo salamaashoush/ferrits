@@ -135,22 +135,27 @@ impl Program {
             candidates.iter().map(|b| compute_elig(b)).unzip()
         } else {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let next_idx_ref = &next_idx;
             let cands_ref = &candidates;
             let f = &compute_elig;
+            let native_classes = crate::own::table::native_classes_handle();
             type EligItem = (usize, Vec<bool>, Vec<Bits>);
             let parts: Vec<Vec<EligItem>> = std::thread::scope(|s| {
                 let handles: Vec<_> = std::iter::repeat_with(|| {
-                    s.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= cands_ref.len() {
-                                break;
+                    let nc = std::sync::Arc::clone(&native_classes);
+                    s.spawn(move || {
+                        crate::own::table::with_native_classes(nc, || {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = next_idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= cands_ref.len() {
+                                    break;
+                                }
+                                let (e, l) = f(cands_ref[idx]);
+                                local.push((idx, e, l));
                             }
-                            let (e, l) = f(cands_ref[idx]);
-                            local.push((idx, e, l));
-                        }
-                        local
+                            local
+                        })
                     })
                 })
                 .take(threads)
@@ -190,36 +195,41 @@ impl Program {
                 }
             } else {
                 let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let next_idx_ref = &next_idx;
                 let this: &Program = self;
                 let cands_ref = &candidates;
                 let elig_ref = &eligible;
                 let lo_ref = &live_outs;
+                let native_classes = crate::own::table::native_classes_handle();
                 let updates: Vec<Vec<(String, Vec<bool>)>> = std::thread::scope(|s| {
                     let handles: Vec<_> = std::iter::repeat_with(|| {
-                        s.spawn(|| {
-                            let mut local = Vec::new();
-                            loop {
-                                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if idx >= cands_ref.len() {
-                                    break;
+                        let nc = std::sync::Arc::clone(&native_classes);
+                        s.spawn(move || {
+                            crate::own::table::with_native_classes(nc, || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let idx = next_idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if idx >= cands_ref.len() {
+                                        break;
+                                    }
+                                    if !elig_ref[idx].iter().any(|&e| e) {
+                                        continue;
+                                    }
+                                    let b = cands_ref[idx];
+                                    let returns_consume = !this.answers.contains_key(&b.name);
+                                    let must = must_consumed_at_entry(b, returns_consume, this, &lo_ref[idx]);
+                                    let mask: Vec<bool> = b
+                                        .params
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(k, &p)| elig_ref[idx][k] && must.get(p))
+                                        .collect();
+                                    if mask.iter().any(|&v| v) {
+                                        local.push((b.name.clone(), mask));
+                                    }
                                 }
-                                if !elig_ref[idx].iter().any(|&e| e) {
-                                    continue;
-                                }
-                                let b = cands_ref[idx];
-                                let returns_consume = !this.answers.contains_key(&b.name);
-                                let must = must_consumed_at_entry(b, returns_consume, this, &lo_ref[idx]);
-                                let mask: Vec<bool> = b
-                                    .params
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(k, &p)| elig_ref[idx][k] && must.get(p))
-                                    .collect();
-                                if mask.iter().any(|&v| v) {
-                                    local.push((b.name.clone(), mask));
-                                }
-                            }
-                            local
+                                local
+                            })
                         })
                     })
                     .take(threads)
@@ -289,23 +299,28 @@ impl Program {
                     .collect()
             } else {
                 let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let next_idx_ref = &next_idx;
                 let this: &Program = self;
                 let cands_ref = &candidates;
+                let native_classes = crate::own::table::native_classes_handle();
                 let parts: Vec<Vec<(String, (u32, Loc))>> = std::thread::scope(|s| {
                     let handles: Vec<_> = std::iter::repeat_with(|| {
-                        s.spawn(|| {
-                            let mut local = Vec::new();
-                            loop {
-                                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if idx >= cands_ref.len() {
-                                    break;
+                        let nc = std::sync::Arc::clone(&native_classes);
+                        s.spawn(move || {
+                            crate::own::table::with_native_classes(nc, || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let idx = next_idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if idx >= cands_ref.len() {
+                                        break;
+                                    }
+                                    let b = cands_ref[idx];
+                                    if let Some(a) = this.answer_of(b) {
+                                        local.push((b.name.clone(), a));
+                                    }
                                 }
-                                let b = cands_ref[idx];
-                                if let Some(a) = this.answer_of(b) {
-                                    local.push((b.name.clone(), a));
-                                }
-                            }
-                            local
+                                local
+                            })
                         })
                     })
                     .take(threads)
@@ -360,8 +375,13 @@ impl Program {
         mutable_fields: HashSet<(String, u32)>,
     ) -> Program {
         let (facts, effects) = if bodies.len() >= 128 {
+            let native_classes = crate::own::table::native_classes_handle();
             std::thread::scope(|s| {
-                let hf = s.spawn(|| crate::facts::Facts::new(bodies, mutable_fields));
+                let hf = s.spawn(move || {
+                    crate::own::table::with_native_classes(native_classes, || {
+                        crate::facts::Facts::new(bodies, mutable_fields)
+                    })
+                });
                 let effects = Effects::compute(a, bodies);
                 let facts = hf.join().expect("Facts::new worker panicked");
                 (facts, effects)

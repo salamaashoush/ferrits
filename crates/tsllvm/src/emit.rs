@@ -1519,6 +1519,7 @@ impl<'a> Emitter<'a> {
             std::iter::repeat_with(|| self.fork_worker()).take(worker_count).collect();
         let mut worker_outputs: Vec<Vec<(usize, String, Vec<Ty>)>> = vec![Vec::new(); worker_count];
 
+        let native_classes = crate::own::table::native_classes_handle();
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(worker_count);
             for ((worker, bin), out_slot) in workers
@@ -1526,14 +1527,17 @@ impl<'a> Emitter<'a> {
                 .zip(bins.iter())
                 .zip(worker_outputs.iter_mut())
             {
+                let nc = std::sync::Arc::clone(&native_classes);
                 handles.push(scope.spawn(move || {
-                    out_slot.reserve(bin.len());
-                    for &idx in bin {
-                        worker.clone_roots.clear();
-                        let text = worker.function(&bodies[idx]);
-                        let roots = std::mem::take(&mut worker.clone_roots);
-                        out_slot.push((idx, text, roots));
-                    }
+                    crate::own::table::with_native_classes(nc, || {
+                        out_slot.reserve(bin.len());
+                        for &idx in bin {
+                            worker.clone_roots.clear();
+                            let text = worker.function(&bodies[idx]);
+                            let roots = std::mem::take(&mut worker.clone_roots);
+                            out_slot.push((idx, text, roots));
+                        }
+                    });
                 }));
             }
             for h in handles {

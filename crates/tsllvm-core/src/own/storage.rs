@@ -2203,16 +2203,20 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
             let bodies_ref = &*bodies;
             let sums_ref = &sums;
             let view_ref = &view;
+            let native_classes = crate::own::table::native_classes_handle();
             let results: Vec<(usize, Summary)> = std::thread::scope(|s| {
                 let handles: Vec<_> = par_singles
                     .chunks(chunk_len)
                     .map(|slice| {
+                        let nc = std::sync::Arc::clone(&native_classes);
                         s.spawn(move || {
-                            let mut out = Vec::with_capacity(slice.len());
-                            for &bi in slice {
-                                out.push((bi, summarise(&bodies_ref[bi], sums_ref, view_ref)));
-                            }
-                            out
+                            crate::own::table::with_native_classes(nc, || {
+                                let mut out = Vec::with_capacity(slice.len());
+                                for &bi in slice {
+                                    out.push((bi, summarise(&bodies_ref[bi], sums_ref, view_ref)));
+                                }
+                                out
+                            })
                         })
                     })
                     .collect();
@@ -2251,16 +2255,20 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
                         let bodies_ref = &*bodies;
                         let sums_ref = &sums;
                         let view_ref = &view;
+                        let native_classes = crate::own::table::native_classes_handle();
                         std::thread::scope(|s| {
                             let handles: Vec<_> = frontier
                                 .chunks(chunk_len)
                                 .map(|slice| {
+                                    let nc = std::sync::Arc::clone(&native_classes);
                                     s.spawn(move || {
-                                        let mut out = Vec::with_capacity(slice.len());
-                                        for &bi in slice {
-                                            out.push((bi, summarise(&bodies_ref[bi], sums_ref, view_ref)));
-                                        }
-                                        out
+                                        crate::own::table::with_native_classes(nc, || {
+                                            let mut out = Vec::with_capacity(slice.len());
+                                            for &bi in slice {
+                                                out.push((bi, summarise(&bodies_ref[bi], sums_ref, view_ref)));
+                                            }
+                                            out
+                                        })
                                     })
                                 })
                                 .collect();
@@ -2362,15 +2370,19 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
         let bodies_ref = &*bodies;
         let sums_ref = &sums;
         let view_ref = &view;
+        let native_classes = crate::own::table::native_classes_handle();
         std::thread::scope(|s| {
             let handles: Vec<_> = bodies_ref
                 .chunks(chunk_len)
                 .map(|slice| {
+                    let nc = std::sync::Arc::clone(&native_classes);
                     s.spawn(move || {
-                        slice
-                            .iter()
-                            .filter_map(|b| answers_fresh(b, sums_ref, view_ref).map(|o| (b.name.clone(), o)))
-                            .collect::<Vec<_>>()
+                        crate::own::table::with_native_classes(nc, || {
+                            slice
+                                .iter()
+                                .filter_map(|b| answers_fresh(b, sums_ref, view_ref).map(|o| (b.name.clone(), o)))
+                                .collect::<Vec<_>>()
+                        })
                     })
                 })
                 .collect();
@@ -2457,12 +2469,16 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
         let bodies_ref = &*bodies;
         let sums_ref = &sums;
         let outs_ref = &outs;
+        let native_classes = crate::own::table::native_classes_handle();
         std::thread::scope(|s| {
             let handles: Vec<_> = bodies_ref
                 .chunks(chunk_len)
                 .map(|slice| {
+                    let nc = std::sync::Arc::clone(&native_classes);
                     s.spawn(move || {
-                        slice.iter().map(|b| place(b, sums_ref, outs_ref)).collect::<Vec<_>>()
+                        crate::own::table::with_native_classes(nc, || {
+                            slice.iter().map(|b| place(b, sums_ref, outs_ref)).collect::<Vec<_>>()
+                        })
                     })
                 })
                 .collect();
@@ -3143,6 +3159,7 @@ fn body_regions(
         let chunk_len = bodies.len().div_ceil(max_threads);
         let bodies_ref = &*bodies;
         let plan_ref = &plan_one;
+        let native_classes = crate::own::table::native_classes_handle();
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..max_threads)
                 .filter_map(|t| {
@@ -3151,14 +3168,17 @@ fn body_regions(
                     if lo >= hi {
                         return None;
                     }
+                    let nc = std::sync::Arc::clone(&native_classes);
                     Some(s.spawn(move || {
-                        let mut out = Vec::new();
-                        for bi in lo..hi {
-                            if let Some(p) = plan_ref(bi, bodies_ref) {
-                                out.push((bi, p));
+                        crate::own::table::with_native_classes(nc, || {
+                            let mut out = Vec::new();
+                            for bi in lo..hi {
+                                if let Some(p) = plan_ref(bi, bodies_ref) {
+                                    out.push((bi, p));
+                                }
                             }
-                        }
-                        out
+                            out
+                        })
                     }))
                 })
                 .collect();
@@ -3958,12 +3978,16 @@ fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &LayoutView<'_>
         let threads = (holders.len() / 8).min(max_threads).max(1);
         let chunk_len = holders.len().div_ceil(threads);
         let bodies_ref = &*bodies;
+        let native_classes = crate::own::table::native_classes_handle();
         std::thread::scope(|s| {
             let handles: Vec<_> = holders
                 .chunks(chunk_len)
                 .map(|slice| {
+                    let nc = std::sync::Arc::clone(&native_classes);
                     s.spawn(move || {
-                        slice.iter().map(|&i| sealing(&bodies_ref[i], sums, a)).collect::<Vec<_>>()
+                        crate::own::table::with_native_classes(nc, || {
+                            slice.iter().map(|&i| sealing(&bodies_ref[i], sums, a)).collect::<Vec<_>>()
+                        })
                     })
                 })
                 .collect();

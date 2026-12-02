@@ -83,11 +83,13 @@ thread_local! {
     /// class adds beside it, so it is counted the way the runtime counts that
     /// object, and every question below about counting a class asks this
     /// first. It answers from the type alone, which is all the sum encodings
-    /// and the emitter's element operations are handed. One compilation runs
-    /// on one thread, and tests run several at once, so it is per thread;
-    /// `infer::analyze` replaces it at the start of each.
-    static NATIVE_CLASSES: std::cell::RefCell<HashMap<String, Ty>> =
-        std::cell::RefCell::new(HashMap::default());
+    /// and the emitter's element operations are handed. Tests run several
+    /// compilations at once, so it is per thread (`infer::analyze` replaces it
+    /// at the start of each), and parallel compilation stages snapshot it via
+    /// [`native_classes_handle`] and install it on worker threads via
+    /// [`with_native_classes`].
+    static NATIVE_CLASSES: std::cell::RefCell<std::sync::Arc<HashMap<String, Ty>>> =
+        std::cell::RefCell::new(std::sync::Arc::new(HashMap::default()));
 }
 
 /// The runtime type a class extends, where it extends one.
@@ -98,7 +100,32 @@ pub fn native_base(class: &str) -> Option<Ty> {
 /// Every class over a runtime value this compilation declares, replacing
 /// whatever the last one on this thread declared.
 pub(crate) fn set_native_classes(classes: HashMap<String, Ty>) {
-    NATIVE_CLASSES.with(|n| *n.borrow_mut() = classes);
+    NATIVE_CLASSES.with(|n| *n.borrow_mut() = std::sync::Arc::new(classes));
+}
+
+/// Cheap O(1) handle to the current thread's native-class table for
+/// propagating into scoped parallel worker threads.
+pub fn native_classes_handle() -> std::sync::Arc<HashMap<String, Ty>> {
+    NATIVE_CLASSES.with(|n| std::sync::Arc::clone(&n.borrow()))
+}
+
+/// Runs `f` on the current thread with `classes` installed as the thread's
+/// native-class table, restoring the previous table on return or unwind.
+pub fn with_native_classes<R>(
+    classes: std::sync::Arc<HashMap<String, Ty>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Guard(Option<std::sync::Arc<HashMap<String, Ty>>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                NATIVE_CLASSES.with(|n| *n.borrow_mut() = prev);
+            }
+        }
+    }
+    let prev = NATIVE_CLASSES.with(|n| std::mem::replace(&mut *n.borrow_mut(), classes));
+    let _guard = Guard(Some(prev));
+    f()
 }
 
 /// The pair of counting operations for a type the runtime names on its own.

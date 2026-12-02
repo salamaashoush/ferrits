@@ -4224,18 +4224,22 @@ where
     }
 
     let f_ref = &f;
+    let native_classes = crate::own::table::native_classes_handle();
     let mut outs: Vec<Option<R>> = std::iter::repeat_with(|| None).take(n).collect();
     let worker_results: Vec<Vec<(usize, Body, R)>> = std::thread::scope(|s| {
         let handles: Vec<_> = bins
             .into_iter()
             .map(|bin| {
+                let nc = std::sync::Arc::clone(&native_classes);
                 s.spawn(move || {
-                    bin.into_iter()
-                        .map(|(idx, mut body)| {
-                            let r = f_ref(&mut body);
-                            (idx, body, r)
-                        })
-                        .collect()
+                    crate::own::table::with_native_classes(nc, || {
+                        bin.into_iter()
+                            .map(|(idx, mut body)| {
+                                let r = f_ref(&mut body);
+                                (idx, body, r)
+                            })
+                            .collect()
+                    })
                 })
             })
             .collect();
