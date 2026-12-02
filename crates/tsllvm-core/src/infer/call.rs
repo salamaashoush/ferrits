@@ -5456,6 +5456,26 @@ impl<'a> Infer<'a> {
                     self.constructed(&class);
                     return Ty::Class(class);
                 }
+                // In JS units, `Object.create(null)` without a contextual `Record`
+                // annotation is an untyped null-prototype dictionary; infer its
+                // value type from indexed writes (falling back to `Record<string, any>`
+                // rather than `Record<string, never>`).
+                "Object"
+                    if prop == "create"
+                        && self.graph.unit(self.file).program.source_type.is_javascript()
+                        && c.arguments.len() == 1
+                        && c.arguments[0]
+                            .as_expression()
+                            .is_some_and(|e| matches!(e.without_parentheses(), Expression::NullLiteral(_)))
+                        && !hint.is_some_and(|h| matches!(h.inner(), Ty::Dict(_))) =>
+                {
+                    if let Some(e) = c.arguments[0].as_expression() {
+                        self.tc_expr(e, None);
+                    }
+                    return self
+                        .settled_container(c.node_id(), crate::infer::fill::Empty::Dict)
+                        .unwrap_or_else(|| Ty::Dict(Arc::new(Ty::Any)));
+                }
                 // `Symbol.for("s")` with the key written out is one
                 // symbol, the registry's, and its type says which: a
                 // `unique symbol` under the spelling `[k]` names a slot
@@ -8889,12 +8909,16 @@ impl<'a> Infer<'a> {
         let fixed = sig.fixed_count();
         let Some(flat) = self.flat_arguments(arguments, span) else { return };
         let unknown_len = flat.iter().any(|f| matches!(f, Flat::Rest(..)));
+        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+        let dynamic_spread = flat.iter().any(|f| {
+            matches!(f, Flat::Rest(_, ty, _) if is_js || matches!(ty.inner(), Ty::Any))
+        });
         let n: usize = flat.iter().map(|f| match f {
             Flat::Rest(_, _, minimum) => *minimum,
             _ => 1,
         }).sum();
         let min = sig.required_count();
-        if n < min {
+        if n < min && !dynamic_spread {
             self.err(span, format!("{what} expects at least {min} argument(s), got {n}"));
         } else if !unknown_len
             && let Some(max) = sig.maximum_count()
@@ -8918,7 +8942,31 @@ impl<'a> Infer<'a> {
                 }
                 Flat::Rest(span, ty, _) => {
                     if !sig.rest || i < fixed {
-                        self.err(*span, "a spread argument must either have a tuple type or be passed to a rest parameter");
+                        if is_js || matches!(ty.inner(), Ty::Any) {
+                            for j in i..fixed {
+                                if let Some(w) = sig.argument_type(j) {
+                                    if matches!(ty.inner(), Ty::Any | Ty::Unknown) {
+                                        self.compatible(ty, w);
+                                    } else {
+                                        self.check_assign(*span, ty, w);
+                                    }
+                                }
+                                if let Some(expected) = abi.as_ref().and_then(|abi| abi.argument_type(j)) {
+                                    self.compatible(ty, expected);
+                                }
+                            }
+                            if sig.rest
+                                && let Some(w) = sig.argument_type(fixed)
+                            {
+                                if matches!(ty.inner(), Ty::Any | Ty::Unknown) {
+                                    self.compatible(ty, w);
+                                } else {
+                                    self.check_assign(*span, ty, w);
+                                }
+                            }
+                        } else {
+                            self.err(*span, "a spread argument must either have a tuple type or be passed to a rest parameter");
+                        }
                     } else if let Some(want) = &want {
                         self.check_assign(*span, ty, want);
                     }

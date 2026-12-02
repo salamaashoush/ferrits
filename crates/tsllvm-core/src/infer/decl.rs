@@ -11053,7 +11053,27 @@ impl<'a> Infer<'a> {
             if let Some((d, dc)) = declared {
                 let save = self.file;
                 self.file = d;
-                let own_class = dc.type_parameters.as_ref().map(|ps| self.own_type_params(ps));
+                let own_class = dc.type_parameters.as_ref().map(|ps| {
+                    let mut map = self.own_type_params(ps);
+                    // A generic `.d.ts` class unified with a single JS runtime class
+                    // erases its type parameters across all instantiations. A type
+                    // parameter with no default whose constraint is an empty marker
+                    // interface (`interface RendererRenderTarget {}`) would collapse
+                    // return values like `getGpuRenderTarget()` to empty `{}` and
+                    // hide every concrete subclass property; bind it to `any`.
+                    for tp in &ps.params {
+                        if tp.default.is_none()
+                            && let Some(slot) = map.get_mut(tp.name.name.as_str())
+                            && let Ty::Shape(si) = slot.inner()
+                            && self.a.shapes.get(*si as usize).is_some_and(|sh| {
+                                sh.fields.is_empty() && sh.index_value.is_none() && !sh.iface
+                            })
+                        {
+                            *slot = Ty::Any;
+                        }
+                    }
+                    map
+                });
                 let pushed_class = own_class.is_some();
                 if let Some(sc) = own_class {
                     self.type_params.push(sc);
@@ -11070,6 +11090,23 @@ impl<'a> Infer<'a> {
                     let here = if dp.r#static { &statics } else { &fields };
                     if here.iter().any(|f| f.name == fname) {
                         continue;
+                    }
+                    // `tsc --declaration` strips private methods into untyped
+                    // property stubs (`private _buildDescriptor;`); never let
+                    // those shadow an actual JS method or accessor of the class.
+                    if dp.type_annotation.is_none() && dp.value.is_none() {
+                        let is_method_or_accessor = if dp.r#static {
+                            static_methods.contains_key(&fname)
+                                || static_getters.contains_key(&fname)
+                                || static_setters.contains_key(&fname)
+                        } else {
+                            methods.contains_key(&fname)
+                                || getters.contains_key(&fname)
+                                || setters.contains_key(&fname)
+                        };
+                        if is_method_or_accessor {
+                            continue;
+                        }
                     }
                     let mut ty = if let Some(a) = &dp.type_annotation {
                         self.resolve(&a.type_annotation)

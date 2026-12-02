@@ -146,7 +146,7 @@ impl<'a> Builder<'a> {
     /// Whether a value of a type the box describes answers `prop` with a
     /// value of its own: a layout's field, a class's field or getter, a
     /// view's length and offsets, or a property the API table declares.
-    fn described_holds(&self, t: &Ty, prop: &str) -> bool {
+    pub(in crate::build) fn described_holds(&self, t: &Ty, prop: &str) -> bool {
         match t {
             Ty::Shape(_) => self.a.member_has_field(t, prop),
             Ty::Class(c) => {
@@ -1653,6 +1653,20 @@ impl<'a> Builder<'a> {
                 // default does rather than a conversion there is none of.
                 if b.field_ty(&member, prop).is_some_and(|held| b.ruled_out(&held, &want)) {
                     return Ok((RValue::Use(zero_of(&want, repr)), want.clone(), repr));
+                }
+                // In JS units, a property present on only some arms of a union
+                // reads `undefined` on the arms that do not declare it.
+                if !b.described_holds(&member, prop)
+                    && !matches!(member, Ty::Iface(_) | Ty::Dict(_) | Ty::Any | Ty::Unknown | Ty::Described)
+                    && (want.is_opt() || matches!(want.inner(), Ty::Unknown | Ty::Any | Ty::Undef))
+                {
+                    return Ok(b.convert(
+                        RValue::Use(Operand::Const(Const::Undef)),
+                        Ty::Undef,
+                        Repr::F64,
+                        &want,
+                        repr,
+                    ));
                 }
                 b.member_on((value, member, Repr::F64), prop, node, span)
             });

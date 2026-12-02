@@ -666,6 +666,96 @@ impl<'a> Builder<'a> {
                     pack.spread_tuple(self, src, parts, span)?;
                     continue;
                 }
+                // Unpack a dynamic array or open-tuple spread (`fn(...args)`)
+                // across remaining fixed parameters (and any trailing rest array).
+                if pack.index < pack.fixed
+                    && matches!(ty.inner(), Ty::Array(_) | Ty::OpenTuple(_))
+                {
+                    let src_elem = match ty.inner() {
+                        Ty::Array(e) => (**e).clone(),
+                        Ty::OpenTuple(ot) => match &ot.array {
+                            Ty::Array(e) => (**e).clone(),
+                            _ => ot.rest.clone(),
+                        },
+                        _ => unreachable!(),
+                    };
+                    let src_elem_repr = self.elem_r(&src_elem);
+                    let src_op = self.materialise(RValue::Use(src), ty.clone(), Repr::F64);
+                    let Some(src_local) = src_op.local() else {
+                        return err(self.file, sp.span, "this spread source is not supported");
+                    };
+                    let len = self.into_temp(RValue::Len(src_op.clone()), Ty::Num, Repr::Int);
+                    pack.add_count(self, len.clone());
+                    let mut offset: i64 = 0;
+                    while pack.index < pack.fixed {
+                        let Some((want, wr)) = pack.expected(self) else { break };
+                        let out = self.temp(want.clone(), wr);
+                        let in_bounds = self.into_temp(
+                            RValue::Binary(BinOp::Lt, Operand::Const(Const::Int(offset)), len.clone()),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (present, absent, join) = (self.fresh(), self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: in_bounds, then: present, else_: absent });
+                        self.start(present);
+                        let loaded = self.into_temp(
+                            RValue::Load(Place::Index {
+                                base: src_local,
+                                index: Box::new(Operand::Const(Const::Int(offset))),
+                            }),
+                            src_elem.clone(),
+                            src_elem_repr,
+                        );
+                        let (cv, ct, cr) = self.convert(RValue::Use(loaded), src_elem.clone(), src_elem_repr, &want, wr);
+                        let cv = self.materialise(cv, ct, cr);
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(cv)));
+                        self.terminate(Term::Goto(join));
+                        self.start(absent);
+                        let (uv, ut, ur) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &want, wr);
+                        let uv = self.materialise(uv, ut, ur);
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(uv)));
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                        pack.push(self, Operand::Copy(Place::Local(out)));
+                        offset += 1;
+                    }
+                    if let Some(Ty::Array(rest_elem)) = pack.rest {
+                        let array = pack.array(self, rest_elem);
+                        let rest_repr = self.elem_r(rest_elem);
+                        let idx_local = self.temp(Ty::Num, Repr::Int);
+                        self.emit(StmtKind::Assign(Place::Local(idx_local), RValue::Use(Operand::Const(Const::Int(offset)))));
+                        let (head, body_blk, exit) = (self.fresh(), self.fresh(), self.fresh());
+                        self.terminate(Term::Goto(head));
+                        self.start(head);
+                        let cond = self.into_temp(
+                            RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx_local)), len.clone()),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        self.terminate(Term::If { cond, then: body_blk, else_: exit });
+                        self.start(body_blk);
+                        let loaded = self.into_temp(
+                            RValue::Load(Place::Index {
+                                base: src_local,
+                                index: Box::new(Operand::Copy(Place::Local(idx_local))),
+                            }),
+                            src_elem.clone(),
+                            src_elem_repr,
+                        );
+                        let (cv, ct, cr) = self.convert(RValue::Use(loaded), src_elem.clone(), src_elem_repr, rest_elem, rest_repr);
+                        let cv = self.materialise(cv, ct, cr);
+                        self.push_array(&array, cv, rest_elem, cr);
+                        let next = self.into_temp(
+                            RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx_local)), Operand::Const(Const::Int(1))),
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Assign(Place::Local(idx_local), RValue::Use(next)));
+                        self.terminate(Term::Goto(head));
+                        self.start(exit);
+                    }
+                    continue;
+                }
                 let Some(Ty::Array(elem)) = pack.rest else {
                     return err(self.file, sp.span, "an array spread needs an array rest parameter");
                 };

@@ -644,6 +644,12 @@ impl<'a> Infer<'a> {
                         // tsc picked, where infer found no signature itself.
                         None => match self.checked_parameter(&p.pattern) {
                             Some(t) => t,
+                            None if self.graph.unit(self.file).program.source_type.is_javascript() => {
+                                // Untyped JS files cannot carry TypeScript parameter
+                                // annotations; match `tsc --allowJs` by typing
+                                // uncontextualized lambda parameters as `any`.
+                                Ty::Any
+                            }
                             None => {
                                 self.err(p.span, "cannot infer this parameter's type; annotate it");
                                 Ty::Error

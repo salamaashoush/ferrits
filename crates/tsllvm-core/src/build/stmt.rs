@@ -798,6 +798,18 @@ impl<'a> Builder<'a> {
         let want = want.clone();
         let target = want.clone();
         self.dispatch_members(src, src_ty.inner(), want, Repr::F64, span, move |b, value, member| {
+            if !b.described_holds(&member, name)
+                && !matches!(member, Ty::Iface(_) | Ty::Dict(_) | Ty::Any | Ty::Unknown | Ty::Described)
+                && (target.is_opt() || matches!(target.inner(), Ty::Unknown | Ty::Any | Ty::Undef))
+            {
+                return Ok(b.convert(
+                    RValue::Use(Operand::Const(Const::Undef)),
+                    Ty::Undef,
+                    Repr::F64,
+                    &target,
+                    Repr::F64,
+                ));
+            }
             let held = b.into_temp(RValue::Use(value), member.clone(), Repr::F64);
             let (rv, t, r) = b.member_of(held, &member, name, span)?;
             Ok(b.convert(rv, t, r, &target, Repr::F64))

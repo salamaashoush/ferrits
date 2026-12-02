@@ -1623,7 +1623,11 @@ impl<'a> Infer<'a> {
                     // number out of an argument. A boolean is the same
                     // conversion one step shorter.
                     UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus => {
+                        let js_opt_num = self.graph.unit(self.file).program.source_type.is_javascript()
+                            && matches!(&a, Ty::Opt(i, n) if i.is_num() && !n.null);
                         if !a.is_num()
+                            && !self.is_any_node(u.argument.node_id(), &a)
+                            && !js_opt_num
                             && !matches!(
                                 a.inner(),
                                 Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Bool | Ty::BoolLit(_)
@@ -2194,8 +2198,12 @@ impl<'a> Infer<'a> {
                             self.compatible(&target, &Ty::Unknown);
                             self.compatible(&got, &Ty::Unknown);
                         }
+                        let js_opt_num = self.graph.unit(self.file).program.source_type.is_javascript()
+                            && matches!(&target, Ty::Opt(i, n) if i.is_num() && !n.null)
+                            && (got.is_num() || matches!(&got, Ty::Opt(i, n) if i.is_num() && !n.null));
                         let ok = dynamic
                             || dynamic_num
+                            || js_opt_num
                             || (target.is_num() && got.is_num())
                             || big
                             || (target == Ty::Str
@@ -6679,6 +6687,32 @@ impl<'a> Infer<'a> {
             // The result is the union of the types each arm returns.
             (Ty::Sum(u), _) => {
                 let members = self.a.sums[*u as usize].members.clone();
+                // In JS units, reading or destructuring a property present on
+                // some union members and absent on others (e.g.
+                // `const { groups, resources } = options` on a descriptor union)
+                // yields `undefined` on the arms that lack it.
+                if self.graph.unit(self.file).program.source_type.is_javascript() {
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let mut values = UnionParts::default();
+                    let mut found_any = false;
+                    let mut missing_any = false;
+                    for member in &members {
+                        let ty = self.tc_member_of(member.clone(), prop, span);
+                        if ty == Ty::Error {
+                            missing_any = true;
+                        } else {
+                            found_any = true;
+                            self.collect_member(ty, &mut values);
+                        }
+                    }
+                    self.quiet = quiet;
+                    if found_any {
+                        if missing_any {
+                            self.collect_member(Ty::Undef, &mut values);
+                        }
+                        return self.assemble_union(span, values);
+                    }
+                }
                 let mut values = UnionParts::default();
                 for member in members {
                     let ty = self.tc_member_of(member, prop, span);

@@ -147,6 +147,32 @@ impl<'a> Infer<'a> {
                 if dict_has_num && found.as_ref().is_some_and(|t| *t != Ty::Num) {
                     found = None;
                 }
+                // In JS units, heterogeneous writes into a dictionary literal
+                // (e.g. `cache[k] = obj; cache[k] = null;` or mixed value shapes)
+                // still prove the object is a dictionary rather than an empty `{}`.
+                if found.is_none() && self.graph.unit(self.file).program.source_type.is_javascript() {
+                    let mut parts = UnionParts::default();
+                    let mut any_valid = false;
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    for expr in &args {
+                        let t = self.tc_expr(expr, None).widen_lits();
+                        if !matches!(t, Ty::Error | Ty::Never | Ty::Void) {
+                            any_valid = true;
+                            self.collect_member(t, &mut parts);
+                        }
+                    }
+                    self.quiet = quiet;
+                    if dict_has_num {
+                        any_valid = true;
+                        self.collect_member(Ty::Num, &mut parts);
+                    }
+                    found = Some(if any_valid {
+                        let joined = self.assemble_union(Span::default(), parts);
+                        if matches!(joined, Ty::Error | Ty::Never) { Ty::Any } else { joined }
+                    } else {
+                        Ty::Any
+                    });
+                }
                 found
             }
         } else {
