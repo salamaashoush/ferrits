@@ -256,6 +256,7 @@ typedef struct {
   TsString *colorSpace;
   TsGpuValue *device;
   TsString *format;
+  TsString *presentMode;
   TsString *toneMappingMode;
   double usage;
   TsArray *viewFormats;

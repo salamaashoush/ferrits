@@ -238,7 +238,7 @@ impl Unit {
             || n.starts_with("vendor/zlib-ng/")
             || n.starts_with("vendor/whatwg/")
             || n.starts_with("http")
-            || n.starts_with("dom")
+            || n == "dom_api.c"
             || matches!(
                 n,
                 "url.c"

@@ -59,11 +59,13 @@ export interface GPUBindGroupDescriptor extends GPUObjectDescriptorBase {
 }
 export interface GPUComputePassDescriptor extends GPUObjectDescriptorBase { timestampWrites?: GPUComputePassTimestampWrites; }
 export interface GPUPipelineErrorInit { reason: GPUPipelineErrorReason; }
+export type GPUPresentMode = "fifo" | "fifo-relaxed" | "mailbox" | "immediate";
 export interface GPUCanvasToneMapping { mode?: GPUCanvasToneMappingMode; }
 export interface GPUCanvasConfiguration {
   device: GPUDevice; format: GPUTextureFormat; usage?: number;
   viewFormats?: GPUTextureFormat[]; colorSpace?: "srgb" | "display-p3";
   toneMapping?: GPUCanvasToneMapping; alphaMode?: GPUCanvasAlphaMode;
+  presentMode?: GPUPresentMode;
 }
 // The window a context presents to: `@tsllvm/window`'s `Window` is one, and
 // the browser bridge resolves the same id to the canvas its host owns.
@@ -104,12 +106,13 @@ export interface GPUExternalTextureDescriptor extends GPUObjectDescriptorBase {
 export interface GPUOrigin2DDict { x?: number; y?: number; }
 export type GPUOrigin2D = number[] | GPUOrigin2DDict;
 // An image a desktop program can copy into a texture: `tsllvm:canvas`'s
-// `ImageBitmap`, `ImageData` and `OffscreenCanvas` are each one, and each
-// knows where its pixels are. The copy is theirs to make because what makes
-// it is Skia, which a program that never draws in two dimensions never links.
+// `ImageBitmap`, `ImageData` and `OffscreenCanvas`, plus `tsllvm:webcodecs`'s
+// `VideoFrame`, each implement this interface. The copy is theirs to make
+// because what makes it is Skia, which a program that never draws in two
+// dimensions or decodes video never links.
 export interface GPUCopyExternalImageSource {
-  readonly width: number;
-  readonly height: number;
+  _externalWidth(): number;
+  _externalHeight(): number;
   _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void;
 }
 // A copy the queue has checked, with every coordinate resolved.
@@ -679,49 +682,41 @@ class GPUCommands extends GPUObject {
   insertDebugMarker(label: string): void { raw.debug(this._handle, 2, label.toWellFormed()); }
 }
 
-// A `BufferSource` as the runtime takes one: its storage, the byte offset it
-// starts at, and how many bytes the caller asked for.
-function bufferSource(data: GPUAllowSharedBufferSource, dataOffset: number,
-    size: number | undefined, what: string): { storage: ArrayBuffer | SharedArrayBuffer; offset: number; bytes: number } {
-  let storage: ArrayBuffer | SharedArrayBuffer;
-  let byteOffset = 0;
-  let byteLength = 0;
-  let elementSize = 1;
-  if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) {
-    storage = data;
-    byteLength = data.byteLength;
-  } else {
-    if (!ArrayBuffer.isView(data)) throw new TypeError("Expected a BufferSource");
-    storage = data.buffer;
-    byteOffset = data.byteOffset;
-    byteLength = data.byteLength;
-    if (data instanceof Int16Array || data instanceof Uint16Array || data instanceof Float16Array)
-      elementSize = 2;
-    else if (data instanceof Int32Array || data instanceof Uint32Array || data instanceof Float32Array)
-      elementSize = 4;
-    else if (data instanceof Float64Array || data instanceof BigInt64Array || data instanceof BigUint64Array)
-      elementSize = 8;
-  }
-  if (storage instanceof ArrayBuffer && storage.detached)
-    throw new TypeError("Cannot read a detached ArrayBuffer");
-  const offset = size64(dataOffset) * elementSize;
-  const bytes = size === undefined ? byteLength - offset : size64(size) * elementSize;
-  if (offset > byteLength || bytes > byteLength - offset || bytes % 4 !== 0)
-    throw new DOMException(`Invalid source range for ${what}`, "OperationError");
-  return { storage, offset: byteOffset + offset, bytes };
-}
-
 class GPUBindingCommands extends GPUCommands {
   setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets?: number[]): void;
   setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsetsData: Uint32Array,
     dynamicOffsetsDataStart: number, dynamicOffsetsDataLength: number): void;
   setImmediates(rangeOffset: number, data: GPUAllowSharedBufferSource,
     dataOffset: number = 0, dataSize?: number): void {
-    const source = bufferSource(data, dataOffset, dataSize, "GPUBindingCommandsMixin.setImmediates");
+    let storage: ArrayBuffer | SharedArrayBuffer;
+    let byteOffset = 0;
+    let byteLength = 0;
+    let elementSize = 1;
+    if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) {
+      storage = data;
+      byteLength = data.byteLength;
+    } else {
+      if (!ArrayBuffer.isView(data)) throw new TypeError("Expected a BufferSource");
+      storage = data.buffer;
+      byteOffset = data.byteOffset;
+      byteLength = data.byteLength;
+      if (data instanceof Int16Array || data instanceof Uint16Array || data instanceof Float16Array)
+        elementSize = 2;
+      else if (data instanceof Int32Array || data instanceof Uint32Array || data instanceof Float32Array)
+        elementSize = 4;
+      else if (data instanceof Float64Array || data instanceof BigInt64Array || data instanceof BigUint64Array)
+        elementSize = 8;
+    }
+    if (storage instanceof ArrayBuffer && storage.detached)
+      throw new TypeError("Cannot read a detached ArrayBuffer");
+    const offset = size64(dataOffset) * elementSize;
+    const bytes = dataSize === undefined ? byteLength - offset : size64(dataSize) * elementSize;
+    if (offset > byteLength || bytes > byteLength - offset || bytes % 4 !== 0)
+      throw new DOMException("Invalid source range for GPUBindingCommandsMixin.setImmediates", "OperationError");
     const at = size32(rangeOffset);
-    if (source.storage instanceof SharedArrayBuffer)
-      raw.setSharedImmediates(this._handle, at, source.storage, source.offset, source.bytes);
-    else raw.setImmediates(this._handle, at, source.storage, source.offset, source.bytes);
+    if (storage instanceof SharedArrayBuffer)
+      raw.setSharedImmediates(this._handle, at, storage, byteOffset + offset, bytes);
+    else raw.setImmediates(this._handle, at, storage, byteOffset + offset, bytes);
   }
   setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets?: number[] | Uint32Array,
     start: number = 0, length?: number): void {
@@ -756,6 +751,28 @@ class GPUBindingCommands extends GPUCommands {
 }
 
 class GPURenderCommands extends GPUBindingCommands {
+  override setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets?: number[]): void;
+  override setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsetsData: Uint32Array,
+    dynamicOffsetsDataStart: number, dynamicOffsetsDataLength: number): void;
+  override setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets?: number[] | Uint32Array,
+    start: number = 0, length?: number): void {
+    const handle = bindGroup === null ? null : bindGroup._handle;
+    if (dynamicOffsets === undefined) {
+      raw.setRenderBindGroup(this._handle, index, handle, NO_DYNAMIC_OFFSETS, 0, 0, false);
+      return;
+    }
+    this._renderWithOffsets(index, handle, dynamicOffsets, start, length);
+  }
+  private _renderWithOffsets(index: number, handle: GPUValue | null, dynamicOffsets: number[] | Uint32Array,
+    start: number, length?: number): void {
+    if (dynamicOffsets instanceof Uint32Array) {
+      raw.setRenderBindGroup(this._handle, index, handle, dynamicOffsets, start,
+        length ?? dynamicOffsets.length, true);
+      return;
+    }
+    raw.setBindGroupNumbers(this._handle, index, handle, dynamicOffsets, start,
+      length ?? dynamicOffsets.length);
+  }
   setPipeline(pipeline: GPURenderPipeline): void { raw.setRenderPipeline(this._handle, pipeline._handle); }
   setVertexBuffer(slot: number, buffer: GPUBuffer | null, offset: number = 0, size?: number): void {
     raw.setVertexBuffer(this._handle, slot, buffer === null ? null : buffer._handle, offset, size ?? 0, size !== undefined);
@@ -1091,10 +1108,11 @@ export class GPUCanvasContext<C = GPUCanvasTarget> {
     const colorSpace = configuration.colorSpace ?? "srgb";
     const toneMappingMode = configuration.toneMapping?.mode ?? "standard";
     const alphaMode = configuration.alphaMode ?? "opaque";
+    const presentMode = configuration.presentMode ?? "fifo";
     raw.configureCanvas(handle, { device: configuration.device._handle,
-      format: configuration.format, usage, viewFormats, colorSpace, toneMappingMode, alphaMode });
+      format: configuration.format, usage, viewFormats, colorSpace, toneMappingMode, alphaMode, presentMode });
     this.settings = { device: configuration.device, format: configuration.format, usage,
-      viewFormats: formats, colorSpace, toneMapping: { mode: toneMappingMode }, alphaMode };
+      viewFormats: formats, colorSpace, toneMapping: { mode: toneMappingMode }, alphaMode, presentMode };
     this.forget();
   }
 
@@ -1215,6 +1233,28 @@ export class GPUComputePipeline extends GPUPipeline {}
 export class GPURenderPipeline extends GPUPipeline {}
 
 export class GPUComputePassEncoder extends GPUBindingCommands {
+  override setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets?: number[]): void;
+  override setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsetsData: Uint32Array,
+    dynamicOffsetsDataStart: number, dynamicOffsetsDataLength: number): void;
+  override setBindGroup(index: number, bindGroup: GPUBindGroup | null, dynamicOffsets?: number[] | Uint32Array,
+    start: number = 0, length?: number): void {
+    const handle = bindGroup === null ? null : bindGroup._handle;
+    if (dynamicOffsets === undefined) {
+      raw.setComputeBindGroup(this._handle, index, handle, NO_DYNAMIC_OFFSETS, 0, 0, false);
+      return;
+    }
+    this._computeWithOffsets(index, handle, dynamicOffsets, start, length);
+  }
+  private _computeWithOffsets(index: number, handle: GPUValue | null, dynamicOffsets: number[] | Uint32Array,
+    start: number, length?: number): void {
+    if (dynamicOffsets instanceof Uint32Array) {
+      raw.setComputeBindGroup(this._handle, index, handle, dynamicOffsets, start,
+        length ?? dynamicOffsets.length, true);
+      return;
+    }
+    raw.setBindGroupNumbers(this._handle, index, handle, dynamicOffsets, start,
+      length ?? dynamicOffsets.length);
+  }
   setPipeline(pipeline: GPUComputePipeline): void { raw.setComputePipeline(this._handle, pipeline._handle); }
   dispatchWorkgroups(x: number, y: number = 1, z: number = 1): void {
     raw.dispatchWorkgroups(this._handle, x, y, z);
@@ -1343,7 +1383,7 @@ export class GPUQueue extends GPUObject {
     }
     const size = extent3D(copySize);
     const image = source.source;
-    if (sourceX + size.width > image.width || sourceY + size.height > image.height
+    if (sourceX + size.width > image._externalWidth() || sourceY + size.height > image._externalHeight()
         || size.depthOrArrayLayers > 1) {
       throw new Error("OperationError: the copy reaches outside the source image");
     }

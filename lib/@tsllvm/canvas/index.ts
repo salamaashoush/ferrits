@@ -1047,6 +1047,13 @@ function narrowTexels(rgba: Uint8Array, format: string, count: number): Uint8Arr
 
 /// `copyExternalImageToTexture` for any image the 2D context has.
 ///
+/// Copies a Skia image handle directly into a WebGPU texture (or via readback
+/// for formats Skia Graphite does not render to directly). Used by ImageBitmap,
+/// ImageData, OffscreenCanvas, and VideoFrame.
+export function _copySkiaImageToTexture(handle: SkiaValue, queue: GPUQueue, copy: GPUExternalImageCopy): void {
+  copyImage(handle, queue, copy);
+}
+
 /// On the destination's own device Skia draws the image into the texture,
 /// which is one pass on the GPU and nothing through memory. Where it cannot,
 /// a texture on a device no canvas draws on or a format Skia does not render
@@ -1222,6 +1229,9 @@ export class ImageBitmap {
   /// closed bitmap.
   _handleOrNull(): SkiaValue | null { return this._handle; }
 
+  _externalWidth(): number { return this.width; }
+  _externalHeight(): number { return this.height; }
+
   _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void {
     copyImage(this._live(), queue, copy);
   }
@@ -1287,6 +1297,9 @@ export class ImageData {
     this.height = rows;
     this.data = widthOrData;
   }
+
+  _externalWidth(): number { return this.width; }
+  _externalHeight(): number { return this.height; }
 
   _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void {
     copyImage(raw.imagePixels(this.data, this.width, this.height), queue, copy);
@@ -1703,6 +1716,9 @@ export class OffscreenCanvas {
     if (image !== null) return image;
     return raw.snapshot(this._surface());
   }
+
+  _externalWidth(): number { return this._width; }
+  _externalHeight(): number { return this._height; }
 
   _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void {
     copyImage(this._imageOrTransparent(), queue, copy);

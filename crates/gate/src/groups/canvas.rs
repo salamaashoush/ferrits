@@ -52,12 +52,17 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
     out.push(Check::new(GROUP, "a window dies of SIGTERM", move |ctx| dies_of_sigterm(ctx, &signal)));
     let pads = Program::load(&ctx.root, &ctx.root.join(GAMEPADS));
     out.push(Check::new(GROUP, pads.name.clone(), move |ctx| gamepads(ctx, &pads)));
+    let raf = Program::load(&ctx.root, &ctx.root.join(RAF_LISTENERS));
+    out.push(Check::new(GROUP, raf.name.clone(), move |ctx| gamepads(ctx, &raf)));
     out
 }
 
 /// The Gamepad API over whatever pads the machine has. It needs the window
 /// system SDL's gamepads start under and nothing of Dawn or Skia.
 const GAMEPADS: &str = "tests/window/gamepads.ts";
+/// Window `requestAnimationFrame` / `cancelAnimationFrame` and DOM-style
+/// `addEventListener` / `removeEventListener` over the native event pump.
+const RAF_LISTENERS: &str = "tests/window/raf_listeners.ts";
 
 fn gamepads(ctx: &Ctx, p: &Program) -> Outcome {
     let built = match build::build(ctx, p, &["--rc-check"]) {

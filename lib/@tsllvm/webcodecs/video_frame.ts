@@ -13,7 +13,8 @@
 
 import * as raw from "tsllvm:webcodecs/raw";
 import * as canvasRaw from "tsllvm:canvas/raw";
-import { ImageBitmap, OffscreenCanvas } from "tsllvm:canvas";
+import { ImageBitmap, OffscreenCanvas, _copySkiaImageToTexture } from "tsllvm:canvas";
+import type { GPUQueue, GPUExternalImageCopy } from "tsllvm:webgpu";
 import { DOMRectReadOnly, type DOMRectInit } from "tsllvm:geometry";
 import { type AllowSharedBufferSource, bytesOf, domException } from "./buffers.ts";
 import { VideoColorSpace, colorSpaceOf, type VideoColorSpaceInit } from "./color_space.ts";
@@ -547,6 +548,15 @@ export class VideoFrame {
 
   _canvasWidth(): number { return this.displayWidth; }
   _canvasHeight(): number { return this.displayHeight; }
+  _externalWidth(): number { return this.displayWidth; }
+  _externalHeight(): number { return this.displayHeight; }
+  _copyExternalImage(queue: GPUQueue, copy: GPUExternalImageCopy): void {
+    const image = this._canvasImage();
+    if (image === null) {
+      throw domException("InvalidStateError", "Failed to execute 'copyExternalImageToTexture': The VideoFrame has been closed.");
+    }
+    _copySkiaImageToTexture(image, queue, copy);
+  }
 }
 
 // Pixels of four bytes turned clockwise by `rotation` and then mirrored

@@ -149,7 +149,7 @@ records! {
         access: Str, format: Str
     }
     GPUComputePipelineDescriptorRaw { label: Str, layout: (Opt<GPUValue>), module: GPUValue, entryPoint: Str, hasEntryPoint: Bool, constantNames: [Str], constantValues: (Prim<F64>) }
-    GPUCanvasConfigurationRaw { device: GPUValue, format: Str, usage: Num, viewFormats: [Str], colorSpace: Str, toneMappingMode: Str, alphaMode: Str }
+    GPUCanvasConfigurationRaw { device: GPUValue, format: Str, usage: Num, viewFormats: [Str], colorSpace: Str, toneMappingMode: Str, alphaMode: Str, presentMode: Str }
     // The two the runtime answers with rather than reads, in the order the
     // specification's interfaces enumerate them.
     GPUCompilationMessageRaw { message: Str, type: Str, lineNum: Num, linePos: Num, offset: Num, length: Num }

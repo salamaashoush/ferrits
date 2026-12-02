@@ -622,7 +622,6 @@ pub fn component_of(name: &str) -> crate::runtime::units::Component {
             "ts_elem_ws",
             "ts_elem_wssrv",
             "ts_elem_http",
-            "ts_elem_js",
             "ts_elem_pg",
             "ts_elem_pg_pool",
             "ts_elem_pg_stmt",

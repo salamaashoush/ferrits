@@ -406,6 +406,14 @@ void ts_gpu_canvas_configure(TsGpuValue *value, TsRecGPUCanvasConfigurationRaw *
     canvas->surface = gpu_canvas_surface(value->parent, canvas);
     if (!canvas->surface) tsi_throw_dom("NotSupportedError", "Cannot recreate the native WebGPU surface");
   }
+  WGPUPresentMode present_mode = WGPUPresentMode_Fifo;
+  if (input->presentMode && input->presentMode->len > 0) {
+    if (tsi_gpu_text_is(input->presentMode, "fifo")) present_mode = WGPUPresentMode_Fifo;
+    else if (tsi_gpu_text_is(input->presentMode, "fifo-relaxed")) present_mode = WGPUPresentMode_FifoRelaxed;
+    else if (tsi_gpu_text_is(input->presentMode, "mailbox")) present_mode = WGPUPresentMode_Mailbox;
+    else if (tsi_gpu_text_is(input->presentMode, "immediate")) present_mode = WGPUPresentMode_Immediate;
+    else tsi_throw_named("TypeError", "Invalid WebGPU presentMode (expected fifo, fifo-relaxed, mailbox, or immediate)");
+  }
   WGPUSurfaceCapabilities capabilities = WGPU_SURFACE_CAPABILITIES_INIT;
   WGPUStatus status = tsi_gpu.SurfaceGetCapabilities(canvas->surface,
       input->device->parent->handle.adapter, &capabilities);
@@ -415,10 +423,10 @@ void ts_gpu_canvas_configure(TsGpuValue *value, TsRecGPUCanvasConfigurationRaw *
   for (size_t i = 0; i < capabilities.alphaModeCount; i++)
     if (capabilities.alphaModes[i] == alpha) supported_alpha = true;
   for (size_t i = 0; i < capabilities.presentModeCount; i++)
-    if (capabilities.presentModes[i] == WGPUPresentMode_Fifo) supported_present = true;
+    if (capabilities.presentModes[i] == present_mode) supported_present = true;
   tsi_gpu.SurfaceCapabilitiesFreeMembers(capabilities);
   if (status != WGPUStatus_Success || !supported_format || !supported_alpha || !supported_present)
-    tsi_throw_dom("NotSupportedError", "The native surface does not support the requested canvas format, alpha mode, or FIFO presentation");
+    tsi_throw_dom("NotSupportedError", "The native surface does not support the requested canvas format, alpha mode, or presentation mode");
   uint32_t width, height;
   if (!gpu_canvas_pixels(canvas, &width, &height))
     tsi_throw_dom("InvalidStateError", "Cannot query the WebGPU window pixel size");
@@ -456,7 +464,7 @@ void ts_gpu_canvas_configure(TsGpuValue *value, TsRecGPUCanvasConfigurationRaw *
   canvas->configuration.viewFormats = view_formats;
   canvas->configuration.viewFormatCount = (size_t)formats->len;
   canvas->configuration.alphaMode = alpha;
-  canvas->configuration.presentMode = WGPUPresentMode_Fifo;
+  canvas->configuration.presentMode = present_mode;
   tsi_gpu.SurfaceConfigure(canvas->surface, &canvas->configuration);
 }
 

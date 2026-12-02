@@ -391,13 +391,24 @@ void ts_gpu_render_set_group(TsGpuValue *encoder, double index, TsGpuValue *grou
   if (first > available || count > available - first || (uint64_t)count > SIZE_MAX / sizeof(uint32_t))
     tsi_throw_named("RangeError", "WebGPU dynamic offset range is out of bounds");
   size_t bytes = (size_t)count * sizeof(uint32_t);
-  // A dynamic offset list is one or two entries in every program that has
-  // one, so the copy Dawn reads from is a few words of this frame rather
-  // than an allocation and a release per call.
+  const uint8_t *src = (const uint8_t *)offsets->data + (size_t)first * sizeof(uint32_t);
+  if (count == 0) {
+    if (pass) tsi_gpu.RenderPassEncoderSetBindGroup(encoder->handle.render_pass, slot, binding, 0, NULL);
+    else tsi_gpu.RenderBundleEncoderSetBindGroup(encoder->handle.bundle_encoder, slot, binding, 0, NULL);
+    return;
+  }
+  if (((uintptr_t)src & (alignof(uint32_t) - 1)) == 0) {
+    if (pass) tsi_gpu.RenderPassEncoderSetBindGroup(encoder->handle.render_pass, slot, binding, count,
+        (const uint32_t *)(const void *)src);
+    else tsi_gpu.RenderBundleEncoderSetBindGroup(encoder->handle.bundle_encoder, slot, binding, count,
+        (const uint32_t *)(const void *)src);
+    return;
+  }
+  // Misaligned fallback: copy into stack/heap buffer before handing to Dawn.
   uint32_t inline_values[GPU_INLINE_OFFSETS];
   bool heap = count > GPU_INLINE_OFFSETS;
-  uint32_t *values = count ? (heap ? tsi_bump_k(bytes, TS_K_MISC) : inline_values) : NULL;
-  if (count) memcpy(values, offsets->data + (size_t)first * sizeof(uint32_t), bytes);
+  uint32_t *values = heap ? tsi_bump_k(bytes, TS_K_MISC) : inline_values;
+  memcpy(values, src, bytes);
   if (pass) tsi_gpu.RenderPassEncoderSetBindGroup(encoder->handle.render_pass, slot, binding, count, values);
   else tsi_gpu.RenderBundleEncoderSetBindGroup(encoder->handle.bundle_encoder, slot, binding, count, values);
   if (heap && values) tsi_bump_free(values, bytes);

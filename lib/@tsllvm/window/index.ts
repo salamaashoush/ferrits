@@ -84,8 +84,23 @@ function capability(mask: number, field: number): WindowCapability {
   return "unknown";
 }
 
+export type WindowFrameCallback = (timeStamp: number) => void;
+export type WindowEventListener = (event: WindowEvent) => void;
+
+interface RafEntry {
+  id: number;
+  cb: WindowFrameCallback;
+}
+
 export class Window {
   private handle: number;
+  private rafNextId = 1;
+  private rafQueue: RafEntry[] = [];
+  private rafPumping = false;
+  private rafAbort: AbortController | null = null;
+  private listeners = new Map<string, WindowEventListener[]>();
+  private eventPumping = false;
+  private eventAbort: AbortController | null = null;
 
   constructor(options: WindowOptions = {}) {
     let flags = 0;
@@ -175,7 +190,129 @@ export class Window {
     }
   }
 
+  /// Vsync-aligned animation frame scheduling (standard `requestAnimationFrame`
+  /// semantics over `nextFrame`, automatically stopping when the queue drains).
+  requestAnimationFrame(callback: WindowFrameCallback): number {
+    if (this.closed) return 0;
+    const id = this.rafNextId++;
+    this.rafQueue.push({ id, cb: callback });
+    if (!this.rafPumping) {
+      this.rafPumping = true;
+      void this.pumpFrames();
+    }
+    return id;
+  }
+
+  cancelAnimationFrame(id: number): void {
+    const queue = this.rafQueue;
+    for (let i = 0; i < queue.length; i++) {
+      if (queue[i]!.id === id) {
+        queue.splice(i, 1);
+        break;
+      }
+    }
+    if (queue.length === 0 && this.rafAbort !== null) {
+      this.rafAbort.abort();
+      this.rafAbort = null;
+    }
+  }
+
+  private async pumpFrames(): Promise<void> {
+    try {
+      while (!this.closed && this.rafQueue.length > 0) {
+        const ac = new AbortController();
+        this.rafAbort = ac;
+        let frame: WindowFrame | null;
+        try {
+          frame = await this.nextFrame(ac.signal);
+        } catch {
+          if (this.rafAbort === ac) this.rafAbort = null;
+          continue;
+        }
+        if (this.rafAbort === ac) this.rafAbort = null;
+        if (frame === null || this.closed) break;
+        const batch = this.rafQueue;
+        this.rafQueue = [];
+        for (let i = 0; i < batch.length; i++) {
+          if (this.closed) break;
+          batch[i]!.cb(frame.timeStamp);
+        }
+      }
+    } finally {
+      this.rafPumping = false;
+      this.rafAbort = null;
+    }
+  }
+
+  /// Standard DOM-style event listeners over the window's native event stream.
+  addEventListener(type: string, listener: WindowEventListener): void {
+    if (this.closed) return;
+    let list = this.listeners.get(type);
+    if (list === undefined) {
+      list = [];
+      this.listeners.set(type, list);
+    }
+    if (list.indexOf(listener) < 0) list.push(listener);
+    if (!this.eventPumping) {
+      this.eventPumping = true;
+      void this.pumpEvents();
+    }
+  }
+
+  removeEventListener(type: string, listener: WindowEventListener): void {
+    const list = this.listeners.get(type);
+    if (list === undefined) return;
+    const idx = list.indexOf(listener);
+    if (idx >= 0) list.splice(idx, 1);
+    if (list.length === 0) this.listeners.delete(type);
+    if (this.listeners.size === 0 && this.eventAbort !== null) {
+      this.eventAbort.abort();
+      this.eventAbort = null;
+    }
+  }
+
+  private async pumpEvents(): Promise<void> {
+    try {
+      while (!this.closed && this.listeners.size > 0) {
+        const ac = new AbortController();
+        this.eventAbort = ac;
+        let ev: WindowEvent | null;
+        try {
+          ev = await this.nextEvent(ac.signal);
+        } catch {
+          if (this.eventAbort === ac) this.eventAbort = null;
+          continue;
+        }
+        if (this.eventAbort === ac) this.eventAbort = null;
+        if (ev === null || this.closed) break;
+        const list = this.listeners.get(ev.type);
+        if (list !== undefined && list.length > 0) {
+          const snapshot = list.slice();
+          for (let i = 0; i < snapshot.length; i++) {
+            if (this.closed) break;
+            snapshot[i]!(ev);
+          }
+        }
+      }
+    } finally {
+      this.eventPumping = false;
+      this.eventAbort = null;
+    }
+  }
+
   ref(): void { raw.ref(this.handle, true); }
   unref(): void { raw.ref(this.handle, false); }
-  close(): void { raw.close(this.handle); }
+  close(): void {
+    this.rafQueue = [];
+    if (this.rafAbort !== null) {
+      this.rafAbort.abort();
+      this.rafAbort = null;
+    }
+    this.listeners.clear();
+    if (this.eventAbort !== null) {
+      this.eventAbort.abort();
+      this.eventAbort = null;
+    }
+    raw.close(this.handle);
+  }
 }

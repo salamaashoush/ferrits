@@ -1727,10 +1727,20 @@ void ts_gpu_compute_group(TsGpuValue *pass, double index, TsGpuValue *group,
       (uint64_t)count > SIZE_MAX / sizeof(uint32_t))
     tsi_throw_named("RangeError", "WebGPU dynamic offset range is out of bounds");
   size_t bytes = (size_t)count * sizeof(uint32_t);
+  const uint8_t *src = (const uint8_t *)offsets->data + (size_t)first * sizeof(uint32_t);
+  if (count == 0) {
+    tsi_gpu.ComputePassEncoderSetBindGroup(pass->handle.compute_pass, slot, binding, 0, NULL);
+    return;
+  }
+  if (((uintptr_t)src & (alignof(uint32_t) - 1)) == 0) {
+    tsi_gpu.ComputePassEncoderSetBindGroup(pass->handle.compute_pass, slot, binding, count,
+        (const uint32_t *)(const void *)src);
+    return;
+  }
   uint32_t inline_values[GPU_INLINE_OFFSETS];
   bool heap = count > GPU_INLINE_OFFSETS;
-  uint32_t *values = count ? (heap ? tsi_xalloc_uninit_k(bytes, TS_K_MISC) : inline_values) : NULL;
-  if (count) memcpy(values, offsets->data + (size_t)first * sizeof(uint32_t), bytes);
+  uint32_t *values = heap ? tsi_xalloc_uninit_k(bytes, TS_K_MISC) : inline_values;
+  memcpy(values, src, bytes);
   tsi_gpu.ComputePassEncoderSetBindGroup(pass->handle.compute_pass, slot, binding, count, values);
   if (heap && values) { tsi_stat_release(bytes); free(values); }
 }
