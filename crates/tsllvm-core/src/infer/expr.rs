@@ -6105,7 +6105,7 @@ impl<'a> Infer<'a> {
             // tables (`const MAP = { grad: 0.9, ... }; MAP[unit]`) follow the
             // same rule.
             if let Ty::Shape(shape) = obj.inner()
-                && (matches!(k.inner(), Ty::Str) || k.is_num())
+                && (matches!(k.inner(), Ty::Str | Ty::Any | Ty::Unknown) || k.is_num())
                 && !self.a.shapes[*shape as usize].fields.is_empty()
                 && (matches!(m.object.without_parentheses(), Expression::ObjectExpression(_))
                     || self.graph.unit(self.file).program.source_type.is_javascript())
@@ -6125,6 +6125,34 @@ impl<'a> Infer<'a> {
                 return out;
             }
             if let Ty::StrSet(names) = k.inner().clone() {
+                // In JS units, indexing a lookup-table shape with a broader union
+                // of string literals (e.g. `blendModeIds[value] || 0`) yields
+                // `undefined` for keys absent from the table.
+                if let Ty::Shape(shape) = obj.inner()
+                    && self.graph.unit(self.file).program.source_type.is_javascript()
+                    && names.iter().any(|n| self.a.shapes[*shape as usize].field(n).is_none())
+                {
+                    let present: Vec<(String, Ty)> = names
+                        .iter()
+                        .filter_map(|n| {
+                            self.a.shapes[*shape as usize]
+                                .field(n)
+                                .map(|(_, f)| (n.clone(), f.ty.clone()))
+                        })
+                        .collect();
+                    let present_names: Vec<String> = present.iter().map(|(n, _)| n.clone()).collect();
+                    self.record_index_key(m.expression.node_id(), IndexKey::Fields(present_names));
+                    let mut members = UnionParts::default();
+                    for (_, t) in &present {
+                        self.collect_member(t.clone(), &mut members);
+                    }
+                    self.collect_member(Ty::Undef, &mut members);
+                    let out = self.assemble_union(m.span, members);
+                    for (_, t) in &present {
+                        self.compatible(t, &out);
+                    }
+                    return out;
+                }
                 self.record_index_key(m.expression.node_id(), IndexKey::Set(names.clone()));
                 let mut members = UnionParts::default();
                 let mut fields = Vec::new();

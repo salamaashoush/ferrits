@@ -257,6 +257,9 @@ impl<'a> Builder<'a> {
     fn var_decl_boxed(&mut self, decl: &'a VariableDeclaration<'a>) -> R<Vec<LocalId>> {
         let mut boxed_locals = Vec::new();
         for d in &decl.declarations {
+            if self.a.js_enum_decls.contains(&d.node_id()) {
+                continue;
+            }
             // A declarator that names a module was resolved at compile time
             // and has nothing to store.
             if self.module_binding(d) {

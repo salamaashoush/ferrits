@@ -3023,6 +3023,11 @@ pub struct Analysis {
     pub mixin_calls: HashSet<NodeId>,
     /// Object literals whose members are compiled directly as members of their target class.
     pub mixin_objects: HashSet<NodeId>,
+    /// VariableDeclarator node ids of compiled TypeScript enum IIFEs in JS units
+    /// (`var E = ((E2) => { E2[E2["A"] = 1] = "A"; return E2; })(E || {})`).
+    pub js_enum_decls: HashSet<NodeId>,
+    /// Symbols bound by compiled TypeScript enum IIFEs (exported as `Enum`, not `var`).
+    pub js_enum_syms: HashSet<SymbolId>,
     /// Constructor `SymbolId` -> `ClassInfo` name for ES5 prototype classes.
     pub es5_ctor_syms: HashMap<SymbolId, String>,
     /// Assignment `NodeId`s that belong to ES5 prototype class definitions

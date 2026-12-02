@@ -838,11 +838,13 @@ impl<'a> Infer<'a> {
             // Through whatever re-exported it, so a barrel's export names the
             // binding that has a global rather than the one in the middle.
             let sym = self.a.aliased(sym);
-            e.var = Some(sym);
-            // A binding another file reads has to be a module global; nothing
-            // else gives that file a way to reach it.
-            self.a.captured.insert(sym);
-            self.a.is_global.insert(sym);
+            if !self.a.js_enum_syms.contains(&sym) {
+                e.var = Some(sym);
+                // A binding another file reads has to be a module global; nothing
+                // else gives that file a way to reach it.
+                self.a.captured.insert(sym);
+                self.a.is_global.insert(sym);
+            }
         }
         e
     }
@@ -8040,6 +8042,48 @@ impl<'a> Infer<'a> {
         {
             return intersection;
         }
+        // Distribute `A & (B | C)` -> `(A & B) | (A & C)` when one arm is a
+        // union/sum of object/shape/class/iface layouts (e.g.
+        // `ShaderWithGroupsDescriptor & (GlShaderWith | GpuShaderWith)`).
+        if let Some((ui, expanded)) = parts.iter().enumerate().find_map(|(idx, p)| {
+            if p.is_opt() {
+                return None;
+            }
+            let ms: Vec<Ty> = match p {
+                Ty::Sum(sid) => {
+                    let s = self.a.sums.get(*sid as usize)?;
+                    if s.members.len() > 16
+                        || s.members.is_empty()
+                        || crate::api::object::open_object(&s.members)
+                    {
+                        return None;
+                    }
+                    s.members.clone()
+                }
+                Ty::Union(uid) => {
+                    let u = self.a.unions.get(*uid as usize)?;
+                    if u.members.len() > 16 || u.members.is_empty() {
+                        return None;
+                    }
+                    u.members.iter().map(|(_, owner)| self.a.member_ty(owner)).collect()
+                }
+                _ => return None,
+            };
+            ms.iter()
+                .all(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Union(_) | Ty::Dict(_)))
+                .then_some((idx, ms))
+        }) {
+            let mut out = UnionParts::default();
+            for member in expanded {
+                let mut sub = parts.clone();
+                sub[ui] = member;
+                let part = self.intersect(sub, &written, span);
+                if part != Ty::Never {
+                    self.collect_member(part, &mut out);
+                }
+            }
+            return self.assemble_union(span, out);
+        }
         // One part that is not a layout, beside layouts that hold no
         // fields, is that part. `ContextVariableMap & Record<string,
         // unknown>` is the shape, where the interface is empty and
@@ -9366,6 +9410,131 @@ impl<'a> Infer<'a> {
             }
             self.a.enums.insert(key, EnumInfo { members });
         }
+        // In JS units, recognize TypeScript/esbuild compiled enum IIFEs:
+        // `var E = ((E2) => { E2[E2["A"] = 1] = "A"; E2["B"] = "b"; return E2; })(E || {});`
+        if self.graph.unit(self.file).program.source_type.is_javascript() {
+            for stmt in crate::loader::top_level(body).iter().filter_map(|t| t.as_stmt()) {
+                let Statement::VariableDeclaration(vd) = stmt else { continue };
+                for decl in &vd.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &decl.id else { continue };
+                    let Some(init) = &decl.init else { continue };
+                    let local = id.name.as_str().to_string();
+                    if self.a.enum_scope[file].contains_key(&local) {
+                        continue;
+                    }
+                    let Some(members) = self.extract_js_enum_iife(init, &local) else { continue };
+                    let key = self.unique(&local);
+                    self.a.enum_scope[file].insert(local, key.clone());
+                    self.a.enums.insert(key, EnumInfo { members });
+                    self.a.js_enum_decls.insert(decl.node_id());
+                    if let Some(sym) = self.binding_sym(id) {
+                        self.a.js_enum_syms.insert(sym);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recognize a TypeScript/esbuild compiled enum IIFE:
+    /// `((E2) => { E2[E2["A"] = 1] = "A"; E2["B"] = "b"; return E2; })(E || {})`
+    /// (or `function(E2) { ... }(E || {})`), returning its constant members.
+    fn extract_js_enum_iife(
+        &self,
+        init: &'a Expression<'a>,
+        outer_name: &str,
+    ) -> Option<Vec<(String, EnumVal)>> {
+        let Expression::CallExpression(call) = init.without_parentheses() else { return None };
+        if call.arguments.len() != 1 {
+            return None;
+        }
+        // Argument must be `E || {}` (or `{}`).
+        let arg = call.arguments[0].as_expression()?.without_parentheses();
+        let ok_arg = match arg {
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::Or => {
+                matches!(l.left.without_parentheses(), Expression::Identifier(id) if id.name == outer_name)
+                    && matches!(l.right.without_parentheses(), Expression::ObjectExpression(o) if o.properties.is_empty())
+            }
+            Expression::ObjectExpression(o) if o.properties.is_empty() => true,
+            _ => false,
+        };
+        if !ok_arg {
+            return None;
+        }
+        let (param_name, stmts): (&str, &'a [Statement<'a>]) = match call.callee.without_parentheses() {
+            Expression::ArrowFunctionExpression(ae) if ae.params.items.len() == 1 && !ae.r#async => {
+                let BindingPattern::BindingIdentifier(p) = &ae.params.items[0].pattern else { return None };
+                let ArrowFunctionBody::FunctionBody(b) = &ae.body else { return None };
+                (p.name.as_str(), &b.statements)
+            }
+            Expression::FunctionExpression(fe) if fe.params.items.len() == 1 && !fe.r#async && !fe.generator => {
+                let BindingPattern::BindingIdentifier(p) = &fe.params.items[0].pattern else { return None };
+                let b = fe.body.as_ref()?;
+                (p.name.as_str(), &b.statements)
+            }
+            _ => return None,
+        };
+        let (last, rest) = stmts.split_last()?;
+        // Must end in `return E2;` (esbuild/Rollup) or have all statements be enum assignments (tsc).
+        let assign_stmts = match last {
+            Statement::ReturnStatement(r)
+                if r.argument
+                    .as_ref()
+                    .is_some_and(|a| matches!(a.without_parentheses(), Expression::Identifier(id) if id.name == param_name)) =>
+            {
+                rest
+            }
+            _ => stmts,
+        };
+        if assign_stmts.is_empty() {
+            return None;
+        }
+        let file = self.file as usize;
+        let mut members: Vec<(String, EnumVal)> = Vec::new();
+        for st in assign_stmts {
+            let Statement::ExpressionStatement(es) = st else { return None };
+            let Expression::AssignmentExpression(a) = es.expression.without_parentheses() else { return None };
+            if a.operator != AssignmentOperator::Assign {
+                return None;
+            }
+            let AssignmentTarget::ComputedMemberExpression(cm) = &a.left else { return None };
+            if !matches!(cm.object.without_parentheses(), Expression::Identifier(id) if id.name == param_name) {
+                return None;
+            }
+            // Case 1: Numeric member `E2[E2["NAME"] = <expr>] = "NAME";`
+            if let Expression::AssignmentExpression(inner) = cm.expression.without_parentheses()
+                && inner.operator == AssignmentOperator::Assign
+                && let AssignmentTarget::ComputedMemberExpression(icm) = &inner.left
+                && matches!(icm.object.without_parentheses(), Expression::Identifier(id) if id.name == param_name)
+                && let Expression::StringLiteral(name_lit) = icm.expression.without_parentheses()
+                && let Expression::StringLiteral(rhs_lit) = a.right.without_parentheses()
+                && name_lit.value == rhs_lit.value
+            {
+                let val = enum_constant(&inner.right, &|of, name| match of {
+                    None => members.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()),
+                    Some(other) if other == param_name || other == outer_name => {
+                        members.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
+                    }
+                    Some(other) => self.a.enum_scope[file]
+                        .get(other)
+                        .and_then(|k| self.a.enums.get(k))
+                        .and_then(|info| info.value(name).cloned()),
+                })?;
+                members.push((name_lit.value.as_str().to_string(), val));
+                continue;
+            }
+            // Case 2: String member `E2["NAME"] = "VALUE";`
+            if let Expression::StringLiteral(name_lit) = cm.expression.without_parentheses()
+                && let Expression::StringLiteral(val_lit) = a.right.without_parentheses()
+            {
+                members.push((
+                    name_lit.value.as_str().to_string(),
+                    EnumVal::Str(val_lit.value.as_str().to_string()),
+                ));
+                continue;
+            }
+            return None;
+        }
+        (!members.is_empty()).then_some(members)
     }
 
     /// Registers every class name. Names come before members everywhere,

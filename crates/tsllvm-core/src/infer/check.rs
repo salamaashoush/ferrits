@@ -2356,6 +2356,17 @@ impl<'a> Infer<'a> {
             if self.rebind_unpinned(got, want) {
                 return;
             }
+            // In untyped JS units (`.js`/`.mjs`/`.cjs`), `null` is routinely
+            // written to pointer-typed slots (e.g. `this.parent = null` in
+            // `destroy()` or `new ObservablePoint(null)`) where the paired
+            // `.d.ts` omits `| null`. Perceus RC and `truthy()` handle NULL
+            // pointers safely.
+            if self.graph.unit(self.file).program.source_type.is_javascript()
+                && *got == Ty::Null
+                && want.is_ptr()
+            {
+                return;
+            }
             let (w, g) = (self.a.show(want).to_string(), self.a.show(got).to_string());
             // The same layout under a brand the value was not given, which is
             // what `tsc` says of it: the fields are not what is wrong.
@@ -4066,6 +4077,9 @@ impl<'a> Infer<'a> {
             );
         }
         for d in &decl.declarations {
+            if self.a.js_enum_decls.contains(&d.node_id()) {
+                continue;
+            }
             // A declarator that names a module was bound when imports were
             // collected. There is no value to check. Collecting walks the
             // statements a module's top level runs, so one inside a function,

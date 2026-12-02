@@ -6643,6 +6643,10 @@ impl<'a> Builder<'a> {
         }
         let opt_num = ty.is_opt() && ty.inner().is_num();
         let num = ty.is_num() || opt_num;
+        if ty.is_ptr() && !num {
+            let absent = self.is_nullish(o, &ty.clone().opt_with(crate::ty::Nullish::BOTH));
+            return self.into_temp(RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int);
+        }
         let doubles = opt_num || self.operand_repr(&o) == Repr::F64;
         // Everything else compares against its own zero, which for a pointer is
         // null and for a number is the zero of whichever representation it is
