@@ -69,6 +69,16 @@ fn empty_array_tree(expr: &Expression<'_>) -> bool {
 }
 
 impl<'a> Infer<'a> {
+    /// Whether `node` (typed `ty` in infer) is TypeScript `any` — either
+    /// directly `Ty::Any` (e.g. untyped JS parameters) or `Ty::Unknown` backed
+    /// by `crates/checker`'s `any` (e.g. explicit `: any` annotations). Strict
+    /// `unknown` returns `false`.
+    pub(super) fn is_any_node(&mut self, node: NodeId, ty: &Ty) -> bool {
+        *ty == Ty::Any
+            || (*ty.inner() == Ty::Unknown
+                && self.checked_type(node).is_some_and(|t| self.checked_is_any(t)))
+    }
+
     /// What a tuple walks as, where something walks it one element at a time.
     ///
     /// `for...of` and a spread both bind one type and a tuple's positions may
@@ -2035,13 +2045,17 @@ impl<'a> Infer<'a> {
                         }
                         if let AssignmentTarget::StaticMemberExpression(member) = &a.left {
                             self.widen_cast_store(member, &a.right, &target);
-                            if matches!(self.a.ty.get(&member.object.node_id()).map(Ty::inner), Some(Ty::Class(c)) if self.a.classes.get(c).is_some_and(|ci| ci.open)) {
+                            if self.a.any_writes.contains(&member.node_id())
+                                || matches!(self.a.ty.get(&member.object.node_id()).map(Ty::inner), Some(Ty::Class(c)) if self.a.classes.get(c).is_some_and(|ci| ci.open))
+                            {
                                 let _ = self.compatible(&got, &Ty::Unknown);
                             }
                         }
                         if let AssignmentTarget::ComputedMemberExpression(cm) = &a.left {
                             self.widen_keyed_store(cm, &got);
-                            if matches!(self.a.ty.get(&cm.object.node_id()).map(Ty::inner), Some(Ty::Class(c)) if self.a.classes.get(c).is_some_and(|ci| ci.open)) {
+                            if self.a.any_writes.contains(&cm.node_id())
+                                || matches!(self.a.ty.get(&cm.object.node_id()).map(Ty::inner), Some(Ty::Class(c)) if self.a.classes.get(c).is_some_and(|ci| ci.open))
+                            {
                                 let _ = self.compatible(&got, &Ty::Unknown);
                             }
                             // A record handed a value its type does not admit
@@ -2145,7 +2159,24 @@ impl<'a> Infer<'a> {
                                 self.compatible(t, &Ty::Unknown);
                             }
                         }
+                        let left_node = match &a.left {
+                            AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.node_id()),
+                            AssignmentTarget::StaticMemberExpression(m) => Some(m.node_id()),
+                            AssignmentTarget::ComputedMemberExpression(m) => Some(m.node_id()),
+                            _ => None,
+                        };
+                        let dynamic_num = (target == Ty::Any
+                            || left_node.is_some_and(|n| self.is_any_node(n, &target))
+                            || self.is_any_node(a.right.node_id(), &got))
+                            && target.inner() != &Ty::Error
+                            && got.inner() != &Ty::Error
+                            && got != Ty::Void;
+                        if dynamic_num {
+                            self.compatible(&target, &Ty::Unknown);
+                            self.compatible(&got, &Ty::Unknown);
+                        }
                         let ok = dynamic
+                            || dynamic_num
                             || (target.is_num() && got.is_num())
                             || big
                             || (target == Ty::Str
@@ -2208,7 +2239,14 @@ impl<'a> Infer<'a> {
                 if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument {
                     t = self.present_by_flow(t, id);
                 }
-                if !t.is_num() {
+                let arg_node = match &u.argument {
+                    SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.node_id()),
+                    SimpleAssignmentTarget::StaticMemberExpression(m) => Some(m.node_id()),
+                    SimpleAssignmentTarget::ComputedMemberExpression(m) => Some(m.node_id()),
+                    _ => None,
+                };
+                let is_any = t == Ty::Any || arg_node.is_some_and(|n| self.is_any_node(n, &t));
+                if !t.is_num() && !is_any {
                     self.err(u.span, format!("`++`/`--` needs a number, found `{}`", self.a.show(&t)));
                     return Ty::Error;
                 }
@@ -3805,6 +3843,14 @@ impl<'a> Infer<'a> {
             }
             B::Addition | B::Subtraction | B::Multiplication | B::Division | B::Remainder
             | B::Exponential => {
+                let any_side = (self.is_any_node(b.left.node_id(), &l) || self.is_any_node(b.right.node_id(), &r))
+                    && l != Ty::Error
+                    && r != Ty::Error;
+                if any_side {
+                    self.compatible(&l, &Ty::Unknown);
+                    self.compatible(&r, &Ty::Unknown);
+                    return Ty::Num;
+                }
                 if !l.is_num() || !r.is_num() {
                     self.err(
                         b.span,
@@ -3834,6 +3880,14 @@ impl<'a> Infer<'a> {
             }
             B::BitwiseAnd | B::BitwiseOR | B::BitwiseXOR | B::ShiftLeft | B::ShiftRight
             | B::ShiftRightZeroFill => {
+                let any_side = (self.is_any_node(b.left.node_id(), &l) || self.is_any_node(b.right.node_id(), &r))
+                    && l != Ty::Error
+                    && r != Ty::Error;
+                if any_side {
+                    self.compatible(&l, &Ty::Unknown);
+                    self.compatible(&r, &Ty::Unknown);
+                    return Ty::Num;
+                }
                 if !l.is_num() || !r.is_num() {
                     self.err(b.span, format!("bitwise operators need numbers, found `{l}` and `{r}`"));
                     return Ty::Error;
@@ -4300,6 +4354,10 @@ impl<'a> Infer<'a> {
                     return Ty::Unknown;
                 }
                 let obj = self.tc_expr(&m.object, None);
+                if self.is_any_node(m.object.node_id(), &obj) {
+                    self.a.any_writes.insert(m.node_id());
+                    return Ty::Any;
+                }
                 let prop = m.property.name.as_str();
                 if let Ty::Fn(sig) = obj.inner()
                     && let Some(c) = class_constructed(sig)
@@ -4391,6 +4449,11 @@ impl<'a> Infer<'a> {
                     return Ty::Unknown;
                 }
                 let obj = self.tc_expr(&m.object, None);
+                if self.is_any_node(m.object.node_id(), &obj) {
+                    self.tc_expr(&m.expression, None);
+                    self.a.any_writes.insert(m.node_id());
+                    return Ty::Any;
+                }
                 // A property of the closure a value holding one of several
                 // functions is, as `tc_computed_member` reads one.
                 if let Expression::TSAsExpression(a) = m.object.without_parentheses()
@@ -4609,7 +4672,9 @@ impl<'a> Infer<'a> {
             SimpleAssignmentTarget::StaticMemberExpression(m) => {
                 let t = self.tc_static_member(m);
                 let prop = m.property.name.as_str();
-                if let Some(c) = self.class_value(&m.object) {
+                if self.ty_at_opt(m.object.node_id()).is_some_and(|ot| self.is_any_node(m.object.node_id(), &ot)) {
+                    self.a.any_writes.insert(m.node_id());
+                } else if let Some(c) = self.class_value(&m.object) {
                     self.check_static_write(&c, prop, true, m.span);
                 } else if let Some(Ty::Fn(sig)) = self.ty_at_opt(m.object.node_id()).map(|t| t.inner().clone())
                     && let Some(c) = class_constructed(&sig)
@@ -4638,6 +4703,11 @@ impl<'a> Infer<'a> {
             }
             SimpleAssignmentTarget::ComputedMemberExpression(m) => {
                 let obj = self.tc_expr(&m.object, None);
+                if self.is_any_node(m.object.node_id(), &obj) {
+                    self.tc_expr(&m.expression, None);
+                    self.a.any_writes.insert(m.node_id());
+                    return Ty::Any;
+                }
                 if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_)) {
                     let (k, _) = self.keyed_name(&m.expression);
                     if let Some(t) = self.tc_keyed_write(m, &obj, &k) {
@@ -5549,12 +5619,13 @@ impl<'a> Infer<'a> {
         // the name.
         if self.error_mark() != mark
             && !self.reason_probe
-            && *obj.inner() == Ty::Unknown
-            && self.checked_type(m.object.node_id()).is_some_and(|t| self.checked_is_any(t))
+            && (obj == Ty::Any
+                || (*obj.inner() == Ty::Unknown
+                    && self.checked_type(m.object.node_id()).is_some_and(|t| self.checked_is_any(t))))
         {
             self.rollback_errors(mark);
             self.a.any_reads.insert(m.node_id());
-            return Ty::Unknown;
+            return if obj == Ty::Any { Ty::Any } else { Ty::Unknown };
         }
         t
     }
@@ -5739,7 +5810,7 @@ impl<'a> Infer<'a> {
             if matches!(k.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
                 return v.opt();
             }
-            if !crate::ty::record_key(&k) {
+            if !crate::ty::record_key(&k) && !self.is_any_node(m.expression.node_id(), &k) {
                 self.err(
                     m.expression.span(),
                     format!("a record's key is a string or a number, found `{k}`"),

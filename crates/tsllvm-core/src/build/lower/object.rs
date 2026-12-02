@@ -398,6 +398,39 @@ impl<'a> Builder<'a> {
                         self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
                     }
                 }
+                // A typed array answers with a numeric/bigint element under an
+                // index and its length under `length`.
+                Ty::TypedArray(prim) => {
+                    let prim = *prim;
+                    let base = receiver.local().expect("an adapter's receiver is a local");
+                    let length = self.into_temp(RValue::Len(receiver.clone()), Ty::Num, Repr::Int);
+                    let index = self.rt_call("ts_index_key", vec![key.clone()], Ty::Num, Repr::Int);
+                    let index = self.into_temp(index, Ty::Num, Repr::Int);
+                    let low = self.into_temp(RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                    let high = self.into_temp(RValue::Binary(BinOp::Lt, index.clone(), length.clone()), Ty::Bool, Repr::Int);
+                    let inside = self.into_temp(RValue::Binary(BinOp::BitAnd, low, high), Ty::Bool, Repr::Int);
+                    let (at, named) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: inside, then: at, else_: named });
+                    self.start(at);
+                    let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                    let (load, elem_ty, elem_repr) = self.elem_after_load(prim, load);
+                    let held = self.into_temp(load, elem_ty.clone(), elem_repr);
+                    let (rv, ty, repr) = self.convert(RValue::Use(held), elem_ty, elem_repr, &Ty::Unknown, Repr::F64);
+                    let result = self.materialise(rv, ty, repr);
+                    self.terminate(Term::Return(Some(result)));
+                    self.start(named);
+                    let name = Operand::Const(Const::Str(self.intern("length")));
+                    let test = self.rt_call("ts_str_eq", vec![key, name], Ty::Bool, Repr::Int);
+                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
+                    let (is, other) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond, then: is, else_: other });
+                    self.start(is);
+                    let (rv, ty, repr) = self.convert(RValue::Use(length), Ty::Num, Repr::Int, &Ty::Unknown, Repr::F64);
+                    let result = self.materialise(rv, ty, repr);
+                    self.terminate(Term::Return(Some(result)));
+                    self.start(other);
+                    self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                }
                 // An array answers with an element under an index and its
                 // length under that name.
                 Ty::Array(elem) => {
@@ -412,10 +445,15 @@ impl<'a> Builder<'a> {
                     let (at, named) = (self.fresh(), self.fresh());
                     self.terminate(Term::If { cond: inside, then: at, else_: named });
                     self.start(at);
-                    let load = RValue::Load(Place::Index { base, index: Box::new(index) });
-                    let held = self.into_temp(load, elem.clone(), Repr::F64);
-                    let (rv, ty, repr) = self.convert(RValue::Use(held), elem, Repr::F64, &Ty::Unknown, Repr::F64);
-                    let result = self.materialise(rv, ty, repr);
+                    let result = if elem == Ty::Unknown {
+                        let read = self.rt_call("ts_array_unknown_at", vec![receiver.clone(), index], Ty::Unknown, Repr::F64);
+                        self.materialise(read, Ty::Unknown, Repr::F64)
+                    } else {
+                        let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                        let held = self.into_temp(load, elem.clone(), Repr::F64);
+                        let (rv, ty, repr) = self.convert(RValue::Use(held), elem, Repr::F64, &Ty::Unknown, Repr::F64);
+                        self.materialise(rv, ty, repr)
+                    };
                     self.terminate(Term::Return(Some(result)));
                     self.start(named);
                     let name = Operand::Const(Const::Str(self.intern("length")));

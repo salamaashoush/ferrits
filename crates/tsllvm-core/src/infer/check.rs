@@ -3164,28 +3164,28 @@ impl<'a> Infer<'a> {
                         // allows only `any` and `unknown` there.
                         let ty = match &param.type_annotation {
                             Some(a) => self.resolve(&a.type_annotation),
-                            None => {
-                                // Every error class the program has, whether or
-                                // not a `throw` in it names one. The runtime
-                                // raises its own `Error`, and `Promise.any`
-                                // rejects with an `AggregateError` the promise
-                                // lowering builds: neither is a `throw` the
-                                // checker walks, and a class with no id boxes
-                                // as -1, which `instanceof` then answers false
-                                // for.
-                                let errs: Vec<String> = self
-                                    .a
-                                    .classes
-                                    .keys()
-                                    .filter(|c| Self::derives_from(&self.a, c, "Error"))
-                                    .cloned()
-                                    .collect();
-                                for c in errs {
-                                    self.throwable(&Ty::Class(c));
-                                }
-                                Ty::Unknown
-                            }
+                            None => Ty::Unknown,
                         };
+                        if matches!(ty, Ty::Unknown | Ty::Any) {
+                            // Every error class the program has, whether or
+                            // not a `throw` in it names one. The runtime
+                            // raises its own `Error`, and `Promise.any`
+                            // rejects with an `AggregateError` the promise
+                            // lowering builds: neither is a `throw` the
+                            // checker walks, and a class with no id boxes
+                            // as -1, which `instanceof` then answers false
+                            // for.
+                            let errs: Vec<String> = self
+                                .a
+                                .classes
+                                .keys()
+                                .filter(|c| Self::derives_from(&self.a, c, "Error"))
+                                .cloned()
+                                .collect();
+                            for c in errs {
+                                self.throwable(&Ty::Class(c));
+                            }
+                        }
                         if let Some(sym) = self.binding_sym(id) {
                             self.set_var_ty(sym, ty);
                             self.a.var_mut.insert(sym, false);

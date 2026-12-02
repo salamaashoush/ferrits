@@ -647,6 +647,81 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Try writing a dynamically-named property onto a class's declared fields
+    /// or setters. Returns early (`Term::Return(None)`) when matched; falls
+    /// through to the caller's continuation block when no declared member matches.
+    fn class_declared_set(&mut self, object: LocalId, recv: &Operand, class: &str, key: &Operand, value: &Operand) -> R<()> {
+        self.each_class_layout(recv, class, false, |b, held| {
+            let owner = FieldOwner::Class(held.to_string());
+            let info = b.a.classes[held].clone();
+            for (index, field) in info.fields.iter().enumerate() {
+                if field.name.starts_with('#') || field.name.starts_with("@@") || field.name.starts_with('\0') {
+                    continue;
+                }
+                let fname = Operand::Const(Const::Str(b.intern(&field.name)));
+                let same = b.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
+                let same = b.into_temp(same, Ty::Bool, Repr::Int);
+                let (found, next) = (b.fresh(), b.fresh());
+                b.terminate(Term::If { cond: same, then: found, else_: next });
+                b.start(found);
+                match b.narrowed_slot(RValue::Use(value.clone()), &field.ty, field.repr) {
+                    Ok(held_val) => {
+                        b.emit(StmtKind::Assign(
+                            Place::Field { base: object, index: index as u32, owner: owner.clone() },
+                            RValue::Use(held_val),
+                        ));
+                        b.terminate(Term::Return(None));
+                    }
+                    Err(_) => {
+                        let refuse = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        b.emit(StmtKind::Eval(refuse));
+                        b.terminate(Term::Unreachable);
+                    }
+                }
+                b.start(next);
+            }
+            for (sname, st) in &info.setters {
+                if sname.starts_with('#') || sname.starts_with("@@") {
+                    continue;
+                }
+                let fname = Operand::Const(Const::Str(b.intern(sname)));
+                let same = b.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
+                let same = b.into_temp(same, Ty::Bool, Repr::Int);
+                let (found, next) = (b.fresh(), b.fresh());
+                b.terminate(Term::If { cond: same, then: found, else_: next });
+                b.start(found);
+                let want = st.params.first().cloned().unwrap_or(Ty::Unknown);
+                let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
+                match b.narrowed_slot(RValue::Use(value.clone()), &want, wr) {
+                    Ok(held_val) => {
+                        let member = crate::infer::VSlot::Set(sname.clone());
+                        let rv = match b.virtual_slot(held, &member) {
+                            Some(slot) => b.call_with(
+                                Callee::Virtual { recv: recv.clone(), class: held.to_string(), slot },
+                                vec![recv.clone(), held_val],
+                                Ty::Void,
+                                Repr::Int,
+                            ),
+                            None => {
+                                let sym = b.exact_impl(held, &member).unwrap_or_else(|| st.ll_name.clone());
+                                b.user_call(sym, vec![recv.clone(), held_val], Ty::Void, Repr::Int)
+                            }
+                        };
+                        b.emit(StmtKind::Eval(rv));
+                        b.terminate(Term::Return(None));
+                    }
+                    Err(_) => {
+                        let refuse = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        b.emit(StmtKind::Eval(refuse));
+                        b.terminate(Term::Unreachable);
+                    }
+                }
+                b.start(next);
+            }
+            Ok(())
+        })
+    }
+
     /// Dynamic property setter for an `open` class: checks declared fields and
     /// setters first (fixed-offset fast path), then stores into `class_rest_slot`.
     fn class_setter(&mut self, class: &str) -> R<String> {
@@ -666,77 +741,186 @@ impl<'a> Builder<'a> {
         let built = (|| -> R<()> {
             let recv = Operand::Copy(Place::Local(object));
             let (key, value) = (Operand::Copy(Place::Local(key)), Operand::Copy(Place::Local(value)));
-            self.each_class_layout(&recv, class, false, |b, held| {
-                let owner = FieldOwner::Class(held.to_string());
-                let info = b.a.classes[held].clone();
-                for (index, field) in info.fields.iter().enumerate() {
-                    if field.name.starts_with('#') || field.name.starts_with("@@") || field.name.starts_with('\0') {
-                        continue;
-                    }
-                    let fname = Operand::Const(Const::Str(b.intern(&field.name)));
-                    let same = b.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
-                    let same = b.into_temp(same, Ty::Bool, Repr::Int);
-                    let (found, next) = (b.fresh(), b.fresh());
-                    b.terminate(Term::If { cond: same, then: found, else_: next });
-                    b.start(found);
-                    match b.narrowed_slot(RValue::Use(value.clone()), &field.ty, field.repr) {
-                        Ok(held_val) => {
-                            b.emit(StmtKind::Assign(
-                                Place::Field { base: object, index: index as u32, owner: owner.clone() },
-                                RValue::Use(held_val),
-                            ));
-                            b.terminate(Term::Return(None));
-                        }
-                        Err(_) => {
-                            let refuse = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-                            b.emit(StmtKind::Eval(refuse));
-                            b.terminate(Term::Unreachable);
-                        }
-                    }
-                    b.start(next);
-                }
-                for (sname, st) in &info.setters {
-                    if sname.starts_with('#') || sname.starts_with("@@") {
-                        continue;
-                    }
-                    let fname = Operand::Const(Const::Str(b.intern(sname)));
-                    let same = b.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
-                    let same = b.into_temp(same, Ty::Bool, Repr::Int);
-                    let (found, next) = (b.fresh(), b.fresh());
-                    b.terminate(Term::If { cond: same, then: found, else_: next });
-                    b.start(found);
-                    let want = st.params.first().cloned().unwrap_or(Ty::Unknown);
-                    let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
-                    match b.narrowed_slot(RValue::Use(value.clone()), &want, wr) {
-                        Ok(held_val) => {
-                            let member = crate::infer::VSlot::Set(sname.clone());
-                            let rv = match b.virtual_slot(held, &member) {
-                                Some(slot) => b.call_with(
-                                    Callee::Virtual { recv: recv.clone(), class: held.to_string(), slot },
-                                    vec![recv.clone(), held_val],
-                                    Ty::Void,
-                                    Repr::Int,
-                                ),
-                                None => {
-                                    let sym = b.exact_impl(held, &member).unwrap_or_else(|| st.ll_name.clone());
-                                    b.user_call(sym, vec![recv.clone(), held_val], Ty::Void, Repr::Int)
-                                }
-                            };
-                            b.emit(StmtKind::Eval(rv));
-                            b.terminate(Term::Return(None));
-                        }
-                        Err(_) => {
-                            let refuse = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-                            b.emit(StmtKind::Eval(refuse));
-                            b.terminate(Term::Unreachable);
-                        }
-                    }
-                    b.start(next);
-                }
-                Ok(())
-            })?;
+            self.class_declared_set(object, &recv, class, &key, &value)?;
             let rest = self.open_class_rest(&recv, class)?;
             self.dict_set(rest, key, value);
+            self.terminate(Term::Return(None));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    /// Dynamic property write `any.prop = v` / `any[k] = v` dispatched through
+    /// a lazily-emitted closed-world helper `ts.unknown.set`.
+    pub(in crate::build) fn unknown_member_write(
+        &mut self,
+        target: &Operand,
+        key: Operand,
+        value: Operand,
+        _span: Span,
+    ) -> R<()> {
+        let setter = self.unknown_setter()?;
+        let call = self.user_call(setter, vec![target.clone(), key, value], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        Ok(())
+    }
+
+    fn unknown_setter(&mut self) -> R<String> {
+        if let Some(name) = &self.unknown_setter {
+            return Ok(name.clone());
+        }
+        let name = "ts.unknown.set".to_string();
+        self.unknown_setter = Some(name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        let target = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let key = self.body.new_local(Ty::Str, Repr::F64, None);
+        let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.extend([target, key, value]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let span = self.span;
+            let whole = Operand::Copy(Place::Local(target));
+            let key = Operand::Copy(Place::Local(key));
+            let value = Operand::Copy(Place::Local(value));
+            let missing = self.is_nullish(whole.clone(), &Ty::Unknown);
+            let (gone, ok) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: missing, then: gone, else_: ok });
+            self.start(gone);
+            let is_undef = self.is_undefined(whole.clone(), &Ty::Unknown);
+            let is_null = self.into_temp(RValue::Unary(UnOp::Not, is_undef), Ty::Bool, Repr::Int);
+            let throw = self.rt_call("ts_null_write", vec![is_null, key.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(throw));
+            self.terminate(Term::Unreachable);
+            self.start(ok);
+            let (rv, _, _) = self.dispatch_members(whole.clone(), &Ty::Unknown, Ty::Void, Repr::Int, span, |b, held, member| {
+                match member {
+                    Ty::Dict(_) => {
+                        let call = b.rt_call("ts_map_set_str_unknown", vec![held, key.clone(), value.clone()], Ty::Void, Repr::Int);
+                        b.emit(StmtKind::Eval(call));
+                    }
+                    Ty::Array(_) => {
+                        let len_name = Operand::Const(Const::Str(b.intern("length")));
+                        let is_len = b.rt_call("ts_str_eq", vec![key.clone(), len_name], Ty::Bool, Repr::Int);
+                        let is_len = b.into_temp(is_len, Ty::Bool, Repr::Int);
+                        let (set_len, check_idx, done) = (b.fresh(), b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond: is_len, then: set_len, else_: check_idx });
+                        b.start(set_len);
+                        let (nrv, nt, nr) = b.to_number_op(value.clone(), &Ty::Unknown, Repr::F64, Repr::F64, span)?;
+                        let num = b.materialise(nrv, nt, nr);
+                        let call = b.rt_call("ts_array_set_length", vec![held.clone(), num], Ty::Void, Repr::Int);
+                        b.emit(StmtKind::Eval(call));
+                        b.terminate(Term::Goto(done));
+                        b.start(check_idx);
+                        let idx = b.rt_call("ts_index_key", vec![key.clone()], Ty::Num, Repr::Int);
+                        let idx = b.into_temp(idx, Ty::Num, Repr::Int);
+                        let nonneg = b.into_temp(RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                        let do_store = b.fresh();
+                        b.terminate(Term::If { cond: nonneg, then: do_store, else_: done });
+                        b.start(do_store);
+                        let call = b.rt_call("ts_array_store_unknown", vec![held, idx, value.clone()], Ty::Void, Repr::Int);
+                        b.emit(StmtKind::Eval(call));
+                        b.terminate(Term::Goto(done));
+                        b.start(done);
+                    }
+                    Ty::Described => {
+                        let join = b.fresh();
+                        b.desc_switch(
+                            &whole,
+                            None,
+                            join,
+                            |_, t| matches!(t, Ty::Shape(_) | Ty::Class(_) | Ty::TypedArray(_) | Ty::Fn(_)),
+                            |b, object, holder| {
+                                match holder {
+                                    Ty::TypedArray(prim) if !prim.is_big() => {
+                                        let prim = *prim;
+                                        let Some(base) = object.local() else { return Ok(()) };
+                                        let idx = b.rt_call("ts_index_key", vec![key.clone()], Ty::Num, Repr::Int);
+                                        let idx = b.into_temp(idx, Ty::Num, Repr::Int);
+                                        let len = b.into_temp(RValue::Len(object), Ty::Num, Repr::Int);
+                                        let low = b.into_temp(RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                                        let high = b.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
+                                        let inside = b.into_temp(RValue::Binary(BinOp::BitAnd, low, high), Ty::Bool, Repr::Int);
+                                        let (store, skip) = (b.fresh(), b.fresh());
+                                        b.terminate(Term::If { cond: inside, then: store, else_: skip });
+                                        b.start(store);
+                                        let (nrv, nt, nr) = b.to_number_op(value.clone(), &Ty::Unknown, Repr::F64, Repr::F64, span)?;
+                                        let num = b.materialise(nrv, nt, nr);
+                                        let elem = b.to_elem(prim, num);
+                                        b.emit(StmtKind::Assign(Place::Index { base, index: Box::new(idx) }, RValue::Use(elem)));
+                                        b.terminate(Term::Goto(skip));
+                                        b.start(skip);
+                                    }
+                                    Ty::Shape(shape) => {
+                                        let shape = *shape;
+                                        if crate::infer::shape_rest_slot(b.a, shape).is_some() {
+                                            let setter = b.layout_setter(shape)?;
+                                            let call = b.user_call(setter, vec![object, key.clone(), value.clone()], Ty::Void, Repr::Int);
+                                            b.emit(StmtKind::Eval(call));
+                                        } else if let Some(base) = object.local() {
+                                            let fields = b.a.shapes[shape as usize].fields.clone();
+                                            let owner = FieldOwner::Shape(shape);
+                                            for (index, field) in fields.iter().enumerate() {
+                                                let fname = Operand::Const(Const::Str(b.intern(&field.name)));
+                                                let same = b.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
+                                                let same = b.into_temp(same, Ty::Bool, Repr::Int);
+                                                let (found, next) = (b.fresh(), b.fresh());
+                                                b.terminate(Term::If { cond: same, then: found, else_: next });
+                                                b.start(found);
+                                                match b.narrowed_slot(RValue::Use(value.clone()), &field.ty, field.repr) {
+                                                    Ok(held_val) => {
+                                                        b.emit(StmtKind::Assign(
+                                                            Place::Field { base, index: index as u32, owner: owner.clone() },
+                                                            RValue::Use(held_val),
+                                                        ));
+                                                        b.terminate(Term::Return(None));
+                                                    }
+                                                    Err(_) => {
+                                                        let refuse = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                                                        b.emit(StmtKind::Eval(refuse));
+                                                        b.terminate(Term::Unreachable);
+                                                    }
+                                                }
+                                                b.start(next);
+                                            }
+                                        }
+                                    }
+                                    Ty::Class(class) => {
+                                        if crate::infer::class_rest_slot(b.a, class).is_some() {
+                                            let setter = b.class_setter(class)?;
+                                            let call = b.user_call(setter, vec![object, key.clone(), value.clone()], Ty::Void, Repr::Int);
+                                            b.emit(StmtKind::Eval(call));
+                                        } else if let Some(base) = object.local() {
+                                            b.class_declared_set(base, &object, class, &key, &value)?;
+                                        }
+                                    }
+                                    Ty::Fn(_) => {
+                                        let call = b.rt_call(
+                                            "ts_function_property_set",
+                                            vec![object, key.clone(), value.clone(), Operand::Const(Const::ElemOps(Ty::Unknown))],
+                                            Ty::Void,
+                                            Repr::Int,
+                                        );
+                                        b.emit(StmtKind::Eval(call));
+                                    }
+                                    _ => {}
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        b.terminate(Term::Goto(join));
+                        b.start(join);
+                    }
+                    _ => {}
+                }
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            })?;
+            self.emit(StmtKind::Eval(rv));
             self.terminate(Term::Return(None));
             Ok(())
         })();

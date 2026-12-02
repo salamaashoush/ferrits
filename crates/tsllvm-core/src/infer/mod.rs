@@ -3016,6 +3016,10 @@ pub struct Analysis {
     /// `json.name` off a value `tsc` types `any` and this compiler holds as an
     /// `unknown`: the property the value has at run time, read by name.
     pub any_reads: HashSet<NodeId>,
+    /// Dynamic property writes (`any.prop = v`, `any[k] = v`) lowered via `unknown_member_write`.
+    pub any_writes: HashSet<NodeId>,
+    /// Dynamic method calls (`any.m(args)`, `any[k](args)`) lowered via closed-world dispatch + `any_fn`.
+    pub any_calls: HashSet<(u32, NodeId)>,
     /// A name read off a layout that also takes any other key, where the
     /// layout does not declare it: `m.patchedDependencies` on a
     /// `Record<string, unknown> & { pnpm?: P }`. It is one of the record's,

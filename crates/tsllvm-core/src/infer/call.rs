@@ -6663,10 +6663,21 @@ impl<'a> Infer<'a> {
             let out = self.assemble_union(c.span, returns);
             return out;
         }
+        let recv_any = self.is_any_node(m.object.node_id(), &recv);
         if matches!(recv.inner(), Ty::Unknown | Ty::Any)
-            && let Some(t) = self.tc_described_call(c, m, &prop)
+            && let Some(t) = self.tc_described_call(c, m, &prop, recv_any)
         {
             return t;
+        }
+        if recv_any {
+            for arg in &c.arguments {
+                if let Some(e) = arg.as_expression() {
+                    let t = self.tc_expr(e, None);
+                    let _ = self.compatible(&t, &Ty::Unknown);
+                }
+            }
+            self.a.any_calls.insert((self.scope, c.node_id()));
+            return Ty::Any;
         }
         let Ty::Class(cname) = &recv else {
             if let Some(member) = crate::api::object_proto_method(&recv, &prop) {
@@ -7202,17 +7213,55 @@ impl<'a> Infer<'a> {
         c: &'a CallExpression<'a>,
         m: &'a StaticMemberExpression<'a>,
         prop: &str,
+        is_any: bool,
     ) -> Option<Ty> {
         let reaction = matches!(prop, "then" | "catch");
-        let holders: Vec<Ty> = self.a.described.iter()
+        let mut candidates: Vec<Ty> = self.a.described.to_vec();
+        if is_any {
+            for t in self.a.described.iter() {
+                let Ty::Class(cls) = t else { continue };
+                for k in &self.a.class_order {
+                    if k != cls
+                        && Self::derives_from(&self.a, k, cls)
+                        && !candidates.contains(&Ty::Class(k.clone()))
+                    {
+                        candidates.push(Ty::Class(k.clone()));
+                    }
+                }
+            }
+        }
+        let mut holders: Vec<Ty> = candidates.into_iter()
             .filter(|t| match t {
                 Ty::Class(cls) => self.a.class_member_visible(cls, prop)
                     && self.a.classes.get(cls).is_some_and(|ci| ci.methods.contains_key(prop) && ci.field(prop).is_none()),
                 Ty::Promise(_) => reaction,
                 _ => crate::api::method(t, prop).is_some(),
             })
-            .cloned()
             .collect();
+        if is_any {
+            // Deepest subclass first so `DescAsk::Class` matches overrides before bases.
+            let depth = |t: &Ty| -> usize {
+                let Ty::Class(c) = t else { return 0 };
+                let mut n = 0;
+                let mut at = self.a.classes.get(c).and_then(|ci| ci.base.clone());
+                while let Some(b) = at {
+                    n += 1;
+                    at = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
+                }
+                n
+            };
+            holders.sort_by_key(|t| std::cmp::Reverse(depth(t)));
+            // Arrays and strings are direct tags in `unknown` rather than described
+            // boxes; include them when `any.m(...)` names a method on them (e.g.
+            // `any.push(x)`, `any.slice(1)`).
+            let arr_any = Ty::Array(Arc::new(Ty::Unknown));
+            if crate::api::method(&arr_any, prop).is_some() && !holders.contains(&arr_any) {
+                holders.push(arr_any);
+            }
+            if crate::api::method(&Ty::Str, prop).is_some() && !holders.contains(&Ty::Str) {
+                holders.push(Ty::Str);
+            }
+        }
         if holders.is_empty() {
             return None;
         }
@@ -7285,14 +7334,32 @@ impl<'a> Infer<'a> {
             self.collect_member(t.clone(), &mut parts);
             results.push((holder, Some(t)));
         }
-        // None fits: the first one's refusal is the call's.
+        // None fits: for `any`, fall back to dynamic property-call dispatch
+        // (e.g. a record holding a custom callback); otherwise report the first refusal.
         let Some(fitting) = fitting else {
+            if is_any {
+                return None;
+            }
             let holder = refused?;
             return Some(self.tc_described_arm(c, m, prop, &holder));
         };
         // Typed once more under a holder that fits, so what the arguments'
         // nodes hold is a typing the builder can build.
         self.tc_described_arm(c, m, prop, &fitting);
+        if is_any {
+            for arg in &c.arguments {
+                if let Some(e) = arg.as_expression()
+                    && let Some(at) = self.ty_at_opt(e.node_id())
+                {
+                    let _ = self.compatible(&at, &Ty::Unknown);
+                }
+            }
+            for (_, t) in results.iter().filter_map(|(h, t)| Some((h, t.as_ref()?))) {
+                let _ = self.compatible(t, &Ty::Unknown);
+            }
+            self.a.described_calls.insert((self.scope, c.node_id()), results);
+            return Some(Ty::Any);
+        }
         let out = self.assemble_union(c.span, parts);
         for (_, t) in results.iter().filter_map(|(h, t)| Some((h, t.as_ref()?))) {
             self.compatible(t, &out);
@@ -7450,6 +7517,25 @@ impl<'a> Infer<'a> {
             && let Some(t) = self.tc_keyed_method_call(c, m)
         {
             return t;
+        }
+        // `any[k](args)` computed method call: typecheck receiver, key, and args
+        // dynamically; lowered by closed-world class/closure dispatch in build.
+        if let Expression::ComputedMemberExpression(m) = &c.callee {
+            let mark = self.error_mark();
+            let obj_ty = self.tc_expr(&m.object, None);
+            if self.is_any_node(m.object.node_id(), &obj_ty) {
+                let k = self.tc_expr(&m.expression, None);
+                let _ = self.compatible(&k, &Ty::Unknown);
+                for arg in &c.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        let t = self.tc_expr(e, None);
+                        let _ = self.compatible(&t, &Ty::Unknown);
+                    }
+                }
+                self.a.any_calls.insert((self.scope, c.node_id()));
+                return Ty::Any;
+            }
+            self.rollback_errors(mark);
         }
         // `o[k](...)` where `k` is a name the program wrote, which is the same
         // member `[k]() { ... }` declares. The index is read rather than

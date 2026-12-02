@@ -43,8 +43,9 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        let mut holders: Vec<Ty> = candidates.into_iter()
+        let mut holders: Vec<Ty> = candidates.iter()
             .filter(|t| self.described_holds(t, prop))
+            .cloned()
             .collect();
         // A class test passes for every class under it, so the deepest is
         // asked first: an `Error` keeps `code` as a property it may not have,
@@ -99,6 +100,30 @@ impl<'a> Builder<'a> {
             let object = self.into_temp(raw, holder, Repr::F64);
             let key = Operand::Const(Const::Str(self.intern(prop)));
             let held = self.rest_value(&object, shape, key)?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(held)));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
+        // An `open` class that does not declare `prop` may hold it in its
+        // `class_rest_slot` overflow record.
+        let mut open_classes: Vec<String> = candidates.into_iter()
+            .filter_map(|t| match t {
+                Ty::Class(c) if !self.described_holds(&Ty::Class(c.clone()), prop) && crate::infer::class_rest_slot(self.a, &c).is_some() => Some(c),
+                _ => None,
+            })
+            .collect();
+        open_classes.sort_by_key(|c| std::cmp::Reverse(depth(&Ty::Class(c.clone()))));
+        for class in open_classes {
+            let holder = Ty::Class(class.clone());
+            let ask = crate::mir::DescAsk::Class(class.clone());
+            let is = self.into_temp(RValue::DescIs { value: subject.clone(), ask, tag }, Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
+            let object = self.into_temp(raw, holder, Repr::F64);
+            let key = Operand::Const(Const::Str(self.intern(prop)));
+            let held = self.class_rest_get(&object, &class, key)?;
             self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(held)));
             self.terminate(Term::Goto(join));
             self.start(next);
@@ -226,9 +251,9 @@ impl<'a> Builder<'a> {
     /// `byLen["2"]` are one entry.
     pub(in crate::build) fn record_key(&mut self, index: &'a Expression<'a>) -> R<Operand> {
         let (rv, ty, repr) = self.expr(index)?;
-        if ty.inner().is_num() && !ty.is_opt() {
-            let number = self.materialise(rv, ty.clone(), repr);
-            return self.to_string_op(number, &ty, repr, index.span());
+        if (ty.inner().is_num() && !ty.is_opt()) || matches!(ty.inner(), Ty::Unknown | Ty::Any) {
+            let value = self.materialise(rv, ty.clone(), repr);
+            return self.to_string_op(value, &ty, repr, index.span());
         }
         let (rv, ty, repr) = self.convert(rv, ty, repr, &Ty::Str, Repr::F64);
         Ok(self.materialise(rv, ty, repr))
@@ -1448,11 +1473,18 @@ impl<'a> Builder<'a> {
             };
             return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
         }
-        if base == Ty::Unknown && self.a.any_reads.contains(&node) {
+        if matches!(base, Ty::Unknown | Ty::Any) && self.a.any_reads.contains(&node) {
             // A class instance or a layout in the box is asked by its id,
             // which the runtime's read cannot do: `(err as any).message` is
             // the error's message and not `undefined`.
-            let declared = self.a.described.iter().any(|t| self.described_holds(t, prop));
+            let declared = self.a.described.iter().any(|t| {
+                self.described_holds(t, prop)
+                    || matches!(t, Ty::Shape(i) if crate::infer::shape_rest_slot(self.a, *i).is_some())
+                    || matches!(t, Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some()
+                        || self.a.class_order.iter().any(|k| crate::infer::Infer::derives_from(self.a, k, c)
+                            && (self.described_holds(&Ty::Class(k.clone()), prop)
+                                || crate::infer::class_rest_slot(self.a, k).is_some())))
+            });
             if declared {
                 let (rv, t, r) = self.described_member_read(&o, &Ty::Unknown, prop, node, span, DescribedMiss::Runtime)?;
                 return Ok(self.convert(rv, t, r, &ty, repr));

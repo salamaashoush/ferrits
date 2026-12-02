@@ -5013,7 +5013,7 @@ impl<'a> Emitter<'a> {
         match owner {
             FieldOwner::Class(c) => {
                 let info = self.a.classes.get(c)?;
-                let slot = (index + self.field_bias(owner)) as usize;
+                let slot = self.struct_slot(owner, index) as usize;
                 self.class_offsets(info).get(slot).copied()
             }
             FieldOwner::Shape(i) => {
@@ -6864,7 +6864,7 @@ impl<'a> Emitter<'a> {
                         let ll_ty = self.layout_name(owner);
                         for (i, ty, cell) in fields {
                             let Some(child) = self.cyclic.followed_child(owner, i, &ty, cell) else { continue };
-                            let idx = i + self.field_bias(owner);
+                            let idx = self.struct_slot(owner, i);
                             field_descs.push(format!(
                                 "{{ i32, i32 }} {{ i32 ptrtoint (ptr getelementptr inbounds ({ll_ty}, ptr null, i32 0, i32 {idx}) to i32), i32 {child} }}"
                             ));
@@ -8020,19 +8020,7 @@ impl<'a> Emitter<'a> {
 
     fn field_ptr(&mut self, obj: &str, index: u32, owner: &FieldOwner) -> String {
         let ty = self.layout_name(owner);
-        let index = match owner {
-            FieldOwner::Class(class) if index >= self.a.classes[class].fields.len() as u32 => {
-                let info = &self.a.classes[class];
-                let n = info.fields.len() as u32;
-                if info.open && index == n + info.presence_words {
-                    u32::from(info.polymorphic) + info.presence_words
-                } else {
-                    assert!(index < n + info.presence_words);
-                    u32::from(info.polymorphic) + index - n
-                }
-            }
-            _ => index + self.field_bias(owner),
-        };
+        let index = self.struct_slot(owner, index);
         let p = self.t();
         self.line_fmt(format_args!(
             "{p} = getelementptr inbounds {ty}, ptr {obj}, i32 0, i32 {index}"
@@ -8161,6 +8149,22 @@ impl<'a> Emitter<'a> {
             FieldOwner::Union(_) | FieldOwner::Sum(_) | FieldOwner::Unknown => {
                 unreachable!("a union has no field layout")
             }
+        }
+    }
+
+    fn struct_slot(&self, owner: &FieldOwner, index: u32) -> u32 {
+        match owner {
+            FieldOwner::Class(class) if index >= self.a.classes[class].fields.len() as u32 => {
+                let info = &self.a.classes[class];
+                let n = info.fields.len() as u32;
+                if info.open && index == n + info.presence_words {
+                    u32::from(info.polymorphic) + info.presence_words
+                } else {
+                    assert!(index < n + info.presence_words);
+                    u32::from(info.polymorphic) + index - n
+                }
+            }
+            _ => index + self.field_bias(owner),
         }
     }
 

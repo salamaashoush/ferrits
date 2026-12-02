@@ -58,6 +58,7 @@ impl<'a> Builder<'a> {
             rest_openers: HashMap::default(),
             class_setters: HashMap::default(),
             class_rest_openers: HashMap::default(),
+            unknown_setter: None,
             json_reviver: None,
             json_reviver_ctx: None,
             described_inspector: None,

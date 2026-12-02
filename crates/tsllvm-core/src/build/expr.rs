@@ -4361,9 +4361,21 @@ impl<'a> Builder<'a> {
             BinaryOperator::Remainder => BinOp::Rem,
             BinaryOperator::Exponential => {
                 let (lrv, lt, lr) = self.expr(&b.left)?;
-                let l = self.materialise(lrv, lt, lr);
+                let l = self.materialise(lrv, lt.clone(), lr);
+                let l = if !lt.is_num() || lr != Repr::F64 {
+                    let (rv, t, r) = self.to_number_op(l, &lt, lr, Repr::F64, b.left.span())?;
+                    self.materialise(rv, t, r)
+                } else {
+                    l
+                };
                 let (rrv, rt, rr) = self.expr(&b.right)?;
-                let r = self.materialise(rrv, rt, rr);
+                let r = self.materialise(rrv, rt.clone(), rr);
+                let r = if !rt.is_num() || rr != Repr::F64 {
+                    let (rv, t, r) = self.to_number_op(r, &rt, rr, Repr::F64, b.right.span())?;
+                    self.materialise(rv, t, r)
+                } else {
+                    r
+                };
                 return Ok((
                     RValue::Call {
                         func: Callee::Intrinsic("llvm.pow.f64".into(), "double"),
@@ -4591,6 +4603,18 @@ impl<'a> Builder<'a> {
         }
 
         if is_bitwise(op) {
+            let (l, lt, lr) = if !lt.is_num() {
+                let (rv, t, r) = self.to_number_op(l, &lt, lr, Repr::F64, b.left.span())?;
+                (self.materialise(rv, t.clone(), r), t, r)
+            } else {
+                (l, lt, lr)
+            };
+            let (r, rt, rr) = if !rt.is_num() {
+                let (rv, t, r) = self.to_number_op(r, &rt, rr, Repr::F64, b.right.span())?;
+                (self.materialise(rv, t.clone(), r), t, r)
+            } else {
+                (r, rt, rr)
+            };
             return Ok(self.bitwise(op, (l, lt, lr), (r, rt, rr), ty, repr));
         }
 
@@ -4613,6 +4637,18 @@ impl<'a> Builder<'a> {
             return Ok(self.integer_float_cmp(integer, limit, op));
         }
 
+        let (l, lt, lr) = if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) && !lt.is_num() {
+            let (rv, t, r) = self.to_number_op(l, &lt, lr, want_repr, b.left.span())?;
+            (self.materialise(rv, t.clone(), r), t, r)
+        } else {
+            (l, lt, lr)
+        };
+        let (r, rt, rr) = if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) && !rt.is_num() {
+            let (rv, t, r) = self.to_number_op(r, &rt, rr, want_repr, b.right.span())?;
+            (self.materialise(rv, t.clone(), r), t, r)
+        } else {
+            (r, rt, rr)
+        };
         let l = self.coerce(l, lt, lr, want_repr);
         let r = self.coerce(r, rt, rr, want_repr);
         Ok((RValue::Binary(op, l, r), ty, repr))
@@ -6774,6 +6810,46 @@ impl<'a> Builder<'a> {
                 Ok(())
             })?;
             return Ok((RValue::Use(Operand::Copy(Place::Local(result))), Ty::Num, wr));
+        }
+        // Dynamic `any.prop++` or `any[k]++`: read through `property_getter`,
+        // increment/decrement as number, write back through `unknown_member_write`.
+        if let Upd::Member(m) = update_target(&u.argument)
+            && self.a.any_writes.contains(&m.node_id())
+        {
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let (orv, ot, or_) = self.convert(orv, ot, or_, &Ty::Unknown, Repr::F64);
+            let recv = self.materialise(orv, ot, or_);
+            let key = Operand::Const(Const::Str(self.intern(m.property.name.as_str())));
+            let getter = self.property_getter(&Ty::Unknown)?;
+            let old_rv = self.user_call(getter, vec![recv.clone(), key.clone(), Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64);
+            let old_val = self.into_temp(old_rv, Ty::Unknown, Repr::F64);
+            let wr = self.node_repr(u.node_id());
+            let (old, next) = self.update_number(u, old_val, &Ty::Unknown, Repr::F64, wr)?;
+            let (srv, st, sr) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &Ty::Unknown, Repr::F64);
+            let stored = self.materialise(srv, st, sr);
+            self.unknown_member_write(&recv, key, stored, u.span)?;
+            let result = if u.prefix { next } else { old };
+            return Ok((RValue::Use(result), Ty::Num, wr));
+        }
+        if let Upd::Index(m) = update_target(&u.argument)
+            && self.a.any_writes.contains(&m.node_id())
+        {
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let (orv, ot, or_) = self.convert(orv, ot, or_, &Ty::Unknown, Repr::F64);
+            let recv = self.materialise(orv, ot, or_);
+            let (krv, kt, kr) = self.expr(&m.expression)?;
+            let key_raw = self.materialise(krv, kt.clone(), kr);
+            let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+            let getter = self.property_getter(&Ty::Unknown)?;
+            let old_rv = self.user_call(getter, vec![recv.clone(), key.clone(), Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64);
+            let old_val = self.into_temp(old_rv, Ty::Unknown, Repr::F64);
+            let wr = self.node_repr(u.node_id());
+            let (old, next) = self.update_number(u, old_val, &Ty::Unknown, Repr::F64, wr)?;
+            let (srv, st, sr) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &Ty::Unknown, Repr::F64);
+            let stored = self.materialise(srv, st, sr);
+            self.unknown_member_write(&recv, key, stored, u.span)?;
+            let result = if u.prefix { next } else { old };
+            return Ok((RValue::Use(result), Ty::Num, wr));
         }
         let (place, ty, repr) = match update_target(&u.argument) {
             Upd::Ident(id) => self.ident_place(id)?,

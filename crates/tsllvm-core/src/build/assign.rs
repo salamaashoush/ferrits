@@ -1391,6 +1391,73 @@ impl<'a> Builder<'a> {
         if let Some(result) = self.assign_record_union(a)? { return Ok(result); }
         if let Some(result) = self.assign_tuple_union(a, discard)? { return Ok(result); }
         if let Some(result) = self.assign_keyed_set(a)? { return Ok(result); }
+        // Dynamic property write `any.prop = v` / `any[k] = v` via `ts.unknown.set`.
+        if let Some(m) = static_target(&a.left)
+            && self.a.any_writes.contains(&m.node_id())
+        {
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let (orv, ot, or_) = self.convert(orv, ot, or_, &Ty::Unknown, Repr::F64);
+            let recv = self.materialise(orv, ot, or_);
+            let key = Operand::Const(Const::Str(self.intern(m.property.name.as_str())));
+            if a.operator == AssignmentOperator::Assign {
+                let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Unknown, Repr::F64)?;
+                let val = self.materialise(vrv, vt, vr);
+                self.unknown_member_write(&recv, key, val.clone(), a.span)?;
+                if discard {
+                    return Ok(discarded());
+                }
+                let ty = self.node_ty(a.node_id());
+                let repr = self.node_repr(a.node_id());
+                return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
+            }
+            let recv_r = recv.clone();
+            let key_r = key.clone();
+            let span = a.span;
+            return self.through_accessor(
+                a,
+                (Ty::Unknown, Repr::F64),
+                &mut |b| {
+                    let getter = b.property_getter(&Ty::Unknown)?;
+                    let rv = b.user_call(getter, vec![recv_r.clone(), key_r.clone(), Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64);
+                    Ok((rv, Ty::Unknown, Repr::F64))
+                },
+                &mut |b, v| b.unknown_member_write(&recv, key.clone(), v, span),
+            );
+        }
+        if let Some(m) = computed_target(&a.left)
+            && self.a.any_writes.contains(&m.node_id())
+        {
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let (orv, ot, or_) = self.convert(orv, ot, or_, &Ty::Unknown, Repr::F64);
+            let recv = self.materialise(orv, ot, or_);
+            let (krv, kt, kr) = self.expr(&m.expression)?;
+            let key_raw = self.materialise(krv, kt.clone(), kr);
+            let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+            if a.operator == AssignmentOperator::Assign {
+                let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Unknown, Repr::F64)?;
+                let val = self.materialise(vrv, vt, vr);
+                self.unknown_member_write(&recv, key, val.clone(), a.span)?;
+                if discard {
+                    return Ok(discarded());
+                }
+                let ty = self.node_ty(a.node_id());
+                let repr = self.node_repr(a.node_id());
+                return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
+            }
+            let recv_r = recv.clone();
+            let key_r = key.clone();
+            let span = a.span;
+            return self.through_accessor(
+                a,
+                (Ty::Unknown, Repr::F64),
+                &mut |b| {
+                    let getter = b.property_getter(&Ty::Unknown)?;
+                    let rv = b.user_call(getter, vec![recv_r.clone(), key_r.clone(), Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64);
+                    Ok((rv, Ty::Unknown, Repr::F64))
+                },
+                &mut |b, v| b.unknown_member_write(&recv, key.clone(), v, span),
+            );
+        }
         // A property backed by a setter is a call, not a store, so the target
         // is resolved before anything asks for a place it does not have.
         if let Some(m) = static_target(&a.left) {
