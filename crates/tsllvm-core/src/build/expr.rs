@@ -4081,6 +4081,99 @@ impl<'a> Builder<'a> {
         // value already typed as a `C` is one, and a value of an unrelated
         // class can never become one.
         if b.operator == BinaryOperator::Instanceof {
+            if self.a.dynamic_instanceof.contains(&(self.scope, b.node_id())) {
+                let raw = matches!(&b.left, Expression::Identifier(_));
+                let (lrv, lt, lr) = if raw {
+                    let prev = std::mem::replace(&mut self.no_narrow, true);
+                    let read = self.expr(&b.left);
+                    self.no_narrow = prev;
+                    read?
+                } else {
+                    self.expr(&b.left)?
+                };
+                let v = self.materialise(lrv, lt.clone(), lr);
+                let (rrv, rt, rr) = self.expr(&b.right)?;
+                let rhs = self.materialise(rrv, rt.clone(), rr);
+                let rhs_fn = if matches!(rt.inner(), Ty::Fn(_)) {
+                    if rt.is_opt() {
+                        let missing = self.is_nullish(rhs.clone(), &rt);
+                        let (bad, ok) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: missing, then: bad, else_: ok });
+                        self.start(bad);
+                        let msg = self.intern("Right-hand side of 'instanceof' is not an object");
+                        let throw = self.rt_call("ts_not_a_function", vec![Operand::Const(Const::Str(msg))], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(throw));
+                        self.terminate(Term::Unreachable);
+                        self.start(ok);
+                    }
+                    rhs
+                } else {
+                    let (urv, ut, ur) = self.convert(RValue::Use(rhs), rt.clone(), rr, &Ty::Unknown, Repr::F64);
+                    let u = self.materialise(urv, ut, ur);
+                    let tag = self.desc_tag(&Ty::Unknown);
+                    let is_fn = self.into_temp(
+                        RValue::DescIs { value: u.clone(), ask: crate::mir::DescAsk::Word("function"), tag },
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (ok, bad) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: is_fn, then: ok, else_: bad });
+                    self.start(bad);
+                    let msg = self.intern("Right-hand side of 'instanceof' is not callable");
+                    let throw = self.rt_call("ts_not_a_function", vec![Operand::Const(Const::Str(msg))], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(throw));
+                    self.terminate(Term::Unreachable);
+                    self.start(ok);
+                    let any_c = Ty::Fn(Arc::new(crate::ty::FnTy::any_ctor()));
+                    let raw_fn = RValue::SumGet { value: u, ty: any_c.clone(), slot: crate::ty::SumSlot::Desc };
+                    self.into_temp(raw_fn, any_c, Repr::F64)
+                };
+                let candidates: Vec<String> = if let Ty::Fn(sig) = rt.inner()
+                    && let Some(root) = crate::infer::class_constructed(sig)
+                {
+                    self.a.class_order.iter()
+                        .filter(|c| **c == root || (crate::infer::Infer::derives_from(self.a, c, &root) && self.a.class_values.contains(*c)))
+                        .cloned()
+                        .collect()
+                } else {
+                    let mut all: Vec<String> = self.a.class_order.iter()
+                        .filter(|c| self.a.class_values.contains(*c))
+                        .cloned()
+                        .collect();
+                    for t in &self.a.described {
+                        if let Ty::Fn(f) = t
+                            && let Some(c) = crate::infer::class_constructed(f)
+                            && !all.contains(&c)
+                        {
+                            all.push(c);
+                        }
+                    }
+                    all
+                };
+                let out = self.temp(Ty::Bool, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+                let join = self.fresh();
+                for cls in candidates {
+                    let entry = self.constructor_entry_of(&cls);
+                    let is = self.rt_call(
+                        "ts_class_is",
+                        vec![rhs_fn.clone(), Operand::Const(Const::FnRef(entry))],
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let is = self.into_temp(is, Ty::Bool, Repr::Int);
+                    let (hit, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: is, then: hit, else_: next });
+                    self.start(hit);
+                    let (rv, _, _) = self.class_instance_test(v.clone(), lt.clone(), lr, cls)?;
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(next);
+                }
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
+            }
             if let Expression::Identifier(id) = b.right.without_parentheses()
                 && id.name == "String"
                 && self.sym_of_ref(id).is_none()

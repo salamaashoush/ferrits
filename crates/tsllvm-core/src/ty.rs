@@ -1400,6 +1400,20 @@ impl FnTy {
             this_param: None,
         }
     }
+
+    pub fn any_ctor() -> FnTy {
+        FnTy {
+            params: vec![Ty::Array(Arc::new(Ty::Unknown))],
+            ret: Ty::Unknown,
+            properties: None,
+            construct: true, callable_constructor: false, abstract_construct: false,
+            min_args: 0,
+            rest: true,
+            overloads: None,
+            any: true,
+            this_param: None,
+        }
+    }
 }
 
 impl FnTy {

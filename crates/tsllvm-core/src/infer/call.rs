@@ -2180,6 +2180,35 @@ impl<'a> Infer<'a> {
                     "this constructor");
                 return sig.ret;
             }
+            if let Ty::Sum(_) = callee.inner()
+                && let Some(members) = self.a.tagged_members(callee.inner())
+                && !members.is_empty()
+                && members.iter().all(|m| matches!(m, Ty::Fn(sig) if sig.construct && !sig.abstract_construct))
+            {
+                let mut parts = UnionParts::default();
+                for m in members {
+                    let Ty::Fn(sig) = m else { continue };
+                    let (params, rest) = self.through_bound(&n.callee, &sig);
+                    self.tc_arguments(
+                        &n.arguments,
+                        n.span,
+                        ArgumentTypes { params: &params, min_args: sig.min_args, rest },
+                        "this constructor",
+                    );
+                    self.collect_member(sig.ret.clone(), &mut parts);
+                }
+                return self.assemble_union(n.span, parts);
+            }
+            if self.is_any_node(n.callee.node_id(), &callee) {
+                for arg in &n.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        let t = self.tc_expr(e, None);
+                        let _ = self.compatible(&t, &Ty::Unknown);
+                    }
+                }
+                self.a.any_news.insert((self.scope, n.node_id()));
+                return Ty::Any;
+            }
             self.err(n.span, "this value has no construct signature");
             return Ty::Error;
         }

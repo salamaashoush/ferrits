@@ -3020,6 +3020,12 @@ pub struct Analysis {
     pub any_writes: HashSet<NodeId>,
     /// Dynamic method calls (`any.m(args)`, `any[k](args)`) lowered via closed-world dispatch + `any_fn`.
     pub any_calls: HashSet<(u32, NodeId)>,
+    /// Dynamic constructor invocations (`new anyCtor(args)`) lowered via `FnTy::any_ctor()`.
+    pub any_news: HashSet<(u32, NodeId)>,
+    /// Dynamic `x instanceof CtorVal` where the RHS is a runtime constructor value.
+    pub dynamic_instanceof: HashSet<(u32, NodeId)>,
+    /// Concrete classes whose constructor is evaluated as a runtime value.
+    pub class_values: HashSet<String>,
     /// A name read off a layout that also takes any other key, where the
     /// layout does not declare it: `m.patchedDependencies` on a
     /// `Record<string, unknown> & { pnpm?: P }`. It is one of the record's,

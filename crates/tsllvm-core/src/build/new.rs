@@ -604,6 +604,45 @@ impl<'a> Builder<'a> {
             let rv = self.closure_call_n(Callee::Closure(ctor), args, count, sig.ret.clone(), Repr::F64);
             return Ok((rv, sig.ret.clone(), Repr::F64));
         }
+        if let Ty::Sum(_) = self.node_ty(n.callee.node_id()).inner().clone()
+            && let Some(members) = self.a.tagged_members(self.node_ty(n.callee.node_id()).inner())
+            && !members.is_empty()
+            && members.iter().all(|m| matches!(m, Ty::Fn(sig) if sig.construct))
+        {
+            let (rv, ty, repr) = self.expr(&n.callee)?;
+            let held = self.materialise(rv, ty.clone(), repr);
+            let impure = self.rest_impure(n.arguments.iter().map(|a| a.as_expression()));
+            let held = self.snapshot(held, &ty, repr, impure);
+            let want = self.node_ty(n.node_id());
+            let wr = self.node_repr(n.node_id());
+            let span = n.span;
+            return self.dispatch_members(held, ty.inner(), want, wr, span, |b, ctor, member| {
+                let Ty::Fn(sig) = member else { unreachable!("every member is a constructor") };
+                let reprs = vec![Repr::F64; sig.params.len()];
+                let packed = b.lower_arguments(&n.arguments, span, &sig.params, &reprs, sig.rest)?;
+                let mut args = packed.values;
+                b.pad_closure_args(&mut args, &sig.params);
+                let rv = b.closure_call_n(Callee::Closure(ctor), args, packed.count, sig.ret.clone(), Repr::F64);
+                Ok((rv, sig.ret.clone(), Repr::F64))
+            });
+        }
+        if self.a.any_news.contains(&(self.scope, n.node_id())) {
+            let (rv, ty, repr) = self.expr(&n.callee)?;
+            let f = Arc::new(crate::ty::FnTy::any_ctor());
+            let signature = Ty::Fn(Arc::clone(&f));
+            let (rv, t, r) = self.checked_narrow(rv, ty, repr, &signature)?;
+            let ctor = self.materialise(rv, t.clone(), r);
+            let impure = self.rest_impure(n.arguments.iter().map(|a| a.as_expression()));
+            let ctor = self.snapshot(ctor, &t, r, impure);
+            let reprs = vec![Repr::F64; f.params.len()];
+            let packed = self.lower_arguments(&n.arguments, n.span, &f.params, &reprs, f.rest)?;
+            let mut args = packed.values;
+            self.pad_closure_args(&mut args, &f.params);
+            let rv = self.closure_call_n(Callee::Closure(ctor), args, packed.count, f.ret.clone(), Repr::F64);
+            let want = self.node_ty(n.node_id());
+            let wr = self.node_repr(n.node_id());
+            return Ok(self.convert(rv, f.ret.clone(), Repr::F64, &want, wr));
+        }
         let named = match n.callee.without_parentheses() {
             Expression::Identifier(id) => {
                 let local = id.name.as_str();

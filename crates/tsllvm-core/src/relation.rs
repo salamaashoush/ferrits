@@ -464,6 +464,11 @@ impl TypeRelation<'_> {
                     {
                         self.a.value_views.write().unwrap().insert((ValueProducer::Promise, (**settles).clone(), Ty::Unknown));
                     }
+                    // A boxed constructor returns an instance boxed into `unknown`
+                    // when invoked through `FnTy::any_ctor()`.
+                    Ty::Fn(f) if f.construct => {
+                        let _ = self.compatible(&f.ret, &Ty::Unknown);
+                    }
                     _ => {}
                 }
                 true
@@ -475,6 +480,12 @@ impl TypeRelation<'_> {
             // each refused as an `object`, which is most of what it admits.
             (g, Ty::Described) if crate::ty::boxable(g) => {
                 self.boxed.borrow_mut().insert(g.clone());
+                if let Ty::Fn(f) = g
+                    && f.construct
+                    && crate::ty::boxable(&f.ret)
+                {
+                    self.boxed.borrow_mut().insert(f.ret.clone());
+                }
                 true
             }
             // A member of a tagged type is a value of it, and so is `undefined`

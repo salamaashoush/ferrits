@@ -876,6 +876,10 @@ impl<'a> Infer<'a> {
         if let Some(class) = self.class_value(e)
             && self.a.classes.contains_key(&class)
         {
+            if !self.a.classes[&class].is_abstract {
+                self.constructed(&class);
+            }
+            self.a.class_values.insert(class.clone());
             return Ty::Fn(Arc::new(self.class_value_type(&class)));
         }
         match e {
@@ -3715,6 +3719,18 @@ impl<'a> Infer<'a> {
                 return Ty::Bool;
             }
             let Some(target) = self.class_value(&b.right) else {
+                let r = self.tc_expr(&b.right, None);
+                let is_ctor_val = matches!(r.inner(), Ty::Fn(sig) if sig.construct)
+                    || matches!(r.inner(), Ty::Sum(_) if self.a.tagged_members(r.inner()).is_some_and(|ms| ms.iter().any(|m| matches!(m, Ty::Fn(sig) if sig.construct))))
+                    || self.is_any_node(b.right.node_id(), &r)
+                    || *r.inner() == Ty::Unknown;
+                if is_ctor_val {
+                    if !matches!(l.inner(), Ty::Unknown | Ty::Any) && crate::ty::boxable(l.inner()) {
+                        let _ = self.compatible(&l, &Ty::Unknown);
+                    }
+                    self.a.dynamic_instanceof.insert((self.scope, b.node_id()));
+                    return Ty::Bool;
+                }
                 self.err(b.span, "`instanceof` needs a class name on the right");
                 return Ty::Bool;
             };
