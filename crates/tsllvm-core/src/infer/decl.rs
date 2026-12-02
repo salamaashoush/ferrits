@@ -9343,6 +9343,16 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let local = local.clone();
+            // A `.d.ts` paired with a `.js`/`.mjs`/`.cjs` file shares the
+            // runtime class key registered by the JS implementation, so a
+            // cross-file `import type { Foo } from './Foo'` names the same
+            // `Ty::Class` that `new Foo()` constructs rather than a second
+            // bodyless declaration shell.
+            if self.graph.unit(self.file).declaration
+                && self.a.class_scope[file].contains_key(&local)
+            {
+                continue;
+            }
             // A `class C<T>` has no layout and no name at run time: what a
             // program gets is one class per set of arguments it writes, so
             // the declaration is kept whole and nothing is filed under `C`.
@@ -9359,16 +9369,30 @@ impl<'a> Infer<'a> {
                 );
                 continue;
             }
+            let declared_pair = if self.graph.unit(self.file).program.source_type.is_javascript() {
+                self.class_typed_by(&local).and_then(|(d, dc)| {
+                    dc.id.as_ref().map(|id| (d, id.name.as_str().to_string()))
+                })
+            } else {
+                None
+            };
+            let preferred = declared_pair
+                .as_ref()
+                .map(|(_, dn)| dn.as_str())
+                .unwrap_or(local.as_str());
             // A builtin class is named by its bare name wherever a file has no
             // class of its own by it, so a program's class of the same name is
             // filed under another: `tzif.ts`'s own `Event` was every other
             // file's `new Event("abort")`.
-            if crate::api::has_surface(&format!("{local}.prototype")) {
-                self.taken.insert(local.clone());
+            if crate::api::has_surface(&format!("{preferred}.prototype")) {
+                self.taken.insert(preferred.to_string());
             }
-            let name = self.unique(&local);
+            let name = self.unique(preferred);
             self.a.class_declarations.insert(name.clone(), (self.file, class.node_id(), Vec::new()));
             self.a.class_scope[file].insert(local, name.clone());
+            if let Some((d, dn)) = declared_pair {
+                self.a.class_scope[d as usize].insert(dn, name.clone());
+            }
             self.a.class_order.push(name.clone());
             self.forget_members(&name);
             self.a.classes.insert(name.clone(), blank_class(name));
@@ -9378,15 +9402,34 @@ impl<'a> Infer<'a> {
 
     pub(super) fn define_classes(&mut self, body: &'a [Statement<'a>]) {
         let classes = Self::class_decls(body);
+        let is_decl = self.graph.unit(self.file).declaration;
         // Bases are recorded before members so a subclass may be declared
         // before the class it extends.
         for (class, local) in &classes {
             let Some(name) = self.class_key(local).cloned() else { continue };
+            if is_decl
+                && self
+                    .a
+                    .class_declarations
+                    .get(&name)
+                    .is_some_and(|(owner, _, _)| *owner != self.file)
+            {
+                continue;
+            }
             self.defer_to(local);
             self.record_base(class, &name);
         }
         for (class, local) in &classes {
             let Some(name) = self.class_key(local).cloned() else { continue };
+            if is_decl
+                && self
+                    .a
+                    .class_declarations
+                    .get(&name)
+                    .is_some_and(|(owner, _, _)| *owner != self.file)
+            {
+                continue;
+            }
             self.defer_to(local);
             self.define_class(class, local, &name);
         }
@@ -10718,6 +10761,11 @@ impl<'a> Infer<'a> {
             if let Some((d, dc)) = declared {
                 let save = self.file;
                 self.file = d;
+                let own_class = dc.type_parameters.as_ref().map(|ps| self.own_type_params(ps));
+                let pushed_class = own_class.is_some();
+                if let Some(sc) = own_class {
+                    self.type_params.push(sc);
+                }
                 for el in &dc.body.body {
                     let ClassElement::PropertyDefinition(dp) = el else { continue };
                     let Some(fname) = field_name(&dp.key) else { continue };
@@ -10725,8 +10773,21 @@ impl<'a> Infer<'a> {
                     if here.iter().any(|f| f.name == fname) {
                         continue;
                     }
-                    let Some(a) = &dp.type_annotation else { continue };
-                    let ty = self.resolve(&a.type_annotation);
+                    let mut ty = if let Some(a) = &dp.type_annotation {
+                        self.resolve(&a.type_annotation)
+                    } else if let Some(v) = &dp.value {
+                        let lit = dp.readonly.then(|| written_literal(v)).flatten();
+                        lit.or_else(|| literal_ty(v)).unwrap_or(Ty::Error)
+                    } else {
+                        // `tsc --declaration` omits types on `private` fields
+                        // (`private _value;`, `private static readonly _temp;`).
+                        // Register the slot so `infer_members` fills its type
+                        // from the `.mjs`/`.js` assignments.
+                        Ty::Error
+                    };
+                    if dp.optional && !dp.definite && !matches!(ty, Ty::Error) {
+                        ty = ty.opt_with(Nullish::UNDEF);
+                    }
                     let f = Field { optional: dp.optional, name: fname, ty, repr: Repr::Int };
                     if dp.r#static {
                         statics.push(f);
@@ -10734,7 +10795,49 @@ impl<'a> Infer<'a> {
                         fields.push(f);
                     }
                 }
+                if pushed_class {
+                    self.type_params.pop();
+                }
                 self.file = save;
+            }
+            // Untyped JS classes (`.js`/`.mjs`/`.cjs`) often initialize fields
+            // only via `this.prop = expr` inside the constructor/methods or
+            // `ClassName.prop = expr` at module top level (e.g. esbuild static
+            // field lowering). Register any such own fields with `Ty::Error` so
+            // `infer_members` infers their types from the assignments once all
+            // declarations are in place.
+            if self.graph.unit(self.file).program.source_type.is_javascript() {
+                for (fname, in_ctor) in collect_js_this_writes(class) {
+                    if fields.iter().any(|f| f.name == fname)
+                        || getters.contains_key(&fname)
+                        || setters.contains_key(&fname)
+                        || methods.contains_key(&fname)
+                    {
+                        continue;
+                    }
+                    fields.push(Field {
+                        optional: !in_ctor,
+                        name: fname,
+                        ty: Ty::Error,
+                        repr: Repr::Int,
+                    });
+                }
+                let prog = &self.graph.unit(self.file).program;
+                for (sname, _) in collect_js_static_writes(prog, local) {
+                    if statics.iter().any(|f| f.name == sname)
+                        || static_methods.contains_key(&sname)
+                        || static_getters.contains_key(&sname)
+                        || static_setters.contains_key(&sname)
+                    {
+                        continue;
+                    }
+                    statics.push(Field {
+                        optional: false,
+                        name: sname,
+                        ty: Ty::Error,
+                        repr: Repr::Int,
+                    });
+                }
             }
             // The `interface C` beside this `class C`. Its properties are
             // fields of the class, laid out after the class's own and
@@ -10944,6 +11047,17 @@ impl<'a> Infer<'a> {
             c.field_origins.entry(field.name.clone()).or_insert_with(|| base.clone());
         }
         for f in own {
+            // An inferred-placeholder JS field (`Ty::Error`) discovered from
+            // `this.x = ...` in a subclass must not clobber an inherited field
+            // or shadow a base accessor/method.
+            if matches!(f.ty, Ty::Error)
+                && (fields.iter().any(|x| x.name == f.name)
+                    || b.getters.contains_key(&f.name)
+                    || b.setters.contains_key(&f.name)
+                    || b.methods.contains_key(&f.name))
+            {
+                continue;
+            }
             c.field_origins.remove(&f.name);
             if let Some(existing) = fields.iter_mut().find(|x| x.name == f.name) {
                 *existing = f;
@@ -14743,4 +14857,126 @@ pub(super) fn method_receiver(mut sig: crate::ty::FnTy) -> crate::ty::FnTy {
         sig.this_param = Some(Arc::new(Ty::Unknown));
     }
     sig
+}
+
+/// Collect every `this.<prop> = ...` (or `??=` / `||=`) write inside a JS
+/// class's non-static methods and constructor, returning `(prop_name, in_ctor)`.
+pub(super) fn collect_js_this_writes(class: &Class<'_>) -> Vec<(String, bool)> {
+    use oxc_ast_visit::Visit;
+    struct Finder {
+        in_ctor: bool,
+        found: Vec<(String, bool)>,
+    }
+    impl<'a> Visit<'a> for Finder {
+        fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
+            if matches!(
+                expr.operator,
+                AssignmentOperator::Assign
+                    | AssignmentOperator::LogicalNullish
+                    | AssignmentOperator::LogicalOr
+            ) && let AssignmentTarget::StaticMemberExpression(sm) = &expr.left
+                && matches!(sm.object.without_parentheses(), Expression::ThisExpression(_))
+            {
+                let name = sm.property.name.as_str();
+                if let Some(existing) = self.found.iter_mut().find(|(n, _)| n == name) {
+                    existing.1 |= self.in_ctor;
+                } else {
+                    self.found.push((name.to_string(), self.in_ctor));
+                }
+            }
+            oxc_ast_visit::walk::walk_assignment_expression(self, expr);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_class(&mut self, _: &Class<'a>) {}
+    }
+    let mut finder = Finder { in_ctor: false, found: Vec::new() };
+    for el in &class.body.body {
+        let ClassElement::MethodDefinition(m) = el else { continue };
+        if m.r#static {
+            continue;
+        }
+        let Some(body) = &m.value.body else { continue };
+        finder.in_ctor = m.kind == MethodDefinitionKind::Constructor;
+        finder.visit_function_body(body);
+    }
+    finder.found
+}
+
+/// Collect the RHS `NodeId`s of every `this.<field_name> = <rhs>` assignment
+/// inside a single method/constructor body (stopping at nested functions/classes).
+pub(super) fn collect_js_field_rhs_ids(body: &FunctionBody<'_>, field_name: &str) -> Vec<NodeId> {
+    use oxc_ast_visit::Visit;
+    struct Finder<'b> {
+        target: &'b str,
+        ids: Vec<NodeId>,
+    }
+    impl<'a> Visit<'a> for Finder<'_> {
+        fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
+            if matches!(
+                expr.operator,
+                AssignmentOperator::Assign
+                    | AssignmentOperator::LogicalNullish
+                    | AssignmentOperator::LogicalOr
+            ) && let AssignmentTarget::StaticMemberExpression(sm) = &expr.left
+                && matches!(sm.object.without_parentheses(), Expression::ThisExpression(_))
+                && sm.property.name.as_str() == self.target
+            {
+                self.ids.push(expr.right.node_id());
+            }
+            oxc_ast_visit::walk::walk_assignment_expression(self, expr);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_class(&mut self, _: &Class<'a>) {}
+    }
+    let mut finder = Finder { target: field_name, ids: Vec::new() };
+    finder.visit_function_body(body);
+    finder.ids
+}
+
+/// Collect top-level `<local>.<prop> = <rhs>` static field assignments emitted
+/// by JS bundlers (e.g. esbuild lowering `static x = ...` as `_Color.x = ...`).
+pub(super) fn collect_js_static_writes<'a>(
+    program: &'a Program<'a>,
+    local: &str,
+) -> Vec<(String, &'a Expression<'a>)> {
+    let bare = local.strip_prefix('_');
+    let matches_name = |name: &str| name == local || bare.is_some_and(|b| b == name);
+    let mut out: Vec<(String, &'a Expression<'a>)> = Vec::new();
+    for stmt in &program.body {
+        let Statement::ExpressionStatement(es) = stmt else { continue };
+        let Expression::AssignmentExpression(a) = es.expression.without_parentheses() else {
+            continue;
+        };
+        if a.operator != AssignmentOperator::Assign {
+            continue;
+        }
+        let AssignmentTarget::StaticMemberExpression(sm) = &a.left else { continue };
+        let Expression::Identifier(id) = sm.object.without_parentheses() else { continue };
+        if !matches_name(id.name.as_str()) {
+            continue;
+        }
+        let prop = sm.property.name.as_str();
+        if prop == "prototype" {
+            continue;
+        }
+        if !out.iter().any(|(n, _)| n == prop) {
+            out.push((prop.to_string(), &a.right));
+        }
+    }
+    out
+}
+
+/// Recover the local variable/declaration name bound to a `Class` AST node.
+pub(super) fn js_class_local_name<'a>(program: &'a Program<'a>, class: &'a Class<'a>) -> Option<&'a str> {
+    if let Some(id) = &class.id {
+        return Some(id.name.as_str());
+    }
+    for top in crate::loader::top_level(&program.body) {
+        if let crate::loader::Top::Class(c, name) = top
+            && c.span == class.span
+        {
+            return Some(name);
+        }
+    }
+    None
 }

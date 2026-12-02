@@ -1993,7 +1993,8 @@ impl<'a> Infer<'a> {
                 }
                 match a.operator {
                     AssignmentOperator::Assign => {
-                        let got = self.tc_expr(&a.right, Some(&target));
+                        let hint = (!matches!(target, Ty::Error)).then_some(&target);
+                        let got = self.tc_expr(&a.right, hint);
                         // An error with no stack stored reads as its header,
                         // so storing the absence would read back as a string
                         // where node's reads `undefined`.
@@ -2617,7 +2618,15 @@ impl<'a> Infer<'a> {
                         any.then(|| Ty::Dict(Arc::new(self.assemble_union(o.span, values))))
                     }
                 };
-                let hint = spread_dict.as_ref().or(hint);
+                let filled_dict = if hint.is_none()
+                    && spread_dict.is_none()
+                    && self.graph.unit(self.file).program.source_type.is_javascript()
+                {
+                    self.settled_container(o.node_id(), Empty::Dict)
+                } else {
+                    None
+                };
+                let hint = filled_dict.as_ref().or(spread_dict.as_ref()).or(hint);
                 if let Some(Ty::Dict(v)) = hint.map(|h| h.inner()) {
                     let v = (**v).clone();
                     for prop in &o.properties {
@@ -5784,10 +5793,14 @@ impl<'a> Infer<'a> {
             // An object literal's type read at a `string` or `number`, which `tsc`
             // takes without an index signature and answers with what any field
             // holds or `undefined`: `({ _: "/", "-": "+" })[m] ?? m` or
-            // `({ 400: "Bad Request" })[code]`.
+            // `({ 400: "Bad Request" })[code]`. In untyped JS files, named lookup
+            // tables (`const MAP = { grad: 0.9, ... }; MAP[unit]`) follow the
+            // same rule.
             if let Ty::Shape(shape) = obj.inner()
                 && (matches!(k.inner(), Ty::Str) || k.is_num())
-                && matches!(m.object.without_parentheses(), Expression::ObjectExpression(_))
+                && !self.a.shapes[*shape as usize].fields.is_empty()
+                && (matches!(m.object.without_parentheses(), Expression::ObjectExpression(_))
+                    || self.graph.unit(self.file).program.source_type.is_javascript())
             {
                 let fields = self.a.shapes[*shape as usize].fields.clone();
                 let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
@@ -6248,7 +6261,17 @@ impl<'a> Infer<'a> {
                     return self.inferred_call_result(&g);
                 }
                 match self.a.classes.get(c).and_then(|ci| ci.field(prop)) {
-                    Some((_, f)) => self.inferred_field_type(f.ty.clone()),
+                    Some((_, f)) => {
+                        let self_field = self
+                            .inferring_js_field
+                            .as_ref()
+                            .is_some_and(|(ic, ip)| ic == c && ip == prop);
+                        if self_field {
+                            f.ty.clone()
+                        } else {
+                            self.inferred_field_type(f.ty.clone())
+                        }
+                    }
                     // A method read rather than called. JavaScript hands back
                     // the function with no receiver, which is what this is:
                     // looked up on the object, and called with whatever

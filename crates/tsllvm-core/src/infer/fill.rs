@@ -31,6 +31,7 @@ pub(super) enum Empty {
     Array,
     Set,
     Map,
+    Dict,
 }
 
 impl Empty {
@@ -40,6 +41,7 @@ impl Empty {
             Empty::Array => "push",
             Empty::Set => "add",
             Empty::Map => "set",
+            Empty::Dict => "",
         }
     }
 }
@@ -63,7 +65,35 @@ impl<'a> Infer<'a> {
         // lifetime, so what comes back can be typed after the scan.
         let mut args: Vec<&'a Expression<'a>> = Vec::new();
         let mut vals: Vec<&'a Expression<'a>> = Vec::new();
+        let mut dict_has_num = false;
+        let matches_target = |obj: &Expression<'a>, field: &Option<String>| match (field, obj) {
+            (None, Expression::Identifier(id)) => {
+                self.sym_of(id).is_some_and(|s| targets.contains(&s))
+            }
+            (Some(f), Expression::StaticMemberExpression(o)) => {
+                o.property.name.as_str() == f
+                    && matches!(&o.object, Expression::Identifier(id)
+                        if self.sym_of(id).is_some_and(|s| targets.contains(&s)))
+            }
+            _ => false,
+        };
         for node in self.sem().nodes().iter() {
+            // `obj[k] = v` / `obj[k] ??= v` / `++obj[k]` turns an unannotated
+            // `{}` (or JS lookup object like `{ default: -1 }`) into `Record<string, V>`.
+            if kind == Empty::Dict {
+                if let AstKind::AssignmentExpression(a) = node.kind()
+                    && let AssignmentTarget::ComputedMemberExpression(cm) = &a.left
+                    && matches_target(&cm.object, &field)
+                {
+                    args.push(&a.right);
+                } else if let AstKind::UpdateExpression(u) = node.kind()
+                    && let SimpleAssignmentTarget::ComputedMemberExpression(cm) = &u.argument
+                    && matches_target(&cm.object, &field)
+                {
+                    dict_has_num = true;
+                }
+                continue;
+            }
             // `out[i] = v` is a write as much as `out.push(v)` is, and is how
             // a list made at its length, `new Array(n)`, is filled.
             if kind == Empty::Array
@@ -84,25 +114,22 @@ impl<'a> Infer<'a> {
             }
             // Matched by symbol and not by name, so a `lines` in one function
             // says nothing about a `lines` in another.
-            let hit = match (&field, &m.object) {
-                (None, Expression::Identifier(id)) => {
-                    self.sym_of(id).is_some_and(|s| targets.contains(&s))
-                }
-                (Some(f), Expression::StaticMemberExpression(o)) => {
-                    o.property.name.as_str() == f
-                        && matches!(&o.object, Expression::Identifier(id)
-                            if self.sym_of(id).is_some_and(|s| targets.contains(&s)))
-                }
-                _ => false,
-            };
-            if !hit {
+            if !matches_target(&m.object, &field) {
                 continue;
             }
-            if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
-                args.push(e);
-            }
-            if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
-                vals.push(e);
+            if kind == Empty::Array {
+                for arg in &c.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        args.push(e);
+                    }
+                }
+            } else {
+                if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
+                    args.push(e);
+                }
+                if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
+                    vals.push(e);
+                }
             }
         }
         // An argument written into `root` (`arr.push([])` / `arr[i] = []`) is
@@ -110,11 +137,26 @@ impl<'a> Infer<'a> {
         // the write arguments prevents an empty container written into `root`
         // from recursing back into `filled_with` for `root`.
         let saved = self.bound_to.take();
-        let one = self.agreed(&args);
+        let one = if kind == Empty::Dict {
+            if args.is_empty() && !dict_has_num {
+                None
+            } else if args.is_empty() && dict_has_num {
+                Some(Ty::Num)
+            } else {
+                let mut found = self.agreed(&args);
+                if dict_has_num && found.as_ref().is_some_and(|t| *t != Ty::Num) {
+                    found = None;
+                }
+                found
+            }
+        } else {
+            self.agreed(&args)
+        };
         let result = match (kind, one) {
             (Empty::Array, Some(one)) => Some(Ty::Array(Arc::new(one))),
             (Empty::Set, Some(one)) => Some(Ty::Set(Arc::new(one))),
             (Empty::Map, Some(one)) => self.agreed(&vals).map(|v| Ty::Map(Arc::new(one), Arc::new(v))),
+            (Empty::Dict, Some(one)) => Some(Ty::Dict(Arc::new(one))),
             _ => None,
         };
         self.bound_to = saved;
@@ -214,8 +256,10 @@ impl<'a> Infer<'a> {
     /// and a program with neither must not pay for them, so this is asked once
     /// per file while the declarations are being collected.
     pub(super) fn has_empty(&self) -> bool {
+        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
         self.sem().nodes().iter().any(|node| match node.kind() {
             AstKind::ArrayExpression(a) => a.elements.is_empty(),
+            AstKind::ObjectExpression(_) => is_js,
             AstKind::NewExpression(n) => {
                 let Expression::Identifier(id) = &n.callee else { return false };
                 n.type_arguments.is_none()

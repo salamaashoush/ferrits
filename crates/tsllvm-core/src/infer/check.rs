@@ -49,7 +49,7 @@ fn member_key(a: &Analysis, class: &str, name: &str, body: &MemberBody<'_>) -> S
             sig.map_or_else(|| format!("{class}\0{name}"), |sig| sig.ll_name.clone())
         }
         MemberBody::Static(_, fkey) => format!("static\0{fkey}"),
-        MemberBody::Field(_) => format!("{class}\0{name}"),
+        MemberBody::Field(_) | MemberBody::JsField(..) => format!("{class}\0{name}"),
         MemberBody::StaticField(_) => format!("{class}\0static\0{name}"),
     }
 }
@@ -57,6 +57,9 @@ fn member_key(a: &Analysis, class: &str, name: &str, body: &MemberBody<'_>) -> S
 enum MemberBody<'a> {
     Method(&'a MethodDefinition<'a>),
     Field(&'a Expression<'a>),
+    /// An unannotated JS class field inferred from `this.<name> = <rhs>`
+    /// assignments inside the class's constructor and methods.
+    JsField(&'a Class<'a>, bool),
     /// A static method or getter, whose signature is in `fns` under this key.
     Static(&'a MethodDefinition<'a>, String),
     /// A static field's initialiser, which runs where the class is
@@ -322,6 +325,74 @@ impl<'a> Infer<'a> {
         self.remade_classes.insert(class.to_string());
     }
 
+    /// Infer the type of an unannotated JS class field from all `this.<field> = <rhs>`
+    /// writes across the class's constructor, methods, getters, and setters.
+    fn infer_js_field_ty(
+        &mut self,
+        class_key: &str,
+        class: &'a Class<'a>,
+        field_name: &str,
+        optional: bool,
+    ) -> Option<Ty> {
+        let info = self.a.classes.get(class_key)?.clone();
+        let prev_elsewhere = std::mem::replace(&mut self.runs_elsewhere, true);
+        let prev_field = self
+            .inferring_js_field
+            .replace((class_key.to_string(), field_name.to_string()));
+        let mut collected: Vec<Ty> = Vec::new();
+        let mut in_ctor = false;
+        for el in &class.body.body {
+            let ClassElement::MethodDefinition(m) = el else { continue };
+            if m.r#static {
+                continue;
+            }
+            let Some(body) = &m.value.body else { continue };
+            let rhs_ids = crate::infer::decl::collect_js_field_rhs_ids(body, field_name);
+            if rhs_ids.is_empty() {
+                continue;
+            }
+            if m.kind == MethodDefinitionKind::Constructor {
+                in_ctor = true;
+            }
+            let params: Vec<Ty> = match m.kind {
+                MethodDefinitionKind::Constructor => info.ctor.clone().unwrap_or_default(),
+                MethodDefinitionKind::Method => crate::infer::member_name(&self.a, &m.key)
+                    .and_then(|n| info.methods.get(&n))
+                    .map(|s| s.params.clone())
+                    .unwrap_or_default(),
+                MethodDefinitionKind::Get => crate::infer::member_name(&self.a, &m.key)
+                    .and_then(|n| info.getters.get(&n))
+                    .map(|s| s.params.clone())
+                    .unwrap_or_default(),
+                MethodDefinitionKind::Set => crate::infer::member_name(&self.a, &m.key)
+                    .and_then(|n| info.setters.get(&n))
+                    .map(|s| s.params.clone())
+                    .unwrap_or_default(),
+            };
+            self.bind_params(&m.value.params, &params);
+            let prev_async = std::mem::replace(&mut self.in_async, m.value.r#async);
+            self.tc_seq(&body.statements);
+            self.in_async = prev_async;
+            for id in rhs_ids {
+                if let Some(t) = self.a.ty.get(&id).cloned()
+                    && !matches!(t, Ty::Error | Ty::Void | Ty::Never)
+                {
+                    collected.push(t.widen_lits());
+                }
+            }
+        }
+        self.inferring_js_field = prev_field;
+        self.runs_elsewhere = prev_elsewhere;
+        if collected.is_empty() {
+            return None;
+        }
+        let mut ty = self.join_types(collected)?;
+        if (optional || !in_ctor) && !matches!(ty, Ty::Undef | Ty::Any | Ty::Unknown) {
+            ty = ty.opt_with(Nullish::UNDEF);
+        }
+        Some(ty)
+    }
+
     /// Settle member types before layouts and representation inference consume
     /// them. Each successful step replaces an unresolved type, so termination
     /// depends on progress rather than a limit on dependency-chain length.
@@ -436,6 +507,70 @@ impl<'a> Infer<'a> {
                     pending.push(PendingMember { file, scope, class: key.clone(), name, body });
                     added = true;
                 }
+                // For untyped JS classes (`.js`/`.mjs`/`.cjs`), enqueue any
+                // unresolved (`Ty::Error`) instance or static fields discovered
+                // from `.d.ts` `private` declarations, `this.<prop> = ...`
+                // writes, or top-level `<Class>.<prop> = ...` assignments.
+                if self.graph.unit(file).program.source_type.is_javascript()
+                    && let Some(info) = self.a.classes.get(&key).cloned()
+                {
+                    for field in &info.fields {
+                        if !matches!(field.ty, Ty::Error) {
+                            continue;
+                        }
+                        if info.field_origins.get(&field.name).is_some_and(|o| o != &key) {
+                            continue;
+                        }
+                        let body = MemberBody::JsField(class, field.optional);
+                        if self.settled_members.get(&key).is_some_and(|set| {
+                            !set.is_empty()
+                                && set.contains(&member_key(&self.a, &key, &field.name, &body))
+                        }) {
+                            continue;
+                        }
+                        if pending.iter().any(|p| p.class == key && p.name == field.name && matches!(p.body, MemberBody::Field(_) | MemberBody::JsField(..))) {
+                            continue;
+                        }
+                        pending.push(PendingMember {
+                            file,
+                            scope,
+                            class: key.clone(),
+                            name: field.name.clone(),
+                            body,
+                        });
+                        added = true;
+                    }
+                    let prog = &self.graph.unit(file).program;
+                    if let Some(local) = crate::infer::decl::js_class_local_name(prog, class) {
+                        let writes = crate::infer::decl::collect_js_static_writes(prog, local);
+                        for field in &info.statics {
+                            if !matches!(field.ty, Ty::Error) {
+                                continue;
+                            }
+                            let Some((_, init)) = writes.iter().find(|(n, _)| n == &field.name) else {
+                                continue;
+                            };
+                            let body = MemberBody::StaticField(init);
+                            if self.settled_members.get(&key).is_some_and(|set| {
+                                !set.is_empty()
+                                    && set.contains(&member_key(&self.a, &key, &field.name, &body))
+                            }) {
+                                continue;
+                            }
+                            if pending.iter().any(|p| p.class == key && p.name == field.name && matches!(p.body, MemberBody::StaticField(_))) {
+                                continue;
+                            }
+                            pending.push(PendingMember {
+                                file,
+                                scope,
+                                class: key.clone(),
+                                name: field.name.clone(),
+                                body,
+                            });
+                            added = true;
+                        }
+                    }
+                }
             }
             // Each flattened view names its implementation, including newly
             // registered generic instances.
@@ -476,7 +611,7 @@ impl<'a> Infer<'a> {
                         if !matches!(sig.ret, Ty::Void | Ty::Error) { return false; }
                         Some(sig.clone())
                     }
-                    MemberBody::Field(_) => {
+                    MemberBody::Field(_) | MemberBody::JsField(..) => {
                         let Some((_, field)) = info.field(&member.name) else { retry.insert(member.class.clone()); return false };
                         if !matches!(field.ty, Ty::Error) { return false; }
                         None
@@ -518,6 +653,9 @@ impl<'a> Infer<'a> {
                         found
                     }
                     MemberBody::Field(init) => Some(self.in_body_elsewhere(init, None)),
+                    MemberBody::JsField(class, optional) => {
+                        self.infer_js_field_ty(&member.class, class, &member.name, optional)
+                    }
                     MemberBody::StaticField(init) => Some(self.tc_expr(init, None)),
                 };
                 if receiver { self.this_sym.pop(); }

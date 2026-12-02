@@ -5080,6 +5080,9 @@ pub struct Infer<'a> {
     remade_classes: HashSet<String>,
     /// The member whose return is being read off its body, by symbol.
     inferring_member: Option<String>,
+    /// The JS class field `(class, field)` whose type is being inferred from
+    /// assignments inside its own methods, so self-reads do not stall inference.
+    inferring_js_field: Option<(String, String)>,
     member_read_pending: bool,
     pending_getters: Vec<(String, String, FileId, Span)>,
     /// The fields whose type only their initialiser knows, waiting for a pass
@@ -5598,6 +5601,7 @@ fn typed<'a>(
         settled_members: HashMap::default(),
         remade_classes: HashSet::default(),
         inferring_member: None,
+        inferring_js_field: None,
         member_read_pending: false,
         pending_getters: Vec::new(),
         pending_fields: Vec::new(),
@@ -5822,7 +5826,16 @@ fn typed<'a>(
         // program is never told about.
         inf.refuse_augmentations(body);
         inf.declare_types(body);
-        inf.declare_classes(body);
+        if !graph.unit(f).declaration {
+            inf.declare_classes(body);
+        }
+    }
+    for f in graph.order.clone() {
+        inf.file = f;
+        let body = &graph.unit(f).program.body;
+        if graph.unit(f).declaration {
+            inf.declare_classes(body);
+        }
         inf.declare_exports(body);
     }
     inf.index_augmentations();
@@ -6039,6 +6052,9 @@ fn typed<'a>(
     }
     inf.infer_members();
     inf.infer_params();
+    // Re-run once so JS class fields assigned from parameters that
+    // `infer_params` just settled can pick up their types.
+    inf.infer_members();
     // Once more, a constructor's unannotated parameters having settled.
     for key in inf.a.class_order.clone() {
         inf.settle_static_receivers(&key);
