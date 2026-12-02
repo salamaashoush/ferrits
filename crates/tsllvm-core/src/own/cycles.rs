@@ -1528,7 +1528,13 @@ fn counted_fields(a: &Analysis, envs: &[Vec<EnvSlot>], owner: &FieldOwner) -> Ve
             .collect()
     };
     match owner {
-        FieldOwner::Class(c) => a.classes.get(c).map(|i| pick(&i.fields)).unwrap_or_default(),
+        FieldOwner::Class(c) => a.classes.get(c).map(|i| {
+            let mut fields = pick(&i.fields);
+            if let Some(rest) = crate::infer::class_rest_slot(a, c) {
+                fields.push((rest, crate::infer::rest_ty(), false));
+            }
+            fields
+        }).unwrap_or_default(),
         FieldOwner::Tuple(i) => a.shapes.get(*i as usize).map(|s| pick(&s.fields)).unwrap_or_default(),
         FieldOwner::Shape(i) => {
             let mut fields = a.shapes.get(*i as usize).map(|s| pick(&s.fields)).unwrap_or_default();

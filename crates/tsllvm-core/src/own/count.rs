@@ -395,7 +395,14 @@ impl Program {
             class: a
                 .classes
                 .iter()
-                .map(|(n, i)| (n.clone(), i.fields.iter().map(|f| f.ty.clone()).collect()))
+                .map(|(n, i)| {
+                    let mut slots: Vec<Ty> = i.fields.iter().map(|f| f.ty.clone()).collect();
+                    if let Some(rest) = crate::infer::class_rest_slot(a, n) {
+                        slots.resize(rest as usize, Ty::Num);
+                        slots.push(crate::infer::rest_ty());
+                    }
+                    (n.clone(), slots)
+                })
                 .collect(),
             shape: a
                 .shapes

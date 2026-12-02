@@ -1234,7 +1234,7 @@ impl<'a> LayoutView<'a> {
             .classes
             .iter()
             .filter(|(c, info)| {
-                info.presence_words == 0
+                info.presence_words == 0 && !info.open
                     && crate::infer::Infer::native_of(a, c).is_none()
                     && !union_classes.contains(c.as_str())
             })

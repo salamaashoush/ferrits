@@ -550,6 +550,8 @@ pub struct Builder<'a> {
     /// that answers a value's record of them, made where it had none.
     layout_setters: HashMap<u32, String>,
     rest_openers: HashMap<u32, String>,
+    class_setters: HashMap<String, String>,
+    class_rest_openers: HashMap<String, String>,
     described_inspector: Option<String>,
     /// The function that prints an instance of each class, by whether the
     /// class is the value's own or one it may derive from and the walk's

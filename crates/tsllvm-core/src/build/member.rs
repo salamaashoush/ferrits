@@ -1701,6 +1701,13 @@ impl<'a> Builder<'a> {
                 if info.own_slot(prop).is_some() || info.methods.contains_key(prop) {
                     return self.class_method_value(name, prop, o, &ty, repr, span, MethodThis::Detached);
                 }
+                // An `open` class reading an undeclared property `obj.extra`:
+                // look up in its `class_rest_slot` overflow record.
+                if crate::infer::class_rest_slot(self.a, name).is_some() {
+                    let key = Operand::Const(Const::Str(self.intern(prop)));
+                    let val = self.class_rest_get(&o, name, key)?;
+                    return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
+                }
                 // A member neither this class nor any under it has, read
                 // through a view that declares it optional: `undefined` for
                 // every instance the value can be.
@@ -1917,6 +1924,25 @@ impl<'a> Builder<'a> {
                     let getter = self.property_getter(&ot)?;
                     self.user_call(getter, vec![o, key, Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64)
                 };
+                return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
+            }
+        }
+        // Dynamic index read `obj[k]` on an `open` class: dispatch through
+        // `property_getter` (declared fields/getters first, then `class_rest_slot`).
+        if let Ty::Class(cname) = ot.inner()
+            && crate::infer::class_rest_slot(self.a, cname).is_some()
+        {
+            let declared = match self.a.index_plan(self.scope, index.node_id()) {
+                Some(crate::infer::IndexKey::Named(name)) => self.a.data_member(ot.inner(), name).is_some(),
+                Some(crate::infer::IndexKey::Set(_) | crate::infer::IndexKey::Fields(_)) => true,
+                None => false,
+            };
+            if !declared {
+                let (rv, kt, kr) = self.expr(index)?;
+                let key = self.materialise(rv, kt.clone(), kr);
+                let key = self.to_string_op(key, &kt, kr, index.span())?;
+                let getter = self.property_getter(&ot)?;
+                let rv = self.user_call(getter, vec![o, key, Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64);
                 return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
             }
         }

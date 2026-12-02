@@ -1358,6 +1358,7 @@ impl TypeRelation<'_> {
             || ca.polymorphic != cb.polymorphic
             || ca.vslots != cb.vslots
             || ca.presence_words != cb.presence_words
+            || ca.open != cb.open
             || ca.fields.len() != cb.fields.len()
         {
             return false;
@@ -1390,6 +1391,7 @@ impl TypeRelation<'_> {
             || xs.len() != ys.len()
             || ca.fields.len() != cb.fields.len()
             || ca.presence_words != cb.presence_words
+            || ca.open != cb.open
             || ca.polymorphic != cb.polymorphic
             // Two instances of one declaration with no base have the slots
             // that declaration names, whichever of them has been flattened

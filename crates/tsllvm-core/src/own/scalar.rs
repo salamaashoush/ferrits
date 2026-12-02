@@ -45,7 +45,7 @@ fn plain_layout(a: &Analysis, ty: &Ty) -> Option<Layout> {
         }
         Ty::Class(c) => {
             let info = a.classes.get(c)?;
-            let simple = info.base.is_none() && !info.polymorphic && info.presence_words == 0 && plain(&info.fields)
+            let simple = info.base.is_none() && !info.polymorphic && info.presence_words == 0 && !info.open && plain(&info.fields)
                 && !a.unions.iter().any(|u| u.members.iter().any(|(_, m)| *m == FieldOwner::Class(c.clone())));
             simple.then(|| (FieldOwner::Class(c.clone()), info.fields.iter().map(|f| (f.ty.clone(), f.repr)).collect()))
         }

@@ -164,6 +164,7 @@ fn ty_supported_rec(a: &Analysis, ty: &Ty, visited: &mut HashSet<FieldOwner>) ->
             let Some(info) = a.classes.get(name) else { return false };
             if info.polymorphic
                 || info.presence_words != 0
+                || info.open
                 || crate::infer::Infer::native_of(a, name).is_some()
             {
                 return false;
@@ -182,7 +183,7 @@ fn place_supported(a: &Analysis, envs: &[Vec<EnvSlot>], b: &Body, p: &Place) -> 
         Place::Local(_) | Place::Global(_) => true,
         Place::Cell(l) => b.locals.get(*l as usize).is_some_and(|d| d.boxed || d.cell),
         Place::Field { owner: FieldOwner::Class(c), .. } => {
-            a.classes.get(c).is_some_and(|i| !i.polymorphic && i.presence_words == 0)
+            a.classes.get(c).is_some_and(|i| !i.polymorphic && i.presence_words == 0 && !i.open)
         }
         Place::Field { owner: FieldOwner::Shape(id), .. } => {
             crate::infer::shape_presence_words(a, *id) == 0
@@ -947,7 +948,7 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
         }
         for name in &self.in_.analysis.layout_order {
             let c = &self.in_.analysis.classes[name];
-            if c.polymorphic || c.presence_words != 0 {
+            if c.polymorphic || c.presence_words != 0 || c.open {
                 continue;
             }
             let st = self.ctx.named_struct_ty(&format!("C.{}", c.name));

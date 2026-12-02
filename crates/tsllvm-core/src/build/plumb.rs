@@ -56,6 +56,8 @@ impl<'a> Builder<'a> {
             early_cells: HashMap::default(),
             layout_setters: HashMap::default(),
             rest_openers: HashMap::default(),
+            class_setters: HashMap::default(),
+            class_rest_openers: HashMap::default(),
             json_reviver: None,
             json_reviver_ctx: None,
             described_inspector: None,

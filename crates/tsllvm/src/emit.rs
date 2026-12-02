@@ -805,6 +805,9 @@ impl<'a> Emitter<'a> {
                 fields.push("ptr");
             }
             fields.extend(std::iter::repeat_n("i32", c.presence_words as usize));
+            if c.open {
+                fields.push("ptr");
+            }
             fields.extend(self.class_field_lls(name));
             let _ = writeln!(m, "%C.{} = type {{ {} }}", c.name, fields.join(", "));
         }
@@ -1646,7 +1649,7 @@ impl<'a> Emitter<'a> {
         let add_owner_all = |owner: &FieldOwner, out: &mut BTreeSet<String>| match owner {
             FieldOwner::Class(c) => {
                 if let Some(info) = self.a.classes.get(c) {
-                    let total = info.fields.len() as u32 + info.presence_words;
+                    let total = info.fields.len() as u32 + info.presence_words + u32::from(info.open);
                     for i in 0..total {
                         out.insert(self.field_tbaa_name(owner, i));
                     }
@@ -3167,7 +3170,9 @@ impl<'a> Emitter<'a> {
                     root = b;
                 }
                 let info = &self.a.classes[c];
-                if index >= info.fields.len() as u32 && info.presence_words != 0 {
+                if info.open && index == info.fields.len() as u32 + info.presence_words {
+                    format!("ts.rest.{root}")
+                } else if index >= info.fields.len() as u32 && info.presence_words != 0 {
                     format!("ts.presence.{root}.{}", index - info.fields.len() as u32)
                 } else {
                     format!("ts.field.{root}.{index}")
@@ -7252,7 +7257,13 @@ impl<'a> Emitter<'a> {
         };
         match owner {
             FieldOwner::Class(c) => match self.a.classes.get(c) {
-                Some(info) => (pick(&info.fields), self.class_size(c)),
+                Some(info) => {
+                    let mut fields = pick(&info.fields);
+                    if let Some(rest) = crate::infer::class_rest_slot(self.a, c) {
+                        fields.push((rest, crate::infer::rest_ty(), false));
+                    }
+                    (fields, self.class_size(c))
+                }
                 None => (Vec::new(), 8),
             },
             FieldOwner::Cell(t) => (vec![(0, t.clone(), false)], 8),
@@ -8012,8 +8023,13 @@ impl<'a> Emitter<'a> {
         let index = match owner {
             FieldOwner::Class(class) if index >= self.a.classes[class].fields.len() as u32 => {
                 let info = &self.a.classes[class];
-                assert!(index < info.fields.len() as u32 + info.presence_words);
-                u32::from(info.polymorphic) + index - info.fields.len() as u32
+                let n = info.fields.len() as u32;
+                if info.open && index == n + info.presence_words {
+                    u32::from(info.polymorphic) + info.presence_words
+                } else {
+                    assert!(index < n + info.presence_words);
+                    u32::from(info.polymorphic) + index - n
+                }
             }
             _ => index + self.field_bias(owner),
         };
@@ -8082,7 +8098,8 @@ impl<'a> Emitter<'a> {
         let vt = info.polymorphic.then(|| ll_layout("ptr", t));
         let fields: Vec<(u64, u64)> = self.class_field_lls(&info.name).into_iter().map(|ll| ll_layout(ll, t)).collect();
         let presence = std::iter::repeat_n(ll_layout("i32", t), info.presence_words as usize);
-        struct_layout(vt.into_iter().chain(presence).chain(fields))
+        let rest = info.open.then(|| ll_layout("ptr", t));
+        struct_layout(vt.into_iter().chain(presence).chain(rest).chain(fields))
     }
 
     /// The type each declared field of a class is held at in memory.
@@ -8150,7 +8167,7 @@ impl<'a> Emitter<'a> {
     fn field_bias(&self, owner: &FieldOwner) -> u32 {
         match owner {
             FieldOwner::Class(c) => {
-                self.a.classes.get(c).map_or(0, |i| u32::from(i.polymorphic) + i.presence_words)
+                self.a.classes.get(c).map_or(0, |i| u32::from(i.polymorphic) + i.presence_words + u32::from(i.open))
             }
             _ => 0,
         }

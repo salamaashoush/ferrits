@@ -496,6 +496,14 @@ impl<'a> Builder<'a> {
         value: Operand,
         span: Span,
     ) -> R<()> {
+        if let FieldOwner::Class(class) = owner
+            && crate::infer::class_rest_slot(self.a, class).is_some()
+        {
+            let setter = self.class_setter(class)?;
+            let call = self.user_call(setter, vec![target.clone(), key, value], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            return Ok(());
+        }
         let shape = match owner {
             FieldOwner::Shape(shape) if crate::infer::shape_rest_slot(self.a, *shape).is_some() => *shape,
             _ => {
@@ -518,5 +526,224 @@ impl<'a> Builder<'a> {
         let call = self.user_call(setter, vec![target.clone(), key, value], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(call));
         Ok(())
+    }
+
+    /// Load the optional overflow record (`Dict<Unknown> | undefined`) from an
+    /// `open` class instance.
+    pub(in crate::build) fn class_rest_of(&mut self, object: &Operand, class: &str) -> R<Operand> {
+        let Some(slot) = crate::infer::class_rest_slot(self.a, class) else {
+            return Ok(Operand::Const(Const::Undef));
+        };
+        let Some(base) = object.local() else {
+            return err(self.file, self.span, "reading dynamic class properties needs an object local");
+        };
+        let place = Place::Field { base, index: slot, owner: FieldOwner::Class(class.to_string()) };
+        Ok(self.into_temp(RValue::Load(place), crate::infer::rest_ty(), Repr::F64))
+    }
+
+    /// Lazily allocate and return the overflow record of an `open` class instance.
+    fn class_rest_opener(&mut self, class: &str) -> R<String> {
+        if let Some(name) = self.class_rest_openers.get(class) {
+            return Ok(name.clone());
+        }
+        let name = format!("ts.class.rest.{}", self.class_rest_openers.len());
+        self.class_rest_openers.insert(class.to_string(), name.clone());
+        let held = crate::infer::rest_ty();
+        let record = held.inner().clone();
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (record.clone(), Repr::F64));
+        let object = self.body.new_local(Ty::Class(class.to_string()), Repr::F64, None);
+        self.body.params.push(object);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let Some(slot) = crate::infer::class_rest_slot(self.a, class) else {
+                return err(self.file, self.span, "this class has no overflow property record");
+            };
+            let place = Place::Field { base: object, index: slot, owner: FieldOwner::Class(class.to_string()) };
+            let rest = self.into_temp(RValue::Load(place.clone()), held.clone(), Repr::F64);
+            let has = self.into_temp(RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let (have, make) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: has, then: have, else_: make });
+            self.start(have);
+            let (rv, ty, repr) = self.convert(RValue::Use(rest), held.clone(), Repr::F64, &record, Repr::F64);
+            let kept = self.materialise(rv, ty, repr);
+            self.terminate(Term::Return(Some(kept)));
+            self.start(make);
+            let made = self.dict_new(&Ty::Unknown, record.clone());
+            let made = self.into_temp(made, record.clone(), Repr::F64);
+            let (rv, _, _) = self.convert(RValue::Use(made.clone()), record.clone(), Repr::F64, &held, Repr::F64);
+            self.emit(StmtKind::Assign(place, rv));
+            self.terminate(Term::Return(Some(made)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    pub(in crate::build) fn open_class_rest(&mut self, object: &Operand, class: &str) -> R<Operand> {
+        let opener = self.class_rest_opener(class)?;
+        let record = crate::infer::rest_ty().inner().clone();
+        let call = self.user_call(opener, vec![object.clone()], record.clone(), Repr::F64);
+        Ok(self.into_temp(call, record, Repr::F64))
+    }
+
+    /// Read a dynamic property from an `open` class's overflow record as `unknown`.
+    pub(in crate::build) fn class_rest_get(&mut self, object: &Operand, class: &str, key: Operand) -> R<Operand> {
+        let rest = self.class_rest_of(object, class)?;
+        let has = self.into_temp(RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let out = self.temp(Ty::Unknown, Repr::F64);
+        let (rv_u, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &Ty::Unknown, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), rv_u));
+        let (hit, join) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has, then: hit, else_: join });
+        self.start(hit);
+        let record = crate::infer::rest_ty().inner().clone();
+        let (rv, _, _) = self.convert(RValue::Use(rest), crate::infer::rest_ty(), Repr::F64, &record, Repr::F64);
+        let dict = self.into_temp(rv, record, Repr::F64);
+        let got = self.dict_get(dict, key, &Ty::Unknown, Ty::Unknown, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), got));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// Check whether an `open` class's overflow record holds `key`.
+    pub(in crate::build) fn class_rest_has(&mut self, object: &Operand, class: &str, key: Operand) -> R<Operand> {
+        let rest = self.class_rest_of(object, class)?;
+        let has = self.into_temp(RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let out = self.temp(Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+        let (hit, join) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has, then: hit, else_: join });
+        self.start(hit);
+        let record = crate::infer::rest_ty().inner().clone();
+        let (rv, _, _) = self.convert(RValue::Use(rest), crate::infer::rest_ty(), Repr::F64, &record, Repr::F64);
+        let dict = self.into_temp(rv, record, Repr::F64);
+        let found = self.rt_call("ts_map_has_str", vec![dict, key], Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), found));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
+    /// Delete `key` from an `open` class's overflow record if allocated.
+    pub(in crate::build) fn class_rest_delete(&mut self, object: &Operand, class: &str, key: Operand) -> R<()> {
+        let rest = self.class_rest_of(object, class)?;
+        let has = self.into_temp(RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let (hit, join) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has, then: hit, else_: join });
+        self.start(hit);
+        let record = crate::infer::rest_ty().inner().clone();
+        let (rv, _, _) = self.convert(RValue::Use(rest), crate::infer::rest_ty(), Repr::F64, &record, Repr::F64);
+        let dict = self.into_temp(rv, record, Repr::F64);
+        let del = self.rt_call("ts_map_delete", vec![dict, Operand::Const(Const::F64(0)), key], Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Eval(del));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(())
+    }
+
+    /// Dynamic property setter for an `open` class: checks declared fields and
+    /// setters first (fixed-offset fast path), then stores into `class_rest_slot`.
+    fn class_setter(&mut self, class: &str) -> R<String> {
+        if let Some(name) = self.class_setters.get(class) {
+            return Ok(name.clone());
+        }
+        let name = format!("ts.class.set.{}", self.class_setters.len());
+        self.class_setters.insert(class.to_string(), name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        let object = self.body.new_local(Ty::Class(class.to_string()), Repr::F64, None);
+        let key = self.body.new_local(Ty::Str, Repr::F64, None);
+        let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.extend([object, key, value]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let recv = Operand::Copy(Place::Local(object));
+            let (key, value) = (Operand::Copy(Place::Local(key)), Operand::Copy(Place::Local(value)));
+            self.each_class_layout(&recv, class, false, |b, held| {
+                let owner = FieldOwner::Class(held.to_string());
+                let info = b.a.classes[held].clone();
+                for (index, field) in info.fields.iter().enumerate() {
+                    if field.name.starts_with('#') || field.name.starts_with("@@") || field.name.starts_with('\0') {
+                        continue;
+                    }
+                    let fname = Operand::Const(Const::Str(b.intern(&field.name)));
+                    let same = b.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
+                    let same = b.into_temp(same, Ty::Bool, Repr::Int);
+                    let (found, next) = (b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond: same, then: found, else_: next });
+                    b.start(found);
+                    match b.narrowed_slot(RValue::Use(value.clone()), &field.ty, field.repr) {
+                        Ok(held_val) => {
+                            b.emit(StmtKind::Assign(
+                                Place::Field { base: object, index: index as u32, owner: owner.clone() },
+                                RValue::Use(held_val),
+                            ));
+                            b.terminate(Term::Return(None));
+                        }
+                        Err(_) => {
+                            let refuse = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                            b.emit(StmtKind::Eval(refuse));
+                            b.terminate(Term::Unreachable);
+                        }
+                    }
+                    b.start(next);
+                }
+                for (sname, st) in &info.setters {
+                    if sname.starts_with('#') || sname.starts_with("@@") {
+                        continue;
+                    }
+                    let fname = Operand::Const(Const::Str(b.intern(sname)));
+                    let same = b.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
+                    let same = b.into_temp(same, Ty::Bool, Repr::Int);
+                    let (found, next) = (b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond: same, then: found, else_: next });
+                    b.start(found);
+                    let want = st.params.first().cloned().unwrap_or(Ty::Unknown);
+                    let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
+                    match b.narrowed_slot(RValue::Use(value.clone()), &want, wr) {
+                        Ok(held_val) => {
+                            let member = crate::infer::VSlot::Set(sname.clone());
+                            let rv = match b.virtual_slot(held, &member) {
+                                Some(slot) => b.call_with(
+                                    Callee::Virtual { recv: recv.clone(), class: held.to_string(), slot },
+                                    vec![recv.clone(), held_val],
+                                    Ty::Void,
+                                    Repr::Int,
+                                ),
+                                None => {
+                                    let sym = b.exact_impl(held, &member).unwrap_or_else(|| st.ll_name.clone());
+                                    b.user_call(sym, vec![recv.clone(), held_val], Ty::Void, Repr::Int)
+                                }
+                            };
+                            b.emit(StmtKind::Eval(rv));
+                            b.terminate(Term::Return(None));
+                        }
+                        Err(_) => {
+                            let refuse = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                            b.emit(StmtKind::Eval(refuse));
+                            b.terminate(Term::Unreachable);
+                        }
+                    }
+                    b.start(next);
+                }
+                Ok(())
+            })?;
+            let rest = self.open_class_rest(&recv, class)?;
+            self.dict_set(rest, key, value);
+            self.terminate(Term::Return(None));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
     }
 }

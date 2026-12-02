@@ -1478,6 +1478,43 @@ impl<'a> Builder<'a> {
                         },
                     );
                 }
+                // An `open` class writing an undeclared property `obj.extra = v`:
+                // store directly in its `class_rest_slot` overflow record.
+                if self.a.classes.get(&cname).is_some_and(|c| c.field(prop).is_none())
+                    && crate::infer::class_rest_slot(self.a, &cname).is_some()
+                {
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let recv = self.materialise(orv, ot, or_);
+                    let key = Operand::Const(Const::Str(self.intern(prop)));
+                    if a.operator == AssignmentOperator::Assign {
+                        let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Unknown, Repr::F64)?;
+                        let val = self.materialise(vrv, vt, vr);
+                        let rest = self.open_class_rest(&recv, &cname)?;
+                        self.dict_set(rest, key, val.clone());
+                        if discard {
+                            return Ok(discarded());
+                        }
+                        let ty = self.node_ty(a.node_id());
+                        let repr = self.node_repr(a.node_id());
+                        return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
+                    }
+                    let cname_r = cname.clone();
+                    let key_r = key.clone();
+                    let recv_r = recv.clone();
+                    return self.through_accessor(
+                        a,
+                        (Ty::Unknown, Repr::F64),
+                        &mut |b| {
+                            let v = b.class_rest_get(&recv_r, &cname_r, key_r.clone())?;
+                            Ok((RValue::Use(v), Ty::Unknown, Repr::F64))
+                        },
+                        &mut |b, v| {
+                            let rest = b.open_class_rest(&recv, &cname)?;
+                            b.dict_set(rest, key.clone(), v);
+                            Ok(())
+                        },
+                    );
+                }
             }
             // The module half of the same thing, which has no receiver to
             // pass: `process.exitCode = 2` names the surface directly.
@@ -1643,6 +1680,53 @@ impl<'a> Builder<'a> {
         }
         if let Some(m) = computed_target(&a.left) {
             let obj_ty = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone());
+            // Dynamic index write `obj[k] = v` on an `open` class: check
+            // declared fields/setters first, then store in `class_rest_slot`.
+            if let Some(Ty::Class(cname)) = &obj_ty
+                && crate::infer::class_rest_slot(self.a, cname).is_some()
+            {
+                let declared_static = match self.a.index_plan(self.scope, m.expression.node_id()) {
+                    Some(crate::infer::IndexKey::Named(name)) => {
+                        self.a.classes.get(cname).is_some_and(|c| c.field(name).is_some() || c.setters.contains_key(name))
+                    }
+                    Some(crate::infer::IndexKey::Set(_)) => true,
+                    _ => false,
+                };
+                if !declared_static {
+                    let cname = cname.clone();
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let recv = self.materialise(orv, ot.clone(), or_);
+                    let (krv, kt, kr) = self.expr(&m.expression)?;
+                    let key_raw = self.materialise(krv, kt.clone(), kr);
+                    let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+                    if a.operator == AssignmentOperator::Assign {
+                        let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Unknown, Repr::F64)?;
+                        let val = self.materialise(vrv, vt, vr);
+                        self.store_named(&recv, &FieldOwner::Class(cname), key, val.clone(), a.span)?;
+                        if discard {
+                            return Ok(discarded());
+                        }
+                        let ty = self.node_ty(a.node_id());
+                        let repr = self.node_repr(a.node_id());
+                        return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
+                    }
+                    let recv_r = recv.clone();
+                    let key_r = key.clone();
+                    let span = a.span;
+                    return self.through_accessor(
+                        a,
+                        (Ty::Unknown, Repr::F64),
+                        &mut |b| {
+                            let getter = b.property_getter(&ot)?;
+                            let rv = b.user_call(getter, vec![recv_r.clone(), key_r.clone(), Operand::Const(Const::Int(1))], Ty::Unknown, Repr::F64);
+                            Ok((rv, Ty::Unknown, Repr::F64))
+                        },
+                        &mut |b, v| {
+                            b.store_named(&recv, &FieldOwner::Class(cname.clone()), key.clone(), v, span)
+                        },
+                    );
+                }
+            }
             if let Some(Ty::TypedArray(prim)) = obj_ty {
                 let node = a.node_id();
                 let want = self.node_ty(node);

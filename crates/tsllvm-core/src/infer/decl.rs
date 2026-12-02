@@ -8828,6 +8828,8 @@ impl<'a> Infer<'a> {
             "Error".into(),
             ClassInfo {
                 presence_words: 0,
+                open: false,
+                index_value: None,
                 field_origins: HashMap::default(),
                 constructor_surface: None,
                 name: "Error".into(),
@@ -8945,6 +8947,8 @@ impl<'a> Infer<'a> {
             "AggregateError".into(),
             ClassInfo {
                 presence_words: 0,
+                open: false,
+                index_value: None,
                 field_origins: HashMap::default(),
                 constructor_surface: None,
                 name: "AggregateError".into(),
@@ -9018,6 +9022,8 @@ impl<'a> Infer<'a> {
             "CancellationError".into(),
             ClassInfo {
                 presence_words: 0,
+                open: false,
+                index_value: None,
                 field_origins: HashMap::default(),
                 constructor_surface: None,
                 name: "CancellationError".into(),
@@ -9092,6 +9098,8 @@ impl<'a> Infer<'a> {
                 name.into(),
                 ClassInfo {
                     presence_words: 0,
+                    open: false,
+                    index_value: None,
                     field_origins: HashMap::default(),
                     constructor_surface: None,
                     name: name.into(),
@@ -10173,6 +10181,7 @@ impl<'a> Infer<'a> {
             let mut static_methods: HashMap<String, String> = HashMap::default();
             let mut static_getters: HashMap<String, String> = HashMap::default();
             let mut static_setters: HashMap<String, String> = HashMap::default();
+            let mut class_index_value: Option<Ty> = None;
             // A member with no body: `abstract m(): number;`. There is a
             // signature to type a call against and no symbol to call, so the
             // vtable holds null and only a subclass that writes one makes the
@@ -10791,7 +10800,8 @@ impl<'a> Infer<'a> {
                                 format!("an index signature's keys must be strings, numbers or symbols; `{key}` is not"),
                             );
                         }
-                        let _ = self.resolve(&ix.type_annotation.type_annotation);
+                        let val_ty = self.resolve(&ix.type_annotation.type_annotation);
+                        class_index_value = Some(val_ty);
                     }
                     _ => self.err(el.span(), "unsupported class element"),
                 }
@@ -10810,6 +10820,12 @@ impl<'a> Infer<'a> {
                     self.type_params.push(sc);
                 }
                 for el in &dc.body.body {
+                    if let ClassElement::TSIndexSignature(ix) = el
+                        && class_index_value.is_none()
+                    {
+                        class_index_value = Some(self.resolve(&ix.type_annotation.type_annotation));
+                        continue;
+                    }
                     let ClassElement::PropertyDefinition(dp) = el else { continue };
                     let Some(fname) = field_name(&dp.key) else { continue };
                     let here = if dp.r#static { &statics } else { &fields };
@@ -10999,6 +11015,10 @@ impl<'a> Infer<'a> {
             c.ctor_min = ctor_min;
             c.ctor_rest = ctor_rest;
             c.ctor_length = ctor_length;
+            if let Some(iv) = class_index_value {
+                c.index_value = Some(iv);
+                c.open = true;
+            }
         }
         self.defining.remove(&name);
     }
@@ -11165,6 +11185,12 @@ impl<'a> Infer<'a> {
         slots.append(&mut extra);
         c.vslots = slots;
         c.polymorphic = true;
+        if b.open {
+            c.open = true;
+        }
+        if c.index_value.is_none() && b.index_value.is_some() {
+            c.index_value = b.index_value.clone();
+        }
         // A name accessor changes the root builtin's property read. Its
         // adapter dispatches the getter virtually, so descendants reuse it.
         if c.getters.contains_key("name")
@@ -11465,8 +11491,17 @@ impl<'a> Infer<'a> {
                 *words = (*words).max((a.classes[name].fields.len() as u32).div_ceil(32));
             }
         }
+        let mut open_roots: HashSet<String> = HashSet::default();
+        for name in &a.class_order {
+            if a.classes[name].open || a.classes[name].index_value.is_some() {
+                open_roots.insert(roots[name].clone());
+            }
+        }
         for name in a.class_order.clone() {
             let c = a.classes.get_mut(&name).unwrap();
+            if open_roots.contains(&roots[&name]) {
+                c.open = true;
+            }
             c.presence_words = presence.get(&roots[&name]).copied().unwrap_or(0);
             let vtable = if c.polymorphic { a.target.ptr_bytes } else { 0 };
             let mut size: u64 = vtable;
@@ -11474,6 +11509,11 @@ impl<'a> Infer<'a> {
             if c.presence_words != 0 {
                 size = size.div_ceil(4) * 4 + u64::from(c.presence_words) * 4;
                 max_align = max_align.max(4);
+            }
+            if c.open {
+                let p = a.target.ptr_bytes;
+                size = size.div_ceil(p) * p + p;
+                max_align = max_align.max(p);
             }
             for f in &c.fields {
                 let (s, al) = f.ty.layout(f.repr, a.target);
@@ -13543,6 +13583,8 @@ fn opt_if(ty: Ty, n: Nullish) -> Ty {
 pub(super) fn blank_class(name: String) -> ClassInfo {
     ClassInfo {
         presence_words: 0,
+        open: false,
+        index_value: None,
         field_origins: HashMap::default(),
         constructor_surface: None,
         name,

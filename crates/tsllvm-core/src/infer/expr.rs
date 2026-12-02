@@ -2035,9 +2035,15 @@ impl<'a> Infer<'a> {
                         }
                         if let AssignmentTarget::StaticMemberExpression(member) = &a.left {
                             self.widen_cast_store(member, &a.right, &target);
+                            if matches!(self.a.ty.get(&member.object.node_id()).map(Ty::inner), Some(Ty::Class(c)) if self.a.classes.get(c).is_some_and(|ci| ci.open)) {
+                                let _ = self.compatible(&got, &Ty::Unknown);
+                            }
                         }
                         if let AssignmentTarget::ComputedMemberExpression(cm) = &a.left {
                             self.widen_keyed_store(cm, &got);
+                            if matches!(self.a.ty.get(&cm.object.node_id()).map(Ty::inner), Some(Ty::Class(c)) if self.a.classes.get(c).is_some_and(|ci| ci.open)) {
+                                let _ = self.compatible(&got, &Ty::Unknown);
+                            }
                             // A record handed a value its type does not admit
                             // is held as the cell holds one.
                             if matches!(self.a.ty.get(&cm.object.node_id()).map(Ty::inner), Some(Ty::Dict(_)))
@@ -4302,12 +4308,23 @@ impl<'a> Infer<'a> {
                     self.check_static_write(&c, prop, false, m.span);
                     return self.tc_static_target(&c, prop, m.span);
                 }
-                if let Ty::Class(c) = obj.inner() {
-                    if !self.a.class_member_visible(c, prop) {
+                if let Ty::Class(c) = obj.inner().clone() {
+                    let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                    let idx_val = self.a.classes.get(&c).and_then(|ci| ci.index_value.clone());
+                    if !self.a.class_member_visible(&c, prop) {
+                        if let Some(iv) = idx_val {
+                            if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                            let _ = self.compatible(&iv, &Ty::Unknown);
+                            return iv;
+                        }
+                        if is_js {
+                            if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                            return Ty::Any;
+                        }
                         self.err(m.span, format!("`{c}` has no property `{prop}`"));
                         return Ty::Error;
                     }
-                    let ci = self.a.classes.get(c);
+                    let ci = self.a.classes.get(&c);
                     if let Some(st) = ci.and_then(|ci| ci.setters.get(prop)) {
                         return st.params.first().cloned().unwrap_or(Ty::Num);
                     }
@@ -4411,6 +4428,21 @@ impl<'a> Infer<'a> {
                     }
                     if let Some(t) = self.tc_keyed_write(m, &obj, &k) {
                         return t;
+                    }
+                    if let Ty::Class(c) = obj.inner().clone()
+                        && (matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Unknown) || k.is_num())
+                    {
+                        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                        let idx_val = self.a.classes.get(&c).and_then(|ci| ci.index_value.clone());
+                        if let Some(iv) = idx_val {
+                            if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                            let _ = self.compatible(&iv, &Ty::Unknown);
+                            return iv;
+                        }
+                        if is_js {
+                            if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                            return Ty::Any;
+                        }
                     }
                     let o = self.a.show(&obj);
                     self.err(m.span, format!("cannot index into `{o}`"));
@@ -5192,6 +5224,15 @@ impl<'a> Infer<'a> {
         if matches!(obj.inner(), Ty::Map(..)) {
             return DeleteTarget::MapEntry;
         }
+        if let Ty::Class(c) = obj.inner().clone() {
+            let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+            let open_or_idx = self.a.classes.get(&c).is_some_and(|ci| ci.open || ci.index_value.is_some());
+            if open_or_idx || is_js {
+                if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                self.tc_expr(&m.expression, None);
+                return DeleteTarget::DictEntry;
+            }
+        }
         // A key naming one of a few properties, `delete manifest[group]`,
         // deletes whichever it names, so every one of them has to admit
         // `undefined`, as a single named one does.
@@ -5266,6 +5307,14 @@ impl<'a> Infer<'a> {
             _ => None,
         };
         let Some(f) = fields.and_then(|fields| fields.iter().find(|f| f.name == name)) else {
+            if let Ty::Class(c) = obj.inner().clone() {
+                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                let open_or_idx = self.a.classes.get(&c).is_some_and(|ci| ci.open || ci.index_value.is_some());
+                if open_or_idx || is_js {
+                    if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                    return DeleteTarget::DictEntry;
+                }
+            }
             return DeleteTarget::Other;
         };
         if f.ty.nullish().is_some_and(|n| n.undef) {
@@ -5881,6 +5930,20 @@ impl<'a> Infer<'a> {
                 }
                 return out;
             }
+            if let Ty::Class(c) = obj.inner().clone()
+                && (matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::Unknown) || k.is_num())
+            {
+                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                let idx_val = self.a.classes.get(&c).and_then(|ci| ci.index_value.clone());
+                if let Some(iv) = idx_val {
+                    if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                    return iv;
+                }
+                if is_js {
+                    if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                    return Ty::Any;
+                }
+            }
         }
         // `s[i]` is the character there, or nothing. Not `at`, which counts a
         // negative index from the end; `s[-1]` is `undefined`.
@@ -6301,19 +6364,30 @@ impl<'a> Infer<'a> {
                 }
             }
             (Ty::Class(c), _) => {
-                if !self.a.class_member_visible(c, prop) {
+                let c = c.clone();
+                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                let idx_val = self.a.classes.get(&c).and_then(|ci| ci.index_value.clone());
+                if !self.a.class_member_visible(&c, prop) {
+                    if let Some(iv) = idx_val {
+                        if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                        return iv;
+                    }
+                    if is_js {
+                        if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                        return Ty::Any;
+                    }
                     self.err(m_span, format!("`{c}` has no property `{prop}`"));
                     return Ty::Error;
                 }
-                if let Some(g) = self.a.classes.get(c).and_then(|ci| ci.getters.get(prop)).cloned() {
+                if let Some(g) = self.a.classes.get(&c).and_then(|ci| ci.getters.get(prop)).cloned() {
                     return self.inferred_call_result(&g);
                 }
-                match self.a.classes.get(c).and_then(|ci| ci.field(prop)) {
+                match self.a.classes.get(&c).and_then(|ci| ci.field(prop)) {
                     Some((_, f)) => {
                         let self_field = self
                             .inferring_js_field
                             .as_ref()
-                            .is_some_and(|(ic, ip)| ic == c && ip == prop);
+                            .is_some_and(|(ic, ip)| ic == &c && ip == prop);
                         if self_field {
                             f.ty.clone()
                         } else {
@@ -6327,13 +6401,13 @@ impl<'a> Infer<'a> {
                     // none. A body that reads its receiver takes it as its
                     // first argument, `call` and `bind` being what name one,
                     // and one called without throws where node's does.
-                    None if self.a.classes.get(c).is_some_and(|ci| ci.methods.contains_key(prop)) => {
-                        let Some(sig) = self.a.classes.get(c).and_then(|ci| ci.methods.get(prop)) else {
+                    None if self.a.classes.get(&c).is_some_and(|ci| ci.methods.contains_key(prop)) => {
+                        let Some(sig) = self.a.classes.get(&c).and_then(|ci| ci.methods.get(prop)) else {
                             return Ty::Error;
                         };
                         let absent = self.a.absent_methods.contains(&sig.ll_name);
                         let mut value = sig.as_value();
-                        if !self.a.receiver_readers(c, prop).is_empty() {
+                        if !self.a.receiver_readers(&c, prop).is_empty() {
                             value.this_param = Some(Arc::new(Ty::Class(c.clone())));
                             self.a.detached_reads.insert((c.clone(), prop.to_string()));
                         }
@@ -6343,10 +6417,18 @@ impl<'a> Infer<'a> {
                     }
                     // A prototype slot the program wrote after declaring the
                     // class, read where the instance has no member of the name.
-                    None if self.a.proto_slot(c, prop).is_some() => {
-                        self.a.proto_slot(c, prop).map(|(_, f)| f.ty).unwrap_or(Ty::Error)
+                    None if self.a.proto_slot(&c, prop).is_some() => {
+                        self.a.proto_slot(&c, prop).map(|(_, f)| f.ty).unwrap_or(Ty::Error)
                     }
                     None => {
+                        if let Some(iv) = idx_val {
+                            if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                            return iv;
+                        }
+                        if is_js {
+                            if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                            return Ty::Any;
+                        }
                         self.err(m_span, format!("`{c}` has no property `{prop}`"));
                         Ty::Error
                     }

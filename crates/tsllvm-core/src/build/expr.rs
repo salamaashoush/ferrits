@@ -2466,6 +2466,10 @@ impl<'a> Builder<'a> {
                 .cloned()
                 .collect::<Vec<_>>());
             if roots.is_empty() {
+                if crate::infer::class_rest_slot(self.a, c).is_some() {
+                    let key = Operand::Const(Const::Str(self.intern(name)));
+                    return self.class_rest_has(&subject, c, key);
+                }
                 return Ok(yes(false));
             }
             let out = self.temp(Ty::Bool, Repr::Int);
@@ -2495,6 +2499,11 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
                 self.terminate(Term::Goto(join));
                 self.start(next);
+            }
+            if crate::infer::class_rest_slot(self.a, c).is_some() {
+                let key = Operand::Const(Const::Str(self.intern(name)));
+                let found = self.class_rest_has(&subject, c, key)?;
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
             }
             self.terminate(Term::Goto(join));
             self.start(join);
@@ -6171,6 +6180,27 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(next);
         }
+        let class_keepers: Vec<String> = self.a.described.iter()
+            .filter_map(|t| match t {
+                Ty::Class(c) if !self.a.member_has_field(t, name) && crate::infer::class_rest_slot(self.a, c).is_some() => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        for class in class_keepers {
+            let holder = Ty::Class(class.clone());
+            let ask = crate::mir::DescAsk::Exact(holder.clone());
+            let is = self.into_temp(RValue::DescIs { value: subject.clone(), ask, tag }, Ty::Bool, Repr::Int);
+            let (yes, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is, then: yes, else_: next });
+            self.start(yes);
+            let raw = RValue::SumGet { value: subject.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
+            let object = self.into_temp(raw, holder, Repr::F64);
+            let key = Operand::Const(Const::Str(self.intern(name)));
+            let found = self.class_rest_has(&object, &class, key)?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
+            self.terminate(Term::Goto(join));
+            self.start(next);
+        }
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok(())
@@ -6274,6 +6304,15 @@ impl<'a> Builder<'a> {
             let rv = self.rt_call("ts_map_delete", vec![o, Operand::Const(Const::F64(0)), k], Ty::Bool, Repr::Int);
             return Ok(self.into_temp(rv, Ty::Bool, Repr::Int));
         }
+        if let Ty::Class(cname) = ot.inner().clone()
+            && crate::infer::class_rest_slot(self.a, &cname).is_some()
+        {
+            let (krv, kt, kr) = self.expr(&m.expression)?;
+            let key_raw = self.materialise(krv, kt.clone(), kr);
+            let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+            self.class_rest_delete(&o, &cname, key)?;
+            return Ok(Operand::Const(Const::Bool(true)));
+        }
         if let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, m.expression.node_id()).cloned()
             && let Some(base) = o.local()
         {
@@ -6293,6 +6332,13 @@ impl<'a> Builder<'a> {
     fn delete_named(&mut self, o: Operand, ot: &Ty, name: &str, span: Span) -> R<()> {
         if matches!(ot.inner(), Ty::Iface(_) | Ty::Dict(_)) {
             return self.member_delete(o, ot, name);
+        }
+        if let Ty::Class(cname) = ot.inner()
+            && self.a.classes.get(cname).is_some_and(|c| c.field(name).is_none())
+            && crate::infer::class_rest_slot(self.a, cname).is_some()
+        {
+            let key = Operand::Const(Const::Str(self.intern(name)));
+            return self.class_rest_delete(&o, cname, key);
         }
         let Some(local) = o.local() else {
             return err(self.file, span, "this `delete` target is not supported yet in the MIR builder");

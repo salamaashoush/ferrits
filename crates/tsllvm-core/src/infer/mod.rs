@@ -394,6 +394,15 @@ pub fn shape_rest_slot(a: &Analysis, i: u32) -> Option<u32> {
     Some(log + words)
 }
 
+/// Logical slot for an `open` class's overflow property record.
+///
+/// Physically laid out in the shared prefix right after `vtable` and
+/// `presence_words` so base and derived classes read it at the same offset.
+pub fn class_rest_slot(a: &Analysis, c: &str) -> Option<u32> {
+    let info = a.classes.get(c).filter(|info| info.open)?;
+    Some(info.fields.len() as u32 + info.presence_words)
+}
+
 /// What the slot `shape_rest_slot` names holds.
 pub fn rest_ty() -> Ty {
     Ty::Dict(Arc::new(Ty::Unknown)).opt()
@@ -456,6 +465,12 @@ pub enum PrivateInTarget {
 #[derive(Clone)]
 pub struct ClassInfo {
     pub presence_words: u32,
+    /// Opt-in overflow record for undeclared / dynamic properties (`this[k] = v`,
+    /// JS expando writes, or `[key: string]: T` index signatures). Zero bytes on
+    /// closed classes.
+    pub open: bool,
+    /// Value type of `[key: string]: T` declared on this class (or inherited).
+    pub index_value: Option<Ty>,
     pub name: String,
     pub base: Option<String>,
     pub fields: Vec<Field>,

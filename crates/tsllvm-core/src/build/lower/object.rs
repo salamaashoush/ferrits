@@ -214,7 +214,7 @@ impl<'a> Builder<'a> {
     /// extends it, and an arm a class off the number in the value's header
     /// otherwise. `visit` is left in the block a name it did not answer
     /// falls to.
-    fn each_class_layout(
+    pub(in crate::build) fn each_class_layout(
         &mut self, object: &Operand, class: &str, prototype: bool, mut visit: impl FnMut(&mut Self, &str) -> R<()>,
     ) -> R<()> {
         let candidates: Vec<String> = self.a.class_order.iter()
@@ -391,7 +391,12 @@ impl<'a> Builder<'a> {
                         }
                         Ok(())
                     })?;
-                    self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                    if crate::infer::class_rest_slot(self.a, &class).is_some() {
+                        let val = self.class_rest_get(&receiver, &class, key)?;
+                        self.terminate(Term::Return(Some(val)));
+                    } else {
+                        self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
+                    }
                 }
                 // An array answers with an element under an index and its
                 // length under that name.
@@ -1358,7 +1363,16 @@ impl<'a> Builder<'a> {
                     }
                     Ok(())
                 })?;
-                self.terminate(Term::Goto(fallback));
+                if crate::infer::class_rest_slot(self.a, &class).is_some() {
+                    let held = self.class_rest_has(&object, &class, key.clone())?;
+                    let own = self.fresh();
+                    self.terminate(Term::If { cond: held, then: own, else_: fallback });
+                    self.start(own);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                    self.terminate(Term::Goto(join));
+                } else {
+                    self.terminate(Term::Goto(fallback));
+                }
                 self.start(fallback);
                 Operand::Const(Const::Bool(true))
             }
@@ -1722,6 +1736,40 @@ impl<'a> Builder<'a> {
             }
             Ok(())
         })?;
+        if crate::infer::class_rest_slot(self.a, class).is_some() {
+            let rest = self.class_rest_of(o, class)?;
+            let has = self.into_temp(
+                RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (walk, done) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: has, then: walk, else_: done });
+            self.start(walk);
+            let record_ty = crate::infer::rest_ty().inner().clone();
+            let (rv, _, _) = self.convert(RValue::Use(rest), crate::infer::rest_ty(), Repr::F64, &record_ty, Repr::F64);
+            let dict = self.into_temp(rv, record_ty, Repr::F64);
+            let listed = Ty::Array(Arc::new(Ty::Str));
+            let keys = self.rt_call("ts_record_keys", vec![dict.clone()], listed.clone(), Repr::F64);
+            let keys = self.into_temp(keys, listed, Repr::F64);
+            let kbase = keys.local().expect("keys local");
+            self.each_index(&keys, |b, index| {
+                let key = b.into_temp(RValue::Load(Place::Index { base: kbase, index: Box::new(index) }), Ty::Str, Repr::F64);
+                let raw = b.dict_get(dict.clone(), key.clone(), &Ty::Unknown, Ty::Unknown, Repr::F64);
+                let (rv, t, r) = b.convert(raw, Ty::Unknown, Repr::F64, &want, want_repr);
+                let val = b.materialise(rv, t, r);
+                let item = match &pair {
+                    Some((tshape, _)) => {
+                        b.into_temp(RValue::tuple(*tshape, vec![key, val]), elem.clone(), Repr::F64)
+                    }
+                    None => val,
+                };
+                b.push_array(&arr, item, &elem, er);
+                Ok(())
+            })?;
+            self.terminate(Term::Goto(done));
+            self.start(done);
+        }
         Ok(RValue::Use(arr))
     }
 
@@ -1874,35 +1922,63 @@ impl<'a> Builder<'a> {
             order.iter().map(|&i| (fields[i].name.clone(), fields[i].may_be_absent())).collect::<Vec<_>>()
         };
         let first = names(&variants[0].1, &variants[0].2);
-        if variants.len() == 1 || (!first.iter().any(|(_, optional)| *optional)
+        let base_keys = if variants.len() == 1 || (!first.iter().any(|(_, optional)| *optional)
             && variants.iter().all(|(_, fields, order)| names(fields, order) == first))
         {
             let (owner, fields, order) = variants.remove(0);
-            return self.layout_keys(object, owner, &order, &fields, ty, span);
+            self.layout_keys(object, owner, &order, &fields, ty.clone(), span)?
+        } else {
+            let out = self.temp(ty.clone(), Repr::F64);
+            let join = self.fresh();
+            let default = self.fresh();
+            let mut arms = Vec::new();
+            let mut plan = Vec::new();
+            for (owner, fields, order) in variants {
+                let id = self.a.layout_id(&owner).expect("numbered class layout");
+                let block = self.fresh();
+                arms.push((Const::Int(i64::from(id)), block));
+                plan.push((block, owner, fields, order));
+            }
+            let tag = self.into_temp(RValue::UnionIndex(object.clone()), Ty::Num, Repr::Int);
+            self.terminate(Term::Switch { scrutinee: tag, arms, default });
+            for (block, owner, fields, order) in plan {
+                self.start(block);
+                let keys = self.layout_keys(object, owner, &order, &fields, ty.clone(), span)?;
+                self.emit(StmtKind::Assign(Place::Local(out), keys));
+                self.terminate(Term::Goto(join));
+            }
+            self.start(default);
+            self.terminate(Term::Unreachable);
+            self.start(join);
+            RValue::Use(Operand::Copy(Place::Local(out)))
+        };
+        if crate::infer::class_rest_slot(self.a, class).is_none() {
+            return Ok(base_keys);
         }
-        let out = self.temp(ty.clone(), Repr::F64);
-        let join = self.fresh();
-        let default = self.fresh();
-        let mut arms = Vec::new();
-        let mut plan = Vec::new();
-        for (owner, fields, order) in variants {
-            let id = self.a.layout_id(&owner).expect("numbered class layout");
-            let block = self.fresh();
-            arms.push((Const::Int(i64::from(id)), block));
-            plan.push((block, owner, fields, order));
-        }
-        let tag = self.into_temp(RValue::UnionIndex(object.clone()), Ty::Num, Repr::Int);
-        self.terminate(Term::Switch { scrutinee: tag, arms, default });
-        for (block, owner, fields, order) in plan {
-            self.start(block);
-            let keys = self.layout_keys(object, owner, &order, &fields, ty.clone(), span)?;
-            self.emit(StmtKind::Assign(Place::Local(out), keys));
-            self.terminate(Term::Goto(join));
-        }
-        self.start(default);
-        self.terminate(Term::Unreachable);
-        self.start(join);
-        Ok(RValue::Use(Operand::Copy(Place::Local(out))))
+        let arr = self.into_temp(base_keys, ty.clone(), Repr::F64);
+        let rest = self.class_rest_of(object, class)?;
+        let has = self.into_temp(
+            RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (walk, done) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has, then: walk, else_: done });
+        self.start(walk);
+        let record_ty = crate::infer::rest_ty().inner().clone();
+        let (rv, _, _) = self.convert(RValue::Use(rest), crate::infer::rest_ty(), Repr::F64, &record_ty, Repr::F64);
+        let dict = self.into_temp(rv, record_ty, Repr::F64);
+        let extra = self.rt_call("ts_record_keys", vec![dict], ty.clone(), Repr::F64);
+        let extra = self.into_temp(extra, ty, Repr::F64);
+        let ebase = extra.local().expect("extra keys local");
+        self.each_index(&extra, |b, index| {
+            let key = b.into_temp(RValue::Load(Place::Index { base: ebase, index: Box::new(index) }), Ty::Str, Repr::F64);
+            b.push_array(&arr, key, &Ty::Str, Repr::F64);
+            Ok(())
+        })?;
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        Ok(RValue::Use(arr))
     }
 
     fn layout_keys(
