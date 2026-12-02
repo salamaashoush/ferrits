@@ -50,7 +50,7 @@ pub fn checks(ctx: &Ctx) -> Vec<Check> {
             let p = Program::load(&ctx.root, &path);
             // A fixture that presents to a window needs one, which a
             // machine running the gate over ssh has not got.
-            let windowed = ["surface", "cubes", "tetris"].iter().any(|n| p.name.contains(n));
+            let windowed = ["surface", "cubes", "tetris", "neon_arena"].iter().any(|n| p.name.contains(n));
             Check::new(GROUP, p.name.clone(), move |ctx| fixture(ctx, &p, windowed))
         })
         .collect();
