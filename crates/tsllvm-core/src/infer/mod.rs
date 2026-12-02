@@ -4524,9 +4524,20 @@ pub(super) const ALIAS_DEPTH: usize = 64;
 /// `.js` and re-declares only the exports into the `.d.ts`, so about a quarter
 /// of a package's functions have a description anywhere and the rest are
 /// described only by the arguments they are handed.
+/// Which kind of callable a [`Pending`] entry updates once its parameters settle.
+enum PendingKind {
+    /// A top-level or static function filed in `Analysis::fns` under `key`.
+    Fn,
+    /// An instance method filed in `ClassInfo::methods` whose `sig.ll_name == key`.
+    Method,
+    /// A class constructor filed in `Analysis::classes[&class].ctor`.
+    Ctor(String),
+}
+
 struct Pending {
-    /// The key the signature is filed under in `Analysis::fns`.
+    /// The lookup key (`fns` key for `Fn`, `ll_name` for `Method`, `ctor:<class>` for `Ctor`).
     key: String,
+    kind: PendingKind,
     /// The file the function was written in, which is where its diagnostic
     /// points.
     file: FileId,
@@ -4537,6 +4548,8 @@ struct Pending {
 struct Slot {
     at: usize,
     span: Span,
+    /// Whether this slot is a `...rest` parameter (collects `args[at..]` as `T[]`).
+    rest: bool,
     /// What every call site so far agreed the argument was.
     seen: Option<Ty>,
     /// The first two that did not agree, which is a refusal rather than a

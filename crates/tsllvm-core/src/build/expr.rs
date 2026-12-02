@@ -6759,6 +6759,28 @@ impl<'a> Builder<'a> {
                     let wr = self.node_repr(node);
                     return Ok(self.convert(rv, t, r, &want, wr));
                 }
+                if let Some(Ty::Dict(vty)) = obj {
+                    let vty = (*vty).clone();
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let o = self.materialise(orv, ot, or_);
+                    let (krv, kt, kr) = self.expr(&m.expression)?;
+                    let key = self.materialise(krv, kt.clone(), kr);
+                    let key = if kt.is_str() {
+                        key
+                    } else {
+                        self.to_string_op(key, &kt, kr, m.expression.span())?
+                    };
+                    let read_ty = vty.clone().opt();
+                    let old_rv = self.dict_get(o.clone(), key.clone(), &vty, read_ty.clone(), Repr::F64);
+                    let old_val = self.into_temp(old_rv, read_ty.clone(), Repr::F64);
+                    let wr = self.node_repr(u.node_id());
+                    let (old, next) = self.update_number(u, old_val, &read_ty, Repr::F64, wr)?;
+                    let (stored, _, _) = self.convert(RValue::Use(next.clone()), Ty::Num, wr, &vty, Repr::F64);
+                    let val = self.materialise(stored, vty.clone(), Repr::F64);
+                    self.dict_set_at(o, key, val, &vty);
+                    let result = if u.prefix { next } else { old };
+                    return Ok((RValue::Use(result), Ty::Num, wr));
+                }
                 self.index_place(m, m.node_id())?
             }
             Upd::Other => {

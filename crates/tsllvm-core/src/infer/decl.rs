@@ -8652,13 +8652,18 @@ impl<'a> Infer<'a> {
     pub(super) fn param_types(&mut self, params: &'a FormalParameters<'a>) -> Vec<Ty> {
         let mut missing = Vec::new();
         let mut out = self.param_types_where(params, &mut missing);
-        for (i, span) in missing {
-            self.err(span, "parameter needs a type annotation");
-            // What the parameter was before there was anywhere else to look.
-            out[i] = match out[i].nullish() {
-                Some(n) => Ty::Opt(Arc::new(Ty::Num), n),
-                None => Ty::Num,
-            };
+        for (i, span, is_rest) in missing {
+            if is_rest {
+                self.err(span, "a rest parameter needs a type annotation");
+                out[i] = Ty::Array(Arc::new(Ty::Num));
+            } else {
+                self.err(span, "parameter needs a type annotation");
+                // What the parameter was before there was anywhere else to look.
+                out[i] = match out[i].nullish() {
+                    Some(n) => Ty::Opt(Arc::new(Ty::Num), n),
+                    None => Ty::Num,
+                };
+            }
         }
         out
     }
@@ -8672,7 +8677,7 @@ impl<'a> Infer<'a> {
     fn param_types_where(
         &mut self,
         params: &'a FormalParameters<'a>,
-        missing: &mut Vec<(usize, Span)>,
+        missing: &mut Vec<(usize, Span, bool)>,
     ) -> Vec<Ty> {
         let mut out: Vec<Ty> = params
             .items
@@ -8685,7 +8690,7 @@ impl<'a> Infer<'a> {
                         // `function f(n = 1)` gives `n` the initialiser's type.
                         Some(e) => self.in_body_elsewhere(e, None),
                         None => {
-                            missing.push((i, p.span));
+                            missing.push((i, p.span, false));
                             PENDING
                         }
                     },
@@ -8708,8 +8713,8 @@ impl<'a> Infer<'a> {
             let t = match &rest.type_annotation {
                 Some(a) => self.resolve(&a.type_annotation),
                 None => {
-                    self.err(rest.span, "a rest parameter needs a type annotation");
-                    Ty::Array(Arc::new(Ty::Num))
+                    missing.push((out.len(), rest.span, true));
+                    Ty::Array(Arc::new(PENDING))
                 }
             };
             let t = self.rest_param_ty(rest, t);
@@ -10410,15 +10415,21 @@ impl<'a> Infer<'a> {
                                 .push(over);
                             continue;
                         }
-                        let ((params, ret, min_args), again) = self.provisionally(|me| match me.declared_member(declared, m) {
-                            Some((p, r, min)) => (p, r.unwrap_or(Ty::Void), min),
+                        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                        let ((params, ret, min_args, missing), again) = self.provisionally(|me| match me.declared_member(declared, m) {
+                            Some((p, r, min)) => (p, r.unwrap_or(Ty::Void), min, Vec::new()),
                             None => {
-                                let p = me.param_types(&f.params);
+                                let mut missing = Vec::new();
+                                let p = if is_js && f.body.is_some() {
+                                    me.param_types_where(&f.params, &mut missing)
+                                } else {
+                                    me.param_types(&f.params)
+                                };
                                 let r = match &f.return_type {
                                     Some(a) => me.resolve(&a.type_annotation),
                                     None => Ty::Void,
                                 };
-                                (p, r, required_args(&f.params))
+                                (p, r, required_args(&f.params), missing)
                             }
                         });
                         let n = params.len();
@@ -10427,6 +10438,9 @@ impl<'a> Infer<'a> {
                         // `fns` like any other function's, which is what makes
                         // the representation fixpoint reach it.
                         let key = format!("{name}.static.{mname}");
+                        if !missing.is_empty() {
+                            self.defer_params(key.clone(), missing);
+                        }
                         if again {
                             self.deferred_sigs.push((DeferredSig::Fn(key.clone()), self.file, f));
                         }
@@ -10514,15 +10528,24 @@ impl<'a> Infer<'a> {
                             }
                             continue;
                         }
-                        let ((params, ret_ann, min_args), again) = self.provisionally(|me| match me.declared_member(declared, m) {
-                            Some(triple) => triple,
+                        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                        let defer_js = is_js
+                            && f.body.is_some()
+                            && matches!(m.kind, MethodDefinitionKind::Method | MethodDefinitionKind::Constructor);
+                        let ((params, ret_ann, min_args, missing), again) = self.provisionally(|me| match me.declared_member(declared, m) {
+                            Some((p, r, min)) => (p, r, min, Vec::new()),
                             None => {
-                                let p = me.param_types(&f.params);
+                                let mut missing = Vec::new();
+                                let p = if defer_js {
+                                    me.param_types_where(&f.params, &mut missing)
+                                } else {
+                                    me.param_types(&f.params)
+                                };
                                 let r = f
                                     .return_type
                                     .as_ref()
                                     .map(|a| me.resolve(&a.type_annotation));
-                                (p, r, required_args(&f.params))
+                                (p, r, required_args(&f.params), missing)
                             }
                         });
                         if again
@@ -10604,6 +10627,9 @@ impl<'a> Infer<'a> {
                                 ctor_min = min_args;
                                 ctor_rest = f.params.rest.is_some();
                                 ctor_length = f.params.items.iter().take_while(|p| p.initializer.is_none()).count();
+                                if !missing.is_empty() {
+                                    self.defer_ctor_params(name.clone(), missing);
+                                }
                                 ctor = Some(params);
                             }
                             MethodDefinitionKind::Method => {
@@ -10659,6 +10685,10 @@ impl<'a> Infer<'a> {
                                 if returns_this(f) {
                                     self.a.methods_returning_this.insert(format!("@ts.{name}.{}", symbolic(&mname)));
                                 }
+                                let ll_name = format!("@ts.{name}.{}", symbolic(&mname));
+                                if !missing.is_empty() {
+                                    self.defer_method_params(ll_name.clone(), missing);
+                                }
                                 methods.insert(
                                     mname.clone(),
                                     FnSig {
@@ -10670,7 +10700,7 @@ impl<'a> Infer<'a> {
                                         is_generator: f.generator,
                                         yields,
                                         sent,
-                                        ll_name: format!("@ts.{name}.{}", symbolic(&mname)),
+                                        ll_name,
                                         params,
                                         ret,
                                         param_repr: vec![Repr::Int; n],
@@ -11441,6 +11471,38 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The type annotation declared for top-level variable `name` in this file's
+    /// paired `.d.ts` (`export declare const name: T`), resolved in the `.d.ts`
+    /// file's own scope.
+    pub(super) fn var_typed_by(&mut self, name: &str, provisional: bool) -> Option<Ty> {
+        let d = self.graph.unit(self.file).types?;
+        let body = &self.graph.unit(d).program.body;
+        let ann = crate::loader::top_level(body).iter().find_map(|t| {
+            let crate::loader::Top::Stmt(Statement::VariableDeclaration(v)) = t else {
+                return None;
+            };
+            v.declarations.iter().find_map(|decl| {
+                let BindingPattern::BindingIdentifier(id) = &decl.id else { return None };
+                (id.name.as_str() == name)
+                    .then_some(decl.type_annotation.as_deref())
+                    .flatten()
+            })
+        })?;
+        let save_file = self.file;
+        let before = self.errors.len();
+        let outer = provisional.then(|| self.fresh_instances.replace(Vec::new()));
+        self.file = d;
+        let t = self.resolve(&ann.type_annotation);
+        self.file = save_file;
+        let discarded = outer.is_some_and(|o| self.discard_provisional_instances(o));
+        if self.errors.len() == before && !discarded && !t.refused() {
+            Some(t)
+        } else {
+            self.errors.truncate(before);
+            None
+        }
+    }
+
     /// The declaration of `name` in the file this one is typed by, if there is
     /// one.
     ///
@@ -11958,7 +12020,9 @@ impl<'a> Infer<'a> {
                     // was told was "cannot index into `number`" about a
                     // `Float32Array`. Anything needing real inference waits
                     // for `tc_var_decl`, which overwrites whatever is put here.
-                    None => d.init.as_ref().and_then(|e| self.const_init_ty(e)),
+                    None => self
+                        .var_typed_by(id.name.as_str(), true)
+                        .or_else(|| d.init.as_ref().and_then(|e| self.const_init_ty(e))),
                 };
                 // A name whose *type* is one string, which is a name the same
                 // way a `const` bound to a string literal is: `declare const
@@ -14385,6 +14449,25 @@ impl<'a> Infer<'a> {
         match n.as_str() {
             "Array" | "ReadonlyArray" => {
                 let e = self.in_type_container(|this| this.type_arg(span, &n, args, 0));
+                return Some(Ty::Array(Arc::new(e)));
+            }
+            "ArrayLike" => {
+                let e = self.in_type_container(|this| this.type_arg(span, &n, args, 0));
+                if e == Ty::Num {
+                    let mut parts = UnionParts::default();
+                    for m in [
+                        Ty::Array(Arc::new(Ty::Num)),
+                        Ty::TypedArray(crate::ty::Prim::F32),
+                        Ty::TypedArray(crate::ty::Prim::F64),
+                        Ty::TypedArray(crate::ty::Prim::I32),
+                        Ty::TypedArray(crate::ty::Prim::U32),
+                        Ty::TypedArray(crate::ty::Prim::U16),
+                        Ty::TypedArray(crate::ty::Prim::U8),
+                    ] {
+                        self.collect_member(m, &mut parts);
+                    }
+                    return Some(self.assemble_union(span, parts));
+                }
                 return Some(Ty::Array(Arc::new(e)));
             }
             // What a template tag is handed: cooked strings plus `.raw`.

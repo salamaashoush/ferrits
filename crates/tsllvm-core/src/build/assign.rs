@@ -356,18 +356,26 @@ impl<'a> Builder<'a> {
         let read_join = self.fresh();
         let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
         let mut read_arms: Vec<(Const, BlockId)> = Vec::new();
-        let mut read_plan: Vec<(BlockId, Ty, crate::ty::Prim)> = Vec::new();
+        let mut read_plan: Vec<(BlockId, Ty, Option<crate::ty::Prim>)> = Vec::new();
         for member in &members {
-            let Ty::TypedArray(prim) = member else { continue };
+            let prim = match member {
+                Ty::TypedArray(p) => Some(*p),
+                Ty::Array(_) => None,
+                _ => continue,
+            };
             let Some((_, t)) = self.a.slot_of(&of, member) else { continue };
             let b = self.fresh();
             read_arms.push((Const::Int(i64::from(t)), b));
-            read_plan.push((b, member.clone(), *prim));
+            read_plan.push((b, member.clone(), prim));
         }
         let read_default = self.fresh();
         self.terminate(Term::Switch { scrutinee: tag.clone(), arms: read_arms, default: read_default });
         for (b, member, prim) in read_plan {
             self.start(b);
+            let arr_elem = match &member {
+                Ty::Array(e) => Some((**e).clone()),
+                _ => None,
+            };
             let held = self.into_temp(self.sum_get(&of, &member, o.clone()), member, Repr::F64);
             let base = held.local().expect("`into_temp` answers a local");
             let len = self.into_temp(RValue::Len(held), Ty::Num, Repr::Int);
@@ -387,7 +395,11 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: in_range, then: have, else_: missing });
             self.start(have);
             let rv = RValue::Load(Place::Index { base, index: Box::new(idx.clone()) });
-            let (widened, _, _) = self.convert(rv, Ty::Num, prim.repr(), &Ty::Num, Repr::F64);
+            let src_r = match prim {
+                Some(p) => p.repr(),
+                None => self.elem_r(&arr_elem.expect("array arm")),
+            };
+            let (widened, _, _) = self.convert(rv, Ty::Num, src_r, &Ty::Num, Repr::F64);
             self.emit(StmtKind::Assign(Place::Local(old), widened));
             self.terminate(Term::Goto(read_join));
             self.start(missing);
@@ -428,18 +440,26 @@ impl<'a> Builder<'a> {
         // Store back into the active typed array if in bounds.
         let store_join = self.fresh();
         let mut store_arms: Vec<(Const, BlockId)> = Vec::new();
-        let mut store_plan: Vec<(BlockId, Ty, crate::ty::Prim)> = Vec::new();
+        let mut store_plan: Vec<(BlockId, Ty, Option<crate::ty::Prim>)> = Vec::new();
         for member in &members {
-            let Ty::TypedArray(prim) = member else { continue };
+            let prim = match member {
+                Ty::TypedArray(p) => Some(*p),
+                Ty::Array(_) => None,
+                _ => continue,
+            };
             let Some((_, t)) = self.a.slot_of(&of, member) else { continue };
             let b = self.fresh();
             store_arms.push((Const::Int(i64::from(t)), b));
-            store_plan.push((b, member.clone(), *prim));
+            store_plan.push((b, member.clone(), prim));
         }
         let store_default = self.fresh();
         self.terminate(Term::Switch { scrutinee: tag, arms: store_arms, default: store_default });
         for (b, member, prim) in store_plan {
             self.start(b);
+            let arr_elem = match &member {
+                Ty::Array(e) => Some((**e).clone()),
+                _ => None,
+            };
             let held = self.into_temp(self.sum_get(&of, &member, o.clone()), member, Repr::F64);
             let base = held.local().expect("`into_temp` answers a local");
             let len = self.into_temp(RValue::Len(held), Ty::Num, Repr::Int);
@@ -457,8 +477,15 @@ impl<'a> Builder<'a> {
             let do_store = self.fresh();
             self.terminate(Term::If { cond: in_range, then: do_store, else_: store_join });
             self.start(do_store);
-            let stored = self.to_elem(prim, res.clone());
-            self.emit(StmtKind::Assign(Place::Index { base, index: Box::new(idx.clone()) }, RValue::Use(stored)));
+            let stored = match prim {
+                Some(p) => RValue::Use(self.to_elem(p, res.clone())),
+                None => {
+                    let et = arr_elem.expect("array arm");
+                    let er = self.elem_r(&et);
+                    self.convert(RValue::Use(res.clone()), Ty::Num, Repr::F64, &et, er).0
+                }
+            };
+            self.emit(StmtKind::Assign(Place::Index { base, index: Box::new(idx.clone()) }, stored));
             self.terminate(Term::Goto(store_join));
         }
         self.start(store_default);
@@ -1671,18 +1698,26 @@ impl<'a> Builder<'a> {
                     let join = self.fresh();
                     let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
                     let mut arms: Vec<(Const, BlockId)> = Vec::new();
-                    let mut plan: Vec<(BlockId, Ty, crate::ty::Prim)> = Vec::new();
+                    let mut plan: Vec<(BlockId, Ty, Option<crate::ty::Prim>)> = Vec::new();
                     for member in &members {
-                        let Ty::TypedArray(prim) = member else { continue };
+                        let prim = match member {
+                            Ty::TypedArray(p) => Some(*p),
+                            Ty::Array(_) => None,
+                            _ => continue,
+                        };
                         let Some((_, t)) = self.a.slot_of(&of, member) else { continue };
                         let b = self.fresh();
                         arms.push((Const::Int(i64::from(t)), b));
-                        plan.push((b, member.clone(), *prim));
+                        plan.push((b, member.clone(), prim));
                     }
                     let default = self.fresh();
                     self.terminate(Term::Switch { scrutinee: tag, arms, default });
                     for (b, member, prim) in plan {
                         self.start(b);
+                        let arr_elem = match &member {
+                            Ty::Array(e) => Some((**e).clone()),
+                            _ => None,
+                        };
                         let held = self.into_temp(self.sum_get(&of, &member, o.clone()), member, Repr::F64);
                         let base = held.local().expect("`into_temp` answers a local");
                         let len = self.into_temp(RValue::Len(held), Ty::Num, Repr::Int);
@@ -1702,10 +1737,17 @@ impl<'a> Builder<'a> {
                         let do_store = self.fresh();
                         self.terminate(Term::If { cond: in_range, then: do_store, else_: join });
                         self.start(do_store);
-                        let stored = self.to_elem(prim, v.clone());
+                        let stored = match prim {
+                            Some(p) => RValue::Use(self.to_elem(p, v.clone())),
+                            None => {
+                                let et = arr_elem.expect("array arm");
+                                let er = self.elem_r(&et);
+                                self.convert(RValue::Use(v.clone()), vt.clone(), vr, &et, er).0
+                            }
+                        };
                         self.emit(StmtKind::Assign(
                             Place::Index { base, index: Box::new(idx.clone()) },
-                            RValue::Use(stored),
+                            stored,
                         ));
                         self.terminate(Term::Goto(join));
                     }

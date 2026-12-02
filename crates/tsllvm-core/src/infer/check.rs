@@ -779,11 +779,14 @@ impl<'a> Infer<'a> {
         // dynamic-import fold: a chain of helpers deeper than this is refused
         // by name instead of searched for, and the refusal costs nothing
         // because it is the diagnostic that was going to be printed anyway.
-        for _ in 0..PARAM_DEPTH {
+        for round in 0..PARAM_DEPTH {
             // What settled last round can now say what it returns, and that is
             // the type of an argument at this round's call sites. Parameters
             // and returns are mutually recursive, so they settle in one walk
             // rather than in two loops.
+            if round > 0 {
+                self.infer_members();
+            }
             for f in self.code.clone() {
                 self.file = f;
                 let body = &self.graph.unit(f).program.body;
@@ -819,6 +822,12 @@ impl<'a> Infer<'a> {
         self.probing = false;
         self.quiet = quiet;
         for p in std::mem::take(&mut self.pending) {
+            // A file reached only for its types is never evaluated or walked
+            // by `infer_params`, so its unannotated internal helpers have no
+            // live call sites and must not block the program.
+            if !self.code.contains(&p.file) {
+                continue;
+            }
             self.file = p.file;
             for s in &p.slots {
                 match (&s.clash, &s.seen) {
@@ -851,15 +860,57 @@ impl<'a> Infer<'a> {
                 waiting.push(p);
                 continue;
             }
-            if let Some(sig) = self.a.fns.get_mut(&p.key) {
-                for s in &p.slots {
-                    let Some(t) = s.seen.clone() else { continue };
-                    // `x?` was `T | undefined` before anything said what `T`
-                    // was, and it still is.
-                    sig.params[s.at] = match sig.params[s.at].nullish() {
-                        Some(n) => Ty::Opt(Arc::new(t), n),
-                        None => t,
-                    };
+            match &p.kind {
+                PendingKind::Fn => {
+                    if let Some(sig) = self.a.fns.get_mut(&p.key) {
+                        for s in &p.slots {
+                            let Some(t) = s.seen.clone() else { continue };
+                            let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
+                            sig.params[s.at] = match sig.params[s.at].nullish() {
+                                Some(n) => Ty::Opt(Arc::new(settled), n),
+                                None => settled,
+                            };
+                        }
+                    }
+                }
+                PendingKind::Method => {
+                    let mut touched: Vec<String> = Vec::new();
+                    for (cname, info) in self.a.classes.iter_mut() {
+                        for sig in info.methods.values_mut() {
+                            if sig.ll_name != p.key {
+                                continue;
+                            }
+                            for s in &p.slots {
+                                let Some(t) = s.seen.clone() else { continue };
+                                let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
+                                sig.params[s.at] = match sig.params[s.at].nullish() {
+                                    Some(n) => Ty::Opt(Arc::new(settled), n),
+                                    None => settled,
+                                };
+                            }
+                            touched.push(cname.clone());
+                        }
+                    }
+                    for cname in touched {
+                        self.forget_members(&cname);
+                    }
+                }
+                PendingKind::Ctor(cname) => {
+                    if let Some(info) = self.a.classes.get_mut(cname)
+                        && let Some(params) = &mut info.ctor
+                    {
+                        for s in &p.slots {
+                            let Some(t) = s.seen.clone() else { continue };
+                            let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
+                            if let Some(slot) = params.get_mut(s.at) {
+                                *slot = match slot.nullish() {
+                                    Some(n) => Ty::Opt(Arc::new(settled), n),
+                                    None => settled,
+                                };
+                            }
+                        }
+                    }
+                    self.forget_members(cname);
                 }
             }
             self.unsettled.remove(&p.key);
@@ -870,59 +921,90 @@ impl<'a> Infer<'a> {
     }
 
     /// Files a function's parameters as waiting on their call sites.
-    pub(super) fn defer_params(&mut self, key: String, missing: Vec<(usize, Span)>) {
-        let slots =
-            missing.into_iter().map(|(at, span)| Slot { at, span, seen: None, clash: None }).collect();
+    pub(super) fn defer_params(&mut self, key: String, missing: Vec<(usize, Span, bool)>) {
+        self.defer_pending(key, PendingKind::Fn, missing);
+    }
+
+    /// Files an instance method's parameters (keyed by `ll_name`) as waiting on call sites.
+    pub(super) fn defer_method_params(&mut self, ll_name: String, missing: Vec<(usize, Span, bool)>) {
+        self.defer_pending(ll_name, PendingKind::Method, missing);
+    }
+
+    /// Files a class constructor's parameters as waiting on `new` / `super` call sites.
+    pub(super) fn defer_ctor_params(&mut self, cname: String, missing: Vec<(usize, Span, bool)>) {
+        let key = format!("ctor:{cname}");
+        self.defer_pending(key, PendingKind::Ctor(cname), missing);
+    }
+
+    fn defer_pending(&mut self, key: String, kind: PendingKind, missing: Vec<(usize, Span, bool)>) {
+        if self.unsettled.contains(&key) {
+            return;
+        }
+        let slots = missing
+            .into_iter()
+            .map(|(at, span, rest)| Slot { at, span, rest, seen: None, clash: None })
+            .collect();
         self.unsettled.insert(key.clone());
-        self.pending.push(Pending { key, file: self.file, slots });
+        self.pending.push(Pending { key, kind, file: self.file, slots });
     }
 
     /// What one call site says the parameters of a function with none are.
-    ///
-    /// Every site has to agree. A second site passing something else is a
-    /// refusal rather than a union: a union nobody wrote down is a guess, and
-    /// the alternative to a divergence here is stopping.
-    ///
-    /// A wrong answer here cannot get further than a refusal either. Every
-    /// type this can be given that the author did not mean comes from a
-    /// fallback the checker left behind after a diagnostic, and the pass that
-    /// reports diagnostics runs over the same bodies afterwards with nothing
-    /// suppressed. So the program stops; it stops saying the wrong thing.
     pub(super) fn observe_args(&mut self, key: &str, c: &'a CallExpression<'a>) {
-        let seen: Vec<Option<Ty>> = c
-            .arguments
+        self.observe_arg_list(key, &c.arguments);
+    }
+
+    pub(super) fn observe_arg_list(&mut self, key: &str, args: &'a [Argument<'a>]) {
+        let seen: Vec<Option<Ty>> = args
             .iter()
             .map(|a| {
                 let e = a.as_expression()?;
-                // `f([])` says nothing about what `f` takes: the container is
-                // empty and the position it is going into is the very thing
-                // being worked out. Left to type itself it answers with the
-                // fallback the refusal leaves behind, which then reads as a
-                // call site insisting on `number[]`.
                 (!empty_container(e)).then(|| self.tc_expr(e, None))
             })
             .collect();
-        let Some(p) = self.pending.iter_mut().find(|p| p.key == key) else { return };
-        for slot in &mut p.slots {
-            let Some(Some(got)) = seen.get(slot.at) else { continue };
-            // `never` is a `throw`, and it is also what a call to a function
-            // that has not settled answers. `void` is a function that answers
-            // nothing. Neither describes a value, so neither is evidence, and
-            // a parameter left without any is refused.
-            if matches!(got, Ty::Never | Ty::Void) {
-                continue;
-            }
-            // `f("count")` says the parameter is a `string`. Keeping the
-            // literal would break at the second call site and buys nothing:
-            // what a literal type decides is a union, and a union is refused
-            // here anyway.
-            let got = got.widen_lits();
-            match &slot.seen {
-                None => slot.seen = Some(got),
-                Some(prev) if *prev == got => {}
-                Some(prev) => {
-                    if slot.clash.is_none() {
-                        slot.clash = Some((prev.clone(), got));
+        let Some(p_idx) = self.pending.iter().position(|p| p.key == key) else { return };
+        let slot_count = self.pending[p_idx].slots.len();
+        for s_idx in 0..slot_count {
+            let (at, is_rest) = (
+                self.pending[p_idx].slots[s_idx].at,
+                self.pending[p_idx].slots[s_idx].rest,
+            );
+            let range = if is_rest {
+                at..seen.len()
+            } else {
+                at..(at + 1).min(seen.len())
+            };
+            for arg_idx in range {
+                let Some(Some(got)) = seen.get(arg_idx) else { continue };
+                // `never`, `void`, and refused recovery types carry no evidence.
+                if matches!(got, Ty::Never | Ty::Void) || got.refused() {
+                    continue;
+                }
+                let got = got.widen_lits();
+                let prev = self.pending[p_idx].slots[s_idx].seen.clone();
+                match prev {
+                    None => self.pending[p_idx].slots[s_idx].seen = Some(got),
+                    Some(ref prev) if *prev == got => {}
+                    Some(prev) => {
+                        let merged = if prev == Ty::Null && !matches!(got, Ty::Null | Ty::Undef) {
+                            Some(got.clone().opt_with(crate::ty::Nullish::NULL))
+                        } else if prev == Ty::Undef && !matches!(got, Ty::Null | Ty::Undef) {
+                            Some(got.clone().opt_with(crate::ty::Nullish::UNDEF))
+                        } else if got == Ty::Null {
+                            Some(prev.clone().opt_with(crate::ty::Nullish::NULL))
+                        } else if got == Ty::Undef {
+                            Some(prev.clone().opt_with(crate::ty::Nullish::UNDEF))
+                        } else if self.compatible(&got, &prev) {
+                            Some(prev.clone())
+                        } else if self.compatible(&prev, &got) {
+                            Some(got.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(m) = merged {
+                            self.pending[p_idx].slots[s_idx].seen = Some(m);
+                        } else if self.pending[p_idx].slots[s_idx].clash.is_none() {
+                            self.pending[p_idx].slots[s_idx].clash = Some((prev, got));
+                        }
                     }
                 }
             }
@@ -1177,6 +1259,9 @@ impl<'a> Infer<'a> {
             if m.r#static {
                 let Some(mname) = crate::infer::member_name(&self.a, &m.key) else { return };
                 let Some(key) = self.a.static_body_key(&cname, &mname, m.kind) else { return };
+                if self.probing && self.unsettled.contains(&key) {
+                    return;
+                }
                 // A generic static has no signature under that key: it is one
                 // body per set of type arguments, typed from the instance
                 // queue like any other generic function.
@@ -1218,6 +1303,11 @@ impl<'a> Infer<'a> {
             self.cur_class = Some(cname.clone());
             match m.kind {
                 MethodDefinitionKind::Constructor => {
+                    if self.probing && self.unsettled.contains(&format!("ctor:{cname}")) {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        return;
+                    }
                     let params = self.a.classes[&cname].ctor.clone().unwrap_or_default();
                     self.bind_params(&f.params, &params);
                     let prev = self.cur_fn.replace(FnKey::Ctor(cname));
@@ -1238,6 +1328,11 @@ impl<'a> Infer<'a> {
                         self.this_sym.pop();
                         return;
                     };
+                    if self.probing && self.unsettled.contains(&sig.ll_name) {
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        return;
+                    }
                     self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
                     self.bind_params(&f.params, &sig.params);
                     let prev = self.cur_fn.replace(FnKey::Method(cname, mname));
@@ -3507,6 +3602,14 @@ impl<'a> Infer<'a> {
                     Some(a) => matches!(self.resolve(&a.type_annotation), Ty::UniqueSym(_)),
                     None => true,
                 });
+            let dts_ty = if d.type_annotation.is_none()
+                && self.cur_fn.is_none()
+                && self.graph.unit(self.file).types.is_some()
+            {
+                self.var_typed_by(id.name.as_str(), false)
+            } else {
+                None
+            };
             let ty = match (&d.type_annotation, &d.init) {
                 (_, Some(e)) if unique.is_some() => {
                     let u = unique.clone().expect("checked");
@@ -3515,6 +3618,14 @@ impl<'a> Infer<'a> {
                     self.a.ty.insert(e.node_id(), u.clone());
                     u
                 }
+                (None, Some(e)) if dts_ty.is_some() => {
+                    let want = dts_ty.expect("checked");
+                    self.pre_bind(id, &want, decl.kind);
+                    let got = self.init_scope(id, |me| me.tc_expr(e, Some(&want)));
+                    self.check(e.span(), &got, &want);
+                    want
+                }
+                (None, None) if dts_ty.is_some() => dts_ty.expect("checked"),
                 (Some(a), Some(e)) => {
                     let want = self.declared_binding(id, &a.type_annotation);
                     // Bound before the initializer is typed, not after.

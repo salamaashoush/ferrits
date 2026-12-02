@@ -3115,14 +3115,19 @@ pub fn sequence_union(members: &[Ty]) -> bool {
         })
 }
 
-/// Element type when every member of a union is a typed array sharing the same
-/// JavaScript element type (`number` or `bigint`), e.g. `Uint8ClampedArray | Float16Array`.
+/// Element type of a uniform numeric/bigint typed-array or plain-array union.
+///
+/// Covers unions like `Uint8ClampedArray | Float16Array` or `ArrayLike<number>`.
 pub fn typed_array_union_elem(members: &[Ty]) -> Option<Ty> {
-    let first = match members.first()? {
-        Ty::TypedArray(p) => p.elem_ty(),
-        _ => return None,
+    let elem_of = |m: &Ty| match m {
+        Ty::TypedArray(p) => Some(p.elem_ty()),
+        Ty::Array(e) if matches!(**e, Ty::Num | Ty::BigInt) => Some((**e).clone()),
+        _ => None,
     };
-    if members.iter().all(|m| matches!(m, Ty::TypedArray(p) if p.elem_ty() == first)) {
+    let first = elem_of(members.first()?)?;
+    if members.iter().any(|m| matches!(m, Ty::TypedArray(_)))
+        && members.iter().all(|m| elem_of(m).as_ref() == Some(&first))
+    {
         Some(first)
     } else {
         None

@@ -3957,6 +3957,11 @@ impl<'a> Infer<'a> {
             self.tc_event_constructor(&native.to_string(), &n.arguments, n.span);
             return Ty::Class(cname);
         }
+        let ctor_key = format!("ctor:{cname}");
+        if self.probing && self.unsettled.contains(&ctor_key) {
+            self.observe_arg_list(&ctor_key, &n.arguments);
+            return Ty::Class(cname);
+        }
         let params = info.ctor.clone().unwrap_or_default();
         let min = info.ctor_min;
         let rest = info.ctor_rest;
@@ -5235,6 +5240,14 @@ impl<'a> Infer<'a> {
             return Some(self.tc_generic_call(c, &g, hint));
         }
         let sg = self.a.static_method(cls, prop)?;
+        if self.probing {
+            let fkey = self.a.static_body_key(cls, prop, MethodDefinitionKind::Method)
+                .unwrap_or_else(|| format!("{cls}.static.{prop}"));
+            if self.unsettled.contains(&fkey) {
+                self.observe_args(&fkey, c);
+                return Some(PENDING);
+            }
+        }
         let what = format!("`{cls}.{prop}`");
         if c.arguments.len() < sg.min_args || c.arguments.len() > sg.params.len() {
             self.err(
@@ -5292,6 +5305,10 @@ impl<'a> Infer<'a> {
                         self.err(m.span, format!("`{base}` has no method `{prop}`"));
                         return Ty::Error;
                     };
+                    if self.probing && self.unsettled.contains(&sig.ll_name) {
+                        self.observe_args(&sig.ll_name, c);
+                        return PENDING;
+                    }
                     self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super` method");
                     return self.inferred_call_result(&sig);
                 }
@@ -6663,6 +6680,10 @@ impl<'a> Infer<'a> {
             self.err(m.span, format!("`{cname}` has no method `{prop}`"));
             return Ty::Error;
         };
+        if self.probing && self.unsettled.contains(&sig.ll_name) {
+            self.observe_args(&sig.ll_name, c);
+            return PENDING;
+        }
         let what = format!("`{cname}.{prop}`");
         // The overload the call matched answers, as a function's does:
         // `createElement("button")` is an `HTMLButtonElement` by its own

@@ -1920,26 +1920,41 @@ impl<'a> Builder<'a> {
             let join = self.fresh();
             let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
             let mut arms: Vec<(Const, BlockId)> = Vec::new();
-            let mut plan: Vec<(BlockId, Ty, crate::ty::Prim)> = Vec::new();
+            let mut plan: Vec<(BlockId, Ty, Option<crate::ty::Prim>)> = Vec::new();
             for m in &members {
-                let Ty::TypedArray(prim) = m else { continue };
+                let prim = match m {
+                    Ty::TypedArray(p) => Some(*p),
+                    Ty::Array(_) => None,
+                    _ => continue,
+                };
                 let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
                 let b = self.fresh();
                 arms.push((Const::Int(i64::from(t)), b));
-                plan.push((b, m.clone(), *prim));
+                plan.push((b, m.clone(), prim));
             }
             let default = self.fresh();
             self.terminate(Term::Switch { scrutinee: tag, arms, default });
             let checked_opt = ty.is_opt() || matches!(ty, Ty::Unknown | Ty::Any);
             for (b, m, prim) in plan {
                 self.start(b);
+                let arr_elem = match &m {
+                    Ty::Array(e) => Some((**e).clone()),
+                    _ => None,
+                };
                 let read = self.sum_get(&of, &m, o.clone());
                 let held = self.into_temp(read, m, Repr::F64);
                 let base = held.local().expect("`into_temp` answers a local");
                 if !checked_opt || self.proved_in_range(node) {
                     self.bounds_check(held, idx.clone(), node, whole.clone());
                     let load = RValue::Load(Place::Index { base, index: Box::new(idx.clone()) });
-                    let (load, elem_ty, er) = self.elem_after_load(prim, load);
+                    let (load, elem_ty, er) = match prim {
+                        Some(p) => self.elem_after_load(p, load),
+                        None => {
+                            let et = arr_elem.clone().expect("array arm");
+                            let er = self.elem_r(&et);
+                            (load, et, er)
+                        }
+                    };
                     let (rv, t, r) = self.convert(load, elem_ty, er, &ty, repr);
                     let v = self.materialise(rv, t, r);
                     self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
@@ -1972,7 +1987,14 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::If { cond: in_range, then: have, else_: missing });
                 self.start(have);
                 let load = RValue::Load(Place::Index { base, index: Box::new(idx.clone()) });
-                let (load, elem_ty, er) = self.elem_after_load(prim, load);
+                let (load, elem_ty, er) = match prim {
+                    Some(p) => self.elem_after_load(p, load),
+                    None => {
+                        let et = arr_elem.expect("array arm");
+                        let er = self.elem_r(&et);
+                        (load, et, er)
+                    }
+                };
                 let (rv, t, r) = self.convert(load, elem_ty, er, &ty, repr);
                 let v = self.materialise(rv, t, r);
                 self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
