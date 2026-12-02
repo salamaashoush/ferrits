@@ -808,7 +808,9 @@ impl<'a> Infer<'a> {
         // in it, and `export const Error` is what `Schema.Error` is. Reading
         // the class here made `Schema.Error<Self>(id)` the constructor and
         // refused the call for not saying `new`.
-        let shadowed = self.top_binding(name).is_some();
+        let shadowed = self
+            .top_binding(name)
+            .is_some_and(|s| !self.a.ctor_values.contains_key(&s));
         let mut e = Export {
             type_origin: None,
             func: self.a.fn_scope[file].get(name).cloned(),
@@ -1723,9 +1725,10 @@ impl<'a> Infer<'a> {
             .filter(|(c, _)| c.r#type == ClassType::ClassDeclaration)
             .map(|(_, name)| name.clone())
             .collect();
+        let is_decl = self.graph.unit(self.file).declaration;
         decls.retain(|(n, stmt)| {
             let Statement::TSInterfaceDeclaration(d) = stmt else { return true };
-            if !class_names.contains(n) || d.type_parameters.is_some() {
+            if !class_names.contains(n) || (!is_decl && d.type_parameters.is_some()) {
                 return true;
             }
             self.class_ifaces[file].insert(n.clone(), d);
@@ -9425,13 +9428,62 @@ impl<'a> Infer<'a> {
             self.a.class_declarations.insert(name.clone(), (self.file, class.node_id(), Vec::new()));
             self.a.class_scope[file].insert(local, name.clone());
             if let Some((d, dn)) = declared_pair {
-                self.a.class_scope[d as usize].insert(dn, name.clone());
+                let di = d as usize;
+                self.a.class_scope[di].insert(dn.clone(), name.clone());
+                self.generic_classes[di].remove(&dn);
+                self.a.generic_class_decls[di].remove(&dn);
+                self.generic_shapes[di].remove(&dn);
+                self.shape_by_name[di].remove(&dn);
             }
             self.a.class_order.push(name.clone());
             self.forget_members(&name);
             self.a.classes.insert(name.clone(), blank_class(name));
         }
-
+        // Bundlers (esbuild/Rollup) lower classes with static initialisers as
+        // `const _Foo = class _Foo { ... }; _Foo.x = ...; let Foo = _Foo; export { Foo };`.
+        // Alias `Foo` to the same runtime class key and record its symbol in
+        // `ctor_values` so inheritance, `new`, `instanceof`, statics, and
+        // `export { Foo }` resolve to the class instead of an opaque variable.
+        for stmt in crate::loader::top_level(body) {
+            let Some(Statement::VariableDeclaration(vd)) = stmt.as_stmt() else { continue };
+            for decl in &vd.declarations {
+                if decl.type_annotation.is_some() {
+                    continue;
+                }
+                let BindingPattern::BindingIdentifier(id) = &decl.id else { continue };
+                let Some(init) = &decl.init else { continue };
+                let Expression::Identifier(rhs) = init.without_parentheses() else { continue };
+                let alias = id.name.as_str();
+                let target = rhs.name.as_str();
+                if self.a.class_scope[file].contains_key(alias) {
+                    continue;
+                }
+                let Some(key) = self.a.class_scope[file].get(target).cloned() else { continue };
+                // Only alias classes declared in this file, and never alias a
+                // binding that is reassigned anywhere in the module.
+                if !self
+                    .a
+                    .class_declarations
+                    .get(&key)
+                    .is_some_and(|(owner, _, _)| *owner == self.file)
+                {
+                    continue;
+                }
+                if let Some(local_sym) = id.symbol_id.get()
+                    && self
+                        .sem()
+                        .scoping()
+                        .get_resolved_references(local_sym)
+                        .any(|r| r.is_write())
+                {
+                    continue;
+                }
+                self.a.class_scope[file].insert(alias.to_string(), key.clone());
+                if let Some(sym) = self.binding_sym(id) {
+                    self.a.ctor_values.insert(sym, key);
+                }
+            }
+        }
     }
 
     pub(super) fn define_classes(&mut self, body: &'a [Statement<'a>]) {
@@ -10872,6 +10924,100 @@ impl<'a> Infer<'a> {
                         fields.push(f);
                     }
                 }
+                // Merge a companion `interface C` declared beside `declare class C`
+                // in the paired `.d.ts` (including its `extends` heritage clauses
+                // such as `WebGPUSystems` or `PixiMixins.Container`), skipping
+                // ancestor classes already inherited via `extends` and skipping
+                // methods supplied separately by prototypes or mixins.
+                if let Some(dn) = dc.id.as_ref().map(|id| id.name.as_str())
+                    && let Some(iface) = self.class_ifaces[d as usize].get(dn).copied()
+                {
+                    let ancestor_has = |a: &Analysis, cls: &str, fname: &str| -> bool {
+                        let mut cur = a.classes.get(cls).and_then(|c| c.base.as_deref());
+                        let mut depth = 0;
+                        while let Some(b) = cur {
+                            if depth > 64 {
+                                break;
+                            }
+                            depth += 1;
+                            let Some(info) = a.classes.get(b) else { break };
+                            if info.fields.iter().any(|f| f.name == fname)
+                                || info.methods.contains_key(fname)
+                                || info.getters.contains_key(fname)
+                                || info.setters.contains_key(fname)
+                            {
+                                return true;
+                            }
+                            cur = info.base.as_deref();
+                        }
+                        false
+                    };
+                    let is_ancestor = |a: &Analysis, cls: &str, target: &str| -> bool {
+                        let mut cur = Some(cls);
+                        let mut depth = 0;
+                        while let Some(b) = cur {
+                            if b == target {
+                                return true;
+                            }
+                            if depth > 64 {
+                                break;
+                            }
+                            depth += 1;
+                            cur = a.classes.get(b).and_then(|c| c.base.as_deref());
+                        }
+                        false
+                    };
+                    for heritage in &iface.extends {
+                        let base = self.named_ty(
+                            heritage.span,
+                            &heritage.type_name,
+                            heritage.type_arguments.as_deref(),
+                        );
+                        if let Ty::Class(c) = base.inner()
+                            && is_ancestor(&self.a, &name, c)
+                        {
+                            continue;
+                        }
+                        let Some(bi) = self.heritage_shape(heritage) else { continue };
+                        if class_index_value.is_none()
+                            && let Some(iv) = self.a.shapes[bi as usize].index_value.clone()
+                        {
+                            class_index_value = Some(iv);
+                        }
+                        for f in self.a.shapes[bi as usize].fields.clone() {
+                            if matches!(f.ty.inner(), Ty::Fn(_))
+                                || fields.iter().any(|x| x.name == f.name)
+                                || statics.iter().any(|x| x.name == f.name)
+                                || methods.contains_key(&f.name)
+                                || getters.contains_key(&f.name)
+                                || setters.contains_key(&f.name)
+                                || ancestor_has(&self.a, &name, &f.name)
+                            {
+                                continue;
+                            }
+                            fields.push(f);
+                        }
+                    }
+                    for member in &iface.body.body {
+                        let TSSignature::TSPropertySignature(p) = member else { continue };
+                        let Some(fname) = self.key_name(&p.key) else { continue };
+                        if fields.iter().any(|x| x.name == fname)
+                            || statics.iter().any(|x| x.name == fname)
+                            || methods.contains_key(&fname)
+                            || getters.contains_key(&fname)
+                            || setters.contains_key(&fname)
+                            || ancestor_has(&self.a, &name, &fname)
+                        {
+                            continue;
+                        }
+                        let Some(ann) = &p.type_annotation else { continue };
+                        let mut ty = self.resolve(&ann.type_annotation);
+                        if p.optional {
+                            ty = ty.opt_with(Nullish::UNDEF);
+                        }
+                        fields.push(Field { optional: p.optional, name: fname, ty, repr: Repr::Int });
+                    }
+                }
                 if pushed_class {
                     self.type_params.pop();
                 }
@@ -10945,15 +11091,16 @@ impl<'a> Infer<'a> {
                         }
                         TSSignature::TSMethodSignature(m) => {
                             let Some(mname) = self.key_name(&m.key) else { continue };
-                            if !methods.contains_key(&mname) {
-                                self.err(
+                            if !methods.contains_key(&mname)
+                                && !getters.contains_key(&mname)
+                                && !setters.contains_key(&mname)
+                            {
+                                self.pending_iface_methods.push((
+                                    name.to_string(),
+                                    mname,
+                                    self.file,
                                     m.span,
-                                    format!(
-                                        "`{name}.{mname}` is declared on the interface beside \
-                                         the class and the class has no body for it. A method \
-                                         merged in this way has nowhere else to come from"
-                                    ),
-                                );
+                                ));
                             }
                         }
                         _ => {}

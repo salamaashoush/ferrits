@@ -2271,6 +2271,9 @@ impl<'a> Infer<'a> {
                 }
                 Ty::Num
             }
+            // A top-level mixin call whose members are statically lowered onto
+            // the target class prototype.
+            Expression::CallExpression(c) if self.a.mixin_calls.contains(&c.node_id()) => Ty::Void,
             // A call that only defines a constructor function and answers
             // it is that function's class, which is all it builds.
             Expression::CallExpression(c) if self.a.class_inits.contains_key(&c.node_id()) => {
@@ -2657,6 +2660,11 @@ impl<'a> Infer<'a> {
                         this_param,
                     )
                 })
+            }
+            Expression::ObjectExpression(o) if self.a.mixin_objects.contains(&o.node_id()) => {
+                // Members of this mixin object are typed directly as methods,
+                // accessors, and fields of their target class (`tc_class_mixins`).
+                Ty::Shape(self.intern_spelled(Vec::new()))
             }
             Expression::ObjectExpression(o) => {
                 // A record is what the literal is when a record is what the

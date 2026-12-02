@@ -1932,6 +1932,16 @@ impl<'a> Builder<'a> {
             return self.copy_then_write(o, si, idx, ty);
         }
 
+        if self.a.mixin_objects.contains(&o.node_id()) {
+            let rv = RValue::Object {
+                shape: idx,
+                fields: Vec::new(),
+                present: crate::mir::Presence::default(),
+                on_stack: false,
+                spread: Vec::new(),
+            };
+            return Ok((rv, ty, Repr::F64));
+        }
         // Fields are written in layout order, not source order, so a literal
         // that lists them the other way round still lands in the right slots.
         let mut values: Vec<Option<Operand>> = vec![None; shape.fields.len()];

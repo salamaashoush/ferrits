@@ -624,7 +624,10 @@ impl<'a> Infer<'a> {
         let file = self.file as usize;
         struct Cand<'a> {
             local: String,
+            exported_name: Option<String>,
             sym: SymbolId,
+            outer_sym: Option<SymbolId>,
+            iife_call: Option<NodeId>,
             func: &'a Function<'a>,
             null_proto_assign: Option<NodeId>,
             proto_obj_assign: bool,
@@ -634,8 +637,40 @@ impl<'a> Infer<'a> {
             statics: Vec<(String, NodeId)>,
             new_called: bool,
         }
+        // Map local binding names to their `export { local as exported }` alias
+        // so minified bundlers (e.g. `export { R as Colord }`) match `.d.ts` names.
+        let mut export_aliases: HashMap<String, String> = HashMap::default();
+        for stmt in body {
+            if let Statement::ExportNamedDeclaration(e) = stmt {
+                for sp in &e.specifiers {
+                    let loc = sp.local.name().to_string();
+                    let exp = sp.exported.name().to_string();
+                    if loc != exp {
+                        export_aliases.entry(loc).or_insert(exp);
+                    }
+                }
+            }
+        }
         let mut cands: Vec<Cand<'a>> = Vec::new();
         let mut by_sym: HashMap<SymbolId, usize> = HashMap::default();
+        let mut extra_assigns: Vec<&'a AssignmentExpression<'a>> = Vec::new();
+        let collect_expr_assigns = |expr: &'a Expression<'a>, out: &mut Vec<&'a AssignmentExpression<'a>>| {
+            match expr.without_parentheses() {
+                Expression::AssignmentExpression(a) if a.operator == AssignmentOperator::Assign => {
+                    out.push(a);
+                }
+                Expression::SequenceExpression(seq) => {
+                    for sub in &seq.expressions {
+                        if let Expression::AssignmentExpression(a) = sub.without_parentheses()
+                            && a.operator == AssignmentOperator::Assign
+                        {
+                            out.push(a);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
         for f in crate::loader::top_level(body).iter().filter_map(|t| t.as_fn()) {
             if f.r#async || f.generator || f.body.is_none() {
                 continue;
@@ -648,9 +683,13 @@ impl<'a> Infer<'a> {
             let Some(sym) = self.binding_sym(id) else { continue };
             let idx = cands.len();
             by_sym.insert(sym, idx);
+            let exported_name = export_aliases.get(&local).cloned();
             cands.push(Cand {
                 local,
+                exported_name,
                 sym,
+                outer_sym: None,
+                iife_call: None,
                 func: f,
                 null_proto_assign: None,
                 proto_obj_assign: false,
@@ -660,6 +699,109 @@ impl<'a> Infer<'a> {
                 statics: Vec::new(),
                 new_called: false,
             });
+        }
+        // Also recognize Rollup/Terser/Babel ES5 class IIFEs:
+        // `var Outer = (function() { function Inner(...) { ... } Inner.prototype.m = ...; return Inner; })()`
+        // including minified `return (Inner.prototype.m = ..., Inner);` sequence returns.
+        for stmt in crate::loader::top_level(body) {
+            let Some(Statement::VariableDeclaration(vd)) = stmt.as_stmt() else { continue };
+            for decl in &vd.declarations {
+                let BindingPattern::BindingIdentifier(outer_id) = &decl.id else { continue };
+                let Some(init) = &decl.init else { continue };
+                let Expression::CallExpression(call) = init.without_parentheses() else { continue };
+                if !call.arguments.is_empty() {
+                    continue;
+                }
+                let stmts: &'a [Statement<'a>] = match call.callee.without_parentheses() {
+                    Expression::FunctionExpression(fe)
+                        if fe.params.items.is_empty() && !fe.r#async && !fe.generator =>
+                    {
+                        let Some(b) = &fe.body else { continue };
+                        &b.statements
+                    }
+                    Expression::ArrowFunctionExpression(ae)
+                        if ae.params.items.is_empty() && !ae.r#async =>
+                    {
+                        let ArrowFunctionBody::FunctionBody(b) = &ae.body else { continue };
+                        &b.statements
+                    }
+                    _ => continue,
+                };
+                let Some((Statement::ReturnStatement(ret), rest)) = stmts.split_last() else { continue };
+                let Some(ret_arg) = &ret.argument else { continue };
+                let (returned_id, ret_prefix): (&IdentifierReference<'a>, &[Expression<'a>]) =
+                    match ret_arg.without_parentheses() {
+                        Expression::Identifier(id) => (id, &[]),
+                        Expression::SequenceExpression(seq) => {
+                            let Some((last, prefix)) = seq.expressions.split_last() else { continue };
+                            let Expression::Identifier(id) = last.without_parentheses() else { continue };
+                            (id, prefix)
+                        }
+                        _ => continue,
+                    };
+                let Some(inner_sym) = self.sym_of(returned_id) else { continue };
+                let mut ctor_fn: Option<&'a Function<'a>> = None;
+                let mut iife_assigns: Vec<&'a AssignmentExpression<'a>> = Vec::new();
+                let mut valid = true;
+                for st in rest {
+                    match st {
+                        Statement::FunctionDeclaration(f)
+                            if f.id.as_ref().and_then(|id| self.binding_sym(id)) == Some(inner_sym)
+                                && !f.r#async
+                                && !f.generator
+                                && f.body.is_some() =>
+                        {
+                            ctor_fn = Some(f);
+                        }
+                        Statement::ExpressionStatement(es) => {
+                            let before = iife_assigns.len();
+                            collect_expr_assigns(&es.expression, &mut iife_assigns);
+                            if iife_assigns.len() == before {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                for sub in ret_prefix {
+                    let before = iife_assigns.len();
+                    collect_expr_assigns(sub, &mut iife_assigns);
+                    if iife_assigns.len() == before {
+                        valid = false;
+                        break;
+                    }
+                }
+                let Some(ctor_fn) = ctor_fn.filter(|_| valid) else { continue };
+                let local = outer_id.name.as_str().to_string();
+                if self.a.class_scope[file].contains_key(&local) {
+                    continue;
+                }
+                let Some(outer_sym) = self.binding_sym(outer_id) else { continue };
+                let idx = cands.len();
+                by_sym.insert(inner_sym, idx);
+                by_sym.insert(outer_sym, idx);
+                extra_assigns.extend(iife_assigns);
+                let exported_name = export_aliases.get(&local).cloned();
+                cands.push(Cand {
+                    local,
+                    exported_name,
+                    sym: inner_sym,
+                    outer_sym: Some(outer_sym),
+                    iife_call: Some(call.node_id()),
+                    func: ctor_fn,
+                    null_proto_assign: None,
+                    proto_obj_assign: false,
+                    methods: Vec::new(),
+                    aliases: Vec::new(),
+                    self_aliases: Vec::new(),
+                    statics: Vec::new(),
+                    new_called: false,
+                });
+            }
         }
         if cands.is_empty() {
             return;
@@ -676,13 +818,10 @@ impl<'a> Infer<'a> {
         }
         // Scan top-level statements (including guarded `if (...) { ... }`) for
         // `F.prototype = ...`, `F.prototype.m = ...`, and `F.prop = ...`.
-        let mut assigns: Vec<&'a AssignmentExpression<'a>> = Vec::new();
+        let mut assigns: Vec<&'a AssignmentExpression<'a>> = extra_assigns;
         walk_top_stmts(body, &mut |stmt| {
-            if let Statement::ExpressionStatement(es) = stmt
-                && let Expression::AssignmentExpression(a) = es.expression.without_parentheses()
-                && a.operator == AssignmentOperator::Assign
-            {
-                assigns.push(a);
+            if let Statement::ExpressionStatement(es) = stmt {
+                collect_expr_assigns(&es.expression, &mut assigns);
             }
         });
         for a in assigns {
@@ -758,9 +897,12 @@ impl<'a> Infer<'a> {
                 .body
                 .as_ref()
                 .is_some_and(|b| !discover_js_fields_in_bodies([(&**b, true)]).is_empty());
-            let declared_pair = self.class_typed_by(&c.local).and_then(|(d, dc)| {
-                dc.id.as_ref().map(|id| (d, id.name.as_str().to_string()))
-            });
+            let declared_pair = self
+                .class_typed_by(&c.local)
+                .or_else(|| c.exported_name.as_deref().and_then(|n| self.class_typed_by(n)))
+                .and_then(|(d, dc)| {
+                    dc.id.as_ref().map(|id| (d, id.name.as_str().to_string()))
+                });
             let is_es5 = !c.methods.is_empty()
                 || !c.aliases.is_empty()
                 || (c.new_called && has_this_fields)
@@ -771,6 +913,7 @@ impl<'a> Infer<'a> {
             let preferred = declared_pair
                 .as_ref()
                 .map(|(_, dn)| dn.as_str())
+                .or(c.exported_name.as_deref())
                 .unwrap_or(c.local.as_str());
             if crate::api::has_surface(&format!("{preferred}.prototype")) {
                 self.taken.insert(preferred.to_string());
@@ -778,12 +921,24 @@ impl<'a> Infer<'a> {
             let name = self.unique(preferred);
             self.a.class_scope[file].insert(c.local.clone(), name.clone());
             if let Some((d, dn)) = declared_pair {
-                self.a.class_scope[d as usize].insert(dn, name.clone());
+                let di = d as usize;
+                self.a.class_scope[di].insert(dn.clone(), name.clone());
+                self.generic_classes[di].remove(&dn);
+                self.a.generic_class_decls[di].remove(&dn);
+                self.generic_shapes[di].remove(&dn);
+                self.shape_by_name[di].remove(&dn);
             }
             self.a.class_order.push(name.clone());
             self.forget_members(&name);
             self.a.classes.insert(name.clone(), blank_class(name.clone()));
             self.a.es5_ctor_syms.insert(c.sym, name.clone());
+            if let Some(outer_sym) = c.outer_sym {
+                self.a.ctor_values.insert(outer_sym, name.clone());
+                self.a.es5_ctor_syms.insert(outer_sym, name.clone());
+            }
+            if let Some(call_node) = c.iife_call {
+                self.a.class_inits.insert(call_node, name.clone());
+            }
             for &(_, _, assign_node) in &c.methods {
                 self.a.es5_skipped_writes.insert(assign_node);
             }
@@ -831,7 +986,9 @@ impl<'a> Infer<'a> {
             let AstKind::Function(ctor_fn) = unit.semantic.nodes().kind(ctor_local) else { continue };
             let Some(ctor_body) = &ctor_fn.body else { continue };
 
-            let declared = self.class_typed_by(&es5.local);
+            let declared = self
+                .class_typed_by(&es5.local)
+                .or_else(|| self.class_typed_by(&cname));
             let mut fields: Vec<Field> = Vec::new();
             let mut statics: Vec<Field> = Vec::new();
             let mut methods: HashMap<String, FnSig> = HashMap::default();
@@ -1001,12 +1158,577 @@ impl<'a> Infer<'a> {
             }
         }
     }
+
+    /// Statically lower prototype mixin applications onto their target classes.
+    ///
+    /// Recognises:
+    /// - `Object.assign(Target.prototype, src1, ...)`
+    /// - `Object.defineProperties(Target.prototype, Object.getOwnPropertyDescriptors(src))`
+    /// - `helper(Target, src1, ...)` where `helper` is a top-level function or
+    ///   method on a module-level object whose body copies properties onto
+    ///   `param0.prototype` via `Object.assign` or `Object.defineProperties`.
+    ///
+    /// Runs after all classes and exports are defined and before
+    /// `resolve_hierarchy`, so subclasses inherit mixed-in methods, accessors,
+    /// and fields automatically and every mixin method is typed and compiled
+    /// with `this: Target`.
+    pub(super) fn apply_prototype_mixins(&mut self) {
+        // 1. Discover functions and object-literal methods that copy properties
+        //    onto `param0.prototype`.
+        let mut fn_helpers: HashMap<SymbolId, Vec<NodeId>> = HashMap::default();
+        let mut method_helpers: HashMap<(SymbolId, String), Vec<NodeId>> = HashMap::default();
+        for &f in &self.code {
+            self.file = f;
+            let body = &self.graph.unit(f).program.body;
+            for top in crate::loader::top_level(body) {
+                if let Some(func) = top.as_fn()
+                    && let Some(id) = &func.id
+                    && let Some(sym) = self.binding_sym(id)
+                {
+                    let copy_calls = proto_mixin_copy_calls(func);
+                    if !copy_calls.is_empty() {
+                        fn_helpers.insert(sym, copy_calls);
+                    }
+                    continue;
+                }
+                let Some(Statement::VariableDeclaration(vd)) = top.as_stmt() else { continue };
+                for decl in &vd.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &decl.id else { continue };
+                    let Some(sym) = self.binding_sym(id) else { continue };
+                    let Some(init) = &decl.init else { continue };
+                    match init.without_parentheses() {
+                        Expression::FunctionExpression(fe) => {
+                            let copy_calls = proto_mixin_copy_calls(fe);
+                            if !copy_calls.is_empty() {
+                                fn_helpers.insert(sym, copy_calls);
+                            }
+                        }
+                        Expression::ObjectExpression(obj) => {
+                            for prop in &obj.properties {
+                                let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
+                                let Some(mname) = crate::infer::prop_name(&p.key) else { continue };
+                                if let Expression::FunctionExpression(fe) = p.value.without_parentheses() {
+                                    let copy_calls = proto_mixin_copy_calls(fe);
+                                    if !copy_calls.is_empty() {
+                                        method_helpers.insert((sym, mname), copy_calls);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 2. Collect top-level mixin call sites across all evaluated modules.
+        struct MixinSite<'a> {
+            call_node: NodeId,
+            helper_copy_calls: Vec<NodeId>,
+            target_class: String,
+            sources: Vec<(FileId, Option<String>, &'a ObjectExpression<'a>)>,
+        }
+        let mut sites: Vec<MixinSite<'a>> = Vec::new();
+        for &f in &self.code {
+            self.file = f;
+            let body = &self.graph.unit(f).program.body;
+            let mut calls: Vec<&'a CallExpression<'a>> = Vec::new();
+            walk_top_stmts(body, &mut |stmt| {
+                if let Statement::ExpressionStatement(es) = stmt
+                    && let Expression::CallExpression(c) = es.expression.without_parentheses()
+                {
+                    calls.push(c);
+                }
+            });
+            for c in calls {
+                let Some((target_expr, src_args, helper_copy_calls)): Option<(
+                    &'a Expression<'a>,
+                    Vec<&'a Expression<'a>>,
+                    Vec<NodeId>,
+                )> = (|| {
+                    // Pattern A: `Object.assign(Target.prototype, src1, ...)`
+                    if is_object_assign(c) && c.arguments.len() >= 2 {
+                        let first = c.arguments[0].as_expression()?;
+                        let target = prototype_owner(first)?;
+                        let mut srcs = Vec::new();
+                        for arg in &c.arguments[1..] {
+                            srcs.push(arg.as_expression()?);
+                        }
+                        return Some((target, srcs, Vec::new()));
+                    }
+                    // Pattern B: `Object.defineProperties(Target.prototype, Object.getOwnPropertyDescriptors(src))`
+                    if is_object_define_properties(c) && c.arguments.len() == 2 {
+                        let target = prototype_owner(c.arguments[0].as_expression()?)?;
+                        let src = own_property_descriptors_arg(c.arguments[1].as_expression()?)?;
+                        return Some((target, vec![src], Vec::new()));
+                    }
+                    // Pattern C: `helper(Target, src1, ...)` or `obj.mixin(Target, src1, ...)`
+                    if c.arguments.len() >= 2 {
+                        let helper_nodes: Option<Vec<NodeId>> = match c.callee.without_parentheses() {
+                            Expression::Identifier(id) => self
+                                .sym_of(id)
+                                .map(|s| self.a.aliased(s))
+                                .and_then(|s| fn_helpers.get(&s).cloned()),
+                            Expression::StaticMemberExpression(sm) => {
+                                if let Expression::Identifier(obj_id) = sm.object.without_parentheses() {
+                                    self.sym_of(obj_id)
+                                        .map(|s| self.a.aliased(s))
+                                        .and_then(|s| method_helpers.get(&(s, sm.property.name.to_string())).cloned())
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(copy_nodes) = helper_nodes {
+                            let target = c.arguments[0].as_expression()?;
+                            let mut srcs = Vec::new();
+                            for arg in &c.arguments[1..] {
+                                srcs.push(arg.as_expression()?);
+                            }
+                            return Some((target, srcs, copy_nodes));
+                        }
+                    }
+                    None
+                })() else {
+                    continue;
+                };
+
+                let Some(target_class) = self.class_value(target_expr) else { continue };
+                if !self.a.classes.contains_key(&target_class) {
+                    continue;
+                }
+                let mut resolved_sources = Vec::new();
+                let mut all_ok = true;
+                for src in src_args {
+                    if let Some(found) = self.resolve_mixin_object(src) {
+                        resolved_sources.push(found);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok && !resolved_sources.is_empty() {
+                    sites.push(MixinSite {
+                        call_node: c.node_id(),
+                        helper_copy_calls,
+                        target_class,
+                        sources: resolved_sources,
+                    });
+                }
+            }
+        }
+
+        // 3. Install each mixin's methods, getters, setters, and fields onto `target_class`.
+        for site in sites {
+            self.a.mixin_calls.insert(site.call_node);
+            self.a.mixin_calls.extend(site.helper_copy_calls);
+            let cname = site.target_class;
+            for (src_file, var_name, obj) in site.sources {
+                self.a.mixin_objects.insert(obj.node_id());
+                let save_file = self.file;
+                self.file = src_file;
+
+                // Resolve `.d.ts` declared member types if the mixin const is typed there.
+                let declared_members: HashMap<String, Ty> = var_name
+                    .as_deref()
+                    .and_then(|vn| self.var_typed_by(vn, false))
+                    .and_then(|ty| ty.named_shape())
+                    .and_then(|sh| self.a.shapes.get(sh as usize))
+                    .map(|sh| sh.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect())
+                    .unwrap_or_default();
+
+                let mut added_names: Vec<String> = Vec::new();
+                let mut mixin_bodies: Vec<(&'a FunctionBody<'a>, bool)> = Vec::new();
+
+                for prop in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
+                    if p.computed {
+                        continue;
+                    }
+                    let Some(pname) = crate::infer::prop_name(&p.key) else { continue };
+                    match p.kind {
+                        PropertyKind::Get | PropertyKind::Set => {
+                            let Expression::FunctionExpression(fe) = p.value.without_parentheses() else {
+                                continue;
+                            };
+                            let Some(fbody) = &fe.body else { continue };
+                            let is_get = p.kind == PropertyKind::Get;
+                            let already = self.a.classes.get(&cname).is_some_and(|info| {
+                                if is_get {
+                                    info.getters.contains_key(&pname)
+                                } else {
+                                    info.setters.contains_key(&pname)
+                                }
+                            });
+                            if already {
+                                continue;
+                            }
+                            let decl_ty = declared_members.get(&pname).cloned();
+                            let ll_name = format!(
+                                "@ts.{cname}.{}{}",
+                                if is_get { "get$" } else { "set$" },
+                                crate::infer::symbolic(&pname)
+                            );
+                            let mut params = Vec::new();
+                            let mut missing = Vec::new();
+                            if !is_get {
+                                for (i, item) in fe.params.items.iter().enumerate() {
+                                    let pty = item
+                                        .type_annotation
+                                        .as_ref()
+                                        .map(|a| self.resolve(&a.type_annotation))
+                                        .or_else(|| (i == 0).then(|| decl_ty.clone()).flatten())
+                                        .unwrap_or_else(|| {
+                                            missing.push((i, item.span, false));
+                                            Ty::Error
+                                        });
+                                    params.push(pty);
+                                }
+                            }
+                            if !missing.is_empty() {
+                                self.defer_method_params(ll_name.clone(), missing);
+                            }
+                            let ret = if is_get {
+                                fe.return_type
+                                    .as_ref()
+                                    .map(|a| self.resolve(&a.type_annotation))
+                                    .or(decl_ty)
+                                    .unwrap_or_else(|| {
+                                        self.pending_getters.push((
+                                            cname.clone(),
+                                            pname.clone(),
+                                            src_file,
+                                            fe.span,
+                                        ));
+                                        Ty::Error
+                                    })
+                            } else {
+                                Ty::Void
+                            };
+                            let n = params.len();
+                            let sig = FnSig {
+                                function_kind: crate::ty::FunctionKind::NonConstructor,
+                                reads_arguments: false,
+                                min_args: n,
+                                rest: false,
+                                is_async: false,
+                                is_generator: false,
+                                yields: Ty::Void,
+                                sent: Ty::Unknown,
+                                ll_name,
+                                params,
+                                ret,
+                                param_repr: vec![Repr::F64; n],
+                                ret_repr: Repr::F64,
+                                receiver: None,
+                                properties: None,
+                                predicate: None,
+                            };
+                            if let Some(info) = self.a.classes.get_mut(&cname) {
+                                // An accessor installed by a mixin supersedes any placeholder field
+                                // of the same name pulled from a companion `.d.ts` interface.
+                                info.fields.retain(|f| f.name != pname);
+                                if is_get {
+                                    info.getters.insert(pname.clone(), sig);
+                                } else {
+                                    info.setters.insert(pname.clone(), sig);
+                                }
+                            }
+                            self.a.class_mixins.entry(cname.clone()).or_default().push(MixinMember {
+                                file: src_file,
+                                name: pname.clone(),
+                                kind: if is_get { MixinMemberKind::Get } else { MixinMemberKind::Set },
+                                node: fe.node_id(),
+                            });
+                            added_names.push(pname);
+                            mixin_bodies.push((fbody, false));
+                        }
+                        PropertyKind::Init => {
+                            if let Expression::FunctionExpression(fe) = p.value.without_parentheses()
+                                && let Some(fbody) = &fe.body
+                            {
+                                if self.a.classes.get(&cname).is_some_and(|info| info.methods.contains_key(&pname)) {
+                                    continue;
+                                }
+                                let decl_fn = declared_members.get(&pname).and_then(|t| match t.inner() {
+                                    Ty::Fn(f) => Some(std::sync::Arc::clone(f)),
+                                    _ => None,
+                                });
+                                let mut params = Vec::new();
+                                let mut missing = Vec::new();
+                                for (i, item) in fe.params.items.iter().enumerate() {
+                                    let pty = if let Some(ann) = &item.type_annotation {
+                                        self.resolve(&ann.type_annotation)
+                                    } else if let Some(df) = &decl_fn
+                                        && let Some(t) = df.params.get(i)
+                                    {
+                                        t.clone()
+                                    } else if let Some(init) = &item.initializer {
+                                        self.literal_default_ty(init).unwrap_or_else(|| {
+                                            missing.push((i, item.span, false));
+                                            Ty::Error
+                                        })
+                                    } else {
+                                        missing.push((i, item.span, false));
+                                        Ty::Error
+                                    };
+                                    params.push(pty);
+                                }
+                                let mut rest = fe.params.rest.is_some();
+                                if let Some(rp) = &fe.params.rest {
+                                    let i = params.len();
+                                    let rty = if let Some(ann) = &rp.type_annotation {
+                                        self.resolve(&ann.type_annotation)
+                                    } else if let Some(df) = &decl_fn
+                                        && df.rest
+                                        && let Some(last) = df.params.last()
+                                    {
+                                        last.clone()
+                                    } else {
+                                        missing.push((i, rp.span, true));
+                                        Ty::Error
+                                    };
+                                    params.push(rty);
+                                }
+                                let reads_arguments = GenericSyntax::Fn(fe).reads_arguments();
+                                rest = super::argument_tail(&mut params, rest, reads_arguments);
+                                let ll_name = format!("@ts.{cname}.{}", crate::infer::symbolic(&pname));
+                                if !missing.is_empty() {
+                                    self.defer_method_params(ll_name.clone(), missing);
+                                }
+                                let param_repr = vec![Repr::F64; params.len()];
+                                let ret = fe
+                                    .return_type
+                                    .as_ref()
+                                    .map(|a| self.resolve(&a.type_annotation))
+                                    .or_else(|| decl_fn.as_ref().map(|df| df.ret.clone()))
+                                    .unwrap_or(Ty::Void);
+                                let min_args = if let Some(df) = &decl_fn {
+                                    df.min_args.min(fe.params.items.len())
+                                } else {
+                                    fe.params
+                                        .items
+                                        .iter()
+                                        .take_while(|it| !it.optional && it.initializer.is_none())
+                                        .count()
+                                };
+                                let sig = FnSig {
+                                    params,
+                                    min_args,
+                                    rest,
+                                    ret,
+                                    yields: Ty::Void,
+                                    sent: Ty::Unknown,
+                                    param_repr,
+                                    ret_repr: Repr::F64,
+                                    is_async: fe.r#async,
+                                    is_generator: fe.generator,
+                                    receiver: None,
+                                    reads_arguments,
+                                    ll_name,
+                                    function_kind: crate::ty::FunctionKind::NonConstructor,
+                                    predicate: None,
+                                    properties: None,
+                                };
+                                if let Some(info) = self.a.classes.get_mut(&cname) {
+                                    info.fields.retain(|f| f.name != pname);
+                                    info.methods.insert(pname.clone(), sig);
+                                }
+                                self.a.class_mixins.entry(cname.clone()).or_default().push(MixinMember {
+                                    file: src_file,
+                                    name: pname.clone(),
+                                    kind: MixinMemberKind::Method,
+                                    node: fe.node_id(),
+                                });
+                                added_names.push(pname);
+                                mixin_bodies.push((fbody, false));
+                            } else {
+                                // Data property default on the mixin (e.g. `allowChildren: true`, `_maskEffect: null`).
+                                let has_any = self.a.classes.get(&cname).is_some_and(|info| {
+                                    info.fields.iter().any(|f| f.name == pname)
+                                        || info.getters.contains_key(&pname)
+                                        || info.setters.contains_key(&pname)
+                                        || info.methods.contains_key(&pname)
+                                });
+                                if !has_any {
+                                    let ty = declared_members
+                                        .get(&pname)
+                                        .cloned()
+                                        .or_else(|| self.literal_default_ty(&p.value))
+                                        .unwrap_or(Ty::Error);
+                                    if let Some(info) = self.a.classes.get_mut(&cname) {
+                                        info.fields.push(Field {
+                                            optional: false,
+                                            name: pname.clone(),
+                                            ty,
+                                            repr: Repr::Int,
+                                        });
+                                    }
+                                    added_names.push(pname.clone());
+                                }
+                                // Only attach a mixin field initializer if the field lives on `cname`
+                                // (and isn't a getter/setter/method).
+                                if self.a.classes.get(&cname).is_some_and(|info| {
+                                    info.fields.iter().any(|f| f.name == pname)
+                                        && !info.getters.contains_key(&pname)
+                                        && !info.setters.contains_key(&pname)
+                                        && !info.methods.contains_key(&pname)
+                                }) {
+                                    self.a.class_mixins.entry(cname.clone()).or_default().push(MixinMember {
+                                        file: src_file,
+                                        name: pname,
+                                        kind: MixinMemberKind::Field,
+                                        node: p.node_id(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Discover any `this.<field> = ...` assignments inside mixin methods/accessors
+                // (e.g. `this._maskOptions = ...`) so those slots exist on `TargetClass`.
+                if !mixin_bodies.is_empty() {
+                    for (fname, _) in discover_js_fields_in_bodies(mixin_bodies) {
+                        let has = self.a.classes.get(&cname).is_some_and(|info| {
+                            info.fields.iter().any(|f| f.name == fname)
+                                || info.getters.contains_key(&fname)
+                                || info.setters.contains_key(&fname)
+                                || info.methods.contains_key(&fname)
+                        });
+                        if !has {
+                            if let Some(info) = self.a.classes.get_mut(&cname) {
+                                info.fields.push(Field {
+                                    optional: true,
+                                    name: fname.clone(),
+                                    ty: Ty::Error,
+                                    repr: Repr::Int,
+                                });
+                            }
+                            added_names.push(fname);
+                        }
+                    }
+                }
+                if !added_names.is_empty() {
+                    self.a
+                        .class_own_members
+                        .entry(cname.clone())
+                        .or_default()
+                        .extend(added_names);
+                }
+                self.file = save_file;
+            }
+        }
+    }
+
+    /// Resolve a mixin source expression to `(file, optional_var_name, ObjectExpression)`.
+    fn resolve_mixin_object(
+        &self,
+        expr: &'a Expression<'a>,
+    ) -> Option<(FileId, Option<String>, &'a ObjectExpression<'a>)> {
+        match expr.without_parentheses() {
+            Expression::ObjectExpression(o) => Some((self.file, None, o)),
+            Expression::TSAsExpression(a) => self.resolve_mixin_object(&a.expression),
+            Expression::TSSatisfiesExpression(a) => self.resolve_mixin_object(&a.expression),
+            Expression::Identifier(id) => {
+                let sym = self.a.aliased(self.sym_of(id)?);
+                let (file, _decl_node, _bind_node, init_node) = self.module_const(sym)?;
+                let unit = self.graph.unit(file);
+                let local = unit.local_node_id(init_node)?;
+                let AstKind::ObjectExpression(o) = unit.semantic.nodes().kind(local) else {
+                    return None;
+                };
+                // Recover the variable's declared name in `file` so `.d.ts` lookup matches it.
+                let var_name = unit
+                    .local_node_id(_bind_node)
+                    .and_then(|l| match unit.semantic.nodes().kind(l) {
+                        AstKind::BindingIdentifier(b) => Some(b.name.to_string()),
+                        _ => None,
+                    });
+                Some((file, var_name, o))
+            }
+            _ => None,
+        }
+    }
+
+    /// Simple literal type for an unannotated JS default value or mixin field.
+    fn literal_default_ty(&self, expr: &Expression<'_>) -> Option<Ty> {
+        match expr.without_parentheses() {
+            Expression::NumericLiteral(_) => Some(Ty::Num),
+            Expression::BooleanLiteral(_) => Some(Ty::Bool),
+            Expression::StringLiteral(_) => Some(Ty::Str),
+            Expression::UnaryExpression(u)
+                if matches!(u.operator, UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus)
+                    && matches!(u.argument.without_parentheses(), Expression::NumericLiteral(_)) =>
+            {
+                Some(Ty::Num)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// `Object.assign(...)` with the global `Object`.
 fn is_object_assign(c: &CallExpression<'_>) -> bool {
     let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { return false };
     matches!(&m.object, Expression::Identifier(o) if o.name == "Object") && m.property.name == "assign"
+}
+
+/// `Object.defineProperties(...)` with the global `Object`.
+fn is_object_define_properties(c: &CallExpression<'_>) -> bool {
+    let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { return false };
+    matches!(&m.object, Expression::Identifier(o) if o.name == "Object")
+        && m.property.name == "defineProperties"
+}
+
+/// Extract `X` from `X.prototype`.
+fn prototype_owner<'a>(expr: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
+    let Expression::StaticMemberExpression(m) = expr.without_parentheses() else { return None };
+    (m.property.name == "prototype").then_some(&m.object)
+}
+
+/// Extract `src` from `Object.getOwnPropertyDescriptors(src)`.
+fn own_property_descriptors_arg<'a>(expr: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
+    let Expression::CallExpression(c) = expr.without_parentheses() else { return None };
+    let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { return None };
+    if matches!(&m.object, Expression::Identifier(o) if o.name == "Object")
+        && m.property.name == "getOwnPropertyDescriptors"
+        && c.arguments.len() == 1
+    {
+        c.arguments[0].as_expression()
+    } else {
+        None
+    }
+}
+
+/// Collect `Object.assign(Target.prototype, ...)` / `Object.defineProperties(Target.prototype, ...)`
+/// call node ids inside `func(Target, ...)`. Non-empty iff `func` is a prototype mixin helper.
+fn proto_mixin_copy_calls(func: &Function<'_>) -> Vec<NodeId> {
+    use oxc_ast_visit::Visit;
+    let Some(first) = func.params.items.first() else { return Vec::new() };
+    let BindingPattern::BindingIdentifier(target_param) = &first.pattern else { return Vec::new() };
+    let Some(body) = &func.body else { return Vec::new() };
+    struct Checker<'b> {
+        target: &'b str,
+        calls: Vec<NodeId>,
+    }
+    impl<'a, 'b> Visit<'a> for Checker<'b> {
+        fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+            if (is_object_assign(c) || is_object_define_properties(c))
+                && let Some(first) = c.arguments.first().and_then(|a| a.as_expression())
+                && let Some(Expression::Identifier(id)) = prototype_owner(first).map(|e| e.without_parentheses())
+                && id.name.as_str() == self.target
+            {
+                self.calls.push(c.node_id());
+                return;
+            }
+            oxc_ast_visit::walk::walk_call_expression(self, c);
+        }
+    }
+    let mut checker = Checker { target: target_param.name.as_str(), calls: Vec::new() };
+    checker.visit_function_body(body);
+    checker.calls
 }
 
 /// What the first pass found for the second to lay out.

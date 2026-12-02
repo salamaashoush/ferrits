@@ -456,6 +456,9 @@ impl<'a> Builder<'a> {
             }
             Expression::ConditionalExpression(c) => self.conditional(c),
             Expression::UpdateExpression(u) => self.update(u),
+            Expression::CallExpression(c) if self.a.mixin_calls.contains(&c.node_id()) => {
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            }
             Expression::CallExpression(c) => self.call(c),
             Expression::StaticMemberExpression(m) => self.static_member(m),
             Expression::ComputedMemberExpression(m) => self.computed_member(m),

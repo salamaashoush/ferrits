@@ -52,8 +52,11 @@ fn member_key(a: &Analysis, class: &str, name: &str, body: &MemberBody<'_>) -> S
             });
             sig.map_or_else(|| format!("{class}\0{name}"), |sig| sig.ll_name.clone())
         }
-        MemberBody::Es5Method(_) => {
-            let sig = a.classes.get(class).and_then(|info| info.methods.get(name));
+        MemberBody::Es5Method(_, is_get) => {
+            let info = a.classes.get(class);
+            let sig = info.and_then(|info| {
+                if *is_get { info.getters.get(name) } else { info.methods.get(name) }
+            });
             sig.map_or_else(|| format!("{class}\0{name}"), |sig| sig.ll_name.clone())
         }
         MemberBody::Static(_, fkey) => format!("static\0{fkey}"),
@@ -66,8 +69,8 @@ fn member_key(a: &Analysis, class: &str, name: &str, body: &MemberBody<'_>) -> S
 
 enum MemberBody<'a> {
     Method(&'a MethodDefinition<'a>),
-    /// An ES5 prototype method (`F.prototype.m = function(...) { ... }`).
-    Es5Method(&'a Function<'a>),
+    /// An ES5 prototype method or mixed-in method/getter (`(func, is_get)`).
+    Es5Method(&'a Function<'a>, bool),
     Field(&'a Expression<'a>),
     /// An unannotated JS class field inferred from `this.<name> = <rhs>`
     /// assignments inside the class's constructor and methods.
@@ -414,6 +417,60 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+        // Also scan any statically mixed-in members (data field initializers
+        // and `this.<field> = ...` writes inside mixin methods/accessors).
+        if let Some(mixins) = self.a.class_mixins.get(class_key).cloned() {
+            let save_file = self.file;
+            for m in mixins {
+                self.file = m.file;
+                let unit = self.graph.unit(m.file);
+                let Some(local) = unit.local_node_id(m.node) else { continue };
+                match m.kind {
+                    crate::infer::MixinMemberKind::Field if m.name == field_name => {
+                        if let oxc_ast::AstKind::ObjectProperty(prop) = unit.semantic.nodes().kind(local) {
+                            let t = self.tc_expr(&prop.value, None);
+                            if !matches!(t, Ty::Error | Ty::Void | Ty::Never) {
+                                in_ctor = true;
+                                collected.push(t.widen_lits());
+                            }
+                        }
+                    }
+                    crate::infer::MixinMemberKind::Method
+                    | crate::infer::MixinMemberKind::Get
+                    | crate::infer::MixinMemberKind::Set => {
+                        let oxc_ast::AstKind::Function(f) = unit.semantic.nodes().kind(local) else {
+                            continue;
+                        };
+                        let Some(body) = &f.body else { continue };
+                        let rhs_ids = crate::infer::decl::collect_js_field_rhs_ids(body, field_name);
+                        if rhs_ids.is_empty() {
+                            continue;
+                        }
+                        let params = match m.kind {
+                            crate::infer::MixinMemberKind::Method => info.methods.get(&m.name),
+                            crate::infer::MixinMemberKind::Get => info.getters.get(&m.name),
+                            crate::infer::MixinMemberKind::Set => info.setters.get(&m.name),
+                            _ => None,
+                        }
+                        .map(|s| s.params.clone())
+                        .unwrap_or_default();
+                        self.bind_params(&f.params, &params);
+                        let prev_async = std::mem::replace(&mut self.in_async, f.r#async);
+                        self.tc_seq(&body.statements);
+                        self.in_async = prev_async;
+                        for id in rhs_ids {
+                            if let Some(t) = self.a.ty.get(&id).cloned()
+                                && !matches!(t, Ty::Error | Ty::Void | Ty::Never)
+                            {
+                                collected.push(t.widen_lits());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.file = save_file;
+        }
         self.inferring_js_field = prev_field;
         self.member_read_pending = prev_pending;
         self.runs_elsewhere = prev_elsewhere;
@@ -483,6 +540,60 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+        // Also scan any statically mixed-in members (data field initializers
+        // and `this.<field> = ...` writes inside mixin methods/accessors).
+        if let Some(mixins) = self.a.class_mixins.get(class_key).cloned() {
+            let save_file = self.file;
+            for m in mixins {
+                self.file = m.file;
+                let unit = self.graph.unit(m.file);
+                let Some(local) = unit.local_node_id(m.node) else { continue };
+                match m.kind {
+                    crate::infer::MixinMemberKind::Field if m.name == field_name => {
+                        if let oxc_ast::AstKind::ObjectProperty(prop) = unit.semantic.nodes().kind(local) {
+                            let t = self.tc_expr(&prop.value, None);
+                            if !matches!(t, Ty::Error | Ty::Void | Ty::Never) {
+                                in_ctor = true;
+                                collected.push(t.widen_lits());
+                            }
+                        }
+                    }
+                    crate::infer::MixinMemberKind::Method
+                    | crate::infer::MixinMemberKind::Get
+                    | crate::infer::MixinMemberKind::Set => {
+                        let oxc_ast::AstKind::Function(f) = unit.semantic.nodes().kind(local) else {
+                            continue;
+                        };
+                        let Some(body) = &f.body else { continue };
+                        let rhs_ids = crate::infer::decl::collect_js_field_rhs_ids(body, field_name);
+                        if rhs_ids.is_empty() {
+                            continue;
+                        }
+                        let params = match m.kind {
+                            crate::infer::MixinMemberKind::Method => info.methods.get(&m.name),
+                            crate::infer::MixinMemberKind::Get => info.getters.get(&m.name),
+                            crate::infer::MixinMemberKind::Set => info.setters.get(&m.name),
+                            _ => None,
+                        }
+                        .map(|s| s.params.clone())
+                        .unwrap_or_default();
+                        self.bind_params(&f.params, &params);
+                        let prev_async = std::mem::replace(&mut self.in_async, f.r#async);
+                        self.tc_seq(&body.statements);
+                        self.in_async = prev_async;
+                        for id in rhs_ids {
+                            if let Some(t) = self.a.ty.get(&id).cloned()
+                                && !matches!(t, Ty::Error | Ty::Void | Ty::Never)
+                            {
+                                collected.push(t.widen_lits());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.file = save_file;
+        }
         self.inferring_js_field = prev_field;
         self.member_read_pending = prev_pending;
         self.runs_elsewhere = prev_elsewhere;
@@ -520,6 +631,7 @@ impl<'a> Infer<'a> {
         let scope = self.scope;
         let params = std::mem::take(&mut self.type_params);
         let mut seen = HashSet::default();
+        let mut seen_mixins = HashSet::default();
         let mut pending = Vec::new();
         let mut aliases: HashMap<String, Vec<(String, String, bool)>> = HashMap::default();
         let mut field_aliases: HashMap<(String, String), Vec<(String, usize)>> = HashMap::default();
@@ -702,7 +814,7 @@ impl<'a> Infer<'a> {
                     if f.return_type.is_some() || f.generator {
                         continue;
                     }
-                    let body = MemberBody::Es5Method(f);
+                    let body = MemberBody::Es5Method(f, false);
                     if self.settled_members.get(&key).is_some_and(|set| {
                         !set.is_empty() && set.contains(&member_key(&self.a, &key, mname, &body))
                     }) {
@@ -768,6 +880,58 @@ impl<'a> Infer<'a> {
                     added = true;
                 }
             }
+            // Enqueue statically mixed-in methods and getters for return inference.
+            let mixin_keys: Vec<String> = self
+                .a
+                .class_mixins
+                .keys()
+                .filter(|key| !seen_mixins.contains(*key))
+                .filter(|key| only.is_none_or(|o| o == key.as_str()))
+                .filter(|key| !self.settled_members.get(*key).is_some_and(|set| set.contains(EVERY_MEMBER)))
+                .cloned()
+                .collect();
+            for key in mixin_keys {
+                seen_mixins.insert(key.clone());
+                let Some(info) = self.a.classes.get(&key).cloned() else { continue };
+                let mixins = self.a.class_mixins[&key].clone();
+                for m in mixins {
+                    let is_get = match m.kind {
+                        crate::infer::MixinMemberKind::Method => false,
+                        crate::infer::MixinMemberKind::Get => true,
+                        _ => continue,
+                    };
+                    let unit = self.graph.unit(m.file);
+                    let Some(local) = unit.local_node_id(m.node) else { continue };
+                    let oxc_ast::AstKind::Function(f) = unit.semantic.nodes().kind(local) else {
+                        continue;
+                    };
+                    if f.return_type.is_some() || f.generator {
+                        continue;
+                    }
+                    let table = if is_get { &info.getters } else { &info.methods };
+                    let Some(sig) = table.get(&m.name) else { continue };
+                    if !matches!(sig.ret, Ty::Void | Ty::Error) {
+                        continue;
+                    }
+                    let body = MemberBody::Es5Method(f, is_get);
+                    let mkey = member_key(&self.a, &key, &m.name, &body);
+                    if self.settled_members.get(&key).is_some_and(|set| !set.is_empty() && set.contains(&mkey)) {
+                        continue;
+                    }
+                    if pending.iter().any(|p| p.class == key && p.name == m.name) {
+                        continue;
+                    }
+                    self.pending_member_returns.insert(sig.ll_name.clone());
+                    pending.push(PendingMember {
+                        file: m.file,
+                        scope: 0,
+                        class: key.clone(),
+                        name: m.name.clone(),
+                        body,
+                    });
+                    added = true;
+                }
+            }
             // Each flattened view names its implementation, including newly
             // registered generic instances.
             for (class, info) in &self.a.classes {
@@ -807,8 +971,9 @@ impl<'a> Infer<'a> {
                         if !matches!(sig.ret, Ty::Void | Ty::Error) { return false; }
                         Some(sig.clone())
                     }
-                    MemberBody::Es5Method(_) => {
-                        let Some(sig) = info.methods.get(&member.name) else { retry.insert(member.class.clone()); return false };
+                    MemberBody::Es5Method(_, is_get) => {
+                        let table = if is_get { &info.getters } else { &info.methods };
+                        let Some(sig) = table.get(&member.name) else { retry.insert(member.class.clone()); return false };
                         if !matches!(sig.ret, Ty::Void | Ty::Error) { return false; }
                         Some(sig.clone())
                     }
@@ -853,7 +1018,7 @@ impl<'a> Infer<'a> {
                         self.in_async = prev_async;
                         found
                     }
-                    MemberBody::Es5Method(func) => {
+                    MemberBody::Es5Method(func, _) => {
                         let sig = signature.as_ref().expect("es5 method signature");
                         self.bind_params(&func.params, &sig.params);
                         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
@@ -884,7 +1049,7 @@ impl<'a> Infer<'a> {
                     // no value. A join that came back empty is tried again.
                     let no_value_return = match &member.body {
                         MemberBody::Method(method) | MemberBody::Static(method, _) => !returns_a_value(method),
-                        MemberBody::Es5Method(func) => !fn_returns_a_value(func),
+                        MemberBody::Es5Method(func, _) => !fn_returns_a_value(func),
                         _ => false,
                     };
                     if no_value_return {
@@ -1442,6 +1607,81 @@ impl<'a> Infer<'a> {
             self.this_sym.pop();
             self.binds_arguments.pop();
         }
+        self.tc_class_mixins(cname);
+    }
+
+    fn tc_class_mixins(&mut self, cname: &str) {
+        let Some(mixins) = self.a.class_mixins.get(cname).cloned() else { return };
+        let Some(info) = self.a.classes.get(cname).cloned() else { return };
+        let save_file = self.file;
+        for m in mixins {
+            self.file = m.file;
+            let unit = self.graph.unit(m.file);
+            let Some(local) = unit.local_node_id(m.node) else { continue };
+            match m.kind {
+                crate::infer::MixinMemberKind::Field => {
+                    let oxc_ast::AstKind::ObjectProperty(prop) = unit.semantic.nodes().kind(local) else { continue };
+                    let expr = &prop.value;
+                    let want = info.field(&m.name).map(|(_, f)| f.ty.clone());
+                    self.this_sym.push(Ty::Class(cname.to_string()));
+                    let got = self.in_body_elsewhere(expr, want.as_ref());
+                    self.this_sym.pop();
+                    if let Some(w) = want {
+                        self.check(expr.span(), &got, &w);
+                    }
+                }
+                crate::infer::MixinMemberKind::Method
+                | crate::infer::MixinMemberKind::Get
+                | crate::infer::MixinMemberKind::Set => {
+                    let oxc_ast::AstKind::Function(f) = unit.semantic.nodes().kind(local) else {
+                        continue;
+                    };
+                    let Some(body) = &f.body else { continue };
+                    let sig = match m.kind {
+                        crate::infer::MixinMemberKind::Method => info.methods.get(&m.name),
+                        crate::infer::MixinMemberKind::Get => info.getters.get(&m.name),
+                        crate::infer::MixinMemberKind::Set => info.setters.get(&m.name),
+                        _ => None,
+                    }
+                    .cloned();
+                    let Some(sig) = sig else { continue };
+                    if self.probing && self.unsettled.contains(&sig.ll_name) {
+                        continue;
+                    }
+                    self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
+                    self.this_sym.push(Ty::Class(cname.to_string()));
+                    self.cur_class = Some(cname.to_string());
+                    self.bind_params(&f.params, &sig.params);
+                    let fn_key = match m.kind {
+                        crate::infer::MixinMemberKind::Method => FnKey::Method(cname.to_string(), m.name.clone()),
+                        crate::infer::MixinMemberKind::Get => FnKey::Method(cname.to_string(), format!("$get.{}", m.name)),
+                        crate::infer::MixinMemberKind::Set => FnKey::Method(cname.to_string(), format!("$set.{}", m.name)),
+                        _ => unreachable!(),
+                    };
+                    let prev = self.cur_fn.replace(fn_key);
+                    let prev_yield = std::mem::replace(
+                        &mut self.yield_ty,
+                        sig.is_generator.then(|| sig.yields.clone()),
+                    );
+                    let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+                    self.tc_seq(&body.statements);
+                    let answered = {
+                        let ex = self.exhaustive_in(self.file);
+                        always_returns(&body.statements, &ex)
+                    };
+                    if !voidable_ret(&sig.ret) && !answered && !sig.is_generator {
+                        self.err(f.span, "not all code paths return a value");
+                    }
+                    self.yield_ty = prev_yield;
+                    self.in_async = prev_async;
+                    self.cur_fn = prev;
+                    self.cur_class = None;
+                    self.this_sym.pop();
+                    self.binds_arguments.pop();
+                }
+            }
+        }
+        self.file = save_file;
     }
 
     /// One class body, against the name its members were read into.
@@ -1547,6 +1787,7 @@ impl<'a> Infer<'a> {
             let ClassElement::MethodDefinition(m) = el else { continue };
             self.tc_class_member(m, &cname);
         }
+        self.tc_class_mixins(&cname);
     }
 
     /// An arrow a field holds that closes over nothing but the instance, and

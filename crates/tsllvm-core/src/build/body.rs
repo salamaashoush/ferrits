@@ -1052,6 +1052,7 @@ impl<'a> Builder<'a> {
             let built = self.build_es5_ctor(cname, ctor_fn, fbody);
             out.extend(self.kept(built));
         }
+        out.extend(self.build_mixin_members(cname));
 
         Ok(out)
     }
@@ -1290,8 +1291,46 @@ impl<'a> Builder<'a> {
                 let built = self.build_ctor(&cname, class, declared_ctor);
                 out.extend(self.kept(built));
             }
+            out.extend(self.build_mixin_members(&cname));
         }
         Ok(out)
+    }
+
+    /// Emit compiled MIR bodies for all prototype mixin methods, getters, and
+    /// setters installed onto `cname`.
+    fn build_mixin_members(&mut self, cname: &str) -> Vec<Body> {
+        let Some(mixins) = self.a.class_mixins.get(cname).cloned() else { return Vec::new() };
+        let Some(info) = self.a.classes.get(cname).cloned() else { return Vec::new() };
+        let mut out = Vec::new();
+        let save_file = self.file;
+        for m in mixins {
+            let sig = match m.kind {
+                crate::infer::MixinMemberKind::Method => info.methods.get(&m.name),
+                crate::infer::MixinMemberKind::Get => info.getters.get(&m.name),
+                crate::infer::MixinMemberKind::Set => info.setters.get(&m.name),
+                crate::infer::MixinMemberKind::Field => continue,
+            }
+            .cloned();
+            let Some(sig) = sig else { continue };
+            let expected = match m.kind {
+                crate::infer::MixinMemberKind::Method => format!("@ts.{cname}.{}", crate::infer::symbolic(&m.name)),
+                crate::infer::MixinMemberKind::Get => format!("@ts.{cname}.get${}", crate::infer::symbolic(&m.name)),
+                crate::infer::MixinMemberKind::Set => format!("@ts.{cname}.set${}", crate::infer::symbolic(&m.name)),
+                crate::infer::MixinMemberKind::Field => continue,
+            };
+            if sig.ll_name != expected {
+                continue;
+            }
+            self.file = m.file;
+            let unit = self.graph.unit(m.file);
+            let Some(local) = unit.local_node_id(m.node) else { continue };
+            let oxc_ast::AstKind::Function(f) = unit.semantic.nodes().kind(local) else { continue };
+            let Some(fbody) = &f.body else { continue };
+            let built = self.build_method(cname, &sig, &f.params, fbody, f.span);
+            out.extend(self.kept(built));
+        }
+        self.file = save_file;
+        out
     }
 
     fn build_ctor(
@@ -1480,6 +1519,37 @@ impl<'a> Builder<'a> {
                 },
                 rv,
             ));
+        }
+        // Initialize data fields installed by prototype mixins before running
+        // the constructor body (so constructor assignments take precedence).
+        if let Some(mixins) = self.a.class_mixins.get(cname).cloned() {
+            let save_file = self.file;
+            for m in mixins {
+                if m.kind != crate::infer::MixinMemberKind::Field {
+                    continue;
+                }
+                let Some(index) = info.fields.iter().position(|f| f.name == m.name) else {
+                    continue;
+                };
+                let f = &info.fields[index];
+                self.file = m.file;
+                let unit = self.graph.unit(m.file);
+                let Some(local) = unit.local_node_id(m.node) else { continue };
+                let oxc_ast::AstKind::ObjectProperty(prop) = unit.semantic.nodes().kind(local) else {
+                    continue;
+                };
+                let init_expr = &prop.value;
+                let rv = self.expr_as(init_expr, &f.ty.clone(), f.repr)?.0;
+                self.emit(StmtKind::Assign(
+                    Place::Field {
+                        base: this,
+                        index: index as u32,
+                        owner: FieldOwner::Class(cname.to_string()),
+                    },
+                    rv,
+                ));
+            }
+            self.file = save_file;
         }
         if let Some((_, fbody)) = declared {
             self.scoped(&fbody.statements)?;

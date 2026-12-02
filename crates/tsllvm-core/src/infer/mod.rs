@@ -2685,6 +2685,29 @@ pub struct Es5Class {
     pub statics: Vec<(String, NodeId)>,
 }
 
+/// Kind of member installed onto a class prototype from a static object-literal mixin.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MixinMemberKind {
+    Method,
+    Get,
+    Set,
+    Field,
+}
+
+/// One member installed onto a class prototype from a static mixin.
+///
+/// Discovered from `Object.assign(Class.prototype, obj)`,
+/// `Object.defineProperties(Class.prototype, Object.getOwnPropertyDescriptors(obj))`,
+/// or a helper function whose body performs that copy.
+#[derive(Clone)]
+pub struct MixinMember {
+    pub file: FileId,
+    pub name: String,
+    pub kind: MixinMemberKind,
+    /// For Method/Get/Set: the `Function` node id; for Field: the property value expression node id.
+    pub node: NodeId,
+}
+
 #[derive(Default)]
 pub struct Analysis {
     pub ty: HashMap<NodeId, Ty>,
@@ -2994,6 +3017,12 @@ pub struct Analysis {
     pub null_proto_ctors: HashSet<SymbolId>,
     /// ES5 prototype classes keyed by their `ClassInfo` name.
     pub es5_classes: HashMap<String, Es5Class>,
+    /// Members statically mixed onto a class prototype, keyed by `ClassInfo` name.
+    pub class_mixins: HashMap<String, Vec<MixinMember>>,
+    /// Top-level mixin application calls whose work is lowered statically onto the target class.
+    pub mixin_calls: HashSet<NodeId>,
+    /// Object literals whose members are compiled directly as members of their target class.
+    pub mixin_objects: HashSet<NodeId>,
     /// Constructor `SymbolId` -> `ClassInfo` name for ES5 prototype classes.
     pub es5_ctor_syms: HashMap<SymbolId, String>,
     /// Assignment `NodeId`s that belong to ES5 prototype class definitions
@@ -5031,6 +5060,9 @@ pub struct Infer<'a> {
     /// become the class's, laid out where the class's own are. Kept here
     /// rather than registered as a shape, because two things of one name are
     /// one thing and a layout compared by index has to be one.
+    /// Methods declared on a companion `interface C` beside `class C` whose
+    /// bodies may be supplied by a prototype mixin before hierarchy resolution.
+    pending_iface_methods: Vec<(String, String, FileId, Span)>,
     class_ifaces: Vec<HashMap<String, &'a TSInterfaceDeclaration<'a>>>,
     /// Every member a program declared on a builtin surface, paired with the
     /// assignment that gives it a body. `extend.rs` is the whole of it.
@@ -5768,6 +5800,7 @@ fn typed<'a>(
         call_predicates: HashMap::default(),
         instance_args: HashMap::default(),
         composite: Vec::new(),
+        pending_iface_methods: Vec::new(),
         class_ifaces: vec![HashMap::default(); n],
         ext_decls: HashMap::default(),
         pending_ext: Vec::new(),
@@ -6125,6 +6158,25 @@ fn typed<'a>(
     }
     inf.error_properties();
     inf.prototype_objects();
+    inf.apply_prototype_mixins();
+    for (cname, mname, file, span) in std::mem::take(&mut inf.pending_iface_methods) {
+        let supplied = inf.a.classes.get(&cname).is_some_and(|info| {
+            info.methods.contains_key(&mname)
+                || info.getters.contains_key(&mname)
+                || info.setters.contains_key(&mname)
+        });
+        if !supplied {
+            inf.file = file;
+            inf.err(
+                span,
+                format!(
+                    "`{cname}.{mname}` is declared on the interface beside \
+                     the class and the class has no body for it. A method \
+                     merged in this way has nowhere else to come from"
+                ),
+            );
+        }
+    }
     inf.bound_method_instances();
     inf.resolve_hierarchy();
     crate::own::table::set_native_classes(
