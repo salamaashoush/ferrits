@@ -1291,10 +1291,13 @@ impl<'a> Infer<'a> {
                 Some(Ty::Error)
             }
             Dep::File(home) => {
-                let (var, func) = match self.exports[home as usize].get(member) {
-                    Some(e) => (e.var, e.func.clone()),
-                    None => (None, None),
+                let (var, func, class) = match self.exports[home as usize].get(member) {
+                    Some(e) => (e.var, e.func.clone(), e.class.clone()),
+                    None => (None, None, None),
                 };
+                if let Some(key) = class {
+                    return Some(Ty::Fn(Arc::new(self.class_value_type(&key))));
+                }
                 if let Some(sym) = var {
                     if let Some(t) = self.a.var_ty.get(&sym) {
                         return Some(t.clone());
@@ -7161,6 +7164,16 @@ impl<'a> Infer<'a> {
             if let Some(e) = self.exports[home as usize].get(&n).cloned()
                 && self.bind_export_type(home as usize, &n, &e) {
                 return self.type_ref(span, targs, &n, home);
+            }
+            // In declaration files (`.d.ts`), resolve standard DOM / Web platform
+            // global types (e.g. `WebGL2RenderingContext`, `SVGElement`,
+            // `WebGLUniformLocation`) from `crates/checker`'s built-in lib files.
+            if targs.is_none()
+                && (self.graph.unit(home).program.source_type.is_typescript_definition()
+                    || self.graph.unit(self.file).program.source_type.is_typescript_definition())
+                && let Some(t) = self.platform_type(&n, span)
+            {
+                return t;
             }
             self.err(span, format!("unknown type `{n}`"));
             Ty::Error

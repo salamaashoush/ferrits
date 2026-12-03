@@ -1011,6 +1011,16 @@ impl<'a> Infer<'a> {
         {
             return Ok(Ty::Dict(Arc::new(self.lower(span, v)?)));
         }
+        // Standard DOM array-like collection interfaces (`HTMLCollection`,
+        // `NodeList`, `NodeListOf<T>`) declare a numeric index signature
+        // alongside `length` and `item`; lower them as arrays of their element.
+        if o.string_index.is_none()
+            && let Some(v) = o.number_index
+            && o.properties.iter().any(|p| p.name == "length")
+            && o.properties.iter().any(|p| p.name == "item")
+        {
+            return Ok(Ty::Array(Arc::new(self.lower(span, v)?)));
+        }
         // An index signature and optional properties that each hold one of
         // its values: `@types/node`'s `IncomingHttpHeaders`, a
         // `NodeJS.Dict<string | string[]>` naming the headers it knows. Every

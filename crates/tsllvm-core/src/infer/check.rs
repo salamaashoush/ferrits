@@ -1354,11 +1354,15 @@ impl<'a> Infer<'a> {
                 waiting.push(p);
                 continue;
             }
+            let is_js = self.graph.unit(p.file).program.source_type.is_javascript();
             match &p.kind {
                 PendingKind::Fn => {
                     if let Some(sig) = self.a.fns.get_mut(&p.key) {
                         for s in &p.slots {
-                            let Some(t) = s.seen.clone() else { continue };
+                            let Some(mut t) = s.seen.clone() else { continue };
+                            if is_js && t == Ty::Null {
+                                t = Ty::Any;
+                            }
                             let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
                             sig.params[s.at] = match sig.params[s.at].nullish() {
                                 Some(n) => Ty::Opt(Arc::new(settled), n),
@@ -1375,7 +1379,10 @@ impl<'a> Infer<'a> {
                                 continue;
                             }
                             for s in &p.slots {
-                                let Some(t) = s.seen.clone() else { continue };
+                                let Some(mut t) = s.seen.clone() else { continue };
+                                if is_js && t == Ty::Null {
+                                    t = Ty::Any;
+                                }
                                 let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
                                 sig.params[s.at] = match sig.params[s.at].nullish() {
                                     Some(n) => Ty::Opt(Arc::new(settled), n),
@@ -1394,7 +1401,10 @@ impl<'a> Infer<'a> {
                         && let Some(params) = &mut info.ctor
                     {
                         for s in &p.slots {
-                            let Some(t) = s.seen.clone() else { continue };
+                            let Some(mut t) = s.seen.clone() else { continue };
+                            if is_js && t == Ty::Null {
+                                t = Ty::Any;
+                            }
                             let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
                             if let Some(slot) = params.get_mut(s.at) {
                                 *slot = match slot.nullish() {
