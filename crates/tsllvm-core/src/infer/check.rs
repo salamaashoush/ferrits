@@ -4395,7 +4395,47 @@ impl<'a> Infer<'a> {
                     if let Some(first) = &provisional {
                         self.self_typed_agrees(first, &got, id.name.as_str(), e.span());
                     }
-                    got
+                    // In JS units, a mutable `let`/`var` initialized to a primitive
+                    // (`let key = n; key = `${key}.${k}`` or `var prefix = '~'; prefix = false`)
+                    // and reassigned a different primitive widens to their union.
+                    if decl.kind != VariableDeclarationKind::Const
+                        && self.graph.unit(self.file).program.source_type.is_javascript()
+                        && matches!(got.widen_lits(), Ty::Num | Ty::Str | Ty::Bool)
+                        && let Some(tsym) = self.binding_sym(id)
+                        && self.sem().scoping().symbol_is_mutated(id.symbol_id())
+                    {
+                        let mut parts = UnionParts::default();
+                        self.collect_member(got.widen_lits(), &mut parts);
+                        let mut widened = false;
+                        for n in self.sem().nodes().iter() {
+                            if let oxc_ast::AstKind::AssignmentExpression(a) = n.kind()
+                                && a.operator == oxc_syntax::operator::AssignmentOperator::Assign
+                                && let AssignmentTarget::AssignmentTargetIdentifier(aid) = &a.left
+                                && self.sym_of(aid) == Some(tsym)
+                            {
+                                let extra = match a.right.without_parentheses() {
+                                    Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => Some(Ty::Str),
+                                    Expression::BooleanLiteral(_) => Some(Ty::Bool),
+                                    Expression::NumericLiteral(_) => Some(Ty::Num),
+                                    Expression::NullLiteral(_) => Some(Ty::Null),
+                                    _ => None,
+                                };
+                                if let Some(et) = extra
+                                    && et != got.widen_lits()
+                                {
+                                    self.collect_member(et, &mut parts);
+                                    widened = true;
+                                }
+                            }
+                        }
+                        if widened {
+                            self.assemble_union(d.span, parts)
+                        } else {
+                            got
+                        }
+                    } else {
+                        got
+                    }
                 }
                 (None, None) => {
                     let js_incremental_dict = self.graph.unit(self.file).program.source_type.is_javascript()

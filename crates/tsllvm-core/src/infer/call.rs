@@ -2172,7 +2172,11 @@ impl<'a> Infer<'a> {
                     return Ty::Error;
                 }
                 if callee.is_opt() {
-                    self.err(n.span, "this constructor may be null or undefined");
+                    if self.graph.unit(self.file).program.source_type.is_javascript() {
+                        self.a.implied_present.insert(n.callee.node_id());
+                    } else {
+                        self.err(n.span, "this constructor may be null or undefined");
+                    }
                 }
                 let (params, rest) = self.through_bound(&n.callee, &sig);
                 self.tc_arguments(&n.arguments, n.span,
@@ -2413,7 +2417,10 @@ impl<'a> Infer<'a> {
             };
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
                 let got = self.tc_expr(e, Some(&Ty::Num));
-                if got.inner() != &Ty::Num {
+                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                if got.inner() != &Ty::Num
+                    && !(is_js && matches!(got.peel_opt(), Ty::Any | Ty::Unknown))
+                {
                     self.err(
                         e.span(),
                         format!("`new Array` takes a length; this is a {}", self.a.show(&got)),
@@ -6673,7 +6680,10 @@ impl<'a> Infer<'a> {
             self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, &what);
             // A field that may not hold a function has to be called with
             // `?.()`, and then the answer may be `undefined` too.
-            if optional && !c.optional {
+            if optional
+                && !c.optional
+                && !self.graph.unit(self.file).program.source_type.is_javascript()
+            {
                 self.err(c.span, format!("`{prop}` may be undefined; call it with `?.()`"));
             }
             // The signature the call matched, which is what it answers.
@@ -7708,7 +7718,10 @@ impl<'a> Infer<'a> {
                 }
                 let what = format!("`[{}]`", shown_key(&name));
                 self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, &what);
-                if declared_opt && !c.optional {
+                if declared_opt
+                    && !c.optional
+                    && !self.graph.unit(self.file).program.source_type.is_javascript()
+                {
                     self.err(c.span, format!("{what} may be undefined; call it with `?.()`"));
                 }
                 let out = ft.ret.clone();
@@ -8262,7 +8275,11 @@ impl<'a> Infer<'a> {
         }
         if let Some(members) = self.fn_sum_members(&callee) {
             if callee.is_opt() && !c.optional {
-                self.err(c.span, "this function may be undefined; call it with `?.()`");
+                if self.graph.unit(self.file).program.source_type.is_javascript() {
+                    self.a.implied_present.insert(c.callee.node_id());
+                } else {
+                    self.err(c.span, "this function may be undefined; call it with `?.()`");
+                }
             }
             let out = self.tc_fn_sum_call(c, &members);
             return if callee.is_opt() && c.optional { out.opt() } else { out };
@@ -8277,7 +8294,11 @@ impl<'a> Infer<'a> {
         // one is the answer rather than an error, and the answer is then
         // `undefined` on that branch.
         if callee.is_opt() && !c.optional {
-            self.err(c.span, "this value may be null; narrow it before calling");
+            if self.graph.unit(self.file).program.source_type.is_javascript() {
+                self.a.implied_present.insert(c.callee.node_id());
+            } else {
+                self.err(c.span, "this value may be null; narrow it before calling");
+            }
         }
         if ft.construct && !ft.callable_constructor {
             self.err(c.span, "a constructor must be invoked with `new`");

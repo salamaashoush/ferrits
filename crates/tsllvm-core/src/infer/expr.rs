@@ -1735,6 +1735,8 @@ impl<'a> Infer<'a> {
                     LogicalOperator::And => lt.clone(),
                     _ => lt.inner().clone(),
                 };
+                // The right of `&&` answers to the outer contextual hint alone,
+                // never to the left operand's type (`options.anchor && { anchor }`).
                 // The right of `||` and `??` answers to the context the whole
                 // expression is in, and to the left only where there is none,
                 // which is `tsc`'s rule: `g() ?? {}` returned as
@@ -1742,21 +1744,24 @@ impl<'a> Infer<'a> {
                 // `AddressInfo` missing its fields. The left is tried first,
                 // since it is what decides a literal's layout everywhere the
                 // two agree.
-                let rt = match hint {
-                    Some(h) if l.operator != LogicalOperator::And && h.inner() != narrowed.inner() =>
-                    {
-                        let mark = self.error_mark();
-                        let quiet = std::mem::replace(&mut self.quiet, true);
-                        let first = self.tc_expr(&l.right, Some(&narrowed));
-                        self.quiet = quiet;
-                        if self.error_mark() == mark {
-                            first
-                        } else {
-                            self.rollback_errors(mark);
-                            self.tc_expr(&l.right, Some(h))
+                let rt = if l.operator == LogicalOperator::And {
+                    self.tc_expr(&l.right, hint)
+                } else {
+                    match hint {
+                        Some(h) if h.inner() != narrowed.inner() => {
+                            let mark = self.error_mark();
+                            let quiet = std::mem::replace(&mut self.quiet, true);
+                            let first = self.tc_expr(&l.right, Some(&narrowed));
+                            self.quiet = quiet;
+                            if self.error_mark() == mark {
+                                first
+                            } else {
+                                self.rollback_errors(mark);
+                                self.tc_expr(&l.right, Some(h))
+                            }
                         }
+                        _ => self.tc_expr(&l.right, Some(&narrowed)),
                     }
-                    _ => self.tc_expr(&l.right, Some(&narrowed)),
                 };
                 // A refused left contributes no half to the answer. It was
                 // reported where it was written, and `a ?? 0` over one is the
@@ -3924,7 +3929,7 @@ impl<'a> Infer<'a> {
             // which the builder asks of a string's header: a primitive is not
             // an instance of anything.
             if let Expression::Identifier(id) = b.right.without_parentheses()
-                && matches!(id.name.as_str(), "String" | "Number" | "Boolean")
+                && matches!(id.name.as_str(), "String" | "Number" | "Boolean" | "Array")
                 && self.sym_of(id).is_none()
             {
                 return Ty::Bool;

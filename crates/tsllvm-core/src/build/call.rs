@@ -5434,6 +5434,17 @@ impl<'a> Builder<'a> {
         let Some((value, field_ty, field_repr)) = self.named_field_value(recv, &base, prop, c.span)? else { return Ok(None) };
         if !callable(&field_ty) { return Ok(None); }
         let held = self.materialise(value, field_ty.clone(), field_repr);
+        if field_ty.is_opt() && !c.optional {
+            let missing = self.is_nullish(held.clone(), &field_ty);
+            let (absent, present) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: missing, then: absent, else_: present });
+            self.start(absent);
+            let message = self.intern(&format!("{} is not a function", call_site_text(&c.callee)));
+            let throw = self.rt_call("ts_not_a_function", vec![Operand::Const(Const::Str(message))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(throw));
+            self.terminate(Term::Unreachable);
+            self.start(present);
+        }
         let fty = field_ty.inner().clone();
         if matches!(fty, Ty::Any | Ty::Unknown) {
             let any_sig = crate::ty::FnTy::any_fn();

@@ -1896,7 +1896,7 @@ impl<'a> Builder<'a> {
             let (size, _) = elem.layout(elem_repr, self.a.target);
             let len = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
-                    let (lrv, lty, lrepr) = self.expr(e)?;
+                    let (lrv, lty, lrepr) = self.expr_as(e, &Ty::Num, Repr::F64)?;
                     let o = self.materialise(lrv, lty, lrepr);
                     self.to_int(o)
                 }

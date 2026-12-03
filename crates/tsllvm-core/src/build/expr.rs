@@ -4299,6 +4299,14 @@ impl<'a> Builder<'a> {
                 return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
             }
             if let Expression::Identifier(id) = b.right.without_parentheses()
+                && id.name == "Array"
+                && self.sym_of_ref(id).is_none()
+            {
+                let (rv, at, ar) = self.expr(&b.left)?;
+                let o = self.materialise(rv, at.clone(), ar);
+                return self.is_array_value(o, &at);
+            }
+            if let Expression::Identifier(id) = b.right.without_parentheses()
                 && id.name == "String"
                 && self.sym_of_ref(id).is_none()
             {

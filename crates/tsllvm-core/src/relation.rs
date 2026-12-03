@@ -179,8 +179,12 @@ impl TypeRelation<'_> {
         if got.assignable_to(want) {
             return true;
         }
+        // In JS units, widened `string` values flow into literal/union-of-literal
+        // positions (identical `TsStr*` representation); preserve distinct string
+        // literals (`"texture"` vs `"fill"`, `"webgpu"` vs `"2d"`) so overload
+        // selection and discriminated-union matching stay exact.
         if self.js_erased
-            && matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+            && matches!(got.inner(), Ty::Str)
             && matches!(want.inner(), Ty::StrSet(_) | Ty::StrLit(_))
             && (!got.is_opt() || want.is_opt())
         {
