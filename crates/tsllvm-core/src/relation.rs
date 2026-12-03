@@ -420,7 +420,11 @@ impl TypeRelation<'_> {
                 self.a.records_widened.store(true, std::sync::atomic::Ordering::Relaxed);
                 true
             }
-            (Ty::Dict(a), Ty::Dict(b)) => self.compatible(a, b) && self.same_slot(a, b),
+            (Ty::Dict(a), Ty::Dict(b)) => {
+                self.compatible(a, b)
+                    && (self.same_slot(a, b)
+                        || (self.js_erased && !matches!(**b, Ty::Unknown | Ty::Any)))
+            }
             (Ty::Gen(a, a_ret, a_sent), Ty::Gen(b, b_ret, b_sent)) => {
                 self.compatible(a, b) && self.compatible(a_ret, b_ret) && self.compatible(b_sent, a_sent)
             }
@@ -779,7 +783,12 @@ impl TypeRelation<'_> {
             // read, and only a layout whose properties are all optional can
             // be one, since a record says nothing of which keys it holds.
             (Ty::Class(_) | Ty::Iface(_) | Ty::Module(_), Ty::Shape(b)) => self.views(got, *b, false),
-            (Ty::Dict(_), Ty::Shape(b)) if self.a.shapes[*b as usize].fields.iter().all(|f| f.optional && !matches!(f.ty.inner(), Ty::Fn(_))) => {
+            (Ty::Dict(_), Ty::Shape(b))
+                if self.a.shapes[*b as usize]
+                    .fields
+                    .iter()
+                    .all(|f| (f.optional || self.js_erased) && !matches!(f.ty.inner(), Ty::Fn(_))) =>
+            {
                 self.views(got, *b, false)
             }
             // A class itself where a layout of its statics is wanted: a

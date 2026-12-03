@@ -5372,6 +5372,7 @@ pub struct Infer<'a> {
     /// Set whenever a speculative `fill.rs` read hits an unbound local so `agreed`
     /// discards composite literals containing `<refused>` fields.
     probing_fill_miss: bool,
+    platform_lower_depth: u32,
     /// The binding a value being typed is on its way to, and the property of
     /// it where the value is a field of an object literal.
     ///
@@ -5912,6 +5913,7 @@ fn typed<'a>(
         probing: false,
         probing_fill: false,
         probing_fill_miss: false,
+        platform_lower_depth: 0,
         bound_to: None,
         container: HashMap::default(),
         empties: false,

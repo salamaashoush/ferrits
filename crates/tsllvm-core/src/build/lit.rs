@@ -1271,6 +1271,27 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
+    /// A new record of `to`s, each value of `record` (held as `from`) converted
+    /// through `convert`.
+    pub(in crate::build) fn record_convert(&mut self, record: &Operand, from: &Ty, to: &Ty) -> R<Operand> {
+        let want = Ty::Dict(Arc::new(to.clone()));
+        let out = self.dict_new(to, want.clone());
+        let out = self.into_temp(out, want, Repr::F64);
+        let names = Ty::Array(Arc::new(Ty::Str));
+        let keys = self.rt_call("ts_record_keys", vec![record.clone()], names.clone(), Repr::F64);
+        let keys = self.into_temp(keys, names, Repr::F64);
+        let base = keys.local().expect("`into_temp` answers a local");
+        self.each_index(&keys, |b, index| {
+            let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
+            let got = b.dict_get(record.clone(), key.clone(), from, from.clone(), Repr::F64);
+            let (rv, t, r) = b.convert(got, from.clone(), Repr::F64, to, Repr::F64);
+            let val = b.materialise(rv, t, r);
+            b.dict_set(out.clone(), key, val);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     pub(in crate::build) fn record_typed(&mut self, record: &Operand, elem: &Ty) -> R<Operand> {
         let want = Ty::Dict(Arc::new(elem.clone()));
         // Where every record of `unknown`s is read by asking the table what

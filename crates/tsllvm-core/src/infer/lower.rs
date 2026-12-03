@@ -538,7 +538,10 @@ impl<'a> Infer<'a> {
     /// hints its argument with.
     pub(super) fn platform_type(&mut self, name: &str, span: Span) -> Option<Ty> {
         let t = self.checked().checker.global_type_of(name, Vec::new())?;
-        self.lower(span, t).ok()
+        let prev = std::mem::replace(&mut self.platform_lower_depth, 1);
+        let res = self.lower(span, t).ok();
+        self.platform_lower_depth = prev;
+        res
     }
 
     /// The type the check stage gives the value a `typeof` names, lowered.
@@ -669,6 +672,34 @@ impl<'a> Infer<'a> {
         if counted && !held.is_num() {
             return None;
         }
+        let held = if self.graph.unit(self.file).program.source_type.is_javascript() {
+            if matches!(held.inner(), Ty::Array(e) if **e == Ty::Never) {
+                match held.nullish() {
+                    Some(n) => Ty::Array(Arc::new(Ty::Any)).opt_with(n),
+                    None => Ty::Array(Arc::new(Ty::Any)),
+                }
+            } else if let Ty::Sum(u) = held.inner()
+                && self.a.sums[*u as usize].members.iter().any(|m| matches!(m, Ty::Array(e) if **e == Ty::Never))
+            {
+                let mut parts = super::UnionParts::default();
+                for m in self.a.sums[*u as usize].members.clone() {
+                    if matches!(&m, Ty::Array(e) if **e == Ty::Never) {
+                        self.collect_member(Ty::Array(Arc::new(Ty::Any)), &mut parts);
+                    } else {
+                        self.collect_member(m, &mut parts);
+                    }
+                }
+                let joined = self.assemble_union(id.span, parts);
+                match held.nullish() {
+                    Some(n) => joined.opt_with(n),
+                    None => joined,
+                }
+            } else {
+                held
+            }
+        } else {
+            held
+        };
         Some(held.opt())
     }
 
@@ -988,16 +1019,38 @@ impl<'a> Infer<'a> {
     /// are several, carrying any properties beside it; an index signature
     /// alone is a record; anything else is a layout of its properties.
     fn lower_object(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
+        // Bound recursion when lowering large ambient `lib.dom.d.ts` interfaces
+        // (`SVGElement -> Document -> Window -> ...`) so we lower the requested
+        // interface and its immediate collection/element types in O(1) without
+        // walking the entire 500-interface DOM graph.
+        if self.platform_lower_depth >= 3 {
+            return Ok(Ty::Any);
+        }
         let o = self.checked().checker.object_view(t);
         let (sigs, construct) = if o.constructs.is_empty() { (o.calls.clone(), false) } else { (o.constructs.clone(), true) };
         if !sigs.is_empty() {
             let mut fns = Vec::with_capacity(sigs.len());
-            for s in &sigs {
-                fns.push(self.lower_signature(span, s)?);
+            if self.platform_lower_depth > 0 && sigs.len() > 1 {
+                for s in &sigs {
+                    if let Ok(f) = self.lower_signature(span, s) {
+                        fns.push(f);
+                    }
+                }
+                if fns.is_empty() {
+                    return Ok(Ty::Fn(Arc::new(crate::ty::FnTy::any_fn())));
+                }
+            } else {
+                for s in &sigs {
+                    fns.push(self.lower_signature(span, s)?);
+                }
             }
             let mut f = match fns.len() {
                 1 => fns.remove(0),
-                _ => self.widest_signature(fns).ok_or("overloads with no widest signature")?,
+                _ => match self.widest_signature(fns.clone()) {
+                    Some(w) => w,
+                    None if self.platform_lower_depth > 0 => fns.pop().expect("non-empty"),
+                    None => return Err("overloads with no widest signature".into()),
+                },
             };
             f.construct = construct;
             if !o.properties.is_empty() {
@@ -1060,9 +1113,20 @@ impl<'a> Infer<'a> {
     }
 
     fn lower_fields(&mut self, span: Span, properties: &[checker::PropertyView]) -> Result<Vec<Field>, String> {
+        let prev_depth = self.platform_lower_depth;
+        if prev_depth > 0 {
+            self.platform_lower_depth = prev_depth + 1;
+        }
         let mut fields = Vec::with_capacity(properties.len());
         for p in properties {
-            let mut ty = self.lower(span, p.t)?;
+            let mut ty = match self.lower(span, p.t) {
+                Ok(t) => t,
+                Err(_) if prev_depth > 0 => Ty::Any,
+                Err(e) => {
+                    self.platform_lower_depth = prev_depth;
+                    return Err(e);
+                }
+            };
             if p.method {
                 ty = match ty {
                     Ty::Fn(sig) => Ty::Fn(Arc::new(super::decl::method_receiver(Arc::unwrap_or_clone(sig)))),
@@ -1075,6 +1139,7 @@ impl<'a> Infer<'a> {
             let name = self.symbol_key(&p.name);
             fields.push(Field { optional: p.optional, name, ty, repr: Repr::Int });
         }
+        self.platform_lower_depth = prev_depth;
         Ok(fields)
     }
 

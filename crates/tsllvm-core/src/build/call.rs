@@ -1341,7 +1341,8 @@ impl<'a> Builder<'a> {
             let held = self.snapshot(held, &t, r, impure);
             return self.fn_sum_call(c, held, &t);
         }
-        let dynamic = callee == Ty::Any;
+        let dynamic = callee == Ty::Any
+            || (self.graph.unit(self.file).program.source_type.is_javascript() && callee == Ty::Unknown);
         let signature = if dynamic { Ty::Fn(Arc::new(crate::ty::FnTy::any_fn())) } else { callee };
         if let Ty::Fn(f) = signature.inner().clone() {
             let (rv, t, r) = match self.asserted_callee(&c.callee)? {
@@ -1461,7 +1462,10 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn direct_dynamic_call(
         &mut self, c: &'a CallExpression<'a>, want: &Ty,
     ) -> R<Option<(RValue, Ty, Repr)>> {
-        if c.optional || self.node_ty(c.callee.node_id()) != Ty::Any
+        let is_dyn = self.node_ty(c.callee.node_id()) == Ty::Any
+            || (self.graph.unit(self.file).program.source_type.is_javascript()
+                && self.node_ty(c.callee.node_id()) == Ty::Unknown);
+        if c.optional || !is_dyn
             || c.arguments.iter().any(|arg| arg.as_expression().is_none())
         {
             return Ok(None);

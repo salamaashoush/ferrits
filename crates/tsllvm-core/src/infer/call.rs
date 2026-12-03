@@ -2499,6 +2499,10 @@ impl<'a> Infer<'a> {
                 // repeat itself as `new Promise<number>`.
                 None => match hint.map(Ty::inner) {
                     Some(Ty::Promise(inner)) => (**inner).clone(),
+                    Some(Ty::Awaitable(inner)) => (**inner).clone(),
+                    Some(other) if self.in_async && !matches!(other, Ty::Void | Ty::Never | Ty::Error) => {
+                        other.clone()
+                    }
                     _ => Ty::Void,
                 },
             };
@@ -8213,6 +8217,47 @@ impl<'a> Infer<'a> {
             }
             return self.assemble_union(c.span, returns);
         }
+        // In JS units, calling a union of functions with correlated union
+        // arguments (`processes[key](src, opts[key], isFrag)`) dispatches to
+        // each arm at runtime; check that each argument fits at least one arm
+        // (or a member of its union fits an arm).
+        if self.graph.unit(self.file).program.source_type.is_javascript() {
+            let mut arg_tys = Vec::with_capacity(c.arguments.len());
+            for a in &c.arguments {
+                match a {
+                    Argument::SpreadElement(sp) => {
+                        let t = self.tc_expr(&sp.argument, None);
+                        self.spread_arg(sp, &t);
+                        arg_tys.push(None);
+                    }
+                    _ => {
+                        if let Some(e) = a.as_expression() {
+                            arg_tys.push(Some((e.span(), self.tc_expr(e, None))));
+                        }
+                    }
+                }
+            }
+            for (i, item) in arg_tys.iter().enumerate() {
+                let Some((span, got)) = item else { continue };
+                let wants: Vec<Ty> = members.iter().filter_map(|m| m.argument_type(i)).collect();
+                if wants.is_empty() {
+                    continue;
+                }
+                let direct = wants.iter().any(|w| self.compatible(got, w));
+                let member_fits = !direct
+                    && self.a.tagged_members(got.inner()).is_some_and(|gms| {
+                        gms.iter().any(|gm| wants.iter().any(|w| self.compatible(gm, w)))
+                    });
+                if !direct && !member_fits {
+                    self.check_assign(*span, got, &wants[0]);
+                }
+            }
+            let mut returns = UnionParts::default();
+            for m in members {
+                self.collect_member(m.ret.clone(), &mut returns);
+            }
+            return self.assemble_union(c.span, returns);
+        }
         // The arguments are typed against the member taking the most of
         // them, as `tsc` joins the signatures; one taking fewer is handed the
         // ones it declares, the rest evaluated and dropped as a JavaScript
@@ -8298,7 +8343,9 @@ impl<'a> Infer<'a> {
     /// and the first thing a module member reaching for one needs.
     pub(super) fn tc_value_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         let callee = self.tc_expr(&c.callee, None);
-        if callee == Ty::Any {
+        if callee == Ty::Any
+            || (self.graph.unit(self.file).program.source_type.is_javascript() && callee == Ty::Unknown)
+        {
             let function = crate::ty::FnTy::any_fn();
             self.tc_call_args_rest(c, &function.params, function.min_args, function.rest, "this function");
             return Ty::Any;

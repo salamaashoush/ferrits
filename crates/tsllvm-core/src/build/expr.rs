@@ -1169,6 +1169,27 @@ impl<'a> Builder<'a> {
                 }
             };
         }
+        // In JS units, a record whose value type differs in representation
+        // from a typed target record converts each entry via `record_convert`.
+        if self.graph.unit(self.file).program.source_type.is_javascript()
+            && let (Ty::Dict(from), Ty::Dict(to)) = (ty.inner(), want.inner())
+            && !ty.is_opt()
+            && !want.is_opt()
+            && from != to
+            && !matches!(to.inner(), Ty::Unknown | Ty::Any)
+            && !self.same_array_repr(from, to)
+        {
+            let from = (**from).clone();
+            let to = (**to).clone();
+            let value = self.materialise(rv, ty.clone(), repr);
+            return match self.record_convert(&value, &from, &to) {
+                Ok(rec) => (RValue::Use(rec), want.clone(), wr),
+                Err(e) => {
+                    self.record(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                }
+            };
+        }
         // The way back, `u as [number, string]`: the array the `unknown`
         // holds, read position by position with each element narrowed to
         // what the tuple says is there, and the program stopped where the
