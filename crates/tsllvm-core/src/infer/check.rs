@@ -1229,6 +1229,7 @@ impl<'a> Infer<'a> {
                 for s in &mut p.slots {
                     s.seen = None;
                     s.clash = None;
+                    s.unresolved = false;
                 }
             }
             // A container settles from the names around its writes, and those
@@ -1348,7 +1349,7 @@ impl<'a> Infer<'a> {
         let mut moved = false;
         let mut waiting = Vec::new();
         for p in std::mem::take(&mut self.pending) {
-            let done = p.slots.iter().all(|s| s.seen.is_some() && s.clash.is_none());
+            let done = p.slots.iter().all(|s| s.seen.is_some() && s.clash.is_none() && !s.unresolved);
             if !done {
                 waiting.push(p);
                 continue;
@@ -1435,7 +1436,7 @@ impl<'a> Infer<'a> {
         }
         let slots = missing
             .into_iter()
-            .map(|(at, span, rest)| Slot { at, span, rest, seen: None, clash: None })
+            .map(|(at, span, rest)| Slot { at, span, rest, seen: None, clash: None, unresolved: false })
             .collect();
         self.unsettled.insert(key.clone());
         self.pending.push(Pending { key, kind, file: self.file, slots });
@@ -1468,8 +1469,11 @@ impl<'a> Infer<'a> {
             };
             for arg_idx in range {
                 let Some(Some(got)) = seen.get(arg_idx) else { continue };
-                // `never`, `void`, and refused recovery types carry no evidence.
+                // `never`, `void`, and refused recovery types carry no evidence,
+                // and mark the slot unresolved so `settle()` waits for a later
+                // round once this call site's argument settles.
                 if matches!(got, Ty::Never | Ty::Void) || got.refused() {
+                    self.pending[p_idx].slots[s_idx].unresolved = true;
                     continue;
                 }
                 let got = got.widen_lits();
@@ -2607,6 +2611,11 @@ impl<'a> Infer<'a> {
             (Ty::Shape(gi), Ty::Dict(w)) => {
                 let Some(sh) = self.a.shapes.get(*gi as usize).cloned() else { return false };
                 sh.fields.iter().all(|f| self.satisfies_bound(&f.ty, w, d + 1))
+            }
+            (Ty::Class(_) | Ty::Iface(_), Ty::Dict(w))
+                if matches!(**w, Ty::Any | Ty::Unknown) =>
+            {
+                true
             }
             (Ty::Dict(g), Ty::Dict(w)) => self.satisfies_bound(g, w, d + 1),
             // A union meets a bound where every member does, and a bound that
@@ -4482,6 +4491,15 @@ impl<'a> Infer<'a> {
                         Ty::Dict(Arc::new(Ty::Any)).opt()
                     } else {
                         match self.checked_assigned(id) {
+                            Some(t)
+                                if self.graph.unit(self.file).program.source_type.is_javascript()
+                                    && matches!(t.inner(), Ty::Array(e) if **e == Ty::Never) =>
+                            {
+                                match t.nullish() {
+                                    Some(n) => Ty::Array(Arc::new(Ty::Any)).opt_with(n),
+                                    None => Ty::Array(Arc::new(Ty::Any)),
+                                }
+                            }
                             Some(t) => t,
                             None if self.graph.unit(self.file).program.source_type.is_javascript() => {
                                 let target_sym = self.binding_sym(id);

@@ -488,6 +488,13 @@ impl<'a> Infer<'a> {
             .collect();
         let Some(mut joined) = valued.first().cloned() else { return Some(first) };
         for t in &valued[1..] {
+            if *t == Ty::Any {
+                joined = Ty::Any;
+                continue;
+            }
+            if joined == Ty::Any {
+                continue;
+            }
             if *t == joined || self.compatible(t, &joined) {
                 continue;
             }

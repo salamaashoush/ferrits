@@ -153,25 +153,40 @@ impl<'a> Infer<'a> {
                 if found.is_none() && self.graph.unit(self.file).program.source_type.is_javascript() {
                     let mut parts = UnionParts::default();
                     let mut any_valid = false;
+                    let mut any_missed = false;
                     let quiet = std::mem::replace(&mut self.quiet, true);
+                    let prev_fill = std::mem::replace(&mut self.probing_fill, true);
                     for expr in &args {
+                        let mark = self.error_mark();
+                        let prev_miss = std::mem::replace(&mut self.probing_fill_miss, false);
                         let t = self.tc_expr(expr, None).widen_lits();
+                        let missed = std::mem::replace(&mut self.probing_fill_miss, prev_miss);
+                        if self.error_mark() != mark || missed {
+                            self.rollback_errors(mark);
+                            any_missed = true;
+                            continue;
+                        }
                         if !matches!(t, Ty::Error | Ty::Never | Ty::Void) {
                             any_valid = true;
                             self.collect_member(t, &mut parts);
                         }
                     }
+                    self.probing_fill = prev_fill;
                     self.quiet = quiet;
                     if dict_has_num {
                         any_valid = true;
                         self.collect_member(Ty::Num, &mut parts);
                     }
-                    found = Some(if any_valid {
-                        let joined = self.assemble_union(Span::default(), parts);
-                        if matches!(joined, Ty::Error | Ty::Never) { Ty::Any } else { joined }
+                    found = if any_missed && !any_valid {
+                        None
                     } else {
-                        Ty::Any
-                    });
+                        Some(if any_valid {
+                            let joined = self.assemble_union(Span::default(), parts);
+                            if matches!(joined, Ty::Error | Ty::Never) { Ty::Any } else { joined }
+                        } else {
+                            Ty::Any
+                        })
+                    };
                 }
                 found
             }
@@ -179,8 +194,10 @@ impl<'a> Infer<'a> {
             self.agreed(&args)
         };
         let result = match (kind, one) {
-            (Empty::Array, _) if field.is_none() && self.array_elem_from_uses(&targets).is_some() => {
-                self.array_elem_from_uses(&targets)
+            (Empty::Array | Empty::Dict, _)
+                if field.is_none() && self.container_from_uses(&targets, kind).is_some() =>
+            {
+                self.container_from_uses(&targets, kind)
             }
             (Empty::Array, Some(one)) => Some(Ty::Array(Arc::new(one))),
             (Empty::Set, Some(one)) => Some(Ty::Set(Arc::new(one))),
@@ -192,26 +209,46 @@ impl<'a> Infer<'a> {
         result
     }
 
-    /// Infer an empty array's element type from call-argument positions or
-    /// return statements that expect `T[]` (e.g. `const list = []; register(list);`).
-    fn array_elem_from_uses(&self, targets: &HashSet<SymbolId>) -> Option<Ty> {
+    /// Infer an empty array or dictionary's element/value type from call/new
+    /// argument positions or return statements that expect `T[]` or
+    /// `Record<string, V>` (e.g. `const out = {}; ...; return out;`).
+    fn container_from_uses(&self, targets: &HashSet<SymbolId>, kind: Empty) -> Option<Ty> {
         let mut found: Option<Ty> = None;
         let mut record = |ty: &Ty| -> bool {
-            let Ty::Array(elem) = ty.inner() else { return true };
-            if matches!(**elem, Ty::Never | Ty::Void) || elem.refused() {
+            let inner = match (kind, ty.inner()) {
+                (Empty::Array, Ty::Array(elem)) => elem,
+                (Empty::Dict, Ty::Dict(val)) => val,
+                _ => return true,
+            };
+            if matches!(**inner, Ty::Never | Ty::Void) || inner.refused() {
                 return true;
             }
             match &found {
                 None => {
-                    found = Some((**elem).clone());
+                    found = Some((**inner).clone());
                     true
                 }
-                Some(prev) if prev == elem.as_ref() => true,
+                Some(prev) if prev == inner.as_ref() => true,
                 Some(_) => false,
             }
         };
         for node in self.sem().nodes().iter() {
             match node.kind() {
+                AstKind::NewExpression(n) => {
+                    if let Some(cls) = self.class_value(&n.callee)
+                        && let Some(ctor) = self.a.classes.get(&cls).and_then(|ci| ci.ctor.as_ref())
+                    {
+                        for (at, arg) in n.arguments.iter().enumerate() {
+                            let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
+                            if !self.sym_of(id).is_some_and(|s| targets.contains(&s)) {
+                                continue;
+                            }
+                            if let Some(pt) = ctor.get(at) && !record(pt) {
+                                return None;
+                            }
+                        }
+                    }
+                }
                 AstKind::CallExpression(c) => {
                     for (at, arg) in c.arguments.iter().enumerate() {
                         let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
@@ -272,7 +309,11 @@ impl<'a> Infer<'a> {
                 _ => {}
             }
         }
-        found.map(|e| Ty::Array(Arc::new(e)))
+        found.map(|e| match kind {
+            Empty::Array => Ty::Array(Arc::new(e)),
+            Empty::Dict => Ty::Dict(Arc::new(e)),
+            _ => unreachable!(),
+        })
     }
 
     /// The binding, and every parameter the value is handed to.
@@ -352,8 +393,19 @@ impl<'a> Infer<'a> {
             // answers; `void` is a function that answers nothing; the recovery
             // type is a construct already refused. None of the three describes
             // a value, so a container filled only with those is refused rather
-            // than given one of them to hold.
+            // than given one of them to hold. Also discard out-of-scope errors
+            // (e.g. a local inside a callback or helper not yet bound in this
+            // pass), which otherwise recover as `number` and poison the container.
+            let mark = self.error_mark();
+            let prev_fill = std::mem::replace(&mut self.probing_fill, true);
+            let prev_miss = std::mem::replace(&mut self.probing_fill_miss, false);
             let t = self.tc_expr(e, None).widen_lits();
+            let missed = std::mem::replace(&mut self.probing_fill_miss, prev_miss);
+            self.probing_fill = prev_fill;
+            if self.error_mark() != mark || missed {
+                self.rollback_errors(mark);
+                return None;
+            }
             if matches!(t, Ty::Never | Ty::Void) || t.refused() {
                 return None;
             }

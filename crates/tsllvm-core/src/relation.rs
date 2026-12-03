@@ -205,6 +205,21 @@ impl TypeRelation<'_> {
             }
             return true;
         }
+        // In untyped JS units, an `ArrayBufferView` (`{ buffer, byteLength, byteOffset }`)
+        // flowing into a concrete `TypedArray` (erased `as Float32Array`) unboxes
+        // through the witness view's underlying value at runtime.
+        if self.js_erased
+            && let Ty::Shape(si) | Ty::Iface(si) = got.inner()
+            && self.a.is_buffer_view(*si)
+            && matches!(want.inner(), Ty::TypedArray(_))
+            && (!got.is_opt() || want.is_opt())
+        {
+            if !self.type_level {
+                self.viewed.borrow_mut().insert(*si);
+                self.compatible(want.inner(), &Ty::Unknown);
+            }
+            return true;
+        }
         // `T | Promise<T>` where the value or a promise of it is wanted: each
         // member is one of the two, and both are the pointer the type holds.
         if let (Ty::Sum(_), Ty::Awaitable(_)) = (got.inner(), want)
@@ -288,6 +303,11 @@ impl TypeRelation<'_> {
                     return self.compatible(a, b);
                 }
                 (Ty::Map(ak, av), Ty::Map(bk, bv)) => return self.compatible(ak, bk) && self.compatible(av, bv),
+                (Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_), Ty::Dict(v))
+                    if matches!(**v, Ty::Any | Ty::Unknown) =>
+                {
+                    return true;
+                }
                 _ => {}
             }
         }

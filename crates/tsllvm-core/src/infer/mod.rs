@@ -4671,6 +4671,10 @@ struct Slot {
     /// The first two that did not agree, which is a refusal rather than a
     /// union: a union here would be a guess about a type nobody wrote down.
     clash: Option<(Ty, Ty)>,
+    /// True if any call site in the current probing round passed an unresolved
+    /// (`Error`/`Never`/`Void`) argument, preventing premature lock-in before
+    /// all call sites have settled.
+    unresolved: bool,
 }
 
 pub struct Infer<'a> {
@@ -5360,6 +5364,12 @@ pub struct Infer<'a> {
     /// Whether the walk is collecting what call sites pass rather than
     /// checking a program.
     probing: bool,
+    /// True while `fill.rs` speculatively types writes to an empty container:
+    /// an unbound local must return `Ty::Error` instead of recovering as `Ty::Num`.
+    probing_fill: bool,
+    /// Set whenever a speculative `fill.rs` read hits an unbound local so `agreed`
+    /// discards composite literals containing `<refused>` fields.
+    probing_fill_miss: bool,
     /// The binding a value being typed is on its way to, and the property of
     /// it where the value is a field of an object literal.
     ///
@@ -5898,6 +5908,8 @@ fn typed<'a>(
         pending: Vec::new(),
         unsettled: HashSet::default(),
         probing: false,
+        probing_fill: false,
+        probing_fill_miss: false,
         bound_to: None,
         container: HashMap::default(),
         empties: false,

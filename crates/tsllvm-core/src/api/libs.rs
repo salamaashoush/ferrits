@@ -118,6 +118,9 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("AsyncDisposableStack", "lib/global/disposable.ts"),
     ("ServerSentEvents", "lib/global/sse.ts"),
     ("EventSource", "lib/global/eventsource.ts"),
+    ("requestAnimationFrame", "lib/global/raf.ts"),
+    ("cancelAnimationFrame", "lib/global/raf.ts"),
+    ("FrameRequestCallback", "lib/global/raf.ts"),
     // WebCodecs, which a page has on the global object and node does not.
     // `tsllvm:webcodecs` is the same classes under a specifier.
     ("AudioData", "lib/global/webcodecs/index.ts"),

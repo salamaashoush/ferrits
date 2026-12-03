@@ -1312,6 +1312,10 @@ impl<'a> Infer<'a> {
                                         );
                                         Ty::Error
                                     }
+                                    None if self.probing_fill => {
+                                        self.probing_fill_miss = true;
+                                        Ty::Error
+                                    }
                                     None => Ty::Num,
                                 }
                             }
