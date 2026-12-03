@@ -12349,8 +12349,38 @@ impl<'a> Infer<'a> {
             return None;
         }
         let what = if ctor { "constructor".to_string() } else { want.unwrap_or_default() };
-        let impl_fixed = m.value.params.items.len();
-        let impl_rest = m.value.params.rest.is_some();
+        let forwards_super = ctor
+            && m.value.params.items.is_empty()
+            && m.value.params.rest.is_none()
+            && m.value.body.as_ref().is_some_and(|b| {
+                b.statements.iter().any(|st| {
+                    matches!(
+                        st,
+                        Statement::ExpressionStatement(es)
+                            if matches!(
+                                es.expression.without_parentheses(),
+                                Expression::CallExpression(c)
+                                    if matches!(&c.callee, Expression::Super(_))
+                                        && c.arguments.len() == 1
+                                        && matches!(
+                                            &c.arguments[0],
+                                            Argument::SpreadElement(sp)
+                                                if matches!(sp.argument.without_parentheses(), Expression::Identifier(id) if id.name == "arguments")
+                                        )
+                            )
+                    )
+                })
+            });
+        let impl_fixed = if forwards_super {
+            decls.iter().map(|dm| dm.value.params.items.len()).max().unwrap_or(0)
+        } else {
+            m.value.params.items.len()
+        };
+        let impl_rest = if forwards_super {
+            decls.iter().any(|dm| dm.value.params.rest.is_some())
+        } else {
+            m.value.params.rest.is_some()
+        };
         let save = self.file;
         self.file = d;
         // If the `.d.ts` class itself is generic, bind its type parameters to

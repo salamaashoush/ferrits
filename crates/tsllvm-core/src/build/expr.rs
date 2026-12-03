@@ -729,6 +729,25 @@ impl<'a> Builder<'a> {
                 }
             };
         }
+        // A JS `Record<string, any>` flowing into a data layout (or a witness
+        // view over a data layout): box the record into `unknown`, extract the
+        // concrete layout via `unknown_shape_as`, and wrap in a witness if needed.
+        if let Ty::Dict(v) = ty.inner()
+            && matches!(v.inner(), Ty::Unknown | Ty::Any)
+            && let Ty::Shape(si) | Ty::Iface(si) = want.inner()
+            && !self.a.shapes[*si as usize].iface
+        {
+            let (boxed, bt, br) = self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
+            if matches!(want.inner(), Ty::Iface(_)) {
+                let shape_want = match want.nullish() {
+                    Some(n) => Ty::Shape(*si).opt_with(n),
+                    None => Ty::Shape(*si),
+                };
+                let (sh_rv, sh_t, sh_r) = self.convert(boxed, bt, br, &shape_want, Repr::F64);
+                return self.convert(sh_rv, sh_t, sh_r, want, wr);
+            }
+            return self.convert(boxed, bt, br, want, wr);
+        }
         // Out of a tagged value into one made of others: one function a pair,
         // because what it writes is an arm for every member the source may
         // hold, which for an `unknown` is every type the program boxes.

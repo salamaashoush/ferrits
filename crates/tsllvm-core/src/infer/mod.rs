@@ -1928,6 +1928,9 @@ impl Analysis {
         for t in self.narrow_call.values_mut() {
             rewrite(&viewed, t);
         }
+        for t in self.implied_narrow.values_mut() {
+            rewrite(&viewed, t);
+        }
         for rests in self.rest_members.values_mut() {
             for (member, rest) in rests {
                 rewrite(&viewed, member);

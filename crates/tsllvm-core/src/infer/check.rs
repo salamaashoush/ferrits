@@ -4370,30 +4370,76 @@ impl<'a> Infer<'a> {
                     }
                     got
                 }
-                (None, None) => match self.checked_assigned(id) {
-                    Some(t) => t,
-                    None if self.graph.unit(self.file).program.source_type.is_javascript() => {
-                        let target_sym = self.binding_sym(id);
-                        let is_for_in = target_sym.is_some_and(|tsym| {
+                (None, None) => {
+                    let js_incremental_dict = self.graph.unit(self.file).program.source_type.is_javascript()
+                        && self.binding_sym(id).is_some_and(|tsym| {
+                            let mut assigned_keys: Option<Vec<String>> = None;
+                            for n in self.sem().nodes().iter() {
+                                if let oxc_ast::AstKind::AssignmentExpression(a) = n.kind()
+                                    && a.operator == oxc_syntax::operator::AssignmentOperator::Assign
+                                    && let AssignmentTarget::AssignmentTargetIdentifier(aid) = &a.left
+                                    && self.sym_of(aid) == Some(tsym)
+                                    && let Expression::ObjectExpression(o) = a.right.without_parentheses()
+                                    && !o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)))
+                                {
+                                    let keys: Vec<String> = o
+                                        .properties
+                                        .iter()
+                                        .filter_map(|p| match p {
+                                            ObjectPropertyKind::ObjectProperty(pr) => crate::infer::prop_name(&pr.key),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    assigned_keys = Some(keys);
+                                    break;
+                                }
+                            }
+                            let Some(initial_keys) = assigned_keys else { return false };
                             self.sem().nodes().iter().any(|n| {
-                                matches!(
-                                    n.kind(),
-                                    oxc_ast::AstKind::ForInStatement(fi)
-                                        if matches!(
-                                            &fi.left,
-                                            ForStatementLeft::AssignmentTargetIdentifier(aid)
-                                                if self.sym_of(aid) == Some(tsym)
-                                        )
-                                )
+                                let oxc_ast::AstKind::AssignmentExpression(a) = n.kind() else {
+                                    return false;
+                                };
+                                match &a.left {
+                                    AssignmentTarget::StaticMemberExpression(sm) => {
+                                        matches!(sm.object.without_parentheses(), Expression::Identifier(oid) if self.sym_of(oid) == Some(tsym))
+                                            && !initial_keys.iter().any(|k| k == sm.property.name.as_str())
+                                    }
+                                    AssignmentTarget::ComputedMemberExpression(cm) => {
+                                        matches!(cm.object.without_parentheses(), Expression::Identifier(oid) if self.sym_of(oid) == Some(tsym))
+                                    }
+                                    _ => false,
+                                }
                             })
                         });
-                        if is_for_in { Ty::Str } else { Ty::Any }
+                    if js_incremental_dict {
+                        Ty::Dict(Arc::new(Ty::Any)).opt()
+                    } else {
+                        match self.checked_assigned(id) {
+                            Some(t) => t,
+                            None if self.graph.unit(self.file).program.source_type.is_javascript() => {
+                                let target_sym = self.binding_sym(id);
+                                let is_for_in = target_sym.is_some_and(|tsym| {
+                                    self.sem().nodes().iter().any(|n| {
+                                        matches!(
+                                            n.kind(),
+                                            oxc_ast::AstKind::ForInStatement(fi)
+                                                if matches!(
+                                                    &fi.left,
+                                                    ForStatementLeft::AssignmentTargetIdentifier(aid)
+                                                        if self.sym_of(aid) == Some(tsym)
+                                                )
+                                        )
+                                    })
+                                });
+                                if is_for_in { Ty::Str } else { Ty::Any }
+                            }
+                            None => {
+                                self.err(d.span, "declaration needs a type or an initializer");
+                                Ty::Error
+                            }
+                        }
                     }
-                    None => {
-                        self.err(d.span, "declaration needs a type or an initializer");
-                        Ty::Error
-                    }
-                },
+                }
             };
             let mut ty = ty;
             // `const k = "a"` is the literal `"a"`, as `tsc` types a `const`

@@ -7734,6 +7734,29 @@ impl<'a> Infer<'a> {
             };
             let sig = self.a.class_base_signatures.get(&cls).cloned()
                 .unwrap_or_else(|| self.a.classes[&base].constructor_type());
+            // Synthesized forwarding constructors (`constructor() { super(...arguments); }`)
+            // pass the derived constructor's own parameters straight to the base constructor.
+            let forward_arguments = c.arguments.len() == 1
+                && matches!(
+                    &c.arguments[0],
+                    Argument::SpreadElement(sp)
+                        if matches!(sp.argument.without_parentheses(), Expression::Identifier(id) if id.name == "arguments" && self.sym_of(id).is_none())
+                );
+            if forward_arguments {
+                let own_params = self.a.classes[&cls].ctor.clone().unwrap_or_default();
+                if own_params.len() < sig.min_args {
+                    self.err(
+                        c.span,
+                        format!("`super` takes at least {} argument(s), got {}", sig.min_args, own_params.len()),
+                    );
+                }
+                for (i, got) in own_params.iter().enumerate() {
+                    if let Some(want) = sig.params.get(i) {
+                        self.check_assign(c.span, got, want);
+                    }
+                }
+                return Ty::Void;
+            }
             self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, "`super`");
             return Ty::Void;
         }

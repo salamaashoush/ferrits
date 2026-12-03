@@ -978,6 +978,18 @@ impl<'a> Checker<'a> {
             }
             return t;
         }
+        // Boxed `Number` / `Boolean` wrapper objects are never constructed in
+        // tsllvm (`build/expr.rs` folds `x instanceof Number|Boolean` to `false`).
+        // Narrowing `assume_true` through the minimal `Number`/`Boolean` lib stub
+        // would produce `{}` and corrupt `typeof x === "number" || x instanceof Number`.
+        if let Expression::Identifier(id) = b.right.without_parentheses()
+            && matches!(id.name.as_str(), "Number" | "Boolean")
+            && self
+                .resolve_reference(f, id)
+                .is_none_or(|sym| self.symbols.globals.get(id.name.as_str()) == Some(&sym))
+        {
+            return if assume_true { self.never } else { t };
+        }
         let right_type = self.get_type_of_expression(f, &b.right);
         let object = self.global_type("Object").unwrap_or(self.error);
         if !self.is_type_derived_from(right_type, object) {

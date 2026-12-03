@@ -2047,7 +2047,20 @@ impl<'a> Infer<'a> {
                 match a.operator {
                     AssignmentOperator::Assign => {
                         let hint = (!matches!(target, Ty::Error)).then_some(&target);
+                        let assign_bound = match &a.left {
+                            AssignmentTarget::AssignmentTargetIdentifier(id)
+                                if self.graph.unit(self.file).program.source_type.is_javascript()
+                                    && matches!(a.right.without_parentheses(), Expression::ObjectExpression(_)) =>
+                            {
+                                self.sym_of(id).map(|s| (s, None))
+                            }
+                            _ => None,
+                        };
+                        let outer_bound = assign_bound.map(|s| self.bound_to.replace(s));
                         let got = self.tc_expr(&a.right, hint);
+                        if let Some(prev) = outer_bound {
+                            self.bound_to = prev;
+                        }
                         // An error with no stack stored reads as its header,
                         // so storing the absence would read back as a string
                         // where node's reads `undefined`.
@@ -2785,8 +2798,7 @@ impl<'a> Infer<'a> {
                         }
                     }
                 };
-                let filled_dict = if hint.is_none()
-                    && spread_dict.is_none()
+                let filled_dict = if spread_dict.is_none()
                     && self.graph.unit(self.file).program.source_type.is_javascript()
                 {
                     let is_param_default = self
@@ -2799,9 +2811,49 @@ impl<'a> Infer<'a> {
                                 oxc_ast::AstKind::FormalParameter(_)
                             )
                         });
-                    self.settled_container(o.node_id(), Empty::Dict).or_else(|| {
-                        (o.properties.is_empty() && !is_param_default)
-                            .then(|| Ty::Dict(Arc::new(Ty::Any)))
+                    let base = if hint.is_none() {
+                        self.settled_container(o.node_id(), Empty::Dict).or_else(|| {
+                            (o.properties.is_empty() && !is_param_default)
+                                .then(|| Ty::Dict(Arc::new(Ty::Any)))
+                        })
+                    } else {
+                        None
+                    };
+                    // JS incremental object construction (`const o = { view }; o.depthLoadOp = ...; o[k] = ...`):
+                    // if a local variable receiving an unhinted/any-hinted JS object literal later
+                    // receives property writes for keys not in the literal (or computed writes),
+                    // hold it as a dynamic `Record<string, any>`.
+                    base.or_else(|| {
+                        if !hint.is_none_or(|h| matches!(h.inner(), Ty::Unknown | Ty::Any))
+                            || o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)))
+                        {
+                            return None;
+                        }
+                        let Some((root, None)) = self.bound_to else { return None };
+                        let initial_keys: Vec<String> = o
+                            .properties
+                            .iter()
+                            .filter_map(|p| match p {
+                                ObjectPropertyKind::ObjectProperty(pr) => prop_name(&pr.key),
+                                _ => None,
+                            })
+                            .collect();
+                        let has_extra_write = self.sem().nodes().iter().any(|node| {
+                            let oxc_ast::AstKind::AssignmentExpression(a) = node.kind() else {
+                                return false;
+                            };
+                            match &a.left {
+                                AssignmentTarget::StaticMemberExpression(sm) => {
+                                    matches!(sm.object.without_parentheses(), Expression::Identifier(id) if self.sym_of(id) == Some(root))
+                                        && !initial_keys.iter().any(|k| k == sm.property.name.as_str())
+                                }
+                                AssignmentTarget::ComputedMemberExpression(cm) => {
+                                    matches!(cm.object.without_parentheses(), Expression::Identifier(id) if self.sym_of(id) == Some(root))
+                                }
+                                _ => false,
+                            }
+                        });
+                        has_extra_write.then(|| Ty::Dict(Arc::new(Ty::Any)))
                     })
                 } else {
                     None
@@ -3560,6 +3612,15 @@ impl<'a> Infer<'a> {
         let hint = self.spread_hint(arg, want);
         let t = self.tc_expr(arg, hint.as_ref());
         if t.is_opt() && self.a.enumerable_fields(t.inner()).is_some() {
+            // In JS units, `{ ...this._fillStyle }` may spread a nullable field
+            // whose `!` assertion was erased; if the target layout requires its
+            // fields, assert presence at runtime rather than marking every field optional.
+            if self.graph.unit(self.file).program.source_type.is_javascript()
+                && want.is_some_and(|w| w.fields.iter().any(|f| !f.may_be_absent()))
+            {
+                self.a.implied_present.insert(arg.node_id());
+                return (t.inner().clone(), false);
+            }
             return (t.inner().clone(), true);
         }
         (t, false)

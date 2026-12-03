@@ -1358,17 +1358,25 @@ impl<'a> Builder<'a> {
 
         if let Some((m, _)) = declared {
             let params = info.ctor.clone().unwrap_or_default();
-            for (i, p) in m.value.params.items.iter().enumerate() {
-                let ty = params.get(i).cloned().unwrap_or(Ty::Void);
-                let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
-                self.bind_param(&p.pattern, p.initializer.as_deref(), ty, repr);
-            }
-            if let Some(rest) = &m.value.params.rest {
-                let i = m.value.params.items.len();
-                let ty = params.get(i).cloned().unwrap_or(Ty::Void);
-                let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
-                let l = self.bind_param(&rest.rest.argument, None, ty, repr);
-                self.own_rest(&rest.rest.argument, l);
+            if m.value.params.items.is_empty() && m.value.params.rest.is_none() && !params.is_empty() {
+                for (i, ty) in params.iter().enumerate() {
+                    let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                    let l = self.body.new_local(ty.clone(), repr, Some(format!("arg{i}")));
+                    self.body.params.push(l);
+                }
+            } else {
+                for (i, p) in m.value.params.items.iter().enumerate() {
+                    let ty = params.get(i).cloned().unwrap_or(Ty::Void);
+                    let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                    self.bind_param(&p.pattern, p.initializer.as_deref(), ty, repr);
+                }
+                if let Some(rest) = &m.value.params.rest {
+                    let i = m.value.params.items.len();
+                    let ty = params.get(i).cloned().unwrap_or(Ty::Void);
+                    let repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                    let l = self.bind_param(&rest.rest.argument, None, ty, repr);
+                    self.own_rest(&rest.rest.argument, l);
+                }
             }
         }
 

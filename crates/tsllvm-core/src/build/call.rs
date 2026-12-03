@@ -1601,12 +1601,56 @@ impl<'a> Builder<'a> {
         };
         let info = self.a.classes[&base].clone();
         let params = info.ctor.clone().unwrap_or_default();
-        let packed = self.lower_arguments(&c.arguments, c.span, &params, &info.ctor_repr, info.ctor_rest)?;
-        let mut call_args = packed.values;
-        if info.ctor_takes_argc() {
-            self.pad_argument_slots(&mut call_args, &params, &info.ctor_repr);
-            call_args.push(packed.count);
-        }
+        let forward_arguments = c.arguments.len() == 1
+            && matches!(
+                &c.arguments[0],
+                Argument::SpreadElement(sp)
+                    if matches!(sp.argument.without_parentheses(), Expression::Identifier(id) if id.name == "arguments" && self.sym_of_ref(id).is_none())
+            );
+        let call_args = if forward_arguments {
+            let own_info = self.a.classes[&cls].clone();
+            let own_params = own_info.ctor.clone().unwrap_or_default();
+            let own_reprs = own_info.ctor_repr.clone();
+            let mut vals = Vec::new();
+            for (i, want_ty) in params.iter().enumerate() {
+                let want_repr = info.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                if let (Some(&param_local), Some(got_ty)) = (self.body.params.get(i + 1), own_params.get(i)) {
+                    let got_repr = own_reprs.get(i).copied().unwrap_or(Repr::F64);
+                    let (rv, t, r) = self.convert(
+                        RValue::Use(Operand::Copy(Place::Local(param_local))),
+                        got_ty.clone(),
+                        got_repr,
+                        want_ty,
+                        want_repr,
+                    );
+                    vals.push(self.materialise(rv, t, r));
+                } else {
+                    break;
+                }
+            }
+            self.pad_argument_slots(&mut vals, &params, &info.ctor_repr);
+            if info.ctor_takes_argc() {
+                let argc = if own_info.ctor_takes_argc() {
+                    self.body
+                        .params
+                        .get(1 + own_params.len())
+                        .map(|&l| Operand::Copy(Place::Local(l)))
+                        .unwrap_or(Operand::Const(Const::Int(own_params.len() as i64)))
+                } else {
+                    Operand::Const(Const::Int(own_params.len() as i64))
+                };
+                vals.push(argc);
+            }
+            vals
+        } else {
+            let packed = self.lower_arguments(&c.arguments, c.span, &params, &info.ctor_repr, info.ctor_rest)?;
+            let mut call_args = packed.values;
+            if info.ctor_takes_argc() {
+                self.pad_argument_slots(&mut call_args, &params, &info.ctor_repr);
+                call_args.push(packed.count);
+            }
+            call_args
+        };
         let mut args = vec![Operand::Copy(Place::Local(this))];
         args.extend(call_args);
         // A base with no constructor and no field initialisers has no body to

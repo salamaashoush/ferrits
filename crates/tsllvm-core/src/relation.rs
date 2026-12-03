@@ -186,6 +186,21 @@ impl TypeRelation<'_> {
         {
             return true;
         }
+        // In untyped JS units, a dynamic `Record<string, any>` (from object
+        // spreads or incremental property construction) converts into a data
+        // layout via `unknown_shape_as` (`from_record` fast path).
+        if self.js_erased
+            && let Ty::Dict(v) = got.inner()
+            && matches!(v.inner(), Ty::Unknown | Ty::Any)
+            && let Ty::Shape(si) | Ty::Iface(si) = want.inner()
+            && !self.a.shapes[*si as usize].iface
+            && (!got.is_opt() || want.is_opt())
+        {
+            if !self.type_level {
+                self.compatible(got, &Ty::Unknown);
+            }
+            return true;
+        }
         // `T | Promise<T>` where the value or a promise of it is wanted: each
         // member is one of the two, and both are the pointer the type holds.
         if let (Ty::Sum(_), Ty::Awaitable(_)) = (got.inner(), want)
