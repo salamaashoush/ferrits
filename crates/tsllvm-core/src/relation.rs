@@ -31,6 +31,9 @@ pub(crate) struct TypeRelation<'a> {
     /// boxed into one, and nothing is recorded as boxed or viewed, no value
     /// being about to go anywhere.
     pub type_level: bool,
+    /// Untyped JS unit: string literal unions erased to `string` share the
+    /// exact same `TsStr*` runtime representation as `Ty::Str`.
+    pub js_erased: bool,
 }
 
 impl TypeRelation<'_> {
@@ -174,6 +177,13 @@ impl TypeRelation<'_> {
             return true;
         }
         if got.assignable_to(want) {
+            return true;
+        }
+        if self.js_erased
+            && matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+            && matches!(want.inner(), Ty::StrSet(_) | Ty::StrLit(_))
+            && (!got.is_opt() || want.is_opt())
+        {
             return true;
         }
         // `T | Promise<T>` where the value or a promise of it is wanted: each

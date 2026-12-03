@@ -16,7 +16,7 @@ impl<'a> Builder<'a> {
         let assuming = std::cell::RefCell::default();
         let widened = std::cell::RefCell::default();
         let viewed = std::cell::RefCell::default();
-        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
+        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
         relation.asserted(got, want)
     }
 
@@ -28,7 +28,7 @@ impl<'a> Builder<'a> {
         let assuming = std::cell::RefCell::default();
         let widened = std::cell::RefCell::default();
         let viewed = std::cell::RefCell::default();
-        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
+        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
         relation.compatible(a, b) || relation.compatible(b, a) || relation.asserted(a, b).is_some()
     }
 
@@ -38,7 +38,7 @@ impl<'a> Builder<'a> {
         let assuming = std::cell::RefCell::default();
         let widened = std::cell::RefCell::default();
         let viewed = std::cell::RefCell::default();
-        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
+        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
         relation.taken_by_all(types)
     }
 

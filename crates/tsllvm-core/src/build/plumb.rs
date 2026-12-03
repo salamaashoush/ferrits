@@ -1095,7 +1095,7 @@ impl<'a> Builder<'a> {
         let widened = std::cell::RefCell::default();
         let viewed = std::cell::RefCell::default();
         let relation = crate::relation::TypeRelation {
-            a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false,
+            a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: true,
         };
         let narrow = &self.a.shapes[slot as usize];
         self.a.shapes[layout as usize]

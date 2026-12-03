@@ -826,7 +826,7 @@ impl<'a> Builder<'a> {
                     let viewed = std::cell::RefCell::default();
                     let relation = crate::relation::TypeRelation {
                         a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed,
-                        no_views: false, type_level: false,
+                        no_views: false, type_level: false, js_erased: true,
                     };
                     relation.compatible(&f.ty, &Ty::Unknown) || !f.ty.is_opt()
                 })

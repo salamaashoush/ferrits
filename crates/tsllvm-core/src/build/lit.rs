@@ -1795,6 +1795,19 @@ impl<'a> Builder<'a> {
 
     pub(in crate::build) fn object_lit(&mut self, o: &'a ObjectExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node_ty = self.node_ty(o.node_id());
+        if self.a.mixin_objects.contains(&o.node_id()) {
+            if let Ty::Shape(idx) = node_ty.inner() {
+                let rv = RValue::Object {
+                    shape: *idx,
+                    fields: Vec::new(),
+                    present: crate::mir::Presence::default(),
+                    on_stack: false,
+                    spread: Vec::new(),
+                };
+                return Ok((rv, node_ty, Repr::F64));
+            }
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), node_ty, Repr::F64));
+        }
         if let Ty::Dict(v) = node_ty.inner() {
             let v = (**v).clone();
             return self.dict_lit(o, &v, node_ty.inner().clone());

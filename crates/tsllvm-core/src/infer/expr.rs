@@ -2680,7 +2680,8 @@ impl<'a> Infer<'a> {
             Expression::ObjectExpression(o) if self.a.mixin_objects.contains(&o.node_id()) => {
                 // Members of this mixin object are typed directly as methods,
                 // accessors, and fields of their target class (`tc_class_mixins`).
-                Ty::Shape(self.intern_spelled(Vec::new()))
+                hint.cloned()
+                    .unwrap_or_else(|| Ty::Shape(self.intern_spelled(Vec::new())))
             }
             Expression::ObjectExpression(o) => {
                 // A record is what the literal is when a record is what the
@@ -2727,8 +2728,10 @@ impl<'a> Infer<'a> {
                             }
                             _ => false,
                         };
+                        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
                         let mut values = UnionParts::default();
                         let mut any = false;
+                        let mut any_val = false;
                         for t in &sources {
                             if names_layout {
                                 break;
@@ -2759,10 +2762,27 @@ impl<'a> Infer<'a> {
                                         }
                                     }
                                 }
+                                // In JS units, spreading `any`/`unknown`, an arbitrary
+                                // union, or an optional object builds a `Record<string, any>`
+                                // via `spread_into_record`.
+                                Ty::Unknown | Ty::Sum(_) if is_js => {
+                                    any = true;
+                                    any_val = true;
+                                    let _ = self.compatible(t, &Ty::Unknown);
+                                }
+                                _ if is_js && t.is_opt() => {
+                                    any = true;
+                                    any_val = true;
+                                    let _ = self.compatible(t, &Ty::Unknown);
+                                }
                                 _ => {}
                             }
                         }
-                        any.then(|| Ty::Dict(Arc::new(self.assemble_union(o.span, values))))
+                        if any_val {
+                            Some(Ty::Dict(Arc::new(Ty::Any)))
+                        } else {
+                            any.then(|| Ty::Dict(Arc::new(self.assemble_union(o.span, values))))
+                        }
                     }
                 };
                 let filled_dict = if hint.is_none()
@@ -2834,6 +2854,12 @@ impl<'a> Infer<'a> {
                                 // whatever they have, which a record of
                                 // `unknown`s has room for and no other has.
                                 _ if self.spreads_whatever(&from) && matches!(v.inner(), Ty::Unknown | Ty::Any) => {}
+                                _ if self.graph.unit(self.file).program.source_type.is_javascript()
+                                    && matches!(v.inner(), Ty::Unknown | Ty::Any)
+                                    && matches!(from.inner(), Ty::Sum(_) | Ty::Undef | Ty::Null) =>
+                                {
+                                    let _ = self.compatible(&from, &Ty::Unknown);
+                                }
                                 other => self.err(
                                     sp.span,
                                     format!("spreading `{}` into a record needs a record", self.a.show(other)),
@@ -4014,8 +4040,19 @@ impl<'a> Infer<'a> {
                     return Ty::Num;
                 }
                 let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
-                let js_num = |t: &Ty| t.is_num() || (t.inner().is_num() && t.nullish().is_some_and(|n| !n.null));
-                if is_js && js_num(&l) && js_num(&r) {
+                let js_bit_ok = |t: &Ty| -> bool {
+                    match t.inner() {
+                        Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef => true,
+                        Ty::Sum(u) => self.a.sums[*u as usize].members.iter().all(|m| {
+                            matches!(
+                                m.inner(),
+                                Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef
+                            )
+                        }),
+                        _ => false,
+                    }
+                };
+                if is_js && js_bit_ok(&l) && js_bit_ok(&r) {
                     return Ty::Num;
                 }
                 if !l.is_num() || !r.is_num() {
@@ -4056,8 +4093,19 @@ impl<'a> Infer<'a> {
                     return Ty::Num;
                 }
                 let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
-                let js_num = |t: &Ty| t.is_num() || (t.inner().is_num() && t.nullish().is_some_and(|n| !n.null));
-                if is_js && js_num(&l) && js_num(&r) {
+                let js_bit_ok = |t: &Ty| -> bool {
+                    match t.inner() {
+                        Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef => true,
+                        Ty::Sum(u) => self.a.sums[*u as usize].members.iter().all(|m| {
+                            matches!(
+                                m.inner(),
+                                Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef
+                            )
+                        }),
+                        _ => false,
+                    }
+                };
+                if is_js && js_bit_ok(&l) && js_bit_ok(&r) {
                     return Ty::Num;
                 }
                 if !l.is_num() || !r.is_num() {

@@ -112,6 +112,7 @@ impl<'a> Infer<'a> {
             viewed: &self.viewed,
             no_views: false,
             type_level: false,
+            js_erased: self.graph.unit(self.file).program.source_type.is_javascript(),
         }
     }
 
@@ -640,6 +641,7 @@ impl<'a> Infer<'a> {
         // a later pass, which keeps the class from counting as settled.
         let mut retry: HashSet<String> = HashSet::default();
         self.remade_classes.clear();
+        let mut break_cycle = false;
         loop {
             // Sources and instantiations are registered in one place for
             // ordinary, namespace, local and generic classes. New classes can
@@ -1040,7 +1042,16 @@ impl<'a> Infer<'a> {
                 };
                 if receiver { self.this_sym.pop(); }
                 self.quiet = quiet;
-                if std::mem::take(&mut self.member_read_pending) { return true; }
+                let read_pending = std::mem::take(&mut self.member_read_pending);
+                if read_pending {
+                    let concrete = break_cycle
+                        && found.as_ref().is_some_and(|ty| {
+                            !matches!(ty, Ty::Error | Ty::Never | Ty::Void) && *ty != PENDING
+                        });
+                    if !concrete {
+                        return true;
+                    }
+                }
                 let Some(ty) = found else {
                     if let Some(sig) = &signature {
                         changed |= self.pending_member_returns.remove(&sig.ll_name);
@@ -1105,7 +1116,13 @@ impl<'a> Infer<'a> {
                 changed = true;
                 false
             });
-            if !changed && !added { break; }
+            if changed || added {
+                break_cycle = false;
+            } else if !break_cycle && !pending.is_empty() {
+                break_cycle = true;
+            } else {
+                break;
+            }
         }
         // A class nothing of which is left to infer is passed over whole from
         // now on, until it is made again from blank.

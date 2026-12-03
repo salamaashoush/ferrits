@@ -1124,7 +1124,7 @@ impl<'a> Builder<'a> {
                     let assuming = std::cell::RefCell::default();
                     let widened = std::cell::RefCell::default();
                     let viewed = std::cell::RefCell::default();
-                    let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
+                    let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
                     let plan: Vec<(Ty, Option<Ty>)> = from
                         .iter()
                         .map(|m| {
@@ -1959,7 +1959,7 @@ impl<'a> Builder<'a> {
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
             self.a.tagged_members(of).unwrap_or_default().into_iter().filter_map(|member| {
                 let Ty::Class(c) = &member else { return None };
                 if relation.satisfies_view(&member, shape) {
@@ -1979,7 +1979,7 @@ impl<'a> Builder<'a> {
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
             let mut sources = self.a.tagged_members(of).unwrap_or_default();
             if sources.contains(&Ty::Described) { sources.extend(self.a.described.iter().cloned()); }
             // A view's data is a pointer, so a number or a boolean the cell
@@ -2085,7 +2085,7 @@ impl<'a> Builder<'a> {
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false };
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
             let functions = || self.a.described.iter().filter(|source| matches!(source, Ty::Fn(_)) && **source != want);
             let taken = |source: &Ty| relation.compatible(source, &want);
             (
@@ -2252,7 +2252,7 @@ impl<'a> Builder<'a> {
         let assuming = std::cell::RefCell::default();
         let widened = std::cell::RefCell::default();
         let viewed = std::cell::RefCell::default();
-        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
+        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
         relation.compatible(got, want)
     }
 
@@ -2261,7 +2261,7 @@ impl<'a> Builder<'a> {
         let assuming = std::cell::RefCell::default();
         let widened = std::cell::RefCell::default();
         let viewed = std::cell::RefCell::default();
-        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
+        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
         relation.same_word(x, y)
     }
 
@@ -2373,7 +2373,7 @@ impl<'a> Builder<'a> {
                 let assuming = std::cell::RefCell::default();
                 let widened = std::cell::RefCell::default();
                 let viewed = std::cell::RefCell::default();
-                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
+                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
                 members
                     .iter()
                     .find(|m| relation.member_converts(ty, m))
@@ -3434,7 +3434,7 @@ impl<'a> Builder<'a> {
                     _ => false,
                 };
                 let views = view && matches!(source.inner(), Ty::Iface(_) | Ty::Shape(_) | Ty::Class(_));
-                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: !views, type_level: false };
+                let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: !views, type_level: false, js_erased: false };
                 let whole = relation.compatible(&source, ty);
                 let present = !whole && views && source.is_opt() && !ty.is_opt() && relation.compatible(source.inner(), ty);
                 (*source.inner() != Ty::Unknown && (whole || present), present)
@@ -4745,7 +4745,7 @@ impl<'a> Builder<'a> {
             return Ok(self.integer_float_cmp(integer, limit, op));
         }
 
-        let (l, lt, lr) = if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+        let (l, lt, lr) = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
             && !lt.is_num()
             && !(lt.is_opt() && lt.inner().is_num())
         {
@@ -4754,7 +4754,7 @@ impl<'a> Builder<'a> {
         } else {
             (l, lt, lr)
         };
-        let (r, rt, rr) = if matches!(op, BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+        let (r, rt, rr) = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
             && !rt.is_num()
             && !(rt.is_opt() && rt.inner().is_num())
         {

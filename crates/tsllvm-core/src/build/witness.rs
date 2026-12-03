@@ -1700,7 +1700,7 @@ impl<'a> Builder<'a> {
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: me.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
+            let relation = crate::relation::TypeRelation { a: me.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: true };
             let has = |name: &str| -> Option<Ty> {
                 match t {
                     Ty::Shape(s) => me.a.shapes[*s as usize].fields.iter().find(|f| f.name == name).map(|f| f.ty.clone()),
@@ -1755,7 +1755,7 @@ impl<'a> Builder<'a> {
         let assuming = std::cell::RefCell::default();
         let widened = std::cell::RefCell::default();
         let viewed = std::cell::RefCell::default();
-        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false };
+        let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: true };
         let mut candidates: Vec<(bool, u32, Ty)> = Vec::new();
         for i in 0..self.a.shapes.len() as u32 {
             let sh = &self.a.shapes[i as usize];
