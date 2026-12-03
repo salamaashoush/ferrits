@@ -345,6 +345,15 @@ impl<'a> Builder<'a> {
         call: &'a CallExpression<'a>,
         bail: BlockId,
     ) -> R<(RValue, Ty, Repr)> {
+        if call.optional
+            && let Expression::StaticMemberExpression(m) = &call.callee
+            && let Some(as_ns) = self.global_name(&m.object)
+            && matches!(as_ns.as_str(), "globalThis" | "global")
+            && crate::api::find("globalThis", m.property.name.as_str()).is_none()
+            && self.node_ty(call.node_id()) == Ty::Undef
+        {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64));
+        }
         if let Expression::StaticMemberExpression(m) = &call.callee {
             let base = self.chain_base(self.property_receiver(&m.object, m.node_id()), m.optional, bail)?;
             // `o.m?.()` puts the link on the property rather than on

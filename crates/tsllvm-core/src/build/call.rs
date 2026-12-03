@@ -2813,6 +2813,9 @@ impl<'a> Builder<'a> {
                     if let Some(v) = self.global_fn(&prop, c, ty.clone(), repr)? {
                         return Ok(v);
                     }
+                    if c.optional && ty == Ty::Undef {
+                        return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64));
+                    }
                     return self.static_table_call(c, "globalThis", &prop, ty, repr);
                 }
                 "global" => {
@@ -2936,6 +2939,74 @@ impl<'a> Builder<'a> {
                         ty,
                         Repr::F64,
                     ));
+                }
+                "Object"
+                    if prop == "freeze"
+                        && self.graph.unit(self.file).program.source_type.is_javascript()
+                        && c.arguments.len() == 1 =>
+                {
+                    if let Some(e) = c.arguments[0].as_expression() {
+                        let (rv, at, ar) = self.expr(e)?;
+                        return Ok(self.convert(rv, at, ar, &ty, repr));
+                    }
+                    return Ok((RValue::Use(zero_of(&ty, repr)), ty, repr));
+                }
+                "Object"
+                    if prop == "defineProperties"
+                        && self.graph.unit(self.file).program.source_type.is_javascript()
+                        && c.arguments.len() == 2 =>
+                {
+                    let (trv, tt, tr) = match c.arguments[0].as_expression() {
+                        Some(e) => {
+                            let (rv, t, r) = self.expr(e)?;
+                            let v = self.materialise(rv, t.clone(), r);
+                            (RValue::Use(v), t, r)
+                        }
+                        None => (RValue::Use(zero_of(&ty, repr)), ty.clone(), repr),
+                    };
+                    if let Some(e) = c.arguments[1].as_expression() {
+                        let (rv, dt, dr) = self.expr(e)?;
+                        let _ = self.materialise(rv, dt, dr);
+                    }
+                    return Ok(self.convert(trv, tt, tr, &ty, repr));
+                }
+                "Object"
+                    if prop == "defineProperty"
+                        && self.graph.unit(self.file).program.source_type.is_javascript()
+                        && c.arguments.len() == 3 =>
+                {
+                    let (target, tt, tr) = match c.arguments[0].as_expression() {
+                        Some(e) => {
+                            let (rv, t, r) = self.expr(e)?;
+                            (self.materialise(rv, t.clone(), r), t, r)
+                        }
+                        None => return Ok((RValue::Use(zero_of(&ty, repr)), ty, repr)),
+                    };
+                    let key = match c.arguments[1].as_expression() {
+                        Some(e) => {
+                            let (rv, kt, kr) = self.expr(e)?;
+                            Some((self.materialise(rv, kt.clone(), kr), kt, kr))
+                        }
+                        None => None,
+                    };
+                    let desc = match c.arguments[2].as_expression() {
+                        Some(e) => {
+                            let (rv, dt, dr) = self.expr(e)?;
+                            Some((self.materialise(rv, dt.clone(), dr), dt, dr))
+                        }
+                        None => None,
+                    };
+                    if let Ty::Dict(ref vty) = *tt.inner()
+                        && let Some((k_op, kt, kr)) = key
+                        && let Some((d_op, dt, _)) = desc
+                        && let Some((val_rv, vt, vr)) = self.named_field_value(&d_op, &dt, "value", m.span)?
+                    {
+                        let k_str = self.to_string_op(k_op, &kt, kr, m.span)?;
+                        let (crv, ct, cr) = self.convert(val_rv, vt, vr, vty, Repr::F64);
+                        let val_op = self.materialise(crv, ct, cr);
+                        self.dict_set(target.clone(), k_str, val_op);
+                    }
+                    return Ok(self.convert(RValue::Use(target), tt, tr, &ty, repr));
                 }
                 "Array" if prop == "from" => return self.array_from(c, ty, repr, m.span),
                 // Any static the table names. `Object`, `Promise`,

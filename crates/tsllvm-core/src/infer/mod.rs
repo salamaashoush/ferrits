@@ -3084,6 +3084,8 @@ pub struct Analysis {
     pub any_news: HashSet<(u32, NodeId)>,
     /// Dynamic `x instanceof CtorVal` where the RHS is a runtime constructor value.
     pub dynamic_instanceof: HashSet<(u32, NodeId)>,
+    /// JS dynamic `<local>.prototype.<prop> = rhs` writes ignored in closed-world AOT.
+    pub ignored_proto_writes: HashSet<NodeId>,
     /// Concrete classes whose constructor is evaluated as a runtime value.
     pub class_values: HashSet<String>,
     /// A name read off a layout that also takes any other key, where the

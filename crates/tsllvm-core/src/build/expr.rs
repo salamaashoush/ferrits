@@ -452,6 +452,11 @@ impl<'a> Builder<'a> {
                         Repr::Int,
                     ));
                 }
+                if self.a.ignored_proto_writes.contains(&a.node_id()) {
+                    let ty = self.node_ty(a.node_id());
+                    let zero = zero_of(&ty, Repr::F64);
+                    return Ok((RValue::Use(zero), ty, Repr::F64));
+                }
                 self.assign(a)
             }
             Expression::ConditionalExpression(c) => self.conditional(c),
@@ -1930,6 +1935,25 @@ impl<'a> Builder<'a> {
                     return self.convert(RValue::Use(o), held, Repr::F64, w, wr);
                 }
                 if inner.is_ptr() {
+                    if inner.as_ref() == w {
+                        return (rv, w.clone(), wr);
+                    }
+                    if w.is_ptr() {
+                        let o = self.materialise(rv, ty.clone(), repr);
+                        let absent = self.is_nullish(o.clone(), &ty);
+                        let (yes, no, join) = (self.fresh(), self.fresh(), self.fresh());
+                        let out = self.temp(w.clone(), wr);
+                        self.terminate(Term::If { cond: absent, then: yes, else_: no });
+                        self.start(yes);
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(w, wr))));
+                        self.terminate(Term::Goto(join));
+                        self.start(no);
+                        let (crv, _, _) = self.convert(RValue::Use(o), (**inner).clone(), repr, w, wr);
+                        self.emit(StmtKind::Assign(Place::Local(out), crv));
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                        return (RValue::Use(Operand::Copy(Place::Local(out))), w.clone(), wr);
+                    }
                     self.convert(rv, (**inner).clone(), repr, w, wr)
                 } else {
                     let held = (**inner).clone();

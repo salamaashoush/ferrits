@@ -2034,6 +2034,23 @@ impl<'a> Infer<'a> {
                     if self.is_ext_write(m) {
                         return Ty::Void;
                     }
+                    // In JS units, dynamic prototype patching on a local/parameter
+                    // constructor (`e.prototype.toName = function(f) { ... }`) cannot
+                    // mutate a closed-world class vtable; typecheck the RHS with
+                    // `this: any` and mark the write as ignored.
+                    if self.graph.unit(self.file).program.source_type.is_javascript()
+                        && let Expression::StaticMemberExpression(inner) = &m.object
+                        && inner.property.name.as_str() == "prototype"
+                        && let Expression::Identifier(base) = &inner.object
+                        && self.sym_of(base).is_some()
+                        && self.class_value(&inner.object).is_none()
+                    {
+                        self.this_sym.push(Ty::Any);
+                        let got = self.tc_expr(&a.right, None);
+                        self.this_sym.pop();
+                        self.a.ignored_proto_writes.insert(a.node_id());
+                        return got;
+                    }
                     if let Some(msg) = self.extension_write(m) {
                         self.err(m.span, msg);
                         // The right side is still typed, so a mistake inside

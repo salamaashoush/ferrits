@@ -1910,6 +1910,26 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, ty, Repr::F64));
         }
+        // In JS units, `new Function(...)` compiles in CSP-enforced AOT mode,
+        // throwing a runtime TypeError so `try { new Function(...) } catch {}`
+        // feature detection selects the safe AOT fallback path.
+        if cname == "Function" && self.graph.unit(self.file).program.source_type.is_javascript() {
+            let ty = self.node_ty(n.node_id());
+            for arg in &n.arguments {
+                if let Some(e) = arg.as_expression() {
+                    let (rv, at, ar) = self.expr(e)?;
+                    let _ = self.materialise(rv, at, ar);
+                }
+            }
+            let message = self.intern("Code generation from strings disallowed for this context");
+            let call = self.rt_call("ts_type_error", vec![Operand::Const(Const::Str(message))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Unreachable);
+            let dead = self.fresh();
+            self.start(dead);
+            let zero = zero_of(&ty, Repr::F64);
+            return Ok((RValue::Use(zero), ty, Repr::F64));
+        }
         // Both `tty` constructibles are the one stream over a descriptor the
         // program opened. `ts_tty_open` refuses one that is not a terminal,
         // which is what node does rather than answering a stream that reports

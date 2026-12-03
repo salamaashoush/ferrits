@@ -179,16 +179,37 @@ impl TypeRelation<'_> {
         if got.assignable_to(want) {
             return true;
         }
-        // In JS units, widened `string` values flow into literal/union-of-literal
-        // positions (identical `TsStr*` representation); preserve distinct string
+        // In JS units, widened primitive values flow into literal/union-of-literal
+        // positions (identical runtime representation); preserve distinct string
         // literals (`"texture"` vs `"fill"`, `"webgpu"` vs `"2d"`) so overload
         // selection and discriminated-union matching stay exact.
-        if self.js_erased
-            && matches!(got.inner(), Ty::Str)
-            && matches!(want.inner(), Ty::StrSet(_) | Ty::StrLit(_))
-            && (!got.is_opt() || want.is_opt())
-        {
-            return true;
+        if self.js_erased && (!got.is_opt() || want.is_opt()) {
+            match (got.inner(), want.inner()) {
+                (Ty::Str, Ty::StrSet(_) | Ty::StrLit(_))
+                | (Ty::Num, Ty::NumSet(_))
+                | (Ty::Bool, Ty::BoolLit(_)) => return true,
+                (Ty::StrSet(g), Ty::StrSet(w)) if g.iter().any(|s| w.contains(s)) => return true,
+                _ => {}
+            }
+        }
+        // In untyped JS units (`strictNullChecks: false`), `null` / `undefined`
+        // and optional values flow into non-optional positions (e.g. `this._x = null`
+        // in `destroy()`, `let x = map[k]; fn(x)`). `build/expr.rs` converts
+        // absent values to the target's zero/null representation safely.
+        if self.js_erased && !want.is_opt() {
+            if matches!(got, Ty::Null) && (want.is_num() || want.is_ptr()) {
+                return true;
+            }
+            if matches!(got, Ty::Undef) && want.is_ptr() {
+                return true;
+            }
+            if got.is_opt()
+                && !matches!(got.inner(), Ty::Null | Ty::Undef)
+                && !matches!(want, Ty::Void | Ty::Never | Ty::Error | Ty::Null | Ty::Undef)
+                && self.compatible(got.inner(), want)
+            {
+                return true;
+            }
         }
         // In untyped JS units, a dynamic `Record<string, any>` (from object
         // spreads or incremental property construction) converts into a data

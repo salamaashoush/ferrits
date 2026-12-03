@@ -4404,10 +4404,31 @@ impl<'a> Infer<'a> {
                     if let Some(first) = &provisional {
                         self.self_typed_agrees(first, &got, id.name.as_str(), e.span());
                     }
-                    // In JS units, a mutable `let`/`var` initialized to a primitive
-                    // (`let key = n; key = `${key}.${k}`` or `var prefix = '~'; prefix = false`)
-                    // and reassigned a different primitive widens to their union.
+                    // In JS units, a mutable `let x = null;` that is reassigned
+                    // later widens to include its assigned type (or `any`).
                     if decl.kind != VariableDeclarationKind::Const
+                        && self.graph.unit(self.file).program.source_type.is_javascript()
+                        && got == Ty::Null
+                        && self.sem().scoping().symbol_is_mutated(id.symbol_id())
+                    {
+                        match self.checked_assigned(id) {
+                            Some(t) if !matches!(t, Ty::Null | Ty::Error | Ty::Never | Ty::Void) => {
+                                let t = if matches!(t.inner(), Ty::Array(e) if **e == Ty::Never) {
+                                    match t.nullish() {
+                                        Some(n) => Ty::Array(Arc::new(Ty::Any)).opt_with(n),
+                                        None => Ty::Array(Arc::new(Ty::Any)),
+                                    }
+                                } else {
+                                    t
+                                };
+                                let mut parts = UnionParts::default();
+                                self.collect_member(Ty::Null, &mut parts);
+                                self.collect_member(t, &mut parts);
+                                self.assemble_union(d.span, parts)
+                            }
+                            _ => Ty::Any,
+                        }
+                    } else if decl.kind != VariableDeclarationKind::Const
                         && self.graph.unit(self.file).program.source_type.is_javascript()
                         && matches!(got.widen_lits(), Ty::Num | Ty::Str | Ty::Bool)
                         && let Some(tsym) = self.binding_sym(id)

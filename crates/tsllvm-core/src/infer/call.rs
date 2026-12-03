@@ -3994,6 +3994,18 @@ impl<'a> Infer<'a> {
             self.err(n.span, why.to_string());
             return Ty::Error;
         }
+        // In JS units, `new Function(...)` compiles in CSP-enforced AOT mode:
+        // it typechecks as an arbitrary callable and throws a runtime TypeError
+        // matching browsers without `'unsafe-eval'`, letting `try { new Function(...) } catch {}`
+        // feature-detection select the safe AOT fallback path.
+        if cname == "Function" && self.graph.unit(self.file).program.source_type.is_javascript() {
+            for arg in &n.arguments {
+                if let Some(e) = arg.as_expression() {
+                    self.tc_expr(e, None);
+                }
+            }
+            return Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
+        }
         self.tc_new_class(cname, n)
     }
 
@@ -5443,6 +5455,43 @@ impl<'a> Infer<'a> {
                 let what = format!("`{g}.{prop}`");
                 return self.tc_sig_call(c, &sig, &what);
             }
+            // In JS units, `Object.freeze`, `Object.defineProperties`, and
+            // `Object.defineProperty` on dynamic/JS objects are common library
+            // idioms (immutable snapshot returns, property descriptors on
+            // dicts/functions/classes). Keep `.ts` refusals intact for the ledger.
+            if g == "Object" && self.graph.unit(self.file).program.source_type.is_javascript() {
+                match prop.as_str() {
+                    "freeze" if c.arguments.len() == 1 => {
+                        if let Some(e) = c.arguments[0].as_expression() {
+                            return self.tc_expr(e, hint);
+                        }
+                    }
+                    "defineProperties" if c.arguments.len() == 2 => {
+                        let target = c.arguments[0]
+                            .as_expression()
+                            .map(|e| self.tc_expr(e, hint))
+                            .unwrap_or(Ty::Any);
+                        if let Some(e) = c.arguments[1].as_expression() {
+                            self.tc_expr(e, None);
+                        }
+                        return target;
+                    }
+                    "defineProperty" if c.arguments.len() == 3 => {
+                        let target = c.arguments[0]
+                            .as_expression()
+                            .map(|e| self.tc_expr(e, hint))
+                            .unwrap_or(Ty::Any);
+                        if let Some(e) = c.arguments[1].as_expression() {
+                            self.tc_expr(e, Some(&Ty::Str));
+                        }
+                        if let Some(e) = c.arguments[2].as_expression() {
+                            self.tc_expr(e, None);
+                        }
+                        return target;
+                    }
+                    _ => {}
+                }
+            }
             // The table is the inventory of the whole surface, including
             // what is declared and not built. Reaching one of those is an
             // error naming it rather than a member that is silently not
@@ -5461,6 +5510,14 @@ impl<'a> Infer<'a> {
                     }
                     if let Some(t) = self.tc_global_fn_call(&prop, c) {
                         return t;
+                    }
+                    if self.graph.unit(self.file).program.source_type.is_javascript() && c.optional {
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                self.tc_expr(e, None);
+                            }
+                        }
+                        return Ty::Undef;
                     }
                     return self.tc_surface_call("globalThis", &prop, c, m.span);
                 }

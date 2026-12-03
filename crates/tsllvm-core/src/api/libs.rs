@@ -121,6 +121,12 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("requestAnimationFrame", "lib/global/raf.ts"),
     ("cancelAnimationFrame", "lib/global/raf.ts"),
     ("FrameRequestCallback", "lib/global/raf.ts"),
+    ("Image", "lib/global/dom_compat.ts"),
+    ("DOMParser", "lib/global/dom_compat.ts"),
+    ("FileReader", "lib/global/dom_compat.ts"),
+    ("WebGLRenderingContext", "lib/global/dom_compat.ts"),
+    ("document", "lib/global/dom_compat.ts"),
+    ("window", "lib/global/dom_compat.ts"),
     // WebCodecs, which a page has on the global object and node does not.
     // `tsllvm:webcodecs` is the same classes under a specifier.
     ("AudioData", "lib/global/webcodecs/index.ts"),
