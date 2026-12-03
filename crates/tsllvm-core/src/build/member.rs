@@ -255,7 +255,7 @@ impl<'a> Builder<'a> {
     /// `byLen["2"]` are one entry.
     pub(in crate::build) fn record_key(&mut self, index: &'a Expression<'a>) -> R<Operand> {
         let (rv, ty, repr) = self.expr(index)?;
-        if (ty.inner().is_num() && !ty.is_opt()) || matches!(ty.inner(), Ty::Unknown | Ty::Any) {
+        if ty.inner().is_num() || ty.is_opt() || matches!(ty.inner(), Ty::Unknown | Ty::Any) {
             let value = self.materialise(rv, ty.clone(), repr);
             return self.to_string_op(value, &ty, repr, index.span());
         }
@@ -2398,18 +2398,40 @@ impl<'a> Builder<'a> {
                 self.start(join);
                 return Ok((RValue::Use(Operand::Copy(Place::Local(output))), ty, repr));
             }
-            let Some(name) = self.evaluated_index_key(index)? else {
-                return err(
-                    self.file,
-                    span,
-                    format!(
-                        "indexing {} needs a key known here; `{}` is not one",
-                        ot.inner(),
-                        self.node_ty(index.node_id()).inner()
-                    ),
+            if let Ty::Iface(view) = ot.inner()
+                && self.a.cast_reads.contains(&node)
+            {
+                let key = self.record_key(index)?;
+                let rv = self.view_index_get(o, *view, key);
+                return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
+            }
+            if let Some(name) = self.evaluated_index_key(index)? {
+                return self.member_on((o, ot, _or), &name, node, span);
+            }
+            if let Ty::Class(cname) = ot.inner()
+                && self.a.classes.get(cname).is_some_and(|ci| ci.open)
+            {
+                let key = self.record_key(index)?;
+                let (brv, bt, br) = self.convert(RValue::Use(o), ot, _or, &Ty::Unknown, Repr::F64);
+                let boxed = self.materialise(brv, bt, br);
+                let getter = self.property_getter(&Ty::Unknown)?;
+                let rv = self.user_call(
+                    getter,
+                    vec![boxed, key, Operand::Const(Const::Int(1))],
+                    Ty::Unknown,
+                    Repr::F64,
                 );
-            };
-            return self.member_on((o, ot, _or), &name, node, span);
+                return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
+            }
+            return err(
+                self.file,
+                span,
+                format!(
+                    "indexing {} needs a key known here; `{}` is not one",
+                    ot.inner(),
+                    self.node_ty(index.node_id()).inner()
+                ),
+            );
         }
         if matches!(ot.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
             // Not the runtime helper: the module's own form of it, so the
@@ -2486,14 +2508,14 @@ impl<'a> Builder<'a> {
         // A key held as `any` is a property key: the element its canonical
         // index names, and none where it names no element, which is -1 and
         // out of range for the read below.
-        let (idx, ir, num) = if matches!(it.inner(), Ty::Any | Ty::Unknown) && matches!(ot.inner(), Ty::Array(_)) {
+        let (idx, ir, num) = if matches!(it.inner(), Ty::Any | Ty::Unknown | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) && matches!(ot.inner(), Ty::Array(_)) {
             let at = self.temp(Ty::Num, Repr::Int);
             let (keyed, done) = (self.fresh(), self.fresh());
             // A number names the element its digits would, so it is read
             // without making them: Hono's route parameters are numbers held
             // as `any`, each printed and parsed back to index the match.
             let of = it.inner().clone();
-            match self.a.slot_of(&of, &Ty::Num) {
+            match if matches!(of, Ty::Any | Ty::Unknown) { self.a.slot_of(&of, &Ty::Num) } else { None } {
                 Some((_, tag)) => {
                     let absent = self.into_temp(RValue::Binary(BinOp::Eq, idx.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
                     let (tagged, numeric) = (self.fresh(), self.fresh());

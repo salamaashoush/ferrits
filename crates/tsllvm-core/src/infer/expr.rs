@@ -2850,7 +2850,8 @@ impl<'a> Infer<'a> {
                                 continue;
                             };
                             let k = self.tc_expr(computed, Some(&Ty::Str));
-                            if !crate::ty::record_key(&k) {
+                            let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                            if !crate::ty::record_key(&k) && !(is_js && crate::ty::record_key(k.inner())) {
                                 self.err(computed.span(), format!("a record's key is a string or a number, found `{k}`"));
                             }
                         }
@@ -5848,6 +5849,7 @@ impl<'a> Infer<'a> {
             && crate::api::method(obj.inner(), &prop).is_none()
         {
             self.viewed.borrow_mut().insert(si);
+            self.boxed.borrow_mut().insert(Ty::Iface(si));
             self.a.cast_reads.insert(m.node_id());
             return Ty::Any;
         }
@@ -6070,7 +6072,11 @@ impl<'a> Infer<'a> {
             if matches!(k.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
                 return v.opt();
             }
-            if !crate::ty::record_key(&k) && !self.is_any_node(m.expression.node_id(), &k) {
+            let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+            let key_ok = crate::ty::record_key(&k)
+                || (is_js && crate::ty::record_key(k.inner()))
+                || self.is_any_node(m.expression.node_id(), &k);
+            if !key_ok {
                 self.err(
                     m.expression.span(),
                     format!("a record's key is a string or a number, found `{k}`"),
@@ -6104,7 +6110,8 @@ impl<'a> Infer<'a> {
                     self.a.described_reads.insert(m.node_id());
                 }
                 let k = self.tc_expr(&m.expression, Some(&Ty::Str));
-                if !crate::ty::record_key(&k) {
+                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                if !crate::ty::record_key(&k) && !(is_js && crate::ty::record_key(k.inner())) {
                     self.err(
                         m.expression.span(),
                         format!("a record's key is a string or a number, found `{k}`"),
@@ -6229,6 +6236,29 @@ impl<'a> Infer<'a> {
                 if let Some(ci) = self.a.classes.get_mut(cname) {
                     ci.open = true;
                 }
+                return Ty::Any;
+            }
+            // In JS units, indexing an interface view (or named TS interface) by a
+            // dynamic string/any key (e.g. `renderPipes[renderable.renderPipeId]`)
+            // promotes the interface to a witness view and dispatches through
+            // `view_index_get` onto the underlying object's full property set.
+            let named_iface = match obj.inner() {
+                Ty::Iface(si) => Some(*si),
+                Ty::Shape(si)
+                    if self.a.shapes[*si as usize].iface
+                        || self.a.shapes[*si as usize].name.is_some() =>
+                {
+                    Some(*si)
+                }
+                _ => None,
+            };
+            if let Some(si) = named_iface
+                && self.graph.unit(self.file).program.source_type.is_javascript()
+                && (matches!(k.inner(), Ty::Str | Ty::Any | Ty::Unknown) || k.is_num())
+            {
+                self.viewed.borrow_mut().insert(si);
+                self.boxed.borrow_mut().insert(Ty::Iface(si));
+                self.a.cast_reads.insert(m.node_id());
                 return Ty::Any;
             }
             // An object literal's type read at a `string` or `number`, which `tsc`
@@ -6368,7 +6398,9 @@ impl<'a> Infer<'a> {
         // which names an element where it is an index's canonical form and
         // nothing otherwise: `stash[key as any]` with the key a number or a
         // string. The builder reads which.
-        let keyed = matches!(idx.inner(), Ty::Any | Ty::Unknown)
+        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+        let keyed = (matches!(idx.inner(), Ty::Any | Ty::Unknown)
+            || (is_js && matches!(idx.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))))
             && matches!(obj.inner(), Ty::Array(_));
         if !idx.is_num() && !keyed {
             self.err(

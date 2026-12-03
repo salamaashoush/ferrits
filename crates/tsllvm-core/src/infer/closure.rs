@@ -622,6 +622,7 @@ impl<'a> Infer<'a> {
                         _ => declared,
                     }
                 }
+                None if self.any_callback_nodes.contains(&node) => Ty::Any,
                 None => match hint_fn.as_ref().and_then(|f| f.argument_type(i)) {
                     // A view where the check stage has the class: `this` in a
                     // signature is the receiver's type there, which a view
@@ -777,6 +778,7 @@ impl<'a> Infer<'a> {
         // Nor where this lambda wrote a rest of its own, which has already
         // taken every parameter the position had left.
         if let Some(f) = &hint_fn
+            && !self.any_callback_nodes.contains(&node)
             && !(f.rest && params.rest.is_none())
             && params.rest.is_none()
         {

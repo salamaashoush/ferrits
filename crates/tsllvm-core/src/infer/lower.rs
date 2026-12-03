@@ -403,7 +403,9 @@ impl<'a> Infer<'a> {
             return obj;
         }
         let node = object.node_id();
-        let present = !matches!(obj, Ty::Null | Ty::Undef) && self.checked_present(node);
+        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+        let present = !matches!(obj, Ty::Null | Ty::Undef)
+            && (self.checked_present(node) || is_js);
         if !present {
             self.err(span, format!("`{}` may be null; use {advice}", self.a.show(&obj)));
             return obj;

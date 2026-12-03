@@ -2922,6 +2922,39 @@ impl<'a> Infer<'a> {
                 .collect()
         };
         self.boxed.borrow_mut().extend(classes.into_iter().map(Ty::Class));
+        // Close over fields of shapes and classes uncovered behind boxed views
+        // so dynamic `view_property_get` / `view_index_get` reads find their
+        // nested properties in `Analysis::described`.
+        {
+            let mut visited = std::collections::BTreeSet::new();
+            loop {
+                let pending: Vec<_> = self.boxed.borrow().difference(&visited).cloned().collect();
+                if pending.is_empty() { break; }
+                for ty in pending {
+                    if let Ty::Shape(shape) = ty.inner() {
+                        let wider: Vec<u32> = self
+                            .widened
+                            .borrow()
+                            .iter()
+                            .filter(|(_, narrow)| narrow == shape)
+                            .map(|(wide, _)| *wide)
+                            .collect();
+                        for layout in std::iter::once(*shape).chain(wider) {
+                            for field in &self.a.shapes[layout as usize].fields {
+                                self.compatible(&field.ty, &Ty::Unknown);
+                            }
+                        }
+                    }
+                    if let Ty::Class(_) = ty.inner() {
+                        let fields: Vec<Ty> = self.a.enumerable_fields(ty.inner()).unwrap_or_default().into_iter().map(|f| f.ty).collect();
+                        for field in fields {
+                            self.compatible(&field, &Ty::Unknown);
+                        }
+                    }
+                    visited.insert(ty);
+                }
+            }
+        }
         self.boxed.borrow().iter().cloned().collect()
     }
 
@@ -3367,8 +3400,10 @@ impl<'a> Infer<'a> {
             // program that wrote it meant `keys()`.
             Statement::ForInStatement(s) => {
                 let obj = self.tc_expr(&s.right, None);
+                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
                 match obj.inner() {
-                    Ty::Shape(_) | Ty::Class(_) | Ty::Array(_) | Ty::Dict(_) => {}
+                    Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Array(_) | Ty::Dict(_) => {}
+                    Ty::Unknown if matches!(obj.peel_opt(), Ty::Any) || is_js => {}
                     // A union of records and layouts: each member's names,
                     // which the builder reads by switching on the tag.
                     Ty::Sum(u)

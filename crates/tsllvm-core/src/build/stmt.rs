@@ -3132,8 +3132,9 @@ impl<'a> Builder<'a> {
             return self.for_in_walk(table, Operand::Const(Const::Undef), target, &s.body);
         }
         // A layout's names are the ones the value has, in the order it
-        // defined them, which is `Object.keys`'s answer.
-        if let Ty::Shape(_) | Ty::Iface(_) = ot.inner() {
+        // defined them, which is `Object.keys`'s answer. The same helper
+        // handles interfaces, unions, and boxed `unknown`/`any` values.
+        if matches!(ot.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Unknown | Ty::Union(_)) {
             let keys = self.own_keys(&subject, &ot, s.span)?;
             return self.iterate_array(keys, Ty::Str, target, &s.body, s.span, false);
         }

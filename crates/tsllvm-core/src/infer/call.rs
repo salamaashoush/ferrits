@@ -6754,7 +6754,9 @@ impl<'a> Infer<'a> {
             let out = self.assemble_union(c.span, returns);
             return out;
         }
-        let recv_any = self.is_any_node(m.object.node_id(), &recv);
+        let recv_any = self.is_any_node(m.object.node_id(), &recv)
+            || (matches!(recv.inner(), Ty::Unknown)
+                && self.graph.unit(self.file).program.source_type.is_javascript());
         if matches!(recv.inner(), Ty::Unknown | Ty::Any)
             && let Some(t) = self.tc_described_call(c, m, &prop, recv_any)
         {
@@ -7387,56 +7389,84 @@ impl<'a> Infer<'a> {
             })
             .map(|e| e.without_parentheses().node_id())
             .collect();
-        let mut typed_as: Option<Vec<Option<Ty>>> = None;
+        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
         let mut fitting = None;
         let mut refused = None;
-        for holder in holders {
-            // The list is the last reading's, so a type it names may be one
-            // this reading has not reached yet, and a call cannot be typed
-            // against it: a box of it stops, as one the arguments do not fit.
-            let (shapes, sums, unions) = (self.a.shapes.len() as u32, self.a.sums.len() as u32, self.a.unions.len() as u32);
-            let reached = !holder.any_part(&mut |t| match t {
-                Ty::Shape(i) | Ty::Iface(i) => *i >= shapes,
-                Ty::Sum(i) | Ty::FormData(i) => *i >= sums,
-                Ty::Union(i) => *i >= unions,
-                _ => false,
-            });
-            if !reached {
-                results.push((holder, None));
-                continue;
-            }
-            let quiet = std::mem::replace(&mut self.quiet, true);
-            let before = self.quiet_errors;
-            let t = self.tc_described_arm(c, m, prop, &holder);
-            let fits = self.quiet_errors == before;
-            self.quiet = quiet;
-            if !fits {
-                refused.get_or_insert_with(|| holder.clone());
-                results.push((holder, None));
-                continue;
-            }
-            let callbacks_now: Vec<Option<Ty>> = callbacks.iter().map(|n| self.ty_at_opt(*n)).collect();
-            match &typed_as {
-                Some(first) if *first != callbacks_now => {
-                    self.err(
-                        c.span,
-                        format!(
-                            "`{prop}` is called on what `tsc` types as `any`, and its callback is typed \
-                             differently for each type the value may hold; annotate the callback's parameters"
-                        ),
-                    );
-                    return Some(Ty::Error);
+        let mut forced_any = false;
+        'scan: for attempt in 0..2 {
+            results.clear();
+            parts = UnionParts::default();
+            fitting = None;
+            refused = None;
+            let mut typed_as: Option<Vec<Option<Ty>>> = None;
+            if attempt == 1 {
+                forced_any = true;
+                for n in &callbacks {
+                    self.any_callback_nodes.insert(*n);
                 }
-                Some(_) => {}
-                None => typed_as = Some(callbacks_now),
             }
-            fitting.get_or_insert_with(|| holder.clone());
-            self.collect_member(t.clone(), &mut parts);
-            results.push((holder, Some(t)));
+            for holder in &holders {
+                // The list is the last reading's, so a type it names may be one
+                // this reading has not reached yet, and a call cannot be typed
+                // against it: a box of it stops, as one the arguments do not fit.
+                let (shapes, sums, unions) = (self.a.shapes.len() as u32, self.a.sums.len() as u32, self.a.unions.len() as u32);
+                let reached = !holder.any_part(&mut |t| match t {
+                    Ty::Shape(i) | Ty::Iface(i) => *i >= shapes,
+                    Ty::Sum(i) | Ty::FormData(i) => *i >= sums,
+                    Ty::Union(i) => *i >= unions,
+                    _ => false,
+                });
+                if !reached {
+                    results.push((holder.clone(), None));
+                    continue;
+                }
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let before = self.quiet_errors;
+                let t = self.tc_described_arm(c, m, prop, holder);
+                let fits = self.quiet_errors == before;
+                self.quiet = quiet;
+                if !fits {
+                    refused.get_or_insert_with(|| holder.clone());
+                    results.push((holder.clone(), None));
+                    continue;
+                }
+                let callbacks_now: Vec<Option<Ty>> = callbacks.iter().map(|n| self.ty_at_opt(*n)).collect();
+                match &typed_as {
+                    Some(first) if *first != callbacks_now => {
+                        if attempt == 0 && is_js && !callbacks.is_empty() {
+                            continue 'scan;
+                        }
+                        if forced_any {
+                            for n in &callbacks {
+                                self.any_callback_nodes.remove(n);
+                            }
+                        }
+                        self.err(
+                            c.span,
+                            format!(
+                                "`{prop}` is called on what `tsc` types as `any`, and its callback is typed \
+                                 differently for each type the value may hold; annotate the callback's parameters"
+                            ),
+                        );
+                        return Some(Ty::Error);
+                    }
+                    Some(_) => {}
+                    None => typed_as = Some(callbacks_now),
+                }
+                fitting.get_or_insert_with(|| holder.clone());
+                self.collect_member(t.clone(), &mut parts);
+                results.push((holder.clone(), Some(t)));
+            }
+            break;
         }
         // None fits: for `any`, fall back to dynamic property-call dispatch
         // (e.g. a record holding a custom callback); otherwise report the first refusal.
         let Some(fitting) = fitting else {
+            if forced_any {
+                for n in &callbacks {
+                    self.any_callback_nodes.remove(n);
+                }
+            }
             if is_any {
                 return None;
             }
@@ -7446,6 +7476,11 @@ impl<'a> Infer<'a> {
         // Typed once more under a holder that fits, so what the arguments'
         // nodes hold is a typing the builder can build.
         self.tc_described_arm(c, m, prop, &fitting);
+        if forced_any {
+            for n in &callbacks {
+                self.any_callback_nodes.remove(n);
+            }
+        }
         if is_any {
             for arg in &c.arguments {
                 if let Some(e) = arg.as_expression()

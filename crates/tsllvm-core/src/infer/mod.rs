@@ -5299,6 +5299,7 @@ pub struct Infer<'a> {
     /// The parameter types the next lambda typed takes in place of its
     /// annotations: an instance of a body-local function made for a call.
     forced_params: Option<Vec<Ty>>,
+    any_callback_nodes: HashSet<NodeId>,
     /// A `catch` handler typed to ask whether it reads a member off its
     /// reason, which is the question a read off an `any` would answer away.
     reason_probe: bool,
@@ -5873,6 +5874,7 @@ fn typed<'a>(
         local_generics: HashMap::default(),
         local_plain: HashMap::default(),
         forced_params: None,
+        any_callback_nodes: HashSet::default(),
         reason_probe: false,
         local_generic_instances: HashMap::default(),
         local_generic_owner: HashMap::default(),
