@@ -178,6 +178,9 @@ impl<'a> Infer<'a> {
                 );
                 Ty::Num
             }
+            Ty::Unknown | Ty::Any if self.graph.unit(self.file).program.source_type.is_javascript() => {
+                Ty::Any
+            }
             other => {
                 self.err(span, format!("cannot spread a `{}`", self.a.show(other)));
                 Ty::Error
@@ -2238,7 +2241,7 @@ impl<'a> Infer<'a> {
                             self.compatible(&got, &Ty::Unknown);
                         }
                         let js_opt_num = self.graph.unit(self.file).program.source_type.is_javascript()
-                            && matches!(&target, Ty::Opt(i, n) if i.is_num() && !n.null)
+                            && (target.is_num() || matches!(&target, Ty::Opt(i, n) if i.is_num() && !n.null))
                             && (got.is_num() || matches!(&got, Ty::Opt(i, n) if i.is_num() && !n.null));
                         let ok = dynamic
                             || dynamic_num
@@ -2954,8 +2957,7 @@ impl<'a> Infer<'a> {
                                 continue;
                             };
                             let k = self.tc_expr(computed, Some(&Ty::Str));
-                            let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
-                            if !crate::ty::record_key(&k) && !(is_js && crate::ty::record_key(k.inner())) {
+                            if !self.is_record_key(&k) {
                                 self.err(computed.span(), format!("a record's key is a string or a number, found `{k}`"));
                             }
                         }
@@ -6234,9 +6236,7 @@ impl<'a> Infer<'a> {
             if matches!(k.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
                 return v.opt();
             }
-            let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
-            let key_ok = crate::ty::record_key(&k)
-                || (is_js && crate::ty::record_key(k.inner()))
+            let key_ok = self.is_record_key(&k)
                 || self.is_any_node(m.expression.node_id(), &k);
             if !key_ok {
                 self.err(
@@ -6272,8 +6272,7 @@ impl<'a> Infer<'a> {
                     self.a.described_reads.insert(m.node_id());
                 }
                 let k = self.tc_expr(&m.expression, Some(&Ty::Str));
-                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
-                if !crate::ty::record_key(&k) && !(is_js && crate::ty::record_key(k.inner())) {
+                if !self.is_record_key(&k) {
                     self.err(
                         m.expression.span(),
                         format!("a record's key is a string or a number, found `{k}`"),
@@ -7102,12 +7101,35 @@ impl<'a> Infer<'a> {
             // A property a `string & L` declares, which a `String` object
             // holds in its record and a primitive does not hold at all.
             (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_), _) if let Some(t) = self.string_prop(prop) => t,
+            // In JS units, CJS/ESM default-interop checks (`mod.default || mod`)
+            // read `.default` off a function without a `default` property.
+            (Ty::Fn(_), "default") if self.graph.unit(self.file).program.source_type.is_javascript() => {
+                Ty::Undef
+            }
             (t, _) => {
                 self.err(m_span, crate::api::receiver_refusal(t, prop).unwrap_or_else(
                     || format!("`{}` has no property `{prop}`", self.a.show(t))));
                 Ty::Error
             }
         }
+    }
+
+    /// Whether `k` is valid as a `Record` property key: a string/number key,
+    /// a union of string/number keys (`string | number`), or optional in JS.
+    fn is_record_key(&self, k: &Ty) -> bool {
+        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+        if crate::ty::record_key(k) || (is_js && crate::ty::record_key(k.inner())) {
+            return true;
+        }
+        let check = if is_js { k.inner() } else { k };
+        if let Ty::Sum(_) = check
+            && let Some(members) = self.a.tagged_members(check)
+            && !members.is_empty()
+            && members.iter().all(|m| crate::ty::record_key(m) || (is_js && matches!(m, Ty::Undef | Ty::Null)))
+        {
+            return true;
+        }
+        false
     }
 
     /// A canonical name for an access path, so `r.note` and `this.head.next`

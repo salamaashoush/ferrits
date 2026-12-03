@@ -1229,6 +1229,30 @@ impl<'a> Builder<'a> {
         Ok(out)
     }
 
+    /// A new array of `to`s, each element of `array` (held as `from`) converted
+    /// through `convert`.
+    pub(in crate::build) fn array_convert(&mut self, array: &Operand, from: &Ty, to: &Ty) -> R<Operand> {
+        let Some(base) = array.local() else {
+            return err(self.file, self.span, "this array is not supported yet in the MIR builder");
+        };
+        let from_repr = self.elem_r(from);
+        let to_repr = self.elem_r(to);
+        let out_ty = Ty::Array(Arc::new(to.clone()));
+        let out = self.into_temp(
+            RValue::Array { elem: to.clone(), elem_repr: to_repr, items: Vec::new(), on_stack: false },
+            out_ty,
+            Repr::F64,
+        );
+        self.each_index(array, |b, index| {
+            let held = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), from.clone(), from_repr);
+            let (rv, t, r) = b.convert(RValue::Use(held), from.clone(), from_repr, to, to_repr);
+            let value = b.materialise(rv, t, r);
+            b.push_array(&out, value, to, to_repr);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     /// A new array of `unknown`s, each the element of `array` widened.
     pub(in crate::build) fn array_widened(&mut self, array: &Operand, elem: &Ty) -> R<Operand> {
         let Some(base) = array.local() else {
@@ -2377,8 +2401,18 @@ impl<'a> Builder<'a> {
         if let Ty::Dict(value) = left.inner() {
             let copy = self.dict_new(value, left.clone());
             let copy = self.into_temp(copy, left.clone(), Repr::F64);
-            let extend = self.rt_call("ts_map_extend", vec![copy.clone(), src.clone()], Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(extend));
+            if matches!(src_ty.inner(), Ty::Unknown | Ty::Any) {
+                let (rv, t, r) = self.convert(RValue::Use(src.clone()), src_ty.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                let val = self.materialise(rv, t, r);
+                let given = self.temp(crate::infer::rest_ty(), Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(given), RValue::Use(Operand::Const(Const::Undef))));
+                self.spread_record(&val, given);
+                let extend = self.rt_call("ts_map_extend", vec![copy.clone(), Operand::Copy(Place::Local(given))], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(extend));
+            } else {
+                let extend = self.rt_call("ts_map_extend", vec![copy.clone(), src.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(extend));
+            }
             for name in named {
                 let key = Operand::Const(Const::Str(self.intern(name)));
                 let gone = self.rt_call("ts_map_delete", vec![copy.clone(), Operand::Const(Const::F64(0)), key], Ty::Bool, Repr::Int);
@@ -3315,6 +3349,12 @@ impl<'a> Builder<'a> {
             // out of its payload is what widens a byte into the `number` the
             // destination holds.
             src
+        } else if matches!(st.inner(), Ty::Unknown | Ty::Any) {
+            let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
+            let (rv, t, r) = self.convert(RValue::Use(src), st.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            let boxed = self.materialise(rv, t, r);
+            let narrowed = self.narrowed_slot(RValue::Use(boxed), &arr_ty, Repr::F64)?;
+            return self.append_iterable(out, narrowed, &arr_ty, elem, elem_repr, span);
         } else if matches!(st.inner(), Ty::MatchResult | Ty::TemplateStrings) {
             // An array of strings word for word, the first field of the match.
             let strings = Ty::Array(Arc::new(Ty::Str));

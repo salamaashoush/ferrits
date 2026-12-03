@@ -6619,6 +6619,9 @@ impl<'a> Infer<'a> {
     pub(super) fn object_rest_ty(&mut self, at: NodeId, ty: &Ty, named: &[String]) -> Option<Ty> {
         let members = match ty.inner() {
             Ty::Dict(v) => return Some(Ty::Dict(Arc::clone(v))),
+            Ty::Unknown | Ty::Any if self.graph.unit(self.file).program.source_type.is_javascript() => {
+                return Some(Ty::Dict(Arc::new(Ty::Any)));
+            }
             t @ Ty::Sum(_) => self.a.tagged_members(t)?,
             Ty::Union(u) => {
                 let mut members: Vec<Ty> = Vec::new();

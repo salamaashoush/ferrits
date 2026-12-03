@@ -1550,14 +1550,27 @@ impl<'a> Infer<'a> {
             let TSSignature::TSPropertySignature(prop) = member else { continue };
             let Some(name) = prop_name(&prop.key) else { continue };
             let Some(ann) = &prop.type_annotation else { continue };
-            let Some(at) = param_named(&ann.type_annotation, &inner)
-                .and_then(|p| inner.iter().position(|q| *q == p))
-            else {
-                continue;
-            };
-            let Some(outer) = passed.get(at) else { continue };
             let Some(value) = object_property(o, &name) else { continue };
-            self.unify_arg(outer, value, names, decl_file, entry, g_params, out);
+            if let Some(at) = param_named(&ann.type_annotation, &inner)
+                .and_then(|p| inner.iter().position(|q| *q == p))
+            {
+                let Some(outer) = passed.get(at) else { continue };
+                self.unify_arg(outer, value, names, decl_file, entry, g_params, out);
+            } else {
+                // Nested type parameters inside a generic interface/alias property
+                // (e.g. `onUnload?: (item: T, ...args: any[]) => void`, `items: T[]`):
+                // unify the property value against `ann` in terms of `inner`, then
+                // map each inferred `inner[i]` back through `passed[i]` into `out`.
+                let mut inner_out = HashMap::default();
+                self.unify_arg(&ann.type_annotation, value, &inner, decl_file, entry, g_params, &mut inner_out);
+                for (i, inner_name) in inner.iter().enumerate() {
+                    if let Some(bound) = inner_out.get(inner_name)
+                        && let Some(outer) = passed.get(i)
+                    {
+                        self.unify_ty(outer, bound, names, out);
+                    }
+                }
+            }
         }
     }
 
@@ -1633,6 +1646,22 @@ impl<'a> Infer<'a> {
                 }
                 let ret = got.ret.clone();
                 self.unify_ty(&f.return_type.type_annotation, &ret, names, out);
+            }
+            TSType::TSConstructorType(c) => {
+                let Ty::Fn(got) = got.inner() else { return };
+                if !got.construct {
+                    return;
+                }
+                for (w, g) in c.params.items.iter().zip(&got.params) {
+                    let Some(wa) = w.type_annotation.as_ref() else { continue };
+                    let g = g.clone();
+                    self.unify_ty(&wa.type_annotation, &g, names, out);
+                }
+                let ret = got.ret.clone();
+                self.unify_ty(&c.return_type.type_annotation, &ret, names, out);
+            }
+            TSType::TSParenthesizedType(p) => {
+                self.unify_ty(&p.type_annotation, got, names, out);
             }
             // An object type written out, a property at a time against the
             // layout the value has: `{ ok: true; value: T }` reads `T` off the

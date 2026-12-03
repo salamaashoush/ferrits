@@ -1148,6 +1148,27 @@ impl<'a> Builder<'a> {
                 }
             };
         }
+        // An array whose element type differs in representation or layout from
+        // the target array maps each element through `convert` unless both
+        // sides share the exact same runtime slot representation.
+        if self.graph.unit(self.file).program.source_type.is_javascript()
+            && let (Ty::Array(from), Ty::Array(to)) = (ty.inner(), want.inner())
+            && !ty.is_opt()
+            && !want.is_opt()
+            && from != to
+            && !self.same_array_repr(from, to)
+        {
+            let from = (**from).clone();
+            let to = (**to).clone();
+            let value = self.materialise(rv, ty.clone(), repr);
+            return match self.array_convert(&value, &from, &to) {
+                Ok(array) => (RValue::Use(array), want.clone(), wr),
+                Err(e) => {
+                    self.record(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                }
+            };
+        }
         // The way back, `u as [number, string]`: the array the `unknown`
         // holds, read position by position with each element narrowed to
         // what the tuple says is there, and the program stopped where the
@@ -1444,11 +1465,15 @@ impl<'a> Builder<'a> {
                 if let Ty::Class(base) = ty.inner()
                     && !ty.is_opt()
                     && let Some(members) = self.a.tagged_members(&w)
-                    && !members.is_empty()
-                    && members.iter().all(|m| matches!(m, Ty::Class(c) if crate::infer::Infer::derives_from(self.a, c, base)))
+                    && let subs = members
+                        .iter()
+                        .filter(|m| matches!(m, Ty::Class(c) if crate::infer::Infer::derives_from(self.a, c, base)))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                    && !subs.is_empty()
                 {
                     let base = base.clone();
-                    let mut members = members;
+                    let mut members = subs;
                     let depth = |c: &Ty| match c {
                         Ty::Class(c) => self.a.class_order.iter().filter(|k| crate::infer::Infer::derives_from(self.a, c, k)).count(),
                         _ => 0,
@@ -2401,6 +2426,28 @@ impl<'a> Builder<'a> {
         let viewed = std::cell::RefCell::default();
         let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
         relation.same_word(x, y)
+    }
+
+    /// Whether two array element types have identical runtime slot representation
+    /// so an array pointer can cross without copying elements.
+    fn same_array_repr(&self, from: &Ty, to: &Ty) -> bool {
+        if from == to {
+            return true;
+        }
+        if matches!((from, to), (Ty::Any, Ty::Unknown) | (Ty::Unknown, Ty::Any)) {
+            return true;
+        }
+        if from.is_opt() != to.is_opt() {
+            return false;
+        }
+        match (from.inner(), to.inner()) {
+            (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => true,
+            (Ty::Num | Ty::NumSet(_), Ty::Num | Ty::NumSet(_)) => true,
+            (Ty::Bool | Ty::BoolLit(_), Ty::Bool | Ty::BoolLit(_)) => true,
+            (Ty::Class(a), Ty::Class(b)) if a == b || self.a.descends(a, b) || self.a.descends(b, a) => true,
+            (Ty::Shape(a), Ty::Shape(b)) => crate::relation::shapes_same_layout(self.a, *a, *b),
+            _ => false,
+        }
     }
 
     pub(in crate::build) fn tagged_member_for(&self, of: &Ty, ty: &Ty) -> Option<Ty> {

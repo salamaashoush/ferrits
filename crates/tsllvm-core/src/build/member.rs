@@ -255,7 +255,7 @@ impl<'a> Builder<'a> {
     /// `byLen["2"]` are one entry.
     pub(in crate::build) fn record_key(&mut self, index: &'a Expression<'a>) -> R<Operand> {
         let (rv, ty, repr) = self.expr(index)?;
-        if ty.inner().is_num() || ty.is_opt() || matches!(ty.inner(), Ty::Unknown | Ty::Any) {
+        if ty.inner().is_num() || ty.is_opt() || matches!(ty.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_)) {
             let value = self.materialise(rv, ty.clone(), repr);
             return self.to_string_op(value, &ty, repr, index.span());
         }
@@ -1290,10 +1290,18 @@ impl<'a> Builder<'a> {
             return Ok(Some((rv, t, Repr::F64)));
         }
         if let Ty::Fn(signature) = base.inner() {
-            let Some(shape) = signature.properties else { return Ok(None) };
+            let Some(shape) = signature.properties else {
+                if name == "default" && self.graph.unit(self.file).program.source_type.is_javascript() {
+                    return Ok(Some((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)));
+                }
+                return Ok(None);
+            };
             let declared = self.a.shapes[shape as usize].accessor(true, name).map(|(_, sig)| sig.ret.clone());
             let field = self.a.shapes[shape as usize].field(name).map(|(_, field)| field.clone());
             let Some((ty, repr)) = declared.map(|ret| (ret, Repr::F64)).or(field.map(|f| (f.ty, f.repr))) else {
+                if name == "default" && self.graph.unit(self.file).program.source_type.is_javascript() {
+                    return Ok(Some((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)));
+                }
                 return Ok(None);
             };
             return self.function_property_read(recv.clone(), name, &ty, repr).map(Some);

@@ -10,6 +10,24 @@ use rustc_hash::FxHashSet;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+pub(crate) fn shapes_same_layout(a: &Analysis, x: u32, y: u32) -> bool {
+    let boxed = RefCell::new(BTreeSet::new());
+    let assuming = RefCell::new(FxHashSet::default());
+    let widened = RefCell::new(FxHashSet::default());
+    let viewed = RefCell::new(FxHashSet::default());
+    let rel = TypeRelation {
+        a,
+        boxed: &boxed,
+        assuming: &assuming,
+        widened: &widened,
+        viewed: &viewed,
+        no_views: true,
+        type_level: true,
+        js_erased: false,
+    };
+    rel.same_layout(x, y, &mut Seen::default())
+}
+
 pub(crate) struct TypeRelation<'a> {
     pub a: &'a Analysis,
     pub boxed: &'a RefCell<BTreeSet<Ty>>,
@@ -196,17 +214,24 @@ impl TypeRelation<'_> {
         // and optional values flow into non-optional positions (e.g. `this._x = null`
         // in `destroy()`, `let x = map[k]; fn(x)`). `build/expr.rs` converts
         // absent values to the target's zero/null representation safely.
-        if self.js_erased && !want.is_opt() {
-            if matches!(got, Ty::Null) && (want.is_num() || want.is_ptr()) {
-                return true;
-            }
-            if matches!(got, Ty::Undef) && want.is_ptr() {
-                return true;
-            }
-            if got.is_opt()
+        if self.js_erased {
+            if !want.is_opt() {
+                if matches!(got, Ty::Null) && (want.is_num() || want.is_ptr()) {
+                    return true;
+                }
+                if matches!(got, Ty::Undef) && (want.is_ptr() || want.is_bool()) {
+                    return true;
+                }
+                if got.is_opt()
+                    && !matches!(got.inner(), Ty::Null | Ty::Undef)
+                    && !matches!(want, Ty::Void | Ty::Never | Ty::Error | Ty::Null | Ty::Undef)
+                    && self.compatible(got.inner(), want)
+                {
+                    return true;
+                }
+            } else if got.is_opt()
                 && !matches!(got.inner(), Ty::Null | Ty::Undef)
-                && !matches!(want, Ty::Void | Ty::Never | Ty::Error | Ty::Null | Ty::Undef)
-                && self.compatible(got.inner(), want)
+                && self.compatible(got.inner(), want.inner())
             {
                 return true;
             }
@@ -260,6 +285,7 @@ impl TypeRelation<'_> {
             (got.inner(), want.inner()),
             (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_), Ty::Shape(_) | Ty::Iface(_))
                 | (Ty::Array(_) | Ty::Dict(_), Ty::Unknown)
+                | (Ty::Array(_), Ty::Array(_))
         ) || matches!((got.inner(), want.inner()), (Ty::Fn(a), Ty::Fn(b)) if a.properties.is_some() && b.properties.is_some());
         if !cyclic {
             return self.compatible_inner(got, want);
@@ -480,7 +506,10 @@ impl TypeRelation<'_> {
             (Ty::Class(c), Ty::Union(u)) => self.a.unions[*u as usize]
                 .members
                 .iter()
-                .any(|(_, o)| *o == FieldOwner::Class(c.clone())),
+                .any(|(_, o)| match o {
+                    FieldOwner::Class(d) => d == c || (self.js_erased && self.a.descends(d, c)),
+                    _ => false,
+                }),
             // Every member of one sum has to be a member of the other, and
             // then the value needs no work at all: the tag in its cell is the
             // member's own and means the same thing in both.
@@ -715,9 +744,10 @@ impl TypeRelation<'_> {
             // on the target is the one thing a layout may not walk into.
             (Ty::Array(a), Ty::Array(b)) => match (a.inner(), b.inner()) {
                 (Ty::Shape(x), Ty::Shape(y)) => {
-                    a.is_opt() == b.is_opt()
+                    (a.is_opt() == b.is_opt()
                         && self.a.shapes[*y as usize].brands.is_empty()
-                        && self.same_layout(*x, *y, &mut Seen::default())
+                        && self.same_layout(*x, *y, &mut Seen::default()))
+                        || (self.js_erased && self.compatible(a, b))
                 }
                 // An array of a subclass where an array of its base is wanted,
                 // which `tsc` takes because arrays are covariant there. The
@@ -736,9 +766,10 @@ impl TypeRelation<'_> {
                 // array of one is the same bytes as an array of the other.
                 // Read as written: `inner` already answers `unknown` for both.
                 _ if matches!((&**a, &**b), (Ty::Any, Ty::Unknown) | (Ty::Unknown, Ty::Any)) => true,
-                // In JS units, widened string/number arrays flow into literal-union
-                // arrays of identical element representation (`string[]` -> `GPUTextureFormat[]`).
-                _ if self.js_erased && self.compatible(a, b) && self.same_slot(a, b) => true,
+                // In JS units, arrays with compatible elements convert across
+                // element representations via `array_convert` (or zero-copy
+                // when both sides share the same slot layout).
+                _ if self.js_erased && self.compatible(a, b) => true,
                 _ => false,
             },
             // A class or a witness into a layout of data members: never a
@@ -760,7 +791,10 @@ impl TypeRelation<'_> {
             // same: `Context<E, string, {}>` where a `Context<E, string, I>`
             // is declared. Each is a class of its own, and the object of one
             // is read as the other where every field is the same word.
-            (Ty::Class(a), Ty::Class(b)) => self.class_twins(a, b, &mut Seen::default()),
+            (Ty::Class(a), Ty::Class(b)) => {
+                self.class_twins(a, b, &mut Seen::default())
+                    || (self.js_erased && self.a.descends(b, a))
+            }
             // A value the runtime lays out where a layout is wanted, a string
             // or an array into a `{ length: number }`: it has the members the
             // table declares for it and no offsets, so a view is the way in
