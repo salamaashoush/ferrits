@@ -3400,6 +3400,26 @@ impl<'a> Infer<'a> {
                             self.a.shapes[*idx as usize].fields[at].optional = true;
                             continue;
                         }
+                        // In JS units, `out || (out = {}); out.width = ...; out.height = ...;`
+                        // initializes an empty object literal at the parameter/binding's layout
+                        // and populates its required fields immediately after.
+                        if self.graph.unit(self.file).program.source_type.is_javascript()
+                            && o.properties.is_empty()
+                            && let Some(sym) = bound
+                            && self.sem().nodes().iter().any(|n| {
+                                let oxc_ast::AstKind::AssignmentExpression(a) = n.kind() else {
+                                    return false;
+                                };
+                                matches!(
+                                    &a.left,
+                                    AssignmentTarget::StaticMemberExpression(m)
+                                        if m.property.name.as_str() == f.name
+                                            && matches!(m.object.without_parentheses(), Expression::Identifier(id) if self.sym_of(id) == Some(sym))
+                                )
+                            })
+                        {
+                            continue;
+                        }
                         self.err(o.span, format!("missing property `{}`", f.name));
                         ok = false;
                     }
@@ -4011,7 +4031,7 @@ impl<'a> Infer<'a> {
         // operator answers is still the operator's: a comparison answers
         // `boolean` whatever it compared, and arithmetic answers what the side
         // that was written says.
-        if l.refused() || r.refused() {
+        if l.refused() || r.refused() || l == Ty::Never || r == Ty::Never {
             return match b.operator {
                 B::Equality
                 | B::Inequality
@@ -4025,7 +4045,7 @@ impl<'a> Infer<'a> {
                 | B::Instanceof => Ty::Bool,
                 B::Addition if str_like(&l) || str_like(&r) => Ty::Str,
                 _ => {
-                    let other = if l.refused() { &r } else { &l };
+                    let other = if l.refused() || l == Ty::Never { &r } else { &l };
                     match other.inner() {
                         Ty::BigInt => Ty::BigInt,
                         t if t.refused() => Ty::Error,
@@ -5922,6 +5942,9 @@ impl<'a> Infer<'a> {
         }
         let obj = self.tc_expr(&m.object, None);
         let obj = self.never_object(&m.object, obj);
+        if obj == Ty::Never {
+            return Ty::Never;
+        }
         let obj = self.read_through(&m.object, obj, m.optional, m.span, "`?.`, `!`, or narrow it");
         if prop == "port" && let Some(t) = self.worklet_port(m, &obj) {
             return t;
@@ -6157,6 +6180,10 @@ impl<'a> Infer<'a> {
             return Ty::Unknown;
         }
         let obj = self.never_object(&m.object, obj);
+        if obj == Ty::Never {
+            self.tc_expr(&m.expression, None);
+            return Ty::Never;
+        }
         let obj = self.read_through(&m.object, obj, m.optional, m.span, "`?.`, `!`, or narrow it");
         // A record is keyed by strings, so the index is one and the answer may
         // be missing.
@@ -6282,6 +6309,31 @@ impl<'a> Infer<'a> {
                 self.a.keyed_unions.insert(m.node_id());
                 return self.assemble_union(m.span, parts);
             }
+            // In JS units, dynamic string indexing on a union of layouts/records/classes
+            // (`definedProps(obj)` with a union of options shapes) boxes to `unknown`
+            // and dispatches through `property_getter`.
+            if self.graph.unit(self.file).program.source_type.is_javascript()
+                && (matches!(k.inner(), Ty::Str | Ty::Any | Ty::Unknown) || k.is_num())
+                && self.compatible(&obj, &Ty::Unknown)
+            {
+                self.a.described_reads.insert(m.node_id());
+                return Ty::Any;
+            }
+        }
+        // In JS units, dynamic string indexing on a broader union (`ColorSource`
+        // in `Color._isSourceEqual`: `value1[key]`) boxes to `unknown` and reads
+        // via `property_getter`, leaving numeric array-union indexing to the
+        // sequence path below.
+        if let Ty::Sum(_) = obj.inner()
+            && self.graph.unit(self.file).program.source_type.is_javascript()
+        {
+            let k = self.tc_expr(&m.expression, None);
+            if matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Any | Ty::Unknown)
+                && self.compatible(&obj, &Ty::Unknown)
+            {
+                self.a.described_reads.insert(m.node_id());
+                return Ty::Any;
+            }
         }
         // `process[to]` with `to: "stdout" | "stderr"`: each member the key
         // may name, which the builder reads by comparing the key.
@@ -6355,7 +6407,8 @@ impl<'a> Infer<'a> {
                 Ty::Iface(si) => Some(*si),
                 Ty::Shape(si)
                     if self.a.shapes[*si as usize].iface
-                        || self.a.shapes[*si as usize].name.is_some() =>
+                        || self.a.shapes[*si as usize].name.is_some()
+                        || self.a.shapes[*si as usize].fields.is_empty() =>
                 {
                     Some(*si)
                 }

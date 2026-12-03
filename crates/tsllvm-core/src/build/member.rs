@@ -1959,6 +1959,9 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
         let (o, ot, _or) = recv;
+        if *ot.inner() == Ty::Never {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Never, Repr::F64));
+        }
         let impure = self.rest_impure(std::iter::once(Some(index)));
         let o = self.snapshot(o, &ot, _or, impure);
         let ty = self.node_ty(node);
@@ -2450,6 +2453,19 @@ impl<'a> Builder<'a> {
             let rv =
                 RValue::Call { func: Callee::Static(which.to_string()), args: vec![o, i] };
             return Ok((rv, ty, repr));
+        }
+        if matches!(ot.inner(), Ty::Sum(_)) && self.a.described_reads.contains(&node) {
+            let key = self.record_key(index)?;
+            let (brv, bt, br) = self.convert(RValue::Use(o), ot, _or, &Ty::Unknown, Repr::F64);
+            let boxed = self.materialise(brv, bt, br);
+            let getter = self.property_getter(&Ty::Unknown)?;
+            let rv = self.user_call(
+                getter,
+                vec![boxed, key, Operand::Const(Const::Int(1))],
+                Ty::Unknown,
+                Repr::F64,
+            );
+            return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
         }
         if *ot.inner() == Ty::Unknown {
             let (krv, kt, kr) = self.expr(index)?;

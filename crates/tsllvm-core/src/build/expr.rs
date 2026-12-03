@@ -729,24 +729,119 @@ impl<'a> Builder<'a> {
                 }
             };
         }
-        // A JS `Record<string, any>` flowing into a data layout (or a witness
-        // view over a data layout): box the record into `unknown`, extract the
-        // concrete layout via `unknown_shape_as`, and wrap in a witness if needed.
+        // A JS `Record<string, any>` flowing into a data layout, witness view,
+        // or union of layouts: box the record into `unknown` and extract the
+        // target layout(s) via `unknown_shape_as` / `tagged_converter`.
         if let Ty::Dict(v) = ty.inner()
             && matches!(v.inner(), Ty::Unknown | Ty::Any)
-            && let Ty::Shape(si) | Ty::Iface(si) = want.inner()
-            && !self.a.shapes[*si as usize].iface
         {
-            let (boxed, bt, br) = self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
-            if matches!(want.inner(), Ty::Iface(_)) {
-                let shape_want = match want.nullish() {
-                    Some(n) => Ty::Shape(*si).opt_with(n),
-                    None => Ty::Shape(*si),
-                };
-                let (sh_rv, sh_t, sh_r) = self.convert(boxed, bt, br, &shape_want, Repr::F64);
-                return self.convert(sh_rv, sh_t, sh_r, want, wr);
+            if let Ty::Shape(si) | Ty::Iface(si) = want.inner()
+                && !self.a.shapes[*si as usize].iface
+            {
+                let (boxed, bt, br) = self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
+                if matches!(want.inner(), Ty::Iface(_)) {
+                    let shape_want = match want.nullish() {
+                        Some(n) => Ty::Shape(*si).opt_with(n),
+                        None => Ty::Shape(*si),
+                    };
+                    let (sh_rv, sh_t, sh_r) = self.convert(boxed, bt, br, &shape_want, Repr::F64);
+                    return self.convert(sh_rv, sh_t, sh_r, want, wr);
+                }
+                return self.convert(boxed, bt, br, want, wr);
             }
-            return self.convert(boxed, bt, br, want, wr);
+            if matches!(want.inner(), Ty::Sum(_))
+                && self.a.tagged_member_of(want.inner(), &ty).is_none()
+            {
+                let shapes: Vec<(Ty, u32)> = self
+                    .a
+                    .tagged_members(want.inner())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|m| match *m.inner() {
+                        Ty::Shape(si) | Ty::Iface(si) if !self.a.shapes[si as usize].iface => {
+                            Some((m, si))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if let Some((first_member, first_si)) = shapes.first().cloned() {
+                    let dict_op = self.materialise(rv, ty.clone(), repr);
+                    let (boxed, bt, br) =
+                        self.convert(RValue::Use(dict_op.clone()), ty, repr, &Ty::Unknown, Repr::F64);
+                    let boxed = self.materialise(boxed, bt.clone(), br);
+                    if shapes.len() == 1 {
+                        let shape_ty = Ty::Shape(first_si);
+                        let (sh_rv, sh_t, sh_r) =
+                            self.convert(RValue::Use(boxed), bt, br, &shape_ty, Repr::F64);
+                        let (m_rv, m_t, m_r) = if matches!(first_member.inner(), Ty::Iface(_)) {
+                            self.convert(sh_rv, sh_t, sh_r, &first_member, Repr::F64)
+                        } else {
+                            (sh_rv, sh_t, sh_r)
+                        };
+                        return self.convert(m_rv, m_t, m_r, want, wr);
+                    }
+                    // Multiple shape members: pick the first whose unique or
+                    // required fields exist in the record, falling back to the first.
+                    let out = self.temp(want.clone(), wr);
+                    let join = self.fresh();
+                    for (idx_m, (member, si)) in shapes.iter().enumerate() {
+                        let is_last = idx_m + 1 == shapes.len();
+                        let unique_keys: Vec<String> = if is_last {
+                            Vec::new()
+                        } else {
+                            self.a.shapes[*si as usize]
+                                .fields
+                                .iter()
+                                .filter(|f| {
+                                    shapes.iter().enumerate().all(|(j, (_, other_si))| {
+                                        j == idx_m || self.a.shapes[*other_si as usize].field(&f.name).is_none()
+                                    })
+                                })
+                                .map(|f| f.name.clone())
+                                .collect()
+                        };
+                        if !is_last && unique_keys.is_empty() {
+                            continue;
+                        }
+                        let take = self.fresh();
+                        let next = self.fresh();
+                        if is_last {
+                            self.terminate(Term::Goto(take));
+                        } else {
+                            let mut any = Operand::Const(Const::Bool(false));
+                            for key_name in &unique_keys {
+                                let k = Operand::Const(Const::Str(self.intern(key_name)));
+                                let has = self.rt_call("ts_map_has_str", vec![dict_op.clone(), k], Ty::Num, Repr::Int);
+                                let has = self.into_temp(has, Ty::Num, Repr::Int);
+                                let has = self.into_temp(
+                                    RValue::Binary(BinOp::Ne, has, Operand::Const(Const::Int(0))),
+                                    Ty::Bool,
+                                    Repr::Int,
+                                );
+                                any = self.into_temp(RValue::Binary(BinOp::BitOr, any, has), Ty::Bool, Repr::Int);
+                            }
+                            self.terminate(Term::If { cond: any, then: take, else_: next });
+                        }
+                        self.start(take);
+                        let shape_ty = Ty::Shape(*si);
+                        let (sh_rv, sh_t, sh_r) =
+                            self.convert(RValue::Use(boxed.clone()), bt.clone(), br, &shape_ty, Repr::F64);
+                        let (m_rv, m_t, m_r) = if matches!(member.inner(), Ty::Iface(_)) {
+                            self.convert(sh_rv, sh_t, sh_r, member, Repr::F64)
+                        } else {
+                            (sh_rv, sh_t, sh_r)
+                        };
+                        let (w_rv, _, _) = self.convert(m_rv, m_t, m_r, want, wr);
+                        self.emit(StmtKind::Assign(Place::Local(out), w_rv));
+                        self.terminate(Term::Goto(join));
+                        if !is_last {
+                            self.start(next);
+                        }
+                    }
+                    self.start(join);
+                    return (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr);
+                }
+            }
         }
         // Out of a tagged value into one made of others: one function a pair,
         // because what it writes is an arm for every member the source may
@@ -3972,6 +4067,9 @@ impl<'a> Builder<'a> {
         // answering a `boolean`.
         let lt_bin = self.node_ty_opt(b.left.node_id());
         let rt_bin = self.node_ty_opt(b.right.node_id());
+        if lt_bin.as_ref().is_some_and(|t| *t == Ty::Never) || rt_bin.as_ref().is_some_and(|t| *t == Ty::Never) {
+            return Ok((RValue::Use(zero_of(&ty, repr)), ty, repr));
+        }
         let is_big_sum = |t: &Ty| -> bool {
             matches!(t, Ty::Sum(i) if {
                 let ms = &self.a.sums[*i as usize].members;

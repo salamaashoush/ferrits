@@ -2199,13 +2199,27 @@ impl<'a> Infer<'a> {
         self.interface_declarations.contains_key(&idx) && !self.interfaces_done.contains(&idx)
     }
 
+    fn class_pending(&self, class: &str) -> bool {
+        self.a.classes.get(class).is_some_and(|info| {
+            info.fields.is_empty()
+                && info.methods.is_empty()
+                && info.getters.is_empty()
+                && info.setters.is_empty()
+                && !info.has_ctor
+        })
+    }
+
     /// The joins `join_shapes` reserved, filled now that what they join is
     /// whole. `last` is after every file, where nothing can still be pending.
     pub(super) fn fill_deferred_joins(&mut self, last: bool) {
         let mut pending = std::mem::take(&mut self.deferred_joins);
         loop {
             let (ready, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|j| {
-                last || !j.parts.iter().any(|p| matches!(p.inner(), Ty::Shape(i) | Ty::Iface(i) if self.interface_pending(*i)))
+                last || !j.parts.iter().any(|p| match p.inner() {
+                    Ty::Shape(i) | Ty::Iface(i) => self.interface_pending(*i),
+                    Ty::Class(c) => self.class_pending(c),
+                    _ => false,
+                })
             });
             pending = rest;
             if ready.is_empty() {
@@ -5576,7 +5590,40 @@ impl<'a> Infer<'a> {
         if name == "Readonly" {
             return t;
         }
-        let Ty::Shape(i) = t.inner() else {
+        if let Ty::Class(class) = t.inner() {
+            if self.class_pending(class) {
+                let at = self.a.shapes.len() as u32;
+                self.a.shapes.push(Shape::default());
+                self.deferred_joins.push(crate::infer::DeferredJoin {
+                    at,
+                    parts: vec![t.clone()],
+                    written: Vec::new(),
+                    span,
+                    file: self.file,
+                    mapped: Some(name.to_string()),
+                });
+                return Ty::Shape(at);
+            }
+            let Some(members) = self.projection_members(&t) else {
+                return t;
+            };
+            let fields: Vec<Field> = members
+                .into_iter()
+                .map(|(mname, member)| {
+                    let mut f = member.materialize(mname);
+                    if name == "Partial" {
+                        f.ty = f.ty.opt();
+                        f.optional = true;
+                    } else if f.optional {
+                        f.ty = f.ty.without_undef();
+                        f.optional = false;
+                    }
+                    f
+                })
+                .collect();
+            return Ty::Shape(self.intern_spelled(fields));
+        }
+        let (Ty::Shape(i) | Ty::Iface(i)) = t.inner() else {
             // A non-object has no fields to map, and `Partial<string>` is
             // `string` in TypeScript too.
             return t;

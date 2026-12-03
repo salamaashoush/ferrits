@@ -3119,6 +3119,9 @@ impl<'a> Builder<'a> {
             }
         };
         let (rv, ot, or_) = self.expr(&s.right)?;
+        if *ot.inner() == Ty::Never {
+            return Ok(());
+        }
         let subject = self.materialise(rv, ot.clone(), or_);
 
         if let Ty::Array(_) = ot.inner() {

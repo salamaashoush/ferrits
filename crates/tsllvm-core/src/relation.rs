@@ -340,7 +340,7 @@ impl TypeRelation<'_> {
             // name. Its slots are still what it was made with, which is what
             // every reader through the wider name asks it from then on.
             (Ty::Dict(a), Ty::Dict(b))
-                if matches!(**b, Ty::Unknown)
+                if matches!(**b, Ty::Unknown | Ty::Any)
                     && !matches!(**a, Ty::Unknown | Ty::Any)
                     && !self.type_level
                     && crate::ty::describable(a)
@@ -445,7 +445,7 @@ impl TypeRelation<'_> {
                         ys.contains(m)
                             || (*want == Ty::Unknown
                                 && crate::ty::unknown_member_for(m)
-                                    .is_some_and(|u| ys.contains(&u)))
+                                    .is_some_and(|u| u != Ty::Described && ys.contains(&u)))
                             // `object` names the described box whether or not
                             // anything was put in one; an `unknown` has the
                             // tag only where something was, and where nothing
@@ -691,6 +691,9 @@ impl TypeRelation<'_> {
                 // array of one is the same bytes as an array of the other.
                 // Read as written: `inner` already answers `unknown` for both.
                 _ if matches!((&**a, &**b), (Ty::Any, Ty::Unknown) | (Ty::Unknown, Ty::Any)) => true,
+                // In JS units, widened string/number arrays flow into literal-union
+                // arrays of identical element representation (`string[]` -> `GPUTextureFormat[]`).
+                _ if self.js_erased && self.compatible(a, b) && self.same_slot(a, b) => true,
                 _ => false,
             },
             // A class or a witness into a layout of data members: never a
