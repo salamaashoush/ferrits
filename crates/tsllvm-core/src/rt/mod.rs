@@ -581,7 +581,7 @@ pub fn component_of(name: &str) -> crate::runtime::units::Component {
                     self::raylib::textures::MEMBERS,
                 ],
             ),
-            (Component::Media, &[self::audio::MEMBERS, self::webcodecs::MEMBERS]),
+            (Component::Media, &[self::audio::MEMBERS, self::webcodecs::MEMBERS, self::hardware::MEMBERS]),
         ];
         for &(comp, tables) in groups {
             for &table in tables {
@@ -705,6 +705,7 @@ pub fn component_of(name: &str) -> crate::runtime::units::Component {
         || name.starts_with("ts_video_")
         || name.starts_with("ts_image_")
         || name.starts_with("ts_codec_")
+        || name.starts_with("ts_hw_")
     {
         return Component::Media;
     }

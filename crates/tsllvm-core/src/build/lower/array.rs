@@ -1781,7 +1781,7 @@ impl<'a> Builder<'a> {
             env: None,
         }];
         if let Some((_, mty, mrr)) = &mapper {
-            slots.push(FrameSlot { ll: mty.ll_repr(*mrr), ty: mty.clone(), cell: false, env: None });
+            slots.push(FrameSlot { ll: mty.ll_held(*mrr), ty: mty.clone(), cell: false, env: None });
         }
         self.frames.push(slots);
         let name = format!("ts.fromasync.{frame}");

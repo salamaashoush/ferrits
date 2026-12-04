@@ -87,7 +87,7 @@ pub fn split(body: &mut Body, frames: &mut [Vec<FrameSlot>]) {
                 continue;
             }
             let d = &body.locals[*l as usize];
-            let ll = if d.boxed { "ptr" } else { d.ty.ll_repr(d.repr) };
+            let ll = if d.boxed { "ptr" } else { d.ty.ll_held(d.repr) };
             let slot = frames[frame as usize].len() as u32;
             frames[frame as usize].push(FrameSlot { ll, ty: d.ty.clone(), cell: d.boxed, env: None });
             slot_of.insert(*l, slot);

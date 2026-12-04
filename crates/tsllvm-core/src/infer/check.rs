@@ -117,18 +117,8 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn typecheck(&mut self, program: &'a Program<'a>) {
+        self.mark_top_globals(&program.body);
         let tops = crate::loader::top_level(&program.body);
-        for stmt in tops.iter().filter_map(|t| t.as_stmt()) {
-            if let Statement::VariableDeclaration(d) = stmt {
-                for decl in &d.declarations {
-                    if let BindingPattern::BindingIdentifier(id) = &decl.id
-                        && let Some(s) = self.binding_sym(id)
-                    {
-                        self.a.is_global.insert(s);
-                    }
-                }
-            }
-        }
         for top in &tops {
             match top {
                 crate::loader::Top::Fn(f) => {
@@ -422,7 +412,7 @@ impl<'a> Infer<'a> {
                     Some(t) if !matches!(t, Ty::Error | Ty::Void | Ty::Never) => {
                         collected.push(t.widen_lits());
                     }
-                    Some(Ty::Error | Ty::Void) | None => {
+                    Some(Ty::Error | Ty::Void | Ty::Never) | None => {
                         saw_unsettled = true;
                     }
                     _ => {}
@@ -483,14 +473,23 @@ impl<'a> Infer<'a> {
             }
             self.file = save_file;
         }
-        let saw_pending = self.member_read_pending;
         self.inferring_js_field = prev_field;
-        self.member_read_pending = prev_pending || saw_pending || saw_unsettled;
+        // Only defer when a method/ctor writing `field_name` is itself unsettled
+        // or one of `field_name`'s own RHS expressions failed to type; unrelated
+        // `this.<other_field> = ...` writes in the same constructor must not
+        // form a false cycle across sibling fields.
+        self.member_read_pending = prev_pending || saw_unsettled;
         self.runs_elsewhere = prev_elsewhere;
         if collected.is_empty() {
             return None;
         }
         let mut ty = self.join_types(collected)?;
+        // An untyped JS class/mixin field whose only visible initializers are
+        // `null` or `undefined` (e.g. `label: null` on a prototype mixin) is a
+        // nullable placeholder populated externally or via dynamic assignment.
+        if matches!(ty, Ty::Null | Ty::Undef) {
+            ty = Ty::Any;
+        }
         if (optional || !in_ctor) && !matches!(ty, Ty::Undef | Ty::Any | Ty::Unknown) {
             ty = ty.opt_with(Nullish::UNDEF);
         }
@@ -554,7 +553,7 @@ impl<'a> Infer<'a> {
                     Some(t) if !matches!(t, Ty::Error | Ty::Void | Ty::Never) => {
                         collected.push(t.widen_lits());
                     }
-                    Some(Ty::Error | Ty::Void) | None => {
+                    Some(Ty::Error | Ty::Void | Ty::Never) | None => {
                         saw_unsettled = true;
                     }
                     _ => {}
@@ -615,14 +614,20 @@ impl<'a> Infer<'a> {
             }
             self.file = save_file;
         }
-        let saw_pending = self.member_read_pending;
         self.inferring_js_field = prev_field;
-        self.member_read_pending = prev_pending || saw_pending || saw_unsettled;
+        // Only defer when a method/ctor writing `field_name` is itself unsettled
+        // or one of `field_name`'s own RHS expressions failed to type; unrelated
+        // `this.<other_field> = ...` writes in the same constructor must not
+        // form a false cycle across sibling fields.
+        self.member_read_pending = prev_pending || saw_unsettled;
         self.runs_elsewhere = prev_elsewhere;
         if collected.is_empty() {
             return None;
         }
         let mut ty = self.join_types(collected)?;
+        if matches!(ty, Ty::Null | Ty::Undef) {
+            ty = Ty::Any;
+        }
         if (optional || !in_ctor) && !matches!(ty, Ty::Undef | Ty::Any | Ty::Unknown) {
             ty = ty.opt_with(Nullish::UNDEF);
         }
@@ -641,6 +646,20 @@ impl<'a> Infer<'a> {
     /// whole-program pass, and walking every one of them again for each class
     /// a function body declares was most of the time Effect's programs took
     /// to check: minutes, for the same unchanged members.
+    fn has_refused(&self, t: &Ty) -> bool {
+        if t.refused() {
+            return true;
+        }
+        match t.inner() {
+            Ty::Shape(i) | Ty::Iface(i) => self
+                .a
+                .shapes
+                .get(*i as usize)
+                .is_some_and(|s| s.fields.iter().any(|f| f.ty.refused())),
+            _ => false,
+        }
+    }
+
     pub(super) fn infer_members_of_class(&mut self, class: &str) {
         self.infer_members_of(Some(class));
     }
@@ -1062,7 +1081,15 @@ impl<'a> Infer<'a> {
                     MemberBody::Es5JsField(optional) => {
                         self.infer_es5_js_field_ty(&member.class, &member.name, optional)
                     }
-                    MemberBody::StaticField(init) => Some(self.tc_expr(init, None)),
+                    MemberBody::StaticField(init) => {
+                        let t = self.tc_expr(init, None);
+                        if t == Ty::Regex {
+                            self.a.ty.insert(init.node_id(), Ty::RegExp);
+                            Some(Ty::RegExp)
+                        } else {
+                            Some(t)
+                        }
+                    }
                 };
                 if receiver { self.this_sym.pop(); }
                 self.quiet = quiet;
@@ -1073,7 +1100,9 @@ impl<'a> Infer<'a> {
                     let concrete = break_cycle
                         && !defer_for_params
                         && found.as_ref().is_some_and(|ty| {
-                            !matches!(ty, Ty::Error | Ty::Never | Ty::Void) && *ty != PENDING
+                            !matches!(ty, Ty::Error | Ty::Never | Ty::Void)
+                                && *ty != PENDING
+                                && (!is_js_field || !self.has_refused(ty))
                         });
                     if !concrete {
                         return true;
@@ -1097,7 +1126,11 @@ impl<'a> Infer<'a> {
                     }
                     return false;
                 };
-                if matches!(ty, Ty::Error | Ty::Never) || ty == PENDING {
+                let is_js_field = matches!(member.body, MemberBody::JsField(..) | MemberBody::Es5JsField(..));
+                if matches!(ty, Ty::Error | Ty::Never)
+                    || ty == PENDING
+                    || (is_js_field && self.has_refused(&ty))
+                {
                     return true;
                 }
                 let settled_void = ty == Ty::Void;
@@ -1161,6 +1194,23 @@ impl<'a> Infer<'a> {
                 self.settled_members.entry(key).or_default().insert(EVERY_MEMBER.to_string());
             }
         }
+        // When member inference finishes outside `probing`, any JS static field
+        // written only inside static getters/methods (never at top level, e.g.
+        // `Ticker._shared`) falls back from `Ty::Error` to `Ty::Any`.
+        if !self.probing {
+            for key in self.a.class_order.clone() {
+                if let Some(&(f, _, _)) = self.class_sources.get(&key)
+                    && self.graph.unit(f).program.source_type.is_javascript()
+                    && let Some(ci) = self.a.classes.get_mut(&key)
+                {
+                    for sf in &mut ci.statics {
+                        if sf.ty == Ty::Error {
+                            sf.ty = Ty::Any;
+                        }
+                    }
+                }
+            }
+        }
         self.type_params = params;
         self.scope = scope;
         self.file = file;
@@ -1206,19 +1256,18 @@ impl<'a> Infer<'a> {
         // dynamic-import fold: a chain of helpers deeper than this is refused
         // by name instead of searched for, and the refusal costs nothing
         // because it is the diagnostic that was going to be printed anyway.
-        for round in 0..PARAM_DEPTH {
+        for _round in 0..PARAM_DEPTH {
             // What settled last round can now say what it returns, and that is
             // the type of an argument at this round's call sites. Parameters
             // and returns are mutually recursive, so they settle in one walk
-            // rather than in two loops.
-            if round > 0 {
-                self.infer_members();
-            }
+            // rather than in two loops. Infer free-function returns before
+            // class members so `this._field = helper()` sees `helper`'s return.
             for f in self.code.clone() {
                 self.file = f;
                 let body = &self.graph.unit(f).program.body;
                 self.infer_returns(body);
             }
+            self.infer_members();
             // Each round starts from nothing rather than adding to the last,
             // because the last was made with less: a call site read before the
             // function it calls had a return type answers `never`, and keeping
@@ -1267,7 +1316,7 @@ impl<'a> Infer<'a> {
                     PendingKind::Fn => {
                         if let Some(sig) = self.a.fns.get_mut(&p.key) {
                             for s in &p.slots {
-                                let t = if s.clash.is_some() { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
+                                let t = if s.clash.is_some() || s.unresolved { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
                                 let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
                                 if let Some(slot) = sig.params.get_mut(s.at) {
                                     *slot = settled;
@@ -1283,7 +1332,7 @@ impl<'a> Infer<'a> {
                                     continue;
                                 }
                                 for s in &p.slots {
-                                    let t = if s.clash.is_some() { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
+                                    let t = if s.clash.is_some() || s.unresolved { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
                                     let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
                                     if let Some(slot) = sig.params.get_mut(s.at) {
                                         *slot = settled;
@@ -1301,7 +1350,7 @@ impl<'a> Infer<'a> {
                             && let Some(params) = &mut info.ctor
                         {
                             for s in &p.slots {
-                                let t = if s.clash.is_some() { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
+                                let t = if s.clash.is_some() || s.unresolved { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
                                 let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
                                 if let Some(slot) = params.get_mut(s.at) {
                                     *slot = settled;
@@ -1365,7 +1414,7 @@ impl<'a> Infer<'a> {
                             }
                             let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
                             sig.params[s.at] = match sig.params[s.at].nullish() {
-                                Some(n) => Ty::Opt(Arc::new(settled), n),
+                                Some(n) => settled.opt_with(n),
                                 None => settled,
                             };
                         }
@@ -1385,7 +1434,7 @@ impl<'a> Infer<'a> {
                                 }
                                 let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
                                 sig.params[s.at] = match sig.params[s.at].nullish() {
-                                    Some(n) => Ty::Opt(Arc::new(settled), n),
+                                    Some(n) => settled.opt_with(n),
                                     None => settled,
                                 };
                             }
@@ -1408,7 +1457,7 @@ impl<'a> Infer<'a> {
                             let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
                             if let Some(slot) = params.get_mut(s.at) {
                                 *slot = match slot.nullish() {
-                                    Some(n) => Ty::Opt(Arc::new(settled), n),
+                                    Some(n) => settled.opt_with(n),
                                     None => settled,
                                 };
                             }
@@ -1465,6 +1514,10 @@ impl<'a> Infer<'a> {
                 (!empty_container(e)).then(|| self.tc_expr(e, None))
             })
             .collect();
+        self.observe_arg_types(key, &seen, None);
+    }
+
+    fn observe_arg_types(&mut self, key: &str, seen: &[Option<Ty>], seen_rest: Option<Ty>) {
         let Some(p_idx) = self.pending.iter().position(|p| p.key == key) else { return };
         let slot_count = self.pending[p_idx].slots.len();
         for s_idx in 0..slot_count {
@@ -1472,13 +1525,24 @@ impl<'a> Infer<'a> {
                 self.pending[p_idx].slots[s_idx].at,
                 self.pending[p_idx].slots[s_idx].rest,
             );
-            let range = if is_rest {
-                at..seen.len()
-            } else {
-                at..(at + 1).min(seen.len())
-            };
-            for arg_idx in range {
-                let Some(Some(got)) = seen.get(arg_idx) else { continue };
+            let mut items: Vec<Ty> = Vec::new();
+            if is_rest {
+                for arg_idx in at..seen.len() {
+                    if let Some(Some(t)) = seen.get(arg_idx) {
+                        items.push(t.clone());
+                    }
+                }
+                if let Some(ref rt) = seen_rest {
+                    items.push(rt.clone());
+                }
+            } else if let Some(Some(t)) = seen.get(at) {
+                items.push(t.clone());
+            } else if at >= seen.len()
+                && let Some(ref rt) = seen_rest
+            {
+                items.push(rt.clone());
+            }
+            for got in items {
                 // `never`, `void`, and refused recovery types carry no evidence,
                 // and mark the slot unresolved so `settle()` waits for a later
                 // round once this call site's argument settles.
@@ -1486,13 +1550,30 @@ impl<'a> Infer<'a> {
                     self.pending[p_idx].slots[s_idx].unresolved = true;
                     continue;
                 }
-                let got = got.widen_lits();
+                let got = if matches!(got.inner(), Ty::Any) {
+                    Ty::Any
+                } else {
+                    got.widen_lits()
+                };
                 let prev = self.pending[p_idx].slots[s_idx].seen.clone();
                 match prev {
                     None => self.pending[p_idx].slots[s_idx].seen = Some(got),
                     Some(ref prev) if *prev == got => {}
                     Some(prev) => {
-                        let merged = if prev == Ty::Null && !matches!(got, Ty::Null | Ty::Undef) {
+                        let is_js = self
+                            .graph
+                            .unit(self.pending[p_idx].file)
+                            .program
+                            .source_type
+                            .is_javascript();
+                        let fn_this_mismatch = is_js
+                            && matches!(
+                                (prev.inner(), got.inner()),
+                                (Ty::Fn(a), Ty::Fn(b)) if a.this_param != b.this_param
+                            );
+                        let merged = if prev == Ty::Any || got == Ty::Any {
+                            Some(Ty::Any)
+                        } else if prev == Ty::Null && !matches!(got, Ty::Null | Ty::Undef) {
                             Some(got.clone().opt_with(crate::ty::Nullish::NULL))
                         } else if prev == Ty::Undef && !matches!(got, Ty::Null | Ty::Undef) {
                             Some(got.clone().opt_with(crate::ty::Nullish::UNDEF))
@@ -1500,9 +1581,9 @@ impl<'a> Infer<'a> {
                             Some(prev.clone().opt_with(crate::ty::Nullish::NULL))
                         } else if got == Ty::Undef {
                             Some(prev.clone().opt_with(crate::ty::Nullish::UNDEF))
-                        } else if self.compatible(&got, &prev) {
+                        } else if !fn_this_mismatch && self.subsumes(&got, &prev) {
                             Some(prev.clone())
-                        } else if self.compatible(&prev, &got) {
+                        } else if !fn_this_mismatch && self.subsumes(&prev, &got) {
                             Some(got.clone())
                         } else {
                             None
@@ -1515,6 +1596,69 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+        }
+    }
+
+    /// When a class flows into a structural interface/shape during parameter
+    /// probing, calls through that interface's witness table can pass any value
+    /// allowed by the interface's method signatures. Feed those signature
+    /// parameter types into any unsettled pending method on the class so
+    /// `infer_params` does not falsely narrow the method from direct calls alone.
+    fn observe_iface_methods(&mut self, got: &Ty, want: &Ty) {
+        self.observe_iface_methods_inner(got, want, 0);
+    }
+
+    fn observe_iface_methods_inner(&mut self, got: &Ty, want: &Ty, depth: u32) {
+        if depth > 4 {
+            return;
+        }
+        match (got.inner(), want.inner()) {
+            (Ty::Class(cname), Ty::Iface(sid) | Ty::Shape(sid)) => {
+                let Some(info) = self.a.classes.get(cname) else { return };
+                let Some(shape) = self.a.shapes.get(*sid as usize) else { return };
+                let mut todo: Vec<(String, Vec<Option<Ty>>, Option<Ty>)> = Vec::new();
+                for f in &shape.fields {
+                    let Ty::Fn(iface_fn) = f.ty.inner() else { continue };
+                    let Some(sig) = info.methods.get(&f.name) else { continue };
+                    if !self.unsettled.contains(&sig.ll_name) {
+                        continue;
+                    }
+                    let (fixed, rest) = if iface_fn.rest && !iface_fn.params.is_empty() {
+                        let rest_el = match iface_fn.params.last().unwrap().inner() {
+                            Ty::Array(el) => Some((**el).clone()),
+                            other => Some(other.clone()),
+                        };
+                        (&iface_fn.params[..iface_fn.params.len() - 1], rest_el)
+                    } else {
+                        (iface_fn.params.as_slice(), None)
+                    };
+                    let seen: Vec<Option<Ty>> = fixed.iter().cloned().map(Some).collect();
+                    todo.push((sig.ll_name.clone(), seen, rest));
+                }
+                for (ll_name, seen, rest) in todo {
+                    self.observe_arg_types(&ll_name, &seen, rest);
+                }
+            }
+            (Ty::Sum(gid), _) => {
+                let Some(members) = self.a.sums.get(*gid as usize).map(|s| s.members.clone()) else {
+                    return;
+                };
+                for g in &members {
+                    self.observe_iface_methods_inner(g, want, depth + 1);
+                }
+            }
+            (_, Ty::Sum(wid)) => {
+                let Some(members) = self.a.sums.get(*wid as usize).map(|s| s.members.clone()) else {
+                    return;
+                };
+                for w in &members {
+                    self.observe_iface_methods_inner(got, w, depth + 1);
+                }
+            }
+            (Ty::Array(g), Ty::Array(w)) => {
+                self.observe_iface_methods_inner(g, w, depth + 1);
+            }
+            _ => {}
         }
     }
 
@@ -2124,6 +2268,59 @@ impl<'a> Infer<'a> {
         self.type_relation().compatible(got, want) || self.narrows_from_any(got, want)
     }
 
+    /// True subtyping check for type joins (`?:`, `||`, `&&`, inferred return
+    /// types): still permits safe structural JS-erased widening (such as
+    /// `{ storeOp: string }[] -> PixiColorAttachment[]`), while rejecting
+    /// top-level JS-erased downcasts that would collapse a wider arm down to
+    /// a narrower arm (`boolean -> true`, `{} -> { req }`, `T | null -> T`,
+    /// `Base -> Sub`, `Iface -> Class`).
+    pub fn subsumes(&self, sub: &Ty, sup: &Ty) -> bool {
+        if self.graph.unit(self.file).program.source_type.is_javascript() {
+            if matches!(
+                (sub.inner(), sup.inner()),
+                (Ty::Bool, Ty::BoolLit(_))
+                    | (Ty::Str, Ty::StrLit(_) | Ty::StrSet(_))
+                    | (Ty::Num, Ty::NumSet(_))
+            ) {
+                return false;
+            }
+            if matches!(sub, Ty::Null | Ty::Undef)
+                && !matches!(sup, Ty::Null | Ty::Undef | Ty::Unknown | Ty::Any)
+            {
+                let covers = sup.nullish().is_some_and(|n| {
+                    (*sub == Ty::Null && n.null) || (*sub == Ty::Undef && n.undef)
+                });
+                if !covers {
+                    return false;
+                }
+            }
+            if let Some(sub_n) = sub.nullish() {
+                let covers = matches!(sup, Ty::Unknown | Ty::Any)
+                    || sup.nullish().is_some_and(|sup_n| sup_n.covers(sub_n));
+                if !covers {
+                    return false;
+                }
+            }
+            if matches!(sub.inner(), Ty::Dict(_))
+                && !matches!(sup.inner(), Ty::Dict(_) | Ty::Unknown | Ty::Any | Ty::Sum(_))
+            {
+                return false;
+            }
+            if let (Ty::Class(a), Ty::Class(b)) = (sub.inner(), sup.inner())
+                && a != b
+                && self.a.descends(b, a)
+            {
+                return false;
+            }
+            if matches!(sub.inner(), Ty::Iface(_) | Ty::Shape(_))
+                && matches!(sup.inner(), Ty::Class(_))
+            {
+                return false;
+            }
+        }
+        self.compatible(sub, sup)
+    }
+
     /// An `unknown` where a type is wanted, which is what `any` lets a
     /// program write everywhere and `tsc` takes without a word. Here it is
     /// the read `x as T` makes: the cell is tested for the member the type
@@ -2332,6 +2529,181 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+        // A constructible signature whose return type is an all-function
+        // structural interface (e.g. `interface System { init?: (o) => void }`
+        // written with arrow-function property syntax rather than method
+        // syntax) needs a view when boxed class constructors can be unboxed
+        // into it; otherwise the function adapter cannot wrap a constructed
+        // class instance into the returned interface.
+        if self.a.described.iter().any(|t| matches!(t, Ty::Fn(sig) if sig.construct)) {
+            let mark_if_fn_interface = |ty: &Ty| {
+                let check_shape = |shape: u32| {
+                    let Some(sh) = self.a.shapes.get(shape as usize) else { return };
+                    if sh.fields.is_empty()
+                        || !sh.brands.is_empty()
+                        || sh.null_proto
+                        || sh.name.as_deref().is_some_and(|n| n.starts_with("@rec "))
+                        || self.a.union_shapes.contains(&shape)
+                        || !sh.fields.iter().any(|f| matches!(f.ty.inner(), Ty::Fn(_)))
+                    {
+                        return;
+                    }
+                    let owner = crate::mir::FieldOwner::Shape(shape);
+                    if self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| *m == owner)) {
+                        return;
+                    }
+                    self.viewed.borrow_mut().insert(shape);
+                };
+                match ty.inner() {
+                    Ty::Shape(shape) => check_shape(*shape),
+                    Ty::Sum(id) => {
+                        if let Some(sum) = self.a.sums.get(*id as usize) {
+                            for m in &sum.members {
+                                if let Ty::Shape(shape) = m.inner() {
+                                    check_shape(*shape);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            // Collect classes passed as arguments to constructible signatures
+            // (e.g. `SystemConstructor`'s `renderer: Renderer` union of classes),
+            // as well as positions typed `any`/`unknown` (e.g. `PipeConstructor`'s
+            // `adaptor?: any`) that can receive any described class instance.
+            let mut ctor_param_classes: Vec<Vec<Ty>> = Vec::new();
+            let mut ctor_param_any: Vec<bool> = Vec::new();
+            let mut record_ctor_target = |t: &Ty| {
+                let Ty::Fn(sig) = t.inner() else { return };
+                if !sig.construct {
+                    return;
+                }
+                mark_if_fn_interface(&sig.ret);
+                for (i, p) in sig.params.iter().enumerate() {
+                    if ctor_param_classes.len() <= i {
+                        ctor_param_classes.resize_with(i + 1, Vec::new);
+                        ctor_param_any.resize(i + 1, false);
+                    }
+                    match p.inner() {
+                        Ty::Any | Ty::Unknown => {
+                            ctor_param_any[i] = true;
+                        }
+                        Ty::Class(c) => {
+                            let cls = Ty::Class(c.clone());
+                            if !ctor_param_classes[i].contains(&cls) {
+                                ctor_param_classes[i].push(cls);
+                            }
+                        }
+                        Ty::Sum(id) => {
+                            if let Some(sum) = self.a.sums.get(*id as usize) {
+                                for m in &sum.members {
+                                    if let Ty::Class(c) = m.inner() {
+                                        let cls = Ty::Class(c.clone());
+                                        if !ctor_param_classes[i].contains(&cls) {
+                                            ctor_param_classes[i].push(cls);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            for sh in &self.a.shapes {
+                for f in &sh.fields {
+                    record_ctor_target(&f.ty);
+                }
+            }
+            for t in self.a.ty.values() {
+                record_ctor_target(t);
+            }
+            for sig in self.a.fns.values() {
+                for p in &sig.params {
+                    record_ctor_target(p);
+                }
+                record_ctor_target(&sig.ret);
+            }
+            for ci in self.a.classes.values() {
+                for f in &ci.fields {
+                    record_ctor_target(&f.ty);
+                }
+                for g in ci.getters.values() {
+                    record_ctor_target(&g.ret);
+                }
+                for m in ci.methods.values() {
+                    for p in &m.params {
+                        record_ctor_target(p);
+                    }
+                    record_ctor_target(&m.ret);
+                }
+            }
+            let described_ctor_classes: Vec<Ty> = self
+                .a
+                .described
+                .iter()
+                .filter_map(|t| {
+                    let Ty::Fn(sig) = t else { return None };
+                    crate::infer::class_constructed(sig).map(Ty::Class)
+                })
+                .collect();
+            // A boxed class constructor whose parameter is a structural
+            // interface satisfied by a class passed through a constructible
+            // target (e.g. `GlobalUniformSystem(renderer: GlobalUniformRenderer)`
+            // invoked via `SystemConstructor(renderer: Renderer)`, or
+            // `GraphicsPipe(renderer, adaptor: GraphicsAdaptor)` invoked via
+            // `PipeConstructor(renderer, adaptor?: any)`) needs that parameter
+            // shape to be a view so the class can cross into it.
+            let has_js = self.graph.units.iter().any(|u| u.program.source_type.is_javascript());
+            let mut js_rel = self.type_relation();
+            js_rel.js_erased = has_js;
+            for t in &self.a.described {
+                let Ty::Fn(sig) = t else { continue };
+                if !sig.construct {
+                    continue;
+                }
+                for (i, sp) in sig.params.iter().enumerate() {
+                    let Ty::Shape(shape) = sp.inner() else { continue };
+                    let classes = ctor_param_classes.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                    let accepts_any = ctor_param_any.get(i).copied().unwrap_or(false);
+                    if classes.is_empty() && !accepts_any {
+                        continue;
+                    }
+                    let Some(sh) = self.a.shapes.get(*shape as usize) else { continue };
+                    if sh.fields.is_empty()
+                        || !sh.brands.is_empty()
+                        || sh.null_proto
+                        || sh.name.as_deref().is_some_and(|n| n.starts_with("@rec "))
+                        || self.a.union_shapes.contains(shape)
+                    {
+                        continue;
+                    }
+                    let owner = crate::mir::FieldOwner::Shape(*shape);
+                    if self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| *m == owner)) {
+                        continue;
+                    }
+                    let mut matched = false;
+                    for cls in classes {
+                        if relation.views(cls, *shape, false)
+                            || (has_js
+                                && matches!(cls, Ty::Class(c) if crate::infer::class_rest_slot(&self.a, c).is_some())
+                                && js_rel.views(cls, *shape, false))
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched && accepts_any {
+                        for cls in &described_ctor_classes {
+                            if relation.views(cls, *shape, false) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn viewed_closed(&self, widened: &HashMap<u32, Vec<u32>>) -> HashSet<u32> {
@@ -2420,6 +2792,9 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn check_assign(&mut self, span: Span, got: &Ty, want: &Ty) {
+        if self.probing && !self.unsettled.is_empty() {
+            self.observe_iface_methods(got, want);
+        }
         if !self.compatible(got, want) {
             if self.rebind_unpinned(got, want) {
                 return;
@@ -2596,6 +2971,9 @@ impl<'a> Infer<'a> {
     /// the table's answers from the table, which is what makes `len("abc")`
     /// work without `string` having a layout at all.
     pub(super) fn satisfies_bound(&mut self, got: &Ty, want: &Ty, d: u32) -> bool {
+        if d == 0 && self.probing && !self.unsettled.is_empty() {
+            self.observe_iface_methods(got, want);
+        }
         // Deep enough is an answer of yes: a bound that recurses further than
         // this is one nothing in the tree writes, and a false rejection is
         // worse than a check that stops.
@@ -2887,10 +3265,54 @@ impl<'a> Infer<'a> {
                     // A class's instance is read by name the same way, its
                     // own fields through the record of them, so what each
                     // field holds is boxed with it.
-                    if let Ty::Class(_) = ty.inner() {
+                    if let Ty::Class(c) = ty.inner() {
                         let fields: Vec<Ty> = self.a.enumerable_fields(ty.inner()).unwrap_or_default().into_iter().map(|f| f.ty).collect();
                         for field in fields {
                             self.compatible(&field, &Ty::Unknown);
+                        }
+                        if self
+                            .class_sources
+                            .get(c)
+                            .is_some_and(|(f, _, _)| self.graph.unit(*f).program.source_type.is_javascript())
+                            && let Some(info) = self.a.classes.get(c)
+                        {
+                            let getter_rets: Vec<Ty> = info.getters.values().map(|s| s.ret.clone()).collect();
+                            for ret in getter_rets {
+                                self.compatible(&ret, &Ty::Unknown);
+                            }
+                            let promise_rets: Vec<Ty> = info
+                                .methods
+                                .values()
+                                .map(|s| s.call_result())
+                                .filter(|r| matches!(r.inner(), Ty::Promise(_)))
+                                .collect();
+                            for ret in promise_rets {
+                                self.compatible(&ret, &Ty::Unknown);
+                            }
+                        }
+                    }
+                    // A class constructor boxed into `unknown` answers reads of
+                    // its static fields and getters, so their types are boxed
+                    // with it (e.g. `ext.extension` -> `{ ...metadata }`).
+                    if let Ty::Fn(sig) = ty.inner()
+                        && let Some(class) = crate::infer::class_constructed(sig)
+                    {
+                        self.compatible(&Ty::Class(class.clone()), &Ty::Unknown);
+                        let mut cur = Some(class);
+                        while let Some(c) = cur {
+                            let Some(info) = self.a.classes.get(&c) else { break };
+                            let static_tys: Vec<Ty> = info
+                                .statics
+                                .iter()
+                                .filter(|f| !f.name.starts_with('#') && !f.name.starts_with("@@"))
+                                .map(|f| f.ty.clone())
+                                .chain(info.static_getters.values().filter_map(|k| self.a.fns.get(k).map(|s| s.ret.clone())))
+                                .collect();
+                            let base = info.base.clone();
+                            for st in static_tys {
+                                self.compatible(&st, &Ty::Unknown);
+                            }
+                            cur = base;
                         }
                     }
                     visited.insert(ty);

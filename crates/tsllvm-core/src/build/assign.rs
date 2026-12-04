@@ -712,7 +712,7 @@ impl<'a> Builder<'a> {
     /// the borrowed load into a local takes a reference, and the local's last
     /// read hands it to the field, so the pair cancels and the emitted code is
     /// the same store it always was.
-    fn store_into(&mut self, place: &Place, rv: RValue, ty: &Ty, repr: Repr) {
+    pub(in crate::build) fn store_into(&mut self, place: &Place, rv: RValue, ty: &Ty, repr: Repr) {
         if let Place::Index { base, index } = place
             && self.widened_array(*base)
         {
@@ -978,7 +978,12 @@ impl<'a> Builder<'a> {
         // the keyed assignment below.
         if matches!(base, Ty::Iface(_))
             && a.operator != AssignmentOperator::Assign
-            && key.is_some_and(|key| matches!(self.a.index_plan(self.scope, key.node_id()), Some(crate::infer::IndexKey::Set(_))))
+            && key.is_some_and(|key| {
+                matches!(
+                    self.a.index_plan(self.scope, key.node_id()),
+                    Some(crate::infer::IndexKey::Set(_) | crate::infer::IndexKey::Fields(_))
+                )
+            })
         {
             return Ok(None);
         }
@@ -993,11 +998,15 @@ impl<'a> Builder<'a> {
                 None => {
                     // A key that is one of a set of the view's members: a
                     // branch a name, each the store `o.name = v` would be.
-                    if let (Ty::Iface(view), Some(crate::infer::IndexKey::Set(names))) =
-                        (&base, self.a.index_plan(self.scope, key.node_id()).cloned())
+                    let plan = match self.a.index_plan(self.scope, key.node_id()).cloned() {
+                        Some(crate::infer::IndexKey::Set(names)) => Some((names, false)),
+                        Some(crate::infer::IndexKey::Fields(names)) => Some((names, true)),
+                        _ => None,
+                    };
+                    if let (Ty::Iface(view), Some((names, open))) = (&base, plan)
                         && a.operator == AssignmentOperator::Assign
                     {
-                        return self.assign_view_keyed(a, receiver, *view, key, &names).map(Some);
+                        return self.assign_view_keyed(a, receiver, *view, key, &names, open).map(Some);
                     }
                     return err(self.file, a.span, "this property operation needs a known key");
                 }
@@ -1057,6 +1066,7 @@ impl<'a> Builder<'a> {
         view: u32,
         key: &'a Expression<'a>,
         names: &[String],
+        open: bool,
     ) -> R<(RValue, Ty, Repr)> {
         let base = Ty::Iface(view);
         let mut fields = Vec::with_capacity(names.len());
@@ -1071,11 +1081,13 @@ impl<'a> Builder<'a> {
             return err(self.file, a.span, "a store through a key naming properties no one type goes into is not built");
         };
         let (krv, kt, kr) = self.expr(key)?;
-        let key = self.materialise(krv, kt, kr);
+        let key_span = key.span();
+        let key = self.materialise(krv, kt.clone(), kr);
+        let key = if kt.is_str() { key } else { self.to_string_op(key, &kt, kr, key_span)? };
         let (rv, ty, repr) = self.expr_as(&a.right, &want, Repr::F64)?;
         let value = self.materialise(rv, ty.clone(), repr);
         let stored = value.clone();
-        self.keyed_switch(&key, names, &mut |b, name| {
+        self.keyed_switch_open(&key, names, open, &mut |b, name| {
             let Some(field) = fields.iter().find(|f| f.name == name) else { return Ok(()) };
             let (rv, st, sr) = b.convert(RValue::Use(stored.clone()), ty.clone(), repr, &field.ty, field.repr);
             let held = b.materialise(rv, st, sr);
@@ -1244,9 +1256,10 @@ impl<'a> Builder<'a> {
 
     fn assign_keyed_set(&mut self, a: &'a AssignmentExpression<'a>) -> R<Option<(RValue, Ty, Repr)>> {
         let Some(m) = computed_target(&a.left) else { return Ok(None) };
-        let Some(crate::infer::IndexKey::Set(names)) = self.a.index_plan(self.scope, m.expression.node_id()).cloned()
-        else {
-            return Ok(None);
+        let (names, open) = match self.a.index_plan(self.scope, m.expression.node_id()).cloned() {
+            Some(crate::infer::IndexKey::Set(names)) => (names, false),
+            Some(crate::infer::IndexKey::Fields(names)) => (names, true),
+            _ => return Ok(None),
         };
         if !matches!(self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone()), Some(Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))) {
             return Ok(None);
@@ -1257,7 +1270,8 @@ impl<'a> Builder<'a> {
             return err(self.file, m.span, "this assignment target is not supported yet in the MIR builder");
         };
         let (krv, kt, kr) = self.expr(&m.expression)?;
-        let key = self.materialise(krv, kt, kr);
+        let key = self.materialise(krv, kt.clone(), kr);
+        let key = if kt.is_str() { key } else { self.to_string_op(key, &kt, kr, m.expression.span())? };
         // A view's members are its table's to read and write, each at the
         // type the view declares it.
         let view = match ot.inner() {
@@ -1292,7 +1306,7 @@ impl<'a> Builder<'a> {
         let read_ty = want.clone();
         let read = &mut |b: &mut Self| -> R<(RValue, Ty, Repr)> {
             let output = b.temp(read_ty.clone(), wr);
-            b.keyed_switch(&key, &names, &mut |b, name| {
+            b.keyed_switch_open(&key, &names, open, &mut |b, name| {
                 let (rv, got, r) = b.member_on((recv.clone(), ot.clone(), or_), name, node, span)?;
                 let (rv, _, _) = b.convert(rv, got, r, &read_ty, wr);
                 b.emit(StmtKind::Assign(Place::Local(output), rv));
@@ -1302,7 +1316,7 @@ impl<'a> Builder<'a> {
         };
         let stored = want.clone();
         let write = &mut |b: &mut Self, v: Operand| -> R<()> {
-            b.keyed_switch(&key, &names, &mut |b, name| {
+            b.keyed_switch_open(&key, &names, open, &mut |b, name| {
                 if let Some(view) = view {
                     let ty = b.a.shapes[view as usize].field(name).map(|(_, f)| f.ty.clone()).unwrap_or(Ty::Unknown);
                     let (rv, t, r) = b.convert(RValue::Use(v.clone()), stored.clone(), wr, &ty, Repr::F64);
@@ -1326,6 +1340,16 @@ impl<'a> Builder<'a> {
         names: &[String],
         each: &mut dyn FnMut(&mut Self, &str) -> R<()>,
     ) -> R<()> {
+        self.keyed_switch_open(key, names, false, each)
+    }
+
+    fn keyed_switch_open(
+        &mut self,
+        key: &Operand,
+        names: &[String],
+        open: bool,
+        each: &mut dyn FnMut(&mut Self, &str) -> R<()>,
+    ) -> R<()> {
         let join = self.fresh();
         for name in names {
             let literal = self.intern(name);
@@ -1339,9 +1363,13 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(next);
         }
-        let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-        self.emit(StmtKind::Eval(invalid));
-        self.terminate(Term::Unreachable);
+        if open {
+            self.terminate(Term::Goto(join));
+        } else {
+            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(invalid));
+            self.terminate(Term::Unreachable);
+        }
         self.start(join);
         Ok(())
     }
@@ -1728,6 +1756,70 @@ impl<'a> Builder<'a> {
                 // 1` can see.
                 let (val, ty, repr) = self.dict_rmw(a, d, k, &v)?;
                 return Ok((RValue::Use(val), ty, repr));
+            }
+            // Assigning to a named property of a `Ty::Sum`: dispatch over the
+            // sum arms that declare `prop` (e.g. JS `attribute.buffer = ...`
+            // where `attribute` is `Buffer | number[] | Attribute`).
+            if let Some(m) = static_target(&a.left)
+                && matches!(obj_ty, Some(Ty::Sum(_)))
+                && a.operator == AssignmentOperator::Assign
+            {
+                let prop = m.property.name.as_str();
+                let (orv, ot, or_) = self.expr(&m.object)?;
+                let recv = self.materialise(orv, ot.clone(), or_);
+                let (vrv, vt, vr) = self.expr(&a.right)?;
+                let val = self.materialise(vrv, vt.clone(), vr);
+                let val_for_arms = val.clone();
+                let vt_for_arms = vt.clone();
+                let (rv, _, _) = self.dispatch_members(recv, ot.inner(), Ty::Void, Repr::Int, m.span, |b, member_val, member| {
+                    match member.inner() {
+                        Ty::Shape(si) => {
+                            if let Some((index, f)) = b.a.shapes[*si as usize].field(prop).map(|(i, f)| (i, f.clone()))
+                                && let Some(base) = member_val.local()
+                            {
+                                let (conv, _, _) = b.convert(RValue::Use(val_for_arms.clone()), vt_for_arms.clone(), vr, &f.ty, f.repr);
+                                let place = Place::Field { base, index: index as u32, owner: FieldOwner::Shape(*si) };
+                                b.store_into(&place, conv, &f.ty, f.repr);
+                            }
+                        }
+                        Ty::Iface(si) => {
+                            if let Some((_, f)) = b.a.shapes[*si as usize].field(prop).map(|(i, f)| (i, f.clone())) {
+                                let (conv, ct, cr) = b.convert(RValue::Use(val_for_arms.clone()), vt_for_arms.clone(), vr, &f.ty, Repr::F64);
+                                let stored = b.materialise(conv, ct, cr);
+                                b.member_store(member_val, &member, prop, &f.ty, stored)?;
+                            } else {
+                                let (conv, ct, cr) = b.convert(RValue::Use(val_for_arms.clone()), vt_for_arms.clone(), vr, &Ty::Unknown, Repr::F64);
+                                let stored = b.materialise(conv, ct, cr);
+                                b.view_property_set(member_val, *si, prop, stored);
+                            }
+                        }
+                        Ty::Class(c) => {
+                            if let Some((index, f)) = b.a.classes.get(c).and_then(|ci| ci.field(prop)).map(|(i, f)| (i, f.clone()))
+                                && let Some(base) = member_val.local()
+                            {
+                                let (conv, _, _) = b.convert(RValue::Use(val_for_arms.clone()), vt_for_arms.clone(), vr, &f.ty, f.repr);
+                                let place = Place::Field { base, index: index as u32, owner: FieldOwner::Class(c.clone()) };
+                                b.store_into(&place, conv, &f.ty, f.repr);
+                            }
+                        }
+                        Ty::Dict(dv) => {
+                            let dv = (**dv).clone();
+                            let k = Operand::Const(Const::Str(b.intern(prop)));
+                            let (conv, ct, cr) = b.convert(RValue::Use(val_for_arms.clone()), vt_for_arms.clone(), vr, &dv, Repr::F64);
+                            let stored = b.materialise(conv, ct, cr);
+                            b.dict_set_at(member_val, k, stored, &dv);
+                        }
+                        _ => {}
+                    }
+                    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+                })?;
+                self.emit(StmtKind::Eval(rv));
+                if discard {
+                    return Ok(discarded());
+                }
+                let want = self.node_ty(a.node_id());
+                let wr = self.node_repr(a.node_id());
+                return Ok(self.convert(RValue::Use(val), vt, vr, &want, wr));
             }
         }
         // A typed array is fixed length, so a store outside it is dropped: it

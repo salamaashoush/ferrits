@@ -707,6 +707,7 @@ fn interned_active(shapes: &[crate::infer::Shape], name: &str, active: &mut Vec<
     }
     let canonical = format!("@rec {name}");
     shapes.iter().position(|sh| sh.name.as_deref() == Some(canonical.as_str()) && matches(sh))
+    .or_else(|| shapes.iter().position(|sh| sh.name.as_deref() == Some(canonical.as_str())))
     .or_else(|| shapes.iter().position(matches))
     .map(|i| Ty::Shape(i as u32))
 }

@@ -152,7 +152,7 @@ impl<'a> Builder<'a> {
             slots.push(if want.is_num() {
                 crate::mir::EnvSlot { ll: "double", ty: Ty::Num, cell: false }
             } else {
-                crate::mir::EnvSlot { ll: want.ll_repr(Repr::F64), ty: want.clone(), cell: false }
+                crate::mir::EnvSlot { ll: want.ll_held(Repr::F64), ty: want.clone(), cell: false }
             });
         }
         let env_shape = self.envs.len() as u32;

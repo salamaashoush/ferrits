@@ -1942,6 +1942,8 @@ export interface WindowCanvasStyle {
   height: string;
   cursor: string;
   touchAction: string;
+  msTouchAction?: string;
+  msContentZooming?: string;
 }
 
 /// Maps a standard DOM event type name back to the underlying `WindowEvent`
@@ -1989,6 +1991,7 @@ export class WindowCanvas {
   private _surface: CanvasSurface | null = null;
   private _2d: CanvasRenderingContext2D | null = null;
   private _2dSurfaceOptions: CanvasSurfaceOptions = {};
+  private _events = new EventTarget();
   private _domWrappers = new Map<string, { listener: (ev: Event) => void; kind: string; wrapped: (ev: WindowEvent) => void }[]>();
 
   constructor(window: Window, options: CanvasSurfaceOptions = {}) {
@@ -2033,11 +2036,11 @@ export class WindowCanvas {
     return new DOMRect(0, 0, this.window.width, this.window.height);
   }
 
-  getContext(type: "webgpu"): GPUCanvasContext | null;
-  getContext(type: "2d", options?: CanvasRenderingContext2DSettings): CanvasRenderingContext2D | null;
+  getContext(type: "webgpu", options?: null): GPUCanvasContext | null;
+  getContext(type: "2d", options?: CanvasRenderingContext2DSettings | null): CanvasRenderingContext2D | null;
   getContext(
     type: string,
-    options?: CanvasRenderingContext2DSettings,
+    options?: CanvasRenderingContext2DSettings | null,
   ): GPUCanvasContext | CanvasRenderingContext2D | null {
     if (type === "webgpu") {
       if (this._kind === "2d") return null;
@@ -2098,7 +2101,9 @@ export class WindowCanvas {
     this.window.cancelAnimationFrame(id);
   }
 
-  addEventListener(type: string, listener: (ev: Event) => void, options?: WindowEventListenerOptions): void {
+  addEventListener(type: string, listener: (ev: Event) => void, options?: boolean | WindowEventListenerOptions): void {
+    this._events.addEventListener(type, listener);
+    const winOpts: WindowEventListenerOptions | undefined = typeof options === "boolean" ? undefined : options;
     const kinds = windowEventKindsFor(type);
     let bucket = this._domWrappers.get(type);
     if (bucket === undefined) {
@@ -2114,11 +2119,12 @@ export class WindowCanvas {
         }
       };
       bucket.push({ listener, kind, wrapped });
-      this.window.addEventListener(kind, wrapped, options);
+      this.window.addEventListener(kind, wrapped, winOpts);
     }
   }
 
-  removeEventListener(type: string, listener: (ev: Event) => void): void {
+  removeEventListener(type: string, listener: (ev: Event) => void, _options?: boolean | WindowEventListenerOptions): void {
+    this._events.removeEventListener(type, listener);
     const bucket = this._domWrappers.get(type);
     if (bucket === undefined) return;
     for (let i = bucket.length - 1; i >= 0; i--) {
@@ -2128,6 +2134,10 @@ export class WindowCanvas {
         bucket.splice(i, 1);
       }
     }
+  }
+
+  dispatchEvent(event: Event): boolean {
+    return this._events.dispatchEvent(event);
   }
 
   close(): void {

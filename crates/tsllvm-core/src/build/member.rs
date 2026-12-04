@@ -155,11 +155,42 @@ impl<'a> Builder<'a> {
                         ci.getters.contains_key(prop)
                             || (ci.methods.contains_key(prop)
                                 && !ci.abstract_members.iter().any(|s| matches!(s, crate::infer::VSlot::Method(n) if n == prop)))
+                            || (prop == "constructor"
+                                && !self.a.unbuilt_classes.contains(c)
+                                && !ci.is_abstract
+                                && crate::infer::Infer::native_of(self.a, c).is_none()
+                                && !self.a.proto_objects.values().any(|p| p == c)
+                                && !self.a.class_closures.get(c).is_some_and(|local| !local.global)
+                                && self.a.described.contains(&Ty::Fn(Arc::new(ci.constructor_type()))))
                     })
+            }
+            Ty::Fn(sig) => {
+                crate::infer::class_constructed(sig).is_some_and(|class| {
+                    match self.a.static_member(&class, prop) {
+                        Some(
+                            crate::infer::StaticMember::Field(..)
+                            | crate::infer::StaticMember::Getter(..),
+                        ) => true,
+                        Some(crate::infer::StaticMember::Method(key)) => {
+                            self.a.fns.get(&key).is_some_and(|s| s.receiver.is_none())
+                        }
+                        _ => false,
+                    }
+                }) || sig.properties.is_some_and(|shape| self.a.shapes[shape as usize].field(prop).is_some())
+                    || matches!(prop, "name" | "length" | "prototype")
             }
             Ty::TypedArray(_) => {
                 matches!(prop, "length" | "byteLength" | "byteOffset" | "buffer")
                     || crate::api::property_on(t, prop).is_some()
+            }
+            Ty::Array(_)
+            | Ty::ArrayMin(..)
+            | Ty::Tuple(_)
+            | Ty::OpenTuple(_)
+            | Ty::Str
+            | Ty::StrLit(_)
+            | Ty::StrSet(_) => {
+                prop == "length" || crate::api::property_on(t, prop).is_some()
             }
             other => crate::api::property_on(other, prop).is_some(),
         }
@@ -175,11 +206,16 @@ impl<'a> Builder<'a> {
             }).collect();
             (RValue::UnionIndex(value.clone()), members)
         } else {
-            let members = self.a.tagged_slots(source).unwrap_or_default().into_iter()
+            let members = self.a.tagged_slots(source.inner()).unwrap_or_default().into_iter()
                 .map(|(ty, slot, tag)| (ty, i64::from(tag), Some(slot))).collect();
             (RValue::SumTag(value.clone()), members)
         };
-        if members.is_empty() { return err(self.file, span, "union dispatch has no members"); }
+        if members.is_empty() {
+            if matches!(source, Ty::Union(_)) {
+                return Ok((RValue::Use(zero_of(&result, repr)), result, repr));
+            }
+            return err(self.file, span, "union dispatch has no members");
+        }
         let selector = self.into_temp(selector, Ty::Num, Repr::Int);
         let out = (result != Ty::Void).then(|| self.temp(result.clone(), repr));
         let join = self.fresh();
@@ -294,8 +330,25 @@ impl<'a> Builder<'a> {
     /// join at the end.
     pub(in crate::build) fn chain(&mut self, c: &'a ChainExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node = c.node_id();
-        let ty = self.node_ty(node);
-        let repr = self.node_repr(node);
+        let raw_ty = self.node_ty(node);
+        let raw_repr = self.node_repr(node);
+        // In JS units (e.g. `.mjs` paired with `strictNullChecks: false`
+        // `.d.ts` declarations), an optional chain's base may be nullish at
+        // runtime even when typed non-optional; widen non-nullish result types
+        // so the bail branch can represent `undefined` without storing `null`
+        // into a primitive `i1`/`double` slot.
+        let ty = if self.graph.unit(self.file).program.source_type.is_javascript()
+            && !matches!(
+                raw_ty,
+                Ty::Any | Ty::Unknown | Ty::Undef | Ty::Void | Ty::Never | Ty::Opt(..)
+            )
+            && !self.a.tagged_members(&raw_ty).is_some_and(|m| m.contains(&Ty::Undef))
+        {
+            raw_ty.opt_with(crate::ty::Nullish::UNDEF)
+        } else {
+            raw_ty
+        };
+        let repr = if ty.is_opt() { Repr::F64 } else { raw_repr };
 
         let out = self.temp(ty.clone(), repr);
         let bail = self.fresh();
@@ -308,10 +361,16 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(join));
 
         self.start(bail);
-        self.emit(StmtKind::Assign(
-            Place::Local(out),
-            RValue::Use(Operand::Const(Const::Undef)),
-        ));
+        if ty != Ty::Void {
+            let (undef_rv, _, _) = self.convert(
+                RValue::Use(Operand::Const(Const::Undef)),
+                Ty::Undef,
+                Repr::F64,
+                &ty,
+                repr,
+            );
+            self.emit(StmtKind::Assign(Place::Local(out), undef_rv));
+        }
         self.terminate(Term::Goto(join));
 
         self.start(join);
@@ -429,9 +488,7 @@ impl<'a> Builder<'a> {
     ) -> R<Option<(RValue, Ty, Repr)>> {
         let (recv, bty, _) = base;
         let prop = m.property.name.as_str();
-        if let Ty::Iface(i) = bty.inner()
-            && self.a.shapes[*i as usize].iface
-        {
+        if let Ty::Iface(i) = bty.inner() {
             return self.optional_witness_call(recv.clone(), *i, prop, call, bail);
         }
         let Some((value, fty, repr)) = self.named_field_value(recv, bty, prop, m.span)? else { return Ok(None) };
@@ -446,7 +503,8 @@ impl<'a> Builder<'a> {
         let Ty::Fn(f) = fty.inner().clone() else {
             return err(self.file, m.span, "an optional call needs a function");
         };
-        let (args, count) = self.closure_args(call, &f)?;
+        let (mut args, count) = self.closure_args(call, &f)?;
+        self.with_receiver(&mut args, &f, recv.clone(), bty);
         let rv = self.closure_call_n(Callee::Closure(held), args, count, f.ret.clone(), Repr::F64);
         Ok(Some((rv, f.ret.clone(), Repr::F64)))
     }
@@ -1080,6 +1138,98 @@ impl<'a> Builder<'a> {
     /// not values here, and those stop the program by name where they are
     /// reached, as a walk over a value it has no arm for does.
     fn constructor_of(&mut self, object: Operand, of: &Ty, ty: &Ty, repr: Repr, span: Span) -> R<(RValue, Ty, Repr)> {
+        if matches!(of, Ty::Iface(_)) {
+            let (rv, ut, ur) = self.convert(RValue::Use(object), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            let inner = self.materialise(rv, ut, ur);
+            return self.constructor_of(inner, &Ty::Unknown, ty, repr, span);
+        }
+        if matches!(of, Ty::Unknown | Ty::Any) {
+            let classes: Vec<String> = self
+                .a
+                .described
+                .iter()
+                .filter_map(|t| match t {
+                    Ty::Class(k)
+                        if self.a.class_values.contains(k)
+                            && self.a.classes.contains_key(k)
+                            && !self.a.unbuilt_classes.contains(k)
+                            && !self.a.synth_errors.iter().any(|e| e == k)
+                            && !matches!(
+                                k.as_str(),
+                                "Error"
+                                    | "AggregateError"
+                                    | "CancellationError"
+                                    | "ErrnoException"
+                                    | "DOMException"
+                                    | "SuppressedError"
+                            )
+                            && crate::infer::Infer::native_of(self.a, k).is_none()
+                            && self.a.class_closures.get(k).is_none_or(|local| local.global) =>
+                    {
+                        Some(k.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !classes.is_empty() {
+                let key = ("__unknown__".to_string(), ty.clone(), repr);
+                let helper = if let Some(name) = self.ctor_of_helpers.get(&key) {
+                    name.clone()
+                } else {
+                    let name = format!("ts.ctor_of.unknown.{}", self.ctor_of_helpers.len());
+                    let saved = self.swap_out();
+                    self.body = Body::new(name.clone(), (ty.clone(), repr));
+                    self.body.small = true;
+                    let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
+                    self.body.params.push(input);
+                    let entry = self.fresh();
+                    self.start_entry(entry);
+                    let recv = Operand::Copy(Place::Local(input));
+                    let out = self.temp(ty.clone(), repr);
+                    let join = self.fresh();
+                    let tag = self.desc_tag(&Ty::Unknown);
+                    let mut res: R<()> = Ok(());
+                    for k in &classes {
+                        let test = RValue::DescIs {
+                            value: recv.clone(),
+                            ask: crate::mir::DescAsk::Exact(Ty::Class(k.clone())),
+                            tag,
+                        };
+                        let hit = self.into_temp(test, Ty::Bool, Repr::Int);
+                        let (yes, no) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: hit, then: yes, else_: no });
+                        self.start(yes);
+                        match self.constructor_value(k, span) {
+                            Ok((rv, made, r)) => {
+                                let (rv, _, _) = self.convert(rv, made, r, ty, repr);
+                                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                                self.terminate(Term::Goto(join));
+                            }
+                            Err(e) => {
+                                res = Err(e);
+                                break;
+                            }
+                        }
+                        self.start(no);
+                    }
+                    if res.is_ok() {
+                        let stop = self.rt_call("ts_constructor_unbuilt", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(stop));
+                        self.terminate(Term::Unreachable);
+                        self.start(join);
+                        self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+                    }
+                    let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+                    self.swap_in(saved);
+                    res?;
+                    self.extra.push(built);
+                    self.ctor_of_helpers.insert(key, name.clone());
+                    name
+                };
+                let call = self.user_call(helper, vec![object], ty.clone(), repr);
+                return Ok((call, ty.clone(), repr));
+            }
+        }
         if let Ty::Class(class) = of
             && self.a.classes.contains_key(class)
             && crate::infer::Infer::native_of(self.a, class).is_none()
@@ -1453,7 +1603,7 @@ impl<'a> Builder<'a> {
         // the name: a record answers any key, and this is not one of its own.
         if prop == "constructor"
             && crate::ty::made_by_constructor(ot.inner())
-            && matches!(ty.inner(), Ty::Fn(_))
+            && matches!(ty.inner(), Ty::Fn(_) | Ty::Unknown | Ty::Any)
             && !self.a.data_member(&ot, prop).is_some_and(|declared| matches!(declared.inner(), Ty::Fn(_)))
         {
             return self.constructor_of(o.clone(), ot.inner(), &ty, repr, span);
@@ -1473,7 +1623,6 @@ impl<'a> Builder<'a> {
             return self.string_prop_read(o, layout, prop, node, span);
         }
         if let Ty::Fn(signature) = &base
-            && !self.a.cast_reads.contains(&node)
             && let Some(class) = crate::infer::class_constructed(signature)
             && self.a.static_member(&class, prop).is_some()
         {
@@ -1681,18 +1830,25 @@ impl<'a> Builder<'a> {
                     return Ok((RValue::Use(zero_of(&want, repr)), want.clone(), repr));
                 }
                 // In JS units, a property present on only some arms of a union
-                // reads `undefined` on the arms that do not declare it.
+                // reads `undefined` (or zero when coerced to a non-optional
+                // value such as a truthiness check) on arms that do not declare it.
                 if !b.described_holds(&member, prop)
                     && !matches!(member, Ty::Iface(_) | Ty::Dict(_) | Ty::Any | Ty::Unknown | Ty::Described)
-                    && (want.is_opt() || matches!(want.inner(), Ty::Unknown | Ty::Any | Ty::Undef))
+                    && !matches!(&member, Ty::Class(c) if crate::infer::class_rest_slot(b.a, c).is_some())
+                    && !matches!(&member, Ty::Shape(s) if b.may_hold_rest(*s))
                 {
-                    return Ok(b.convert(
-                        RValue::Use(Operand::Const(Const::Undef)),
-                        Ty::Undef,
-                        Repr::F64,
-                        &want,
-                        repr,
-                    ));
+                    if want.is_opt() || matches!(want.inner(), Ty::Unknown | Ty::Any | Ty::Undef) {
+                        return Ok(b.convert(
+                            RValue::Use(Operand::Const(Const::Undef)),
+                            Ty::Undef,
+                            Repr::F64,
+                            &want,
+                            repr,
+                        ));
+                    }
+                    if b.graph.unit(b.file).program.source_type.is_javascript() {
+                        return Ok((RValue::Use(zero_of(&want, repr)), want.clone(), repr));
+                    }
                 }
                 b.member_on((value, member, Repr::F64), prop, node, span)
             });
@@ -1703,6 +1859,19 @@ impl<'a> Builder<'a> {
                 return err(self.file, span, "unknown object layout");
             };
             let Some(index) = shape.fields.iter().position(|f| f.name == prop) else {
+                if self.may_hold_rest(*idx) {
+                    let key = Operand::Const(Const::Str(self.intern(prop)));
+                    let val = self.rest_value(&o, *idx, key)?;
+                    return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
+                }
+                if self.a.cast_reads.contains(&node)
+                    || self.graph.unit(self.file).program.source_type.is_javascript()
+                {
+                    if ty.is_opt() || matches!(ty.inner(), Ty::Unknown | Ty::Any | Ty::Undef) {
+                        return Ok(self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr));
+                    }
+                    return Ok((RValue::Use(zero_of(&ty, repr)), ty, repr));
+                }
                 return err(self.file, span, format!("this object has no field `{prop}`"));
             };
             let Some(l) = o.local() else {
@@ -1721,6 +1890,12 @@ impl<'a> Builder<'a> {
                 return err(self.file, span, "unknown object layout");
             };
             let Some(index) = shape.fields.iter().position(|f| f.name == prop) else {
+                if self.a.cast_reads.contains(&node)
+                    || self.graph.unit(self.file).program.source_type.is_javascript()
+                {
+                    let (rv, got, gr) = self.view_property_get(o, *idx, prop);
+                    return Ok(self.convert(rv, got, gr, &ty, repr));
+                }
                 return err(self.file, span, format!("this object has no field `{prop}`"));
             };
             let f = shape.fields[index].clone();

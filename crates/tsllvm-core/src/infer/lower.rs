@@ -1664,8 +1664,16 @@ impl<'a> Infer<'a> {
                     // instance is erased into, and `instanceof` takes the
                     // instance back out.
                     [] if matches!(l.inner(), Ty::Class(_)) && objects.iter().any(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_))) => proved.push(l),
+                    // In JS units, `sizeOrBuffer instanceof Uint8Array` on an
+                    // `ArrayBufferLike` parameter narrows to the typed array.
+                    [] if self.graph.unit(self.file).program.source_type.is_javascript()
+                        && matches!(l.inner(), Ty::TypedArray(_))
+                        && objects.iter().any(|m| matches!(m.inner(), Ty::ArrayBuffer | Ty::SharedArrayBuffer)) =>
+                    {
+                        proved.push(l);
+                    }
                     [] => opaque = true,
-                    [i] if nominal && !self.extends_type(&objects[*i], &l) => proved.push(l),
+                    fs if nominal && !fs.is_empty() && fs.iter().all(|&i| !self.extends_type(&objects[i], &l)) => proved.push(l),
                     _ => fits.iter().for_each(|i| kept[*i] = true),
                 }
             }

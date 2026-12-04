@@ -729,6 +729,18 @@ fn apply_member<'a>(
             }
         }
         "headers" => {
+            if matches!(held, Ty::Any | Ty::Unknown)
+                && b.graph.unit(b.file).program.source_type.is_javascript()
+            {
+                b.where_present(value, ty, |b, value, held| {
+                    let rv = b.rt_call("ts_headers_new", vec![], Ty::Headers, Repr::F64);
+                    let filled = b.into_temp(rv, Ty::Headers, Repr::F64);
+                    b.fill_headers(&filled, value, held, span, what)?;
+                    b.eval("ts_request_init_headers", vec![req.clone(), filled]);
+                    Ok(())
+                })?;
+                return Ok(());
+            }
             if !b.a.fills_headers(ty) {
                 return wrong(b, "a `Headers`, a record of strings, an array of `[name, value]` pairs or an object of strings");
             }
@@ -741,7 +753,10 @@ fn apply_member<'a>(
             })?;
         }
         "body" => {
-            if let Some(member) = b.a.body_misfit(ty) {
+            if !(matches!(held, Ty::Any | Ty::Unknown)
+                && b.graph.unit(b.file).program.source_type.is_javascript())
+                && let Some(member) = b.a.body_misfit(ty)
+            {
                 return wrong(b, &format!("a body, which a `{}` is not", b.a.show(&member)));
             }
             b.where_present(value, ty, |b, value, held| request_body(b, req, value, held, span))?;

@@ -716,7 +716,10 @@ impl<'a> Builder<'a> {
             let (rv, got, repr) = self.convert(rv, source, repr, target, wr);
             return (rv, if *want == Ty::Any { Ty::Any } else { got }, repr);
         }
-        if matches!(want, Ty::Void | Ty::Never) || (ty == *want && repr == wr) {
+        if *want == Ty::Void
+            || (*want == Ty::Never && ty.ll_repr(repr) == "ptr")
+            || (ty == *want && repr == wr)
+        {
             return (rv, ty, repr);
         }
         // Out of a `T | Promise<T>` cell into the pointer an awaitable is,
@@ -734,24 +737,19 @@ impl<'a> Builder<'a> {
                 }
             };
         }
-        // A JS `Record<string, any>` flowing into a data layout, witness view,
-        // or union of layouts: box the record into `unknown` and extract the
-        // target layout(s) via `unknown_shape_as` / `tagged_converter`.
-        if let Ty::Dict(v) = ty.inner()
+        // A JS `Record<string, any>` flowing into a data layout or union of
+        // layouts: box the record into `unknown` and extract the target
+        // layout(s) via `unknown_shape_as` / `tagged_converter`. Witness views
+        // (`Ty::Iface`) wrap the `Dict` directly so extra properties survive
+        // subsequent widening casts (e.g. `ZlibOptions` -> `StreamOptions`).
+        if self.graph.unit(self.file).program.source_type.is_javascript()
+            && let Ty::Dict(v) = ty.inner()
             && matches!(v.inner(), Ty::Unknown | Ty::Any)
         {
-            if let Ty::Shape(si) | Ty::Iface(si) = want.inner()
+            if let Ty::Shape(si) = want.inner()
                 && !self.a.shapes[*si as usize].iface
             {
                 let (boxed, bt, br) = self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
-                if matches!(want.inner(), Ty::Iface(_)) {
-                    let shape_want = match want.nullish() {
-                        Some(n) => Ty::Shape(*si).opt_with(n),
-                        None => Ty::Shape(*si),
-                    };
-                    let (sh_rv, sh_t, sh_r) = self.convert(boxed, bt, br, &shape_want, Repr::F64);
-                    return self.convert(sh_rv, sh_t, sh_r, want, wr);
-                }
                 return self.convert(boxed, bt, br, want, wr);
             }
             if matches!(want.inner(), Ty::Sum(_))
@@ -859,7 +857,8 @@ impl<'a> Builder<'a> {
             )
             && !(ty == Ty::Unknown && self.a.cell_sum.is_some_and(|cell| *want == Ty::Sum(cell)))
         {
-            let pair = (ty.clone(), repr, want.clone(), wr, self.guarded);
+            let js = self.is_js_nullable_narrow();
+            let pair = (ty.clone(), repr, want.clone(), wr, self.guarded, js);
             if self.converting.as_ref() != Some(&pair) {
                 let o = self.materialise(rv, ty, repr);
                 let f = self.tagged_converter(pair);
@@ -902,7 +901,11 @@ impl<'a> Builder<'a> {
         // `unknown` it is told the element's own, which carries the id a
         // typed array is boxed under.
         let rv = match ty.inner() {
-            Ty::Array(elem) if *want == Ty::Unknown && crate::ty::told_where_widened(elem) => {
+            Ty::Array(elem)
+                if (*want == Ty::Unknown
+                    || matches!(want.inner(), Ty::Array(to) if matches!(to.inner(), Ty::Unknown | Ty::Any)))
+                    && crate::ty::told_where_widened(elem) =>
+            {
                 let value = self.materialise(rv, ty.clone(), repr);
                 let told = self.rt_call(
                     "ts_array_holds",
@@ -930,11 +933,42 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Eval(adopt));
                 RValue::Use(value)
             }
+            (Ty::Dict(held), Ty::Dict(read))
+                if matches!(**read, Ty::Unknown | Ty::Any)
+                    && matches!(held.inner(), Ty::Iface(_) | Ty::Shape(_) | Ty::Class(_)) =>
+            {
+                let value = self.materialise(rv, ty.clone(), repr);
+                let sz = self.rt_call("ts_map_size", vec![value.clone()], Ty::Num, Repr::F64);
+                let sz = self.into_temp(sz, Ty::Num, Repr::F64);
+                let empty = self.into_temp(
+                    RValue::Binary(BinOp::Eq, sz, Operand::Const(Const::F64(0.0f64.to_bits()))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let do_adopt = self.fresh();
+                let done = self.fresh();
+                self.terminate(Term::If { cond: empty, then: do_adopt, else_: done });
+                self.start(do_adopt);
+                let adopt = self.rt_call(
+                    "ts_map_adopt_values",
+                    vec![value.clone(), super::elem_ops_operand(&Ty::Unknown)],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(adopt));
+                self.terminate(Term::Goto(done));
+                self.start(done);
+                RValue::Use(value)
+            }
             _ => rv,
         };
+        let typed_dict = matches!(
+            ty.inner(),
+            Ty::Dict(held) if !matches!(**held, Ty::Unknown | Ty::Any)
+        );
         let widened_record = matches!((ty.inner(), want.inner()),
-            (Ty::Dict(held), Ty::Dict(read)) if **read == Ty::Unknown && !matches!(**held, Ty::Unknown | Ty::Any));
-        let rv = if matches!(ty.inner(), Ty::Dict(_)) && (*want == Ty::Unknown || widened_record) {
+            (Ty::Dict(held), Ty::Dict(read)) if matches!(**read, Ty::Unknown | Ty::Any) && !matches!(**held, Ty::Unknown | Ty::Any));
+        let rv = if !ty.is_opt() && typed_dict && (*want == Ty::Unknown || widened_record) {
             let value = self.materialise(rv, ty.clone(), repr);
             match self.property_getter(ty.inner()) {
                 Ok(getter) => {
@@ -946,7 +980,7 @@ impl<'a> Builder<'a> {
             }
             RValue::Use(value)
         } else { rv };
-        let rv = if matches!(ty.inner(), Ty::Map(..) | Ty::Set(_)) && *want == Ty::Unknown {
+        let rv = if !ty.is_opt() && matches!(ty.inner(), Ty::Map(..) | Ty::Set(_)) && *want == Ty::Unknown {
             let value = self.materialise(rv, ty.clone(), repr);
             match self.collection_query(ty.inner()) {
                 Ok(query) => {
@@ -969,6 +1003,8 @@ impl<'a> Builder<'a> {
         if let Ty::Iface(shape) = ty.inner()
             && (*want.inner() == Ty::Unknown
                 || cell(self.a, want.inner())
+                || (matches!(want.inner(), Ty::Sum(_))
+                    && self.tagged_member_for(want.inner(), &Ty::Iface(*shape)).is_none())
                 || (crate::ty::boxable(want.inner()) && !matches!(want.inner(), Ty::Iface(_))))
         {
             // A layout that is itself viewed is held as its view, which is
@@ -994,6 +1030,9 @@ impl<'a> Builder<'a> {
                 let value = self.materialise(rv, ty, repr);
                 let (rv, got, r) = self.view_layout(value, shape, target);
                 return self.convert(rv, got, r, want, wr);
+            }
+            if ty.is_opt() {
+                return self.convert_optional(rv, ty, repr, want, wr);
             }
             self.erase_view(*shape);
             let value = self.materialise(rv, ty, repr);
@@ -1150,13 +1189,21 @@ impl<'a> Builder<'a> {
         }
         // An array whose element type differs in representation or layout from
         // the target array maps each element through `convert` unless both
-        // sides share the exact same runtime slot representation.
-        if self.graph.unit(self.file).program.source_type.is_javascript()
-            && let (Ty::Array(from), Ty::Array(to)) = (ty.inner(), want.inner())
+        // sides share the exact same runtime slot representation. When widening
+        // to `unknown[]`, preserve array identity whenever the element's
+        // `TsElemOps` can already describe its slots (so mutations through
+        // `unknown` update the original array in place).
+        if let (Ty::Array(from), Ty::Array(to)) = (ty.inner(), want.inner())
             && !ty.is_opt()
             && !want.is_opt()
             && from != to
             && !self.same_array_repr(from, to)
+            && if matches!(to.inner(), Ty::Unknown | Ty::Any) {
+                !crate::ty::describable(from)
+                    || (crate::rt::any_kind(from, false) == 9 && !self.is_described_id(from.inner()))
+            } else {
+                self.graph.unit(self.file).program.source_type.is_javascript()
+            }
         {
             let from = (**from).clone();
             let to = (**to).clone();
@@ -1195,14 +1242,32 @@ impl<'a> Builder<'a> {
         // what the tuple says is there, and the program stopped where the
         // array is too short for a required position, which is the same
         // refusal a narrowing to any other member makes.
+        if self.graph.unit(self.file).program.source_type.is_javascript()
+            && let (Ty::TypedArray(prim), Ty::Tuple(items)) = (ty.inner(), want.inner())
+            && !want.is_opt()
+            && !ty.is_opt()
+            && items.iter().all(|t| t.is_num())
+        {
+            let prim = *prim;
+            let items = items.clone();
+            let value = self.materialise(rv, ty.clone(), repr);
+            return match self.typed_array_tuple(&value, prim, &items) {
+                Ok(tuple) => (RValue::Use(tuple), want.clone(), wr),
+                Err(e) => {
+                    self.record(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                }
+            };
+        }
         if let Ty::Tuple(items) = want.inner()
             && !want.is_opt()
             && !ty.is_opt()
-            && matches!(ty.inner(), Ty::Array(e) if **e == Ty::Unknown)
+            && let Ty::Array(elem) = ty.inner()
         {
+            let elem = (**elem).clone();
             let items = items.clone();
             let value = self.materialise(rv, ty.clone(), repr);
-            return match self.array_tuple(&value, &items) {
+            return match self.array_tuple(&value, &elem, &items) {
                 Ok(tuple) => (RValue::Use(tuple), want.clone(), wr),
                 Err(e) => {
                     self.record(e);
@@ -1228,13 +1293,36 @@ impl<'a> Builder<'a> {
                     })
             }
             g @ Ty::Sum(_) => {
-                matches!(want.inner(), Ty::Shape(_)) && self.a.tagged_members(g).is_some_and(|ms| !ms.contains(want.inner()))
+                (matches!(want.inner(), Ty::Shape(_))
+                    || (self.graph.unit(self.file).program.source_type.is_javascript()
+                        && matches!(want.inner(), Ty::Tuple(_))))
+                    && self.a.tagged_members(g).is_some_and(|ms| !ms.contains(want.inner()))
             }
             _ => false,
         };
         if union_into && !ty.is_opt() && !want.is_opt() {
             let o = self.materialise(rv, ty.clone(), repr);
             let out = self.dispatch_members(o, &ty, want.clone(), wr, self.span, |b, value, member| {
+                if matches!(want.inner(), Ty::Shape(_))
+                    && matches!(
+                        member.inner(),
+                        Ty::Bool
+                            | Ty::BoolLit(_)
+                            | Ty::Num
+                            | Ty::NumSet(_)
+                            | Ty::Str
+                            | Ty::StrLit(_)
+                            | Ty::StrSet(_)
+                            | Ty::Null
+                            | Ty::Undef
+                            | Ty::Void
+                            | Ty::Never
+                    )
+                {
+                    let fail = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                    b.emit(StmtKind::Eval(fail));
+                    return Ok((RValue::Use(zero_of(want, wr)), want.clone(), wr));
+                }
                 Ok(b.convert(RValue::Use(value), member, Repr::F64, want, wr))
             });
             return match out {
@@ -1290,8 +1378,17 @@ impl<'a> Builder<'a> {
                         .iter()
                         .map(|m| {
                             // Boxed on the way, as the relation has it.
-                            if w == Ty::Unknown && *m != Ty::Described && crate::ty::unknown_member_for(m) == Some(Ty::Described) {
-                                return (m.clone(), Some(Ty::Unknown));
+                            if w == Ty::Unknown {
+                                if *m != Ty::Described
+                                    && crate::ty::unknown_member_for(m) == Some(Ty::Described)
+                                {
+                                    return (m.clone(), Some(Ty::Unknown));
+                                }
+                                if matches!(m, Ty::Array(e) if !crate::ty::describable(e))
+                                    || matches!(m, Ty::Tuple(items) if !items.iter().all(crate::ty::describable))
+                                {
+                                    return (m.clone(), Some(Ty::Array(Arc::new(Ty::Unknown))));
+                                }
                             }
                             let target = self.a.target;
                             let direct = to.contains(m)
@@ -1435,6 +1532,67 @@ impl<'a> Builder<'a> {
                 if ty.is_opt() && !want.is_opt() {
                     return self.convert_optional(rv, ty, repr, want, wr);
                 }
+                // A class held at its base widened into a union that names one
+                // or more subclasses of that base (e.g. `this: AbstractRenderer`
+                // widened into `AbstractRenderer | WebGLRenderer | WebGPURenderer`):
+                // test the subclasses deepest-first so a subclass instance gets
+                // its own member tag rather than the base's tag, falling back to
+                // the base/described member when none match.
+                if let Ty::Class(base) = ty.inner()
+                    && !ty.is_opt()
+                    && let Some(members) = self.a.tagged_members(&w)
+                    && let subs = members
+                        .iter()
+                        .filter(|m| matches!(m, Ty::Class(c) if c != base && crate::infer::Infer::derives_from(self.a, c, base)))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                    && !subs.is_empty()
+                {
+                    let base = base.clone();
+                    let mut subs = subs;
+                    let depth = |c: &Ty| match c {
+                        Ty::Class(c) => self.a.class_order.iter().filter(|k| crate::infer::Infer::derives_from(self.a, c, k)).count(),
+                        _ => 0,
+                    };
+                    subs.sort_by_key(|m| std::cmp::Reverse(depth(m)));
+                    let o = self.materialise(rv, ty.clone(), repr);
+                    let out = self.temp(want.clone(), wr);
+                    let join = self.fresh();
+                    for m in subs {
+                        let Ty::Class(class) = &m else { continue };
+                        let Some((slot, tag)) = self.a.slot_of(&w, &m) else { continue };
+                        let is = self.into_temp(
+                            RValue::IsInstance { value: o.clone(), base: base.clone(), class: class.clone() },
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (here, next) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: is, then: here, else_: next });
+                        self.start(here);
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::SumNew { tag, slot, value: o.clone(), desc: None, on_stack: false }));
+                        self.terminate(Term::Goto(join));
+                        self.start(next);
+                    }
+                    if let Some(m) = self.tagged_member_for(&w, &g)
+                        && let Some((slot, tag)) = self.a.slot_of(&w, &m)
+                    {
+                        let desc = (m == Ty::Described).then(|| ty.inner().clone());
+                        let (rv, _, _) = if m == Ty::Described {
+                            (RValue::SumNew { tag, slot, value: o, desc, on_stack: false }, want.clone(), wr)
+                        } else {
+                            let (cv, ct, cr) = self.convert(RValue::Use(o), ty, repr, &m, repr);
+                            let co = self.materialise(cv, ct, cr);
+                            (RValue::SumNew { tag, slot, value: co, desc: None, on_stack: false }, want.clone(), wr)
+                        };
+                        self.emit(StmtKind::Assign(Place::Local(out), rv));
+                        self.terminate(Term::Goto(join));
+                    } else {
+                        // The test that narrowed it said it is one of them.
+                        self.terminate(Term::Unreachable);
+                    }
+                    self.start(join);
+                    return (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr);
+                }
                 // Widening puts the value in a cell and writes which member it
                 // is. It goes to the member's own type first, so a `number`
                 // held as an `i64` becomes the `double` every cell agrees on
@@ -1479,50 +1637,6 @@ impl<'a> Builder<'a> {
                         wr,
                     );
                 }
-                // A class held at its base, read where an `instanceof` test
-                // has narrowed it to some of the classes under that base: the
-                // member is whichever of them the object is, asked the way the
-                // test asked it, the class deepest in the hierarchy first.
-                if let Ty::Class(base) = ty.inner()
-                    && !ty.is_opt()
-                    && let Some(members) = self.a.tagged_members(&w)
-                    && let subs = members
-                        .iter()
-                        .filter(|m| matches!(m, Ty::Class(c) if crate::infer::Infer::derives_from(self.a, c, base)))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                    && !subs.is_empty()
-                {
-                    let base = base.clone();
-                    let mut members = subs;
-                    let depth = |c: &Ty| match c {
-                        Ty::Class(c) => self.a.class_order.iter().filter(|k| crate::infer::Infer::derives_from(self.a, c, k)).count(),
-                        _ => 0,
-                    };
-                    members.sort_by_key(|m| std::cmp::Reverse(depth(m)));
-                    let o = self.materialise(rv, ty.clone(), repr);
-                    let out = self.temp(want.clone(), wr);
-                    let join = self.fresh();
-                    for m in members {
-                        let Ty::Class(class) = &m else { continue };
-                        let Some((slot, tag)) = self.a.slot_of(&w, &m) else { continue };
-                        let is = self.into_temp(
-                            RValue::IsInstance { value: o.clone(), base: base.clone(), class: class.clone() },
-                            Ty::Bool,
-                            Repr::Int,
-                        );
-                        let (here, next) = (self.fresh(), self.fresh());
-                        self.terminate(Term::If { cond: is, then: here, else_: next });
-                        self.start(here);
-                        self.emit(StmtKind::Assign(Place::Local(out), RValue::SumNew { tag, slot, value: o.clone(), desc: None, on_stack: false }));
-                        self.terminate(Term::Goto(join));
-                        self.start(next);
-                    }
-                    // The test that narrowed it said it is one of them.
-                    self.terminate(Term::Unreachable);
-                    self.start(join);
-                    return (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr);
-                }
                 // No member to put it under, and handing the value through
                 // untagged is the one thing that cannot be done: a sum keeps
                 // the tag in the low three bits, so an untagged pointer reads
@@ -1546,7 +1660,9 @@ impl<'a> Builder<'a> {
                 // The program stops there by name if it ever reaches that
                 // arm, the rest of the switch being fine, as a walk does for
                 // a type it has no form for.
-                if *want.inner() == Ty::Unknown {
+                if *want.inner() == Ty::Unknown
+                    || self.graph.unit(self.file).program.source_type.is_javascript()
+                {
                     let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
                     self.emit(StmtKind::Eval(refuse));
                     return (RValue::Use(zero_of(want, wr)), want.clone(), wr);
@@ -1565,6 +1681,46 @@ impl<'a> Builder<'a> {
             // way `any` lets a program write it, the test is made here and
             // the program stops on the value that fails it, on the same
             // terms `x as T` does.
+            //
+            // In JS units (`strictNullChecks: false` `.d.ts` files), a
+            // non-optional pointer field/parameter (e.g.
+            // `renderGroup._parentCacheAsTextureRenderGroup = null`) may
+            // legitimately receive `null` or `undefined` through `unknown`/sum;
+            // pass the nullish sentinel straight through without trapping.
+            if self.is_js_nullable_narrow()
+                && !self.guarded
+                && !want.is_opt()
+                && want.is_ptr()
+                && !matches!(
+                    want,
+                    Ty::Sum(_) | Ty::Unknown | Ty::Any | Ty::Null | Ty::Undef | Ty::Void | Ty::Never | Ty::Module(_)
+                )
+            {
+                let value = self.materialise(rv, ty.clone(), repr);
+                let out = self.temp(want.clone(), wr);
+                let (absent, present, join) = (self.fresh(), self.fresh(), self.fresh());
+                let missing = self.is_nullish(value.clone(), &Ty::Unknown);
+                self.terminate(Term::If { cond: missing, then: absent, else_: present });
+                self.start(absent);
+                let is_undef = self.is_undefined(value.clone(), &Ty::Unknown);
+                let (is_u, is_n) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is_undef, then: is_u, else_: is_n });
+                self.start(is_u);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+                self.terminate(Term::Goto(join));
+                self.start(is_n);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Null))));
+                self.terminate(Term::Goto(join));
+                self.start(present);
+                let prev = self.js_nullable_narrow.replace(false);
+                let (cv, ct, cr) = self.convert(RValue::Use(value), ty, repr, want, wr);
+                self.js_nullable_narrow = prev;
+                let cv = self.materialise(cv, ct, cr);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(cv)));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                return (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr);
+            }
             if let Ty::Iface(shape) = want {
                 let value = self.materialise(rv, ty, repr);
                 return self.unbox_interface(value, &g, *shape, wr);
@@ -1639,7 +1795,8 @@ impl<'a> Builder<'a> {
                         (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                     });
                 }
-                return (RValue::Use(u), Ty::Unknown, Repr::F64);
+                let got = self.tagged_member_read(&Ty::Unknown, want.inner(), u, wr);
+                return (RValue::Use(got), want.clone(), wr);
             }
             let rv = if g == Ty::Unknown && !self.guarded {
                 let v = self.materialise(rv, ty.clone(), repr);
@@ -1681,6 +1838,29 @@ impl<'a> Builder<'a> {
                 let got = self.tagged_member_read(&g, &m, o, mr);
                 return self.convert(RValue::Use(got), m, mr, want, wr);
             }
+            // In JS units, `sizeOrBuffer instanceof Uint8Array` narrows
+            // `number | ArrayBuffer | SharedArrayBuffer` to `Uint8Array`, which
+            // shares the pointer slot with `ArrayBuffer`.
+            if matches!(want.inner(), Ty::TypedArray(_))
+                && let Some(m) = self.a.tagged_members(&g).and_then(|ms| {
+                    ms.into_iter().find(|m| matches!(m, Ty::ArrayBuffer | Ty::SharedArrayBuffer))
+                })
+            {
+                let o = self.materialise(rv, ty, repr);
+                let got = self.tagged_member_read(&g, &m, o, wr);
+                return (RValue::Use(got), want.clone(), wr);
+            }
+            // In JS units, narrowing a sum to an interface/shape that fits one
+            // of its object members (e.g. `EnsurePrecisionOptions` out of a
+            // union containing a compatible shape) reads that member and converts.
+            if matches!(want.inner(), Ty::Shape(_) | Ty::Iface(_))
+                && let Some(ms) = self.a.tagged_members(&g)
+                && let Some(m) = ms.into_iter().find(|m| matches!(m, Ty::Shape(_) | Ty::Iface(_)))
+            {
+                let o = self.materialise(rv, ty, repr);
+                let got = self.tagged_member_read(&g, &m, o, Repr::F64);
+                return self.convert(RValue::Use(got), m, Repr::F64, want, wr);
+            }
             // A sum of classes read as a class every one of them derives
             // from: whichever member the tag says is there, as that base.
             if let Ty::Class(base) = want.inner()
@@ -1719,6 +1899,70 @@ impl<'a> Builder<'a> {
             && !matches!(ty.inner(), Ty::Undef | Ty::Null | Ty::Never)
             && !matches!(ty.inner(), Ty::Iface(j) if j == i)
         {
+            if !ty.is_ptr() && !matches!(ty.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_)) {
+                let (urv, ut, ur) = self.convert(rv, ty, repr, &Ty::Unknown, Repr::F64);
+                return self.witness(urv, ut, ur, *i, want, wr);
+            }
+            // A base class pointer (e.g. `AbstractBatchableGraphics`) viewed
+            // through an interface (`PipeBatchable`) whose members are only
+            // implemented on concrete subclasses (`BatchableGraphics`): check
+            // `IsInstance` deepest-first so the witness binds to the concrete
+            // subclass's own layout and methods.
+            if let Ty::Class(base) = ty.inner()
+                && !ty.is_opt()
+                && !self.class_directly_fits_js_view(&ty, *i)
+            {
+                let mut subs: Vec<String> = self
+                    .a
+                    .class_order
+                    .iter()
+                    .filter(|k| {
+                        k.as_str() != base.as_str()
+                            && !self.a.unbuilt_classes.contains(*k)
+                            && crate::infer::Infer::derives_from(self.a, k, base)
+                            && self.class_directly_fits_js_view(&Ty::Class((*k).clone()), *i)
+                    })
+                    .cloned()
+                    .collect();
+                if !subs.is_empty() {
+                    let depth = |c: &String| {
+                        self.a
+                            .class_order
+                            .iter()
+                            .filter(|k| crate::infer::Infer::derives_from(self.a, c, k))
+                            .count()
+                    };
+                    subs.sort_by_key(|c| std::cmp::Reverse(depth(c)));
+                    let base = base.clone();
+                    let o = self.materialise(rv, ty.clone(), repr);
+                    let out = self.temp(want.clone(), wr);
+                    let join = self.fresh();
+                    for sub in subs {
+                        let is = self.into_temp(
+                            RValue::IsInstance {
+                                value: o.clone(),
+                                base: base.clone(),
+                                class: sub.clone(),
+                            },
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (here, next) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: is, then: here, else_: next });
+                        self.start(here);
+                        let (wv, _, _) =
+                            self.witness(RValue::Use(o.clone()), Ty::Class(sub), repr, *i, want, wr);
+                        self.emit(StmtKind::Assign(Place::Local(out), wv));
+                        self.terminate(Term::Goto(join));
+                        self.start(next);
+                    }
+                    let (wv, _, _) = self.witness(RValue::Use(o), ty, repr, *i, want, wr);
+                    self.emit(StmtKind::Assign(Place::Local(out), wv));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    return (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr);
+                }
+            }
             return self.witness(rv, ty, repr, *i, want, wr);
         }
         match (want, &ty) {
@@ -1850,6 +2094,57 @@ impl<'a> Builder<'a> {
                 }
                 (RValue::Use(d), want.clone(), Repr::F64)
             }
+            (Ty::Shape(to), Ty::Shape(from))
+                if to != from
+                    && !self.a.same_shape_layout(*from, *to)
+                    && !self.a.widened.get(to).is_some_and(|w| w.contains(from))
+                    && !self.a.shapes[*to as usize].iface =>
+            {
+                let (from, to) = (*from, *to);
+                let src = self.materialise(rv, ty.clone(), repr);
+                match self.object_shape(&src, &Ty::Shape(from), to) {
+                    Ok(built) => (RValue::Use(built), want.clone(), wr),
+                    Err(e) => {
+                        self.record(e);
+                        (RValue::Use(zero_of(want, wr)), want.clone(), wr)
+                    }
+                }
+            }
+            (Ty::Dict(v), Ty::Iface(view)) => {
+                let vty = (**v).clone();
+                let view = *view;
+                let src = self.materialise(rv, ty.clone(), repr);
+                let d = {
+                    let rv = self.dict_new(&vty, want.clone());
+                    self.into_temp(rv, want.clone(), Repr::F64)
+                };
+                let names = self.view_keys(src.clone(), view);
+                let names = self.into_temp(names, Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                let base = names.local().expect("a temporary is a local");
+                let _ = self.each_index(&names, |b, index| {
+                    let key = b.into_temp(
+                        RValue::Load(Place::Index { base, index: Box::new(index) }),
+                        Ty::Str,
+                        Repr::F64,
+                    );
+                    let value = b.view_index_get(src.clone(), view, key.clone());
+                    let value = b.into_temp(value, Ty::Unknown, Repr::F64);
+                    let held = if matches!(vty, Ty::Unknown | Ty::Any) {
+                        value
+                    } else {
+                        match b.narrowed_slot(RValue::Use(value), &vty, Repr::F64) {
+                            Ok(h) => h,
+                            Err(e) => {
+                                b.record(e);
+                                zero_of(&vty, Repr::F64)
+                            }
+                        }
+                    };
+                    b.dict_set(d.clone(), key, held);
+                    Ok(())
+                });
+                (RValue::Use(d), want.clone(), Repr::F64)
+            }
             (Ty::Dict(v), Ty::Shape(i)) => {
                 let vty = (**v).clone();
                 let src = self.materialise(rv, ty.clone(), repr);
@@ -1961,12 +2256,44 @@ impl<'a> Builder<'a> {
                     // what has to happen is the representation change, because
                     // an optional number is always the double form.
                     if inner.is_num() {
+                        if !got.is_num() {
+                            let fail = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                            self.emit(StmtKind::Eval(fail));
+                            return (RValue::Use(zero_of(want, wr)), want.clone(), wr);
+                        }
                         let o = self.materialise(rv, ty.clone(), repr);
                         let o = self.coerce(o, ty, repr, Repr::F64);
                         return (RValue::Use(o), want.clone(), wr);
                     }
+                    if !got.is_ptr() && !matches!(got, Ty::Null | Ty::Undef | Ty::Void | Ty::Never) {
+                        let fail = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(fail));
+                        return (RValue::Use(zero_of(want, wr)), want.clone(), wr);
+                    }
+                    if matches!(inner.as_ref(), Ty::Dict(_))
+                        && !matches!(got, Ty::Dict(_) | Ty::Null | Ty::Undef | Ty::Void | Ty::Never)
+                    {
+                        let inner_ty = (**inner).clone();
+                        let (cv, _, _) = self.convert(rv, ty, repr, &inner_ty, wr);
+                        return (cv, want.clone(), wr);
+                    }
+                    if let (Ty::Shape(to), Ty::Shape(from)) = (inner.as_ref(), got)
+                        && to != from
+                        && !self.a.same_shape_layout(*from, *to)
+                        && !self.a.widened.get(to).is_some_and(|w| w.contains(from))
+                        && !self.a.shapes[*to as usize].iface
+                    {
+                        let inner_ty = (**inner).clone();
+                        let (cv, _, _) = self.convert(rv, ty, repr, &inner_ty, wr);
+                        return (cv, want.clone(), wr);
+                    }
                     (rv, want.clone(), wr)
                 } else {
+                    if !got.is_bool() {
+                        let fail = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(fail));
+                        return (RValue::Use(zero_of(want, wr)), want.clone(), wr);
+                    }
                     let o = self.materialise(rv, ty.clone(), repr);
                     let o = self.coerce(o, ty, repr, Repr::F64);
                     (RValue::Box(o, (**inner).clone()), want.clone(), wr)
@@ -1980,11 +2307,11 @@ impl<'a> Builder<'a> {
                     let o = self.materialise(rv, ty, repr);
                     return self.convert(RValue::Use(o), held, Repr::F64, w, wr);
                 }
-                if inner.is_ptr() {
+                if !crate::ty::opt_boxed(inner) {
                     if inner.as_ref() == w {
                         return (rv, w.clone(), wr);
                     }
-                    if w.is_ptr() {
+                    if !crate::ty::opt_boxed(w) && !w.is_num() {
                         let o = self.materialise(rv, ty.clone(), repr);
                         let absent = self.is_nullish(o.clone(), &ty);
                         let (yes, no, join) = (self.fresh(), self.fresh(), self.fresh());
@@ -2013,11 +2340,14 @@ impl<'a> Builder<'a> {
                     self.convert(RValue::Use(unboxed), held, hr, w, wr)
                 }
             }
-            // Two optionals whose absences are held differently: a
-            // `number | undefined` keeps its in a spare NaN and a
-            // `1 | 2 | undefined` is boxed, so the one read as the other is
-            // rebuilt around what it holds.
-            (Ty::Opt(to, _), Ty::Opt(from, _)) if crate::ty::opt_boxed(to) != crate::ty::opt_boxed(from) => {
+            // Two optionals whose absences are held differently, or whose
+            // inner representations differ (e.g. `Iface | undefined` or
+            // `Shape | undefined` flowing into `Record<string, V> | undefined`),
+            // must rebuild the present value instead of reinterpreting the pointer.
+            (Ty::Opt(to, _), Ty::Opt(from, _))
+                if crate::ty::opt_boxed(to) != crate::ty::opt_boxed(from)
+                    || (matches!(to.as_ref(), Ty::Dict(_)) && !matches!(from.as_ref(), Ty::Dict(_))) =>
+            {
                 self.convert_optional(rv, ty, repr, want, wr)
             }
             _ => {
@@ -2025,6 +2355,21 @@ impl<'a> Builder<'a> {
                     let o = self.materialise(rv, ty, repr);
                     let op = if wr == Repr::F64 { CastOp::IntToF64 } else { CastOp::F64ToInt };
                     (RValue::Cast { op, val: o }, want.clone(), wr)
+                } else if want.ll_repr(wr) == "ptr"
+                    && ty.ll_repr(repr) != "ptr"
+                    && !matches!(ty.inner(), Ty::BigInt)
+                    && !matches!(want.inner(), Ty::BigInt)
+                    && (matches!(want, Ty::Undef | Ty::Null | Ty::Never)
+                        || self.graph.units.iter().any(|u| u.program.source_type.is_javascript()))
+                {
+                    if !matches!(rv, RValue::Use(_)) {
+                        let _ = self.materialise(rv, ty, repr);
+                    }
+                    if !matches!(want, Ty::Undef | Ty::Null | Ty::Never) {
+                        let fail = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(fail));
+                    }
+                    (RValue::Use(zero_of(want, wr)), want.clone(), wr)
                 } else {
                     (rv, ty, repr)
                 }
@@ -2143,7 +2488,7 @@ impl<'a> Builder<'a> {
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
             self.a.tagged_members(of).unwrap_or_default().into_iter().filter_map(|member| {
                 let Ty::Class(c) = &member else { return None };
                 if relation.satisfies_view(&member, shape) {
@@ -2163,7 +2508,9 @@ impl<'a> Builder<'a> {
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
+            let has_js = self.graph.units.iter().any(|u| u.program.source_type.is_javascript());
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
+            let js_rel = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: has_js };
             let mut sources = self.a.tagged_members(of).unwrap_or_default();
             if sources.contains(&Ty::Described) { sources.extend(self.a.described.iter().cloned()); }
             // A view's data is a pointer, so a number or a boolean the cell
@@ -2173,13 +2520,95 @@ impl<'a> Builder<'a> {
             // everything else that is not one of these.
             // A record stands behind any view, its members read by name
             // through the table and each checked as the view's type there.
+            let sh = &self.a.shapes[shape as usize];
+            let has_required = sh.fields.iter().any(|f| !f.optional && !f.ty.is_opt());
+            let class_has_required = |source: &Ty| -> bool {
+                if !has_js || !has_required || !matches!(source, Ty::Class(_)) {
+                    return false;
+                }
+                sh.fields.iter().all(|f| {
+                    if f.optional || f.ty.is_opt() {
+                        return true;
+                    }
+                    if matches!(f.ty.inner(), Ty::Fn(_)) {
+                        self.a.bound_method(source, &f.name).is_some()
+                            || self.a.data_member(source, &f.name).is_some_and(|t| matches!(t.inner(), Ty::Fn(_)))
+                    } else {
+                        self.a.data_member(source, &f.name).is_some_and(|t| js_rel.compatible(&t, &f.ty))
+                    }
+                })
+            };
+            let by_name = sh.index_value.is_none();
+            let has_required_fn = sh.fields.iter().any(|f| {
+                !f.optional && !f.ty.is_opt() && matches!(f.ty.inner(), Ty::Fn(_))
+            });
+            let js_shape_for_view = |source: &Ty| -> bool {
+                if !has_js || !by_name || has_required_fn {
+                    return false;
+                }
+                let direct_sum_member = self.a.slot_of(of, source).is_some();
+                if !direct_sum_member {
+                    let Ty::Shape(s) = source else {
+                        return false;
+                    };
+                    let open = crate::infer::shape_rest_slot(self.a, *s).is_some();
+                    return sh.fields.iter().all(|f| {
+                        if f.optional || f.ty.is_opt() {
+                            return true;
+                        }
+                        open || self.a.data_member(source, &f.name).is_some()
+                    });
+                }
+                // Direct `Ty::Shape` or `Ty::Iface` member of a sum narrowed
+                // in place in JS (e.g. `AttributeOption` -> `Attribute` after
+                // `attribute.buffer = ensureIsBuffer(attribute.buffer)`): admit
+                // when it declares every required field of `shape` and every
+                // overlapping field can be adapted by `witness_getter`.
+                if !matches!(source, Ty::Shape(_) | Ty::Iface(_)) {
+                    return false;
+                }
+                sh.fields.iter().all(|f| {
+                    match self.a.data_member(source, &f.name) {
+                        Some(t) => {
+                            relation.compatible(&t, &f.ty)
+                                || js_rel.compatible(&t, &f.ty)
+                                || matches!(t.inner(), Ty::Unknown | Ty::Any)
+                                || (matches!(t.inner(), Ty::Sum(_))
+                                    && (self.tagged_member_for(t.inner(), f.ty.inner()).is_some()
+                                        || self.a.tagged_members(t.inner()).is_some_and(|ms| {
+                                            ms.iter().any(|m| relation.compatible(m, &f.ty))
+                                        })))
+                        }
+                        None => f.optional || f.ty.is_opt(),
+                    }
+                })
+            };
             sources.retain(|source| {
                 *source != Ty::Described
                     && source.is_ptr()
-                    && (relation.satisfies_view(source, shape) || matches!(source, Ty::Dict(v) if **v == Ty::Unknown))
+                    && (relation.satisfies_view(source, shape)
+                        || (has_js
+                            && matches!(source, Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some())
+                            && js_rel.satisfies_view(source, shape))
+                        || js_shape_for_view(source)
+                        || class_has_required(source)
+                        || matches!(source, Ty::Dict(v) if **v == Ty::Unknown))
             });
             sources.sort();
             sources.dedup();
+            // Test deeper subclasses before their base classes so `DescAsk::Class(base)`
+            // never shadows a more specific subclass witness.
+            let depth = |t: &Ty| -> usize {
+                let Ty::Class(c) = t else { return 0 };
+                let mut n = 0;
+                let mut at = self.a.classes.get(c).and_then(|ci| ci.base.clone());
+                while let Some(b) = at {
+                    n += 1;
+                    at = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
+                }
+                n
+            };
+            sources.sort_by_key(|t| std::cmp::Reverse(depth(t)));
             sources
         };
         let out = self.temp(want.clone(), repr);
@@ -2198,7 +2627,11 @@ impl<'a> Builder<'a> {
             let is = if !described {
                 self.narrow_test(&value, of, &source).unwrap_or(Operand::Const(Const::Bool(false)))
             } else {
-                self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source.clone()), tag: self.desc_tag(of) }, Ty::Bool, Repr::Int)
+                let ask = match &source {
+                    Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                    other => crate::mir::DescAsk::Exact(other.clone()),
+                };
+                self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: self.desc_tag(of) }, Ty::Bool, Repr::Int)
             };
             let next = self.fresh();
             if described && by_name && matches!(source, Ty::Shape(_)) {
@@ -2259,48 +2692,315 @@ impl<'a> Builder<'a> {
     }
 
     /// A function out of a described box, at the signature the position
-    /// names. The box says which signature went in: one with another entry
-    /// is adapted, one the position's type does not take stops the program,
-    /// and what is left has the entry asked for and is read as it is.
-    fn unbox_function(&mut self, value: Operand, of: &Ty, target: &crate::ty::FnTy, repr: Repr) -> (RValue, Ty, Repr) {
+    /// names. Outlined once per `(of, target)` pair so call sites never repeat
+    /// the switch over every boxed function signature.
+    pub(in crate::build) fn unbox_function(&mut self, value: Operand, of: &Ty, target: &crate::ty::FnTy, repr: Repr) -> (RValue, Ty, Repr) {
         let want = Ty::Fn(Arc::new(target.clone()));
-        let (sources, foreign): (Vec<Ty>, Vec<Ty>) = {
+        let unboxer = self.fn_unboxer(of, target);
+        let call = self.user_call(unboxer, vec![value], want.clone(), Repr::F64);
+        let (rv, _, _) = self.convert(call, want.clone(), Repr::F64, &want, repr);
+        (rv, want, repr)
+    }
+
+    fn fn_unboxer(&mut self, of: &Ty, target: &crate::ty::FnTy) -> String {
+        let key = (of.clone(), target.clone(), target.this_param.as_deref().cloned());
+        if let Some(name) = self.fn_unboxers.get(&key) {
+            return name.clone();
+        }
+        let name = format!("ts.unbox.fn.{}", self.fn_unboxers.len());
+        self.fn_unboxers.insert(key, name.clone());
+        if target.construct && *of == Ty::Unknown {
+            self.deferred_ctor_unboxers.push((name.clone(), of.clone(), target.clone()));
+            return name;
+        }
+        self.build_fn_unboxer_body(&name, of, target);
+        name
+    }
+
+    pub(in crate::build) fn settle_ctor_unboxers(&mut self) {
+        while !self.deferred_ctor_unboxers.is_empty() {
+            let pending = std::mem::take(&mut self.deferred_ctor_unboxers);
+            for (name, of, target) in pending {
+                self.build_fn_unboxer_body(&name, &of, &target);
+            }
+        }
+    }
+
+    fn build_fn_unboxer_body(&mut self, name: &str, of: &Ty, target: &crate::ty::FnTy) {
+        let want = Ty::Fn(Arc::new(target.clone()));
+        let saved = self.swap_out();
+        self.body = Body::new(name.to_string(), (want, Repr::F64));
+        self.body.small = true;
+        let input = self.body.new_local(of.clone(), Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let (rv, ty, r) = self.unbox_function_tests(Operand::Copy(Place::Local(input)), of, target, Repr::F64);
+        let out = self.materialise(rv, ty, r);
+        self.terminate(Term::Return(Some(out)));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+    }
+
+    /// Whether a class `cls` satisfies an existing `Ty::Iface(view)` in a
+    /// program with JavaScript units: either via strict view satisfaction,
+    /// via `class_rest_slot` dynamic overflow properties, or via method
+    /// parameters whose interface slot defaulted to `null` (e.g.
+    /// `System<INIT_OPTIONS = null>`).
+    pub(in crate::build) fn class_fits_js_view(&self, cls: &Ty, view: u32) -> bool {
+        let mut seen = HashSet::default();
+        self.class_fits_js_view_seen(cls, view, &mut seen)
+    }
+
+    fn class_directly_fits_js_view(&self, cls: &Ty, view: u32) -> bool {
+        let mut seen = HashSet::default();
+        self.class_directly_fits_js_view_seen(cls, view, &mut seen)
+    }
+
+    fn class_fits_js_view_seen(&self, cls: &Ty, view: u32, seen: &mut HashSet<(Ty, u32)>) -> bool {
+        if self.class_directly_fits_js_view_seen(cls, view, seen) {
+            return true;
+        }
+        let Ty::Class(base) = cls.inner() else {
+            return false;
+        };
+        self.a.class_order.iter().any(|k| {
+            k.as_str() != base.as_str()
+                && !self.a.unbuilt_classes.contains(k)
+                && crate::infer::Infer::derives_from(self.a, k, base)
+                && self.class_directly_fits_js_view_seen(&Ty::Class(k.clone()), view, seen)
+        })
+    }
+
+    fn class_directly_fits_js_view_seen(&self, cls: &Ty, view: u32, seen: &mut HashSet<(Ty, u32)>) -> bool {
+        if !matches!(cls.inner(), Ty::Class(_)) {
+            return false;
+        }
+        if !seen.insert((cls.inner().clone(), view)) {
+            return true;
+        }
+        let boxed = std::cell::RefCell::default();
+        let assuming = std::cell::RefCell::default();
+        let widened = std::cell::RefCell::default();
+        let viewed = std::cell::RefCell::default();
+        let ret_rel = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: true };
+        if ret_rel.compatible(cls, &Ty::Iface(view)) {
+            return true;
+        }
+        if matches!(cls.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some()) {
+            let js_rel = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: true };
+            if js_rel.satisfies_view(cls.inner(), view) {
+                return true;
+            }
+        }
+        let fields = &self.a.shapes[view as usize].fields;
+        !fields.is_empty()
+            && fields.iter().all(|f| {
+                if let Ty::Fn(want_fn) = f.ty.inner() {
+                    match self.a.bound_method(cls, &f.name) {
+                        Some(got_fn) => {
+                            (want_fn.unbounded_rest() || got_fn.required_count() <= want_fn.positional_count())
+                                && (0..got_fn.positional_count().max(want_fn.positional_count())).all(|i| {
+                                    match (got_fn.argument_type(i), want_fn.argument_type(i)) {
+                                        (Some(x), Some(y)) => {
+                                            let compat = ret_rel.compatible(&y, &x) || ret_rel.compatible(&x, &y);
+                                            compat
+                                                || (y == Ty::Null && (x.inner().is_ptr() || x.inner().is_num()))
+                                                || matches!((x.inner(), y.inner()), (Ty::Class(_), Ty::Iface(v) | Ty::Shape(v)) if self.class_fits_js_view_seen(&x, *v, seen))
+                                        }
+                                        _ => true,
+                                    }
+                                })
+                                && (want_fn.ret == Ty::Void || ret_rel.compatible(&got_fn.ret, &want_fn.ret))
+                        }
+                        None => f.ty.is_opt() && self.a.data_member(cls, &f.name).is_none(),
+                    }
+                } else {
+                    match self.a.data_member(cls, &f.name) {
+                        Some(t) => {
+                            ret_rel.compatible(&t, &f.ty)
+                                || matches!(
+                                    (t.inner(), f.ty.inner()),
+                                    (Ty::Array(fe), Ty::Array(te))
+                                        if ret_rel.compatible(fe, te)
+                                            || matches!(te.inner(), Ty::Iface(v) | Ty::Shape(v) if self.class_fits_js_view_seen(fe, *v, seen))
+                                )
+                        }
+                        None => f.ty.is_opt() && self.a.bound_method(cls, &f.name).is_none(),
+                    }
+                }
+            })
+    }
+
+    fn unbox_function_tests(&mut self, value: Operand, of: &Ty, target: &crate::ty::FnTy, repr: Repr) -> (RValue, Ty, Repr) {
+        let want = Ty::Fn(Arc::new(target.clone()));
+        let (sources, abi_same, has_foreign): (Vec<Ty>, Vec<Ty>, bool) = {
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
             let viewed = std::cell::RefCell::default();
-            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
-            let functions = || self.a.described.iter().filter(|source| matches!(source, Ty::Fn(_)) && **source != want);
-            let taken = |source: &Ty| relation.compatible(source, &want);
-            (
-                functions()
-                    .filter(|source| matches!(source, Ty::Fn(signature) if !crate::ty::fn_abi_same(signature, target, self.a.target)) && taken(source))
-                    .cloned()
-                    .collect(),
-                functions().filter(|source| !taken(source)).cloned().collect(),
-            )
+            let has_js = self.graph.units.iter().any(|u| u.program.source_type.is_javascript());
+            let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
+            let ret_rel = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
+            let mut candidates: Vec<Ty> = self
+                .a
+                .described
+                .iter()
+                .filter(|source| matches!(source, Ty::Fn(_)) && **source != want)
+                .cloned()
+                .collect();
+            if target.construct && *of == Ty::Unknown {
+                for (src, dst, ..) in self.fn_adapters.keys() {
+                    if src.construct && dst == target {
+                        let ctor = Ty::Fn(Arc::new(src.clone()));
+                        if ctor != want && !candidates.contains(&ctor) {
+                            candidates.push(ctor);
+                        }
+                    }
+                }
+                if let Ty::Iface(view) = target.ret.inner() {
+                    for w in self.witnesses.values() {
+                        if w.view == Some(*view)
+                            && let Ty::Class(k) = w.receiver.inner()
+                            && self.a.class_values.contains(k)
+                            && let Some(ci) = self.a.classes.get(k)
+                            && !self.a.unbuilt_classes.contains(k)
+                            && !self.a.synth_errors.iter().any(|e| e == k)
+                            && crate::infer::Infer::native_of(self.a, k).is_none()
+                            && (target.rest || ci.ctor.as_ref().map_or(0, Vec::len) <= target.params.len())
+                        {
+                            let ctor = Ty::Fn(Arc::new(ci.constructor_type()));
+                            if ctor != want && !candidates.contains(&ctor) {
+                                candidates.push(ctor);
+                            }
+                        }
+                    }
+                }
+            }
+            let functions = || candidates.iter();
+            let taken = |source: &Ty| {
+                if target.any || relation.compatible(source, &want) {
+                    return true;
+                }
+                // A constructible class constructor whose instance satisfies
+                // the target's return type (including through an existing
+                // interface view) can be adapted when every parameter can be
+                // read out of the target's parameter without creating a view.
+                if target.construct
+                    && let Ty::Fn(sig) = source
+                    && sig.construct
+                {
+                    let ret_ok = matches!(target.ret.inner(), Ty::Any | Ty::Unknown)
+                        || ret_rel.compatible(&sig.ret, &target.ret)
+                        || (has_js
+                            && matches!(sig.ret.inner(), Ty::Class(_))
+                            && match target.ret.inner() {
+                                Ty::Iface(view) => self.class_fits_js_view(&sig.ret, *view),
+                                Ty::Sum(_) => self.a.tagged_members(target.ret.inner()).is_some_and(|members| {
+                                    members.iter().any(|m| {
+                                        matches!(m.inner(), Ty::Iface(view) if self.class_fits_js_view(&sig.ret, *view))
+                                    })
+                                }),
+                                _ => false,
+                            });
+                    let params_ok = sig.params.iter().enumerate().all(|(i, sp)| {
+                        match target.params.get(i) {
+                            Some(tp) => {
+                                matches!(tp.inner(), Ty::Any | Ty::Unknown)
+                                    || matches!(sp.inner(), Ty::Any | Ty::Unknown)
+                                    || relation.compatible(tp, sp)
+                                    || (matches!(tp.inner(), Ty::Sum(_))
+                                        && self.tagged_member_for(tp.inner(), sp.inner()).is_some())
+                                    || (matches!(tp.inner(), Ty::Sum(_))
+                                        && matches!(sp.inner(), Ty::Sum(_))
+                                        && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
+                                            sm.iter().any(|m| self.tagged_member_for(tp.inner(), m.inner()).is_some())
+                                        }))
+                                    || (matches!(sp.inner(), Ty::Iface(_))
+                                        && (ret_rel.compatible(tp, sp)
+                                            || (matches!(tp.inner(), Ty::Sum(_))
+                                                && self.a.tagged_members(tp.inner()).is_some_and(|ms| {
+                                                    ms.iter().any(|m| {
+                                                        ret_rel.compatible(m, sp)
+                                                            || (has_js
+                                                                && matches!(sp.inner(), Ty::Iface(v) if self.class_fits_js_view(m, *v)))
+                                                    })
+                                                }))))
+                                    || matches!(tp.inner(), Ty::Iface(view) if
+                                ret_rel.satisfies_view(sp.inner(), *view)
+                                || self.class_fits_js_view(sp, *view)
+                                || (matches!(sp.inner(), Ty::Sum(_))
+                                    && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
+                                        sm.iter().any(|m| ret_rel.satisfies_view(m, *view) || self.class_fits_js_view(m, *view))
+                                    })))
+                            || matches!((tp.inner(), sp.inner()), (Ty::Class(a), Ty::Class(b)) if crate::infer::Infer::derives_from(self.a, b, a))
+                            }
+                            None => sp.is_opt() || matches!(sp.inner(), Ty::Any | Ty::Unknown),
+                        }
+                    });
+                    return ret_ok && params_ok;
+                }
+                // In JS programs, callbacks registered in dispatch tables
+                // (e.g. `shapeBuilders[shape.type]`) often narrow a sum or
+                // base-class parameter (bivariant method parameter typing).
+                if has_js
+                    && !target.construct
+                    && let Ty::Fn(sig) = source
+                    && !sig.construct
+                    && !sig.rest
+                    && !target.rest
+                    && sig.params.len() <= target.params.len()
+                    && (matches!(target.ret.inner(), Ty::Any | Ty::Unknown | Ty::Void)
+                        || ret_rel.compatible(&sig.ret, &target.ret))
+                    && sig.params.iter().enumerate().all(|(i, sp)| {
+                        let tp = &target.params[i];
+                        relation.compatible(tp, sp)
+                            || (matches!(tp.inner(), Ty::Sum(_))
+                                && (self.tagged_member_for(tp.inner(), sp.inner()).is_some()
+                                    || (matches!(sp.inner(), Ty::Sum(_))
+                                        && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
+                                            sm.iter().any(|m| self.tagged_member_for(tp.inner(), m.inner()).is_some())
+                                        }))))
+                            || matches!(tp.inner(), Ty::Iface(view) if
+                                ret_rel.satisfies_view(sp.inner(), *view)
+                                || self.class_fits_js_view(sp, *view)
+                                || (matches!(sp.inner(), Ty::Sum(_))
+                                    && self.a.tagged_members(sp.inner()).is_some_and(|sm| {
+                                        sm.iter().any(|m| ret_rel.satisfies_view(m, *view) || self.class_fits_js_view(m, *view))
+                                    })))
+                            || matches!((tp.inner(), sp.inner()), (Ty::Class(a), Ty::Class(b)) if crate::infer::Infer::derives_from(self.a, b, a))
+                    })
+                {
+                    return true;
+                }
+                false
+            };
+            let mut adapt = Vec::new();
+            let mut same = Vec::new();
+            let mut foreign = false;
+            for source in functions() {
+                if !taken(source) {
+                    foreign = true;
+                } else if let Ty::Fn(signature) = source
+                    && !crate::ty::fn_abi_same(signature, target, self.a.target)
+                {
+                    adapt.push(source.clone());
+                } else {
+                    same.push(source.clone());
+                }
+            }
+            (adapt, same, foreign)
         };
-        if sources.is_empty() && foreign.is_empty() {
+        if sources.is_empty() && !has_foreign {
             let got = self.tagged_member_read(of, &want, value, repr);
             return (RValue::Use(got), want, repr);
         }
         let out = self.temp(want.clone(), repr);
         let join = self.fresh();
-        for source in foreign {
-            let tag = self.desc_tag(of);
-            let matches = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source), tag }, Ty::Bool, Repr::Int);
-            let stop = self.fresh();
-            let next = self.fresh();
-            self.terminate(Term::If { cond: matches, then: stop, else_: next });
-            self.start(stop);
-            let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(refuse));
-            self.terminate(Term::Unreachable);
-            self.start(next);
-        }
+        let tag = self.desc_tag(of);
         for source in sources {
             let Ty::Fn(signature) = &source else { continue };
-            let tag = self.desc_tag(of);
             let matches = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source.clone()), tag }, Ty::Bool, Repr::Int);
             let adapt = self.fresh();
             let next = self.fresh();
@@ -2312,9 +3012,26 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(next);
         }
-        let got = self.tagged_member_read(of, &want, value, repr);
-        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(got)));
-        self.terminate(Term::Goto(join));
+        if !has_foreign {
+            let got = self.tagged_member_read(of, &want, value, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(got)));
+            self.terminate(Term::Goto(join));
+        } else {
+            for direct in std::iter::once(want.clone()).chain(abi_same) {
+                let matches = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(direct), tag }, Ty::Bool, Repr::Int);
+                let hit = self.fresh();
+                let next = self.fresh();
+                self.terminate(Term::If { cond: matches, then: hit, else_: next });
+                self.start(hit);
+                let got = self.tagged_member_read(of, &want, value.clone(), repr);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(got)));
+                self.terminate(Term::Goto(join));
+                self.start(next);
+            }
+            let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            self.terminate(Term::Unreachable);
+        }
         self.start(join);
         (RValue::Use(Operand::Copy(Place::Local(out))), want, repr)
     }
@@ -2324,14 +3041,20 @@ impl<'a> Builder<'a> {
     /// source may hold, which for an `unknown` is every type the program
     /// boxes: written out at each conversion, it was most of a witness entry
     /// that reads a property into a union, and there were thousands of those.
-    fn tagged_converter(&mut self, pair: (Ty, Repr, Ty, Repr, bool)) -> String {
+    pub(in crate::build) fn is_js_nullable_narrow(&self) -> bool {
+        self.js_nullable_narrow
+            .unwrap_or_else(|| self.graph.unit(self.file).program.source_type.is_javascript())
+    }
+
+    fn tagged_converter(&mut self, pair: (Ty, Repr, Ty, Repr, bool, bool)) -> String {
         if let Some(name) = self.tagged_converters.get(&pair) { return name.clone(); }
         let name = format!("ts.convert.{}", self.tagged_converters.len());
         self.tagged_converters.insert(pair.clone(), name.clone());
-        let (from, fr, to, tr, guarded) = pair.clone();
+        let (from, fr, to, tr, guarded, js_nullable) = pair.clone();
         let saved = self.swap_out();
         let outer = self.converting.replace(pair);
         let was_guarded = std::mem::replace(&mut self.guarded, guarded);
+        let was_js_nullable = self.js_nullable_narrow.replace(js_nullable);
         self.body = Body::new(name.clone(), (to.clone(), tr));
         self.body.small = true;
         let input = self.body.new_local(from.clone(), fr, None);
@@ -2344,6 +3067,7 @@ impl<'a> Builder<'a> {
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.converting = outer;
         self.guarded = was_guarded;
+        self.js_nullable_narrow = was_js_nullable;
         self.swap_in(saved);
         self.extra.push(body);
         name
@@ -2375,7 +3099,11 @@ impl<'a> Builder<'a> {
         self.start(present);
         let inner = want.inner().clone();
         let (rv, ty, repr) = self.convert(RValue::Use(value), ty, repr, &inner, wr);
-        let (rv, _, _) = self.convert(rv, ty, repr, want, wr);
+        let rv = if matches!(ty.inner(), Ty::Sum(_) | Ty::Unknown) {
+            RValue::Use(zero_of(want, wr))
+        } else {
+            self.convert(rv, ty, repr, want, wr).0
+        };
         self.emit(StmtKind::Assign(Place::Local(out), rv));
         self.terminate(Term::Goto(join));
         self.start(join);
@@ -2451,7 +3179,7 @@ impl<'a> Builder<'a> {
 
     /// Whether two array element types have identical runtime slot representation
     /// so an array pointer can cross without copying elements.
-    fn same_array_repr(&self, from: &Ty, to: &Ty) -> bool {
+    pub(in crate::build) fn same_array_repr(&self, from: &Ty, to: &Ty) -> bool {
         if from == to {
             return true;
         }
@@ -2469,6 +3197,20 @@ impl<'a> Builder<'a> {
             (Ty::Shape(a), Ty::Shape(b)) => crate::relation::shapes_same_layout(self.a, *a, *b),
             _ => false,
         }
+    }
+
+    /// Whether `ty` has an entry in `Analysis::described_ids()` (so its
+    /// `TsElemOps` carries `TSI_ANY_DESC` and a valid `desc >= 0`).
+    fn is_described_id(&self, ty: &Ty) -> bool {
+        if self.a.described.contains(ty) {
+            return true;
+        }
+        if let Ty::Class(c) = ty {
+            return self.a.described.iter().any(|d| {
+                matches!(d, Ty::Class(b) if crate::infer::Infer::derives_from(self.a, c, b))
+            });
+        }
+        false
     }
 
     pub(in crate::build) fn tagged_member_for(&self, of: &Ty, ty: &Ty) -> Option<Ty> {
@@ -2597,6 +3339,39 @@ impl<'a> Builder<'a> {
                     .or_else(|| {
                         let boxes = crate::ty::shape_tagged(of, &members) && crate::ty::boxable(ty.inner());
                         members.iter().filter(|_| !boxes).find(|m| **m != Ty::Described && relation.compatible(ty, m))
+                    })
+                    .or_else(|| {
+                        let boxes = crate::ty::shape_tagged(of, &members) && crate::ty::boxable(ty.inner());
+                        if boxes {
+                            return None;
+                        }
+                        let js_rel = crate::relation::TypeRelation {
+                            a: self.a,
+                            boxed: &boxed,
+                            assuming: &assuming,
+                            widened: &widened,
+                            viewed: &viewed,
+                            no_views: true,
+                            type_level: false,
+                            js_erased: true,
+                        };
+                        members
+                            .iter()
+                            .find(|m| **m != Ty::Described && (js_rel.compatible(ty, m) || matches!(m, Ty::Iface(b) if js_rel.satisfies_view(ty, *b))))
+                            .or_else(|| {
+                                if ty.is_num() {
+                                    members.iter().find(|m| m.is_bool())
+                                } else {
+                                    None
+                                }
+                            })
+                            .or_else(|| {
+                                if matches!(ty.inner(), Ty::Shape(_)) {
+                                    members.iter().find(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_)))
+                                } else {
+                                    None
+                                }
+                            })
                     })
                     .cloned()
             })
@@ -2794,6 +3569,52 @@ impl<'a> Builder<'a> {
         want: &Ty,
     ) -> R<(RValue, Ty, Repr)> {
         let v = self.materialise(rv, got.clone(), r);
+        if self.is_js_nullable_narrow()
+            && !self.guarded
+            && !want.is_opt()
+            && want.is_ptr()
+            && matches!(got.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_))
+            && !matches!(
+                want,
+                Ty::Sum(_) | Ty::Unknown | Ty::Any | Ty::Null | Ty::Undef | Ty::Void | Ty::Never | Ty::Module(_)
+            )
+        {
+            let out = self.temp(want.clone(), Repr::F64);
+            let (absent, present, join) = (self.fresh(), self.fresh(), self.fresh());
+            let missing = self.is_nullish(v.clone(), &got);
+            self.terminate(Term::If { cond: missing, then: absent, else_: present });
+            self.start(absent);
+            let is_undef = self.is_undefined(v.clone(), &got);
+            let (is_u, is_n) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is_undef, then: is_u, else_: is_n });
+            self.start(is_u);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+            self.terminate(Term::Goto(join));
+            self.start(is_n);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Null))));
+            self.terminate(Term::Goto(join));
+            self.start(present);
+            let prev = self.js_nullable_narrow.replace(false);
+            let built = self.checked_narrow_present(v, got, r, want);
+            self.js_nullable_narrow = prev;
+            let (cv, ct, cr) = built?;
+            let (cv, ct, cr) = self.convert(cv, ct, cr, want, Repr::F64);
+            let cv = self.materialise(cv, ct, cr);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(cv)));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), Repr::F64));
+        }
+        self.checked_narrow_present(v, got, r, want)
+    }
+
+    fn checked_narrow_present(
+        &mut self,
+        v: Operand,
+        got: Ty,
+        r: Repr,
+        want: &Ty,
+    ) -> R<(RValue, Ty, Repr)> {
         // A view is of whatever object the cell holds, so there is no one
         // member to test for; where the view may be absent the cell's own
         // absence is what it is absent for.
@@ -2807,7 +3628,7 @@ impl<'a> Builder<'a> {
             let plain = match want {
                 Ty::Indexed { object, .. } => (**object).clone(),
                 Ty::Opt(inner, absent) => match &**inner {
-                    Ty::Indexed { object, .. } => Ty::Opt(Arc::clone(object), *absent),
+                    Ty::Indexed { object, .. } => (**object).clone().opt_with(*absent),
                     _ => want.clone(),
                 },
                 _ => want.clone(),
@@ -3022,7 +3843,7 @@ impl<'a> Builder<'a> {
     /// thunk the emitter writes from the member's own lowering. The value is
     /// captured the way a lambda captures, so the closure's release is the
     /// environment's and the receiver is let go with the witness.
-    fn witness(
+    pub(in crate::build) fn witness(
         &mut self,
         rv: RValue,
         ty: Ty,
@@ -4806,37 +5627,61 @@ impl<'a> Builder<'a> {
             }
         }
 
-        // Relational comparison where either side is `unknown` / `any`:
-        // widen both operands to `unknown` and follow JS Abstract Relational Comparison.
-        if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
-            && (*lt.inner() == Ty::Unknown || *rt.inner() == Ty::Unknown)
-        {
-            let (lrv, ltt, lrr) = self.convert(RValue::Use(l), lt, lr, &Ty::Unknown, Repr::F64);
-            let l = self.materialise(lrv, ltt, lrr);
-            let (rrv, rtt, rrr) = self.convert(RValue::Use(r), rt, rr, &Ty::Unknown, Repr::F64);
-            let r = self.materialise(rrv, rtt, rrr);
-            let c = self.rt_call("ts_unknown_cmp", vec![l, r], Ty::Num, Repr::Int);
-            let c = self.into_temp(c, Ty::Num, Repr::Int);
-            let rv = match op {
-                BinOp::Lt => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(-1))),
-                BinOp::Le => RValue::Binary(BinOp::Le, c, Operand::Const(Const::Int(0))),
-                BinOp::Gt => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(1))),
-                BinOp::Ge => {
-                    let eq0 = self.into_temp(
-                        RValue::Binary(BinOp::Eq, c.clone(), Operand::Const(Const::Int(0))),
-                        Ty::Bool,
-                        Repr::Int,
-                    );
-                    let eq1 = self.into_temp(
-                        RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(1))),
-                        Ty::Bool,
-                        Repr::Int,
-                    );
-                    RValue::Binary(BinOp::BitOr, eq0, eq1)
-                }
-                _ => unreachable!(),
+        // Relational comparison where either side is `unknown` / `any` / `Sum` or
+        // an object type without direct `to_number_op` lowering: widen both
+        // operands to `unknown` and follow JS Abstract Relational Comparison.
+        if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            let numeric_or_coercible = |t: &Ty| {
+                t.is_num()
+                    || (t.is_opt() && t.inner().is_num())
+                    || matches!(
+                        t.inner(),
+                        Ty::Str
+                            | Ty::StrLit(_)
+                            | Ty::StrSet(_)
+                            | Ty::Bool
+                            | Ty::BoolLit(_)
+                            | Ty::Null
+                            | Ty::Undef
+                            | Ty::Void
+                            | Ty::Date
+                            | Ty::Array(_)
+                            | Ty::TypedArray(_)
+                            | Ty::BigInt
+                    )
             };
-            return Ok((rv, Ty::Bool, Repr::Int));
+            if matches!(lt.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_))
+                || matches!(rt.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_))
+                || !numeric_or_coercible(&lt)
+                || !numeric_or_coercible(&rt)
+            {
+                let (lrv, ltt, lrr) = self.convert(RValue::Use(l), lt, lr, &Ty::Unknown, Repr::F64);
+                let l = self.materialise(lrv, ltt, lrr);
+                let (rrv, rtt, rrr) = self.convert(RValue::Use(r), rt, rr, &Ty::Unknown, Repr::F64);
+                let r = self.materialise(rrv, rtt, rrr);
+                let c = self.rt_call("ts_unknown_cmp", vec![l, r], Ty::Num, Repr::Int);
+                let c = self.into_temp(c, Ty::Num, Repr::Int);
+                let rv = match op {
+                    BinOp::Lt => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(-1))),
+                    BinOp::Le => RValue::Binary(BinOp::Le, c, Operand::Const(Const::Int(0))),
+                    BinOp::Gt => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(1))),
+                    BinOp::Ge => {
+                        let eq0 = self.into_temp(
+                            RValue::Binary(BinOp::Eq, c.clone(), Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let eq1 = self.into_temp(
+                            RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(1))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        RValue::Binary(BinOp::BitOr, eq0, eq1)
+                    }
+                    _ => unreachable!(),
+                };
+                return Ok((rv, Ty::Bool, Repr::Int));
+            }
         }
 
         // Views and callable ABI adapters preserve the receiver's identity.
@@ -4867,7 +5712,7 @@ impl<'a> Builder<'a> {
         // to line up it compared a fresh cell's address, so `u === "a"` was
         // false for every string.
         if matches!(op, BinOp::Eq | BinOp::Ne) {
-            let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
+            let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown | Ty::Any);
             let pair = match (tagged(&lt), tagged(&rt)) {
                 (true, false) => Some(((l.clone(), lt.clone()), (r.clone(), rt.clone(), rr))),
                 (false, true) => Some(((r.clone(), rt.clone()), (l.clone(), lt.clone(), lr))),
@@ -4927,6 +5772,39 @@ impl<'a> Builder<'a> {
             }
         }
 
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let opt_num_nullish = (lt.is_opt() && lt.inner().is_num() && matches!(rt.inner(), Ty::Null | Ty::Undef))
+                || (rt.is_opt() && rt.inner().is_num() && matches!(lt.inner(), Ty::Null | Ty::Undef));
+            let l_ll = if lt == Ty::Void { "ptr" } else { lt.ll_repr(lr) };
+            let r_ll = if rt == Ty::Void { "ptr" } else { rt.ll_repr(rr) };
+            if !opt_num_nullish && ((l_ll == "ptr") != (r_ll == "ptr") || (l_ll == "i1") != (r_ll == "i1")) {
+                if matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::StrictInequality)
+                    || matches!(lt.inner(), Ty::Null | Ty::Undef | Ty::Void)
+                    || matches!(rt.inner(), Ty::Null | Ty::Undef | Ty::Void)
+                {
+                    return Ok((
+                        RValue::Use(Operand::Const(Const::Bool(op == BinOp::Ne))),
+                        Ty::Bool,
+                        Repr::Int,
+                    ));
+                }
+                if (lt.inner().is_str() || lt.inner().is_bool() || lt.inner().is_num())
+                    && (rt.inner().is_str() || rt.inner().is_bool() || rt.inner().is_num())
+                {
+                    let (lrv, ltt, lrr) = self.to_number_op(l, &lt, lr, Repr::F64, b.left.span())?;
+                    let l = self.materialise(lrv, ltt, lrr);
+                    let (rrv, rtt, rrr) = self.to_number_op(r, &rt, rr, Repr::F64, b.right.span())?;
+                    let r = self.materialise(rrv, rtt, rrr);
+                    return Ok((RValue::Binary(op, l, r), Ty::Bool, Repr::Int));
+                }
+                let (lrv, ltt, lrr) = self.convert(RValue::Use(l), lt, lr, &Ty::Unknown, Repr::F64);
+                let l = self.materialise(lrv, ltt.clone(), lrr);
+                let (rrv, rtt, rrr) = self.convert(RValue::Use(r), rt, rr, &Ty::Unknown, Repr::F64);
+                let r = self.materialise(rrv, rtt.clone(), rrr);
+                return Ok(self.sum_eq((l, ltt), (r, rtt), op == BinOp::Eq));
+            }
+        }
+
         if is_bitwise(op) {
             let (l, lt, lr) = if !lt.is_num() {
                 let (rv, t, r) = self.to_number_op(l, &lt, lr, Repr::F64, b.left.span())?;
@@ -4962,7 +5840,7 @@ impl<'a> Builder<'a> {
             return Ok(self.integer_float_cmp(integer, limit, op));
         }
 
-        let (l, lt, lr) = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+        let (l, lt, lr) = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
             && !lt.is_num()
             && !(lt.is_opt() && lt.inner().is_num())
         {
@@ -4971,7 +5849,7 @@ impl<'a> Builder<'a> {
         } else {
             (l, lt, lr)
         };
-        let (r, rt, rr) = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+        let (r, rt, rr) = if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
             && !rt.is_num()
             && !(rt.is_opt() && rt.inner().is_num())
         {
@@ -5042,10 +5920,31 @@ impl<'a> Builder<'a> {
         self.convert(out, Ty::Num, Repr::Int, &ty, repr)
     }
 
+    fn local_or_cell_ty(&self, o: &Operand) -> Option<(Ty, Repr)> {
+        match o.place() {
+            Some(Place::Local(l)) | Some(Place::Cell(l)) => {
+                let local = &self.body.locals[*l as usize];
+                Some((local.ty.clone(), local.repr))
+            }
+            _ => None,
+        }
+    }
+
     /// An index is an integer regardless of how the expression that produced
     /// it was represented, but converting one that is already an integer would
     /// emit an fptosi over an i64.
     pub(in crate::build) fn to_int(&mut self, o: Operand) -> Operand {
+        if let Operand::Const(Const::Bool(b)) = o {
+            return Operand::Const(Const::Int(i64::from(b)));
+        }
+        if let Some((ty, r)) = self.local_or_cell_ty(&o)
+            && !ty.is_num()
+        {
+            return match self.to_number_op(o, &ty, r, Repr::Int, Span::default()) {
+                Ok((rv, _, _)) => self.materialise(rv, Ty::Num, Repr::Int),
+                Err(_) => Operand::Const(Const::Int(0)),
+            };
+        }
         if self.operand_repr(&o) == Repr::Int {
             return o;
         }
@@ -5078,6 +5977,18 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn to_f64(&mut self, o: Operand) -> Operand {
+        if let Operand::Const(Const::Bool(b)) = o {
+            return Operand::Const(Const::F64((if b { 1.0_f64 } else { 0.0_f64 }).to_bits()));
+        }
+        if let Some((ty, r)) = self.local_or_cell_ty(&o)
+            && !ty.is_num()
+            && !(ty.is_opt() && ty.inner().is_num())
+        {
+            return match self.to_number_op(o, &ty, r, Repr::F64, Span::default()) {
+                Ok((rv, _, _)) => self.materialise(rv, Ty::Num, Repr::F64),
+                Err(_) => Operand::Const(Const::F64(f64::NAN.to_bits())),
+            };
+        }
         if self.operand_repr(&o) == Repr::F64 {
             return o;
         }
@@ -5097,6 +6008,19 @@ impl<'a> Builder<'a> {
     /// the payload is `ToIntN` exactly, which is what the byte width has
     /// always relied on.
     fn to_wrapped_int(&mut self, o: Operand) -> Operand {
+        if let Operand::Const(Const::Bool(b)) = o {
+            return Operand::Const(Const::Int(i64::from(b)));
+        }
+        if let Some((ty, r)) = self.local_or_cell_ty(&o)
+            && !ty.is_num()
+        {
+            let d = match self.to_number_op(o, &ty, r, Repr::F64, Span::default()) {
+                Ok((rv, _, _)) => self.materialise(rv, Ty::Num, Repr::F64),
+                Err(_) => Operand::Const(Const::F64(0.0_f64.to_bits())),
+            };
+            let rv = self.rt_call("ts_f64_wrap_i64", vec![d], Ty::Num, Repr::Int);
+            return self.into_temp(rv, Ty::Num, Repr::Int);
+        }
         if self.operand_repr(&o) == Repr::Int {
             return o;
         }
@@ -6331,15 +7255,23 @@ impl<'a> Builder<'a> {
     }
 
     fn is_absent(&mut self, o: Operand, ty: &Ty, requested: crate::ty::Nullish) -> Operand {
+        let js = self.graph.unit(self.file).program.source_type.is_javascript();
         let nullish = match ty {
             Ty::Any | Ty::Unknown | Ty::Null | Ty::Undef | Ty::Void => Some(crate::ty::Nullish { null: true, undef: true }),
             Ty::Sum(_) => self.a.tagged_members(ty).map(|members| crate::ty::Nullish {
-                null: members.contains(&Ty::Null),
-                undef: members.contains(&Ty::Undef),
+                null: js || members.contains(&Ty::Null),
+                undef: js || members.contains(&Ty::Undef),
             }),
             _ => ty.nullish(),
         };
         let Some(mut n) = nullish else {
+            // In JS units (including `.mjs` paired with `strictNullChecks: false`
+            // `.d.ts` declarations), any pointer-typed value may hold `null` or
+            // `undefined` at runtime even when the declared type is non-optional
+            // (e.g. `parentRenderGroup?.addChild(this)` or `x == null`).
+            if js && ty.is_ptr() && !matches!(ty, Ty::Module(_)) {
+                return self.nullish_test(o, requested);
+            }
             // Nothing about this type can be nullish, so the test is constant.
             return Operand::Const(Const::Bool(false));
         };
@@ -6347,7 +7279,18 @@ impl<'a> Builder<'a> {
         // type says it cannot: a record read at a key it has not got answers
         // it, `matchers[method] || matchers[ALL]` over a record of
         // `Matcher | null` being the shape. A test of both asks for both.
-        if requested.null && requested.undef && n.null && matches!(ty, Ty::Opt(inner, _) if inner.is_ptr()) {
+        if requested.null && requested.undef && matches!(ty, Ty::Opt(inner, _) if inner.is_ptr() || crate::ty::opt_boxed(inner)) {
+            if n.null || js {
+                n.undef = true;
+            }
+            if js {
+                n.null = true;
+            }
+        }
+        // Similarly, in JS units a pointer typed `T | undefined` may still hold
+        // `null` at runtime (or vice versa).
+        if js && matches!(ty, Ty::Opt(inner, _) if inner.is_ptr()) {
+            n.null = true;
             n.undef = true;
         }
         self.nullish_test(o, crate::ty::Nullish { null: n.null && requested.null, undef: n.undef && requested.undef })
@@ -6410,6 +7353,18 @@ impl<'a> Builder<'a> {
     fn detached_this(&mut self, t: &'a ThisExpression) -> R<(RValue, Ty, Repr)> {
         let node = t.node_id();
         let Some(read) = self.read_after(node) else {
+            if self.graph.unit(self.file).program.source_type.is_javascript() {
+                let call = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Unreachable);
+                let after = self.fresh();
+                self.start(after);
+                let Some(l) = self.this_local else {
+                    return err(self.file, t.span, "`this` outside a method");
+                };
+                let ty = self.body.ty_of(l).clone();
+                return Ok((RValue::Use(Operand::Copy(Place::Local(l))), ty, Repr::F64));
+            }
             return Err(Self::detached_refusal(self.file, t.span, "`this` other than to read or write one of its properties"));
         };
         let writing = self.written_through(node);
@@ -6681,7 +7636,8 @@ impl<'a> Builder<'a> {
             && let Some(base) = o.local()
         {
             let (krv, kt, kr) = self.expr(&m.expression)?;
-            let key = self.materialise(krv, kt, kr);
+            let key = self.materialise(krv, kt.clone(), kr);
+            let key = if kt.is_str() { key } else { self.to_string_op(key, &kt, kr, m.expression.span())? };
             let span = m.span;
             self.keyed_switch(&key, &names, &mut |b, name| {
                 b.delete_named(Operand::Copy(Place::Local(base)), &ot, name, span)
@@ -6783,7 +7739,7 @@ impl<'a> Builder<'a> {
         // Neither is ever truthy, and neither can be tested for it: `null` is
         // a singleton whose address is not the null pointer, so comparing it
         // against `undefined` answered that it was there.
-        if matches!(ty.inner(), Ty::Null | Ty::Undef) {
+        if matches!(ty.inner(), Ty::Null | Ty::Undef | Ty::Void | Ty::Never) {
             return Operand::Const(Const::Bool(false));
         }
         // An empty string is falsy even though its pointer is not null, so the
@@ -7033,6 +7989,32 @@ impl<'a> Builder<'a> {
     /// `x++` and `--x`. The prefix form yields the new value and the postfix
     /// form the old, so the old one is kept in a temporary when it is wanted.
     fn update(&mut self, u: &'a UpdateExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        // `o.n++` / `--o.n` on a `Ty::Sum` (e.g. `this._renderer.tick++` where
+        // `_renderer` is `WebGLRenderer | WebGPURenderer | CanvasRenderer`).
+        if let Upd::Member(m) = update_target(&u.argument)
+            && let Some(Ty::Sum(_)) = self.node_ty_opt(m.object.node_id()).as_ref().map(Ty::inner)
+        {
+            let prop = m.property.name.as_str();
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let recv = self.materialise(orv, ot.clone(), or_);
+            let want = self.node_ty(u.node_id());
+            let wr = self.node_repr(u.node_id());
+            let span = m.span;
+            return self.dispatch_members(recv, ot.inner(), want.clone(), wr, span, |b, member_val, member| {
+                let Some(base) = member_val.local() else {
+                    return Ok((RValue::Use(zero_of(&want, wr)), want.clone(), wr));
+                };
+                if let Ok((place, fty, frepr)) = b.field_place(base, &member, prop, span) {
+                    let old = b.into_temp(RValue::Load(place.clone()), fty.clone(), frepr);
+                    let (old_v, next_v) = b.update_number(u, old, &fty, frepr, wr)?;
+                    let (stored, _, _) = b.convert(RValue::Use(next_v.clone()), Ty::Num, wr, &fty, frepr);
+                    b.store_into(&place, stored, &fty, frepr);
+                    let res = if u.prefix { next_v } else { old_v };
+                    return Ok(b.convert(RValue::Use(res), Ty::Num, wr, &want, wr));
+                }
+                Ok((RValue::Use(zero_of(&want, wr)), want.clone(), wr))
+            });
+        }
         // A field is a place the same way a name is, so `o.n++` is the same
         // three statements with the field's slot in front of them.
         // A data member of a witness has no place: it is read through the
@@ -7133,7 +8115,8 @@ impl<'a> Builder<'a> {
                 return err(self.file, m.span, "this update target is not supported yet in the MIR builder");
             };
             let (krv, kt, kr) = self.expr(&m.expression)?;
-            let key = self.materialise(krv, kt, kr);
+            let key = self.materialise(krv, kt.clone(), kr);
+            let key = if kt.is_str() { key } else { self.to_string_op(key, &kt, kr, m.expression.span())? };
             let wr = self.node_repr(u.node_id());
             let result = self.temp(Ty::Num, wr);
             let span = m.span;

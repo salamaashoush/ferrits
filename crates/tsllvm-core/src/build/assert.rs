@@ -16,7 +16,8 @@ impl<'a> Builder<'a> {
         let assuming = std::cell::RefCell::default();
         let widened = std::cell::RefCell::default();
         let viewed = std::cell::RefCell::default();
-        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
+        let js_erased = self.graph.unit(self.file).program.source_type.is_javascript();
+        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased };
         relation.asserted(got, want)
     }
 
@@ -28,7 +29,8 @@ impl<'a> Builder<'a> {
         let assuming = std::cell::RefCell::default();
         let widened = std::cell::RefCell::default();
         let viewed = std::cell::RefCell::default();
-        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased: false };
+        let js_erased = self.graph.unit(self.file).program.source_type.is_javascript();
+        let relation = TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: false, type_level: false, js_erased };
         relation.compatible(a, b) || relation.compatible(b, a) || relation.asserted(a, b).is_some()
     }
 
@@ -250,7 +252,10 @@ impl<'a> Builder<'a> {
                     None => self.into_temp(RValue::Use(source), want.clone(), Repr::F64),
                 })
             }
-            _ => unreachable!("`Asserted::Each` is an array or a record"),
+            _ => {
+                let (rv, t, r) = self.convert(RValue::Use(source), got.clone(), Repr::F64, want, Repr::F64);
+                Ok(self.materialise(rv, t, r))
+            }
         }
     }
 

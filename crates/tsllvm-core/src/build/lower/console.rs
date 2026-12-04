@@ -647,7 +647,11 @@ impl<'a> Builder<'a> {
             let (urv, ut, ur) =
                 self.convert(RValue::Use(o), ty.clone(), repr, &inner, Repr::F64);
             let uo = self.materialise(urv, ut.clone(), ur);
-            self.ins_one(uo, &ut, ur)?;
+            if ut.is_opt() {
+                word(self, "[Object]");
+            } else {
+                self.ins_one(uo, &ut, ur)?;
+            }
             self.terminate(Term::Goto(done));
             self.start(done);
             return Ok(());
@@ -1171,6 +1175,18 @@ impl<'a> Builder<'a> {
             Ty::Http2Session => word(self, "Http2Session {}"),
             Ty::QuicEndpoint => word(self, "QuicEndpoint {}"),
             Ty::QuicSession => word(self, "QuicSession {}"),
+            Ty::JsValue => word(self, "JsValue {}"),
+            Ty::GpuValue => word(self, "GPUValue {}"),
+            Ty::SkiaValue => word(self, "SkiaValue {}"),
+            Ty::AudioValue => word(self, "AudioValue {}"),
+            Ty::MediaValue => word(self, "MediaValue {}"),
+            Ty::Promise(_) => word(self, "Promise { <pending> }"),
+            Ty::PortEvent(_) => word(self, "MessageEvent {}"),
+            Ty::Error | Ty::Never => word(self, "undefined"),
+            other if crate::ty::builtin(&other).is_some() => {
+                let label = format!("{other} {{}}");
+                word(self, &label);
+            }
             other => {
                 return err(
                     self.file,
@@ -1449,8 +1465,11 @@ impl<'a> Builder<'a> {
             return err(self.file, Span::default(), format!("console.log cannot print a `{class}`"));
         };
         if crate::infer::Infer::native_of(self.a, class).is_some() {
-            return err(self.file, Span::default(), format!(
-                "console.log cannot print a `{class}` yet: a class over a runtime value prints as that value, which this walk does not reach"));
+            let name = self.class_js_name(class);
+            let w = self.intern(&format!("{name} {{}}"));
+            let rv = self.rt_call("ts_ins_word", vec![Operand::Const(Const::Str(w))], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(rv));
+            return Ok(());
         }
         if self.a.builtin_error && crate::infer::Infer::derives_from(self.a, class, "Error") {
             return self.ins_error(o, class, &info);
@@ -1971,7 +1990,7 @@ impl<'a> Builder<'a> {
     /// map's `Key` and `Values`; rows of a layout hand each cell over under its
     /// property's name, and the runtime keeps the names in the order met.
     fn console_table(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
-        if c.arguments.len() > 1 {
+        if c.arguments.len() > 1 && !self.graph.unit(self.file).program.source_type.is_javascript() {
             return err(
                 self.file,
                 c.span,

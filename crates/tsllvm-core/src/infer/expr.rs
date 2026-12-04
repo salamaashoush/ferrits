@@ -641,7 +641,9 @@ impl<'a> Infer<'a> {
             let fits = |shape: &Shape| {
                 if keys.len() == o.properties.len()
                     && shape.fields.iter().any(|f| {
-                        !keys.contains(&f.name) && !f.ty.nullish().is_some_and(|n| n.undef)
+                        !keys.contains(&f.name)
+                            && !f.optional
+                            && !f.ty.nullish().is_some_and(|n| n.undef)
                     })
                 {
                     return false;
@@ -661,21 +663,41 @@ impl<'a> Infer<'a> {
                     self.compatible(&literal, &field.ty)
                 })
             };
+            let missing_required = |shape: &Shape| {
+                shape
+                    .fields
+                    .iter()
+                    .filter(|f| {
+                        !keys.contains(&f.name)
+                            && !f.optional
+                            && !f.ty.nullish().is_some_and(|n| n.undef)
+                    })
+                    .count()
+            };
             // The member whose field list is exactly what was written, and
-            // failing that the one that has room for all of it, which is what
-            // an optional field on a member allows.
+            // failing that the one that has room for all of it (preferring
+            // members with no unsatisfied required fields when spreads are present).
             let exact = members.iter().find(|m| {
                 fields(m).is_some_and(|s| {
                     fits(s) && s.fields.len() == keys.len()
                         && keys.iter().all(|k| s.field(k).is_some())
                 })
             });
+            let covers_all_req = || {
+                members.iter().find(|m| {
+                    fields(m).is_some_and(|s| {
+                        fits(s)
+                            && missing_required(s) == 0
+                            && keys.iter().all(|k| s.field(k).is_some())
+                    })
+                })
+            };
             let covers = || {
                 members.iter().find(|m| {
                     fields(m).is_some_and(|s| fits(s) && keys.iter().all(|k| s.field(k).is_some()))
                 })
             };
-            if let Some(m) = exact.or_else(covers) {
+            if let Some(m) = exact.or_else(covers_all_req).or_else(covers) {
                 return Some(m.clone());
             }
             // Several record members and one literal, where the layouts above
@@ -1448,8 +1470,7 @@ impl<'a> Infer<'a> {
                 {
                     return match &**inner {
                         Ty::Void | Ty::Undef => (**inner).clone(),
-                        Ty::Opt(value, more) => Ty::Opt(Arc::clone(value), more.union(*absent)),
-                        other => Ty::Opt(Arc::new(other.clone()), *absent),
+                        other => other.clone().opt_with(*absent),
                     };
                 }
                 match t.inner() {
@@ -1800,9 +1821,9 @@ impl<'a> Infer<'a> {
                         // comparison into a slot shaped like an absence.
                         if matches!(lt, Ty::Null | Ty::Undef) {
                             falsy
-                        } else if falsy == Ty::Never || self.compatible(&falsy, &rt) {
+                        } else if falsy == Ty::Never || self.subsumes(&falsy, &rt) {
                             rt
-                        } else if self.compatible(&rt, &falsy) {
+                        } else if self.subsumes(&rt, &falsy) {
                             falsy
                         } else {
                             self.either(l.span, &falsy, &rt)
@@ -1849,9 +1870,9 @@ impl<'a> Infer<'a> {
                             // was an object, and the outer `??` was built as
                             // a test that could never pass.
                             rt
-                        } else if self.compatible(&rt, &narrowed) {
+                        } else if self.subsumes(&rt, &narrowed) {
                             narrowed
-                        } else if self.compatible(&narrowed, &rt) {
+                        } else if self.subsumes(&narrowed, &rt) {
                             rt
                         } else {
                             self.either(l.span, &narrowed, &rt)
@@ -1987,10 +2008,10 @@ impl<'a> Infer<'a> {
                 // One arm or the other, so where neither stands in for the
                 // other the answer is both. Before there was a general union
                 // that had to be an error.
-                if self.compatible(&b, &a) {
+                if self.subsumes(&b, &a) {
                     return a;
                 }
-                if self.compatible(&a, &b) {
+                if self.subsumes(&a, &b) {
                     return b;
                 }
                 // Two object layouts join to a union, and an array of one is a
@@ -3105,6 +3126,18 @@ impl<'a> Infer<'a> {
                                             | Expression::Identifier(_)))
                             });
                             if !settled_before {
+                                if self.graph.unit(self.file).program.source_type.is_javascript()
+                                    && let Some(w) = named.as_ref()
+                                    && self.compatible(&from, &Ty::Unknown)
+                                {
+                                    self.a.dynamic_spreads.insert(sp.argument.node_id());
+                                    for declared in &w.fields {
+                                        if !fields.iter().any(|g| g.name == declared.name) {
+                                            fields.push(declared.clone());
+                                        }
+                                    }
+                                    continue;
+                                }
                                 self.err(
                                     sp.span,
                                     format!(
@@ -3852,6 +3885,23 @@ impl<'a> Infer<'a> {
         Some(self.receiver_view(t))
     }
 
+    /// Receiver of a function *type* `(this: T, ...) => R`: unlike a plain
+    /// function declaration, an explicit `this: any` / `this: unknown` (or a
+    /// generic `this: T` defaulted to `any`) must keep its `this` slot as
+    /// `Ty::Unknown` so `.call(ctx, ...)` forwards `ctx` to detached methods
+    /// stored in the slot (e.g. `TickerCallback<T = any>`).
+    pub(super) fn declared_fn_type_receiver(&mut self, this: Option<&'a TSThisParameter<'a>>) -> Option<Ty> {
+        let ann = this?.type_annotation.as_ref()?;
+        let t = self.resolve(&ann.type_annotation);
+        if matches!(t, Ty::Void | Ty::Undef | Ty::Error) {
+            return None;
+        }
+        if matches!(t, Ty::Any | Ty::Unknown) {
+            return Some(Ty::Any);
+        }
+        Some(self.receiver_view(t))
+    }
+
     /// What a method's `this` is held as: a layout becomes its structural
     /// view, the object a method is called on being whatever it was copied
     /// into; a class, a witness and anything else stay what they are.
@@ -4150,16 +4200,19 @@ impl<'a> Infer<'a> {
                 }
                 let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
                 let js_bit_ok = |t: &Ty| -> bool {
-                    match t.inner() {
-                        Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef => true,
-                        Ty::Sum(u) => self.a.sums[*u as usize].members.iter().all(|m| {
-                            matches!(
-                                m.inner(),
-                                Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef
-                            )
-                        }),
-                        _ => false,
-                    }
+                    matches!(
+                        t.inner(),
+                        Ty::Num
+                            | Ty::NumSet(_)
+                            | Ty::Bool
+                            | Ty::BoolLit(_)
+                            | Ty::Null
+                            | Ty::Undef
+                            | Ty::Str
+                            | Ty::StrLit(_)
+                            | Ty::StrSet(_)
+                            | Ty::Sum(_)
+                    )
                 };
                 if is_js && js_bit_ok(&l) && js_bit_ok(&r) {
                     return Ty::Num;
@@ -4203,16 +4256,19 @@ impl<'a> Infer<'a> {
                 }
                 let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
                 let js_bit_ok = |t: &Ty| -> bool {
-                    match t.inner() {
-                        Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef => true,
-                        Ty::Sum(u) => self.a.sums[*u as usize].members.iter().all(|m| {
-                            matches!(
-                                m.inner(),
-                                Ty::Num | Ty::NumSet(_) | Ty::Bool | Ty::BoolLit(_) | Ty::Null | Ty::Undef
-                            )
-                        }),
-                        _ => false,
-                    }
+                    matches!(
+                        t.inner(),
+                        Ty::Num
+                            | Ty::NumSet(_)
+                            | Ty::Bool
+                            | Ty::BoolLit(_)
+                            | Ty::Null
+                            | Ty::Undef
+                            | Ty::Str
+                            | Ty::StrLit(_)
+                            | Ty::StrSet(_)
+                            | Ty::Sum(_)
+                    )
                 };
                 if is_js && js_bit_ok(&l) && js_bit_ok(&r) {
                     return Ty::Num;
@@ -4383,6 +4439,9 @@ impl<'a> Infer<'a> {
                             );
                         }
                     }
+                    Ty::Unknown | Ty::Any
+                        if self.graph.unit(self.file).program.source_type.is_javascript()
+                            || *r.inner() == Ty::Any => {}
                     other => self.err(b.span, format!("`in` is not defined for `{}`", self.a.show(other))),
                 }
                 Ty::Bool
@@ -4686,6 +4745,7 @@ impl<'a> Infer<'a> {
                 }
                 let obj = self.tc_expr(&m.object, None);
                 if self.is_any_node(m.object.node_id(), &obj) {
+                    let _ = self.compatible(&obj, &Ty::Unknown);
                     self.a.any_writes.insert(m.node_id());
                     return Ty::Any;
                 }
@@ -4729,8 +4789,8 @@ impl<'a> Infer<'a> {
                 if let Some(si) = match obj.inner() {
                     Ty::Iface(si) => Some(*si),
                     Ty::Shape(si)
-                        if self.a.shapes[*si as usize].iface
-                            || self.a.shapes[*si as usize].name.is_some() =>
+                        if !self.a.union_shapes.contains(si)
+                            && !self.a.shapes[*si as usize].null_proto =>
                     {
                         Some(*si)
                     }
@@ -4738,6 +4798,9 @@ impl<'a> Infer<'a> {
                 } && self.graph.unit(self.file).program.source_type.is_javascript()
                     && self.a.shapes[si as usize].field(prop).is_none()
                 {
+                    if self.a.shapes[si as usize].name.is_none() && !self.a.shapes[si as usize].iface {
+                        self.a.shapes[si as usize].open = true;
+                    }
                     self.viewed.borrow_mut().insert(si);
                     self.a.cast_reads.insert(m.node_id());
                     return Ty::Any;
@@ -4800,6 +4863,7 @@ impl<'a> Infer<'a> {
                 }
                 let obj = self.tc_expr(&m.object, None);
                 if self.is_any_node(m.object.node_id(), &obj) {
+                    let _ = self.compatible(&obj, &Ty::Unknown);
                     self.tc_expr(&m.expression, None);
                     self.a.any_writes.insert(m.node_id());
                     return Ty::Any;
@@ -4834,6 +4898,13 @@ impl<'a> Infer<'a> {
                 // is, which is the read's rule written the other way round:
                 // `self[ReferenceTypeId] = ReferenceTypeId` is how Effect
                 // marks a value with the symbol it is keyed by.
+                if *obj.inner() == Ty::Unknown
+                    && self.graph.unit(self.file).program.source_type.is_javascript()
+                {
+                    self.tc_expr(&m.expression, None);
+                    self.a.any_writes.insert(m.node_id());
+                    return Ty::Any;
+                }
                 if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_)) {
                     let (k, named) = self.keyed_name(&m.expression);
                     if let Some(name) = named {
@@ -5048,7 +5119,10 @@ impl<'a> Infer<'a> {
             SimpleAssignmentTarget::StaticMemberExpression(m) => {
                 let t = self.tc_static_member(m);
                 let prop = m.property.name.as_str();
-                if self.ty_at_opt(m.object.node_id()).is_some_and(|ot| self.is_any_node(m.object.node_id(), &ot)) {
+                if let Some(ot) = self.ty_at_opt(m.object.node_id())
+                    && self.is_any_node(m.object.node_id(), &ot)
+                {
+                    let _ = self.compatible(&ot, &Ty::Unknown);
                     self.a.any_writes.insert(m.node_id());
                 } else if let Some(c) = self.class_value(&m.object) {
                     self.check_static_write(&c, prop, true, m.span);
@@ -5080,6 +5154,7 @@ impl<'a> Infer<'a> {
             SimpleAssignmentTarget::ComputedMemberExpression(m) => {
                 let obj = self.tc_expr(&m.object, None);
                 if self.is_any_node(m.object.node_id(), &obj) {
+                    let _ = self.compatible(&obj, &Ty::Unknown);
                     self.tc_expr(&m.expression, None);
                     self.a.any_writes.insert(m.node_id());
                     return Ty::Any;
@@ -5114,16 +5189,35 @@ impl<'a> Infer<'a> {
     /// other accepts, which each branch of the store converts to its own
     /// property. `None` where the key is not such a set.
     fn tc_keyed_write(&mut self, m: &'a ComputedMemberExpression<'a>, obj: &Ty, k: &Ty) -> Option<Ty> {
-        let Ty::StrSet(names) = k.inner().clone() else { return None };
-        if !matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_)) {
-            return None;
+        if let Ty::StrSet(names) = k.inner().clone() {
+            if !matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_)) {
+                return None;
+            }
+            self.record_index_key(m.expression.node_id(), IndexKey::Set(names.clone()));
+            let types: Vec<Ty> = names.iter().map(|name| self.tc_member_of(obj.inner().clone(), name, m.span)).collect();
+            return Some(self.type_relation().taken_by_all(&types).unwrap_or_else(|| {
+                self.err(m.span, "the properties this key may name have no type in common to write; write each by its name");
+                Ty::Error
+            }));
         }
-        self.record_index_key(m.expression.node_id(), IndexKey::Set(names.clone()));
-        let types: Vec<Ty> = names.iter().map(|name| self.tc_member_of(obj.inner().clone(), name, m.span)).collect();
-        Some(self.type_relation().taken_by_all(&types).unwrap_or_else(|| {
-            self.err(m.span, "the properties this key may name have no type in common to write; write each by its name");
-            Ty::Error
-        }))
+        // In JS units, writing a dynamic string key onto a homogeneous layout
+        // (e.g. `this.runners[runnerId] = new SystemRunner(runnerId)`) dispatches
+        // across all declared fields via `IndexKey::Fields`.
+        if self.graph.unit(self.file).program.source_type.is_javascript()
+            && matches!(k.inner(), Ty::Str | Ty::Any | Ty::Unknown)
+            && let Ty::Shape(si) | Ty::Iface(si) = obj.inner()
+        {
+            let shape = &self.a.shapes[*si as usize];
+            if !shape.fields.is_empty() {
+                let names: Vec<String> = shape.fields.iter().map(|f| f.name.clone()).collect();
+                let types: Vec<Ty> = shape.fields.iter().map(|f| f.ty.clone()).collect();
+                if let Some(common) = self.type_relation().taken_by_all(&types) {
+                    self.record_index_key(m.expression.node_id(), IndexKey::Fields(names));
+                    return Some(common);
+                }
+            }
+        }
+        None
     }
 
     fn tc_private_in(&mut self, p: &'a PrivateInExpression<'a>) -> Ty {
@@ -5997,8 +6091,8 @@ impl<'a> Infer<'a> {
         if let Some(si) = match obj.inner() {
             Ty::Iface(si) => Some(*si),
             Ty::Shape(si)
-                if self.a.shapes[*si as usize].iface
-                    || self.a.shapes[*si as usize].name.is_some() =>
+                if !self.a.union_shapes.contains(si)
+                    && !self.a.shapes[*si as usize].null_proto =>
             {
                 Some(*si)
             }
@@ -6020,6 +6114,7 @@ impl<'a> Infer<'a> {
             && self.graph.unit(self.file).program.source_type.is_javascript()
         {
             self.a.any_reads.insert(m.node_id());
+            self.box_described_method(&prop);
             return Ty::Any;
         }
         // What the member is where the chain reaches it, on the value that
@@ -6046,7 +6141,9 @@ impl<'a> Infer<'a> {
                     && self.checked_type(m.object.node_id()).is_some_and(|t| self.checked_is_any(t))))
         {
             self.rollback_errors(mark);
+            let _ = self.compatible(&obj, &Ty::Unknown);
             self.a.any_reads.insert(m.node_id());
+            self.box_described_method(&prop);
             return if obj == Ty::Any { Ty::Any } else { Ty::Unknown };
         }
         t
@@ -6415,13 +6512,14 @@ impl<'a> Infer<'a> {
             // (e.g. `this[name]` in `AbstractRenderer._addSystem` or
             // `renderer[instruction.renderPipeId]`) opens the class for dynamic
             // property reads via `property_getter`.
-            if let Ty::Class(cname) = obj.inner()
+            if let Ty::Class(cname) = obj.inner().clone()
                 && self.graph.unit(self.file).program.source_type.is_javascript()
                 && matches!(k.inner(), Ty::Str | Ty::Any | Ty::Unknown)
             {
-                if let Some(ci) = self.a.classes.get_mut(cname) {
+                if let Some(ci) = self.a.classes.get_mut(&cname) {
                     ci.open = true;
                 }
+                self.box_class_property_members(&cname);
                 return Ty::Any;
             }
             // In JS units, indexing an interface view (or named TS interface) by a
@@ -6475,6 +6573,19 @@ impl<'a> Infer<'a> {
                 return out;
             }
             if let Ty::StrSet(names) = k.inner().clone() {
+                if let Ty::Class(cname) = obj.inner().clone()
+                    && self.graph.unit(self.file).program.source_type.is_javascript()
+                    && names.iter().any(|n| {
+                        self.a.data_member(&obj, n).is_none()
+                            && self.a.bound_method(&obj, n).is_none()
+                    })
+                {
+                    if let Some(ci) = self.a.classes.get_mut(&cname) {
+                        ci.open = true;
+                    }
+                    self.box_class_property_members(&cname);
+                    return Ty::Any;
+                }
                 // In JS units, indexing a lookup-table shape with a broader union
                 // of string literals (e.g. `blendModeIds[value] || 0`) yields
                 // `undefined` for keys absent from the table.
@@ -6530,6 +6641,7 @@ impl<'a> Infer<'a> {
                 }
                 if is_js {
                     if let Some(ci) = self.a.classes.get_mut(&c) { ci.open = true; }
+                    self.box_class_property_members(&c);
                     return Ty::Any;
                 }
             }
@@ -6551,6 +6663,7 @@ impl<'a> Infer<'a> {
         // at run time through `property_getter(&Ty::Unknown)`.
         if *obj.inner() == Ty::Unknown
             && (obj == Ty::Any
+                || self.graph.unit(self.file).program.source_type.is_javascript()
                 || self.checked_type(m.object.node_id()).is_some_and(|t| !self.checked_is_unknown(t)))
         {
             let k = self.tc_expr(&m.expression, None);
@@ -6577,6 +6690,7 @@ impl<'a> Infer<'a> {
                     format!("index key must be a string, number, or symbol, found `{k}`"),
                 );
             }
+            let _ = self.compatible(&obj, &Ty::Unknown);
             self.a.any_reads.insert(m.node_id());
             return if obj == Ty::Any { Ty::Any } else { Ty::Unknown };
         }
@@ -6691,6 +6805,81 @@ impl<'a> Infer<'a> {
                 self.err(m.span, format!("cannot index into `{}`", self.a.show(other)));
                 Ty::Error
             }
+        }
+    }
+
+    /// Dynamic `obj[key]` on a class lowers through `property_getter`, which
+    /// boxes its bound methods into `unknown`. Register those `FnTy`s in
+    /// `self.boxed` so `unbox_function` emits matching ABI adapters (e.g.
+    /// rest-unpacking for `ctx[m](...args)`).
+    fn box_class_property_members(&self, class: &str) {
+        let subs: Vec<String> = self
+            .a
+            .class_order
+            .iter()
+            .filter(|k| k.as_str() == class || Self::derives_from(&self.a, k, class))
+            .cloned()
+            .collect();
+        for cls in subs {
+            let Some(info) = self.a.classes.get(&cls) else { continue };
+            for (mname, sig) in &info.methods {
+                if !mname.starts_with('#')
+                    && !mname.starts_with("@@")
+                    && !info
+                        .abstract_members
+                        .iter()
+                        .any(|s| matches!(s, crate::infer::VSlot::Method(n) if n == mname))
+                {
+                    let fn_ty = Ty::Fn(Arc::new(sig.as_value()));
+                    if !fn_ty.any_part(&mut |t| matches!(t, Ty::Error)) {
+                        self.boxed.borrow_mut().insert(fn_ty);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `described_member_read` boxes bound methods of described classes (and
+    /// their subclasses) into `unknown` at build time. Register the `FnTy` of
+    /// any described class method named `prop` in `self.boxed` so
+    /// `unbox_function` emits its ABI adapter (e.g. rest-unpacking for
+    /// `FnTy::any_fn()`).
+    pub(super) fn box_described_method(&self, prop: &str) {
+        let mut to_box: Vec<Ty> = Vec::new();
+        {
+            let boxed = self.boxed.borrow();
+            for cls in &self.a.class_order {
+                let Some(info) = self.a.classes.get(cls) else { continue };
+                let Some(sig) = info.methods.get(prop) else { continue };
+                if info
+                    .abstract_members
+                    .iter()
+                    .any(|s| matches!(s, crate::infer::VSlot::Method(n) if n == prop))
+                {
+                    continue;
+                }
+                let mut cur: Option<&str> = Some(cls.as_str());
+                let mut is_described = false;
+                while let Some(c) = cur {
+                    let cty = Ty::Class(c.to_string());
+                    if boxed.contains(&cty) || self.a.described.binary_search(&cty).is_ok() {
+                        is_described = true;
+                        break;
+                    }
+                    cur = self.a.classes.get(c).and_then(|ci| ci.base.as_deref());
+                }
+                if !is_described {
+                    continue;
+                }
+                let fn_ty = Ty::Fn(Arc::new(sig.as_value()));
+                if !boxed.contains(&fn_ty) && !fn_ty.any_part(&mut |t| matches!(t, Ty::Error)) {
+                    to_box.push(fn_ty);
+                }
+            }
+        }
+        if !to_box.is_empty() {
+            let mut boxed = self.boxed.borrow_mut();
+            boxed.extend(to_box);
         }
     }
 
@@ -6818,6 +7007,13 @@ impl<'a> Infer<'a> {
                 let sh = &self.a.shapes[*i as usize];
                 match sh.field(prop) {
                     Some((_, f)) => f.ty.clone(),
+                    None if self.graph.unit(self.file).program.source_type.is_javascript()
+                        && !self.a.union_shapes.contains(i)
+                        && !sh.null_proto =>
+                    {
+                        self.viewed.borrow_mut().insert(*i);
+                        Ty::Any
+                    }
                     None => {
                         let n = sh.name.clone().unwrap_or_else(|| "object".into());
                         self.err(m_span, format!("`{n}` has no property `{prop}`"));
@@ -7084,10 +7280,14 @@ impl<'a> Infer<'a> {
             // is one of the program's classes or layouts or none of them, so
             // what comes back is an `unknown`: `"k" in u` is what lets a
             // program read `u.k`, as `tsc` types it.
-            (Ty::Described, _) => Ty::Unknown,
+            (Ty::Described, _) => {
+                self.box_described_method(prop);
+                Ty::Unknown
+            }
             // In JS units, destructuring or reading properties off `unknown`
             // uses the same tagged `TsUnknown` runtime dispatch as `any`.
             (Ty::Unknown, _) if self.graph.unit(self.file).program.source_type.is_javascript() => {
+                self.box_described_method(prop);
                 Ty::Any
             }
             // A receiver an error has already been reported for. Saying so

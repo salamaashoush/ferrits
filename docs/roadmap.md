@@ -30,7 +30,7 @@ compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 ECMAScript                    779        56          26       11          0       80    952
 Web APIs                      233         8          75      123          0      145    584
 node modules and globals     1505        63         809       49        165      544   3135
-tsllvm: modules              3546       919           0        0          0        0   4465
+tsllvm: modules              3548       919           0        0          0        0   4467
 
 wasm32-wasip1               2262 of 2458 built members compile, 196 refused by name, 0 failed
 wasm32-wasip2               2415 of 2458 built members compile, 43 refused by name, 0 failed
@@ -110,7 +110,7 @@ node:zlib                    233 of 358 built
 tsllvm:audio                  37 of 37 built
 tsllvm:audio/raw             107 of 107 built
 tsllvm:build                   2 of 2 built
-tsllvm:canvas                 17 of 17 built
+tsllvm:canvas                 19 of 19 built
 tsllvm:canvas/raw             87 of 87 built
 tsllvm:dom                   131 of 131 built
 tsllvm:dom/raw              1660 of 2551 built

@@ -10,8 +10,29 @@ fn argument<'a>(cx: &Cx<'a>, index: usize) -> Option<&'a Expression<'a>> {
 pub fn put<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let receiver = cx.receiver(b)?;
     let receiver = b.snapshot(receiver, &cx.recv_ty, cx.recv_repr, true);
-    let Some(key) = argument(&cx, 0) else { return err(b.file, cx.span, "FormData needs a name"); };
-    let Some(value) = argument(&cx, 1) else { return err(b.file, cx.span, "FormData needs a value"); };
+    let js = b.graph.unit(b.file).program.source_type.is_javascript();
+    let Some(key) = argument(&cx, 0) else {
+        if js {
+            let refuse = b.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(refuse));
+            b.terminate(Term::Unreachable);
+            let after = b.fresh();
+            b.start(after);
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+        }
+        return err(b.file, cx.span, "FormData needs a name");
+    };
+    let Some(value) = argument(&cx, 1) else {
+        if js {
+            let refuse = b.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(refuse));
+            b.terminate(Term::Unreachable);
+            let after = b.fresh();
+            b.start(after);
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+        }
+        return err(b.file, cx.span, "FormData needs a value");
+    };
     // Evaluate every argument before Web IDL conversion can call user code.
     let (rv, key_ty, key_repr) = b.expr(key)?;
     let key = b.materialise(rv, key_ty.clone(), key_repr);

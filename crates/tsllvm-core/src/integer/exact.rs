@@ -87,6 +87,21 @@ fn compute(rv: &RValue, raw: &[Option<LocalId>]) -> RValue {
 }
 
 pub(super) fn run(body: &mut Body, returns: &storage::Returns) {
+    let has_conv = body.blocks.iter().any(|block| {
+        block.stmts.iter().any(|stmt| {
+            matches!(
+                &stmt.kind,
+                StmtKind::Assign(_, RValue::Call { func: Callee::Runtime("ts_bigint_from_f64" | "ts_f64_wrap_i64"), .. })
+                | StmtKind::Eval(RValue::Call { func: Callee::Runtime("ts_bigint_from_f64" | "ts_f64_wrap_i64"), .. })
+            )
+        }) || matches!(
+            &block.term,
+            Term::Call { func: Callee::Runtime("ts_bigint_from_f64" | "ts_f64_wrap_i64"), .. }
+        )
+    });
+    if !has_conv {
+        return;
+    }
     let defs = super::wide::definitions(body);
     let constants = constants(body, &defs);
     let widths = bounds(body, &defs, &constants, returns);

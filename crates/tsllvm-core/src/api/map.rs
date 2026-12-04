@@ -76,7 +76,7 @@ members! {
         fn set(Key, Val) -> Self = Lower::Custom(crate::build::lower::collection::method);
         fn has(Key) -> Bool = Lower::Custom(crate::build::lower::collection::method);
         fn delete(Key) -> Bool = Lower::Custom(crate::build::lower::collection::method);
-        fn clear() -> Void = Lower::Custom(crate::build::lower::collection::method);
+        fn clear() -> Void = Lower::Rt("ts_map_clear", &[Recv]);
         fn keys() -> (Iter<Key>) = Lower::Custom(crate::build::lower::collection::method);
         fn values() -> (Iter<Val>) = Lower::Custom(crate::build::lower::collection::method);
         fn entries() -> (Iter<(Tuple<Key, Val>)>) = Lower::Custom(crate::build::lower::collection::method);

@@ -317,7 +317,14 @@ impl<'a> Builder<'a> {
             }
             let ty = self.var_ty(sym);
             let repr = self.var_repr(sym);
-            let (l, early) = self.declared_local(sym, id.name.as_str());
+            let (l, early) = if decl.kind == VariableDeclarationKind::Var
+                && let Some(&existing) = self.vars.get(&sym)
+            {
+                self.early_cells.remove(&sym);
+                (existing, true)
+            } else {
+                self.declared_local(sym, id.name.as_str())
+            };
             let boxed = self.body.locals[l as usize].boxed;
             if !early {
                 self.emit(StmtKind::StorageLive(l));
@@ -360,10 +367,16 @@ impl<'a> Builder<'a> {
                     let value = self.into_temp(RValue::Use(Operand::Copy(dest)), ty.clone(), repr);
                     self.store_proto_slots(&class, &value, &ty, None, d.span)?;
                 }
-            } else if !boxed && ty.nullish().is_some_and(|n| n.undef) {
+            } else if !boxed
+                && (ty.nullish().is_some_and(|n| n.undef)
+                    || matches!(ty, Ty::Any | Ty::Unknown)
+                    || (self.graph.unit(self.file).program.source_type.is_javascript() && ty.is_ptr()))
+            {
                 // `let x;` holds `undefined`. A counted local is nulled where
-                // the function starts and this store is dead there; one that
-                // is not counted, a module held as a value, was never written.
+                // the function starts only when the RC pass owns it; an unowned
+                // or borrowed `any`/`unknown`/optional/JS-pointer local was
+                // never written and became LLVM `undef` on paths that skip
+                // assignment.
                 self.emit(StmtKind::Assign(Place::Local(l), RValue::Use(zero_of(&ty, repr))));
             }
             if boxed {
@@ -395,7 +408,109 @@ impl<'a> Builder<'a> {
     /// covering several would have to know how far the body got before the
     /// throw, and a resource whose declaration had not run yet is a local with
     /// nothing in it.
+    /// Pre-declares function-scoped `var` bindings in a statement list so
+    /// JavaScript's `var` hoisting (including minified `return x = ..., ...; var x;`)
+    /// finds every `var` local before its declaration statement runs.
+    fn hoist_var_locals(&mut self, stmts: &'a [Statement<'a>]) {
+        fn walk_pat<'b>(pat: &'b BindingPattern<'b>, out: &mut Vec<&'b BindingIdentifier<'b>>) {
+            match pat {
+                BindingPattern::BindingIdentifier(id) => out.push(id),
+                BindingPattern::ObjectPattern(o) => {
+                    for p in &o.properties { walk_pat(&p.value, out); }
+                    if let Some(r) = &o.rest { walk_pat(&r.argument, out); }
+                }
+                BindingPattern::ArrayPattern(a) => {
+                    for el in a.elements.iter().flatten() { walk_pat(el, out); }
+                    if let Some(r) = &a.rest { walk_pat(&r.argument, out); }
+                }
+                BindingPattern::AssignmentPattern(a) => walk_pat(&a.left, out),
+            }
+        }
+        fn walk_vars<'b>(stmts: &'b [Statement<'b>], out: &mut Vec<&'b VariableDeclaration<'b>>) {
+            for s in stmts {
+                match s {
+                    Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Var => out.push(d),
+                    Statement::BlockStatement(b) => walk_vars(&b.body, out),
+                    Statement::IfStatement(i) => {
+                        walk_vars(std::slice::from_ref(&i.consequent), out);
+                        if let Some(alt) = &i.alternate { walk_vars(std::slice::from_ref(alt), out); }
+                    }
+                    Statement::ForStatement(fs) => {
+                        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(d)) = &fs.init
+                            && d.kind == VariableDeclarationKind::Var
+                        {
+                            out.push(d);
+                        }
+                        walk_vars(std::slice::from_ref(&fs.body), out);
+                    }
+                    Statement::ForInStatement(fi) => {
+                        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &fi.left
+                            && d.kind == VariableDeclarationKind::Var
+                        {
+                            out.push(d);
+                        }
+                        walk_vars(std::slice::from_ref(&fi.body), out);
+                    }
+                    Statement::ForOfStatement(fo) => {
+                        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &fo.left
+                            && d.kind == VariableDeclarationKind::Var
+                        {
+                            out.push(d);
+                        }
+                        walk_vars(std::slice::from_ref(&fo.body), out);
+                    }
+                    Statement::WhileStatement(w) => walk_vars(std::slice::from_ref(&w.body), out),
+                    Statement::DoWhileStatement(dw) => walk_vars(std::slice::from_ref(&dw.body), out),
+                    Statement::TryStatement(t) => {
+                        walk_vars(&t.block.body, out);
+                        if let Some(h) = &t.handler { walk_vars(&h.body.body, out); }
+                        if let Some(fin) = &t.finalizer { walk_vars(&fin.body, out); }
+                    }
+                    Statement::SwitchStatement(sw) => {
+                        for c in &sw.cases { walk_vars(&c.consequent, out); }
+                    }
+                    Statement::LabeledStatement(l) => walk_vars(std::slice::from_ref(&l.body), out),
+                    _ => {}
+                }
+            }
+        }
+        let mut decls = Vec::new();
+        walk_vars(stmts, &mut decls);
+        for decl in decls {
+            for d in &decl.declarations {
+                if self.a.js_enum_decls.contains(&d.node_id()) || self.module_binding(d) {
+                    continue;
+                }
+                let mut idents = Vec::new();
+                walk_pat(&d.id, &mut idents);
+                for id in idents {
+                    let Some(sym) = self.sym_of(id) else { continue };
+                    if self.globals.contains_key(&sym) || self.vars.contains_key(&sym) {
+                        continue;
+                    }
+                    let ty = self.var_ty(sym);
+                    let repr = self.var_repr(sym);
+                    let boxed = self.a.boxed.contains(&sym);
+                    let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
+                    self.body.locals[l as usize].boxed = boxed;
+                    self.body.locals[l as usize].cell = boxed;
+                    self.emit(StmtKind::StorageLive(l));
+                    if boxed {
+                        self.emit(StmtKind::Assign(Place::Local(l), RValue::NewCell(zero_of(&ty, repr))));
+                    } else {
+                        self.emit(StmtKind::Assign(Place::Local(l), RValue::Use(zero_of(&ty, repr))));
+                    }
+                    self.vars.insert(sym, l);
+                    self.early_cells.insert(sym, l);
+                }
+            }
+        }
+    }
+
     pub(in crate::build) fn scoped(&mut self, stmts: &'a [Statement<'a>]) -> R<()> {
+        if self.graph.unit(self.file).program.source_type.is_javascript() {
+            self.hoist_var_locals(stmts);
+        }
         // Planned once for the list and made as it is walked. A list may be
         // built more than once, a `finally` on each way out of its `try`, and
         // each of those is its own walk making its own closures.
@@ -636,6 +751,12 @@ impl<'a> Builder<'a> {
         match pattern {
             BindingPattern::BindingIdentifier(id) => {
                 let Some(sym) = self.sym_of(id) else { return Ok(()) };
+                if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+                    let (conv, _, _) =
+                        self.convert(RValue::Use(src), src_ty.clone(), src_repr, &ty, repr);
+                    self.emit(StmtKind::Assign(Place::Global(name), conv));
+                    return Ok(());
+                }
                 let ty = self.var_ty(sym);
                 let repr = self.var_repr(sym);
                 let (l, early) = self.declared_local(sym, id.name.as_str());
@@ -643,7 +764,8 @@ impl<'a> Builder<'a> {
                 let (conv, _, _) =
                     self.convert(RValue::Use(src), src_ty.clone(), src_repr, &ty, repr);
                 if early {
-                    self.emit(StmtKind::Assign(Place::Cell(l), conv));
+                    let dest = if boxed { Place::Cell(l) } else { Place::Local(l) };
+                    self.emit(StmtKind::Assign(dest, conv));
                     return Ok(());
                 }
                 let rv = if boxed {
@@ -679,6 +801,10 @@ impl<'a> Builder<'a> {
                                 o.span,
                                 crate::build::member::DescribedMiss::Runtime,
                             )?
+                        }
+                        _ if matches!(src_ty.inner(), Ty::Iface(si) if self.a.shapes[*si as usize].field(&name).is_none()) => {
+                            let Ty::Iface(view) = *src_ty.inner() else { unreachable!() };
+                            self.view_property_get(src.clone(), view, &name)
                         }
                         _ => self.member_of(src.clone(), src_ty, &name, o.span)?,
                     };
@@ -855,6 +981,9 @@ impl<'a> Builder<'a> {
                     return err(self.file, span, "unknown object layout");
                 };
                 let Some(at) = shape.fields.iter().position(|f| f.name == name) else {
+                    if self.graph.unit(self.file).program.source_type.is_javascript() {
+                        return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64));
+                    }
                     return err(self.file, span, format!("this object has no field `{name}`"));
                 };
                 let f = shape.fields[at].clone();
@@ -872,7 +1001,26 @@ impl<'a> Builder<'a> {
                 let Some(info) = self.a.classes.get(cname).cloned() else {
                     return err(self.file, span, format!("unknown class `{cname}`"));
                 };
+                if let Some(g) = info.getters.get(name).cloned() {
+                    let member = crate::infer::VSlot::Get(name.to_string());
+                    let rv = match self.virtual_slot(cname, &member) {
+                        Some(slot) => self.call_with(
+                            Callee::Virtual { recv: src.clone(), class: cname.clone(), slot },
+                            vec![src],
+                            g.ret.clone(),
+                            g.ret_repr,
+                        ),
+                        None => {
+                            let sym = self.exact_impl(cname, &member).unwrap_or_else(|| g.ll_name.clone());
+                            self.user_call(sym, vec![src], g.ret.clone(), g.ret_repr)
+                        }
+                    };
+                    return Ok((rv, g.ret, g.ret_repr));
+                }
                 let Some(at) = info.fields.iter().position(|f| f.name == name) else {
+                    if self.graph.unit(self.file).program.source_type.is_javascript() {
+                        return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64));
+                    }
                     return err(self.file, span, format!("`{cname}` has no field `{name}`"));
                 };
                 let f = info.fields[at].clone();
@@ -896,10 +1044,24 @@ impl<'a> Builder<'a> {
             }
             Ty::Iface(view) => {
                 let Some(field) = self.a.shapes.get(*view as usize).and_then(|s| s.field(name)).map(|(_, f)| f.clone()) else {
+                    if self.graph.unit(self.file).program.source_type.is_javascript() {
+                        return Ok(self.view_property_get(src, *view, name));
+                    }
                     return err(self.file, span, format!("this object has no field `{name}`"));
                 };
                 let inner = src_ty.inner().clone();
                 self.member_value(src, &inner, name, &field.ty)
+            }
+            Ty::Unknown | Ty::Any => {
+                let getter = self.property_getter(&Ty::Unknown)?;
+                let key = Operand::Const(Const::Str(self.intern(name)));
+                let rv = self.user_call(
+                    getter,
+                    vec![src, key, Operand::Const(Const::Int(1))],
+                    Ty::Unknown,
+                    Repr::F64,
+                );
+                Ok((rv, Ty::Unknown, Repr::F64))
             }
             // A builtin's property, read the way `o.name` reads it:
             // `const { port1, port2 } = new MessageChannel()`.
@@ -1059,6 +1221,49 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(join));
                 self.start(join);
                 Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, Repr::F64))
+            }
+            Ty::TypedArray(prim) => {
+                let ety = prim.elem_ty();
+                let want = ety.opt();
+                let out = self.temp(want.clone(), Repr::F64);
+                let len = self.into_temp(RValue::Len(src), Ty::Num, Repr::Int);
+                let in_range = self.into_temp(
+                    RValue::Binary(BinOp::Lt, Operand::Const(Const::Int(at as i64)), len),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let have = self.fresh();
+                let miss = self.fresh();
+                let join = self.fresh();
+                self.terminate(Term::If { cond: in_range, then: have, else_: miss });
+                self.start(have);
+                let load = RValue::Load(Place::Index {
+                    base,
+                    index: Box::new(Operand::Const(Const::Int(at as i64))),
+                });
+                let (load, elem_ty, er) = self.elem_after_load(*prim, load);
+                let (conv, _, _) = self.convert(load, elem_ty, er, &want, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
+                self.terminate(Term::Goto(join));
+                self.start(miss);
+                self.emit(StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Use(Operand::Const(Const::Undef)),
+                ));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                Ok((RValue::Use(Operand::Copy(Place::Local(out))), want, Repr::F64))
+            }
+            Ty::Unknown | Ty::Any => {
+                let getter = self.property_getter(&Ty::Unknown)?;
+                let key = Operand::Const(Const::Str(self.intern(&at.to_string())));
+                let rv = self.user_call(
+                    getter,
+                    vec![src, key, Operand::Const(Const::Int(1))],
+                    Ty::Unknown,
+                    Repr::F64,
+                );
+                Ok((rv, Ty::Unknown, Repr::F64))
             }
             other => err(self.file, 
                 span,
@@ -1648,7 +1853,7 @@ impl<'a> Builder<'a> {
         let frame = self.frames.len() as u32;
         let object = Ty::Class(cname.to_string());
         let param_lls = vec![object.ll_repr(Repr::F64)];
-        self.frames.push(vec![crate::mir::FrameSlot { ll: object.ll_repr(Repr::F64), ty: object.clone(), cell: false, env: None }]);
+        self.frames.push(vec![crate::mir::FrameSlot { ll: object.ll_held(Repr::F64), ty: object.clone(), cell: false, env: None }]);
         self.frame_of.insert(name.to_string(), frame);
         self.body = Body::new(format!("{name}.body"), (sig.ret.clone(), sig.ret_repr));
         self.body.is_async = true;
@@ -3236,7 +3441,9 @@ impl<'a> Builder<'a> {
         };
         // An optional property is in the layout whether or not it was ever
         // written, and JavaScript only lists the ones that were.
-        if let Some(f) = fields.iter().find(|f| f.ty.nullish().is_some_and(|n| n.undef)) {
+        if !self.graph.unit(self.file).program.source_type.is_javascript()
+            && let Some(f) = fields.iter().find(|f| f.ty.nullish().is_some_and(|n| n.undef))
+        {
             return err(
                 self.file,
                 span,

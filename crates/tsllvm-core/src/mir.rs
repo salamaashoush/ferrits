@@ -202,42 +202,120 @@ pub struct Body {
 pub const ENTRY: BlockId = 0;
 
 pub fn uninitialised_reads(body: &Body) -> HashSet<LocalId> {
-    let words = body.locals.len().div_ceil(64);
-    let mut incoming = vec![vec![0u64; words]; body.blocks.len()];
-    incoming[ENTRY as usize].fill(u64::MAX);
-    let clear = |bits: &mut [u64], l: LocalId| bits[l as usize / 64] &= !(1u64 << (l % 64));
-    for &p in &body.params { clear(&mut incoming[ENTRY as usize], p); }
-    let mut reached = vec![false; body.blocks.len()];
+    let nb = body.blocks.len();
+    let nl = body.locals.len();
+    if nb == 0 || nl == 0 {
+        return HashSet::default();
+    }
+    let mut is_param = vec![false; nl];
+    for &p in &body.params {
+        if (p as usize) < nl {
+            is_param[p as usize] = true;
+        }
+    }
+    // Only a non-parameter local that is read before being written in at least
+    // one block can ever be an uninitialised read. Filtering to those shrinks
+    // the bitset width by 100x-1000x on large bodies full of block-local temps.
+    let mut is_candidate = vec![false; nl];
+    let mut local_written = vec![0u32; nl];
+    let mut stamp: u32 = 0;
+    for blk in &body.blocks {
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            local_written.fill(0);
+            stamp = 1;
+        }
+        for stmt in &blk.stmts {
+            let (reads, writes) = crate::mir::statement_effects(&stmt.kind);
+            for l in reads {
+                let li = l as usize;
+                if li < nl && !is_param[li] && local_written[li] != stamp {
+                    is_candidate[li] = true;
+                }
+            }
+            if let Some(l) = writes {
+                let li = l as usize;
+                if li < nl {
+                    local_written[li] = stamp;
+                }
+            }
+        }
+        for l in crate::mir::terminator_reads(&blk.term) {
+            let li = l as usize;
+            if li < nl && !is_param[li] && local_written[li] != stamp {
+                is_candidate[li] = true;
+            }
+        }
+    }
+    let mut compact_to_local: Vec<LocalId> = Vec::new();
+    let mut local_to_compact = vec![u32::MAX; nl];
+    for (li, &cand) in is_candidate.iter().enumerate() {
+        if cand {
+            local_to_compact[li] = compact_to_local.len() as u32;
+            compact_to_local.push(li as LocalId);
+        }
+    }
+    let active = compact_to_local.len();
+    if active == 0 {
+        return HashSet::default();
+    }
+    let words = active.div_ceil(64);
+    const MAX_DENSE_WORDS: usize = 4 * 1024 * 1024; // 32 MiB
+    if nb.saturating_mul(words) > MAX_DENSE_WORDS {
+        // Sound conservative fallback: mark all cross-block candidate locals as
+        // potentially uninitialised so fold/integer/scalar stay safe without
+        // allocating gigabytes of dataflow bitsets.
+        return compact_to_local.into_iter().collect();
+    }
+    let mut incoming = vec![0u64; nb * words];
+    let entry_base = ENTRY as usize * words;
+    for w in 0..words {
+        incoming[entry_base + w] = u64::MAX;
+    }
+    let clear = |bits: &mut [u64], ci: u32| bits[ci as usize / 64] &= !(1u64 << (ci % 64));
+    let mut reached = vec![false; nb];
     reached[ENTRY as usize] = true;
     // Visited in reverse postorder, each block once for every time what
     // reaches it grows. A stack visited a block once per path into it, and a
     // function printing a wide layout is a long run of diamonds.
     let order = body.rpo();
-    let mut rank = vec![usize::MAX; body.blocks.len()];
+    let mut rank = vec![usize::MAX; nb];
     for (at, &b) in order.iter().enumerate() { rank[b as usize] = at; }
-    let written: Vec<Vec<LocalId>> = body.blocks.iter().map(|block| block.stmts.iter()
+    let written: Vec<Vec<u32>> = body.blocks.iter().map(|block| block.stmts.iter()
         .filter_map(|stmt| match &stmt.kind {
-            StmtKind::Assign(Place::Local(l), _) => Some(*l),
+            StmtKind::Assign(Place::Local(l), _) => {
+                let ci = local_to_compact[*l as usize];
+                (ci != u32::MAX).then_some(ci)
+            }
             _ => None,
         })
         .collect()).collect();
     let mut work: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     work.insert(rank[ENTRY as usize]);
+    let mut out = vec![0u64; words];
+    let mut edge = vec![0u64; words];
     while let Some(first) = work.pop_first() {
         let at = order[first];
         let block = &body.blocks[at as usize];
-        let mut out = incoming[at as usize].clone();
-        for &l in &written[at as usize] { clear(&mut out, l); }
+        let base = at as usize * words;
+        out.copy_from_slice(&incoming[base..base + words]);
+        for &ci in &written[at as usize] { clear(&mut out, ci); }
         for next in block.term.successors() {
-            let mut edge = out.clone();
+            edge.copy_from_slice(&out);
             if let Term::Call { ret, .. } | Term::Await { ret, .. } = &block.term
                 && *ret == next
                 && let Some(l) = crate::mir::terminator_writes(&block.term)
-            { clear(&mut edge, l); }
+            {
+                let ci = local_to_compact[l as usize];
+                if ci != u32::MAX { clear(&mut edge, ci); }
+            }
+            let nbase = next as usize * words;
             let mut changed = !reached[next as usize];
-            for (to, from) in incoming[next as usize].iter_mut().zip(edge) {
-                changed |= *to | from != *to;
-                *to |= from;
+            for w in 0..words {
+                let old = incoming[nbase + w];
+                let new = old | edge[w];
+                changed |= new != old;
+                incoming[nbase + w] = new;
             }
             if changed {
                 reached[next as usize] = true;
@@ -248,18 +326,25 @@ pub fn uninitialised_reads(body: &Body) -> HashSet<LocalId> {
     let mut result = HashSet::default();
     for (index, block) in body.blocks.iter().enumerate() {
         if !reached[index] { continue; }
-        let mut bits = incoming[index].clone();
+        let base = index * words;
+        out.copy_from_slice(&incoming[base..base + words]);
         let note = |bits: &[u64], reads: Vec<LocalId>, result: &mut HashSet<LocalId>| {
             for l in reads {
-                if bits[l as usize / 64] & (1u64 << (l % 64)) != 0 { result.insert(l); }
+                let ci = local_to_compact[l as usize];
+                if ci != u32::MAX && bits[ci as usize / 64] & (1u64 << (ci % 64)) != 0 {
+                    result.insert(l);
+                }
             }
         };
         for stmt in &block.stmts {
             let (reads, writes) = crate::mir::statement_effects(&stmt.kind);
-            note(&bits, reads, &mut result);
-            if let Some(l) = writes { clear(&mut bits, l); }
+            note(&out, reads, &mut result);
+            if let Some(l) = writes {
+                let ci = local_to_compact[l as usize];
+                if ci != u32::MAX { clear(&mut out, ci); }
+            }
         }
-        note(&bits, crate::mir::terminator_reads(&block.term), &mut result);
+        note(&out, crate::mir::terminator_reads(&block.term), &mut result);
     }
     result
 }
@@ -3619,111 +3704,192 @@ pub(crate) fn terminator_writes(t: &Term) -> Option<LocalId> {
     }
 }
 
-/// Bitset-based backward liveness: returns `(words, live_in, live_out)` where
-/// each block occupies `words` consecutive `u64`s.
-fn live_bitsets(body: &Body) -> (usize, Vec<u64>, Vec<u64>) {
+/// Bitset-based backward liveness: returns `(live_in, live_out)` per block.
+///
+/// Only locals that are read before being written in at least one block (the
+/// cross-block `gen` set) can ever appear in `live_in` or `live_out` of any
+/// block. Compressing the bitset to those locals alone shrinks large bodies by
+/// 10x-1000x; if `blocks * words` would still exceed a dense budget, we run the
+/// exact same backward dataflow sparsely over `HashSet<LocalId>`.
+fn live_sets(body: &Body, want_in: bool) -> HashMap<BlockId, HashSet<LocalId>> {
     let n = body.blocks.len();
     let locals = body.locals.len();
-    let words = locals.div_ceil(64).max(1);
     if n == 0 || locals == 0 {
-        return (words, vec![0u64; n * words], vec![0u64; n * words]);
+        return (0..n as BlockId).map(|b| (b, HashSet::default())).collect();
     }
-    let mut gen_bits = vec![0u64; n * words];
-    let mut kill_bits = vec![0u64; n * words];
-    let succs: Vec<Vec<BlockId>> = (0..n as BlockId).map(|b| body.successors(b)).collect();
 
-    for (b, blk) in body.blocks.iter().enumerate() {
-        let base = b * words;
+    let mut block_gens: Vec<Vec<LocalId>> = Vec::with_capacity(n);
+    let mut block_kills: Vec<Vec<LocalId>> = Vec::with_capacity(n);
+    let mut is_cross_block = vec![false; locals];
+    let mut local_killed = vec![0u32; locals];
+    let mut stamp: u32 = 0;
+
+    for blk in &body.blocks {
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            local_killed.fill(0);
+            stamp = 1;
+        }
+        let mut gens = Vec::new();
+        let mut kill = Vec::new();
         for st in &blk.stmts {
             let (reads, writes) = statement_effects(&st.kind);
             for l in through_borrows(body, reads) {
                 let li = l as usize;
-                let w = li / 64;
-                let bit = 1u64 << (li % 64);
-                if (kill_bits[base + w] & bit) == 0 {
-                    gen_bits[base + w] |= bit;
+                if local_killed[li] != stamp {
+                    gens.push(l);
+                    is_cross_block[li] = true;
                 }
             }
             if let Some(wr) = writes {
                 let li = wr as usize;
-                kill_bits[base + li / 64] |= 1u64 << (li % 64);
+                if local_killed[li] != stamp {
+                    local_killed[li] = stamp;
+                    kill.push(wr);
+                }
             }
         }
         for l in through_borrows(body, terminator_reads(&blk.term)) {
             let li = l as usize;
-            let w = li / 64;
-            let bit = 1u64 << (li % 64);
-            if (kill_bits[base + w] & bit) == 0 {
-                gen_bits[base + w] |= bit;
+            if local_killed[li] != stamp {
+                gens.push(l);
+                is_cross_block[li] = true;
             }
         }
         if let Some(wr) = terminator_writes(&blk.term) {
             let li = wr as usize;
-            kill_bits[base + li / 64] |= 1u64 << (li % 64);
+            if local_killed[li] != stamp {
+                local_killed[li] = stamp;
+                kill.push(wr);
+            }
         }
+        gens.sort_unstable();
+        gens.dedup();
+        block_gens.push(gens);
+        block_kills.push(kill);
     }
 
-    let mut live_in = vec![0u64; n * words];
-    let mut live_out = vec![0u64; n * words];
+    let mut compact_to_local: Vec<LocalId> = Vec::new();
+    let mut local_to_compact = vec![u32::MAX; locals];
+    for (li, &cross) in is_cross_block.iter().enumerate() {
+        if cross {
+            local_to_compact[li] = compact_to_local.len() as u32;
+            compact_to_local.push(li as LocalId);
+        }
+    }
+    let active = compact_to_local.len();
+    if active == 0 {
+        return (0..n as BlockId).map(|b| (b, HashSet::default())).collect();
+    }
 
-    // Reverse postorder reversed is a good order for a backward analysis, and
-    // the loop runs to a fixed point regardless.
+    let succs: Vec<Vec<BlockId>> = (0..n as BlockId).map(|b| body.successors(b)).collect();
     let mut order = body.rpo();
     order.reverse();
 
+    let words = active.div_ceil(64);
+    const MAX_DENSE_WORDS: usize = 8 * 1024 * 1024; // 64 MiB per bitset
+    if n.saturating_mul(words) <= MAX_DENSE_WORDS {
+        let mut gen_bits = vec![0u64; n * words];
+        let mut kill_bits = vec![0u64; n * words];
+        for b in 0..n {
+            let base = b * words;
+            for &l in &block_gens[b] {
+                let ci = local_to_compact[l as usize] as usize;
+                gen_bits[base + ci / 64] |= 1u64 << (ci % 64);
+            }
+            for &l in &block_kills[b] {
+                let ci = local_to_compact[l as usize];
+                if ci != u32::MAX {
+                    let ci = ci as usize;
+                    kill_bits[base + ci / 64] |= 1u64 << (ci % 64);
+                }
+            }
+        }
+        let mut live_in = vec![0u64; n * words];
+        let mut live_out = vec![0u64; n * words];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &order {
+                let bi = b as usize;
+                let base = bi * words;
+                let mut block_changed = false;
+                for w in 0..words {
+                    let mut out_w = 0u64;
+                    for &s in &succs[bi] {
+                        out_w |= live_in[s as usize * words + w];
+                    }
+                    let in_w = gen_bits[base + w] | (out_w & !kill_bits[base + w]);
+                    if out_w != live_out[base + w] || in_w != live_in[base + w] {
+                        live_out[base + w] = out_w;
+                        live_in[base + w] = in_w;
+                        block_changed = true;
+                    }
+                }
+                changed |= block_changed;
+            }
+        }
+        let bits = if want_in { &live_in } else { &live_out };
+        let mut map = HashMap::with_capacity_and_hasher(n, Default::default());
+        for b in 0..n {
+            let mut set = HashSet::default();
+            let base = b * words;
+            for w in 0..words {
+                let mut word = bits[base + w];
+                while word != 0 {
+                    let tz = word.trailing_zeros();
+                    set.insert(compact_to_local[w * 64 + tz as usize]);
+                    word &= word - 1;
+                }
+            }
+            map.insert(b as BlockId, set);
+        }
+        return map;
+    }
+
+    // Sparse fallback for very large bodies so memory scales with actual live
+    // variables rather than `blocks * locals`.
+    let kills_sets: Vec<HashSet<LocalId>> = block_kills
+        .into_iter()
+        .map(|ks| ks.into_iter().filter(|&l| local_to_compact[l as usize] != u32::MAX).collect())
+        .collect();
+    let mut live_in: Vec<HashSet<LocalId>> = vec![HashSet::default(); n];
+    let mut live_out: Vec<HashSet<LocalId>> = vec![HashSet::default(); n];
     let mut changed = true;
     while changed {
         changed = false;
         for &b in &order {
             let bi = b as usize;
-            let base = bi * words;
-            let mut block_changed = false;
-            for w in 0..words {
-                let mut out_w = 0u64;
-                for &s in &succs[bi] {
-                    out_w |= live_in[s as usize * words + w];
-                }
-                let in_w = gen_bits[base + w] | (out_w & !kill_bits[base + w]);
-                if out_w != live_out[base + w] || in_w != live_in[base + w] {
-                    live_out[base + w] = out_w;
-                    live_in[base + w] = in_w;
-                    block_changed = true;
-                }
+            let mut out_set: HashSet<LocalId> = HashSet::default();
+            for &s in &succs[bi] {
+                out_set.extend(live_in[s as usize].iter().copied());
             }
-            changed |= block_changed;
-        }
-    }
-    (words, live_in, live_out)
-}
-
-fn bitsets_to_map(n: usize, words: usize, bits: &[u64]) -> HashMap<BlockId, HashSet<LocalId>> {
-    let mut map = HashMap::with_capacity_and_hasher(n, Default::default());
-    for b in 0..n {
-        let mut set = HashSet::default();
-        let base = b * words;
-        for w in 0..words {
-            let mut word = bits[base + w];
-            while word != 0 {
-                let tz = word.trailing_zeros();
-                set.insert((w * 64 + tz as usize) as LocalId);
-                word &= word - 1;
+            let mut in_set = out_set.clone();
+            for &k in &kills_sets[bi] {
+                in_set.remove(&k);
+            }
+            for &g in &block_gens[bi] {
+                in_set.insert(g);
+            }
+            if out_set != live_out[bi] || in_set != live_in[bi] {
+                live_out[bi] = out_set;
+                live_in[bi] = in_set;
+                changed = true;
             }
         }
-        map.insert(b as BlockId, set);
     }
-    map
+    let chosen = if want_in { live_in } else { live_out };
+    chosen.into_iter().enumerate().map(|(b, s)| (b as BlockId, s)).collect()
 }
 
 /// Backward liveness: which counted locals are still wanted on the way out of
 /// each block.
 pub(crate) fn live_out_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
-    let (words, _, live_out) = live_bitsets(body);
-    bitsets_to_map(body.blocks.len(), words, &live_out)
+    live_sets(body, false)
 }
 
 pub(crate) fn live_in_sets(body: &Body) -> HashMap<BlockId, HashSet<LocalId>> {
-    let (words, live_in, _) = live_bitsets(body);
-    bitsets_to_map(body.blocks.len(), words, &live_in)
+    live_sets(body, true)
 }
 
 /// A block nothing reaches any more still gets emitted, so empty it. Left

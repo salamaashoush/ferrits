@@ -69,7 +69,10 @@ impl<'a> Builder<'a> {
         span: Span,
         what: &str,
     ) -> R<()> {
-        if !self.a.fills_headers(ty) {
+        if !self.a.fills_headers(ty)
+            && !(matches!(ty.inner(), Ty::Any | Ty::Unknown)
+                && self.graph.unit(self.file).program.source_type.is_javascript())
+        {
             return err(
                 self.file,
                 span,
@@ -312,7 +315,10 @@ impl<'a> Builder<'a> {
     }
 
     fn response_headers_value(&mut self, res: &Operand, value: Operand, ty: &Ty, span: Span) -> R<()> {
-        if !self.a.fills_headers(ty) {
+        if !self.a.fills_headers(ty)
+            && !(matches!(ty.inner(), Ty::Any | Ty::Unknown)
+                && self.graph.unit(self.file).program.source_type.is_javascript())
+        {
             return err(
                 self.file,
                 span,

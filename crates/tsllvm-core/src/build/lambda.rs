@@ -223,11 +223,11 @@ impl<'a> Builder<'a> {
             // A method's receiver, between the environment and the
             // parameters, which is where the call hands it over.
             if let Some(t) = &lam.this_param {
-                slots.push(FrameSlot { ll: t.ll_repr(Repr::F64), ty: t.clone(), cell: false, env: None });
+                slots.push(FrameSlot { ll: t.ll_held(Repr::F64), ty: t.clone(), cell: false, env: None });
             }
             for (i, t) in lam.params.iter().enumerate() {
                 let r = lam.param_repr.get(i).copied().unwrap_or(Repr::F64);
-                slots.push(FrameSlot { ll: t.ll_repr(r), ty: t.clone(), cell: false, env: None });
+                slots.push(FrameSlot { ll: t.ll_held(r), ty: t.clone(), cell: false, env: None });
             }
             self.frames.push(slots);
             f
@@ -1355,7 +1355,7 @@ impl<'a> Builder<'a> {
         let param_lls: Vec<&'static str> = all.iter().map(|(t, r)| t.ll_repr(*r)).collect();
         let slots: Vec<FrameSlot> = all
             .iter()
-            .map(|(t, r)| FrameSlot { ll: t.ll_repr(*r), ty: t.clone(), cell: false, env: None })
+            .map(|(t, r)| FrameSlot { ll: t.ll_held(*r), ty: t.clone(), cell: false, env: None })
             .collect();
         self.frames.push(slots);
         self.frame_of.insert(name.to_string(), frame);
@@ -1800,6 +1800,7 @@ impl<'a> Builder<'a> {
         SavedState {
             reachable: std::mem::take(&mut self.reachable),
             dead: self.dead,
+            guarded: std::mem::replace(&mut self.guarded, false),
             body: std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))),
             argc: self.argc.take(),
             cur: self.cur,
@@ -1828,6 +1829,7 @@ impl<'a> Builder<'a> {
         self.arguments_local = s.arguments_local;
         self.reachable = s.reachable;
         self.dead = s.dead;
+        self.guarded = s.guarded;
     }
 }
 
@@ -1886,9 +1888,16 @@ impl<'a> Builder<'a> {
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
         let inner = self.materialise(rv, Ty::Fn(Arc::new(src.clone())), Repr::F64);
-        // Minimum arity changes the missing-argument path even when the
-        // parameter types (which FnTy equality compares) are identical.
-        let key = (src.clone(), dst.clone(), src.min_args, dst.min_args);
+        // Minimum arity and receiver types change the adapter body even when
+        // `FnTy` equality (which only tracks `this_param.is_some()`) matches.
+        let key = (
+            src.clone(),
+            dst.clone(),
+            src.min_args,
+            dst.min_args,
+            src.this_param.as_deref().cloned(),
+            dst.this_param.as_deref().cloned(),
+        );
         let (func, env_shape) = match self.fn_adapters.get(&key) {
             Some(p) => p.clone(),
             None => {
@@ -1927,10 +1936,16 @@ impl<'a> Builder<'a> {
         to: &Ty,
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
+        if matches!(to, Ty::Unknown | Ty::Any)
+            && matches!(from.inner(), Ty::Array(_) | Ty::Iface(_))
+        {
+            return self.convert(rv, from, Repr::F64, to, wr);
+        }
         let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
         if tagged(&from)
             && !tagged(to)
-            && crate::ty::boxable(to.inner())
+            && (crate::ty::boxable(to.inner())
+                || (from == Ty::Unknown && matches!(to.inner(), Ty::Array(_) | Ty::Dict(_))))
             && let Ok((rv, ty, r)) =
                 self.checked_narrow(rv.clone(), from.clone(), Repr::F64, to)
         {
@@ -1948,11 +1963,151 @@ impl<'a> Builder<'a> {
                 Err(error) => self.record(error),
             }
         }
+        // Covariant array adaptation across structural views (e.g. an interface
+        // whose `systems: { name: string, value: CtorA }[]` is read through a
+        // wider interface expecting `{ name: string, value: CtorB }[]`).
+        if let (Ty::Array(fe), Ty::Array(te)) = (from.inner(), to.inner())
+            && fe != te
+            && (self.comparable(fe, te)
+                || matches!(
+                    (fe.inner(), te.inner()),
+                    (
+                        Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Fn(_) | Ty::Dict(_) | Ty::Array(_) | Ty::Unknown | Ty::Any,
+                        Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Fn(_) | Ty::Dict(_) | Ty::Array(_) | Ty::Unknown | Ty::Any
+                    )
+                ))
+        {
+            if from.is_opt() {
+                if to.is_opt() {
+                    let want = to.clone();
+                    return self
+                        .optional_through(rv, from, Repr::F64, &want, wr, |b, inner_rv, inner_ty, _| {
+                            Ok(b.adapt_one(inner_rv, inner_ty, want.inner(), Repr::F64))
+                        })
+                        .unwrap_or_else(|e| {
+                            self.record(e);
+                            (RValue::Use(zero_of(to, wr)), to.clone(), wr)
+                        });
+                }
+            } else {
+                let held = self.materialise(rv, from.clone(), Repr::F64);
+                let out = if self.same_array_repr(fe, te) {
+                    held
+                } else {
+                    match self.array_convert(&held, fe, te) {
+                        Ok(arr) => arr,
+                        Err(e) => {
+                            self.record(e);
+                            zero_of(to, wr)
+                        }
+                    }
+                };
+                return self.convert(RValue::Use(out), Ty::Array(Arc::clone(te)), Repr::F64, to, wr);
+            }
+        }
+        // Keep `adapt_one` in lockstep with `unbox_function_tests`: a class (or
+        // sum of classes) crossing into an interface view (or sum containing
+        // one) in a program with JS units converts directly through `convert`
+        // rather than trapping via `stop_asserting`.
+        let has_js = self.graph.units.iter().any(|u| u.program.source_type.is_javascript());
+        if has_js {
+            if let Ty::Iface(view) = from.inner()
+                && (matches!(to.inner(), Ty::Class(_))
+                    || (matches!(to.inner(), Ty::Sum(_))
+                        && self.a.tagged_members(to.inner()).is_some_and(|ms| {
+                            ms.iter().any(|m| self.class_fits_js_view(m, *view))
+                        })))
+            {
+                let (urv, ut, ur) = self.convert(rv, from, Repr::F64, &Ty::Unknown, Repr::F64);
+                return match self.checked_narrow(urv, ut, ur, to) {
+                    Ok((nrv, nt, nr)) => self.convert(nrv, nt, nr, to, wr),
+                    Err(e) => {
+                        self.record(e);
+                        (RValue::Use(zero_of(to, wr)), to.clone(), wr)
+                    }
+                };
+            }
+            if let Ty::Iface(view) = to.inner() {
+                let js_fits = |src: &Ty| -> bool {
+                    if self.class_fits_js_view(src, *view)
+                        || matches!(src.inner(), Ty::Dict(v) if matches!(v.inner(), Ty::Unknown | Ty::Any))
+                        || matches!(src.inner(), Ty::Shape(s) if crate::infer::shape_rest_slot(self.a, *s).is_some())
+                    {
+                        return true;
+                    }
+                    let boxed = std::cell::RefCell::default();
+                    let assuming = std::cell::RefCell::default();
+                    let widened = std::cell::RefCell::default();
+                    let viewed = std::cell::RefCell::default();
+                    let js_rel = crate::relation::TypeRelation {
+                        a: self.a,
+                        boxed: &boxed,
+                        assuming: &assuming,
+                        widened: &widened,
+                        viewed: &viewed,
+                        no_views: true,
+                        type_level: false,
+                        js_erased: true,
+                    };
+                    js_rel.satisfies_view(src.inner(), *view)
+                };
+                if js_fits(&from)
+                    || (matches!(from.inner(), Ty::Sum(_))
+                        && self.a.tagged_members(from.inner()).is_some_and(|ms| {
+                            ms.iter().any(js_fits)
+                        }))
+                {
+                    return self.convert(rv, from, Repr::F64, to, wr);
+                }
+            }
+            if let Ty::Shape(shape) = to.inner()
+                && matches!(from.inner(), Ty::Class(_))
+                && !from.is_opt()
+                && !to.is_opt()
+                && self.class_fits_js_view(&from, *shape)
+            {
+                let held = self.materialise(rv, from.clone(), Repr::F64);
+                return match self.object_shape(&held, &from, *shape) {
+                    Ok(built) => (RValue::Use(built), to.clone(), wr),
+                    Err(e) => {
+                        self.record(e);
+                        (RValue::Use(zero_of(to, wr)), to.clone(), wr)
+                    }
+                };
+            }
+            if matches!(from.inner(), Ty::Class(_))
+                && matches!(to.inner(), Ty::Sum(_))
+                && self.tagged_member_for(to.inner(), from.inner()).is_none()
+                && let Some(view_member) = self.a.tagged_members(to.inner()).and_then(|ms| {
+                    ms.into_iter().find(|m| matches!(m.inner(), Ty::Iface(v) if self.class_fits_js_view(&from, *v)))
+                })
+            {
+                let (iv, it, ir) = self.convert(rv, from, Repr::F64, &view_member, Repr::F64);
+                return self.convert(iv, it, ir, to, wr);
+            }
+        }
         // Two types with no value in common, which an assertion through
         // `unknown` puts either side of one signature: `(x: number) => R`
         // read as `(x: string) => R`. Nothing converts one into the other,
         // so a call that gets this far stops as the assertion would.
-        if reading.is_none() && !self.comparable(&from, to) {
+        let sum_mismatch = matches!(to.inner(), Ty::Sum(_))
+            && !matches!(from.inner(), Ty::Sum(_) | Ty::Unknown | Ty::Any | Ty::Null | Ty::Undef | Ty::Never)
+            && self.tagged_member_for(to.inner(), from.inner()).is_none();
+        if sum_mismatch || (reading.is_none() && !self.comparable(&from, to)) {
+            if from.is_opt() && to.is_opt() {
+                let want = to.clone();
+                return self
+                    .optional_through(rv, from, Repr::F64, &want, wr, |b, _, _, _| {
+                        b.stop_asserting();
+                        let after = b.fresh();
+                        b.start(after);
+                        Ok((RValue::Use(zero_of(want.inner(), Repr::F64)), want.inner().clone(), Repr::F64))
+                    })
+                    .unwrap_or_else(|e| {
+                        self.record(e);
+                        (RValue::Use(zero_of(to, wr)), to.clone(), wr)
+                    });
+            }
             self.stop_asserting();
             let after = self.fresh();
             self.start(after);
@@ -2211,7 +2366,20 @@ impl<'a> Builder<'a> {
         dst: &crate::ty::FnTy,
         env_shape: u32,
     ) -> Body {
-        let this = dst.this_param.as_ref().map(|_| Ty::Undef);
+        let is_boxed_this = |t: &Ty| {
+            matches!(t, Ty::Any)
+                || matches!(t, Ty::Opt(inner, _) if matches!(**inner, Ty::Any))
+                || matches!(t.inner(), Ty::Sum(_))
+        };
+        let this = dst.this_param.as_ref().map(|t| {
+            if is_boxed_this(t)
+                || (src.this_param.as_deref() == Some(&Ty::Any) && **t != Ty::Unknown)
+            {
+                (**t).clone()
+            } else {
+                Ty::Undef
+            }
+        });
         let (env, this_local, taken, count) =
             self.start_adapter_body_with(func, dst, Ty::Undef, Some(env_shape), this);
         let callee = self.into_temp(
@@ -2223,9 +2391,50 @@ impl<'a> Builder<'a> {
         // A target taking a receiver is handed the one this was called
         // with, or `undefined` where the slot passes none, which is what a
         // method called off its object reads.
-        if src.this_param.is_some() {
+        if let Some(src_this) = &src.this_param {
             let recv = match this_local {
-                Some(l) => Operand::Copy(Place::Local(l)),
+                Some(l) => {
+                    let raw = Operand::Copy(Place::Local(l));
+                    let dst_this = dst.this_param.as_deref();
+                    if let Some(dt) = dst_this
+                        && is_boxed_this(dt)
+                        && !is_boxed_this(src_this)
+                        && **src_this != Ty::Unknown
+                    {
+                        let from_ty = if matches!(dt, Ty::Any)
+                            || matches!(dt, Ty::Opt(inner, _) if matches!(**inner, Ty::Any))
+                        {
+                            Ty::Unknown
+                        } else {
+                            dt.clone()
+                        };
+                        let absent = self.into_temp(
+                            RValue::Binary(BinOp::Eq, raw.clone(), Operand::Const(Const::Undef)),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (none, some, join) = (self.fresh(), self.fresh(), self.fresh());
+                        let slot = self.body.new_local((**src_this).clone(), Repr::F64, Some("this_u".into()));
+                        self.terminate(Term::If { cond: absent, then: none, else_: some });
+                        self.start(none);
+                        self.emit(StmtKind::Assign(Place::Local(slot), RValue::Use(zero_of(src_this, Repr::F64))));
+                        self.terminate(Term::Goto(join));
+                        self.start(some);
+                        let (rv, _, _) = self.adapt_one(RValue::Use(raw), from_ty, src_this, Repr::F64);
+                        self.emit(StmtKind::Assign(Place::Local(slot), rv));
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                        Operand::Copy(Place::Local(slot))
+                    } else if **src_this == Ty::Any
+                        && let Some(dt) = dst_this
+                        && !matches!(dt.inner(), Ty::Any | Ty::Unknown)
+                    {
+                        let (rv, t, r) = self.convert(RValue::Use(raw), dt.clone(), Repr::F64, &Ty::Any, Repr::F64);
+                        self.materialise(rv, t, r)
+                    } else {
+                        raw
+                    }
+                }
                 None => Operand::Const(Const::Undef),
             };
             given.insert(0, recv);

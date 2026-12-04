@@ -65,6 +65,7 @@ struct SavedState<'a> {
     arguments_local: Option<LocalId>,
     reachable: HashSet<BlockId>,
     dead: bool,
+    guarded: bool,
 }
 
 /// Work that has to run on every way out of a `try`, innermost last.
@@ -413,7 +414,8 @@ pub struct Builder<'a> {
     /// The adapters written for a function value stored in a slot of another
     /// shape, keyed by the pair they bridge, so two values crossing the same
     /// boundary share one.
-    fn_adapters: HashMap<(crate::ty::FnTy, crate::ty::FnTy, usize, usize), (String, u32)>,
+    #[expect(clippy::type_complexity)]
+    fn_adapters: HashMap<(crate::ty::FnTy, crate::ty::FnTy, usize, usize, Option<Ty>, Option<Ty>), (String, u32)>,
     /// The functions written for a module's member read off an interface the
     /// module stands behind, keyed by the member and the signature the
     /// interface gives it, so two reads of one are one function.
@@ -509,16 +511,42 @@ pub struct Builder<'a> {
     /// of every type that may be behind the tag, written once rather than at
     /// every read of a view out of an `unknown`.
     view_unboxers: HashMap<(Ty, u32), String>,
+    /// The function that opens a tagged value as a function of one signature,
+    /// emitted once per `(source_ty, target_sig)` pair instead of inlining a
+    /// switch over every described function type at every call site.
+    fn_unboxers: HashMap<(Ty, crate::ty::FnTy, Option<Ty>), String>,
+    /// Deferred constructor `ts.unbox.fn.*` bodies settled once all call sites
+    /// have registered their `fn_adapters` and `witnesses`.
+    deferred_ctor_unboxers: Vec<(String, Ty, crate::ty::FnTy)>,
+    /// Outlined closed-world class-method dispatcher for `any[k](...)` calls.
+    any_method_caller: Option<String>,
+    any_call_fallback: Option<String>,
+    class_method_callers: HashMap<String, String>,
+    shape_declared_setters: HashMap<u32, String>,
+    class_declared_setters: HashMap<String, String>,
+    /// Shared witness-table stub bodies (e.g. `vt.undef.<view>.get.<slot>` for
+    /// missing optional properties), emitted once across all receivers.
+    shared_vt_stubs: HashSet<String>,
+    shared_vt_values: HashMap<Ty, String>,
+    shared_vt_walks: HashMap<(Ty, u8), String>,
+    /// Outlined `ts.unknown.add` and `ts.to_num.N` helpers so dynamic arithmetic
+    /// never inlines a switch over every described type at each operator.
+    unknown_adder: Option<String>,
+    tagged_numberers: HashMap<Ty, String>,
     /// The function that reads an `unknown` as one array or record type.
     container_readers: HashMap<Ty, String>,
     /// The function that moves a value of one tagged type under another, by
     /// the pair, and the pair whose body is being written, which converts in
     /// place rather than calling itself.
-    tagged_converters: HashMap<(Ty, Repr, Ty, Repr, bool), String>,
+    tagged_converters: HashMap<(Ty, Repr, Ty, Repr, bool, bool), String>,
     /// The async generator over each class that iterates by hand, by the
     /// class and what it hands over: `Builder::protocol_generator`.
     protocol_generators: HashMap<(String, Ty), String>,
-    converting: Option<(Ty, Repr, Ty, Repr, bool)>,
+    converting: Option<(Ty, Repr, Ty, Repr, bool, bool)>,
+    /// True while building a JS-unit tagged narrowing converter that must pass
+    /// `null`/`undefined` through to non-optional pointer targets under
+    /// `strictNullChecks: false` `.d.ts` declarations.
+    js_nullable_narrow: Option<bool>,
     /// `ts.unknown.fields` and its layouts-only twin, by whether instances
     /// are among what they open, once something has asked for each.
     boxed_fields_readers: HashMap<bool, String>,

@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 6063,
+      "built": 6065,
       "declared": 1046,
       "undeclared": 910,
       "no-type": 183,
       "no-module": 165,
       "unclear": 769,
-      "total": 9136
+      "total": 9138
     },
     "realms": {
       "ecmascript": {
@@ -72,13 +72,13 @@
         "total": 3135
       },
       "tsllvm": {
-        "built": 3546,
+        "built": 3548,
         "declared": 919,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 4465
+        "total": 4467
       }
     },
     "editions": {
@@ -67170,6 +67170,15 @@
       "realm": "tsllvm",
       "group": "tsllvm:canvas",
       "surface": "tsllvm:canvas",
+      "name": "WindowCanvas",
+      "kind": "class",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:canvas",
+      "surface": "tsllvm:canvas",
       "name": "_copySkiaImageToTexture",
       "kind": "function",
       "verdict": "built",
@@ -67198,6 +67207,15 @@
       "group": "tsllvm:canvas",
       "surface": "tsllvm:canvas",
       "name": "createOverlay",
+      "kind": "function",
+      "verdict": "built",
+      "source": "package"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:canvas",
+      "surface": "tsllvm:canvas",
+      "name": "createWindowCanvas",
       "kind": "function",
       "verdict": "built",
       "source": "package"

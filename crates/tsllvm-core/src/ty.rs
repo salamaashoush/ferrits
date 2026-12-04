@@ -1412,8 +1412,12 @@ impl FnTy {
             rest: true,
             overloads: None,
             any: true,
-            this_param: None,
+            this_param: Some(Arc::new(Ty::Any)),
         }
+    }
+
+    pub fn any_fn_with_this() -> FnTy {
+        Self::any_fn()
     }
 
     pub fn any_ctor() -> FnTy {
@@ -1432,9 +1436,10 @@ impl FnTy {
 }
 
 impl FnTy {
-    fn storage_key(&self) -> (&[Ty], &Ty, bool, bool, bool, bool, bool, Option<u32>) {
+    #[expect(clippy::type_complexity)]
+    fn storage_key(&self) -> (&[Ty], &Ty, bool, bool, bool, bool, Option<&Ty>, Option<u32>) {
         (&self.params, &self.ret, self.rest, self.construct, self.callable_constructor, self.abstract_construct,
-            self.this_param.is_some(), self.properties)
+            self.this_param.as_deref(), self.properties)
     }
 }
 
@@ -1660,6 +1665,7 @@ impl Ty {
                 | Ty::Tuple(_)
                 | Ty::Null
                 | Ty::Undef
+                | Ty::Never
         )
     }
 
@@ -1794,7 +1800,7 @@ impl Ty {
             Ty::NumSet(_) => Ty::Num,
             Ty::BoolLit(_) => Ty::Bool,
             Ty::UniqueSym(_) => Ty::Symbol,
-            Ty::Opt(t, n) => Ty::Opt(Arc::new(t.widen_lits()), *n),
+            Ty::Opt(t, n) => t.widen_lits().opt_with(*n),
             other => other.clone(),
         }
     }
@@ -2493,7 +2499,7 @@ pub fn abi_same(a: &Ty, b: &Ty, t: crate::target::Target) -> bool {
     if let (Ty::Fn(a), Ty::Fn(b)) = (a.inner(), b.inner()) {
         return fn_abi_same(a, b, t);
     }
-    let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
+    let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown | Ty::Any);
     if tagged(a) || tagged(b) {
         // Two cells number their members differently, so the same pointer
         // reads as a different member in each: that is what `SumRetag`
@@ -2548,7 +2554,11 @@ pub fn fn_abi_same(a: &FnTy, b: &FnTy, t: crate::target::Target) -> bool {
     // and an entry taking none are two ABIs however the parameters agree.
     // `Function` is called with its arguments packed, whatever it holds.
     a.any == b.any
-        && a.this_param.is_some() == b.this_param.is_some()
+        && match (&a.this_param, &b.this_param) {
+            (None, None) => true,
+            (Some(x), Some(y)) => abi_same(x, y, t),
+            _ => false,
+        }
         && a.rest == b.rest
         && rest_layout
         && widths
@@ -3363,7 +3373,7 @@ pub fn describable(elem: &Ty) -> bool {
 /// say, so the array is rebuilt of `unknown`s. A record or a class read at
 /// another type is the same kind of copy, named in `contract.md`.
 pub fn widens_by_copy(elem: &Ty) -> bool {
-    matches!(elem, Ty::Sum(_)) && !describable(elem)
+    matches!(elem.inner(), Ty::Iface(_)) || (matches!(elem, Ty::Sum(_)) && !describable(elem))
 }
 
 /// Whether a value of this type is an object, which has a `constructor`.
@@ -3437,7 +3447,7 @@ pub const MAP_NOT_A_NUMBER: u64 = 0x7FF8_0000_0000_0013;
 /// A pointer has the null address and a number has its spare NaNs. Everything
 /// else, which is `boolean`, is boxed.
 pub fn opt_boxed(inner: &Ty) -> bool {
-    !inner.is_ptr() && !inner.is_num()
+    inner.is_bool()
 }
 
 /// The bits that stand for an absent optional number.
@@ -3779,8 +3789,8 @@ mod tests {
         let signatures = [plain, method, viewed];
         let hashed: HashSet<_> = signatures.iter().cloned().collect();
         let ordered: BTreeSet<_> = signatures.into_iter().collect();
-        assert_eq!(hashed.len(), 2);
-        assert_eq!(ordered.len(), 2);
+        assert_eq!(hashed.len(), 3);
+        assert_eq!(ordered.len(), 3);
         assert!(ordered.iter().all(|signature| hashed.contains(signature)));
     }
 }

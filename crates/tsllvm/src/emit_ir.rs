@@ -874,6 +874,16 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
         self.b.position_at_end(bb);
         self.b.ret(id_fn.param(0));
 
+        // `i32 @tsi_desc_assignable(i64 %got, i64 %want) { ret i32 (got == want) }`
+        let asg_ty = self.ctx.fn_ty(i32_t, &[i64_t, i64_t], false);
+        let asg_fn = self.m.add_function("tsi_desc_assignable", asg_ty);
+        self.apply_fn_attrs(asg_fn, true, false, false);
+        let bb = self.ctx.append_block(asg_fn, "entry");
+        self.b.position_at_end(bb);
+        let eq = self.b.icmp(IntPred::Eq, asg_fn.param(0), asg_fn.param(1));
+        let res = self.b.zext(eq, i32_t);
+        self.b.ret(res);
+
         // `i32 @tsi_ops_is_error(ptr %ops) { ret i32 0 }`
         let err_ty = self.ctx.fn_ty(i32_t, &[ptr_t], false);
         let err_fn = self.m.add_function("tsi_ops_is_error", err_ty);

@@ -549,7 +549,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         let direct_cg = direct_llvm_opts(opt, lto, sanitize, debug_symbols, cflags_user, tc);
         let n_shards = if direct_cg.is_some() { shard_count_llvm(ir) } else { shard_count(ir) };
         let t_split = std::time::Instant::now();
-        let import_bodies = !matches!(opt.as_str(), "-O0" | "-O1");
+        let import_bodies = !matches!(opt.as_str(), "-O0" | "-O1") && lto != Lto::Fat;
         let chunks = shard::split_opts(ir, n_shards, import_bodies);
         if phase {
             eprintln!("shard ({} shards): {} ms", chunks.len(), t_split.elapsed().as_millis());

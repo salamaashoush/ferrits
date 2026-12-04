@@ -3191,6 +3191,21 @@ static int unknown_into_slot(const TsElemOps *ops, void *value, uint64_t *stored
       *stored = (uint64_t)(uintptr_t)bare;
       return 1;
     }
+    case TSI_ANY_DESC: {
+      if (slot == TSI_UNK_NULL) {
+        *stored = (uint64_t)(uintptr_t)value;
+        return 1;
+      }
+      if (slot != TSI_UNK_DESC) return 0;
+      int64_t id = 0;
+      void *inner = NULL;
+      memcpy(&id, bare, sizeof id);
+      memcpy(&inner, (char *)bare + 8, sizeof inner);
+      if (ops->desc < 0 || !tsi_desc_assignable(id, ops->desc)) return 0;
+      if (ops->dup && inner) ops->dup(inner);
+      *stored = (uint64_t)(uintptr_t)inner;
+      return 1;
+    }
     default: return 0;
   }
 }
@@ -3786,6 +3801,17 @@ void ts_map_extend(TsMap *into, TsMap *from) {
 // does; one of another value type, held under the wider name, has each value
 // read out as the `unknown` it is.
 TsArray *ts_record_values_unknown(TsMap *m) {
+  if (m->property_get && !ts_map_values_boxable(m)) {
+    TsArray *keys = ts_record_keys(m);
+    TsArray *out = ts_array_new(TS_PTR, 0, tsi_unknown_ops);
+    for (int64_t i = 0; i < keys->len; i++) {
+      TsString *key = ts_load_ptr(keys->data + i * TS_PTR);
+      void *val = m->property_get(m, key, 1);
+      ts_store_ptr(ts_array_push_slot(out), val);
+    }
+    ts_array_drop(keys);
+    return out;
+  }
   TsArray *held = ts_record_values(m);
   if (!m->vops || m->vops->any == TSI_ANY_UNKNOWN) return held;
   // By the table's own operations and not the listing's: a table holds every
@@ -3897,6 +3923,33 @@ void ts_map_set_str_unknown(TsMap *m, TsString *key, void *value) {
       if (slot == TSI_UNK_STR) {
         stored = (uint64_t)(uintptr_t)bare;
         fits = 1;
+      }
+      break;
+    case TSI_ANY_ARR:
+      if (slot == TSI_UNK_ARR) {
+        stored = (uint64_t)(uintptr_t)bare;
+        fits = 1;
+      }
+      break;
+    case TSI_ANY_REC:
+      if (slot == TSI_UNK_REC) {
+        stored = (uint64_t)(uintptr_t)bare;
+        fits = 1;
+      }
+      break;
+    case TSI_ANY_DESC:
+      if (slot == TSI_UNK_NULL) {
+        stored = (uint64_t)(uintptr_t)value;
+        fits = 1;
+      } else if (slot == TSI_UNK_DESC) {
+        int64_t id = 0;
+        void *inner = NULL;
+        memcpy(&id, bare, sizeof id);
+        memcpy(&inner, (char *)bare + 8, sizeof inner);
+        if (ops->desc >= 0 && tsi_desc_assignable(id, ops->desc)) {
+          stored = (uint64_t)(uintptr_t)inner;
+          fits = 1;
+        }
       }
       break;
     default: break;

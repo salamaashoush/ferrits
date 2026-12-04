@@ -733,6 +733,7 @@ enum {
   TSI_SUM_IFACE = 6
 };
 void *tsi_desc_identity(void *, int64_t);
+int32_t tsi_desc_assignable(int64_t, int64_t);
 #define TSI_SUM_TAGGED ((int64_t)1 << 32)
 #define TSI_SUM_KIND(slots, tag) ((int)(((slots) >> (4 * (tag))) & 15))
 

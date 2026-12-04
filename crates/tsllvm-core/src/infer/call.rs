@@ -5563,6 +5563,11 @@ impl<'a> Infer<'a> {
                     if let Some(e) = c.arguments[0].as_expression() {
                         self.tc_expr(e, None);
                     }
+                    if let Some(h) = hint
+                        && matches!(h.inner(), Ty::Shape(_))
+                    {
+                        return h.inner().clone();
+                    }
                     return self
                         .settled_container(c.node_id(), crate::infer::fill::Empty::Dict)
                         .unwrap_or_else(|| Ty::Dict(Arc::new(Ty::Any)));
@@ -6825,15 +6830,29 @@ impl<'a> Infer<'a> {
             let out = self.assemble_union(c.span, returns);
             return out;
         }
+        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+        let js_sum_any = is_js
+            && matches!(recv.inner(), Ty::Sum(_))
+            && self.a.tagged_members(recv.inner()).is_some_and(|ms| {
+                ms.contains(&Ty::Described)
+                    || ms.iter().any(|m| {
+                        self.a.bound_method(m, &prop).is_some()
+                            || crate::api::method(m, &prop).is_some()
+                            || matches!(m, Ty::Shape(i) | Ty::Iface(i) if self.a.is_buffer_view(*i))
+                    })
+            });
         let recv_any = self.is_any_node(m.object.node_id(), &recv)
-            || (matches!(recv.inner(), Ty::Unknown)
-                && self.graph.unit(self.file).program.source_type.is_javascript());
+            || (matches!(recv.inner(), Ty::Unknown) && is_js)
+            || js_sum_any;
         if matches!(recv.inner(), Ty::Unknown | Ty::Any)
             && let Some(t) = self.tc_described_call(c, m, &prop, recv_any)
         {
             return t;
         }
         if recv_any {
+            if js_sum_any {
+                let _ = self.compatible(&recv, &Ty::Unknown);
+            }
             for arg in &c.arguments {
                 if let Some(e) = arg.as_expression() {
                     let t = self.tc_expr(e, None);
@@ -6863,6 +6882,34 @@ impl<'a> Infer<'a> {
         else {
             if let Some(member) = crate::api::object_proto_method(&recv, &prop) {
                 return self.tc_table_method(c, member, &recv, &prop);
+            }
+            // In JS units, a base-typed variable or array element (e.g.
+            // `FilterEffect.filters[0].setSprite(v)` holding a `MaskFilter`) may
+            // invoke a method defined only on a subclass; erase to `unknown` and
+            // dispatch through `described_call`.
+            if is_js {
+                let sub: Option<(String, crate::ty::Ty)> = self
+                    .a
+                    .classes
+                    .iter()
+                    .find(|(sub, ci)| {
+                        sub.as_str() != cname.as_str()
+                            && self.a.descends(sub, &cname)
+                            && ci.methods.contains_key(&prop)
+                    })
+                    .map(|(sub, ci)| (sub.clone(), ci.methods[&prop].call_result()));
+                if let Some((sub, ret)) = sub {
+                    let _ = self.compatible(&recv, &Ty::Unknown);
+                    let _ = self.compatible(&Ty::Class(sub), &Ty::Unknown);
+                    for arg in &c.arguments {
+                        if let Some(e) = arg.as_expression() {
+                            let t = self.tc_expr(e, None);
+                            let _ = self.compatible(&t, &Ty::Unknown);
+                        }
+                    }
+                    self.a.any_calls.insert((self.scope, c.node_id()));
+                    return ret;
+                }
             }
             self.check_overload_set(c, &prop, &overload_key);
             self.err(m.span, format!("`{cname}` has no method `{prop}`"));
@@ -7391,6 +7438,16 @@ impl<'a> Infer<'a> {
         let reaction = matches!(prop, "then" | "catch");
         let mut candidates: Vec<Ty> = self.a.described.to_vec();
         if is_any {
+            // Include `Promise` types boxed earlier in the current round (e.g.
+            // returned by an inner `any.m()` call in a chained `a.m().then(...)`)
+            // which will be in `a.described` by the time `build` runs.
+            if reaction {
+                for t in self.boxed.borrow().iter() {
+                    if matches!(t, Ty::Promise(_)) && !candidates.contains(t) {
+                        candidates.push(t.clone());
+                    }
+                }
+            }
             for t in self.a.described.iter() {
                 let Ty::Class(cls) = t else { continue };
                 for k in &self.a.class_order {
@@ -7492,9 +7549,15 @@ impl<'a> Infer<'a> {
                     continue;
                 }
                 let quiet = std::mem::replace(&mut self.quiet, true);
+                let prev_arity = if is_js && is_any {
+                    self.cast_arity.replace(c.arguments.len())
+                } else {
+                    self.cast_arity
+                };
                 let before = self.quiet_errors;
                 let t = self.tc_described_arm(c, m, prop, holder);
                 let fits = self.quiet_errors == before;
+                self.cast_arity = prev_arity;
                 self.quiet = quiet;
                 if !fits {
                     refused.get_or_insert_with(|| holder.clone());
@@ -7539,6 +7602,7 @@ impl<'a> Infer<'a> {
                 }
             }
             if is_any {
+                self.box_described_method(prop);
                 return None;
             }
             let holder = refused?;
@@ -7546,7 +7610,13 @@ impl<'a> Infer<'a> {
         };
         // Typed once more under a holder that fits, so what the arguments'
         // nodes hold is a typing the builder can build.
+        let prev_arity = if is_js && is_any {
+            self.cast_arity.replace(c.arguments.len())
+        } else {
+            self.cast_arity
+        };
         self.tc_described_arm(c, m, prop, &fitting);
+        self.cast_arity = prev_arity;
         if forced_any {
             for n in &callbacks {
                 self.any_callback_nodes.remove(n);
@@ -7592,6 +7662,9 @@ impl<'a> Infer<'a> {
                 self.promise_reaction_ty(c, m, prop, &value, None)
             }
             _ => {
+                if let Some(t) = self.tc_regex_call(holder, prop, c, c.span) {
+                    return t;
+                }
                 let member = crate::api::method(holder, prop).expect("a holder has the method");
                 self.tc_table_method(c, member, holder, prop)
             }
@@ -8101,6 +8174,32 @@ impl<'a> Infer<'a> {
                 if deleted.contains(&f.name) {
                     continue;
                 }
+                let is_method_override = self.a.classes.get(&class).is_some_and(|ci| {
+                    ci.methods.contains_key(&f.name) && matches!(f.ty.inner(), Ty::Fn(_))
+                });
+                if is_method_override {
+                    if let Some(ll_name) = self
+                        .a
+                        .classes
+                        .get(&class)
+                        .and_then(|ci| ci.methods.get(&f.name))
+                        .map(|s| s.ll_name.clone())
+                    {
+                        if let Some(ci) = self.a.classes.get_mut(&class) {
+                            ci.proto.retain(|g| g.name != f.name);
+                        }
+                        let slot_ty = f.ty.clone().opt();
+                        let entry = self.a.proto_method_overrides.entry(ll_name).or_default();
+                        match entry.iter_mut().find(|(c, m, _)| c == &class && m == &f.name) {
+                            Some((_, _, t)) => *t = slot_ty,
+                            None => entry.push((class.clone(), f.name.clone(), slot_ty)),
+                        }
+                        if !names.contains(&f.name) {
+                            names.push(f.name.clone());
+                        }
+                    }
+                    continue;
+                }
                 let own = self.a.classes.get(&class).is_some_and(|ci| {
                     ci.field(&f.name).is_some()
                         || ci.methods.contains_key(&f.name)
@@ -8112,7 +8211,12 @@ impl<'a> Infer<'a> {
                 if let Some(ci) = self.a.classes.get_mut(&class) {
                     match ci.proto.iter_mut().find(|g| g.name == f.name) {
                         Some(g) => g.ty = f.ty.clone(),
-                        None => ci.proto.push(Field { optional: false, name: f.name.clone(), ty: f.ty.clone(), repr: Repr::F64 }),
+                        None => ci.proto.push(Field {
+                            optional: false,
+                            name: f.name.clone(),
+                            ty: f.ty.clone(),
+                            repr: Repr::F64,
+                        }),
                     }
                 }
                 if !names.contains(&f.name) {
@@ -8511,8 +8615,38 @@ impl<'a> Infer<'a> {
         // made at wider arguments, `HonoRequest` at `string` where `tsc` has
         // the route's literal: that signature may take nothing here, and the
         // call is then the first of the set that does take it.
+        // Likewise, when `infer` and `crates/checker` have different overload
+        // lists (e.g. `.d.ts` companion interface vs merged `declare global`),
+        // `only` can point at a wider fallback overload past an earlier exact
+        // string-literal overload that matches the literal argument directly.
         if fit.0.is_none() && only.is_some() {
             return self.overload_fit_from(args, overloads, generic, None);
+        }
+        if let Some(k) = only
+            && k > 0
+            && fit.0.as_ref().is_some_and(|(idx, inst)| *idx == k && inst.is_none())
+            && args.iter().enumerate().any(|(pos, e)| {
+                if let Expression::StringLiteral(lit) = e.without_parentheses() {
+                    let s = lit.value.as_str();
+                    let k_is_lit = overloads[k]
+                        .argument_type(pos)
+                        .is_some_and(|t| matches!(t.inner(), Ty::StrLit(w) if w == s));
+                    !k_is_lit
+                        && overloads[..k].iter().any(|earlier| {
+                            earlier.takes(args.len())
+                                && earlier
+                                    .argument_type(pos)
+                                    .is_some_and(|t| matches!(t.inner(), Ty::StrLit(w) if w == s))
+                        })
+                } else {
+                    false
+                }
+            })
+        {
+            let earlier = self.overload_fit_from(args, overloads, generic, None);
+            if earlier.0.is_some() {
+                return earlier;
+            }
         }
         fit
     }

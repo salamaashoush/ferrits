@@ -61,3 +61,7 @@ __attribute__((weak, visibility("hidden"))) void *tsi_desc_identity(void *v, int
   (void)id;
   return v;
 }
+
+__attribute__((weak, visibility("hidden"))) int32_t tsi_desc_assignable(int64_t got, int64_t want) {
+  return got == want;
+}

@@ -28,32 +28,140 @@ impl<'a> Builder<'a> {
             self.file = f;
             let lazy_lib = self.is_pure_node_lib(f);
             let body = &self.graph.unit(f).program.body;
+            let register_binding = |me: &mut Self, id: &'a BindingIdentifier<'a>, literal_init: Option<&'a Expression<'a>>| {
+                let Some(sym) = me.sym_of(id) else { return };
+                let exported = lazy_lib
+                    && me.a.exports.get(f as usize).is_some_and(|e| e.values().any(|ex| ex.var == Some(sym)));
+                if (!me.a.captured.contains(&sym) && !exported) || me.globals.contains_key(&sym) {
+                    return;
+                }
+                if let Some(init) = literal_init
+                    && me.constant_expression(init)
+                {
+                    me.literal_consts.insert(sym, init);
+                }
+                let ty = me.var_ty(sym);
+                let repr = me.var_repr(sym);
+                if ty.ll_repr(repr) == "void" {
+                    return;
+                }
+                let name = me.unique_global(id.name.as_str());
+                // A binding in a file a worker evaluates belongs to the
+                // thread running it: two workers on one file have two,
+                // and one start-up evaluates as well is a third.
+                if me.graph.per_thread.contains(&f) {
+                    me.worker_globals.insert(name.clone(), (ty.clone(), repr));
+                }
+                me.globals.insert(sym, (name, ty, repr));
+            };
+            fn walk_pattern<'b>(
+                pat: &'b BindingPattern<'b>,
+                out: &mut Vec<&'b BindingIdentifier<'b>>,
+            ) {
+                match pat {
+                    BindingPattern::BindingIdentifier(id) => out.push(id),
+                    BindingPattern::ObjectPattern(o) => {
+                        for p in &o.properties {
+                            walk_pattern(&p.value, out);
+                        }
+                        if let Some(r) = &o.rest {
+                            walk_pattern(&r.argument, out);
+                        }
+                    }
+                    BindingPattern::ArrayPattern(a) => {
+                        for el in a.elements.iter().flatten() {
+                            walk_pattern(el, out);
+                        }
+                        if let Some(r) = &a.rest {
+                            walk_pattern(&r.argument, out);
+                        }
+                    }
+                    BindingPattern::AssignmentPattern(a) => walk_pattern(&a.left, out),
+                }
+            }
+            fn walk_hoisted_vars<'b>(
+                stmts: &'b [Statement<'b>],
+                out: &mut Vec<&'b VariableDeclaration<'b>>,
+            ) {
+                for s in stmts {
+                    match s {
+                        Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Var => out.push(d),
+                        Statement::BlockStatement(b) => walk_hoisted_vars(&b.body, out),
+                        Statement::IfStatement(i) => {
+                            walk_hoisted_vars(std::slice::from_ref(&i.consequent), out);
+                            if let Some(alt) = &i.alternate {
+                                walk_hoisted_vars(std::slice::from_ref(alt), out);
+                            }
+                        }
+                        Statement::ForStatement(fs) => {
+                            if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(d)) = &fs.init
+                                && d.kind == VariableDeclarationKind::Var
+                            {
+                                out.push(d);
+                            }
+                            walk_hoisted_vars(std::slice::from_ref(&fs.body), out);
+                        }
+                        Statement::ForInStatement(fi) => {
+                            if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &fi.left
+                                && d.kind == VariableDeclarationKind::Var
+                            {
+                                out.push(d);
+                            }
+                            walk_hoisted_vars(std::slice::from_ref(&fi.body), out);
+                        }
+                        Statement::ForOfStatement(fo) => {
+                            if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &fo.left
+                                && d.kind == VariableDeclarationKind::Var
+                            {
+                                out.push(d);
+                            }
+                            walk_hoisted_vars(std::slice::from_ref(&fo.body), out);
+                        }
+                        Statement::WhileStatement(w) => walk_hoisted_vars(std::slice::from_ref(&w.body), out),
+                        Statement::DoWhileStatement(dw) => walk_hoisted_vars(std::slice::from_ref(&dw.body), out),
+                        Statement::TryStatement(t) => {
+                            walk_hoisted_vars(&t.block.body, out);
+                            if let Some(h) = &t.handler {
+                                walk_hoisted_vars(&h.body.body, out);
+                            }
+                            if let Some(fin) = &t.finalizer {
+                                walk_hoisted_vars(&fin.body, out);
+                            }
+                        }
+                        Statement::SwitchStatement(sw) => {
+                            for c in &sw.cases {
+                                walk_hoisted_vars(&c.consequent, out);
+                            }
+                        }
+                        Statement::LabeledStatement(l) => walk_hoisted_vars(std::slice::from_ref(&l.body), out),
+                        _ => {}
+                    }
+                }
+            }
             for stmt in crate::loader::top_level(body) {
                 let Some(Statement::VariableDeclaration(decl)) = stmt.as_stmt() else { continue };
                 for d in &decl.declarations {
-                    let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
-                    let Some(sym) = self.sym_of(id) else { continue };
-                    let exported = lazy_lib
-                        && self.a.exports.get(f as usize).is_some_and(|e| e.values().any(|ex| ex.var == Some(sym)));
-                    if (!self.a.captured.contains(&sym) && !exported) || self.globals.contains_key(&sym) {
-                        continue;
+                    if let BindingPattern::BindingIdentifier(id) = &d.id {
+                        let lit = (decl.kind == VariableDeclarationKind::Const).then_some(d.init.as_ref()).flatten();
+                        register_binding(self, id, lit);
+                    } else {
+                        let mut idents = Vec::new();
+                        walk_pattern(&d.id, &mut idents);
+                        for id in idents {
+                            register_binding(self, id, None);
+                        }
                     }
-                    if decl.kind == VariableDeclarationKind::Const
-                        && let Some(init) = &d.init
-                        && self.constant_expression(init)
-                    {
-                        self.literal_consts.insert(sym, init);
+                }
+            }
+            let mut hoisted = Vec::new();
+            walk_hoisted_vars(body, &mut hoisted);
+            for decl in hoisted {
+                for d in &decl.declarations {
+                    let mut idents = Vec::new();
+                    walk_pattern(&d.id, &mut idents);
+                    for id in idents {
+                        register_binding(self, id, None);
                     }
-                    let ty = self.var_ty(sym);
-                    let repr = self.var_repr(sym);
-                    let name = self.unique_global(id.name.as_str());
-                    // A binding in a file a worker evaluates belongs to the
-                    // thread running it: two workers on one file have two,
-                    // and one start-up evaluates as well is a third.
-                    if self.graph.per_thread.contains(&f) {
-                        self.worker_globals.insert(name.clone(), (ty.clone(), repr));
-                    }
-                    self.globals.insert(sym, (name, ty, repr));
                 }
             }
         }
@@ -122,6 +230,15 @@ impl<'a> Builder<'a> {
                     self.worker_globals.insert(g.clone(), (f.ty.clone(), f.repr));
                 }
                 self.static_globals.insert(g.clone(), (f.ty.ll_repr(f.repr), f.ty.clone()));
+            }
+        }
+        for overrides in self.a.proto_method_overrides.values() {
+            for (target, mname, slot_ty) in overrides {
+                let g = Analysis::proto_global(target, mname);
+                if worker_classes.contains(target) {
+                    self.worker_globals.insert(g.clone(), (slot_ty.clone(), Repr::F64));
+                }
+                self.static_globals.insert(g, (slot_ty.ll_repr(Repr::F64), slot_ty.clone()));
             }
         }
     }
@@ -195,10 +312,108 @@ impl<'a> Builder<'a> {
             let built = stage(self);
             bodies.extend(self.kept(built).unwrap_or_default());
         }
+        self.settle_ctor_unboxers();
         self.settle_recasts();
+        // `settle_recasts` can request additional witness entries whose
+        // unbound method thunks queue detached bodies, so drain them too.
+        while !self.detached_wanted.is_empty() || !self.deferred_ctor_unboxers.is_empty() {
+            if !self.detached_wanted.is_empty() {
+                let built = self.build_detached();
+                bodies.extend(self.kept(built).unwrap_or_default());
+            }
+            self.settle_ctor_unboxers();
+            self.settle_recasts();
+        }
         // Lambdas are lifted out of the expressions that made them.
         bodies.extend(std::mem::take(&mut self.extra));
+        self.stub_unbuilt_methods(&mut bodies);
         if self.refusals.is_empty() { Ok(bodies) } else { Err(std::mem::take(&mut self.refusals)) }
+    }
+
+    /// Emit unreachable stubs for statically referenced methods/functions whose
+    /// declarations live only in ambient `.d.ts` files (no AST body — e.g.
+    /// generic methods of `unbuilt_classes` referenced in dead branches like
+    /// `if (this.parentRenderLayer) this.parentRenderLayer.detach(this)`).
+    fn stub_unbuilt_methods(&self, bodies: &mut Vec<Body>) {
+        let mut defined: HashSet<String> = bodies.iter().map(|b| b.name.clone()).collect();
+        let mut sigs: HashMap<String, (Option<String>, &crate::infer::FnSig)> = HashMap::default();
+        for (cname, ci) in &self.a.classes {
+            for sig in ci.methods.values().chain(ci.getters.values()).chain(ci.setters.values()) {
+                let bare = sig.ll_name.trim_start_matches('@').to_string();
+                if !defined.contains(&bare) {
+                    sigs.entry(bare).or_insert((Some(cname.clone()), sig));
+                }
+            }
+        }
+        for sig in self.a.fns.values() {
+            let bare = sig.ll_name.trim_start_matches('@').to_string();
+            if bare.starts_with("ts.wasm.") {
+                continue;
+            }
+            if !defined.contains(&bare) {
+                sigs.entry(bare).or_insert((None, sig));
+            }
+        }
+        if sigs.is_empty() {
+            return;
+        }
+        let mut needed: Vec<String> = Vec::new();
+        let mut note = |sym: &str| {
+            let bare = sym.trim_start_matches('@');
+            if !defined.contains(bare) && sigs.contains_key(bare) {
+                defined.insert(bare.to_string());
+                needed.push(bare.to_string());
+            }
+        };
+        for body in bodies.iter() {
+            for blk in &body.blocks {
+                for st in &blk.stmts {
+                    match &st.kind {
+                        StmtKind::Assign(_, RValue::Call { func: Callee::Static(s), .. })
+                        | StmtKind::Eval(RValue::Call { func: Callee::Static(s), .. }) => note(s),
+                        StmtKind::Assign(_, RValue::Closure { func, .. })
+                        | StmtKind::Eval(RValue::Closure { func, .. }) => note(func),
+                        _ => {}
+                    }
+                }
+                if let Term::Call { func: Callee::Static(s), .. } = &blk.term {
+                    note(s);
+                }
+            }
+        }
+        for bare in needed {
+            let Some((class_opt, sig)) = sigs.get(&bare).cloned() else { continue };
+            let ret = if sig.is_async || sig.is_generator {
+                (sig.call_result(), Repr::F64)
+            } else {
+                (sig.ret.clone(), sig.ret_repr)
+            };
+            let mut body = Body::new(bare, ret);
+            body.small = true;
+            if let Some(cname) = class_opt {
+                body.self_class = Some(cname.clone());
+                let this = body.new_local(Ty::Class(cname), Repr::F64, Some("this".into()));
+                body.params.push(this);
+            }
+            for (i, ty) in sig.params.iter().enumerate() {
+                let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                let l = body.new_local(ty.clone(), repr, None);
+                body.params.push(l);
+            }
+            if sig.takes_argc() {
+                let argc = body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+                body.params.push(argc);
+                body.argc = Some(argc);
+            }
+            body.blocks.push(Block {
+                stmts: Vec::new(),
+                term: Term::Unreachable,
+                span: Span::default(),
+                catches: false,
+                unlikely: true,
+            });
+            bodies.push(body);
+        }
     }
 
     /// Every module's top level, in dependency order, as one body. A module
@@ -1618,6 +1833,7 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
+        self.dispatch_proto_method_overrides(cname, sig, this)?;
         self.bind_class_environment(cname, this)?;
         self.create_param_cells();
         self.flush_param_cells();
@@ -1650,6 +1866,113 @@ impl<'a> Builder<'a> {
         self.this_local = None;
         let _ = span;
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// If any `Object.assign(Target.prototype, { m: fn })` patches this method
+    /// (on this class or a subclass inheriting it), check the per-class patch
+    /// slot at entry (deepest subclass first) and forward to the closure when set.
+    fn dispatch_proto_method_overrides(&mut self, cname: &str, sig: &FnSig, this: LocalId) -> R<()> {
+        if self.detached {
+            return Ok(());
+        }
+        let Some(mut targets) = self.a.proto_method_overrides.get(&sig.ll_name).cloned() else {
+            return Ok(());
+        };
+        let depth = |c: &str| -> usize {
+            let mut n = 0;
+            let mut at = self.a.classes.get(c).and_then(|ci| ci.base.clone());
+            while let Some(b) = at {
+                n += 1;
+                at = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
+            }
+            n
+        };
+        targets.sort_by_key(|(c, _, _)| std::cmp::Reverse(depth(c)));
+        let param_locals: Vec<LocalId> = self.body.params[1..1 + sig.params.len()].to_vec();
+        for (target, mname, slot_ty) in targets {
+            let Ty::Fn(fn_ty) = slot_ty.inner().clone() else { continue };
+            let next_target = self.fresh();
+            if target != cname {
+                let is_sub = self.into_temp(
+                    RValue::IsInstance {
+                        value: Operand::Copy(Place::Local(this)),
+                        base: cname.to_string(),
+                        class: target.clone(),
+                    },
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let check_patch = self.fresh();
+                self.terminate(Term::If { cond: is_sub, then: check_patch, else_: next_target });
+                self.start(check_patch);
+            }
+            let g = Analysis::proto_global(&target, &mname);
+            let patch = self.into_temp(RValue::Load(Place::Global(g)), slot_ty.clone(), Repr::F64);
+            let present = self.into_temp(
+                RValue::Binary(BinOp::Ne, patch.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let run_patch = self.fresh();
+            self.terminate(Term::If { cond: present, then: run_patch, else_: next_target });
+            self.start(run_patch);
+            let (fn_rv, fn_t, fn_r) = self.convert(
+                RValue::Use(patch),
+                slot_ty.clone(),
+                Repr::F64,
+                slot_ty.inner(),
+                Repr::F64,
+            );
+            let callee = self.materialise(fn_rv, fn_t, fn_r);
+            let mut args: Vec<Operand> = Vec::new();
+            if let Some(this_ty) = &fn_ty.this_param {
+                let (trv, tt, tr) = self.convert(
+                    RValue::Use(Operand::Copy(Place::Local(this))),
+                    Ty::Class(cname.to_string()),
+                    Repr::F64,
+                    this_ty,
+                    Repr::F64,
+                );
+                args.push(self.materialise(trv, tt, tr));
+            }
+            for (idx, pty) in fn_ty.params.iter().enumerate() {
+                if let Some(&plocal) = param_locals.get(idx) {
+                    let from_ty = sig.params[idx].clone();
+                    let from_repr = sig.param_repr.get(idx).copied().unwrap_or(Repr::F64);
+                    let (arv, at, ar) = self.convert(
+                        RValue::Use(Operand::Copy(Place::Local(plocal))),
+                        from_ty,
+                        from_repr,
+                        pty,
+                        Repr::F64,
+                    );
+                    args.push(self.materialise(arv, at, ar));
+                } else {
+                    args.push(zero_of(pty, Repr::F64));
+                }
+            }
+            let count = match self.argc {
+                Some(argc) => Operand::Copy(Place::Local(argc)),
+                None => Operand::Const(Const::Int(sig.params.len() as i64)),
+            };
+            let call = self.closure_call_n(
+                Callee::Closure(callee),
+                args,
+                count,
+                fn_ty.ret.clone(),
+                Repr::F64,
+            );
+            if sig.ret == Ty::Void {
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Return(None));
+            } else {
+                let (rrv, rt, rr) = self.convert(call, fn_ty.ret.clone(), Repr::F64, &sig.ret, sig.ret_repr);
+                let out = self.materialise(rrv, rt, rr);
+                self.terminate(Term::Return(Some(out)));
+            }
+            self.start(next_target);
+        }
+        Ok(())
     }
 
     // Reserve the count before temporary locals: the emitter reads parameters

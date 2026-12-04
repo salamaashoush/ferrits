@@ -217,6 +217,15 @@ pub(super) fn bounds(body: &Body, returns: &HashMap<String, u8>, numbers: &stora
         eligible: body.locals.iter().map(|l| l.ty == Ty::BigInt && !l.boxed && !l.cell && l.borrows.is_none()).collect(),
         widths: storage::bounds(body, numbers), returns, literals,
     };
+    if !analysis.eligible.iter().any(|&e| e)
+        || body.blocks.len().saturating_mul(count) > 2_000_000
+    {
+        return Bounds {
+            locals: vec![None; count],
+            divisions: vec![None; body.blocks.len()],
+            branches: vec![None; body.blocks.len()],
+        };
+    }
     for l in uninitialised_reads(body) { analysis.eligible[l as usize] = false; }
     let mut incoming = vec![None; body.blocks.len()];
     incoming[0] = Some(vec![None; count]);

@@ -1477,8 +1477,10 @@ impl Analysis {
                     at = self.classes.get(c).and_then(|i| i.base.as_deref());
                 }
                 under
-                    && info.methods.contains_key(member)
-                    && self.methods_reading_this.contains(&format!("@ts.{name}.{}", symbolic(member)))
+                    && info.methods.get(member).is_some_and(|sig| {
+                        self.methods_reading_this.contains(&sig.ll_name)
+                            || self.methods_reading_this.contains(&format!("@ts.{name}.{}", symbolic(member)))
+                    })
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -1777,7 +1779,7 @@ impl Analysis {
         }
         match t {
             Ty::Shape(i) if self.viewed.contains(i) => Ty::Iface(*i),
-            Ty::Opt(inner, n) => Ty::Opt(Arc::new(self.viewed_ty(inner)), *n),
+            Ty::Opt(inner, n) => self.viewed_ty(inner).opt_with(*n),
             Ty::Array(e) => Ty::Array(Arc::new(self.viewed_ty(e))),
             Ty::ArrayMin(e, minimum) => Ty::ArrayMin(Arc::new(self.viewed_ty(e)), *minimum),
             Ty::OpenTuple(o) => {
@@ -1943,6 +1945,11 @@ impl Analysis {
                 rewrite(&viewed, layout);
             }
         }
+        for overrides in self.proto_method_overrides.values_mut() {
+            for (_, _, t) in overrides {
+                rewrite(&viewed, t);
+            }
+        }
         for s in self.fns.values_mut() {
             for p in &mut s.params {
                 rewrite(&viewed, p);
@@ -2076,6 +2083,20 @@ impl Analysis {
             .collect();
         for answer in self.module_methods.get_mut().unwrap().values_mut() {
             rewrite(&viewed, answer);
+        }
+        // Rewrite nested types inside `described` / `json_described` (e.g.
+        // `Ty::Fn` parameter/return types, `Ty::Array` elements) to match the
+        // post-`apply_views` types used by the builder, while keeping top-level
+        // `Ty::Shape(i)` entries intact because boxed witnesses erase to their
+        // underlying concrete layout.
+        for list in [&mut self.described, &mut self.json_described] {
+            for t in list.iter_mut() {
+                if !matches!(t, Ty::Shape(_)) {
+                    rewrite(&viewed, t);
+                }
+            }
+            let mut seen = HashSet::default();
+            list.retain(|t| seen.insert(t.clone()));
         }
         self.viewed = viewed;
     }
@@ -2985,6 +3006,9 @@ pub struct Analysis {
     /// `Object.assign(C.prototype, source)` calls, by node: the class and
     /// the names copied, for the builder to store into the slots.
     pub proto_assigns: HashMap<(u32, NodeId), (String, Vec<String>)>,
+    /// Methods patched via `Object.assign(Target.prototype, { m: fn })`, keyed
+    /// by the implementing method body's `ll_name` -> list of `(target_class, method_name, opt_fn_ty)`.
+    pub proto_method_overrides: HashMap<String, Vec<(String, String, Ty)>>,
     /// A module's `const` that `Object.create` makes objects out of, by its
     /// declarator: the class holding its properties as prototype slots,
     /// which the builder stores from the value where it is declared.
@@ -6318,6 +6342,14 @@ fn typed<'a>(
 
     inf.settle_expandos();
     // Pass A: type every expression, bind variable types, report type errors.
+    // Discard speculative `any_writes`/`any_reads`/`cast_reads` recorded during
+    // `infer_params` / `infer_members` probing before containers and parameters
+    // settled, so Pass A records only the settled dispatch paths.
+    inf.a.any_writes.clear();
+    inf.a.any_reads.clear();
+    inf.a.cast_reads.clear();
+    inf.a.any_calls.clear();
+    inf.a.described_calls.clear();
     inf.each_file(|inf, p| inf.typecheck(p));
     // After the bodies, since an alias may name a value's type, `typeof`
     // a `const` that only the pass above has typed.

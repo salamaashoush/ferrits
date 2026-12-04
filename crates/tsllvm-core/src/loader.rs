@@ -1322,6 +1322,9 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
                 continue;
             }
             let Some(rel) = crate::api::libs::global_source_in(name, l.units[id as usize].worklet) else { continue };
+            if rel == "lib/global/dom_compat.ts" && !l.units[id as usize].program.source_type.is_javascript() {
+                continue;
+            }
             let path = crate::runtime_dir().join(rel);
             if let Some(f) = l.add(&path, None) {
                 l.units[id as usize].deps.push((key.clone(), Dep::File(f)));

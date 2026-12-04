@@ -853,8 +853,8 @@ impl<'a> Infer<'a> {
             _ => return None,
         };
         Some(match want.nullish() {
-            Some(n) if !present.is_opt() => Ty::Opt(Arc::new(present), n),
-            _ => present,
+            Some(n) => present.opt_with(n),
+            None => present,
         })
     }
 
@@ -1289,7 +1289,30 @@ impl<'a> Infer<'a> {
         // `f(x: T)`: `T` is whatever `x` turned out to be. Typing it with no
         // hint is what a value in a position with no expectation gets anyway.
         if let Some(n) = param_named(want, names) {
-            if out.contains_key(&n) {
+            if let Some(existing) = out.get(&n).cloned() {
+                // In JS modules, a `.d.ts` generic like `assignWithIgnore<T>(target: T, options: T)`
+                // may be called with unrelated runtime types (e.g. a `Class` and an options `Iface`)
+                // because TypeScript erased `as any`. Keeping `T = Class` forces a doomed runtime
+                // downcast on the second argument; widen `T` when strict subtyping disagrees.
+                if self.graph.unit(self.file).program.source_type.is_javascript()
+                    && !matches!(existing, Ty::Any | Ty::Unknown)
+                {
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let got = self.tc_expr(arg, None);
+                    self.quiet = quiet;
+                    if !matches!(got, Ty::Undef | Ty::Null | Ty::Error | Ty::Never) {
+                        let mut rel = self.type_relation();
+                        rel.no_views = true;
+                        rel.js_erased = false;
+                        if !rel.compatible(&got, &existing) {
+                            if rel.compatible(&existing, &got) {
+                                out.insert(n, got);
+                            } else {
+                                out.insert(n, Ty::Any);
+                            }
+                        }
+                    }
+                }
                 return;
             }
             // A `const T extends Record<string, X>` reads its value at the
@@ -1840,6 +1863,9 @@ impl<'a> Infer<'a> {
         let mut key: Vec<Ty> =
             g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
         key.extend(over.iter().map(|(_, t)| t.clone()));
+        if self.probing && key.iter().any(|t| *t == Ty::Never || t.refused()) {
+            return None;
+        }
         let id = (g.file, g.name.clone(), key.clone());
         if let Some(k) = self.fn_instances.get(&id) {
             return Some(k.clone());

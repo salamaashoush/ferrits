@@ -35,7 +35,18 @@ impl ProjectionMember<'_> {
     fn type_and_repr(self) -> (Ty, Repr) {
         match self {
             Self::Field(field) => (field.ty.clone(), field.repr),
-            Self::Method(sig) => (Ty::Fn(Arc::new(sig.as_value())), Repr::F64),
+            Self::Method(sig) => {
+                let mut f = sig.as_value();
+                for p in &mut f.params {
+                    if *p == Ty::Error {
+                        *p = Ty::Any;
+                    }
+                }
+                if f.ret == Ty::Error {
+                    f.ret = Ty::Any;
+                }
+                (Ty::Fn(Arc::new(f)), Repr::F64)
+            }
             Self::Getter(sig) => (sig.ret.clone(), sig.ret_repr),
             Self::Setter(sig) => (sig.params.first().cloned().unwrap_or(Ty::Undef), Repr::F64),
         }
@@ -3575,6 +3586,11 @@ impl<'a> Infer<'a> {
     pub(super) fn assemble_union(&mut self, span: Span, u: UnionParts) -> Ty {
         let UnionParts { n, mut lits, mut nums, mut members } = u;
         if members.contains(&Ty::Any) { return Ty::Any; }
+        if members.contains(&Ty::Error)
+            && self.graph.unit(self.file).program.source_type.is_typescript_definition()
+        {
+            return Ty::Any;
+        }
         Self::normalize_boolean_members(&mut members);
         // A class beside a class it derives from is the base, which is what
         // `either` answers for two arms: an instance of either is laid out as
@@ -3778,14 +3794,30 @@ impl<'a> Infer<'a> {
                 // stands beside a class of its name, and taking only shapes
                 // made twenty-one of Effect's arms a `Sum` with no tag a
                 // program could read.
+                let is_dts_or_js = self.graph.unit(self.file).program.source_type.is_typescript_definition()
+                    || self.graph.unit(self.file).program.source_type.is_javascript();
+                let make_sum = |me: &mut Self, members: Vec<Ty>| -> Ty {
+                    if is_dts_or_js && crate::ty::sum_slots(&members).is_none() {
+                        for m in &members {
+                            if *m != Ty::Unknown && *m != Ty::Described {
+                                me.compatible(m, &Ty::Unknown);
+                            }
+                        }
+                        return Ty::Unknown;
+                    }
+                    Ty::Sum(me.intern_sum(members))
+                };
                 let ty = if members.iter().all(|m| matches!(m, Ty::Shape(_) | Ty::Class(_))) {
                     let with_spans: Vec<(Span, Ty)> =
                         members.iter().map(|m| (span, m.clone())).collect();
                     self.build_union(span, &with_spans)
-                        .unwrap_or_else(|| Ty::Sum(self.intern_sum(members)))
+                        .unwrap_or_else(|| make_sum(self, members))
                 } else {
-                    Ty::Sum(self.intern_sum(members))
+                    make_sum(self, members)
                 };
+                if ty == Ty::Unknown {
+                    return Ty::Unknown;
+                }
                 opt_if(ty, n)
             }
         }
@@ -3929,7 +3961,7 @@ impl<'a> Infer<'a> {
         let pushed = scope.is_some();
         self.type_params.extend(scope);
         let mut sig = self.declared_signature(None, &f.params, ret);
-        sig.this_param = self.declared_receiver(f.this_param.as_deref()).map(Arc::new);
+        sig.this_param = self.declared_fn_type_receiver(f.this_param.as_deref()).map(Arc::new);
         if pushed {
             self.type_params.pop();
         }
@@ -5797,9 +5829,25 @@ impl<'a> Infer<'a> {
         let missing: Vec<_> = if want {
             keys.iter().filter(|key| !fields.iter().any(|(name, _)| name == key)).collect()
         } else { Vec::new() };
+        let mut projected_pending: Vec<String> = Vec::new();
         let fields = fields.into_iter()
             .filter(|(name, _)| keys.iter().any(|k| k == name) == want)
-            .map(|(name, member)| member.materialize(name)).collect();
+            .map(|(name, member)| {
+                if let ProjectionMember::Method(sig) = member
+                    && sig.params.contains(&Ty::Error)
+                {
+                    projected_pending.push(sig.ll_name.clone());
+                }
+                member.materialize(name)
+            })
+            .collect();
+        for key in projected_pending {
+            if let Some(p) = self.pending.iter_mut().find(|p| p.key == key) {
+                for s in &mut p.slots {
+                    s.unresolved = true;
+                }
+            }
+        }
         for key in missing {
             self.err(span, format!("`{}` has no property `{key}`", self.a.show(&t)));
         }
@@ -7614,7 +7662,7 @@ impl<'a> Infer<'a> {
                 // the function written with one is. Without it the slot was
                 // a plain closure and the function stored there was called
                 // with no object at all.
-                sig.this_param = self.declared_receiver(f.this_param.as_deref()).map(Arc::new);
+                sig.this_param = self.declared_fn_type_receiver(f.this_param.as_deref()).map(Arc::new);
                 Ty::Fn(Arc::new(sig.spread_tuple_rest()))
             }
             // Every union goes through one place. `T | null`, a set of
@@ -8108,6 +8156,14 @@ impl<'a> Infer<'a> {
             if excludes_nullish { self.non_nullable(span, ty) } else { ty }
         }).collect();
         if parts.len() == 1 { return parts[0].clone(); }
+        // Narrowing `ArrayBuffer` via `instanceof Uint8Array` produces
+        // `ArrayBuffer & Uint8Array` in `crates/checker`; the typed-array view
+        // is the runtime value on that branch.
+        if let Some(ta) = parts.iter().find(|p| matches!(p.inner(), Ty::TypedArray(_)))
+            && parts.iter().all(|p| matches!(p.inner(), Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::TypedArray(_)))
+        {
+            return ta.clone();
+        }
         // Intersecting arrays and non-empty array tuples (`T[] & [T, ...T[]]`,
         // `unknown[] & [T, ...T[]]`, or `[T, ...T[]] & [T, T, ...T[]]`) keeps
         // the narrower element type and the maximum required length.
@@ -10036,16 +10092,26 @@ impl<'a> Infer<'a> {
                     for p in sig.params.iter_mut() { settle_pending(p); }
                 }
             }
+            let mut method_keys: HashSet<String> = HashSet::default();
+            if let Some(ci) = self.a.classes.get(&key) {
+                for m in ci.methods.values().chain(ci.setters.values()) {
+                    method_keys.insert(m.ll_name.clone());
+                }
+            }
             let prefix = format!("{key}.");
             self.pending.retain(|p| {
                 let drop = match &p.kind {
                     PendingKind::Ctor(c) => c == &key,
-                    PendingKind::Method => p.key.starts_with(&prefix),
+                    PendingKind::Method => {
+                        method_keys.contains(&p.key)
+                            || p.key.trim_start_matches("@ts.").trim_start_matches("ts.").starts_with(&prefix)
+                    }
                     PendingKind::Fn => false,
                 };
                 if drop { self.unsettled.remove(&p.key); }
                 !drop
             });
+            self.forget_members(&key);
         }
         let captures = self.class_free_vars(class);
         for sym in &captures {
@@ -11751,14 +11817,12 @@ impl<'a> Infer<'a> {
         chain.pop();
 
         let b = self.a.classes[&base].clone();
-        let c = self.a.classes.get_mut(name).unwrap();
+        let own = std::mem::take(&mut self.a.classes.get_mut(name).unwrap().fields);
         // Base fields come first so the prefix layouts agree.
-        let own = std::mem::take(&mut c.fields);
         let mut fields = b.fields.clone();
-        c.hidden.extend(b.hidden.iter().cloned());
-        c.field_origins = b.field_origins.clone();
+        let mut field_origins = b.field_origins.clone();
         for field in &b.fields {
-            c.field_origins.entry(field.name.clone()).or_insert_with(|| base.clone());
+            field_origins.entry(field.name.clone()).or_insert_with(|| base.clone());
         }
         for f in own {
             // An inferred-placeholder JS field (`Ty::Error`) discovered from
@@ -11772,13 +11836,40 @@ impl<'a> Infer<'a> {
             {
                 continue;
             }
-            c.field_origins.remove(&f.name);
             if let Some(existing) = fields.iter_mut().find(|x| x.name == f.name) {
+                // Base and derived classes share the same byte slot for an
+                // inherited field. Overwriting the slot with a type that has a
+                // different runtime layout or drop function (e.g. a raw
+                // `Ty::Class` overwriting a base `Ty::Iface` witness,
+                // `Ty::Shape`, `Ty::Sum`, or unrelated `Ty::Class`) causes
+                // base methods and destructors to misread or mis-free the slot
+                // at runtime. Keep the base's slot representation whenever the
+                // runtime layouts differ.
+                let same_slot_repr = f.ty == existing.ty
+                    || (crate::ty::abi_same(&f.ty, &existing.ty, self.a.target)
+                        && match (f.ty.inner(), existing.ty.inner()) {
+                            (Ty::Class(sub), Ty::Class(base)) => {
+                                sub == base || Infer::derives_from(&self.a, sub, base)
+                            }
+                            (a, b) if a == b => true,
+                            (Ty::StrLit(_) | Ty::StrSet(_), Ty::Str | Ty::StrSet(_)) => true,
+                            (Ty::NumSet(_), Ty::Num | Ty::NumSet(_)) => true,
+                            (Ty::BoolLit(_), Ty::Bool) => true,
+                            _ => false,
+                        });
+                if !matches!(existing.ty, Ty::Error) && !same_slot_repr {
+                    continue;
+                }
+                field_origins.remove(&f.name);
                 *existing = f;
             } else {
+                field_origins.remove(&f.name);
                 fields.push(f);
             }
         }
+        let c = self.a.classes.get_mut(name).unwrap();
+        c.hidden.extend(b.hidden.iter().cloned());
+        c.field_origins = field_origins;
         c.fields = fields;
         for (k, v) in &b.methods {
             c.methods.entry(k.clone()).or_insert_with(|| v.clone());
@@ -12358,6 +12449,7 @@ impl<'a> Infer<'a> {
         let mut map = self.own_type_params(ps);
         let is_open_marker = |t: &Ty| -> bool {
             let (si, ok_idx) = match t.inner() {
+                Ty::Dict(v) => return matches!(v.inner(), Ty::Any | Ty::Unknown),
                 Ty::Shape(si) | Ty::Iface(si) => (*si, true),
                 Ty::Indexed { object, value } => match object.inner() {
                     Ty::Shape(si) | Ty::Iface(si) => {
@@ -12377,7 +12469,7 @@ impl<'a> Infer<'a> {
                 })
         };
         for tp in &ps.params {
-            if tp.default.is_none()
+            if (tp.default.is_none() || matches!(tp.default, Some(TSType::TSAnyKeyword(_))))
                 && let Some(slot) = map.get_mut(tp.name.name.as_str())
                 && is_open_marker(slot)
             {
@@ -12692,7 +12784,95 @@ impl<'a> Infer<'a> {
     /// this file's interfaces, so an annotation naming one instantiates it
     /// whole: read before that, `W<Plain>` was built while `Plain` had no
     /// fields, and where the walk did not undo it the answer stayed.
+    pub(super) fn mark_top_globals(&mut self, body: &'a [Statement<'a>]) {
+        fn walk_pat<'b>(pat: &'b BindingPattern<'b>, out: &mut Vec<&'b BindingIdentifier<'b>>) {
+            match pat {
+                BindingPattern::BindingIdentifier(id) => out.push(id),
+                BindingPattern::ObjectPattern(o) => {
+                    for p in &o.properties { walk_pat(&p.value, out); }
+                    if let Some(r) = &o.rest { walk_pat(&r.argument, out); }
+                }
+                BindingPattern::ArrayPattern(a) => {
+                    for el in a.elements.iter().flatten() { walk_pat(el, out); }
+                    if let Some(r) = &a.rest { walk_pat(&r.argument, out); }
+                }
+                BindingPattern::AssignmentPattern(a) => walk_pat(&a.left, out),
+            }
+        }
+        fn walk_vars<'b>(stmts: &'b [Statement<'b>], out: &mut Vec<&'b VariableDeclaration<'b>>) {
+            for s in stmts {
+                match s {
+                    Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Var => out.push(d),
+                    Statement::BlockStatement(b) => walk_vars(&b.body, out),
+                    Statement::IfStatement(i) => {
+                        walk_vars(std::slice::from_ref(&i.consequent), out);
+                        if let Some(alt) = &i.alternate { walk_vars(std::slice::from_ref(alt), out); }
+                    }
+                    Statement::ForStatement(fs) => {
+                        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(d)) = &fs.init
+                            && d.kind == VariableDeclarationKind::Var
+                        {
+                            out.push(d);
+                        }
+                        walk_vars(std::slice::from_ref(&fs.body), out);
+                    }
+                    Statement::ForInStatement(fi) => {
+                        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &fi.left
+                            && d.kind == VariableDeclarationKind::Var
+                        {
+                            out.push(d);
+                        }
+                        walk_vars(std::slice::from_ref(&fi.body), out);
+                    }
+                    Statement::ForOfStatement(fo) => {
+                        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &fo.left
+                            && d.kind == VariableDeclarationKind::Var
+                        {
+                            out.push(d);
+                        }
+                        walk_vars(std::slice::from_ref(&fo.body), out);
+                    }
+                    Statement::WhileStatement(w) => walk_vars(std::slice::from_ref(&w.body), out),
+                    Statement::DoWhileStatement(dw) => walk_vars(std::slice::from_ref(&dw.body), out),
+                    Statement::TryStatement(t) => {
+                        walk_vars(&t.block.body, out);
+                        if let Some(h) = &t.handler { walk_vars(&h.body.body, out); }
+                        if let Some(fin) = &t.finalizer { walk_vars(&fin.body, out); }
+                    }
+                    Statement::SwitchStatement(sw) => {
+                        for c in &sw.cases { walk_vars(&c.consequent, out); }
+                    }
+                    Statement::LabeledStatement(l) => walk_vars(std::slice::from_ref(&l.body), out),
+                    _ => {}
+                }
+            }
+        }
+        let mut idents = Vec::new();
+        for top in crate::loader::top_level(body) {
+            if let crate::loader::Top::Stmt(Statement::VariableDeclaration(v)) = top {
+                for d in &v.declarations {
+                    walk_pat(&d.id, &mut idents);
+                }
+            }
+        }
+        let mut hoisted = Vec::new();
+        walk_vars(body, &mut hoisted);
+        for d in hoisted {
+            for decl in &d.declarations {
+                walk_pat(&decl.id, &mut idents);
+            }
+        }
+        for id in idents {
+            if let Some(s) = self.binding_sym(id) {
+                self.a.is_global.insert(s);
+            }
+        }
+    }
+
     pub(super) fn declare_consts(&mut self, body: &'a [Statement<'a>], stage: ConstStage) {
+        if stage != ConstStage::Types {
+            self.mark_top_globals(body);
+        }
         for top in crate::loader::top_level(body) {
             let crate::loader::Top::Stmt(stmt) = top else { continue };
             let Statement::VariableDeclaration(v) = stmt else { continue };
@@ -14821,7 +15001,7 @@ fn narrower(a: &Ty, b: &Ty) -> bool {
 /// name is its own layout and nothing to do with the boundary.
 pub fn addon_ty(t: &Ty, own: &HashMap<String, u32>) -> Ty {
     match t {
-        Ty::Opt(inner, n) => Ty::Opt(Arc::new(addon_ty(inner, own)), *n),
+        Ty::Opt(inner, n) => addon_ty(inner, own).opt_with(*n),
         Ty::Array(e) => Ty::Array(Arc::new(addon_ty(e, own))),
         // A promise and a record carry one the same way an array does, and the
         // first is why `oxc.parse` was refused: it answers

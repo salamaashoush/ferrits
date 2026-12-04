@@ -409,38 +409,57 @@ impl Gen<'_> {
         self.line(format!("{w} = select i1 {one}, i64 1, i64 {b2}"));
         w
     }
+}
 
+/// One step in a CPS regex sequence: either a pattern node or closing a
+/// capture group. Keeping group close in the same step slice lets a
+/// quantifier inside the group backtrack when what follows the group fails.
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Node(&'a Node),
+    CloseGroup(u32),
+}
+
+impl Gen<'_> {
     /// The rest of a sequence from `i`, jumping to `ok` when it all matches.
-    fn seq(&mut self, nodes: &[Node], i: usize, ok: &str, fail: &str) {
-        let Some(node) = nodes.get(i) else {
+    fn seq(&mut self, steps: &[Step<'_>], i: usize, ok: &str, fail: &str) {
+        let Some(&step) = steps.get(i) else {
             self.line(format!("br label %{ok}"));
             return;
         };
-        match node {
-            Node::Class(set) => {
-                let pass = self.l("cls");
-                self.class(set, &pass, fail);
-                self.at(&pass);
-                self.seq(nodes, i + 1, ok, fail);
+        match step {
+            Step::CloseGroup(g) => {
+                let e = self.t();
+                self.line(format!("{e} = load i64, ptr %p"));
+                self.line(format!("store i64 {e}, ptr %g{g}e"));
+                self.seq(steps, i + 1, ok, fail);
             }
-            Node::Start => {
-                self.assert_start(fail);
-                self.seq(nodes, i + 1, ok, fail);
-            }
-            Node::End => {
-                self.assert_end(fail);
-                self.seq(nodes, i + 1, ok, fail);
-            }
-            Node::Boundary(want) => {
-                self.boundary(*want, fail);
-                self.seq(nodes, i + 1, ok, fail);
-            }
-            Node::Repeat { of, min, max, greedy } => {
-                self.repeat(of, *min, *max, *greedy, nodes, i, ok, fail);
-            }
-            Node::Group { index, alts } => {
-                self.group(*index, alts, nodes, i, ok, fail);
-            }
+            Step::Node(node) => match node {
+                Node::Class(set) => {
+                    let pass = self.l("cls");
+                    self.class(set, &pass, fail);
+                    self.at(&pass);
+                    self.seq(steps, i + 1, ok, fail);
+                }
+                Node::Start => {
+                    self.assert_start(fail);
+                    self.seq(steps, i + 1, ok, fail);
+                }
+                Node::End => {
+                    self.assert_end(fail);
+                    self.seq(steps, i + 1, ok, fail);
+                }
+                Node::Boundary(want) => {
+                    self.boundary(*want, fail);
+                    self.seq(steps, i + 1, ok, fail);
+                }
+                Node::Repeat { of, min, max, greedy } => {
+                    self.repeat(of, *min, *max, *greedy, steps, i, ok, fail);
+                }
+                Node::Group { index, alts } => {
+                    self.group(*index, alts, steps, i, ok, fail);
+                }
+            },
         }
     }
 }
@@ -690,7 +709,7 @@ impl Gen<'_> {
         min: u32,
         max: Option<u32>,
         greedy: bool,
-        nodes: &[Node],
+        steps: &[Step<'_>],
         i: usize,
         ok: &str,
         fail: &str,
@@ -793,7 +812,7 @@ impl Gen<'_> {
             self.line(format!("br label %{step}"));
             self.at(&done);
         }
-        self.seq(nodes, i + 1, ok, &backoff);
+        self.seq(steps, i + 1, ok, &backoff);
 
         self.at(&backoff);
         let c = self.t();
@@ -824,7 +843,7 @@ impl Gen<'_> {
         &mut self,
         index: Option<u32>,
         alts: &[Vec<Node>],
-        nodes: &[Node],
+        steps: &[Step<'_>],
         i: usize,
         ok: &str,
         fail: &str,
@@ -840,6 +859,7 @@ impl Gen<'_> {
         let mut inner = Vec::new();
         group_ids(alts, &mut inner);
 
+        let tail = if i + 1 < steps.len() { &steps[i + 1..] } else { &[] };
         for (k, alt) in alts.iter().enumerate() {
             let next =
                 if k + 1 == alts.len() { fail.to_string() } else { format!("alt{id}_{k}") };
@@ -848,15 +868,13 @@ impl Gen<'_> {
                 self.line(format!("{s} = load i64, ptr {saved}"));
                 self.line(format!("store i64 {s}, ptr %g{g}s"));
             }
-            let closed = self.l("close");
-            self.seq(alt, 0, &closed, &next);
-            self.at(&closed);
+            let mut combined = Vec::with_capacity(alt.len() + usize::from(index.is_some()) + tail.len());
+            combined.extend(alt.iter().map(Step::Node));
             if let Some(g) = index {
-                let e = self.t();
-                self.line(format!("{e} = load i64, ptr %p"));
-                self.line(format!("store i64 {e}, ptr %g{g}e"));
+                combined.push(Step::CloseGroup(g));
             }
-            self.seq(nodes, i + 1, ok, &next);
+            combined.extend_from_slice(tail);
+            self.seq(&combined, 0, ok, &next);
             if k + 1 != alts.len() {
                 self.at(&next);
                 let s = self.t();

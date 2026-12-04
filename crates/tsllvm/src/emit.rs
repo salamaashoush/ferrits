@@ -718,6 +718,7 @@ impl<'a> Emitter<'a> {
 
         m.push_str(&self.desc_resolve_body());
         m.push_str(&self.desc_identity_body());
+        m.push_str(&self.desc_assignable_body());
         if self.drains_loop {
             let guard = self.guard_body();
             m.push_str(&guard);
@@ -4804,6 +4805,33 @@ impl<'a> Emitter<'a> {
         format!("\ndefine hidden ptr @tsi_desc_identity(ptr %value, i64 %id) #0 {{\nentry:\n  switch i64 %id, label %keep [ {} ]\n{bodies}keep:\n  ret ptr %value\n}}\n", cases.join(" "))
     }
 
+    fn desc_assignable_body(&self) -> String {
+        let mut cases = Vec::new();
+        let mut bodies = String::new();
+        for (want_id, ty) in self.desc_types.iter().enumerate() {
+            if !self.desc_live(ty) { continue; }
+            let Ty::Class(base) = ty else { continue };
+            let subs: Vec<String> = self.desc_types.iter().enumerate()
+                .filter(|(got_id, other)| {
+                    *got_id != want_id
+                        && self.desc_live(other)
+                        && matches!(other, Ty::Class(sub) if crate::infer::Infer::derives_from(self.a, sub, base))
+                })
+                .map(|(got_id, _)| format!("i64 {got_id}, label %yes"))
+                .collect();
+            if subs.is_empty() { continue; }
+            cases.push(format!("i64 {want_id}, label %w{want_id}"));
+            let _ = writeln!(bodies, "w{want_id}:\n  switch i64 %got, label %no [ {} ]", subs.join(" "));
+        }
+        if cases.is_empty() {
+            return "\ndefine hidden i32 @tsi_desc_assignable(i64 %got, i64 %want) #0 {\n  %same = icmp eq i64 %got, %want\n  %res = zext i1 %same to i32\n  ret i32 %res\n}\n".into();
+        }
+        format!(
+            "\ndefine hidden i32 @tsi_desc_assignable(i64 %got, i64 %want) #0 {{\nentry:\n  %same = icmp eq i64 %got, %want\n  br i1 %same, label %yes, label %check\ncheck:\n  switch i64 %want, label %no [ {} ]\n{bodies}yes:\n  ret i32 1\nno:\n  ret i32 0\n}}\n",
+            cases.join(" ")
+        )
+    }
+
     /// A `TsString` this file wrote for itself, persistent the way an interned
     /// literal is.
     ///
@@ -5034,7 +5062,7 @@ impl<'a> Emitter<'a> {
                 let lls = sh
                     .fields
                     .iter()
-                    .map(|f| ll_layout(f.ty.ll_repr(f.repr), t))
+                    .map(|f| ll_layout(f.ty.ll_held(f.repr), t))
                     .chain(std::iter::once(ll_layout("i64", t)));
                 struct_layout(lls).0.get(index as usize).copied()
             }
@@ -8132,7 +8160,7 @@ impl<'a> Emitter<'a> {
             // The tuple's fields and the length word after them, as
             // `tuple_layouts` spells the type.
             FieldOwner::Tuple(i) => match self.a.shapes.get(*i as usize) {
-                Some(sh) => of(sh.fields.iter().map(|f| f.ty.ll_repr(f.repr)).chain(["i64"]).collect()),
+                Some(sh) => of(sh.fields.iter().map(|f| f.ty.ll_held(f.repr)).chain(["i64"]).collect()),
                 None => 8,
             },
             FieldOwner::Env(i) => match self.envs.get(*i as usize) {

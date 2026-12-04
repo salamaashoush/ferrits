@@ -847,13 +847,70 @@ impl<'a> Builder<'a> {
         let join = self.fresh();
         self.terminate(Term::If { cond: found, then: hit, else_: miss });
         self.start(hit);
+        if self.a.records_widened.load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(vty.inner(), Ty::Iface(_) | Ty::Shape(_) | Ty::Class(_))
+            && !self.reads_widened(vty)
+        {
+            let is_unk = self.rt_call(
+                "ts_map_values_are",
+                vec![recv.clone(), crate::build::elem_ops_operand(&Ty::Unknown)],
+                Ty::Num,
+                Repr::Int,
+            );
+            let is_unk = self.into_temp(is_unk, Ty::Num, Repr::Int);
+            let is_unk = self.into_temp(
+                RValue::Binary(BinOp::Ne, is_unk, Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let hit_unk = self.fresh();
+            let hit_typed = self.fresh();
+            self.terminate(Term::If { cond: is_unk, then: hit_unk, else_: hit_typed });
+            self.start(hit_unk);
+            let word = self.rt_call(
+                "ts_map_slot_unknown",
+                vec![recv.clone(), Operand::Copy(Place::Local(slot))],
+                Ty::Num,
+                Repr::Int,
+            );
+            let bits = self.into_temp(word, Ty::Num, Repr::Int);
+            let unk = self.into_temp(RValue::FromBits(bits, Ty::Unknown), Ty::Unknown, Repr::F64);
+            let (conv, _, _) = self.convert(RValue::Use(unk), Ty::Unknown, Repr::F64, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), conv));
+            self.terminate(Term::Goto(join));
+            self.start(hit_typed);
+        }
         let v = if self.reads_widened(vty) {
             // The table may be one of another value type under this name:
-            // it answers the slot as an `unknown` whatever it holds.
-            let word = self.rt_call("ts_map_slot_unknown",
-                vec![recv.clone(), Operand::Copy(Place::Local(slot))], Ty::Num, Repr::Int);
-            let bits = self.into_temp(word, Ty::Num, Repr::Int);
-            self.into_temp(RValue::FromBits(bits, Ty::Unknown), vty.clone(), Repr::F64)
+            // boxable kinds convert directly via `ts_map_slot_unknown`, while
+            // classes/interfaces/shapes/sums delegate to the table's installed
+            // `property_get` reader.
+            if let Some(ref key) = record_key {
+                let wide_out = self.temp(vty.clone(), Repr::F64);
+                let boxable = self.rt_call("ts_map_values_boxable", vec![recv.clone()], Ty::Bool, Repr::Int);
+                let boxable = self.materialise(boxable, Ty::Bool, Repr::Int);
+                let fast = self.fresh();
+                let slow = self.fresh();
+                let done = self.fresh();
+                self.terminate(Term::If { cond: boxable, then: fast, else_: slow });
+                self.start(fast);
+                let word = self.rt_call("ts_map_slot_unknown",
+                    vec![recv.clone(), Operand::Copy(Place::Local(slot))], Ty::Num, Repr::Int);
+                let bits = self.into_temp(word, Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(wide_out), RValue::FromBits(bits, Ty::Unknown)));
+                self.terminate(Term::Goto(done));
+                self.start(slow);
+                let got = self.record_value(recv.clone(), key.clone());
+                self.emit(StmtKind::Assign(Place::Local(wide_out), got));
+                self.terminate(Term::Goto(done));
+                self.start(done);
+                Operand::Copy(Place::Local(wide_out))
+            } else {
+                let word = self.rt_call("ts_map_slot_unknown",
+                    vec![recv.clone(), Operand::Copy(Place::Local(slot))], Ty::Num, Repr::Int);
+                let bits = self.into_temp(word, Ty::Num, Repr::Int);
+                self.into_temp(RValue::FromBits(bits, Ty::Unknown), vty.clone(), Repr::F64)
+            }
         } else if held {
             self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64)
         } else {

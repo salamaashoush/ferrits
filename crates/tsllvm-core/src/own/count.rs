@@ -123,7 +123,9 @@ impl Program {
                         && !(is_method && k == 0)
                 })
                 .collect();
-            let lo = if elig.iter().any(|&e| e) {
+            let lo = if elig.iter().any(|&e| e)
+                && b.blocks.len().saturating_mul(b.locals.len().div_ceil(64)) <= MAX_DENSE_BODY_WORDS
+            {
                 let empty_keeps = vec![Vec::new(); b.locals.len()];
                 liveness(b, &empty_keeps).1
             } else {
@@ -729,55 +731,176 @@ enum Kind {
     Borrowed,
 }
 
-/// A fixed-size set of dense local indices.
+/// A set of local indices: dense bitset for normal bodies, sorted sparse
+/// vector for very large bodies where `blocks * locals` would otherwise blow
+/// memory.
 #[derive(Clone, PartialEq, Eq)]
-struct Bits(Vec<u64>);
+enum Bits {
+    Dense(Vec<u64>),
+    Sparse(Vec<u32>),
+}
+
+const MAX_DENSE_BODY_WORDS: usize = 131_072; // 1 MiB per Vec<Bits>
 
 impl Bits {
     fn new(n: usize) -> Bits {
-        Bits(vec![0; n.div_ceil(64)])
+        Bits::Dense(vec![0; n.div_ceil(64)])
     }
-    fn get(&self, i: u32) -> bool {
-        (self.0[(i / 64) as usize] >> (i % 64)) & 1 != 0
-    }
-    fn set(&mut self, i: u32) {
-        self.0[(i / 64) as usize] |= 1 << (i % 64);
-    }
-    fn clear(&mut self, i: u32) {
-        self.0[(i / 64) as usize] &= !(1 << (i % 64));
-    }
-    fn union(&mut self, o: &Bits) {
-        for (a, b) in self.0.iter_mut().zip(&o.0) {
-            *a |= *b;
+    fn for_body(nb: usize, n: usize) -> Bits {
+        if nb.saturating_mul(n.div_ceil(64)) > MAX_DENSE_BODY_WORDS {
+            Bits::Sparse(Vec::new())
+        } else {
+            Bits::new(n)
         }
     }
-    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.0.iter().enumerate().flat_map(|(w, &bits)| {
-            let mut rem = bits;
-            let base = (w as u32) * 64;
-            std::iter::from_fn(move || {
-                if rem == 0 {
-                    return None;
-                }
-                let tz = rem.trailing_zeros();
-                rem &= rem - 1;
-                Some(base + tz)
-            })
-        })
+    fn resize_for(&mut self, n: usize) {
+        if let Bits::Dense(v) = self {
+            v.resize(n.div_ceil(64), 0);
+        }
     }
-    fn iter_intersect<'a>(&'a self, other: &'a Bits) -> impl Iterator<Item = u32> + 'a {
-        self.0.iter().zip(&other.0).enumerate().flat_map(|(w, (&a, &b))| {
-            let mut rem = a & b;
-            let base = (w as u32) * 64;
-            std::iter::from_fn(move || {
-                if rem == 0 {
-                    return None;
+    fn get(&self, i: u32) -> bool {
+        match self {
+            Bits::Dense(v) => {
+                let w = (i / 64) as usize;
+                w < v.len() && (v[w] >> (i % 64)) & 1 != 0
+            }
+            Bits::Sparse(v) => v.binary_search(&i).is_ok(),
+        }
+    }
+    fn set(&mut self, i: u32) {
+        match self {
+            Bits::Dense(v) => {
+                let w = (i / 64) as usize;
+                if w >= v.len() {
+                    v.resize(w + 1, 0);
                 }
-                let tz = rem.trailing_zeros();
-                rem &= rem - 1;
-                Some(base + tz)
-            })
-        })
+                v[w] |= 1 << (i % 64);
+            }
+            Bits::Sparse(v) => {
+                if let Err(pos) = v.binary_search(&i) {
+                    v.insert(pos, i);
+                }
+            }
+        }
+    }
+    fn clear(&mut self, i: u32) {
+        match self {
+            Bits::Dense(v) => {
+                let w = (i / 64) as usize;
+                if w < v.len() {
+                    v[w] &= !(1 << (i % 64));
+                }
+            }
+            Bits::Sparse(v) => {
+                if let Ok(pos) = v.binary_search(&i) {
+                    v.remove(pos);
+                }
+            }
+        }
+    }
+    fn union(&mut self, o: &Bits) {
+        match (self, o) {
+            (Bits::Dense(a), Bits::Dense(b)) => {
+                if b.len() > a.len() {
+                    a.resize(b.len(), 0);
+                }
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x |= *y;
+                }
+            }
+            (Bits::Sparse(a), Bits::Sparse(b)) => {
+                if b.is_empty() {
+                    return;
+                }
+                if a.is_empty() {
+                    a.extend_from_slice(b);
+                    return;
+                }
+                let mut merged = Vec::with_capacity(a.len() + b.len());
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => { merged.push(a[i]); i += 1; }
+                        std::cmp::Ordering::Greater => { merged.push(b[j]); j += 1; }
+                        std::cmp::Ordering::Equal => { merged.push(a[i]); i += 1; j += 1; }
+                    }
+                }
+                merged.extend_from_slice(&a[i..]);
+                merged.extend_from_slice(&b[j..]);
+                *a = merged;
+            }
+            (me, other) => {
+                for x in other.iter() {
+                    me.set(x);
+                }
+            }
+        }
+    }
+    fn intersect(&mut self, o: &Bits) {
+        match (self, o) {
+            (Bits::Dense(a), Bits::Dense(b)) => {
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x &= *y;
+                }
+                if b.len() < a.len() {
+                    a[b.len()..].fill(0);
+                }
+            }
+            (me, other) => {
+                let kept: Vec<u32> = me.iter_intersect(other).collect();
+                *me = Bits::Sparse(kept);
+            }
+        }
+    }
+    fn iter(&self) -> std::vec::IntoIter<u32> {
+        match self {
+            Bits::Dense(v) => {
+                let mut out = Vec::new();
+                for (w, &bits) in v.iter().enumerate() {
+                    let mut rem = bits;
+                    let base = (w as u32) * 64;
+                    while rem != 0 {
+                        let tz = rem.trailing_zeros();
+                        rem &= rem - 1;
+                        out.push(base + tz);
+                    }
+                }
+                out.into_iter()
+            }
+            Bits::Sparse(v) => v.clone().into_iter(),
+        }
+    }
+    fn iter_intersect(&self, other: &Bits) -> std::vec::IntoIter<u32> {
+        match (self, other) {
+            (Bits::Dense(a), Bits::Dense(b)) => {
+                let mut out = Vec::new();
+                for (w, (&x, &y)) in a.iter().zip(b).enumerate() {
+                    let mut rem = x & y;
+                    let base = (w as u32) * 64;
+                    while rem != 0 {
+                        let tz = rem.trailing_zeros();
+                        rem &= rem - 1;
+                        out.push(base + tz);
+                    }
+                }
+                out.into_iter()
+            }
+            (Bits::Sparse(a), Bits::Sparse(b)) => {
+                let mut out = Vec::new();
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => { out.push(a[i]); i += 1; j += 1; }
+                    }
+                }
+                out.into_iter()
+            }
+            (Bits::Sparse(s), d @ Bits::Dense(_)) | (d @ Bits::Dense(_), Bits::Sparse(s)) => {
+                s.iter().copied().filter(|&x| d.get(x)).collect::<Vec<_>>().into_iter()
+            }
+        }
     }
 }
 
@@ -1010,8 +1133,8 @@ fn owned_param_candidate(b: &Body, indirect: &HashSet<String>) -> bool {
 fn must_consumed_at_entry(body: &Body, returns_consume: bool, program: &Program, live_out: &[Bits]) -> Bits {
     let n = body.locals.len();
     let nb = body.blocks.len();
-    if nb == 0 || n == 0 {
-        return Bits::new(n);
+    if nb == 0 || n == 0 || nb.saturating_mul(n.div_ceil(64)) > MAX_DENSE_BODY_WORDS {
+        return Bits::new(0);
     }
     let mut all = Bits::new(n);
     for l in 0..n as LocalId {
@@ -1065,17 +1188,13 @@ fn must_consumed_at_entry(body: &Body, returns_consume: bool, program: &Program,
                 Term::Goto(s) => must_in[*s as usize].clone(),
                 Term::If { then, else_, .. } => {
                     let mut bits = must_in[*then as usize].clone();
-                    for (dst, src) in bits.0.iter_mut().zip(&must_in[*else_ as usize].0) {
-                        *dst &= *src;
-                    }
+                    bits.intersect(&must_in[*else_ as usize]);
                     bits
                 }
                 Term::Switch { arms, default, .. } => {
                     let mut bits = must_in[*default as usize].clone();
                     for (_, t) in arms {
-                        for (dst, src) in bits.0.iter_mut().zip(&must_in[*t as usize].0) {
-                            *dst &= *src;
-                        }
+                        bits.intersect(&must_in[*t as usize]);
                     }
                     bits
                 }
@@ -1396,8 +1515,9 @@ fn close(keeps: &[Vec<LocalId>]) -> Vec<Vec<LocalId>> {
 fn liveness(body: &Body, keeps: &[Vec<LocalId>]) -> (Vec<Bits>, Vec<Bits>) {
     let n = body.locals.len();
     let nb = body.blocks.len();
-    let mut live_in = vec![Bits::new(n); nb];
-    let mut live_out = vec![Bits::new(n); nb];
+    let empty = Bits::for_body(nb, n);
+    let mut live_in = vec![empty.clone(); nb];
+    let mut live_out = vec![empty.clone(); nb];
     let mut order = body.rpo();
     order.reverse();
     let read = |cur: &mut Bits, l: LocalId| {
@@ -1410,7 +1530,7 @@ fn liveness(body: &Body, keeps: &[Vec<LocalId>]) -> (Vec<Bits>, Vec<Bits>) {
     while changed {
         changed = false;
         for &b in &order {
-            let mut out = Bits::new(n);
+            let mut out = empty.clone();
             for s in body.successors(b) {
                 out.union(&live_in[s as usize]);
             }
@@ -1531,35 +1651,40 @@ fn hazards_of_term<'a>(cx: &Ctx<'a>, t: &'a Term) -> Vec<Hazard<'a>> {
     }
 }
 
-/// Which locals may hold a value read from somewhere where each block starts,
-/// as against a constant or nothing yet.
-fn holding(cx: &Ctx<'_>) -> Vec<Bits> {
+/// Which locals (among `watched`) may hold a value read from somewhere where
+/// each block starts, as against a constant or nothing yet.
+fn holding(cx: &Ctx<'_>, watched: &Bits) -> Vec<Bits> {
     let body = cx.body;
     let n = body.locals.len();
     let nb = body.blocks.len();
-    let mut ins = vec![Bits::new(n); nb];
-    let mut outs = vec![Bits::new(n); nb];
+    let empty = Bits::for_body(nb, n);
+    let mut ins = vec![empty.clone(); nb];
+    let mut outs = vec![empty.clone(); nb];
     let preds = body.predecessors();
     let order = body.rpo();
     let mut changed = true;
     while changed {
         changed = false;
         for &b in &order {
-            let mut h = Bits::new(n);
+            let mut h = empty.clone();
             for &p in preds.get(&b).map(Vec::as_slice).unwrap_or_default() {
                 h.union(&outs[p as usize]);
             }
             if b == 0 {
-                for p in &body.params {
-                    h.set(*p);
+                for &p in &body.params {
+                    if watched.get(p) {
+                        h.set(p);
+                    }
                 }
             }
             ins[b as usize] = h.clone();
             let blk = &body.blocks[b as usize];
             for st in &blk.stmts {
-                hold_through(cx, &st.kind, &mut h);
+                hold_through(cx, &st.kind, &mut h, watched);
             }
-            if let Some(w) = terminator_writes(&blk.term) {
+            if let Some(w) = terminator_writes(&blk.term)
+                && watched.get(w)
+            {
                 h.set(w);
             }
             if h != outs[b as usize] {
@@ -1571,8 +1696,10 @@ fn holding(cx: &Ctx<'_>) -> Vec<Bits> {
     ins
 }
 
-fn hold_through(cx: &Ctx<'_>, k: &StmtKind, h: &mut Bits) {
-    if let StmtKind::Assign(Place::Local(l), rv) = k {
+fn hold_through(cx: &Ctx<'_>, k: &StmtKind, h: &mut Bits, watched: &Bits) {
+    if let StmtKind::Assign(Place::Local(l), rv) = k
+        && watched.get(*l)
+    {
         if matches!(cx.def_of(rv), Def::Persistent) {
             h.clear(*l);
         } else {
@@ -1589,6 +1716,17 @@ fn settle(cx: &Ctx<'_>) -> Plan {
     let defs = defs(cx);
     let (mut kind, keeps, watch) = classify(cx, &defs);
     let n = body.locals.len();
+    // On gigantic dispatch bodies (`blocks * words > MAX_DENSE_BODY_WORDS`),
+    // promote watch-checked borrowed locals directly to `Kind::Owned` so
+    // `holding` never builds a gigabyte-scale forward dataflow table; owned
+    // locals are always sound (they simply keep their own RC).
+    if body.blocks.len().saturating_mul(n.div_ceil(64)) > MAX_DENSE_BODY_WORDS {
+        for l in 0..n {
+            if kind[l] == Kind::Borrowed && !body.locals[l].borrowed && !watch[l].is_empty() {
+                kind[l] = Kind::Owned;
+            }
+        }
+    }
     let mut holds_in_cache: Option<Vec<Bits>> = None;
     loop {
         let effective: Vec<Vec<LocalId>> = (0..n)
@@ -1601,11 +1739,11 @@ fn settle(cx: &Ctx<'_>) -> Plan {
             .collect();
         let mut failed: HashSet<LocalId> = HashSet::default();
         if !checked.is_empty() {
-            let mut watched = Bits::new(n);
+            let mut watched = Bits::for_body(body.blocks.len(), n);
             for &l in &checked {
                 watched.set(l);
             }
-            let holds_in = holds_in_cache.get_or_insert_with(|| holding(cx));
+            let holds_in = holds_in_cache.get_or_insert_with(|| holding(cx, &watched));
             for (b, blk) in body.blocks.iter().enumerate() {
                 let mut live = live_out[b].clone();
                 // Whether each local holds what it read before each
@@ -1615,7 +1753,7 @@ fn settle(cx: &Ctx<'_>) -> Plan {
                 let mut h = holds_in[b].clone();
                 for st in &blk.stmts {
                     held.push(h.clone());
-                    hold_through(cx, &st.kind, &mut h);
+                    hold_through(cx, &st.kind, &mut h, &watched);
                 }
                 held.push(h);
                 let test = |held: &Bits, live_in_here: &Bits, live_out_here: &Bits, hazards: &[Hazard<'_>], writes: Option<LocalId>, failed: &mut HashSet<LocalId>| {
@@ -1854,7 +1992,7 @@ fn other_reads(k: &StmtKind, kept: &[LocalId]) -> Vec<LocalId> {
 fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, report: &mut Report) -> Option<Post> {
     let n = body.locals.len();
     let mut live = plan.live_out[b as usize].clone();
-    live.0.resize(n.div_ceil(64), 0);
+    live.resize_for(n);
     let span = body.blocks[b as usize].span;
     let owned = |l: LocalId| plan.kind.get(l as usize).copied() == Some(Kind::Owned);
     let mut tail: Vec<Stmt> = Vec::new();

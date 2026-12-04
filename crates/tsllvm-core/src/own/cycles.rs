@@ -997,13 +997,10 @@ impl<'a> Funcs<'a> {
         let sources = self.to_loose.clone();
         for s in sources {
             let r = self.find(s);
-            for f in self.fns[r as usize].clone() {
-                if !out.contains(&f) {
-                    out.push(f);
-                }
-            }
+            out.extend_from_slice(&self.fns[r as usize]);
         }
         out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -1026,13 +1023,38 @@ impl<'a> Funcs<'a> {
 
     /// The calls through a function value, to a fixed point: binding one
     /// can bring more functions to another's callee.
+    ///
+    /// A call whose callee reads `LOOSE` routes its arguments and result
+    /// through `LOOSE` once rather than forming the O(calls * loose_fns)
+    /// Cartesian product across every boxed function in the program.
     fn settle(&mut self) {
+        let mut bound_loose_calls: HashSet<u32> = HashSet::default();
+        let mut bound_loose_fns: HashSet<u32> = HashSet::default();
+        let mut any_loose_call = false;
+        let base = self.closure_calls.len() as u32;
         loop {
-            let loose_fns = self.loose_fns();
             let mut grew = false;
             for i in 0..self.closure_calls.len() {
                 let callee = self.closure_calls[i].callee;
-                for f in self.fns_of(callee, &loose_fns) {
+                if callee == NONE {
+                    continue;
+                }
+                let r = self.find(callee);
+                let is_loose = callee == LOOSE || self.reads_loose[r as usize];
+                if is_loose {
+                    any_loose_call = true;
+                    if bound_loose_calls.insert(i as u32) {
+                        grew = true;
+                        let (args, dest) = (self.closure_calls[i].args.clone(), self.closure_calls[i].dest);
+                        for arg in args {
+                            self.flow(LOOSE, arg);
+                        }
+                        self.flow(dest, LOOSE);
+                    }
+                    continue;
+                }
+                let direct = self.fns[r as usize].clone();
+                for f in direct {
                     let Some(t) = self.by_name.get(self.names[f as usize].as_str()).copied() else { continue };
                     if !self.bound.insert((i as u32, t)) {
                         continue;
@@ -1043,11 +1065,27 @@ impl<'a> Funcs<'a> {
                     self.bind(&args, dest, t, 1);
                 }
             }
-            let base = self.closure_calls.len() as u32;
             for i in 0..self.runtime_calls.len() {
                 let fns = self.runtime_calls[i].fns.clone();
                 for e in fns {
-                    for f in self.fns_of(e, &loose_fns) {
+                    if e == NONE {
+                        continue;
+                    }
+                    let r = self.find(e);
+                    let is_loose = e == LOOSE || self.reads_loose[r as usize];
+                    if is_loose {
+                        any_loose_call = true;
+                        if bound_loose_calls.insert(base + i as u32) {
+                            grew = true;
+                            let args = self.runtime_calls[i].args.clone();
+                            for arg in args {
+                                self.flow(LOOSE, arg);
+                            }
+                        }
+                        continue;
+                    }
+                    let direct = self.fns[r as usize].clone();
+                    for f in direct {
                         let Some(t) = self.by_name.get(self.names[f as usize].as_str()).copied() else { continue };
                         if !self.bound.insert((base + i as u32, t)) {
                             continue;
@@ -1056,6 +1094,27 @@ impl<'a> Funcs<'a> {
                         let args = self.runtime_calls[i].args.clone();
                         self.bind(&args, NONE, t, 1);
                     }
+                }
+            }
+            if any_loose_call {
+                let loose_fns = self.loose_fns();
+                for f in loose_fns {
+                    let Some(t) = self.by_name.get(self.names[f as usize].as_str()).copied() else { continue };
+                    if !bound_loose_fns.insert(t) {
+                        continue;
+                    }
+                    grew = true;
+                    let params: Vec<u32> = self.bodies[t as usize]
+                        .params
+                        .iter()
+                        .skip(1)
+                        .map(|p| self.local(t as usize, *p))
+                        .collect();
+                    for p in params {
+                        self.flow(p, LOOSE);
+                    }
+                    let ret = self.ret(t);
+                    self.flow(LOOSE, ret);
                 }
             }
             if !grew {

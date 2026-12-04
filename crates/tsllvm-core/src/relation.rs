@@ -86,8 +86,9 @@ impl TypeRelation<'_> {
                 // that is one with its primitives left out.
                 if let Ty::Array(held) = got
                     && !matches!(**held, Ty::Unknown | Ty::Any)
-                    && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
+                    && (2..=9).contains(&crate::rt::any_kind(held.inner(), false))
                     && (*want == Ty::Unknown
+                        || matches!(want.inner(), Ty::Array(e) if matches!(e.inner(), Ty::Unknown | Ty::Any))
                         || self.a.tagged_members(want).is_some_and(|ms| ms.contains(&Ty::Array(Arc::new(Ty::Unknown)))))
                 {
                     self.a.arrays_widened.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -166,6 +167,9 @@ impl TypeRelation<'_> {
             }
             return *want != Ty::Never;
         }
+        if *got == Ty::Never {
+            return true;
+        }
         match (got, want) {
             (Ty::Indexed { object: from, value: fv }, Ty::Indexed { object: to, value: tv }) => {
                 return self.compatible(from, to) && self.compatible(fv, tv);
@@ -215,13 +219,28 @@ impl TypeRelation<'_> {
         // in `destroy()`, `let x = map[k]; fn(x)`). `build/expr.rs` converts
         // absent values to the target's zero/null representation safely.
         if self.js_erased {
+            // In JS units, `unknown` (or a sum containing `unknown`/`described`)
+            // flowing into `{} | null` (every non-undefined value) drops
+            // `undefined` under `strictNullChecks: false`.
+            if (matches!(got.inner(), Ty::Unknown)
+                || self.a.tagged_members(got.inner()).is_some_and(|ms| {
+                    ms.contains(&Ty::Unknown) || ms.contains(&Ty::Described)
+                }))
+                && let Ty::Opt(wi, wn) = want
+                && wn.null
+                && self.a.tagged_members(wi).is_some_and(|ms| ms.contains(&Ty::Described))
+            {
+                return true;
+            }
+            if !want.is_opt() && !matches!(want, Ty::Never) {
+                if *got == Ty::Null && (want.is_num() || want.is_ptr()) {
+                    return true;
+                }
+                if *got == Ty::Undef && (want.is_ptr() || want.is_bool()) {
+                    return true;
+                }
+            }
             if !want.is_opt() {
-                if matches!(got, Ty::Null) && (want.is_num() || want.is_ptr()) {
-                    return true;
-                }
-                if matches!(got, Ty::Undef) && (want.is_ptr() || want.is_bool()) {
-                    return true;
-                }
                 if got.is_opt()
                     && !matches!(got.inner(), Ty::Null | Ty::Undef)
                     && !matches!(want, Ty::Void | Ty::Never | Ty::Error | Ty::Null | Ty::Undef)
@@ -283,9 +302,10 @@ impl TypeRelation<'_> {
         // an array of itself, and Hono's overflowed the stack.
         let cyclic = matches!(
             (got.inner(), want.inner()),
-            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_), Ty::Shape(_) | Ty::Iface(_))
+            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))
                 | (Ty::Array(_) | Ty::Dict(_), Ty::Unknown)
                 | (Ty::Array(_), Ty::Array(_))
+                | (Ty::Dict(_), Ty::Dict(_))
         ) || matches!((got.inner(), want.inner()), (Ty::Fn(a), Ty::Fn(b)) if a.properties.is_some() && b.properties.is_some());
         if !cyclic {
             return self.compatible_inner(got, want);
@@ -414,8 +434,10 @@ impl TypeRelation<'_> {
                 if matches!(**b, Ty::Unknown | Ty::Any)
                     && !matches!(**a, Ty::Unknown | Ty::Any)
                     && !self.type_level
-                    && crate::ty::describable(a)
-                    && crate::rt::any_kind(a.inner(), false) != 9 =>
+                    && ((crate::ty::describable(a) && crate::rt::any_kind(a.inner(), false) != 9)
+                        || (self.js_erased
+                            && matches!(a.inner(), Ty::Iface(_) | Ty::Shape(_) | Ty::Class(_))
+                            && self.compatible(a, &Ty::Unknown))) =>
             {
                 self.a.records_widened.store(true, std::sync::atomic::Ordering::Relaxed);
                 true
@@ -722,7 +744,14 @@ impl TypeRelation<'_> {
             // made from something, and `View | undefined` into a `View` was
             // accepted and then called through the null pointer.
             (g, Ty::Iface(i)) if !matches!(g, Ty::Undef | Ty::Null | Ty::Never) && g.nullish().is_none() => {
-                self.same_iface(g, *i) || self.satisfies(g, *i)
+                self.same_iface(g, *i)
+                    || self.satisfies(g, *i)
+                    || (self.js_erased
+                        && match g.inner() {
+                            Ty::Shape(a) | Ty::Iface(a) => self.js_iface_downcast(*a, *i),
+                            Ty::Class(c) => self.js_class_to_iface_downcast(c, *i),
+                            _ => false,
+                        })
             }
             // A layout that begins with another layout is one of them, the
             // way a subclass is its base: the fields it shares are at the
@@ -738,7 +767,11 @@ impl TypeRelation<'_> {
             // And a brand the target carries has to be met: a layout without
             // one is `tsc`'s `provides no match for the signature`, which is
             // the whole of what a brand is for.
-            (Ty::Shape(a), Ty::Shape(b)) => self.widens(*a, *b) || self.views(got, *b, false),
+            (Ty::Shape(a), Ty::Shape(b)) => {
+                self.widens(*a, *b)
+                    || self.views(got, *b, false)
+                    || (self.js_erased && self.js_iface_downcast(*a, *b))
+            }
             // A runtime record is a layout carrying its own name, so that two
             // records with one field list and different enumeration orders
             // stay two types. An array of one is still the same bytes as an
@@ -770,10 +803,15 @@ impl TypeRelation<'_> {
                 // array of one is the same bytes as an array of the other.
                 // Read as written: `inner` already answers `unknown` for both.
                 _ if matches!((&**a, &**b), (Ty::Any, Ty::Unknown) | (Ty::Unknown, Ty::Any)) => true,
-                // In JS units, arrays with compatible elements convert across
-                // element representations via `array_convert` (or zero-copy
-                // when both sides share the same slot layout).
-                _ if self.js_erased && self.compatible(a, b) => true,
+                // In JS units, arrays with compatible elements (or `unknown[]`
+                // narrowed element-wise) convert via `array_convert` (or
+                // zero-copy when both sides share the same slot layout).
+                _ if self.js_erased
+                    && (self.compatible(a, b)
+                        || (**a == Ty::Unknown && self.compatible(b, &Ty::Unknown))) =>
+                {
+                    true
+                }
                 _ => false,
             },
             // A class or a witness into a layout of data members: never a
@@ -782,7 +820,34 @@ impl TypeRelation<'_> {
             // A record is the same: its keys are what the layout's members
             // read, and only a layout whose properties are all optional can
             // be one, since a record says nothing of which keys it holds.
-            (Ty::Class(_) | Ty::Iface(_) | Ty::Module(_), Ty::Shape(b)) => self.views(got, *b, false),
+            (Ty::Module(_), Ty::Shape(b)) => self.views(got, *b, false),
+            (Ty::Class(c), Ty::Shape(b)) => {
+                self.views(got, *b, false)
+                    || (self.js_erased && self.js_class_to_iface_downcast(c, *b))
+            }
+            (Ty::Iface(a), Ty::Shape(b)) => {
+                self.views(got, *b, false) || (self.js_erased && self.js_iface_downcast(*a, *b))
+            }
+            // In JS units, an interface/shape view can be dynamically downcast
+            // to a class that implements it via witness erasure (`ts_iface_value`).
+            (Ty::Iface(a) | Ty::Shape(a), Ty::Class(_))
+                if self.js_erased
+                    && !self.no_views
+                    && !self.a.union_shapes.contains(a)
+                    && self.satisfies_view(want, *a) =>
+            {
+                self.viewed.borrow_mut().insert(*a);
+                let _ = self.compatible(got, &Ty::Unknown);
+                let _ = self.compatible(want, &Ty::Unknown);
+                true
+            }
+            // In JS units, a TypedArray flowing into a numeric tuple
+            // (e.g. `Float32Array` -> `[number, number]`) reads elements 0..len.
+            (Ty::TypedArray(_), Ty::Tuple(items))
+                if self.js_erased && items.iter().all(|t| t.is_num()) =>
+            {
+                true
+            }
             (Ty::Dict(_), Ty::Shape(b))
                 if self.a.shapes[*b as usize]
                     .fields
@@ -795,14 +860,27 @@ impl TypeRelation<'_> {
             // constructor is a function and keeps them nowhere a layout
             // reads, so it goes in as a view too, each member answered by
             // the static of that name on whichever class the value is.
-            (Ty::Fn(f), Ty::Shape(b)) if crate::infer::class_constructed(f).is_some() => self.views(got, *b, false),
+            (Ty::Fn(f), Ty::Shape(b)) if crate::infer::class_constructed(f).is_some() => {
+                self.views(got, *b, false)
+                    || (self.js_erased
+                        && !self.no_views
+                        && !self.a.union_shapes.contains(b)
+                        && self.a.shapes.get(*b as usize).is_some_and(|sh| {
+                            sh.fields.len() == 1 && sh.fields[0].name == "prototype"
+                        })
+                        && {
+                            self.viewed.borrow_mut().insert(*b);
+                            true
+                        })
+            }
             // One generic class at two sets of arguments that lay out the
             // same: `Context<E, string, {}>` where a `Context<E, string, I>`
             // is declared. Each is a class of its own, and the object of one
             // is read as the other where every field is the same word.
             (Ty::Class(a), Ty::Class(b)) => {
                 self.class_twins(a, b, &mut Seen::default())
-                    || (self.js_erased && self.a.descends(b, a))
+                    || (self.js_erased
+                        && (self.a.descends(b, a) || self.js_structural_class_compat(a, b)))
             }
             // A value the runtime lays out where a layout is wanted, a string
             // or an array into a `{ length: number }`: it has the members the
@@ -820,7 +898,9 @@ impl TypeRelation<'_> {
                 if !a.invocation_assignable_to(b) {
                     return false;
                 }
-                if let Some(want) = b.properties {
+                if let Some(want) = b.properties
+                    && !(self.js_erased && a.properties.is_none())
+                {
                     let source = a.properties.map(|got| &self.a.shapes[got as usize]);
                     // The member shape describes names, not offsets into the
                     // closure. A view may omit or reorder source properties.
@@ -950,6 +1030,121 @@ impl TypeRelation<'_> {
     /// slot calls on it: `interface P { m: () => number }` takes a class
     /// with `m()` as `tsc` does. Answering yes makes `b` a view for the
     /// whole program, which the next pass of the analysis reads.
+    /// In JS units, a super-interface (`Element`, `BatchableElement`, `GCable`,
+    /// `ConvertedFillStyle`) may flow into a stricter sub-interface
+    /// (`SVGElement`, `BatchableQuadElement`, `Renderable`, `ConvertedStrokeStyle`)
+    /// after runtime checks without TS type guards. Promoting both shapes to
+    /// witness views routes the conversion through `RValue::Recast` / `IfaceNew`.
+    fn js_iface_downcast(&self, from: u32, to: u32) -> bool {
+        if self.no_views || from == to {
+            return false;
+        }
+        let (Some(sa), Some(sb)) = (self.a.shapes.get(from as usize), self.a.shapes.get(to as usize)) else {
+            return false;
+        };
+        if sa.fields.is_empty()
+            || sb.fields.len() <= sa.fields.len()
+            || sb.null_proto
+            || !sb.brands.is_empty()
+            || sb.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
+            || self.a.union_shapes.contains(&to)
+        {
+            return false;
+        }
+        let total_req = sa.fields.iter().filter(|fa| !fa.optional).count();
+        let shared_req = sa
+            .fields
+            .iter()
+            .filter(|fa| !fa.optional && sb.field(&fa.name).is_some())
+            .count();
+        let shares_any = sa.fields.iter().any(|fa| sb.field(&fa.name).is_some());
+        let required_ok = if total_req == 0 {
+            shares_any
+        } else {
+            shared_req >= 1 && shared_req * 2 >= total_req
+        };
+        if !required_ok || !shares_any {
+            return false;
+        }
+        self.viewed.borrow_mut().insert(to);
+        if !self.a.union_shapes.contains(&from) {
+            self.viewed.borrow_mut().insert(from);
+        }
+        true
+    }
+
+    /// In JS units, two non-native sibling classes implementing the same role
+    /// (e.g. `CanvasGraphicsContext` stored into `Record<string, GpuGraphicsContext>`
+    /// where TS source wrote `as any`) share the same RC heap-object pointer layout.
+    fn js_structural_class_compat(&self, a: &str, b: &str) -> bool {
+        if Infer::native_of(self.a, a).is_some() || Infer::native_of(self.a, b).is_some() {
+            return false;
+        }
+        let (Some(ca), Some(cb)) = (self.a.classes.get(a), self.a.classes.get(b)) else {
+            return false;
+        };
+        let subset = |sub: &crate::infer::ClassInfo, sup: &crate::infer::ClassInfo| {
+            let pub_fields: Vec<&str> = sub
+                .fields
+                .iter()
+                .filter(|f| !f.name.starts_with('#') && !f.name.starts_with('_'))
+                .map(|f| f.name.as_str())
+                .collect();
+            let pub_methods: Vec<&str> = sub
+                .methods
+                .keys()
+                .filter(|m| !m.starts_with('#') && !m.starts_with('_'))
+                .map(String::as_str)
+                .collect();
+            let total = pub_fields.len() + pub_methods.len();
+            total >= 2
+                && pub_fields.iter().all(|f| sup.field(f).is_some() || sup.getters.contains_key(*f))
+                && pub_methods.iter().all(|m| sup.methods.contains_key(*m))
+        };
+        subset(ca, cb) || subset(cb, ca)
+    }
+
+    /// In JS units, a class instance (e.g. `Shader`) may flow into an interface
+    /// extending that class (e.g. `interface TextureShader extends Shader`)
+    /// after runtime checks or defaults. Promoting the target to a witness view
+    /// routes property reads through the witness table.
+    fn js_class_to_iface_downcast(&self, class: &str, to: u32) -> bool {
+        if self.no_views {
+            return false;
+        }
+        let (Some(ci), Some(sb)) = (self.a.classes.get(class), self.a.shapes.get(to as usize)) else {
+            return false;
+        };
+        if sb.fields.is_empty()
+            || sb.null_proto
+            || !sb.brands.is_empty()
+            || sb.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
+            || self.a.union_shapes.contains(&to)
+        {
+            return false;
+        }
+        let public_fields: Vec<&Field> = ci
+            .fields
+            .iter()
+            .filter(|f| {
+                !f.name.starts_with('#')
+                    && !f.name.starts_with('_')
+                    && !f.optional
+                    && self.a.class_member_visible(class, &f.name)
+            })
+            .collect();
+        let shares_field = public_fields.iter().any(|f| sb.field(&f.name).is_some());
+        let shares_method = ci.methods.keys().any(|m| sb.field(m).is_some());
+        if !shares_field && !shares_method {
+            return false;
+        }
+        if !public_fields.iter().all(|f| sb.field(&f.name).is_some()) {
+            return false;
+        }
+        self.viewed.borrow_mut().insert(to);
+        true
+    }
+
     pub(crate) fn views(&self, got: &Ty, b: u32, narrowing: bool) -> bool {
         if self.no_views {
             return false;
@@ -1130,6 +1325,11 @@ impl TypeRelation<'_> {
             (Ty::Array(g), Ty::Tuple(parts)) => {
                 parts.iter().map(|part| self.asserted(g, part)).collect::<Option<Vec<_>>>().map(Asserted::Positions)
             }
+            (Ty::TypedArray(prim), Ty::Tuple(parts))
+                if self.js_erased && !prim.is_big() && parts.iter().all(|p| p.is_num()) =>
+            {
+                Some(Asserted::Widened)
+            }
             // A tuple read as one of its length with a position narrowed,
             // `values as [string, string]` over `[string, string | string[]]`:
             // each position read as its own assertion reads it.
@@ -1152,6 +1352,18 @@ impl TypeRelation<'_> {
             (Ty::Iface(view) | Ty::Shape(view), Ty::Class(_)) if self.satisfies_view(want, *view) => {
                 // Recorded as the widening it is, which is what gives every
                 // value behind the view the word the test reads.
+                if !self.compatible(got, &Ty::Unknown) {
+                    return None;
+                }
+                self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
+            }
+            // A view read as a union of types that may stand behind it (e.g.
+            // `ShapePrimitive` narrowed to `Circle | Ellipse | RoundedRectangle`):
+            // erase to `unknown` and dispatch over every member of the union,
+            // rather than picking only the first member in `Asserted::Into`.
+            (Ty::Iface(view) | Ty::Shape(view), Ty::Sum(_))
+                if self.members_of(want).iter().any(|m| self.satisfies_view(m, *view)) =>
+            {
                 if !self.compatible(got, &Ty::Unknown) {
                     return None;
                 }
@@ -1330,10 +1542,30 @@ impl TypeRelation<'_> {
                     // A method under the name is a function there, which an
                     // optional `end?: boolean` is not: a stream is not a
                     // layout of options for having an `end`.
-                    None => !narrowing
-                        && (f.ty.is_opt() || f.ty == Ty::Unknown)
-                        && !crate::api::record::omits(&self.a.shapes, got, &f.name)
-                        && (f.ty == Ty::Unknown || self.a.bound_method(got, &f.name).is_none()),
+                    None => {
+                        if let Ty::Dict(v) = got.inner()
+                            && self.js_erased
+                            && !narrowing
+                        {
+                            self.compatible(v, &f.ty)
+                        } else if let Ty::Class(c) = got.inner()
+                            && self.js_erased
+                            && !narrowing
+                            && crate::infer::class_rest_slot(self.a, c).is_some()
+                            && self.a.bound_method(got, &f.name).is_none()
+                            && self.a.shapes[i as usize].fields.iter().any(|sf| {
+                                self.a.data_member(got, &sf.name).is_some()
+                                    || self.a.bound_method(got, &sf.name).is_some()
+                            })
+                        {
+                            true
+                        } else {
+                            !narrowing
+                                && (f.ty.is_opt() || f.ty == Ty::Unknown)
+                                && !crate::api::record::omits(&self.a.shapes, got, &f.name)
+                                && (f.ty == Ty::Unknown || self.a.bound_method(got, &f.name).is_none())
+                        }
+                    }
                 };
             };
             if let Some(held) = self.a.data_member(got, &f.name)
