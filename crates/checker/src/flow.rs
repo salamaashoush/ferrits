@@ -50,7 +50,7 @@ pub(crate) struct FlowCaches {
     /// The last assignment position and whether one is definite, per
     /// parameter and mutable local (`markedAssignmentSymbolLinks`).
     assignments: FxHashMap<SymbolId, (u32, bool)>,
-    assignments_marked: FxHashSet<Decl>,
+    assignments_marked: FxHashSet<FileId>,
     /// Whether a parameter's initializer can be `undefined`, `None` while
     /// it is being checked (`parameterInitializerContainsUndefined`).
     pub(crate) initializer_is_undefined: FxHashMap<Decl, Option<bool>>,
@@ -68,6 +68,7 @@ struct FlowState {
     ref_key: Option<Option<String>>,
     depth: u32,
     shared_start: usize,
+    shared_map: Option<FxHashMap<FlowId, FlowType>>,
     reduce_labels: Vec<(FlowId, Vec<FlowId>)>,
 }
 
@@ -167,6 +168,7 @@ impl<'a> Checker<'a> {
             ref_key: None,
             depth: 0,
             shared_start: self.flow.shared.len(),
+            shared_map: None,
             reduce_labels: Vec::new(),
         };
         self.flow.invocation_count += 1;
@@ -205,7 +207,11 @@ impl<'a> Checker<'a> {
                 (n.flags, n.antecedent)
             };
             if flags.intersects(FlowFlags::SHARED) {
-                if let Some(t) = self.flow.shared[st.shared_start..].iter().find(|(x, _)| *x == flow).map(|(_, t)| *t) {
+                let cached = match &st.shared_map {
+                    Some(m) => m.get(&flow).copied(),
+                    None => self.flow.shared[st.shared_start..].iter().find(|(x, _)| *x == flow).map(|(_, t)| *t),
+                };
+                if let Some(t) = cached {
                     st.depth -= 1;
                     return t;
                 }
@@ -276,7 +282,18 @@ impl<'a> Checker<'a> {
                 FlowType { t: self.convert_auto_to_any(st.declared), incomplete: false }
             };
             if let Some(s) = shared_flow {
-                self.flow.shared.push((s, t));
+                if let Some(m) = &mut st.shared_map {
+                    m.insert(s, t);
+                } else {
+                    self.flow.shared.push((s, t));
+                    if self.flow.shared.len() - st.shared_start >= 16 {
+                        let mut m = FxHashMap::with_capacity_and_hasher(32, Default::default());
+                        for &(k, v) in &self.flow.shared[st.shared_start..] {
+                            m.insert(k, v);
+                        }
+                        st.shared_map = Some(m);
+                    }
+                }
             }
             st.depth -= 1;
             return t;
@@ -2478,7 +2495,7 @@ impl<'a> Checker<'a> {
         t
     }
 
-    fn is_generic_type_with_union_constraint(&mut self, t: TypeId) -> bool {
+    pub(crate) fn is_generic_type_with_union_constraint(&mut self, t: TypeId) -> bool {
         if self.flags(t).intersects(TypeFlags::INTERSECTION) {
             let members = self.ty(t).types().to_vec();
             return members.into_iter().any(|m| self.is_generic_type_with_union_constraint(m));
@@ -2831,24 +2848,11 @@ impl<'a> Checker<'a> {
     }
 
     fn ensure_assignments_marked(&mut self, sym: SymbolId) {
-        if self.flow.assignments.get(&sym).is_some_and(|(p, _)| *p != 0) {
-            return;
-        }
         let Some(d) = self.symbols.get(sym).value_declaration else { return };
-        let Some(root) = self.function_or_source_file(d.file, d.node) else { return };
-        let key = Self::decl(d.file, root);
-        if self.flow.assignments_marked.contains(&key) {
+        if !self.flow.assignments_marked.insert(d.file) {
             return;
         }
-        self.flow.assignments_marked.insert(key);
-        let nodes = self.sem(d.file).nodes();
-        let marked_parent = nodes.ancestor_ids(root).any(|a| {
-            matches!(nodes.kind(a), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Program(_))
-                && self.flow.assignments_marked.contains(&Self::decl(d.file, a))
-        });
-        if !marked_parent {
-            self.mark_node_assignments(d.file, root);
-        }
+        self.mark_file_assignments(d.file);
     }
 
     fn function_or_source_file(&self, f: FileId, node: NodeId) -> Option<NodeId> {
@@ -2856,44 +2860,42 @@ impl<'a> Checker<'a> {
         std::iter::once(node).chain(nodes.ancestor_ids(node)).find(|a| matches!(nodes.kind(*a), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Program(_)))
     }
 
-    /// `markNodeAssignments`: every identifier under `root` that is
-    /// assigned records its last assignment's position on its symbol.
-    fn mark_node_assignments(&mut self, f: FileId, root: NodeId) {
-        let nodes = self.sem(f).nodes();
-        let root_span = nodes.kind(root).span();
-        let ids: Vec<NodeId> = nodes
-            .iter()
-            .filter(|n| {
-                matches!(n.kind(), AstKind::IdentifierReference(_)) && {
-                    let s = n.kind().span();
-                    s.start >= root_span.start && s.end <= root_span.end
+    /// `markNodeAssignments` across an entire file in a single O(N) pass:
+    /// every identifier in `f` that is assigned records its last assignment's
+    /// position on its symbol.
+    fn mark_file_assignments(&mut self, f: FileId) {
+        let mut updates: Vec<(SymbolId, u32, bool)> = Vec::new();
+        {
+            let nodes = self.sem(f).nodes();
+            for n in nodes.iter() {
+                if !matches!(n.kind(), AstKind::IdentifierReference(_)) {
+                    continue;
                 }
-            })
-            .map(|n| n.id())
-            .collect();
-        for id in ids {
-            let kind = self.assignment_target_kind(f, id);
-            if kind == AssignmentKind::None {
-                continue;
-            }
-            let Some(sym) = self.node_symbol(f, id) else { continue };
-            if !self.is_parameter_or_mutable_local_variable(sym) {
-                continue;
-            }
-            let entry = self.flow.assignments.get(&sym).copied().unwrap_or((0, false));
-            let mut pos = entry.0;
-            if pos == 0 || pos != u32::MAX {
+                let id = n.id();
+                let kind = self.assignment_target_kind(f, id);
+                if kind == AssignmentKind::None {
+                    continue;
+                }
+                let Some(sym) = self.node_symbol(f, id) else { continue };
+                if !self.is_parameter_or_mutable_local_variable(sym) {
+                    continue;
+                }
                 let referencing = self.function_or_source_file(f, id);
-                let declaring = self.symbols.get(sym).value_declaration.and_then(|d| if d.file == f { self.function_or_source_file(f, d.node) } else { None });
-                pos = if referencing.is_some() && referencing == declaring {
-                    let decl_start = self.symbols.get(sym).value_declaration.map_or(0, |d| self.node_start(d));
-                    self.extend_assignment_position(f, id, decl_start).max(pos)
+                let decl = self.symbols.get(sym).value_declaration;
+                let declaring = decl.and_then(|d| if d.file == f { self.function_or_source_file(f, d.node) } else { None });
+                let pos = if referencing.is_some() && referencing == declaring {
+                    let decl_start = decl.map_or(0, |d| self.node_start(d));
+                    self.extend_assignment_position(f, id, decl_start)
                 } else {
                     u32::MAX
                 };
+                updates.push((sym, pos, kind == AssignmentKind::Definite));
             }
-            let definite = entry.1 || kind == AssignmentKind::Definite;
-            self.flow.assignments.insert(sym, (pos, definite));
+        }
+        for (sym, pos, is_definite) in updates {
+            let entry = self.flow.assignments.entry(sym).or_insert((0, false));
+            entry.0 = entry.0.max(pos);
+            entry.1 |= is_definite;
         }
     }
 
@@ -3227,6 +3229,7 @@ impl<'a> Checker<'a> {
             ref_key: None,
             depth: 0,
             shared_start: self.flow.shared.len(),
+            shared_map: None,
             reduce_labels: Vec::new(),
         };
         let at = match antecedent {
@@ -3460,7 +3463,7 @@ impl<'a> Checker<'a> {
         if !r.call_signatures.is_empty() || !r.construct_signatures.is_empty() {
             return true;
         }
-        let has_bind = r.properties.iter().any(|p| self.symbols.get(*p).name == "bind");
+        let has_bind = r.property_map.contains_key("bind");
         has_bind && self.global_type("Function").is_some_and(|f| self.is_type_subtype_of(t, f))
     }
 

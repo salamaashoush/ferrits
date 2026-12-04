@@ -418,8 +418,17 @@ impl Checker<'_> {
     }
 
     pub(crate) fn instantiate_resolved(&mut self, r: &Resolved, m: MapperId) -> Resolved {
+        let mut properties = Vec::with_capacity(r.properties.len());
+        let mut property_map = rustc_hash::FxHashMap::with_capacity_and_hasher(r.properties.len(), Default::default());
+        for &p in &r.properties {
+            let inst = self.instantiate_symbol(p, m);
+            let name = self.symbols.get(inst).name.clone();
+            property_map.entry(name).or_insert(inst);
+            properties.push(inst);
+        }
         Resolved {
-            properties: r.properties.iter().map(|p| self.instantiate_symbol(*p, m)).collect(),
+            properties,
+            property_map,
             call_signatures: r.call_signatures.iter().map(|s| self.instantiate_signature(*s, m)).collect(),
             construct_signatures: r.construct_signatures.iter().map(|s| self.instantiate_signature(*s, m)).collect(),
             index_infos: r

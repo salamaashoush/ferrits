@@ -133,7 +133,7 @@ impl Checker<'_> {
         let result = self.create_anonymous_type(symbol, None);
         let kept = self.object_flags(t) & (ObjectFlags::JS_LITERAL | ObjectFlags::NON_INFERRABLE_TYPE);
         self.types[result.0 as usize].object_flags |= kept;
-        self.resolved.insert(result, Rc::new(Resolved { properties: members, call_signatures: Vec::new(), construct_signatures: Vec::new(), index_infos }));
+        self.resolved.insert(result, Rc::new(Resolved::from_properties(members, Vec::new(), Vec::new(), index_infos, &self.symbols)));
         if let Some(c) = context
             && arena[c].parent.is_some()
         {

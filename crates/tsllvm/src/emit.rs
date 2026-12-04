@@ -12,6 +12,7 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use crate::infer::Analysis;
 use crate::target::Target;
@@ -173,14 +174,14 @@ pub struct Emitter<'a> {
     intrinsics: BTreeSet<String>,
     word_division_used: bool,
     /// Captured-environment layouts, in the order the builder assigned them.
-    pub envs: Vec<Vec<EnvSlot>>,
+    pub envs: Arc<Vec<Vec<EnvSlot>>>,
     /// `cpu::Config::function_attributes`, appended to every attribute group.
     pub target_attributes: String,
     /// `mir::env_representatives` of `envs`, which every name an environment
     /// is emitted under goes through.
-    env_representative: Vec<u32>,
+    env_representative: Arc<[u32]>,
     /// Coroutine frame layouts, in the order the builder assigned them.
-    pub frames: Vec<Vec<FrameSlot>>,
+    pub frames: Arc<Vec<Vec<FrameSlot>>>,
     /// Top-level functions used as values. Each gets a thunk with the closure
     /// ABI that forwards to the real one.
     pub fn_thunks: BTreeSet<String>,
@@ -189,15 +190,21 @@ pub struct Emitter<'a> {
     pub fn_meta: Vec<(String, crate::build::FnMeta)>,
     /// The layouts a cycle can pass through, and the identifier each carries.
     /// Empty for a program whose data cannot be cyclic, which is most of them.
-    pub cyclic: crate::own::cycles::Cyclic,
+    pub cyclic: Arc<crate::own::cycles::Cyclic>,
     /// The witness tables the program needs. See `Builder::witness`.
-    pub witnesses: std::collections::BTreeMap<String, crate::mir::WitnessTable>,
+    pub witnesses: Arc<std::collections::BTreeMap<String, crate::mir::WitnessTable>>,
+    /// Witness `(view, slot)` pairs where at least one surviving table of `view`
+    /// has `None` at `slot`, requiring a null guard before indirect call.
+    nullable_bound_slots: Arc<rustc_hash::FxHashSet<(u32, u32)>>,
+    /// Witness `(view, slot)` pairs where every surviving table of `view` has
+    /// `None` at `slot`, folding directly to the default constant.
+    always_null_bound_slots: Arc<rustc_hash::FxHashSet<(u32, u32)>>,
     /// Per view, the tables a value may be read through it with, by the
     /// number in its header: a layout's, or a view's for a witness over a
     /// witness. `ts.view.<shape>` switches over them. See `Builder::ensure_views`.
-    pub views: std::collections::BTreeMap<u32, Vec<crate::mir::ViewArm>>,
+    pub views: Arc<std::collections::BTreeMap<u32, Vec<crate::mir::ViewArm>>>,
     /// `ts.recast.<from>.<to>`'s choices: `Builder::settle_recasts`.
-    pub recasts: crate::mir::Recasts,
+    pub recasts: Arc<crate::mir::Recasts>,
     /// The classes the program can build, from `mir::reachable_bodies`.
     ///
     /// A vtable is written for one of these and for nothing else, and every
@@ -206,17 +213,17 @@ pub struct Emitter<'a> {
     /// and its release runs for none. Empty until the walk has said, which is
     /// what `--emit-mir` and anything else that skips the walk leave it as;
     /// `live` reads that as "everything".
-    pub live_classes: rustc_hash::FxHashSet<String>,
+    pub live_classes: Arc<rustc_hash::FxHashSet<String>>,
     /// The bodies `mir::reachable_bodies` kept. Unused vtable slots emit
     /// `null` rather than referencing pruned bodies, and virtual call
     /// speculation considers only live implementations.
-    pub live_bodies: rustc_hash::FxHashSet<String>,
+    pub live_bodies: Arc<rustc_hash::FxHashSet<String>>,
     /// Live opaque builtin types constructed anywhere in reachable code;
     /// retain/release of unconstructed builtins is a no-op (always null).
-    pub live_builtins: Option<rustc_hash::FxHashSet<Ty>>,
+    pub live_builtins: Option<Arc<rustc_hash::FxHashSet<Ty>>>,
     /// Live descriptor types that can be boxed in reachable code; dead types omit
     /// `eops` entries and `desc_let_go` / `desc_is` switch arms.
-    pub live_descs: Option<rustc_hash::FxHashSet<Ty>>,
+    pub live_descs: Option<Arc<rustc_hash::FxHashSet<Ty>>>,
     /// Emit compact single-call releases instead of multi-block inline RC fast
     /// paths while inside cold/small bodies, drop helpers, and unwind pads.
     compact_rc: bool,
@@ -228,7 +235,7 @@ pub struct Emitter<'a> {
     /// Sorted, so the number a type carries depends on the set and not on the
     /// order the bodies happened to be walked in. `just reproducible` is what
     /// that is for.
-    desc_types: Vec<Ty>,
+    desc_types: Arc<[Ty]>,
     /// What the program asks a described box about, and under which tag: two
     /// tagged types carrying a box number it differently.
     desc_tests: BTreeSet<(crate::mir::DescAsk, u8)>,
@@ -243,9 +250,9 @@ pub struct Emitter<'a> {
     /// another: a class holding an object holding a string.
     drops: std::collections::BTreeMap<String, FieldOwner>,
     /// Structural deduplication map for non-polymorphic `ts.drop.*` helpers.
-    drop_dedup: HashMap<DropDedupKey, (String, FieldOwner)>,
+    drop_dedup: Arc<HashMap<DropDedupKey, (String, FieldOwner)>>,
     /// Structural deduplication map for `ts.fin.*` / `ts.rfin.*` helpers.
-    fin_dedup: HashMap<FinDedupKey, (String, FieldOwner)>,
+    fin_dedup: Arc<HashMap<FinDedupKey, (String, FieldOwner)>>,
     finalizes: std::collections::BTreeMap<String, FieldOwner>,
     /// The region the allocation being emitted goes into, where its
     /// destination names one.
@@ -318,7 +325,7 @@ pub struct Emitter<'a> {
     /// table's length.
     rest_names: HashMap<u32, (String, usize)>,
     /// Alias sets, one per distinct kind of location.
-    tbaa: HashMap<String, u32>,
+    tbaa: Arc<HashMap<String, u32>>,
     /// Which `bigint` literals already have a slot, so one is declared once
     /// however many times the literal is written.
     bigint_slots: std::collections::BTreeSet<u32>,
@@ -332,7 +339,7 @@ pub struct Emitter<'a> {
     /// every turn, and a million-iteration loop overflows it.
     frame_allocas: Vec<String>,
     integer_storage: Vec<Option<crate::integer::storage::Width>>,
-    integer_returns: crate::integer::storage::Returns,
+    integer_returns: Arc<crate::integer::storage::Returns>,
     /// The frozen bindings whose payload pointer this body holds in a slot of
     /// its own, written beside the one read of the binding at entry: the
     /// name of each, which is the slot's.
@@ -341,9 +348,9 @@ pub struct Emitter<'a> {
     eops: std::collections::BTreeMap<String, Ty>,
     value_ops: std::collections::BTreeMap<Ty, String>,
     /// The LLVM type held in each module global.
-    global_ll: HashMap<String, &'static str>,
+    global_ll: Arc<HashMap<String, &'static str>>,
     /// The module globals that are each thread's own.
-    thread_globals: HashSet<String>,
+    thread_globals: Arc<HashSet<String>>,
     /// The type of the place the statement being written stores a call's
     /// result straight into, where that place is no local: a module binding
     /// or a field. A call is typed by where it lands, and `place_ty` knows
@@ -380,10 +387,10 @@ pub struct Emitter<'a> {
     exc_known: Option<(String, String)>,
     /// The bodies an exception can leave, which are the ones that must not
     /// claim `nounwind`.
-    unwinding: HashSet<String>,
+    unwinding: Arc<HashSet<String>>,
     /// The class fields held in 32 bits, by class and then by index:
     /// `integer::storage::fields`.
-    narrow: HashMap<String, Vec<bool>>,
+    narrow: Arc<HashMap<String, Vec<bool>>>,
     /// Whether any function in the module needed the attribute set without
     /// `nounwind` in it.
     unwind_attr_used: bool,
@@ -391,11 +398,11 @@ pub struct Emitter<'a> {
     /// The wasm modules, already compiled: their IR, the calls that start them
     /// and the wrappers a trap can leave.
     wasm_ir: String,
-    wasm_inits: Vec<String>,
+    wasm_inits: Arc<[String]>,
     wasm_unwinding: Vec<String>,
     /// One registration per addon, called from the entry before anything the
     /// program wrote runs, in the order the loader reached them.
-    napi_inits: Vec<String>,
+    napi_inits: Arc<[String]>,
     /// The wrappers, which are bodies the MIR has never seen and every one of
     /// which can throw.
     napi_unwinding: Vec<String>,
@@ -464,20 +471,20 @@ impl<'a> Emitter<'a> {
             direct_throw_used: false,
             exc_known: None,
             personality_used: false,
-            unwinding: HashSet::default(),
-            narrow: HashMap::default(),
+            unwinding: Arc::new(HashSet::default()),
+            narrow: Arc::new(HashMap::default()),
             unwind_attr_used: false,
             browser_turn_used: false,
             wasm_ir: String::new(),
-            wasm_inits: Vec::new(),
+            wasm_inits: Arc::from([]),
             wasm_unwinding: Vec::new(),
-            napi_inits: Vec::new(),
+            napi_inits: Arc::from([]),
             napi_unwinding: Vec::new(),
             napi_keys: HashMap::default(),
             napi_settles: HashMap::default(),
             napi_callbacks: HashMap::default(),
             napi_mark: "%mark".to_string(),
-            descendants_cache: std::sync::Arc::new(HashMap::default()),
+            descendants_cache: Arc::new(HashMap::default()),
             used_rt: BTreeSet::new(),
             function_properties: true,
             drains_loop: true,
@@ -486,23 +493,25 @@ impl<'a> Emitter<'a> {
             static_closures: BTreeSet::new(),
             intrinsics: BTreeSet::new(),
             word_division_used: false,
-            envs: Vec::new(),
+            envs: Arc::new(Vec::new()),
             target_attributes: String::new(),
-            env_representative: Vec::new(),
-            frames: Vec::new(),
+            env_representative: Arc::from([]),
+            frames: Arc::new(Vec::new()),
             fn_thunks: BTreeSet::new(),
             fn_meta: Vec::new(),
-            cyclic: crate::own::cycles::Cyclic::default(),
-            witnesses: std::collections::BTreeMap::new(),
-            views: std::collections::BTreeMap::new(),
-            recasts: std::collections::BTreeMap::new(),
-            live_classes: rustc_hash::FxHashSet::default(),
-            live_bodies: rustc_hash::FxHashSet::default(),
+            cyclic: Arc::new(crate::own::cycles::Cyclic::default()),
+            witnesses: Arc::new(std::collections::BTreeMap::new()),
+            nullable_bound_slots: Arc::new(rustc_hash::FxHashSet::default()),
+            always_null_bound_slots: Arc::new(rustc_hash::FxHashSet::default()),
+            views: Arc::new(std::collections::BTreeMap::new()),
+            recasts: Arc::new(std::collections::BTreeMap::new()),
+            live_classes: Arc::new(rustc_hash::FxHashSet::default()),
+            live_bodies: Arc::new(rustc_hash::FxHashSet::default()),
             live_builtins: None,
             live_descs: None,
             compact_rc: false,
             vdrops: BTreeSet::new(),
-            desc_types: Vec::new(),
+            desc_types: Arc::from([]),
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
             used_str_index: false,
@@ -511,8 +520,8 @@ impl<'a> Emitter<'a> {
             retains: std::collections::BTreeMap::new(),
             fast_math: false,
             drops: std::collections::BTreeMap::new(),
-            drop_dedup: HashMap::default(),
-            fin_dedup: HashMap::default(),
+            drop_dedup: Arc::new(HashMap::default()),
+            fin_dedup: Arc::new(HashMap::default()),
             finalizes: std::collections::BTreeMap::new(),
             into_region: None,
             region_closed: false,
@@ -540,18 +549,18 @@ impl<'a> Emitter<'a> {
             missed_tbaa: BTreeSet::new(),
             order_maps: HashMap::default(),
             rest_names: HashMap::default(),
-            tbaa: HashMap::default(),
+            tbaa: Arc::new(HashMap::default()),
             bigint_slots: std::collections::BTreeSet::new(),
             intl_slots: std::collections::BTreeSet::new(),
             rt_eops_used: std::collections::BTreeSet::new(),
             frame_allocas: Vec::new(),
             integer_storage: Vec::new(),
-            integer_returns: crate::integer::storage::Returns::default(),
+            integer_returns: Arc::new(crate::integer::storage::Returns::default()),
             frozen_payloads: HashSet::default(),
             eops: std::collections::BTreeMap::new(),
             value_ops: std::collections::BTreeMap::new(),
-            global_ll: HashMap::default(),
-            thread_globals: HashSet::default(),
+            global_ll: Arc::new(HashMap::default()),
+            thread_globals: Arc::new(HashSet::default()),
             lands_in: None,
         }
     }
@@ -570,6 +579,8 @@ impl<'a> Emitter<'a> {
     /// Define the module's globals, each holding what `build::global_init`
     /// says a binding reads before main assigns it.
     pub fn globals_of(&mut self, defs: &[(String, &'static str, String, bool)]) {
+        let global_ll = Arc::make_mut(&mut self.global_ll);
+        let thread_globals = Arc::make_mut(&mut self.thread_globals);
         for (name, ll, init, per_thread) in defs {
             // A worker's own module bindings are the thread's rather than the
             // program's, which is the whole of shared-nothing at this level:
@@ -582,9 +593,9 @@ impl<'a> Emitter<'a> {
             // rather than a call into the dynamic loader.
             let tls = if *per_thread { "thread_local(localexec) " } else { "" };
             let _ = writeln!(self.globals, "@{name} = internal {tls}global {ll} {init}");
-            self.global_ll.insert(name.clone(), ll);
+            global_ll.insert(name.clone(), ll);
             if *per_thread {
-                self.thread_globals.insert(name.clone());
+                thread_globals.insert(name.clone());
             }
         }
     }
@@ -614,7 +625,7 @@ impl<'a> Emitter<'a> {
 
     pub fn set_wasm(&mut self, w: crate::wasm::Emitted, inits: Vec<String>) {
         self.wasm_ir = w.ir;
-        self.wasm_inits = inits;
+        self.wasm_inits = Arc::from(inits);
         self.wasm_unwinding = w.unwinding;
         for r in w.rt_used {
             self.rt_used(r);
@@ -673,25 +684,29 @@ impl<'a> Emitter<'a> {
     // ------------------------------------------------------------ module
 
     pub fn analyse_cycles(&mut self, bodies: &[Body]) {
-        self.env_representative = crate::mir::env_representatives(&self.envs);
-        self.desc_types = described_types(bodies, self.a);
+        self.env_representative = Arc::from(crate::mir::env_representatives(&self.envs));
+        self.desc_types = Arc::from(described_types(bodies, self.a));
         self.function_properties = reaches_helper(bodies, |name| name.starts_with("ts_function_property_"));
-        self.cyclic = crate::own::cycles::analyse(
-            self.a, bodies, &self.envs, &self.desc_types, &self.witnesses, self.function_properties,
-        );
+        let live_desc_vec: Vec<Ty> = self.desc_types.iter().filter(|t| self.desc_live(t)).cloned().collect();
+        self.cyclic = Arc::new(crate::own::cycles::analyse(
+            self.a, bodies, &self.envs, &live_desc_vec, &self.witnesses, self.function_properties,
+        ));
     }
 
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
         self.precompute_descendants();
+        self.precompute_bound_slots();
         self.used_str_char_code_at = reaches_helper(bodies, |name| name == "ts_str_char_code_at");
-        self.integer_returns = crate::integer::storage::returns(bodies);
+        self.integer_returns = Arc::new(crate::integer::storage::returns(bodies));
+        let mut narrow = HashMap::default();
         for (class, index) in crate::integer::storage::fields(bodies, self.a, &self.integer_returns, &self.witnesses, &self.envs) {
             let Some(info) = self.a.classes.get(&class) else { continue };
-            let bits = self.narrow.entry(class).or_insert_with(|| vec![false; info.fields.len()]);
+            let bits = narrow.entry(class).or_insert_with(|| vec![false; info.fields.len()]);
             if let Some(b) = bits.get_mut(index as usize) {
                 *b = true;
             }
         }
+        self.narrow = Arc::new(narrow);
         self.drains_loop = drains_loop(bodies);
         self.sets_exit_code = reaches_helper(bodies, |n| n == "ts_set_exit_code");
         // A clone that can reach an `unknown` reads the encoding too, and it
@@ -702,7 +717,8 @@ impl<'a> Emitter<'a> {
             matches!(n, "ts_port_receive_num" | "ts_port_receive_ptr" | "ts_port_has_message")
         });
         self.starts_worker_by_value = reaches_helper(bodies, |n| n == "ts_worker_new_at");
-        let desc_ops: Vec<_> = self.desc_types.clone().iter()
+        let desc_types = Arc::clone(&self.desc_types);
+        let desc_ops: Vec<_> = desc_types.iter()
             .map(|ty| {
                 if self.desc_live(ty) {
                     format!("ptr {}", self.elem_ops_symbol(ty))
@@ -923,14 +939,17 @@ impl<'a> Emitter<'a> {
             m.push_str(&str_char_code_at_thunk());
         }
 
-        for (sym, table) in self.witnesses.clone() {
-            m.push_str(&self.witness_table(&sym, &table));
+        let witnesses = Arc::clone(&self.witnesses);
+        for (sym, table) in witnesses.as_ref() {
+            m.push_str(&self.witness_table(sym, table));
         }
-        for (view, arms) in self.views.clone() {
-            m.push_str(&self.view_function(view, &arms));
+        let views = Arc::clone(&self.views);
+        for (&view, arms) in views.as_ref() {
+            m.push_str(&self.view_function(view, arms));
         }
-        for ((from, to), (arms, fallback)) in self.recasts.clone() {
-            m.push_str(&self.recast_function(from, to, &arms, &fallback));
+        let recasts = Arc::clone(&self.recasts);
+        for (&(from, to), (arms, fallback)) in recasts.as_ref() {
+            m.push_str(&self.recast_function(from, to, arms, fallback));
         }
 
         // After the witness tables, because writing a traversal
@@ -1066,7 +1085,7 @@ impl<'a> Emitter<'a> {
             };
             crate::infer::Infer::method_impls(a, class, m)
         };
-        self.unwinding = crate::mir::unwinding_bodies(bodies, &seeds, &virt);
+        self.unwinding = Arc::new(crate::mir::unwinding_bodies(bodies, &seeds, &virt));
         for name in self.fn_thunks.clone() {
             m.push_str(&self.fn_thunk(&name));
         }
@@ -1240,11 +1259,12 @@ impl<'a> Emitter<'a> {
         // the runtime rather than by a walk written here.
         if self.reaches_unknown(self.clone_roots.clone()) || reaches_helper(bodies, |n| n == "ts_audio_worklet_node") {
             let mut entries = Vec::new();
-            for ty in self.desc_types.clone() {
-                if crate::infer::crossable(self.a, &ty).is_ok() {
-                    let sym = self.clone_symbol(&ty);
+            let desc_types = Arc::clone(&self.desc_types);
+            for ty in desc_types.as_ref() {
+                if crate::infer::crossable(self.a, ty).is_ok() {
+                    let sym = self.clone_symbol(ty);
                     self.clone_roots.push(ty.clone());
-                    self.unknown_roots.push(ty);
+                    self.unknown_roots.push(ty.clone());
                     entries.push(format!("ptr {sym}"));
                 } else {
                     entries.push("ptr null".into());
@@ -1548,6 +1568,7 @@ impl<'a> Emitter<'a> {
                 h.join().expect("parallel body emitter thread panicked");
             }
         });
+        drop(bins);
 
         let mut ordered_texts: Vec<String> = vec![String::new(); bodies.len()];
         let mut ordered_roots: Vec<Vec<Ty>> = vec![Vec::new(); bodies.len()];
@@ -1576,9 +1597,11 @@ impl<'a> Emitter<'a> {
         m.reserve(deferred_bytes + total_bytes);
         for def in deferred.into_values() {
             m.push_str(&def);
+            drop(def);
         }
         for text in ordered_texts {
             m.push_str(&text);
+            drop(text);
         }
     }
 
@@ -1601,14 +1624,14 @@ impl<'a> Emitter<'a> {
         for raw in owners {
             let owner = self.representative(&raw);
             if let Some(key) = self.drop_dedup_key(&owner) {
-                self.drop_dedup
+                Arc::make_mut(&mut self.drop_dedup)
                     .entry(key)
                     .or_insert_with(|| (drop_symbol(&owner), owner.clone()));
             }
             if !self.layout_fields(&owner).0.is_empty()
                 && let Some(key) = self.fin_dedup_key(&owner, true)
             {
-                self.fin_dedup.entry(key).or_insert_with(|| {
+                Arc::make_mut(&mut self.fin_dedup).entry(key).or_insert_with(|| {
                     (
                         finalize_symbol(&owner).replacen("ts.fin.", "ts.rfin.", 1),
                         owner.clone(),
@@ -1616,7 +1639,7 @@ impl<'a> Emitter<'a> {
                 });
             }
             if let Some(key) = self.fin_dedup_key(&owner, false) {
-                self.fin_dedup
+                Arc::make_mut(&mut self.fin_dedup)
                     .entry(key)
                     .or_insert_with(|| (finalize_symbol(&owner), owner.clone()));
             }
@@ -1768,9 +1791,10 @@ impl<'a> Emitter<'a> {
         for i in 0..self.frames.len() as u32 {
             add_owner_all(&FieldOwner::Frame(i), &mut names);
         }
+        let tbaa = Arc::make_mut(&mut self.tbaa);
         for name in names {
-            let next = self.tbaa.len() as u32;
-            self.tbaa.entry(name).or_insert(next);
+            let next = tbaa.len() as u32;
+            tbaa.entry(name).or_insert(next);
         }
     }
 
@@ -1796,29 +1820,31 @@ impl<'a> Emitter<'a> {
             static_closures: BTreeSet::new(),
             intrinsics: BTreeSet::new(),
             word_division_used: false,
-            envs: self.envs.clone(),
+            envs: Arc::clone(&self.envs),
             target_attributes: self.target_attributes.clone(),
-            env_representative: self.env_representative.clone(),
-            frames: self.frames.clone(),
+            env_representative: Arc::clone(&self.env_representative),
+            frames: Arc::clone(&self.frames),
             fn_thunks: BTreeSet::new(),
             fn_meta: Vec::new(),
-            cyclic: self.cyclic.clone(),
-            witnesses: self.witnesses.clone(),
-            views: self.views.clone(),
-            recasts: self.recasts.clone(),
-            live_classes: self.live_classes.clone(),
-            live_bodies: self.live_bodies.clone(),
+            cyclic: Arc::clone(&self.cyclic),
+            witnesses: Arc::clone(&self.witnesses),
+            nullable_bound_slots: Arc::clone(&self.nullable_bound_slots),
+            always_null_bound_slots: Arc::clone(&self.always_null_bound_slots),
+            views: Arc::clone(&self.views),
+            recasts: Arc::clone(&self.recasts),
+            live_classes: Arc::clone(&self.live_classes),
+            live_bodies: Arc::clone(&self.live_bodies),
             live_builtins: self.live_builtins.clone(),
             live_descs: self.live_descs.clone(),
             compact_rc: self.compact_rc,
             vdrops: BTreeSet::new(),
-            desc_types: self.desc_types.clone(),
+            desc_types: Arc::clone(&self.desc_types),
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
             fast_math: self.fast_math,
             drops: std::collections::BTreeMap::new(),
-            drop_dedup: self.drop_dedup.clone(),
-            fin_dedup: self.fin_dedup.clone(),
+            drop_dedup: Arc::clone(&self.drop_dedup),
+            fin_dedup: Arc::clone(&self.fin_dedup),
             finalizes: std::collections::BTreeMap::new(),
             into_region: None,
             region_closed: false,
@@ -1843,18 +1869,18 @@ impl<'a> Emitter<'a> {
             missed_tbaa: BTreeSet::new(),
             order_maps: HashMap::default(),
             rest_names: HashMap::default(),
-            tbaa: self.tbaa.clone(),
+            tbaa: Arc::clone(&self.tbaa),
             bigint_slots: std::collections::BTreeSet::new(),
             intl_slots: std::collections::BTreeSet::new(),
             rt_eops_used: std::collections::BTreeSet::new(),
             frame_allocas: Vec::new(),
             integer_storage: Vec::new(),
-            integer_returns: self.integer_returns.clone(),
+            integer_returns: Arc::clone(&self.integer_returns),
             frozen_payloads: HashSet::default(),
             eops: std::collections::BTreeMap::new(),
             value_ops: std::collections::BTreeMap::new(),
-            global_ll: self.global_ll.clone(),
-            thread_globals: self.thread_globals.clone(),
+            global_ll: Arc::clone(&self.global_ll),
+            thread_globals: Arc::clone(&self.thread_globals),
             lands_in: None,
             invoke: None,
             has_pads: false,
@@ -1862,20 +1888,20 @@ impl<'a> Emitter<'a> {
             fast_pads: std::collections::BTreeSet::new(),
             direct_throw_used: false,
             exc_known: None,
-            unwinding: self.unwinding.clone(),
-            narrow: self.narrow.clone(),
+            unwinding: Arc::clone(&self.unwinding),
+            narrow: Arc::clone(&self.narrow),
             unwind_attr_used: false,
             browser_turn_used: false,
             wasm_ir: String::new(),
-            wasm_inits: self.wasm_inits.clone(),
+            wasm_inits: Arc::clone(&self.wasm_inits),
             wasm_unwinding: Vec::new(),
-            napi_inits: self.napi_inits.clone(),
+            napi_inits: Arc::clone(&self.napi_inits),
             napi_unwinding: Vec::new(),
             napi_keys: HashMap::default(),
             napi_settles: HashMap::default(),
             napi_callbacks: HashMap::default(),
             napi_mark: "%mark".to_string(),
-            descendants_cache: std::sync::Arc::clone(&self.descendants_cache),
+            descendants_cache: Arc::clone(&self.descendants_cache),
         }
     }
 
@@ -2048,12 +2074,12 @@ impl<'a> Emitter<'a> {
             // Every wasm module is instantiated before the program's first
             // statement, in the order the loader reached them, which is the
             // order a dependency's body runs in.
-            for init in self.wasm_inits.clone() {
+            for init in &*self.wasm_inits {
                 let _ = writeln!(entry, "  call void @{init}()");
             }
             // And every addon's registration, which is the one thing that has
             // to have happened before a wrapper can resolve its export.
-            for init in self.napi_inits.clone() {
+            for init in &*self.napi_inits {
                 let _ = writeln!(entry, "  call void @{init}()");
             }
             // Where an `Error` keeps its message, how big one is, and how to
@@ -3090,6 +3116,81 @@ impl<'a> Emitter<'a> {
         self.descendants_cache = std::sync::Arc::new(map);
     }
 
+    fn precompute_bound_slots(&mut self) {
+        if self.witnesses.is_empty() {
+            return;
+        }
+        let mut by_view: HashMap<u32, Vec<&crate::mir::WitnessTable>> = HashMap::default();
+        for table in self.witnesses.values() {
+            if let Some(view) = table.view {
+                by_view.entry(view).or_default().push(table);
+            }
+        }
+        let mut nullable: rustc_hash::FxHashSet<(u32, u32)> = Default::default();
+        let mut always_null: rustc_hash::FxHashSet<(u32, u32)> = Default::default();
+        for (view, tables) in by_view {
+            let max_slots = tables
+                .iter()
+                .map(|t| t.entries.len() + t.properties.len())
+                .max()
+                .unwrap_or(0);
+            for slot in 0..max_slots {
+                let mut any_some = false;
+                let mut any_none = false;
+                for table in &tables {
+                    let entry = if slot < table.entries.len() {
+                        table.entries[slot].as_deref()
+                    } else {
+                        table.properties.get(slot - table.entries.len()).and_then(|e| e.as_deref())
+                    };
+                    if entry.is_some() {
+                        any_some = true;
+                    } else {
+                        any_none = true;
+                    }
+                }
+                if any_none {
+                    nullable.insert((view, slot as u32));
+                }
+                if !any_some {
+                    always_null.insert((view, slot as u32));
+                }
+            }
+        }
+        self.nullable_bound_slots = Arc::new(nullable);
+        self.always_null_bound_slots = Arc::new(always_null);
+    }
+
+    fn bound_view(&self, b: &Body, witness: &Operand) -> Option<u32> {
+        let ty = match witness {
+            Operand::Copy(p) | Operand::Move(p) => match p {
+                Place::Local(l) | Place::Cell(l) => b.locals.get(*l as usize).map(|d| &d.ty),
+                Place::Field { owner, index, .. } => {
+                    let i = *index as usize;
+                    match owner {
+                        FieldOwner::Class(c) => self.a.classes.get(c)?.fields.get(i).map(|f| &f.ty),
+                        FieldOwner::Shape(s) | FieldOwner::Tuple(s) => {
+                            self.a.shapes.get(*s as usize)?.fields.get(i).map(|f| &f.ty)
+                        }
+                        FieldOwner::Env(e) => self.envs.get(*e as usize)?.get(i).map(|s| &s.ty),
+                        FieldOwner::Frame(f) => self.frames.get(*f as usize)?.get(i).map(|s| &s.ty),
+                        _ => None,
+                    }
+                }
+                Place::Index { base, .. } => match b.locals.get(*base as usize).map(|d| d.ty.inner()) {
+                    Some(Ty::Array(e) | Ty::Dict(e)) => Some(e.as_ref()),
+                    _ => None,
+                },
+                Place::Global(_) => None,
+            },
+            _ => None,
+        }?;
+        match ty.inner() {
+            Ty::Iface(v) => Some(*v),
+            _ => None,
+        }
+    }
+
     fn descendants(&self, class: &str) -> Vec<String> {
         if !self.descendants_cache.is_empty() {
             return self.descendants_cache.get(class).cloned().unwrap_or_default();
@@ -3128,8 +3229,9 @@ impl<'a> Emitter<'a> {
                 }
             };
         }
-        let next = self.tbaa.len() as u32;
-        let n = *self.tbaa.entry(name.to_string()).or_insert(next);
+        let tbaa = Arc::make_mut(&mut self.tbaa);
+        let next = tbaa.len() as u32;
+        let n = *tbaa.entry(name.to_string()).or_insert(next);
         format!(", !tbaa !{}", tbaa_tag(n))
     }
 
@@ -3466,7 +3568,9 @@ impl<'a> Emitter<'a> {
             }
             let _ = writeln!(out, "  ret void\n}}\n");
             self.rt_used("ts_napi_register");
-            self.napi_inits.push(format!("ts.napi.init.{id}"));
+            let mut next_inits: Vec<String> = self.napi_inits.to_vec();
+            next_inits.push(format!("ts.napi.init.{id}"));
+            self.napi_inits = Arc::from(next_inits);
         }
         for (key, addon, name) in exports {
             let Some(sig) = self.a.fns.get(&key).cloned() else { continue };
@@ -4791,7 +4895,8 @@ impl<'a> Emitter<'a> {
     fn desc_identity_body(&mut self) -> String {
         let mut cases = Vec::new();
         let mut bodies = String::new();
-        for (id, ty) in self.desc_types.clone().iter().enumerate() {
+        let desc_types = Arc::clone(&self.desc_types);
+        for (id, ty) in desc_types.iter().enumerate() {
             if !self.desc_live(ty) { continue; }
             let helper = match ty {
                 Ty::Fn(_) => "ts_closure_identity",
@@ -4868,9 +4973,8 @@ impl<'a> Emitter<'a> {
     /// program can box is known here, so the arms are constants and a program
     /// that boxes one type folds to that one.
     fn desc_word_body(&mut self) -> String {
-        let words: Vec<String> = self
-            .desc_types
-            .clone()
+        let desc_types = Arc::clone(&self.desc_types);
+        let words: Vec<String> = desc_types
             .iter()
             .map(|t| self.static_string(crate::ty::type_of_name(t)))
             .collect();
@@ -4941,32 +5045,92 @@ impl<'a> Emitter<'a> {
     fn desc_drop_body(&mut self) -> String {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let desc_count = self.desc_types.len();
         self.rt_used("ts_obj_release");
+        self.rt_used("tsi_cycle_free");
+        self.rt_used("ts_free");
+        let null = self.t();
+        self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
+        self.line_fmt(format_args!("br i1 {null}, label %done, label %nonnull"));
+        self.body.push_str("nonnull:\n");
         let dead = self.t();
         self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr %p)"));
         let last = self.t();
         self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
-        self.rt_used("tsi_traceable");
-        self.rt_used("tsi_cycle_candidate");
-        self.rt_used("tsi_cycle_free");
         self.line("%header = getelementptr inbounds i8, ptr %p, i64 -8");
-        self.line_fmt(format_args!("br i1 {last}, label %free, label %alive"));
-        self.body.push_str("alive:\n");
-        self.line("%traced = call i32 @tsi_traceable(ptr %header)");
-        self.line("%candidate = icmp ne i32 %traced, 0");
-        self.line("br i1 %candidate, label %buffer, label %done");
-        self.body.push_str("buffer:\n");
-        self.line("call void @tsi_cycle_candidate(ptr %header)");
-        self.line("br label %done");
+        if desc_count > 0 {
+            self.rt_used("tsi_cycle_candidate");
+            self.line_fmt(format_args!("br i1 {last}, label %free, label %alive"));
+            self.body.push_str("alive:\n");
+            // Only offer to the collector when still positively counted and not
+            // already waiting in its buffer (sign bit of `kind`). Checking the
+            // box's `TsElemOps.child` inline avoids `tsi_traceable` on every
+            // non-last drop.
+            let kp = self.t();
+            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %header, i64 4"));
+            let kind = self.t();
+            self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
+            let buffered = self.t();
+            self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
+            let rc = self.t();
+            self.line_fmt(format_args!("{rc} = load i32, ptr %header"));
+            let counted = self.t();
+            self.line_fmt(format_args!("{counted} = icmp sgt i32 {rc}, 0"));
+            let not_buffered = self.t();
+            self.line_fmt(format_args!("{not_buffered} = xor i1 {buffered}, true"));
+            let offer = self.t();
+            self.line_fmt(format_args!("{offer} = and i1 {counted}, {not_buffered}"));
+            self.line_fmt(format_args!("br i1 {offer}, label %check_traced, label %done"));
+            self.body.push_str("check_traced:\n");
+            let id = self.t();
+            self.line_fmt(format_args!("{id} = load i64, ptr %p"));
+            let in_range = self.t();
+            self.line_fmt(format_args!("{in_range} = icmp ult i64 {id}, {desc_count}"));
+            self.line_fmt(format_args!("br i1 {in_range}, label %load_ops, label %done"));
+            self.body.push_str("load_ops:\n");
+            let slot = self.t();
+            self.line_fmt(format_args!(
+                "{slot} = getelementptr inbounds [{desc_count} x ptr], ptr @tsi_desc_ops, i64 0, i64 {id}"
+            ));
+            let ops = self.t();
+            self.line_fmt(format_args!("{ops} = load ptr, ptr {slot}"));
+            let has_ops = self.t();
+            self.line_fmt(format_args!("{has_ops} = icmp ne ptr {ops}, null"));
+            self.line_fmt(format_args!("br i1 {has_ops}, label %check_child, label %done"));
+            self.body.push_str("check_child:\n");
+            let cp = self.t();
+            self.line_fmt(format_args!("{cp} = getelementptr inbounds %TsElemOps, ptr {ops}, i32 0, i32 3"));
+            let child = self.t();
+            self.line_fmt(format_args!("{child} = load i32, ptr {cp}"));
+            let traced = self.t();
+            self.line_fmt(format_args!("{traced} = icmp ne i32 {child}, 0"));
+            self.line_fmt(format_args!("br i1 {traced}, label %buffer, label %done"));
+            self.body.push_str("buffer:\n");
+            self.line("call void @tsi_cycle_candidate(ptr %header)");
+            self.line("br label %done");
+        } else {
+            self.line_fmt(format_args!("br i1 {last}, label %free, label %done"));
+        }
         self.body.push_str("free:\n");
         self.line("call void @ts.desc.let_go(ptr %p)");
+        let kpf = self.t();
+        self.line_fmt(format_args!("{kpf} = getelementptr inbounds i8, ptr %p, i64 -4"));
+        let kindf = self.t();
+        self.line_fmt(format_args!("{kindf} = load i32, ptr {kpf}"));
+        let held = self.t();
+        self.line_fmt(format_args!("{held} = icmp slt i32 {kindf}, 0"));
+        self.line_fmt(format_args!("br i1 {held}, label %buffered, label %unbuffered"));
+        self.body.push_str("buffered:\n");
         self.line("call void @tsi_cycle_free(ptr %header)");
+        self.line("br label %done");
+        self.body.push_str("unbuffered:\n");
+        self.line("call void @ts_free(ptr %p, i64 16)");
         self.line("br label %done");
         self.body.push_str("done:\n");
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        let drop = format!("\ndefine internal void @ts.desc.drop(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n");
+        let drop = format!("\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n");
         drop + &self.desc_let_go_body()
     }
 
@@ -5165,7 +5329,9 @@ impl<'a> Emitter<'a> {
                 return sym;
             }
             let sym = drop_symbol(&owner);
-            self.drop_dedup.insert(key, (sym.clone(), owner.clone()));
+            if !self.parallel_worker {
+                Arc::make_mut(&mut self.drop_dedup).insert(key, (sym.clone(), owner.clone()));
+            }
             self.drops.insert(sym.clone(), owner);
             return sym;
         }
@@ -5199,7 +5365,9 @@ impl<'a> Emitter<'a> {
                 return Some(sym);
             }
             let sym = finalize_symbol(&owner).replacen("ts.fin.", "ts.rfin.", 1);
-            self.fin_dedup.insert(key, (sym.clone(), owner.clone()));
+            if !self.parallel_worker {
+                Arc::make_mut(&mut self.fin_dedup).insert(key, (sym.clone(), owner.clone()));
+            }
             self.finalizes.insert(sym.clone(), owner);
             return Some(sym);
         }
@@ -5235,7 +5403,9 @@ impl<'a> Emitter<'a> {
                 return sym;
             }
             let sym = finalize_symbol(&owner);
-            self.fin_dedup.insert(key, (sym.clone(), owner.clone()));
+            if !self.parallel_worker {
+                Arc::make_mut(&mut self.fin_dedup).insert(key, (sym.clone(), owner.clone()));
+            }
             self.finalizes.insert(sym.clone(), owner);
             return sym;
         }
@@ -7169,7 +7339,7 @@ impl<'a> Emitter<'a> {
 
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
-        let prev_compact = std::mem::replace(&mut self.compact_rc, !retain);
+        let prev_compact = std::mem::replace(&mut self.compact_rc, !retain && *of != Ty::Unknown);
 
         // A retain is one increment whatever member is inside, so it does not
         // need the switch a release does. Every `dup` in the runtime is the
@@ -7185,15 +7355,34 @@ impl<'a> Emitter<'a> {
             return text;
         }
 
-        let null = self.t();
-        self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
-        self.line_fmt(format_args!("br i1 {null}, label %done, label %live"));
-        self.body.push_str("live:\n");
+        let skip_inline_early = !retain
+            && !self.rc_check
+            && self.num_inline()
+            && live.iter().any(|(_, slot, _)| *slot == crate::ty::SumSlot::Box);
+
         if live.is_empty() {
             self.line("br label %done");
         } else {
-            let z = self.t();
-            self.line_fmt(format_args!("{z} = ptrtoint ptr %p to i64"));
+            let z = if skip_inline_early {
+                // `undefined` is 0 and an inline number has its sign bit set
+                // (`z < 0`); every valid heap or static pointer has `z > 0`, so
+                // one signed compare skips both before touching the tag switch.
+                let z = self.t();
+                self.line_fmt(format_args!("{z} = ptrtoint ptr %p to i64"));
+                let skip = self.t();
+                self.line_fmt(format_args!("{skip} = icmp sle i64 {z}, 0"));
+                self.line_fmt(format_args!("br i1 {skip}, label %done, label %live"));
+                self.body.push_str("live:\n");
+                z
+            } else {
+                let null = self.t();
+                self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
+                self.line_fmt(format_args!("br i1 {null}, label %done, label %live"));
+                self.body.push_str("live:\n");
+                let z = self.t();
+                self.line_fmt(format_args!("{z} = ptrtoint ptr %p to i64"));
+                z
+            };
             let tag = self.t();
             self.line_fmt(format_args!("{tag} = and i64 {z}, 7"));
             let arms: Vec<String> =
@@ -7204,7 +7393,7 @@ impl<'a> Emitter<'a> {
                 let bare = self.untag("%p");
                 if *slot == crate::ty::SumSlot::Box {
                     // A number held in the word has no cell to count.
-                    if self.num_inline() {
+                    if self.num_inline() && !skip_inline_early {
                         let cell = self.t();
                         self.line_fmt(format_args!("{cell} = icmp sge i64 {z}, 0"));
                         self.line_fmt(format_args!("br i1 {cell}, label %cell{t}, label %done"));
@@ -7242,6 +7431,32 @@ impl<'a> Emitter<'a> {
                     }
                 } else if retain {
                     self.emit_retain(&bare, m);
+                } else if !self.rc_check && *of == Ty::Unknown && m.inner().is_str() {
+                    // Most strings dropped through `unknown` are literals
+                    // (`rc == 0`) or still held elsewhere (`rc > 1`); handle
+                    // both inline so only the last release or a shared count
+                    // calls into `ts_str_drop`.
+                    self.rt_used("ts_str_drop");
+                    let snull = self.t();
+                    self.line_fmt(format_args!("{snull} = icmp eq ptr {bare}, null"));
+                    self.line_fmt(format_args!("br i1 {snull}, label %done, label %snn{t}"));
+                    let _ = writeln!(self.body, "snn{t}:");
+                    let src = self.t();
+                    self.line_fmt(format_args!("{src} = load i32, ptr {bare}"));
+                    let spers = self.t();
+                    self.line_fmt(format_args!("{spers} = icmp eq i32 {src}, 0"));
+                    self.line_fmt(format_args!("br i1 {spers}, label %done, label %scnt{t}"));
+                    let _ = writeln!(self.body, "scnt{t}:");
+                    let smany = self.t();
+                    self.line_fmt(format_args!("{smany} = icmp sgt i32 {src}, 1"));
+                    self.line_fmt(format_args!("br i1 {smany}, label %sfast{t}, label %sslow{t}"));
+                    let _ = writeln!(self.body, "sfast{t}:");
+                    let sless = self.t();
+                    self.line_fmt(format_args!("{sless} = sub i32 {src}, 1"));
+                    self.line_fmt(format_args!("store i32 {sless}, ptr {bare}"));
+                    self.line("br label %done");
+                    let _ = writeln!(self.body, "sslow{t}:");
+                    self.line_fmt(format_args!("call void @ts_str_drop(ptr {bare})"));
                 } else {
                     self.emit_release(&bare, m);
                 }
@@ -7254,7 +7469,8 @@ impl<'a> Emitter<'a> {
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
         self.compact_rc = prev_compact;
-        format!("\ndefine internal void @{sym}(ptr %p) optsize minsize #0 {{\nentry:\n{body}}}\n")
+        let attrs = if sym == "ts.drop.Unknown" { "#0" } else { "optsize minsize #0" };
+        format!("\ndefine internal void @{sym}(ptr %p) {attrs} {{\nentry:\n{body}}}\n")
     }
 
     /// A class in a hierarchy released through a function pointer needs one
@@ -10441,6 +10657,38 @@ impl<'a> Emitter<'a> {
             // A method reached through a witness. Entries follow the shared
             // header. Each entry takes the receiver first.
             Callee::Bound { witness, slot } => {
+                let ret_ll = self.result_ll(&want);
+                let ret_ll = ret_ll.as_str();
+                let default_val = || -> String {
+                    match ret_ll {
+                        "void" => String::new(),
+                        "ptr" => "null".to_string(),
+                        "i1" => "false".to_string(),
+                        "i64" | "i32" => "0".to_string(),
+                        "double" => {
+                            if want
+                                .as_ref()
+                                .is_some_and(|(t, _)| matches!(t, Ty::Opt(inner, _) if inner.is_num()))
+                            {
+                                format!("0x{:016X}", crate::ty::OPT_NUM_UNDEF)
+                            } else {
+                                "0.0".to_string()
+                            }
+                        }
+                        _ => "zeroinitializer".to_string(),
+                    }
+                };
+                let view = self.bound_view(b, witness);
+                if *slot == WitnessTable::ALWAYS_NULL_SLOT
+                    || view.is_some_and(|v| self.always_null_bound_slots.contains(&(v, *slot)))
+                {
+                    let _ = self.invoke.take();
+                    if ret_ll == "void" {
+                        return (String::new(), "void".into());
+                    }
+                    return (default_val(), ret_ll.into());
+                }
+                let nullable = view.is_none_or(|v| self.nullable_bound_slots.contains(&(v, *slot)));
                 let (w, _) = self.operand(b, witness);
                 let dp = self.t();
                 self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 0"));
@@ -10453,12 +10701,10 @@ impl<'a> Emitter<'a> {
                 let ep = self.t();
                 self.line_fmt(format_args!(
                     "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
-                    slot + WitnessTable::HEADER_SLOTS
+                    *slot + WitnessTable::HEADER_SLOTS
                 ));
                 let f = self.t();
                 self.line_fmt(format_args!("{f} = load ptr, ptr {ep}"));
-                let ret_ll = self.result_ll(&want);
-                let ret_ll = ret_ll.as_str();
                 let mut parts = vec![format!("ptr {data}")];
                 let last = args.len().saturating_sub(1);
                 for (i, a) in args.iter().enumerate() {
@@ -10476,13 +10722,64 @@ impl<'a> Emitter<'a> {
                     let v = self.coerce(&v, &ll, want_ll);
                     parts.push(format!("{want_ll} {v}"));
                 }
+                let arg_str = parts.join(", ");
+                if !nullable {
+                    if ret_ll == "void" {
+                        self.call_line("", &format!("void {f}({arg_str})"));
+                        return (String::new(), "void".into());
+                    }
+                    let t = self.t();
+                    self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({arg_str})"));
+                    return (t, ret_ll.into());
+                }
+                let inv = self.invoke.take();
+                self.tmp += 1;
+                let n = self.tmp;
+                let call_lbl = format!("bc_call_{n}");
+                let null_lbl = format!("bc_null_{n}");
+                let join_lbl = format!("bc_join_{n}");
+                let nonnull = self.t();
+                self.line_fmt(format_args!("{nonnull} = icmp ne ptr {f}, null"));
                 if ret_ll == "void" {
-                    self.call_line("", &format!("void {f}({})", parts.join(", ")));
+                    self.line_fmt(format_args!("br i1 {nonnull}, label %{call_lbl}, label %{join_lbl}"));
+                    let _ = writeln!(self.body, "{call_lbl}:");
+                    match &inv {
+                        None => {
+                            self.line_fmt(format_args!("call void {f}({arg_str})"));
+                            self.line_fmt(format_args!("br label %{join_lbl}"));
+                        }
+                        Some((_, pad)) => {
+                            self.line_fmt(format_args!(
+                                "invoke void {f}({arg_str}) to label %{join_lbl} unwind label %{pad}"
+                            ));
+                        }
+                    }
+                    let _ = writeln!(self.body, "{join_lbl}:");
                     return (String::new(), "void".into());
                 }
-                let t = self.t();
-                self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({})", parts.join(", ")));
-                (t, ret_ll.into())
+                self.line_fmt(format_args!("br i1 {nonnull}, label %{call_lbl}, label %{null_lbl}"));
+                let _ = writeln!(self.body, "{call_lbl}:");
+                let r = self.t();
+                match &inv {
+                    None => {
+                        self.line_fmt(format_args!("{r} = call {ret_ll} {f}({arg_str})"));
+                        self.line_fmt(format_args!("br label %{join_lbl}"));
+                    }
+                    Some((_, pad)) => {
+                        self.line_fmt(format_args!(
+                            "{r} = invoke {ret_ll} {f}({arg_str}) to label %{join_lbl} unwind label %{pad}"
+                        ));
+                    }
+                }
+                let _ = writeln!(self.body, "{null_lbl}:");
+                self.line_fmt(format_args!("br label %{join_lbl}"));
+                let _ = writeln!(self.body, "{join_lbl}:");
+                let res = self.t();
+                let def = default_val();
+                self.line_fmt(format_args!(
+                    "{res} = phi {ret_ll} [ {def}, %{null_lbl} ], [ {r}, %{call_lbl} ]"
+                ));
+                (res, ret_ll.into())
             }
             // A C function through the address `dlsym` answered.
             //

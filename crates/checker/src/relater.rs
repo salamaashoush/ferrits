@@ -878,12 +878,18 @@ impl Checker<'_> {
             return *r;
         }
         let mut resolved = self.resolve_structured_type_members(t);
-        for p in &mut Rc::make_mut(&mut resolved).properties {
+        let rm = Rc::make_mut(&mut resolved);
+        let mut changed = false;
+        for p in &mut rm.properties {
             let pt = self.get_type_of_symbol(*p);
             let regular = self.regular_object_literal(pt);
             if regular != pt {
                 *p = self.create_symbol_with_type(*p, regular);
+                changed = true;
             }
+        }
+        if changed {
+            rm.property_map = Resolved::build_property_map(&rm.properties, &self.symbols);
         }
         let mut copy = self.ty(t).clone();
         copy.object_flags = copy.object_flags.without(ObjectFlags::FRESH_LITERAL);
@@ -2202,17 +2208,18 @@ impl Checker<'_> {
         }
         let numeric_names_only = self.is_tuple_type(source) && self.is_tuple_type(target);
         for tp in self.get_properties_of_type(target) {
-            let tsym = self.symbols.get(tp).clone();
-            if excluded.contains(&tsym.name) {
-                continue;
-            }
-            if tsym.flags.intersects(SymbolFlags::PROTOTYPE)
-                || (numeric_names_only && !crate::properties::is_numeric_literal_name(&tsym.name) && tsym.name != "length")
-                || (optionals_only && !tsym.flags.intersects(SymbolFlags::OPTIONAL))
-            {
-                continue;
-            }
-            if let Some(sp) = self.get_property_of_type(source, &tsym.name)
+            let name = {
+                let tsym = self.symbols.get(tp);
+                if tsym.flags.intersects(SymbolFlags::PROTOTYPE)
+                    || (optionals_only && !tsym.flags.intersects(SymbolFlags::OPTIONAL))
+                    || excluded.contains(&tsym.name)
+                    || (numeric_names_only && !crate::properties::is_numeric_literal_name(&tsym.name) && tsym.name != "length")
+                {
+                    continue;
+                }
+                tsym.name.clone()
+            };
+            if let Some(sp) = self.get_property_of_type(source, &name)
                 && sp != tp
             {
                 let related = self.property_related_to(r, sp, tp, None, is, r.relation == Relation::Comparable);

@@ -513,11 +513,12 @@ TsBuffer *ts_bytes_buffer(TsArray *a) {
   if (a->data == tsi_no_payload) {
     a->data = tsi_xalloc_k(1, TS_K_ARRAY_DATA);
   } else if ((size_t)(a->cap * a->elem_size) <= TS_PAYLOAD_SMALL) {
-    const size_t n = (size_t)(a->cap * a->elem_size);
-    char *own = tsi_xalloc_uninit_k(n, TS_K_ARRAY_DATA);
-    memcpy(own, a->data, n);
-    tsi_bump_free(a->data, n);
+    const size_t n = (size_t)(a->len * a->elem_size);
+    char *own = n > 0 ? tsi_xalloc_uninit_k(n, TS_K_ARRAY_DATA) : tsi_xalloc_k(1, TS_K_ARRAY_DATA);
+    if (n > 0) memcpy(own, a->data, n);
+    tsi_array_payload_free(a);
     a->data = own;
+    a->cap = a->len;
   }
   TsBuffer *b = tsi_xalloc_uninit_k(sizeof(TsBuffer), TS_K_OBJECT);
   b->rc = 1;

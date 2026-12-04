@@ -179,6 +179,11 @@ static inline void tsi_rc_share(int32_t *rc) {
 // The fourth says the array is a `TemplateStringsArray`, carrying its `.raw`
 // `TsArray *` past the array header, freed with it by `tsi_array_free_blocks`.
 #define TS_ARRAY_TEMPLATE (8u << TS_ID_SHIFT)
+// The fifth says the array header was allocated as a `TsHeapArray` with an
+// inline small-buffer payload right after the `TsArray` header. The bit stays
+// set even if the array later grows to an external payload so freeing the
+// header returns `sizeof(TsHeapArray)` to the right size class.
+#define TS_ARRAY_INLINE (16u << TS_ID_SHIFT)
 // Where the collector has got to with this object, in Bacon and Rajan's
 // colours: black is in use, gray is being trial-decremented, white is provably
 // garbage, and purple is a candidate waiting in the buffer.

@@ -45,6 +45,11 @@ impl<'a> Builder<'a> {
             any_method_caller: None,
             any_call_fallback: None,
             class_method_callers: HashMap::default(),
+            desc_rest_getters: HashMap::default(),
+            desc_member_getters: HashMap::default(),
+            any_bind_thunks: HashMap::default(),
+            desc_class_callers: HashMap::default(),
+            pre_eval_args: HashMap::default(),
             shape_declared_setters: HashMap::default(),
             class_declared_setters: HashMap::default(),
             shared_vt_stubs: HashSet::default(),
@@ -913,8 +918,19 @@ impl<'a> Builder<'a> {
         self.start(other);
         let (record, _, _) = self.convert(RValue::Use(rest), held, Repr::F64, &record_ty, Repr::F64);
         let record = self.borrow_temp(record, record_ty, Repr::F64, base);
-        let value = self.dict_get(record, key.clone(), &Ty::Unknown, Ty::Unknown, Repr::F64);
-        let value = self.into_temp(value, Ty::Unknown, Repr::F64);
+        let out = self.temp(Ty::Unknown, Repr::F64);
+        let (rv_u, _, _) = self.convert(
+            RValue::Use(Operand::Const(Const::Undef)),
+            Ty::Undef,
+            Repr::F64,
+            &Ty::Unknown,
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), rv_u));
+        let got_join = self.fresh();
+        self.rest_dict_read_into(record, key.clone(), out, got_join);
+        self.start(got_join);
+        let value = Operand::Copy(Place::Local(out));
         visit(self, Entry::Other { key, value })?;
         self.terminate(Term::Goto(head));
 
@@ -1036,16 +1052,56 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Read `key` directly out of an overflow rest dict (`Dict<Unknown>`) into
+    /// `out` (already initialised to `undefined` of type `Ty::Unknown`) and
+    /// branch to `join`.
+    ///
+    /// Overflow rest dicts are always created with `dict_new(&Ty::Unknown, ...)`
+    /// (never widened typed records or poisoned entries), so we load the
+    /// `Ty::Unknown` slot directly from `ts_map_slot_str` instead of emitting
+    /// `dict_get`'s widened-check CFG.
+    pub(in crate::build) fn rest_dict_read_into(
+        &mut self,
+        dict: Operand,
+        key: Operand,
+        out: LocalId,
+        join: BlockId,
+    ) {
+        let call = self.rt_call("ts_map_slot_str", vec![dict.clone(), key], Ty::Num, Repr::Int);
+        let slot = self.slot_temp(Ty::Unknown, Repr::F64, &dict);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        let found = self.into_temp(
+            RValue::Binary(
+                BinOp::Ne,
+                Operand::Copy(Place::Local(slot)),
+                Operand::Const(Const::Undef),
+            ),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let hit = self.fresh();
+        self.terminate(Term::If { cond: found, then: hit, else_: join });
+        self.start(hit);
+        let val = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Unknown, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(val)));
+        self.terminate(Term::Goto(join));
+    }
+
     /// That property's value as the `unknown` it is, and `undefined` where
     /// the value has none. Asked on the same terms as `rest_entry`.
     pub(in crate::build) fn rest_value(&mut self, object: &Operand, shape: u32, key: Operand) -> R<Operand> {
         let out = self.temp(Ty::Unknown, Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Undef))));
+        let (rv_u, _, _) = self.convert(
+            RValue::Use(Operand::Const(Const::Undef)),
+            Ty::Undef,
+            Repr::F64,
+            &Ty::Unknown,
+            Repr::F64,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), rv_u));
         let join = self.fresh();
         let record = self.rest_record(object, shape, join)?;
-        let value = self.dict_get(record, key, &Ty::Unknown, Ty::Unknown, Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(out), value));
-        self.terminate(Term::Goto(join));
+        self.rest_dict_read_into(record, key, out, join);
         self.start(join);
         Ok(Operand::Copy(Place::Local(out)))
     }

@@ -1591,16 +1591,17 @@ void *ts_closure_member(void *env, int32_t slot, void *code, int64_t prototype,
 
 void ts_closure_drop(void *p) {
   if (!p) return;
-  int traced = ((uint32_t)ts_header(p)->kind & TS_TRACED) != 0;
   if (!ts_obj_release(p)) {
-    if (traced) tsi_cycle_candidate(tsi_child_of(p, TS_CHILD_OBJECT));
+    TsHeader *h = ts_header(p);
+    if (((uint32_t)h->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED && tsi_rc_read(&h->rc) > 0)
+      tsi_cycle_candidate(tsi_child_of(p, TS_CHILD_OBJECT));
     return;
   }
   TsClosureRef *c = p;
   family_forget(c);
   if (c->edrop) c->edrop(c->env);
   function_properties_drop(c, 0);
-  if (traced) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));
+  if ((uint32_t)ts_header(p)->kind & TS_BUFFERED) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));
   else ts_free(p, (int64_t)sizeof(TsClosureRef));
 }
 
@@ -1642,15 +1643,19 @@ void *ts_iface_value(void *p) {
 
 void ts_iface_drop(void *p) {
   if (!p || p == tsi_null) return;
+  TsIface *w = p;
   TsCounted *h = tsi_child_of(p, TS_CHILD_OBJECT);
   if (!ts_obj_release(p)) {
-    if (tsi_traceable(h)) tsi_cycle_candidate(h);
+    if (tsi_rc_read(&h->rc) > 0 && !((uint32_t)h->kind & TS_BUFFERED)) {
+      const TsElemOps *ops = w->vt[0];
+      if (ops && ops->child != TS_CHILD_NONE) tsi_cycle_candidate(h);
+    }
     return;
   }
-  TsIface *w = p;
   const TsElemOps *ops = w->vt[0];
   if (ops && ops->drop) ops->drop(w->data);
-  tsi_cycle_free(h);
+  if ((uint32_t)h->kind & TS_BUFFERED) tsi_cycle_free(h);
+  else ts_free(p, (int64_t)sizeof(TsIface));
 }
 
 TS_ELEM_OPS_CHILD(ts_elem_iface, void, ts_obj_dup, ts_iface_drop, TSI_ANY_NONE,

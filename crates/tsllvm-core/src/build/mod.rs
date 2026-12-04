@@ -522,6 +522,21 @@ pub struct Builder<'a> {
     any_method_caller: Option<String>,
     any_call_fallback: Option<String>,
     class_method_callers: HashMap<String, String>,
+    /// Shared overflow-dict fallback helpers for described member reads,
+    /// keyed by mode (`0` = already described, `1` = unknown -> undef, `2` = unknown -> runtime).
+    desc_rest_getters: HashMap<u8, String>,
+    /// Outlined per-property described member getters `ts.desc.get.<N>`,
+    /// keyed by `(prop, mode)`.
+    desc_member_getters: HashMap<(String, u8), String>,
+    /// Shared `Function.prototype.bind` thunks for boxed `any` functions,
+    /// keyed by `(has_this_param, has_prefix, partial_count)`.
+    any_bind_thunks: HashMap<(bool, bool, usize), (String, u32)>,
+    /// Outlined per-property class-method dispatchers `ts.desc.call.<N>`
+    /// for multi-arm `described_call`.
+    desc_class_callers: HashMap<String, String>,
+    /// Pre-evaluated call arguments shared across multi-arm `described_call`
+    /// so each argument expression is lowered and executed once.
+    pre_eval_args: HashMap<NodeId, (Operand, Ty, Repr)>,
     shape_declared_setters: HashMap<u32, String>,
     class_declared_setters: HashMap<String, String>,
     /// Shared witness-table stub bodies (e.g. `vt.undef.<view>.get.<slot>` for

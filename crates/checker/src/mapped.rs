@@ -257,10 +257,9 @@ impl<'a> Checker<'a> {
         };
         let modifiers = self.mapped_type_modifiers(t);
         let mut r = Resolved::default();
-        let mut by_name: rustc_hash::FxHashMap<String, SymbolId> = rustc_hash::FxHashMap::default();
-        let mut add_member = |c: &mut Self, r: &mut Resolved, key_type: TypeId, prop_name_type: TypeId| {
+        let add_member = |c: &mut Self, r: &mut Resolved, key_type: TypeId, prop_name_type: TypeId| {
             if let Some(name) = c.property_name_of_type(prop_name_type) {
-                if let Some(existing) = by_name.get(&name).copied() {
+                if let Some(existing) = r.property_map.get(&name).copied() {
                     let (nt, kt) = {
                         let l = c.links(existing);
                         (l.name_type, l.key_type)
@@ -296,7 +295,7 @@ impl<'a> Checker<'a> {
                 l.name_type = Some(prop_name_type);
                 l.key_type = Some(key_type);
                 l.synthetic_origin = modifiers_prop;
-                by_name.insert(name, id);
+                r.property_map.insert(name, id);
                 r.properties.push(id);
             } else if c.is_valid_index_key_type(prop_name_type) || c.flags(prop_name_type).intersects(TypeFlags::ANY | TypeFlags::ENUM) {
                 let pf = c.flags(prop_name_type);
@@ -320,7 +319,7 @@ impl<'a> Checker<'a> {
                 }
             }
         };
-        let mut add_key = |c: &mut Self, r: &mut Resolved, key_type: TypeId| {
+        let add_key = |c: &mut Self, r: &mut Resolved, key_type: TypeId| {
             let prop_name_type = match name_type {
                 Some(n) => {
                     let m = c.append_type_mapping(mapper, tp, key_type);

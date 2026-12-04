@@ -361,7 +361,24 @@ pub fn exe_path(input: &Path, output: Option<&Path>, run: bool, wasm: bool) -> P
 /// Assembles the module, compiles whatever of the runtime is not already
 /// compiled, and links the two into `exe`.
 pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
-    let ir = &module.ir;
+    link_impl(module, None, opts, tc, exe);
+}
+
+/// Like [`link`], taking ownership of `module` so the monolithic LLVM IR text
+/// is freed immediately after sharding and before LLVM codegen begins.
+pub fn link_owned(mut module: Module, opts: &Options, tc: &Toolchain, exe: &Path) {
+    let owned_ir = std::mem::take(&mut module.ir);
+    link_impl(&module, Some(owned_ir), opts, tc, exe);
+}
+
+fn link_impl(
+    module: &Module,
+    owned_ir: Option<String>,
+    opts: &Options,
+    tc: &Toolchain,
+    exe: &Path,
+) {
+    let ir: &str = owned_ir.as_deref().unwrap_or(module.ir.as_str());
     let build = &module.config;
     // The default is a development build, and `--release` is the shipping
     // one.
@@ -396,7 +413,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     let ldflags_user: Vec<String> = build.ldflags.iter().chain(&opts.ldflags).cloned().collect();
 
     let rt_index = module.rt_decl_index();
-    let sym_ir = if rt_index.is_empty() { ir.as_str() } else { rt_index.as_str() };
+    let sym_ir = if rt_index.is_empty() { ir } else { rt_index.as_str() };
     refusals(sym_ir, tc.wasm.as_ref().map(|w| w.name()).or(tc.target.as_deref()));
 
     let dir = scratch_dir();
@@ -540,10 +557,18 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
     }
     program_flags.extend(cflags_user.iter().cloned());
     asm_flags.extend(cflags_user.iter().cloned());
+    // Precompute everything derived from `sym_ir` before sharding so `owned_ir`
+    // can be dropped immediately after `shard::split_opts` and before LLVM runs.
+    let icu_obj = icu_data_object(&dir, sym_ir, &module.icu, &opts.icu, opt, tc);
+    let extra_inputs: Vec<String> =
+        published(tc, module.napi.iter().cloned().chain(canvas_link(sym_ir)));
+    let sys_libs = gl_libraries(sym_ir);
+
     // Import small callees for optimization while emitting each symbol once;
     // splitting must not hide their bodies from pre-link vectorization.
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let mut objects = if !module.direct_objects.is_empty() {
+        drop(owned_ir);
         module.direct_objects.iter().map(|d| d.0.clone()).collect()
     } else {
         let direct_cg = direct_llvm_opts(opt, lto, sanitize, debug_symbols, cflags_user, tc);
@@ -551,25 +576,28 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         let t_split = std::time::Instant::now();
         let import_bodies = !matches!(opt.as_str(), "-O0" | "-O1") && lto != Lto::Fat;
         let chunks = shard::split_opts(ir, n_shards, import_bodies);
+        // Free the monolithic IR buffer before LLVM codegen allocates contexts.
+        drop(owned_ir);
+        let n_chunks = chunks.len();
         if phase {
-            eprintln!("shard ({} shards): {} ms", chunks.len(), t_split.elapsed().as_millis());
+            eprintln!("shard ({n_chunks} shards): {} ms", t_split.elapsed().as_millis());
         }
         let t_cg = std::time::Instant::now();
         let objs = if let Some(ref cg_opts) = direct_cg {
-            program_objects_llvm(&chunks, cg_opts)
+            program_objects_llvm(chunks, cg_opts)
         } else {
             program_objects(&dir, &chunks, &program_flags, tc)
         };
         if phase {
             let via = if direct_cg.is_some() { "llvm" } else { "clang" };
-            eprintln!("codegen ({via}, {} shards): {} ms", chunks.len(), t_cg.elapsed().as_millis());
+            eprintln!("codegen ({via}, {n_chunks} shards): {} ms", t_cg.elapsed().as_millis());
         }
         objs
     };
     // The locale data this program reaches, sliced to it and compiled beside
     // its own object rather than shared. `NEXT-ICU.md` has the two axes; this
     // is the one worth 31.6 MB.
-    if let Some(o) = icu_data_object(&dir, sym_ir, &module.icu, &opts.icu, opt, tc) {
+    if let Some(o) = icu_obj {
         objects.push(o);
     }
     if let Some(w) = &tc.wasm {
@@ -597,9 +625,6 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
 
     let pie = opts.pie || build.pie.unwrap_or(!opts.release);
     let strip_all = !(sanitize || opts.rc_check || debug_symbols);
-    let extra_inputs: Vec<String> =
-        published(tc, module.napi.iter().cloned().chain(canvas_link(sym_ir)));
-    let sys_libs = gl_libraries(sym_ir);
     let t_link = std::time::Instant::now();
     if try_link_direct_lld(
         exe,
@@ -654,7 +679,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         // already undefined: with the addon after it, nothing had yet asked
         // for `napi_*` and the whole surface was left out, so `swc` failed to
         // link against a runtime that defines every symbol it imports.
-        .args(published(tc, module.napi.iter().cloned().chain(canvas_link(sym_ir))))
+        .args(&extra_inputs)
         .args(&runtime)
         .arg("-lm")
         // The display and the driver, for a program that reached `tsllvm:raylib`.
@@ -665,7 +690,7 @@ pub fn link(module: &Module, opts: &Options, tc: &Toolchain, exe: &Path) {
         // command-line program would make every build depend on a display. A
         // program with no `ts_gfx_` call in it therefore links exactly what it
         // did before this existed.
-        .args(gl_libraries(sym_ir))
+        .args(&sys_libs)
         // `ada` is the only thing left asking for this, and it asks for the
         // whole standard library rather than a corner of it: it is C++ and it
         // builds `std::string`. A program that never mentions a URL reaches no
@@ -1828,6 +1853,27 @@ fn prune_unreachable(
             }
         }
     }
+    {
+        let (witnesses, envs) = (&mut b.witnesses, &b.envs);
+        mir::compact_witness_slots(
+            bodies,
+            witnesses,
+            &live.bound_slots,
+            &global_tys,
+            &|owner, index| {
+                let i = index as usize;
+                match owner {
+                    mir::FieldOwner::Class(c) => analysis.classes.get(c)?.fields.get(i).map(|f| &f.ty),
+                    mir::FieldOwner::Shape(s) | mir::FieldOwner::Tuple(s) => {
+                        analysis.shapes.get(*s as usize)?.fields.get(i).map(|f| &f.ty)
+                    }
+                    mir::FieldOwner::Env(e) => envs.get(*e as usize)?.get(i).map(|s| &s.ty),
+                    mir::FieldOwner::Frame(f) => frames.get(*f as usize)?.get(i).map(|s| &s.ty),
+                    _ => None,
+                }
+            },
+        );
+    }
     b.views.retain(|view, _| live.bodies.contains(&format!("ts.view.{view}")));
     b.recasts.retain(|(from, to), _| live.bodies.contains(&format!("ts.recast.{from}.{to}")));
     if phase {
@@ -1846,6 +1892,116 @@ fn prune_unreachable(
         .filter_map(|&id| described.get(id as usize).cloned())
         .collect();
     (live, live_descs)
+}
+
+fn body_uses_bigint(body: &mir::Body) -> bool {
+    for blk in &body.blocks {
+        for stmt in &blk.stmts {
+            if let mir::StmtKind::Assign(_, mir::RValue::Call { func: Callee::Runtime(name), .. }) =
+                &stmt.kind
+                && name.starts_with("ts_bigint_")
+            {
+                return true;
+            }
+        }
+        if let mir::Term::Call { func: Callee::Runtime(name), .. } = &blk.term
+            && name.starts_with("ts_bigint_")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs `fold::run` over every body in parallel using deterministic LPT load
+/// balancing. Bodies that call `ts_bigint_*` helpers (the only path that can
+/// append new entries to `strings`) run serially in exact index order so
+/// interned string indices stay bit-for-bit deterministic.
+fn fold_bodies_parallel(bodies: &mut Vec<mir::Body>, strings: &mut Vec<String>, ptr_bytes: u64) {
+    let n = bodies.len();
+    if n < 64 {
+        for body in bodies {
+            crate::fold::run(body, strings, ptr_bytes);
+        }
+        return;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let strings_bytes: usize =
+        strings.iter().map(|s| s.len() + std::mem::size_of::<String>()).sum();
+    let mem_cap = (64 * 1024 * 1024 / strings_bytes.max(1)).max(1);
+    let threads = (n / 32).min(cores).min(mem_cap).clamp(1, 24);
+    if threads <= 1 {
+        for body in bodies {
+            crate::fold::run(body, strings, ptr_bytes);
+        }
+        return;
+    }
+
+    let mut par_order: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut seq_indices: Vec<usize> = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        if body_uses_bigint(b) {
+            seq_indices.push(i);
+        } else {
+            let w: usize = b.blocks.iter().map(|blk| blk.stmts.len() + 2).sum();
+            par_order.push((i, w.max(1)));
+        }
+    }
+    if par_order.len() < 64 {
+        for body in bodies {
+            crate::fold::run(body, strings, ptr_bytes);
+        }
+        return;
+    }
+    par_order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let actual_threads = threads.min(par_order.len());
+    let mut slots: Vec<Option<mir::Body>> = bodies.drain(..).map(Some).collect();
+    let mut bins: Vec<Vec<(usize, mir::Body)>> =
+        std::iter::repeat_with(Vec::new).take(actual_threads).collect();
+    let mut loads = vec![0usize; actual_threads];
+    for (idx, weight) in par_order {
+        let best = loads
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &l)| l)
+            .map_or(0, |(c, _)| c);
+        bins[best].push((idx, slots[idx].take().expect("unique index")));
+        loads[best] += weight;
+    }
+
+    let initial_len = strings.len();
+    let strings_ref: &[String] = strings;
+    let worker_results: Vec<Vec<(usize, mir::Body)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = bins
+            .into_iter()
+            .map(|bin| {
+                s.spawn(move || {
+                    let mut local_strings = strings_ref.to_vec();
+                    bin.into_iter()
+                        .map(|(idx, mut body)| {
+                            crate::fold::run(&mut body, &mut local_strings, ptr_bytes);
+                            debug_assert_eq!(local_strings.len(), initial_len);
+                            (idx, body)
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("parallel fold worker panicked"))
+            .collect()
+    });
+    for group in worker_results {
+        for (idx, body) in group {
+            slots[idx] = Some(body);
+        }
+    }
+    bodies.extend(slots.into_iter().map(|s| s.expect("body restored")));
+    for idx in seq_indices {
+        crate::fold::run(&mut bodies[idx], strings, ptr_bytes);
+    }
 }
 
 struct MirBuildOutput {
@@ -1893,6 +2049,7 @@ fn build_via_mir(
     let mut direct: Vec<usize> = crate::mir::par_map_lpt(&mut bodies, 24, |body| {
         devirt::run(body, &targets)
     });
+    drop(targets);
     if let Some(e) = b.check_parallel(&bodies) {
         return Err(vec![e]);
     }
@@ -1918,11 +2075,11 @@ fn build_via_mir(
         eprintln!("  inline: {} ms", ts.elapsed().as_millis());
     }
     let ts = std::time::Instant::now();
-    for body in &mut bodies { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
+    fold_bodies_parallel(&mut bodies, &mut b.strings, analysis.target.ptr_bytes);
     crate::fold::globals(&mut bodies, &mut b.strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut bodies, &b.strings);
     direct.resize(bodies.len(), 0);
-    for body in &mut bodies { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
+    fold_bodies_parallel(&mut bodies, &mut b.strings, analysis.target.ptr_bytes);
     if phase {
         eprintln!("  fold+int: {} ms", ts.elapsed().as_millis());
     }
@@ -1981,6 +2138,7 @@ fn build_via_mir(
     let indirect = crate::own::count::indirect_entries(analysis, &bodies, &b.witnesses);
     program.infer_answers(&bodies, &indirect);
     program.infer_owned_params(&bodies, &indirect);
+    drop(indirect);
     let unwinding = may_unwind(analysis, &bodies);
     let t_inter = tr_inter.elapsed().as_millis();
 
@@ -2029,6 +2187,9 @@ fn build_via_mir(
         }
     }
     let t_cnt = tr_cnt.elapsed().as_millis();
+    drop(program);
+    drop(unwinding);
+    drop(direct);
     if broke_trust {
         crate::own::frames::unseal(&mut bodies);
     }
@@ -2053,23 +2214,23 @@ fn build_via_mir(
     let (live, live_descs) = prune_unreachable(&mut bodies, &mut b, &frames, analysis, phase, "reach");
 
     let te = std::time::Instant::now();
-    let strings = b.strings.clone();
+    let strings = std::mem::take(&mut b.strings);
     let mut e = emit::Emitter::new(analysis, &strings);
     e.target_attributes = graph.compilation.cpu.function_attributes().unwrap_or_else(|e| fail(&e));
 
-    e.envs = std::mem::take(&mut b.envs);
-    e.frames = frames;
+    e.envs = std::sync::Arc::new(std::mem::take(&mut b.envs));
+    e.frames = std::sync::Arc::new(frames);
     e.fn_thunks = std::mem::take(&mut b.fn_thunks);
     if b.fn_meta_used {
         e.fn_meta = std::mem::take(&mut b.fn_meta).into_iter().collect();
     }
-    e.witnesses = std::mem::take(&mut b.witnesses);
-    e.views = std::mem::take(&mut b.views);
-    e.recasts = std::mem::take(&mut b.recasts);
+    e.witnesses = std::sync::Arc::new(std::mem::take(&mut b.witnesses));
+    e.views = std::sync::Arc::new(std::mem::take(&mut b.views));
+    e.recasts = std::sync::Arc::new(std::mem::take(&mut b.recasts));
     e.used_str_index = b.str_index_used;
-    e.live_bodies = live.bodies;
-    e.live_builtins = Some(live.builtins);
-    e.live_descs = Some(live_descs);
+    e.live_bodies = std::sync::Arc::new(live.bodies);
+    e.live_builtins = Some(std::sync::Arc::new(live.builtins));
+    e.live_descs = Some(std::sync::Arc::new(live_descs));
     e.fast_math = fast_math;
     e.rc_check = rc_check;
     let tc = std::time::Instant::now();
@@ -2131,8 +2292,10 @@ fn build_via_mir(
         }
     }
     e.set_wasm(wasm, wasm_inits);
-    e.live_classes = live.classes;
+    e.live_classes = std::sync::Arc::new(live.classes);
     let global_defs = b.global_defs();
+    let icu = b.icu.clone();
+    drop(b);
     e.globals_of(&global_defs);
 
     #[cfg(tsllvm_has_llvm)]
@@ -2169,7 +2332,7 @@ fn build_via_mir(
             analysis,
             strings: &strings,
             bodies: &bodies,
-            envs: &e.envs,
+            envs: e.envs.as_slice(),
             fn_thunks: &e.fn_thunks,
             global_defs: &global_defs,
             module_name,
@@ -2200,7 +2363,7 @@ fn build_via_mir(
                         ir: String::new(),
                         direct_objects: obj_paths,
                         rt_symbols,
-                        icu: b.icu.clone(),
+                        icu,
                     });
                 }
                 Err(err_msg) => fail(&format!("direct LLVM IRBuilder failed: {err_msg}")),
@@ -2211,7 +2374,10 @@ fn build_via_mir(
     let _ = direct_cg;
 
     let ir = e.module(&bodies, module_name);
+    drop(bodies);
     let mut rt_symbols = e.runtime_symbols();
+    drop(e);
+    drop(strings);
     if !analysis.wasm.is_empty() {
         rt_symbols.push("ts_wasm_trap".to_string());
     }
@@ -2222,7 +2388,7 @@ fn build_via_mir(
         ir,
         direct_objects: Vec::new(),
         rt_symbols,
-        icu: b.icu.clone(),
+        icu,
     })
 }
 

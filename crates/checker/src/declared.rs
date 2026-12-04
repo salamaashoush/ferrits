@@ -325,16 +325,13 @@ impl<'a> Checker<'a> {
         // A package among the bundled declarations, `undici-types`.
         if !spec.starts_with('.') && !spec.starts_with('/') {
             let index = format!("{}/{spec}/index.d.ts", crate::libs::TYPES_ROOT);
-            return self.files.iter().position(|f| f.name == index).map(|i| i as FileId);
+            return self.file_by_name.get(&index).copied();
         }
         let base = std::path::Path::new(&self.files[from as usize].name).parent()?.to_path_buf();
         let wanted = base.join(spec);
         let wanted = normalize(&wanted);
         let candidates = [wanted.clone(), format!("{wanted}.ts"), format!("{wanted}.d.ts"), format!("{wanted}/index.ts")];
-        self.files
-            .iter()
-            .position(|f| candidates.iter().any(|c| normalize(std::path::Path::new(&f.name)) == *c))
-            .map(|i| i as FileId)
+        candidates.iter().filter_map(|c| self.file_by_path.get(c).copied()).min()
     }
 
     /// A type name's symbol, in the type meaning: `T`, `NS.T`.
@@ -1631,9 +1628,11 @@ impl<'a> Checker<'a> {
         if let Some(sym) = self.symbols.declared.get(&decl).copied()
             && self.symbols.get(sym).exports.as_ref().is_some_and(|e| !e.is_empty())
         {
-            let properties = self.members_of_symbol(sym, true).properties;
+            let m = self.members_of_symbol(sym, true);
             if let Some(r) = self.resolved.get_mut(&id) {
-                Rc::make_mut(r).properties = properties;
+                let rm = Rc::make_mut(r);
+                rm.properties = m.properties;
+                rm.property_map = m.property_map;
             }
         }
         self.anonymous_by_decl.insert(key, id);
@@ -1815,7 +1814,7 @@ fn ts_type_node_id(t: &TSType<'_>) -> oxc_syntax::node::NodeId {
     }
 }
 
-fn normalize(p: &std::path::Path) -> String {
+pub(crate) fn normalize(p: &std::path::Path) -> String {
     let mut out: Vec<String> = Vec::new();
     for c in p.components() {
         match c {

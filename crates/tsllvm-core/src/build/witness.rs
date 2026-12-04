@@ -117,14 +117,19 @@ impl<'a> Builder<'a> {
         if table.entries[entry as usize].is_some() { return; }
         // Fast dedup: any receiver that lacks this field (and has no overflow
         // rest record or Dict storage) returns `undefined` converted to `field.ty`,
-        // independent of the receiver — share ONE `vt.undef.<view>.get.<slot>`
-        // body across all such receivers instead of emitting thousands of copies.
+        // independent of the receiver. For non-`double` returns, leave the slot
+        // `None` so the emitter produces `null`/`false` directly without a stub;
+        // keep `vt.undef.<view>.get.<slot>` for `double` to avoid any
+        // `OPT_NUM_UNDEF` ambiguity when `place_ty` returns `None`.
         if operation == 1
             && held.is_none()
             && source.is_none()
             && !may_rest
             && !matches!(receiver.inner(), Ty::Dict(_))
         {
+            if field.ty.ll_ret() != "double" {
+                return;
+            }
             let shared = format!("vt.undef.{view}.get.{slot}");
             table.entries[entry as usize] = Some(shared.clone());
             if self.shared_vt_stubs.insert(shared.clone()) {
@@ -328,10 +333,13 @@ impl<'a> Builder<'a> {
     /// Extend the table only with property operations the program requests.
     /// Existing and future receivers share the same stable slots.
     pub(in crate::build) fn view_property_slot(&mut self, view: u32, name: &str, access: PropertyAccess) -> u32 {
-        let properties = self.view_properties.entry(view).or_default();
-        let index = match properties.iter().position(|(n, a)| n == name && *a == access) {
-            Some(index) => index,
-            None => { properties.push((name.to_string(), access)); properties.len() - 1 }
+        let index = {
+            let properties = self.view_properties.entry(view).or_default();
+            if let Some(index) = properties.iter().position(|(n, a)| n == name && *a == access) {
+                return self.a.shapes[view as usize].witness_property_slot(index);
+            }
+            properties.push((name.to_string(), access));
+            properties.len() - 1
         };
         let tables = self.tables_of_view(view);
         for symbol in tables { self.ensure_view_property(&symbol, view, index); }
@@ -344,9 +352,9 @@ impl<'a> Builder<'a> {
         if table.properties.get(index).is_some_and(Option::is_some) { return; }
         table.properties.resize(table.properties.len().max(index + 1), None);
         let name = format!("{symbol}.property.{index}");
-        table.properties[index] = Some(name.clone());
         let receiver = table.receiver.clone();
         if receiver == Ty::Undef {
+            table.properties[index] = Some(name.clone());
             return self.absent_property(&name, &member, access);
         }
         // What a view holds is written and printed as the value it is, with
@@ -390,6 +398,51 @@ impl<'a> Builder<'a> {
             return;
         }
         if let PropertyAccess::HasNamed(inherited) = access {
+            let on_proto = inherited && (
+                member == "constructor"
+                || {
+                    let surfaces = crate::api::surfaces_for(receiver.inner());
+                    let untabled: &[&str] = if surfaces.contains(&"Array.prototype") {
+                        crate::api::array::UNTABLED
+                    } else {
+                        &[]
+                    };
+                    untabled.contains(&member.as_str())
+                        || crate::api::all().any(|m| {
+                            m.name == member
+                                && (m.surface == "Object.prototype" || surfaces.contains(&m.surface))
+                        })
+                }
+            );
+            let provably_absent = match receiver.inner() {
+                Ty::Shape(idx) => {
+                    !self.may_hold_rest(*idx)
+                        && !self.a.widened.get(idx).is_some_and(|w| w.iter().any(|x| x != idx))
+                        && self.a.shapes.get(*idx as usize).is_some_and(|sh| {
+                            sh.field(&member).is_none() && (!on_proto || sh.null_proto)
+                        })
+                }
+                Ty::Class(cls) => {
+                    !on_proto
+                        && crate::infer::class_rest_slot(self.a, cls).is_none()
+                        && self.a.classes.contains_key(cls)
+                        && self.a.class_order.iter().all(|sub| {
+                            !crate::infer::Infer::derives_from(self.a, sub, cls)
+                                || (self.a.classes.get(sub).is_some_and(|ci| {
+                                    ci.fields.iter().all(|f| {
+                                        f.name.starts_with('#')
+                                            || f.name.starts_with("@@")
+                                            || f.name != member
+                                    })
+                                }) && (!inherited || !self.class_proto_names(sub).iter().any(|n| n == &member)))
+                        })
+                }
+                _ => false,
+            };
+            if provably_absent {
+                return;
+            }
+            self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(name.clone());
             let saved = self.swap_out();
             let built = self.witness_has_named(&name, &receiver, &member, inherited);
             self.swap_in(saved);
@@ -401,30 +454,15 @@ impl<'a> Builder<'a> {
         }
         if access == PropertyAccess::Present {
             let may_rest = matches!(receiver.inner(), Ty::Shape(s) if self.may_hold_rest(*s))
-            || matches!(receiver.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some());
+                || matches!(receiver.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some());
             if self.a.data_member(&receiver, &member).is_none()
                 && self.a.bound_method(&receiver, &member).is_none()
                 && !may_rest
                 && !matches!(receiver.inner(), Ty::Dict(_) | Ty::Fn(_) | Ty::Unknown | Ty::Any | Ty::Iface(_))
             {
-                let shared = "vt.prop.false".to_string();
-                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
-                if self.shared_vt_stubs.insert(shared.clone()) {
-                    let saved = self.swap_out();
-                    let target = crate::ty::FnTy::new(Vec::new(), Ty::Bool);
-                    let _ = self.start_adapter_body(&shared, &target, Ty::Undef, None);
-                    self.body.small = true;
-                    let body = self.finish_adapter_body(
-                        RValue::Use(Operand::Const(Const::Bool(false))),
-                        Ty::Bool,
-                        Repr::Int,
-                        &Ty::Bool,
-                    );
-                    self.swap_in(saved);
-                    self.extra.push(body);
-                }
                 return;
             }
+            self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(name.clone());
             let saved = self.swap_out();
             let built = self.witness_present(&name, &receiver, &member);
             self.swap_in(saved);
@@ -435,6 +473,7 @@ impl<'a> Builder<'a> {
             return;
         }
         if let PropertyAccess::Layout(target) = access {
+            self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(name.clone());
             let saved = self.swap_out();
             let built = self.witness_layout(&name, &receiver, view, target);
             self.swap_in(saved);
@@ -445,6 +484,15 @@ impl<'a> Builder<'a> {
             return;
         }
         if access == PropertyAccess::Delete {
+            let may_rest = matches!(receiver.inner(), Ty::Shape(s) if self.may_hold_rest(*s))
+                || matches!(receiver.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some());
+            if self.a.data_member(&receiver, &member).is_none()
+                && !may_rest
+                && !matches!(receiver.inner(), Ty::Dict(_) | Ty::Fn(_) | Ty::Unknown | Ty::Any | Ty::Iface(_))
+            {
+                return;
+            }
+            self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(name.clone());
             let saved = self.swap_out();
             let built = self.witness_delete(&name, &receiver, &member);
             self.swap_in(saved);
@@ -479,6 +527,7 @@ impl<'a> Builder<'a> {
                 self.refuse(format!("method `{member}` has no property-value adapter"));
                 return;
             }
+            self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(name.clone());
             let saved = self.swap_out();
             let built = self.witness_unbound(&name, &receiver, &member, &Ty::Unknown, MethodThis::Object);
             self.swap_in(saved);
@@ -491,24 +540,9 @@ impl<'a> Builder<'a> {
         if held.is_none()
             && access == PropertyAccess::Read
             && !matches!(receiver.inner(), Ty::Shape(s) if self.may_hold_rest(*s))
+            && !matches!(receiver.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some())
             && !matches!(receiver.inner(), Ty::Dict(_))
         {
-            let shared = "vt.prop.undef".to_string();
-            self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
-            if self.shared_vt_stubs.insert(shared.clone()) {
-                let saved = self.swap_out();
-                let target = crate::ty::FnTy::new(Vec::new(), Ty::Unknown);
-                let _ = self.start_adapter_body(&shared, &target, Ty::Undef, None);
-                self.body.small = true;
-                let body = self.finish_adapter_body(
-                    RValue::Use(Operand::Const(Const::Undef)),
-                    Ty::Undef,
-                    Repr::F64,
-                    &Ty::Unknown,
-                );
-                self.swap_in(saved);
-                self.extra.push(body);
-            }
             return;
         }
         if held.is_none()
@@ -516,20 +550,9 @@ impl<'a> Builder<'a> {
             && self.rest_receiver(&receiver).is_none()
             && !matches!(receiver.inner(), Ty::Dict(_))
         {
-            let shared = "vt.prop.noop_set".to_string();
-            self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
-            if self.shared_vt_stubs.insert(shared.clone()) {
-                let saved = self.swap_out();
-                let target = crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void);
-                let _ = self.start_adapter_body(&shared, &target, Ty::Undef, None);
-                self.body.small = true;
-                self.terminate(Term::Return(None));
-                let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
-                self.swap_in(saved);
-                self.extra.push(body);
-            }
             return;
         }
+        self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(name.clone());
         let saved = self.swap_out();
         let built = match access {
             PropertyAccess::Index | PropertyAccess::Has(_) => unreachable!("indexed queries use shared property adapters"),
@@ -545,10 +568,9 @@ impl<'a> Builder<'a> {
                     self.witness_record_setter(&name, &receiver, &member, &Ty::Unknown)
                 }
                 (None, None) => {
-                    let target = crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void);
-                    let _ = self.start_adapter_body(&name, &target, receiver.clone(), None);
-                    self.terminate(Term::Return(None));
-                    Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+                    self.swap_in(saved);
+                    self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = None;
+                    return;
                 }
             },
         };

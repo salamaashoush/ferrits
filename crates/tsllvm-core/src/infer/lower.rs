@@ -371,20 +371,32 @@ impl<'a> Infer<'a> {
         }
     }
 
+    fn checked_type_is_error(&mut self, t: checker::TypeId) -> bool {
+        let c = &mut self.checked().checker;
+        if matches!(c.view(t), checker::TypeView::Any | checker::TypeView::Unknown | checker::TypeView::Never) {
+            return false;
+        }
+        let Some(error) = c.global_type_of("Error", Vec::new()) else { return false };
+        c.is_type_assignable_to(t, error)
+    }
+
     /// Whether the check stage types the node as a value that is there:
     /// its type, with no error at it, is its own non-nullable type.
     pub(super) fn checked_present(&mut self, node: NodeId) -> bool {
-        !self.checked_is_error(node)
-            && self.checked_type(node).is_some_and(|t| self.checked().checker.get_non_nullable_type(t) == t)
+        let Some(t) = self.checked_type(node) else { return false };
+        !self.checked_type_is_error(t)
+            && self.checked().checker.get_non_nullable_type(t) == t
     }
 
     /// The same, of a type that says what the value is: `any` and `unknown`
     /// are their own non-nullable types and still hold `undefined`.
     pub(super) fn checked_known_present(&mut self, node: NodeId) -> bool {
-        self.checked_present(node)
-            && self.checked_type(node).is_some_and(|t| {
-                !matches!(self.checked().checker.view(t), checker::TypeView::Any | checker::TypeView::Unknown)
-            })
+        let Some(t) = self.checked_type(node) else { return false };
+        if matches!(self.checked().checker.view(t), checker::TypeView::Any | checker::TypeView::Unknown) {
+            return false;
+        }
+        !self.checked_type_is_error(t)
+            && self.checked().checker.get_non_nullable_type(t) == t
     }
 
     /// The object of a read, as the read sees it. One held as possibly absent
@@ -572,9 +584,7 @@ impl<'a> Infer<'a> {
 
     pub(super) fn checked_is_error(&mut self, node: NodeId) -> bool {
         let Some(t) = self.checked_type(node) else { return false };
-        let c = &mut self.checked().checker;
-        let Some(error) = c.global_type_of("Error", Vec::new()) else { return false };
-        !matches!(c.view(t), checker::TypeView::Any | checker::TypeView::Unknown | checker::TypeView::Never) && c.is_type_assignable_to(t, error)
+        self.checked_type_is_error(t)
     }
 
     /// The properties of the object at `node` as the check stage types them,
@@ -716,6 +726,40 @@ impl<'a> Infer<'a> {
         if let Some(stood) = self.checked().standing_for.get(&t) {
             return Ok(stood.clone());
         }
+        let can_cache = self.platform_lower_depth == 0
+            && self.type_params.is_empty()
+            && self.expanding.is_empty()
+            && self.instances_open.is_empty()
+            && self.active_generic_shapes.is_empty()
+            && self.defining.is_empty()
+            && self.fresh_instances.is_none()
+            && self.reading_callables == 0
+            && !self.reading_unused_alias;
+        if can_cache
+            && let Some(cached) = self.lowered_types.get(&t)
+        {
+            return Ok(cached.clone());
+        }
+        let hits_before = self.lower_cycle_hits;
+        let fallbacks_before = self.lower_fallback_hits;
+        let errs_before = self.errors.len() as u64 + self.quiet_errors;
+        let unfilled_before = self.base_unfilled || self.key_unnamed;
+        let res = self.lower_uncached(span, t);
+        if can_cache
+            && let Ok(ref ty) = res
+            && !matches!(ty, Ty::Error)
+            && self.lower_cycle_hits == hits_before
+            && self.lower_fallback_hits == fallbacks_before
+            && (self.errors.len() as u64 + self.quiet_errors) == errs_before
+            && !(self.base_unfilled || self.key_unnamed)
+            && !unfilled_before
+        {
+            self.lowered_types.insert(t, ty.clone());
+        }
+        res
+    }
+
+    fn lower_uncached(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
         // An alias of the program's that holds itself through a container is
         // the sum infer gives every mention of it, `JSONArray` reached through
         // a conditional type and `JSONArray` written being one type. Lowered
@@ -737,24 +781,28 @@ impl<'a> Infer<'a> {
         if let Some((name, file, args)) = self.checked().checker.generic_alias(t)
             && let Some(unit) = self.checked().unit_of.get(file as usize).copied().flatten()
             && self.generic_aliases[unit as usize].contains_key(&name)
-            && !self.checked().lowering.contains(&t)
         {
-            self.checked().lowering.push(t);
-            let lowered = self.lower_all(span, &args);
-            let r = lowered.map(|lowered| {
-                let quiet = std::mem::replace(&mut self.quiet, true);
-                let r = self.instantiate(&name, span, super::decl::TypeArgs::Lowered(&lowered), unit);
-                self.quiet = quiet;
-                r
-            });
-            self.checked().lowering.pop();
-            if let Ok(r) = r
-                && r != Ty::Error
-            {
-                return Ok(r);
+            if self.checked().lowering.contains(&t) {
+                self.lower_cycle_hits += 1;
+            } else {
+                self.checked().lowering.push(t);
+                let lowered = self.lower_all(span, &args);
+                let r = lowered.map(|lowered| {
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let r = self.instantiate(&name, span, super::decl::TypeArgs::Lowered(&lowered), unit);
+                    self.quiet = quiet;
+                    r
+                });
+                self.checked().lowering.pop();
+                if let Ok(r) = r
+                    && r != Ty::Error
+                {
+                    return Ok(r);
+                }
             }
         }
         if self.checked().lowering.contains(&t) {
+            self.lower_cycle_hits += 1;
             let shown = self.checked().checker.type_to_string(t);
             return Err(format!("`{shown}` holds itself, and a layout cannot"));
         }
@@ -923,7 +971,10 @@ impl<'a> Infer<'a> {
                 };
                 self.quiet = quiet;
                 match r {
-                    Ty::Error => self.lower_object(span, t)?,
+                    Ty::Error => {
+                        self.lower_fallback_hits += 1;
+                        self.lower_object(span, t)?
+                    }
                     r => r,
                 }
             }

@@ -358,7 +358,7 @@ pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
         args.push(format!("-L{}", dir.display()));
     }
 
-    // LTO optimization level and ThinLTO cache.
+    // LTO optimization level, parallel FatLTO partitioning, and ThinLTO cache.
     if spec.lto != LtoMode::Off {
         let lto_o = match spec.opt {
             OptLevel::O0 => "--lto-O0",
@@ -367,6 +367,30 @@ pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
             OptLevel::O3 => "--lto-O3",
         };
         args.push(lto_o.into());
+        if spec.lto == LtoMode::Fat {
+            // Parallelise FatLTO backend codegen for large programs while
+            // keeping tiny binaries (e.g. examples/hello.ts) on the default
+            // single partition for minimum size and zero cross-partition overhead.
+            let total_obj_bytes: u64 = spec
+                .objects
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                .sum();
+            let user_set_partitions = spec
+                .ldflags_user
+                .iter()
+                .any(|f| f.contains("lto-partitions"));
+            if !user_set_partitions && total_obj_bytes > 1_000_000 {
+                let cores =
+                    std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+                let max_partitions = cores.min(16);
+                if max_partitions > 1 {
+                    let partitions =
+                        ((total_obj_bytes / 1_000_000) as usize).clamp(2, max_partitions);
+                    args.push(format!("--lto-partitions={partitions}"));
+                }
+            }
+        }
         if spec.lto == LtoMode::Thin
             && let Some(cache) = spec.thinlto_cache_dir
         {

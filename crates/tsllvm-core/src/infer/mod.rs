@@ -5178,6 +5178,9 @@ pub struct Infer<'a> {
     /// its declared type, from the last reading, by the layout's key and the
     /// field's name.
     held_past: Widened,
+    /// `held_past` grouped by `LayoutKey` so `widen_fields` checks membership
+    /// by slice borrow without cloning `key` per field.
+    held_past_by_layout: WidenedByLayout,
     /// The same, found this reading.
     held_found: Widened,
     /// What each annotation is read as from the last reading, where what is
@@ -5384,6 +5387,9 @@ pub struct Infer<'a> {
     /// iteration order would break that gate intermittently, which is the
     /// worst way to break it.
     pending: Vec<Pending>,
+    /// O(1) index from `Pending::key` to its position in `pending`.
+    /// Verified and rebuilt lazily by `pending_pos` if `pending` is mutated externally.
+    pending_index: HashMap<String, usize>,
     /// The keys in `pending` that have not settled, for the lookup the walk
     /// does at every call. Read, never iterated.
     unsettled: HashSet<String>,
@@ -5397,6 +5403,17 @@ pub struct Infer<'a> {
     /// discards composite literals containing `<refused>` fields.
     probing_fill_miss: bool,
     platform_lower_depth: u32,
+    /// Per-round memoization of `lower(span, TypeId)` when context-independent.
+    lowered_types: HashMap<checker::TypeId, Ty>,
+    /// Counts cycle hits encountered during `lower()` so cycle-dependent results
+    /// are never cached into `lowered_types`.
+    lower_cycle_hits: u64,
+    /// Counts `V::Reference` fallbacks to `lower_object` during `lower()` so
+    /// pre-definition fallbacks are never cached into `lowered_types`.
+    lower_fallback_hits: u64,
+    /// Lazily built index of described types and class methods for O(1) dispatch
+    /// in `tc_described_call` and `box_described_method`.
+    described_index: std::cell::RefCell<Option<DescribedIndex>>,
     /// The binding a value being typed is on its way to, and the property of
     /// it where the value is a field of an object literal.
     ///
@@ -5429,6 +5446,155 @@ pub struct Infer<'a> {
     /// name, kept because the body that registers a parameter in `fed` may be
     /// walked after the read that opens it.
     entry_widened: HashSet<String>,
+}
+
+/// Precomputed per-round index of described classes/types and class methods
+/// used by `tc_described_call` and `box_described_method` to avoid O(D * C * (D + C))
+/// scans per dynamic call or property read.
+pub(super) struct DescribedIndex {
+    described_len: usize,
+    class_order_len: usize,
+    classes_len: usize,
+    /// Non-class types in `a.described` that can carry a method (`Promise`,
+    /// `Tuple`, or a builtin surface).
+    pub(super) non_class_described: Vec<Ty>,
+    /// `is_any == true`: classes in `a.described` plus all subclasses in
+    /// `class_order`, pre-sorted deepest-subclass-first, indexed by method name.
+    pub(super) any_class_methods: HashMap<String, Vec<Ty>>,
+    /// `is_any == false`: classes directly in `a.described`, indexed by method name.
+    pub(super) exact_class_methods: HashMap<String, Vec<Ty>>,
+    /// Every class in `class_order` defining a non-abstract method `prop`,
+    /// indexed by `prop`, for O(1) lookup in `box_described_method`.
+    pub(super) method_classes: HashMap<String, Vec<String>>,
+    /// Set of every class in `a.described` and all its descendants in `class_order`.
+    pub(super) described_classes: HashSet<String>,
+}
+
+impl<'a> Infer<'a> {
+    pub(super) fn ensure_described_index(&self) -> std::cell::Ref<'_, DescribedIndex> {
+        let stamp = (self.a.described.len(), self.a.class_order.len(), self.a.classes.len());
+        let stale = {
+            let idx = self.described_index.borrow();
+            idx.as_ref().is_none_or(|d| {
+                (d.described_len, d.class_order_len, d.classes_len) != stamp
+            })
+        };
+        if stale {
+            let built = self.build_described_index(stamp);
+            *self.described_index.borrow_mut() = Some(built);
+        }
+        std::cell::Ref::map(self.described_index.borrow(), |opt| opt.as_ref().expect("populated above"))
+    }
+
+    fn build_described_index(&self, stamp: (usize, usize, usize)) -> DescribedIndex {
+        let mut exact_classes: Vec<String> = Vec::new();
+        let mut exact_set: HashSet<&str> = HashSet::default();
+        let mut non_class_described: Vec<Ty> = Vec::new();
+        for t in &self.a.described {
+            match t {
+                Ty::Class(cls) => {
+                    if exact_set.insert(cls.as_str()) {
+                        exact_classes.push(cls.clone());
+                    }
+                }
+                Ty::Promise(_) | Ty::Tuple(_) => non_class_described.push(t.clone()),
+                _ => {
+                    if !crate::api::surfaces_for(t).is_empty() {
+                        non_class_described.push(t.clone());
+                    }
+                }
+            }
+        }
+
+        let mut described_classes: HashSet<String> = exact_classes.iter().cloned().collect();
+        let mut any_classes: Vec<String> = exact_classes.clone();
+        if !exact_set.is_empty() {
+            let max_hops = self.a.classes.len();
+            for k in &self.a.class_order {
+                if described_classes.contains(k.as_str()) {
+                    continue;
+                }
+                let mut at = self.a.classes.get(k).and_then(|ci| ci.base.as_deref());
+                let mut hops = 0usize;
+                while let Some(b) = at {
+                    if exact_set.contains(b) {
+                        described_classes.insert(k.clone());
+                        any_classes.push(k.clone());
+                        break;
+                    }
+                    hops += 1;
+                    if hops > max_hops {
+                        break;
+                    }
+                    at = self.a.classes.get(b).and_then(|ci| ci.base.as_deref());
+                }
+            }
+        }
+
+        // Deepest subclass first so `DescAsk::Class` matches overrides before bases.
+        let max_hops = self.a.classes.len();
+        let depth = |c: &str| -> usize {
+            let mut n = 0usize;
+            let mut at = self.a.classes.get(c).and_then(|ci| ci.base.as_deref());
+            while let Some(b) = at {
+                n += 1;
+                if n > max_hops {
+                    break;
+                }
+                at = self.a.classes.get(b).and_then(|ci| ci.base.as_deref());
+            }
+            n
+        };
+        any_classes.sort_by_key(|c| std::cmp::Reverse(depth(c)));
+
+        let mut exact_class_methods: HashMap<String, Vec<Ty>> = HashMap::default();
+        for cls in &exact_classes {
+            let Some(ci) = self.a.classes.get(cls) else { continue };
+            let cty = Ty::Class(cls.clone());
+            for prop in ci.methods.keys() {
+                if self.a.class_member_visible(cls, prop) && ci.field(prop).is_none() {
+                    exact_class_methods.entry(prop.clone()).or_default().push(cty.clone());
+                }
+            }
+        }
+
+        let mut any_class_methods: HashMap<String, Vec<Ty>> = HashMap::default();
+        for cls in &any_classes {
+            let Some(ci) = self.a.classes.get(cls) else { continue };
+            let cty = Ty::Class(cls.clone());
+            for prop in ci.methods.keys() {
+                if self.a.class_member_visible(cls, prop) && ci.field(prop).is_none() {
+                    any_class_methods.entry(prop.clone()).or_default().push(cty.clone());
+                }
+            }
+        }
+
+        let mut method_classes: HashMap<String, Vec<String>> = HashMap::default();
+        for cls in &self.a.class_order {
+            let Some(ci) = self.a.classes.get(cls) else { continue };
+            for prop in ci.methods.keys() {
+                if ci
+                    .abstract_members
+                    .iter()
+                    .any(|s| matches!(s, crate::infer::VSlot::Method(n) if n == prop))
+                {
+                    continue;
+                }
+                method_classes.entry(prop.clone()).or_default().push(cls.clone());
+            }
+        }
+
+        DescribedIndex {
+            described_len: stamp.0,
+            class_order_len: stamp.1,
+            classes_len: stamp.2,
+            non_class_described,
+            any_class_methods,
+            exact_class_methods,
+            method_classes,
+            described_classes,
+        }
+    }
 }
 
 /// What flows through a parameter of function type that is only ever called.
@@ -5695,6 +5861,9 @@ pub(crate) type LayoutKey = Vec<(String, Ty, bool)>;
 /// layout's key as declared and the field's name.
 pub(crate) type Widened = HashMap<(LayoutKey, String), Vec<Ty>>;
 
+/// `Widened` indexed by `LayoutKey` first so `widen_fields` can probe by slice.
+pub(crate) type WidenedByLayout = HashMap<LayoutKey, HashMap<String, Vec<Ty>>>;
+
 /// What one reading of the program hands the next.
 #[derive(Default)]
 pub(crate) struct Carry {
@@ -5758,6 +5927,13 @@ fn typed<'a>(
     checked: Option<Box<lower::Checked<'a>>>,
 ) -> Result<Infer<'a>, TypedErr<'a>> {
     let (described, rebound) = (&carry.described, carry.rebound.clone());
+    let mut held_past_by_layout = WidenedByLayout::default();
+    for ((layout, field_name), tys) in &carry.widened {
+        held_past_by_layout
+            .entry(layout.clone())
+            .or_default()
+            .insert(field_name.clone(), tys.clone());
+    }
     let n = graph.units.len();
     let mut inf = Infer {
         evaluated: graph.evaluated(),
@@ -5873,6 +6049,7 @@ fn typed<'a>(
         taken: HashSet::default(),
         shape_intern: HashMap::default(),
         held_past: carry.widened.clone(),
+        held_past_by_layout,
         refined_past: carry.refined.clone(),
         refined_found: HashMap::default(),
         refused_past: carry.refused.clone(),
@@ -5933,11 +6110,16 @@ fn typed<'a>(
         fed_of: HashMap::default(),
         entry_widened: HashSet::default(),
         pending: Vec::new(),
+        pending_index: HashMap::default(),
         unsettled: HashSet::default(),
         probing: false,
         probing_fill: false,
         probing_fill_miss: false,
         platform_lower_depth: 0,
+        lowered_types: HashMap::default(),
+        lower_cycle_hits: 0,
+        lower_fallback_hits: 0,
+        described_index: std::cell::RefCell::new(None),
         bound_to: None,
         container: HashMap::default(),
         empties: false,
@@ -6120,6 +6302,7 @@ fn typed<'a>(
         // kept between the passes, so nothing registers its overloads again.
         let instances = &inf.a.class_origin;
         inf.a.overloads.retain(|key, _| key.rsplit_once('.').is_some_and(|(class, _)| instances.contains_key(class)));
+        inf.lowered_types.clear();
     }
     // Dependency-first, so that by the time a file's imports are bound the
     // file they name has had its declarations collected. File at a time and
@@ -6235,6 +6418,7 @@ fn typed<'a>(
     }
     inf.bound_method_instances();
     inf.resolve_hierarchy();
+    inf.lowered_types.clear();
     crate::own::table::set_native_classes(
         inf.a.classes.keys()
             .filter_map(|c| Infer::native_of(&inf.a, c).map(|t| (c.clone(), t)))
@@ -6350,6 +6534,8 @@ fn typed<'a>(
     inf.a.cast_reads.clear();
     inf.a.any_calls.clear();
     inf.a.described_calls.clear();
+    inf.lowered_types.clear();
+    inf.described_index.borrow_mut().take();
     inf.each_file(|inf, p| inf.typecheck(p));
     // After the bodies, since an alias may name a value's type, `typeof`
     // a `const` that only the pass above has typed.

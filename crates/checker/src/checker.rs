@@ -118,6 +118,8 @@ pub(crate) enum Resolving {
 
 pub struct Checker<'a> {
     pub files: Vec<SourceFile<'a>>,
+    pub(crate) file_by_name: FxHashMap<String, crate::symbol::FileId>,
+    pub(crate) file_by_path: FxHashMap<String, crate::symbol::FileId>,
     /// What the host resolved each file's specifiers to, where it is the
     /// one that resolves modules (`resolveExternalModuleName`).
     pub module_resolutions: FxHashMap<(crate::symbol::FileId, String), crate::symbol::FileId>,
@@ -312,9 +314,18 @@ impl<'a> Checker<'a> {
         let global_this = symbols.add(global_this);
         symbols.globals.insert("globalThis".to_string(), global_this);
         symbols.get_mut(global_this).exports = Some(symbols.globals.clone());
+        let mut file_by_name = FxHashMap::with_capacity_and_hasher(files.len(), Default::default());
+        let mut file_by_path = FxHashMap::with_capacity_and_hasher(files.len(), Default::default());
+        for (i, f) in files.iter().enumerate() {
+            let id = i as crate::symbol::FileId;
+            file_by_name.entry(f.name.clone()).or_insert(id);
+            file_by_path.entry(crate::declared::normalize(std::path::Path::new(&f.name))).or_insert(id);
+        }
         let placeholder = TypeId(0);
         let mut c = Checker {
             files,
+            file_by_name,
+            file_by_path,
             module_resolutions: FxHashMap::default(),
             symbols,
             types: Vec::new(),

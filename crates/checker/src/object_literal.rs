@@ -201,7 +201,7 @@ impl<'a> Checker<'a> {
         properties.sort_by(|a, b| self.compare_symbols(Some(*a), Some(*b)));
         let t = self.create_anonymous_type(literal, None);
         self.types[t.0 as usize].object_flags |= object_flags | ObjectFlags::OBJECT_LITERAL | ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL;
-        self.resolved.insert(t, Rc::new(Resolved { properties, index_infos, ..Resolved::default() }));
+        self.resolved.insert(t, Rc::new(Resolved::from_properties(properties, Vec::new(), Vec::new(), index_infos, &self.symbols)));
         t
     }
 
@@ -341,7 +341,7 @@ impl<'a> Checker<'a> {
         let spread = self.create_anonymous_type(symbol, None);
         self.types[spread.0 as usize].object_flags |=
             ObjectFlags::OBJECT_LITERAL | ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL | ObjectFlags::CONTAINS_SPREAD | object_flags;
-        self.resolved.insert(spread, Rc::new(Resolved { properties: members, index_infos, ..Resolved::default() }));
+        self.resolved.insert(spread, Rc::new(Resolved::from_properties(members, Vec::new(), Vec::new(), index_infos, &self.symbols)));
         spread
     }
 
@@ -467,7 +467,7 @@ impl<'a> Checker<'a> {
         let symbol = self.ty(first).symbol;
         let spread = self.create_anonymous_type(symbol, None);
         self.types[spread.0 as usize].object_flags |= ObjectFlags::OBJECT_LITERAL | ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL;
-        self.resolved.insert(spread, Rc::new(Resolved { properties: members, index_infos, ..Resolved::default() }));
+        self.resolved.insert(spread, Rc::new(Resolved::from_properties(members, Vec::new(), Vec::new(), index_infos, &self.symbols)));
         spread
     }
 

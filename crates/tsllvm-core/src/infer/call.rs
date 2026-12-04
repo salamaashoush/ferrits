@@ -7435,52 +7435,67 @@ impl<'a> Infer<'a> {
         prop: &str,
         is_any: bool,
     ) -> Option<Ty> {
+        struct SigCacheEntry {
+            params: Vec<Option<Ty>>,
+            fits: bool,
+            callbacks: Vec<Option<Ty>>,
+        }
+        struct SpreadSigCacheEntry {
+            params: Vec<Ty>,
+            min_args: usize,
+            rest: bool,
+            fits: bool,
+            callbacks: Vec<Option<Ty>>,
+        }
+        // During `infer_params` probing, `any.m(...)` always resolves to `Ty::Any`
+        // and all `described_calls` recorded before Pass A are discarded. Type
+        // each argument expression once so nested calls still run `observe_args`.
+        if self.probing && is_any {
+            for arg in &c.arguments {
+                match arg {
+                    Argument::SpreadElement(s) => {
+                        let _ = self.tc_expr(&s.argument, None);
+                    }
+                    _ => {
+                        if let Some(e) = arg.as_expression() {
+                            let _ = self.tc_expr(e, None);
+                        }
+                    }
+                }
+            }
+            return Some(Ty::Any);
+        }
         let reaction = matches!(prop, "then" | "catch");
-        let mut candidates: Vec<Ty> = self.a.described.to_vec();
+        let mut holders: Vec<Ty> = {
+            let index = self.ensure_described_index();
+            let class_holders = if is_any {
+                index.any_class_methods.get(prop)
+            } else {
+                index.exact_class_methods.get(prop)
+            };
+            let mut out: Vec<Ty> = class_holders.cloned().unwrap_or_default();
+            for t in &index.non_class_described {
+                let has = match t {
+                    Ty::Promise(_) => reaction,
+                    _ => crate::api::method(t, prop).is_some(),
+                };
+                if has {
+                    out.push(t.clone());
+                }
+            }
+            out
+        };
         if is_any {
             // Include `Promise` types boxed earlier in the current round (e.g.
             // returned by an inner `any.m()` call in a chained `a.m().then(...)`)
             // which will be in `a.described` by the time `build` runs.
             if reaction {
                 for t in self.boxed.borrow().iter() {
-                    if matches!(t, Ty::Promise(_)) && !candidates.contains(t) {
-                        candidates.push(t.clone());
+                    if matches!(t, Ty::Promise(_)) && !holders.contains(t) {
+                        holders.push(t.clone());
                     }
                 }
             }
-            for t in self.a.described.iter() {
-                let Ty::Class(cls) = t else { continue };
-                for k in &self.a.class_order {
-                    if k != cls
-                        && Self::derives_from(&self.a, k, cls)
-                        && !candidates.contains(&Ty::Class(k.clone()))
-                    {
-                        candidates.push(Ty::Class(k.clone()));
-                    }
-                }
-            }
-        }
-        let mut holders: Vec<Ty> = candidates.into_iter()
-            .filter(|t| match t {
-                Ty::Class(cls) => self.a.class_member_visible(cls, prop)
-                    && self.a.classes.get(cls).is_some_and(|ci| ci.methods.contains_key(prop) && ci.field(prop).is_none()),
-                Ty::Promise(_) => reaction,
-                _ => crate::api::method(t, prop).is_some(),
-            })
-            .collect();
-        if is_any {
-            // Deepest subclass first so `DescAsk::Class` matches overrides before bases.
-            let depth = |t: &Ty| -> usize {
-                let Ty::Class(c) = t else { return 0 };
-                let mut n = 0;
-                let mut at = self.a.classes.get(c).and_then(|ci| ci.base.clone());
-                while let Some(b) = at {
-                    n += 1;
-                    at = self.a.classes.get(&b).and_then(|ci| ci.base.clone());
-                }
-                n
-            };
-            holders.sort_by_key(|t| std::cmp::Reverse(depth(t)));
             // Arrays and strings are direct tags in `unknown` rather than described
             // boxes; include them when `any.m(...)` names a method on them (e.g.
             // `any.push(x)`, `any.slice(1)`).
@@ -7518,15 +7533,25 @@ impl<'a> Infer<'a> {
             .map(|e| e.without_parentheses().node_id())
             .collect();
         let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+        let has_spread = c.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_)));
+        let n_args = c.arguments.len();
+        let cur_cast_arity = if is_js && is_any { Some(n_args) } else { self.cast_arity };
         let mut fitting = None;
         let mut refused = None;
         let mut forced_any = false;
+        let mut last_typed_was_fitting = false;
         'scan: for attempt in 0..2 {
             results.clear();
             parts = UnionParts::default();
             fitting = None;
             refused = None;
+            last_typed_was_fitting = false;
             let mut typed_as: Option<Vec<Option<Ty>>> = None;
+            // Cache `(effective arg types -> (fits, callbacks_now))` for `Ty::Class`
+            // holders within this attempt so subclasses inheriting the same method
+            // signature do not re-type the call's arguments redundantly.
+            let mut sig_cache: Vec<SigCacheEntry> = Vec::new();
+            let mut spread_sig_cache: Vec<SpreadSigCacheEntry> = Vec::new();
             if attempt == 1 {
                 forced_any = true;
                 for n in &callbacks {
@@ -7548,23 +7573,104 @@ impl<'a> Infer<'a> {
                     results.push((holder.clone(), None));
                     continue;
                 }
-                let quiet = std::mem::replace(&mut self.quiet, true);
-                let prev_arity = if is_js && is_any {
-                    self.cast_arity.replace(c.arguments.len())
+                let (fits, t_opt, callbacks_now) = if let Ty::Class(cls) = holder {
+                    let sig = self.a.classes[cls].methods[prop].clone();
+                    let at = ArgumentTypes { params: &sig.params, min_args: sig.min_args, rest: sig.rest };
+                    if !has_spread {
+                        let arity_ok = n_args >= at.required_count()
+                            && at.maximum_count().is_none_or(|max| {
+                                n_args <= max || cur_cast_arity.is_some_and(|cast| n_args <= cast)
+                            });
+                        if !arity_ok {
+                            (false, None, Vec::new())
+                        } else if n_args == 0 {
+                            let t = self.inferred_call_result(&sig);
+                            (true, Some(t), Vec::new())
+                        } else if let Some(hit) = sig_cache.iter().find(|e| {
+                            e.params.len() == n_args
+                                && e.params.iter().enumerate().all(|(i, p)| p.as_ref() == at.argument_type(i))
+                        }) {
+                            let cached_fits = hit.fits;
+                            let cached_cbs = hit.callbacks.clone();
+                            let t = if cached_fits { Some(self.inferred_call_result(&sig)) } else { None };
+                            (cached_fits, t, cached_cbs)
+                        } else {
+                            let quiet = std::mem::replace(&mut self.quiet, true);
+                            let prev_arity = self.cast_arity;
+                            self.cast_arity = cur_cast_arity;
+                            let before = self.quiet_errors;
+                            let what = format!("`{cls}.{prop}`");
+                            let t = self.tc_sig_call(c, &sig, &what);
+                            let fits = self.quiet_errors == before;
+                            self.cast_arity = prev_arity;
+                            self.quiet = quiet;
+                            let cbs: Vec<Option<Ty>> = if fits {
+                                callbacks.iter().map(|n| self.ty_at_opt(*n)).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let eff: Vec<Option<Ty>> = (0..n_args).map(|i| at.argument_type(i).cloned()).collect();
+                            sig_cache.push(SigCacheEntry { params: eff, fits, callbacks: cbs.clone() });
+                            last_typed_was_fitting = fits && fitting.is_none();
+                            (fits, fits.then_some(t), cbs)
+                        }
+                    } else if let Some(hit) = spread_sig_cache.iter().find(|e| {
+                        e.min_args == sig.min_args
+                            && e.rest == sig.rest
+                            && e.params.as_slice() == sig.params.as_slice()
+                    }) {
+                        let cached_fits = hit.fits;
+                        let cached_cbs = hit.callbacks.clone();
+                        let t = if cached_fits { Some(self.inferred_call_result(&sig)) } else { None };
+                        (cached_fits, t, cached_cbs)
+                    } else {
+                        let quiet = std::mem::replace(&mut self.quiet, true);
+                        let prev_arity = self.cast_arity;
+                        self.cast_arity = cur_cast_arity;
+                        let before = self.quiet_errors;
+                        let what = format!("`{cls}.{prop}`");
+                        let t = self.tc_sig_call(c, &sig, &what);
+                        let fits = self.quiet_errors == before;
+                        self.cast_arity = prev_arity;
+                        self.quiet = quiet;
+                        let cbs: Vec<Option<Ty>> = if fits {
+                            callbacks.iter().map(|n| self.ty_at_opt(*n)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        spread_sig_cache.push(SpreadSigCacheEntry {
+                            params: sig.params.clone(),
+                            min_args: sig.min_args,
+                            rest: sig.rest,
+                            fits,
+                            callbacks: cbs.clone(),
+                        });
+                        last_typed_was_fitting = fits && fitting.is_none();
+                        (fits, fits.then_some(t), cbs)
+                    }
                 } else {
-                    self.cast_arity
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let prev_arity = self.cast_arity;
+                    self.cast_arity = cur_cast_arity;
+                    let before = self.quiet_errors;
+                    let t = self.tc_described_arm(c, m, prop, holder);
+                    let fits = self.quiet_errors == before;
+                    self.cast_arity = prev_arity;
+                    self.quiet = quiet;
+                    let cbs: Vec<Option<Ty>> = if fits {
+                        callbacks.iter().map(|n| self.ty_at_opt(*n)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    last_typed_was_fitting = fits && fitting.is_none();
+                    (fits, fits.then_some(t), cbs)
                 };
-                let before = self.quiet_errors;
-                let t = self.tc_described_arm(c, m, prop, holder);
-                let fits = self.quiet_errors == before;
-                self.cast_arity = prev_arity;
-                self.quiet = quiet;
                 if !fits {
                     refused.get_or_insert_with(|| holder.clone());
                     results.push((holder.clone(), None));
                     continue;
                 }
-                let callbacks_now: Vec<Option<Ty>> = callbacks.iter().map(|n| self.ty_at_opt(*n)).collect();
+                let t = t_opt.expect("fitting arm has return type");
                 match &typed_as {
                     Some(first) if *first != callbacks_now => {
                         if attempt == 0 && is_js && !callbacks.is_empty() {
@@ -7610,13 +7716,14 @@ impl<'a> Infer<'a> {
         };
         // Typed once more under a holder that fits, so what the arguments'
         // nodes hold is a typing the builder can build.
-        let prev_arity = if is_js && is_any {
-            self.cast_arity.replace(c.arguments.len())
-        } else {
-            self.cast_arity
-        };
-        self.tc_described_arm(c, m, prop, &fitting);
-        self.cast_arity = prev_arity;
+        if !(c.arguments.is_empty() && matches!(fitting, Ty::Class(_)))
+            && !(self.quiet && last_typed_was_fitting)
+        {
+            let prev_arity = self.cast_arity;
+            self.cast_arity = cur_cast_arity;
+            self.tc_described_arm(c, m, prop, &fitting);
+            self.cast_arity = prev_arity;
+        }
         if forced_any {
             for n in &callbacks {
                 self.any_callback_nodes.remove(n);

@@ -110,7 +110,10 @@ impl Checker<'_> {
             self.links(id).ty = Some(*pt);
             ids.push(id);
         }
-        self.resolved.insert(t, Rc::new(crate::types::Resolved { properties: ids, ..Default::default() }));
+        self.resolved.insert(
+            t,
+            Rc::new(crate::types::Resolved::from_properties(ids, Vec::new(), Vec::new(), Vec::new(), &self.symbols)),
+        );
     }
 
     /// A function type a host declares: its parameters' types, how many a
@@ -332,7 +335,6 @@ impl Checker<'_> {
     /// The instance type of the class declared at `node`, its type parameters
     /// given `args`.
     pub fn class_instance_type(&mut self, f: FileId, node: NodeId, args: Vec<TypeId>) -> Option<TypeId> {
-        self.check_source_file(f);
         let s = *self.symbols.declared.get(&Decl { file: f, node })?;
         let params = self.local_type_parameters_of_symbol(s);
         let args = if params.is_empty() { args } else { self.fill_missing_type_arguments(&params, args) };

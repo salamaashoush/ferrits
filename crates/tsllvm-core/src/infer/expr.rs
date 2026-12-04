@@ -6847,27 +6847,36 @@ impl<'a> Infer<'a> {
     pub(super) fn box_described_method(&self, prop: &str) {
         let mut to_box: Vec<Ty> = Vec::new();
         {
+            let index = self.ensure_described_index();
+            let Some(classes) = index.method_classes.get(prop) else {
+                return;
+            };
             let boxed = self.boxed.borrow();
-            for cls in &self.a.class_order {
+            let max_hops = self.a.classes.len();
+            for cls in classes {
                 let Some(info) = self.a.classes.get(cls) else { continue };
                 let Some(sig) = info.methods.get(prop) else { continue };
-                if info
-                    .abstract_members
-                    .iter()
-                    .any(|s| matches!(s, crate::infer::VSlot::Method(n) if n == prop))
-                {
-                    continue;
-                }
-                let mut cur: Option<&str> = Some(cls.as_str());
-                let mut is_described = false;
-                while let Some(c) = cur {
-                    let cty = Ty::Class(c.to_string());
-                    if boxed.contains(&cty) || self.a.described.binary_search(&cty).is_ok() {
-                        is_described = true;
-                        break;
+                let is_described = if index.described_classes.contains(cls.as_str()) {
+                    true
+                } else if !boxed.is_empty() {
+                    let mut cur: Option<&str> = Some(cls.as_str());
+                    let mut found = false;
+                    let mut hops = 0usize;
+                    while let Some(c) = cur {
+                        if boxed.contains(&Ty::Class(c.to_string())) {
+                            found = true;
+                            break;
+                        }
+                        hops += 1;
+                        if hops > max_hops {
+                            break;
+                        }
+                        cur = self.a.classes.get(c).and_then(|ci| ci.base.as_deref());
                     }
-                    cur = self.a.classes.get(c).and_then(|ci| ci.base.as_deref());
-                }
+                    found
+                } else {
+                    false
+                };
                 if !is_described {
                     continue;
                 }

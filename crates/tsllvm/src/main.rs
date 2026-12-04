@@ -260,36 +260,39 @@ impl Run for Build {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        let allocator = Allocator::default();
-        let graph = driver::load(&self.file, &allocator, &opts);
-        let tc = Toolchain::select(graph.compilation.target.triple.clone());
-        let analysis = driver::analyze(&graph, &opts);
-        if let Some(kind) = self.emit.as_deref() {
-            let text = match kind {
-                "mir" => match driver::mir_text(&graph, &analysis) {
-                    Ok(text) => text,
-                    Err(errors) => {
-                        for e in &errors {
-                            driver::report(&graph, e);
+        let (module, tc) = {
+            let allocator = Allocator::default();
+            let graph = driver::load(&self.file, &allocator, &opts);
+            let tc = Toolchain::select(graph.compilation.target.triple.clone());
+            let analysis = driver::analyze(&graph, &opts);
+            if let Some(kind) = self.emit.as_deref() {
+                let text = match kind {
+                    "mir" => match driver::mir_text(&graph, &analysis) {
+                        Ok(text) => text,
+                        Err(errors) => {
+                            for e in &errors {
+                                driver::report(&graph, e);
+                            }
+                            std::process::exit(1);
                         }
-                        std::process::exit(1);
+                    },
+                    _ => driver::module(&graph, &analysis, &self.file, &opts).ir,
+                };
+                match &self.output {
+                    Some(path) => {
+                        if let Err(e) = std::fs::write(path, text) {
+                            fail(&format!("writing {}: {e}", path.display()));
+                        }
                     }
-                },
-                _ => driver::module(&graph, &analysis, &self.file, &opts).ir,
-            };
-            match &self.output {
-                Some(path) => {
-                    if let Err(e) = std::fs::write(path, text) {
-                        fail(&format!("writing {}: {e}", path.display()));
-                    }
+                    None => print!("{text}"),
                 }
-                None => print!("{text}"),
+                return;
             }
-            return;
-        }
-        let module = driver::module_for_link(&graph, &analysis, &self.file, &opts, &tc);
+            let module = driver::module_for_link(&graph, &analysis, &self.file, &opts, &tc);
+            (module, tc)
+        };
         let exe = driver::exe_path(&self.file, self.output.as_deref(), false, tc.wasm.is_some());
-        driver::link(&module, &opts, &tc, &exe);
+        driver::link_owned(module, &opts, &tc, &exe);
         eprintln!("wrote {}", exe.display());
     }
 }
@@ -317,13 +320,16 @@ impl Run for RunProgram {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        let allocator = Allocator::default();
-        let graph = driver::load(&self.file, &allocator, &opts);
-        let tc = Toolchain::select(graph.compilation.target.triple.clone());
-        let analysis = driver::analyze(&graph, &opts);
-        let module = driver::module_for_link(&graph, &analysis, &self.file, &opts, &tc);
+        let (module, tc) = {
+            let allocator = Allocator::default();
+            let graph = driver::load(&self.file, &allocator, &opts);
+            let tc = Toolchain::select(graph.compilation.target.triple.clone());
+            let analysis = driver::analyze(&graph, &opts);
+            let module = driver::module_for_link(&graph, &analysis, &self.file, &opts, &tc);
+            (module, tc)
+        };
         let exe = driver::exe_path(&self.file, None, true, tc.wasm.is_some());
-        driver::link(&module, &opts, &tc, &exe);
+        driver::link_owned(module, &opts, &tc, &exe);
         driver::run(&exe, &self.args, &tc);
     }
 }
@@ -531,37 +537,40 @@ impl Run for Test {
         let mut opts = self.options.resolve();
         opts.project_entry = files.first().cloned();
         opts.testing = true;
-        let allocator = Allocator::default();
-        let graph = driver::load(&entry, &allocator, &opts);
-        let tc = Toolchain::select(graph.compilation.target.triple.clone());
+        let (module, tc, exe, plan) = {
+            let allocator = Allocator::default();
+            let graph = driver::load(&entry, &allocator, &opts);
+            let tc = Toolchain::select(graph.compilation.target.triple.clone());
 
-        // A build of this exact graph may already be on disk. The key is
-        // every source the loader reached plus the compiler's own runtime
-        // stamp, so a change under any of them moves it and nothing else
-        // does; the load that computed it is a few milliseconds, which is
-        // what makes a watch loop cost the tests and not the compile.
-        let _ = std::fs::create_dir_all(&root);
-        let stamp = testrun::graph_stamp(&graph);
-        let exe = testrun::cached(&stamp, &root, &graph.compilation.cache_identity(&opts, &graph.config.build));
-        let shards = self.shards.unwrap_or_else(|| {
-            let costs = testrun::read_timings(&testrun::timings_path(&exe), &files);
-            let measured: f64 = costs.iter().filter(|c| **c >= 0.0).sum();
-            testrun::default_shards(files.len(), measured)
-        });
-        let plan = testrun::Plan {
-            files,
-            exe: exe.clone(),
-            shards,
-            reporter: self.test_reporter.clone().unwrap_or_else(|| "spec".to_string()),
-            args: self.forwarded(),
+            // A build of this exact graph may already be on disk. The key is
+            // every source the loader reached plus the compiler's own runtime
+            // stamp, so a change under any of them moves it and nothing else
+            // does; the load that computed it is a few milliseconds, which is
+            // what makes a watch loop cost the tests and not the compile.
+            let _ = std::fs::create_dir_all(&root);
+            let stamp = testrun::graph_stamp(&graph);
+            let exe = testrun::cached(&stamp, &root, &graph.compilation.cache_identity(&opts, &graph.config.build));
+            let shards = self.shards.unwrap_or_else(|| {
+                let costs = testrun::read_timings(&testrun::timings_path(&exe), &files);
+                let measured: f64 = costs.iter().filter(|c| **c >= 0.0).sum();
+                testrun::default_shards(files.len(), measured)
+            });
+            let plan = testrun::Plan {
+                files,
+                exe: exe.clone(),
+                shards,
+                reporter: self.test_reporter.clone().unwrap_or_else(|| "spec".to_string()),
+                args: self.forwarded(),
+            };
+            testrun::write_deps(&exe, &stamp);
+            if exe.is_file() {
+                std::process::exit(testrun::run(&plan));
+            }
+
+            let analysis = driver::analyze(&graph, &opts);
+            let module = driver::module_for_link(&graph, &analysis, &entry, &opts, &tc);
+            (module, tc, exe, plan)
         };
-        testrun::write_deps(&exe, &stamp);
-        if exe.is_file() {
-            std::process::exit(testrun::run(&plan));
-        }
-
-        let analysis = driver::analyze(&graph, &opts);
-        let module = driver::module_for_link(&graph, &analysis, &entry, &opts, &tc);
         // The binary is shared by every `tsllvm test` over the same files,
         // and one of those decides whether to build by whether the file
         // exists. Linked straight to its name, the file existed while the
@@ -569,7 +578,7 @@ impl Run for Test {
         // that moment ran it: `Text file busy` on a good day. So it is
         // linked beside its name and renamed into place whole.
         let staged = exe.with_extension(format!("{}.part", std::process::id()));
-        driver::link(&module, &opts, &tc, &staged);
+        driver::link_owned(module, &opts, &tc, &staged);
         // Another invocation may have won the race, and its binary is as
         // good as this one: the key is the sources.
         if std::fs::rename(&staged, &exe).is_err() && !exe.is_file() {

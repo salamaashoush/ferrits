@@ -27,6 +27,19 @@ pub(in crate::build) enum Came {
     View { source: Operand, view: u32, keys: Operand },
 }
 
+/// Whether a property name is an ECMAScript array index (`0 .. 2^32 - 2`),
+/// which `Object.keys` orders numerically ahead of string keys.
+fn is_array_index(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() || b.len() > 10 || (b.len() > 1 && b[0] == b'0') {
+        return false;
+    }
+    if !b.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    name.parse::<u64>().is_ok_and(|n| n < u64::from(u32::MAX))
+}
+
 impl<'a> Builder<'a> {
     /// Gives a copy the record of what its type does not declare, where
     /// anything it was made from had one or was a record itself.
@@ -45,33 +58,232 @@ impl<'a> Builder<'a> {
         if !self.brings_rest(came) {
             return Ok(());
         }
-        let need = self.temp(Ty::Bool, Repr::Int);
-        self.emit(StmtKind::Assign(Place::Local(need), RValue::Use(Operand::Const(Const::Bool(false)))));
-        for c in came {
-            let held = match c {
-                Came::Layout { source, shape } if self.may_hold_rest(*shape) => self.rest_of(source, *shape)?,
-                Came::Record(record) => record.clone(),
-                // The order a view's object has its properties in is that
-                // object's, which no list written here can be told.
-                Came::View { .. } => {
-                    self.emit(StmtKind::Assign(Place::Local(need), RValue::Use(Operand::Const(Const::Bool(true)))));
-                    continue;
-                }
-                _ => continue,
-            };
-            let has = self.into_temp(RValue::Binary(BinOp::Ne, held, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
-            let any = self.into_temp(RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(need)), has), Ty::Bool, Repr::Int);
-            self.emit(StmtKind::Assign(Place::Local(need), RValue::Use(any)));
-        }
-        let (build, done) = (self.fresh(), self.fresh());
-        self.terminate(Term::If { cond: Operand::Copy(Place::Local(need)), then: build, else_: done });
-        self.start(build);
         let held = crate::infer::rest_ty();
         let record_ty = held.inner().clone();
-        let rest = self.dict_new(&Ty::Unknown, record_ty.clone());
-        let rest = self.into_temp(rest, record_ty.clone(), Repr::F64);
         let table = self.layout_names(target);
         let declared: Vec<String> = self.a.shapes[target as usize].fields.iter().map(|f| f.name.clone()).collect();
+        let has_dynamic = came.iter().any(|c| matches!(c, Came::Record(_) | Came::View { .. }));
+        let log_info = crate::infer::shape_log(self.a, target);
+        // When spreading dynamic sources (`Came::Record` / `Came::View`) into
+        // an open layout, try recording the exact JS property order in `made`'s
+        // inline byte log without allocating a `rest` `TsMap`. Bail out to
+        // `build` as soon as any layout brings a `rest` map or any dynamic key
+        // is undeclared; if none are undeclared and no declared field is an
+        // array index, the inline log is exact and `rest` stays `undefined`.
+        let can_log = has_dynamic
+            && declared.len() <= 255
+            && !declared.iter().any(|n| is_array_index(n))
+            && made.local().is_some()
+            && log_info.is_some();
+
+        let (build, done) = (self.fresh(), self.fresh());
+        if can_log {
+            for c in came {
+                if let Came::Layout { source, shape } = c
+                    && self.may_hold_rest(*shape)
+                {
+                    let rest_val = self.rest_of(source, *shape)?;
+                    let has = self.into_temp(
+                        RValue::Binary(BinOp::Ne, rest_val, Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let cont = self.fresh();
+                    self.terminate(Term::If { cond: has, then: build, else_: cont });
+                    self.start(cont);
+                }
+            }
+            let (log_slot, log_words) = log_info.expect("checked `log_info.is_some()`");
+            let log = if declared.is_empty() {
+                Vec::new()
+            } else {
+                self.log_registers(log_words)
+            };
+            let seen: Vec<LocalId> = if declared.is_empty() {
+                Vec::new()
+            } else {
+                std::iter::repeat_with(|| {
+                    let w = self.temp(Ty::Num, Repr::Int);
+                    self.emit(StmtKind::Assign(Place::Local(w), RValue::Use(Operand::Const(Const::Int(0)))));
+                    w
+                })
+                .take(declared.len().div_ceil(32))
+                .collect()
+            };
+            for c in came {
+                match c {
+                    Came::Key(name) => {
+                        if let Some(at) = declared.iter().position(|n| n == name) {
+                            self.log_mark_const(&log, &seen, at);
+                        }
+                    }
+                    Came::Layout { source, shape } => {
+                        if declared.is_empty() {
+                            continue;
+                        }
+                        self.each_widened(source, *shape, |b, at, layout| {
+                            let Some(base) = at.local() else { return Ok(()) };
+                            let owner = FieldOwner::Shape(layout);
+                            let from = b.a.shapes[layout as usize].clone();
+                            if from.fields.is_empty() {
+                                return Ok(());
+                            }
+                            if from.ordered {
+                                // Every `Came::Layout` was checked above to have
+                                // `rest == undefined`, so an `ordered` (including
+                                // `open`) layout's inline log holds its exact order.
+                                return b.each_logged_key(base, layout, |b, i| {
+                                    let name = &from.fields[i as usize].name;
+                                    if let Some(target_at) = declared.iter().position(|n| n == name) {
+                                        b.log_mark_const(&log, &seen, target_at);
+                                    }
+                                    Ok(())
+                                });
+                            }
+                            b.each_key_order(base, layout, |b, entry| {
+                                let Entry::Declared(names, whole) = entry else { return Ok(()) };
+                                for name in names {
+                                    let Some((i, _)) = from.field(name) else { continue };
+                                    let Some(target_at) = declared.iter().position(|n| n == name) else { continue };
+                                    let join = whole.then(|| b.is_present(base, &owner, i as u32)).flatten().map(|cond| {
+                                        let (there, join) = (b.fresh(), b.fresh());
+                                        b.terminate(Term::If { cond, then: there, else_: join });
+                                        b.start(there);
+                                        join
+                                    });
+                                    b.log_mark_const(&log, &seen, target_at);
+                                    if let Some(join) = join {
+                                        b.terminate(Term::Goto(join));
+                                        b.start(join);
+                                    }
+                                }
+                                Ok(())
+                            })
+                        })?;
+                    }
+                    Came::Record(record) => {
+                        let has = self.into_temp(
+                            RValue::Binary(BinOp::Ne, record.clone(), Operand::Const(Const::Undef)),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (walk, next) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: has, then: walk, else_: next });
+                        self.start(walk);
+                        let (given_rv, _, _) =
+                            self.convert(RValue::Use(record.clone()), held.clone(), Repr::F64, &record_ty, Repr::F64);
+                        let given = match record.local() {
+                            Some(from) => self.borrow_temp(given_rv, record_ty.clone(), Repr::F64, from),
+                            None => self.into_temp(given_rv, record_ty.clone(), Repr::F64),
+                        };
+                        let owner_op = if record.local().is_some() { record } else { &given };
+                        let owner_local = owner_op.local().expect("`borrow_temp`/`into_temp` answers a local");
+                        let pos = self.temp(Ty::Num, Repr::Int);
+                        self.emit(StmtKind::Assign(Place::Local(pos), RValue::Use(Operand::Const(Const::Int(0)))));
+                        let (head, turn) = (self.fresh(), self.fresh());
+                        self.terminate(Term::Goto(head));
+                        self.start(head);
+                        let at = self.rt_call(
+                            "ts_map_walk_next",
+                            vec![given.clone(), Operand::Copy(Place::Local(pos))],
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        let at = self.into_temp(at, Ty::Num, Repr::Int);
+                        let more = self.into_temp(
+                            RValue::Binary(BinOp::Ge, at.clone(), Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        self.terminate(Term::If { cond: more, then: turn, else_: next });
+                        self.start(turn);
+                        let step = self.into_temp(
+                            RValue::Binary(BinOp::Add, at.clone(), Operand::Const(Const::Int(1))),
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Assign(Place::Local(pos), RValue::Use(step)));
+                        let slot = self.slot_temp(Ty::Str, Repr::F64, owner_op);
+                        let ks = self.rt_call("ts_map_walk_ks", vec![given.clone(), at], Ty::Num, Repr::Int);
+                        self.emit(StmtKind::Assign(Place::Local(slot), ks));
+                        let key = self.borrow_temp(RValue::Load(Place::Cell(slot)), Ty::Str, Repr::F64, owner_local);
+                        let found = self.rt_call("ts_json_name_index", vec![table.clone(), key], Ty::Num, Repr::Int);
+                        let found = self.into_temp(found, Ty::Num, Repr::Int);
+                        let named = self.into_temp(
+                            RValue::Binary(BinOp::Ge, found.clone(), Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let cont = self.fresh();
+                        self.terminate(Term::If { cond: named, then: cont, else_: build });
+                        self.start(cont);
+                        if !declared.is_empty() {
+                            self.log_mark_dynamic(&log, &seen, found);
+                        }
+                        self.terminate(Term::Goto(head));
+                        self.start(next);
+                    }
+                    Came::View { keys, .. } => {
+                        let Some(base) = keys.local() else { continue };
+                        self.each_index(keys, |b, index| {
+                            let key = b.borrow_temp(
+                                RValue::Load(Place::Index { base, index: Box::new(index) }),
+                                Ty::Str,
+                                Repr::F64,
+                                base,
+                            );
+                            let found = b.rt_call("ts_json_name_index", vec![table.clone(), key], Ty::Num, Repr::Int);
+                            let found = b.into_temp(found, Ty::Num, Repr::Int);
+                            let named = b.into_temp(
+                                RValue::Binary(BinOp::Ge, found.clone(), Operand::Const(Const::Int(0))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            let cont = b.fresh();
+                            b.terminate(Term::If { cond: named, then: cont, else_: build });
+                            b.start(cont);
+                            if !declared.is_empty() {
+                                b.log_mark_dynamic(&log, &seen, found);
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+            if !declared.is_empty() {
+                let made_base = made.local().expect("checked `made.local().is_some()`");
+                for w in 0..log_words {
+                    self.emit(StmtKind::Assign(
+                        Place::Field { base: made_base, index: log_slot + w, owner: FieldOwner::Shape(target) },
+                        RValue::Use(Operand::Copy(Place::Local(log[w as usize]))),
+                    ));
+                }
+            }
+            self.terminate(Term::Goto(done));
+        } else {
+            let need = self.temp(Ty::Bool, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(need), RValue::Use(Operand::Const(Const::Bool(false)))));
+            for c in came {
+                let held = match c {
+                    Came::Layout { source, shape } if self.may_hold_rest(*shape) => self.rest_of(source, *shape)?,
+                    Came::Record(record) => record.clone(),
+                    // The order a view's object has its properties in is that
+                    // object's, which no list written here can be told.
+                    Came::View { .. } => {
+                        self.emit(StmtKind::Assign(Place::Local(need), RValue::Use(Operand::Const(Const::Bool(true)))));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let has = self.into_temp(RValue::Binary(BinOp::Ne, held, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+                let any = self.into_temp(RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(need)), has), Ty::Bool, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(need), RValue::Use(any)));
+            }
+            self.terminate(Term::If { cond: Operand::Copy(Place::Local(need)), then: build, else_: done });
+        }
+        self.start(build);
+        let rest = self.dict_new(&Ty::Unknown, record_ty.clone());
+        let rest = self.into_temp(rest, record_ty.clone(), Repr::F64);
         for c in came {
             match c {
                 Came::Key(name) => {
@@ -140,7 +352,7 @@ impl<'a> Builder<'a> {
                     self.start(next);
                 }
                 Came::View { source, view, keys } => {
-                    let base = keys.local().expect("the names are in a local");
+                    let Some(base) = keys.local() else { continue };
                     self.each_index(keys, |b, index| {
                         let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
                         let found = b.rt_call("ts_json_name_index", vec![table.clone(), key.clone()], Ty::Num, Repr::Int);
@@ -168,6 +380,109 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(done));
         self.start(done);
         Ok(())
+    }
+
+    /// Append a compile-time-known declared field index to an in-register order
+    /// log if it has not been seen yet.
+    fn log_mark_const(&mut self, log: &[LocalId], seen: &[LocalId], at: usize) {
+        let word = seen[at / 32];
+        let bit = Operand::Const(Const::Int(1i64 << (at % 32)));
+        let had = self.into_temp(
+            RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(word)), bit.clone()),
+            Ty::Num,
+            Repr::Int,
+        );
+        let fresh = self.into_temp(
+            RValue::Binary(BinOp::Eq, had, Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (add, next) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: fresh, then: add, else_: next });
+        self.start(add);
+        let with = self.into_temp(
+            RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(word)), bit),
+            Ty::Num,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Assign(Place::Local(word), RValue::Use(with)));
+        self.log_append(log, Operand::Const(Const::Int(at as i64 + 1)));
+        self.terminate(Term::Goto(next));
+        self.start(next);
+    }
+
+    /// Append a dynamically resolved declared field index (`0..declared.len()`)
+    /// to an in-register order log if it has not been seen yet.
+    fn log_mark_dynamic(&mut self, log: &[LocalId], seen: &[LocalId], index: Operand) {
+        let valid = self.into_temp(
+            RValue::Binary(BinOp::Ge, index.clone(), Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (ok, done) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: valid, then: ok, else_: done });
+        self.start(ok);
+        let within = if seen.len() == 1 {
+            index.clone()
+        } else {
+            self.into_temp(
+                RValue::Binary(BinOp::BitAnd, index.clone(), Operand::Const(Const::Int(31))),
+                Ty::Num,
+                Repr::Int,
+            )
+        };
+        let bit = self.into_temp(
+            RValue::Binary(BinOp::Shl, Operand::Const(Const::Int(1)), within),
+            Ty::Num,
+            Repr::Int,
+        );
+        let entry = self.into_temp(
+            RValue::Binary(BinOp::Add, index.clone(), Operand::Const(Const::Int(1))),
+            Ty::Num,
+            Repr::Int,
+        );
+        let mark_in = |b: &mut Self, word: LocalId| {
+            let had = b.into_temp(
+                RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(word)), bit.clone()),
+                Ty::Num,
+                Repr::Int,
+            );
+            let fresh = b.into_temp(
+                RValue::Binary(BinOp::Eq, had, Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (add, next) = (b.fresh(), b.fresh());
+            b.terminate(Term::If { cond: fresh, then: add, else_: next });
+            b.start(add);
+            let with = b.into_temp(
+                RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(word)), bit.clone()),
+                Ty::Num,
+                Repr::Int,
+            );
+            b.emit(StmtKind::Assign(Place::Local(word), RValue::Use(with)));
+            b.log_append(log, entry.clone());
+            b.terminate(Term::Goto(next));
+            b.start(next);
+        };
+        if let [only] = seen {
+            mark_in(self, *only);
+            self.terminate(Term::Goto(done));
+        } else {
+            let which = self.into_temp(
+                RValue::Binary(BinOp::Shr, index, Operand::Const(Const::Int(5))),
+                Ty::Num,
+                Repr::Int,
+            );
+            let arms: Vec<(Const, BlockId)> = (0..seen.len()).map(|w| (Const::Int(w as i64), self.fresh())).collect();
+            self.terminate(Term::Switch { scrutinee: which, arms: arms.clone(), default: done });
+            for (w, (_, block)) in arms.iter().enumerate() {
+                self.start(*block);
+                mark_in(self, seen[w]);
+                self.terminate(Term::Goto(done));
+            }
+        }
+        self.start(done);
     }
 
     /// Refuses a walk that is written from a layout's declared names where a
@@ -250,13 +565,19 @@ impl<'a> Builder<'a> {
         // `Buffer` or a `Map` where a layout was asserted, is one arm of the
         // many an `unknown` may be. The program stops there by name if it is
         // ever that, rather than the build stopping for an arm no run takes.
-        let keys = match self.own_keys(source, &viewed, span) {
-            Ok(keys) => keys,
-            Err(_) => {
-                let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(refuse));
-                zero_of(&Ty::Array(Arc::new(Ty::Str)), Repr::F64)
+        // Only an `open` target passes the returned `Came::View` to
+        // `carry_rest`; a closed target discards `keys`, so skip allocating it.
+        let keys = if shape.open {
+            match self.own_keys(source, &viewed, span) {
+                Ok(keys) => keys,
+                Err(_) => {
+                    let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(refuse));
+                    zero_of(&Ty::Array(Arc::new(Ty::Str)), Repr::F64)
+                }
             }
+        } else {
+            zero_of(&Ty::Array(Arc::new(Ty::Str)), Repr::F64)
         };
         Ok(Came::View { source: source.clone(), view, keys })
     }
@@ -604,9 +925,7 @@ impl<'a> Builder<'a> {
         let record = crate::infer::rest_ty().inner().clone();
         let (rv, _, _) = self.convert(RValue::Use(rest), crate::infer::rest_ty(), Repr::F64, &record, Repr::F64);
         let dict = self.into_temp(rv, record, Repr::F64);
-        let got = self.dict_get(dict, key, &Ty::Unknown, Ty::Unknown, Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(out), got));
-        self.terminate(Term::Goto(join));
+        self.rest_dict_read_into(dict, key, out, join);
         self.start(join);
         Ok(Operand::Copy(Place::Local(out)))
     }

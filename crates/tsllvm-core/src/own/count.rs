@@ -2505,16 +2505,26 @@ fn materialize_slot_copies(body: &mut Body, program: &Program) {
 /// the value alive, and no read of it but as the base of a field.
 fn coalesce(body: &mut Body, report: &mut Report) {
     for block in &mut body.blocks {
-        let mut i = 0;
-        while i < block.stmts.len() {
+        let len = block.stmts.len();
+        if len < 2 {
+            continue;
+        }
+        let mut dead = vec![false; len];
+        let mut any_dead = false;
+        for i in 0..len {
+            if dead[i] {
+                continue;
+            }
             let StmtKind::Dup(Operand::Copy(Place::Local(first)) | Operand::Move(Place::Local(first))) = block.stmts[i].kind
             else {
-                i += 1;
                 continue;
             };
             let mut aliases = vec![first];
             let mut end = None;
-            for j in i + 1..block.stmts.len() {
+            for (j, &is_dead) in dead.iter().enumerate().skip(i + 1) {
+                if is_dead {
+                    continue;
+                }
                 match &block.stmts[j].kind {
                     StmtKind::Drop(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) if aliases.contains(l) => {
                         end = Some(j);
@@ -2529,16 +2539,22 @@ fn coalesce(body: &mut Body, report: &mut Report) {
                     _ => break,
                 }
             }
-            match end {
-                Some(j) => {
-                    block.stmts.remove(j);
-                    block.stmts.remove(i);
-                    report.dups -= 1;
-                    report.drops -= 1;
-                    report.cancelled += 1;
-                }
-                None => i += 1,
+            if let Some(j) = end {
+                dead[i] = true;
+                dead[j] = true;
+                any_dead = true;
+                report.dups -= 1;
+                report.drops -= 1;
+                report.cancelled += 1;
             }
+        }
+        if any_dead {
+            let mut idx = 0;
+            block.stmts.retain(|_| {
+                let keep = !dead[idx];
+                idx += 1;
+                keep
+            });
         }
     }
 }
@@ -2573,23 +2589,32 @@ fn hand_over(body: &mut Body, report: &mut Report) {
         _ => None,
     };
     for block in &mut body.blocks {
-        let mut i = 0;
-        while i < block.stmts.len() {
+        let len = block.stmts.len();
+        if len < 3 {
+            continue;
+        }
+        let mut dead = vec![false; len];
+        let mut any_dead = false;
+        let touches = |st: &Stmt, l: LocalId| {
+            let (reads, write) = statement_effects(&st.kind);
+            write == Some(l) || reads.contains(&l)
+        };
+        for i in 0..len {
+            if dead[i] {
+                continue;
+            }
             let StmtKind::Dup(Operand::Copy(Place::Local(x)) | Operand::Move(Place::Local(x))) = block.stmts[i].kind else {
-                i += 1;
                 continue;
             };
             let Some(owner) = owner_of(x) else {
-                i += 1;
                 continue;
-            };
-            let touches = |st: &Stmt, l: LocalId| {
-                let (reads, write) = statement_effects(&st.kind);
-                write == Some(l) || reads.contains(&l)
             };
             // The store handing the copy on, after nothing that moves a count.
             let mut store = None;
-            for k in i + 1..block.stmts.len() {
+            for (k, &is_dead) in dead.iter().enumerate().skip(i + 1) {
+                if is_dead {
+                    continue;
+                }
                 match &block.stmts[k].kind {
                     StmtKind::Assign(
                         Place::Field { .. } | Place::Index { .. } | Place::Cell(_) | Place::Global(_),
@@ -2604,13 +2629,15 @@ fn hand_over(body: &mut Body, report: &mut Report) {
                 }
             }
             let Some(k) = store else {
-                i += 1;
                 continue;
             };
             // The owner's release, after only releases of other values and
             // reads that touch neither.
             let mut release = None;
-            for m in k + 1..block.stmts.len() {
+            for (m, &is_dead) in dead.iter().enumerate().skip(k + 1) {
+                if is_dead {
+                    continue;
+                }
                 let st = &block.stmts[m];
                 match &st.kind {
                     StmtKind::Drop(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) if *l == owner => {
@@ -2623,17 +2650,25 @@ fn hand_over(body: &mut Body, report: &mut Report) {
                 }
             }
             let Some(m) = release else {
-                i += 1;
                 continue;
             };
-            block.stmts.remove(m);
+            dead[m] = true;
             if let StmtKind::Assign(_, RValue::Use(op)) = &mut block.stmts[k].kind {
                 *op = Operand::Move(Place::Local(x));
             }
-            block.stmts.remove(i);
+            dead[i] = true;
+            any_dead = true;
             report.dups -= 1;
             report.drops -= 1;
             report.cancelled += 1;
+        }
+        if any_dead {
+            let mut idx = 0;
+            block.stmts.retain(|_| {
+                let keep = !dead[idx];
+                idx += 1;
+                keep
+            });
         }
     }
 }
@@ -2729,7 +2764,8 @@ fn read_before_handing_over(body: &mut Body) {
                 i += 1;
                 continue;
             };
-            let mut at = i;
+            let mut hoisted: Vec<usize> = Vec::new();
+            let mut touched: Option<HashSet<LocalId>> = None;
             let mut j = i + 1;
             while j < blk.stmts.len() {
                 let reads_field = match &blk.stmts[j].kind {
@@ -2739,21 +2775,68 @@ fn read_before_handing_over(body: &mut Body) {
                     }
                     _ => None,
                 };
-                if let Some(t) = reads_field
-                    && !blk.stmts[at..j].iter().any(|st| names(&st.kind, t))
-                {
-                    let st = blk.stmts.remove(j);
-                    blk.stmts.insert(at, st);
-                    at += 1;
-                    j += 1;
-                    continue;
+                if let Some(t) = reads_field {
+                    let set = touched.get_or_insert_with(|| {
+                        let mut s = HashSet::default();
+                        for st in &blk.stmts[i..j] {
+                            let (reads, write) = statement_effects(&st.kind);
+                            s.extend(reads);
+                            if let Some(w) = write {
+                                s.insert(w);
+                            }
+                        }
+                        s
+                    });
+                    if !set.contains(&t) {
+                        hoisted.push(j);
+                        j += 1;
+                        continue;
+                    }
                 }
                 if !quiet(&blk.stmts[j].kind) || names(&blk.stmts[j].kind, l) {
                     break;
                 }
+                if let Some(set) = &mut touched {
+                    let (reads, write) = statement_effects(&blk.stmts[j].kind);
+                    set.extend(reads);
+                    if let Some(w) = write {
+                        set.insert(w);
+                    }
+                }
                 j += 1;
             }
-            i = at + 1;
+            let hoisted_len = hoisted.len();
+            if hoisted_len == 1 {
+                blk.stmts[i..=hoisted[0]].rotate_right(1);
+            } else if hoisted_len > 1 {
+                let end = hoisted[hoisted_len - 1] + 1;
+                let window = &mut blk.stmts[i..end];
+                let window_len = window.len();
+                let dummy_span = window[0].span;
+                let mut is_hoisted = vec![false; window_len];
+                for &h in &hoisted {
+                    is_hoisted[h - i] = true;
+                }
+                let mut reordered = Vec::with_capacity(window_len);
+                for &h in &hoisted {
+                    reordered.push(std::mem::replace(
+                        &mut window[h - i],
+                        Stmt::new(StmtKind::StorageDead(0), dummy_span),
+                    ));
+                }
+                for (off, &kept) in is_hoisted.iter().enumerate() {
+                    if !kept {
+                        reordered.push(std::mem::replace(
+                            &mut window[off],
+                            Stmt::new(StmtKind::StorageDead(0), dummy_span),
+                        ));
+                    }
+                }
+                for (slot, st) in window.iter_mut().zip(reordered) {
+                    *slot = st;
+                }
+            }
+            i += hoisted_len + 1;
         }
     }
 }

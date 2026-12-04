@@ -86,6 +86,117 @@ enum MemberBody<'a> {
 }
 
 
+struct JsFieldBodyScan {
+    rhs_by_field: HashMap<String, Vec<NodeId>>,
+    reads_other_target: HashMap<String, HashSet<String>>,
+    reads_self: HashSet<String>,
+}
+
+#[derive(Default)]
+struct JsFieldAcc {
+    collected: Vec<Ty>,
+    in_ctor: bool,
+    saw_unsettled: bool,
+    from_unsettled_method: bool,
+    reads_self: bool,
+    method_read_pending: bool,
+    reads_other_target: HashSet<String>,
+}
+
+/// Collect all `this.<field> = <rhs>` RHS `NodeId`s for every target field in
+/// `targets` in one AST pass over `body` (stopping at nested functions/classes).
+fn collect_js_fields_in_body(
+    body: &FunctionBody<'_>,
+    targets: &HashSet<&str>,
+) -> JsFieldBodyScan {
+    use oxc_ast_visit::Visit;
+    struct RhsThisReads<'b> {
+        targets: &'b HashSet<&'b str>,
+        field: &'b str,
+        reads_self: bool,
+        reads_other: Vec<&'b str>,
+    }
+    impl<'a> Visit<'a> for RhsThisReads<'_> {
+        fn visit_static_member_expression(&mut self, expr: &StaticMemberExpression<'a>) {
+            if matches!(expr.object.without_parentheses(), Expression::ThisExpression(_)) {
+                let prop = expr.property.name.as_str();
+                if prop == self.field {
+                    self.reads_self = true;
+                } else if let Some(&other) = self.targets.get(prop) {
+                    self.reads_other.push(other);
+                }
+            }
+            oxc_ast_visit::walk::walk_static_member_expression(self, expr);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_class(&mut self, _: &Class<'a>) {}
+    }
+    struct Finder<'b> {
+        targets: &'b HashSet<&'b str>,
+        scan: JsFieldBodyScan,
+    }
+    impl<'a> Visit<'a> for Finder<'_> {
+        fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
+            if matches!(
+                expr.operator,
+                AssignmentOperator::Assign
+                    | AssignmentOperator::LogicalNullish
+                    | AssignmentOperator::LogicalOr
+            ) && let AssignmentTarget::StaticMemberExpression(sm) = &expr.left
+                && matches!(sm.object.without_parentheses(), Expression::ThisExpression(_))
+            {
+                let prop = sm.property.name.as_str();
+                if let Some(&target) = self.targets.get(prop) {
+                    self.scan
+                        .rhs_by_field
+                        .entry(target.to_string())
+                        .or_default()
+                        .push(expr.right.node_id());
+                    if matches!(
+                        expr.operator,
+                        AssignmentOperator::LogicalNullish | AssignmentOperator::LogicalOr
+                    ) {
+                        self.scan.reads_self.insert(target.to_string());
+                    }
+                    let mut rhs_scan = RhsThisReads {
+                        targets: self.targets,
+                        field: target,
+                        reads_self: false,
+                        reads_other: Vec::new(),
+                    };
+                    rhs_scan.visit_expression(&expr.right);
+                    if rhs_scan.reads_self {
+                        self.scan.reads_self.insert(target.to_string());
+                    }
+                    if !rhs_scan.reads_other.is_empty() {
+                        let entry = self
+                            .scan
+                            .reads_other_target
+                            .entry(target.to_string())
+                            .or_default();
+                        for other in rhs_scan.reads_other {
+                            entry.insert(other.to_string());
+                        }
+                    }
+                }
+            }
+            oxc_ast_visit::walk::walk_assignment_expression(self, expr);
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_class(&mut self, _: &Class<'a>) {}
+    }
+    let mut finder = Finder {
+        targets,
+        scan: JsFieldBodyScan {
+            rhs_by_field: HashMap::default(),
+            reads_other_target: HashMap::default(),
+            reads_self: HashSet::default(),
+        },
+    };
+    finder.visit_function_body(body);
+    finder.scan
+}
+
 impl<'a> Infer<'a> {
     pub(super) fn enter_arguments(&mut self, reads: bool, params: &[Ty], rest: bool, span: Span) {
         self.binds_arguments.push(reads);
@@ -210,6 +321,9 @@ impl<'a> Infer<'a> {
             if sig.ret != Ty::Void && !callable {
                 continue;
             }
+            if !callable && !fn_returns_a_value(f) {
+                continue;
+            }
             let found = self.infer_body_return(GenericSyntax::Fn(f), &name, &sig);
             if f.return_type.is_some() { continue; }
             match found {
@@ -282,8 +396,9 @@ impl<'a> Infer<'a> {
 
     /// What each generator method yields, where it did not say, read off its
     /// body once the classes it names have their members.
-    fn infer_member_yields(&mut self) {
+    fn infer_member_yields(&mut self, only: Option<&str>) {
         let classes: Vec<String> = self.a.class_order.iter()
+            .filter(|key| only.is_none_or(|o| o == key.as_str()))
             .filter(|key| self.class_sources.contains_key(*key)).cloned().collect();
         for key in classes {
             let (file, scope, class) = self.class_sources[&key];
@@ -369,6 +484,7 @@ impl<'a> Infer<'a> {
         let mut collected: Vec<Ty> = Vec::new();
         let mut in_ctor = false;
         let mut saw_unsettled = false;
+        let mut blocked_by_unsettled_method = false;
         for el in &class.body.body {
             let ClassElement::MethodDefinition(m) = el else { continue };
             if m.r#static {
@@ -383,6 +499,8 @@ impl<'a> Infer<'a> {
                 in_ctor = true;
                 if self.unsettled.contains(&format!("ctor:{class_key}")) {
                     saw_unsettled = true;
+                    blocked_by_unsettled_method = true;
+                    break;
                 }
             }
             let (params, method_key): (Vec<Ty>, Option<String>) = match m.kind {
@@ -402,6 +520,8 @@ impl<'a> Infer<'a> {
             };
             if method_key.as_ref().is_some_and(|k| self.unsettled.contains(k)) {
                 saw_unsettled = true;
+                blocked_by_unsettled_method = true;
+                break;
             }
             self.bind_params(&m.value.params, &params);
             let prev_async = std::mem::replace(&mut self.in_async, m.value.r#async);
@@ -421,7 +541,9 @@ impl<'a> Infer<'a> {
         }
         // Also scan any statically mixed-in members (data field initializers
         // and `this.<field> = ...` writes inside mixin methods/accessors).
-        if let Some(mixins) = self.a.class_mixins.get(class_key).cloned() {
+        if !blocked_by_unsettled_method
+            && let Some(mixins) = self.a.class_mixins.get(class_key).cloned()
+        {
             let save_file = self.file;
             for m in mixins {
                 self.file = m.file;
@@ -480,7 +602,7 @@ impl<'a> Infer<'a> {
         // form a false cycle across sibling fields.
         self.member_read_pending = prev_pending || saw_unsettled;
         self.runs_elsewhere = prev_elsewhere;
-        if collected.is_empty() {
+        if blocked_by_unsettled_method || collected.is_empty() {
             return None;
         }
         let mut ty = self.join_types(collected)?;
@@ -494,6 +616,263 @@ impl<'a> Infer<'a> {
             ty = ty.opt_with(Nullish::UNDEF);
         }
         Some(ty)
+    }
+
+    fn scan_js_mixins_batch(
+        &mut self,
+        class_key: &str,
+        info: &ClassInfo,
+        targets: &HashSet<&str>,
+        acc: &mut HashMap<String, JsFieldAcc>,
+    ) {
+        let Some(mixins) = self.a.class_mixins.get(class_key).cloned() else { return };
+        let save_file = self.file;
+        for m in mixins {
+            self.file = m.file;
+            let unit = self.graph.unit(m.file);
+            let Some(local) = unit.local_node_id(m.node) else { continue };
+            match m.kind {
+                crate::infer::MixinMemberKind::Field if targets.contains(m.name.as_str()) => {
+                    if acc.get(&m.name).is_some_and(|a| a.from_unsettled_method) {
+                        continue;
+                    }
+                    if let oxc_ast::AstKind::ObjectProperty(prop) = unit.semantic.nodes().kind(local) {
+                        let t = self.tc_expr(&prop.value, None);
+                        if !matches!(t, Ty::Error | Ty::Void | Ty::Never)
+                            && let Some(a) = acc.get_mut(&m.name)
+                        {
+                            a.in_ctor = true;
+                            a.collected.push(t.widen_lits());
+                        }
+                    }
+                }
+                crate::infer::MixinMemberKind::Method
+                | crate::infer::MixinMemberKind::Get
+                | crate::infer::MixinMemberKind::Set => {
+                    let oxc_ast::AstKind::Function(f) = unit.semantic.nodes().kind(local) else {
+                        continue;
+                    };
+                    let Some(body) = &f.body else { continue };
+                    let scan = collect_js_fields_in_body(body, targets);
+                    if scan.rhs_by_field.is_empty() {
+                        continue;
+                    }
+                    if scan
+                        .rhs_by_field
+                        .keys()
+                        .all(|fname| acc.get(fname).is_some_and(|a| a.from_unsettled_method))
+                    {
+                        continue;
+                    }
+                    let params = match m.kind {
+                        crate::infer::MixinMemberKind::Method => info.methods.get(&m.name),
+                        crate::infer::MixinMemberKind::Get => info.getters.get(&m.name),
+                        crate::infer::MixinMemberKind::Set => info.setters.get(&m.name),
+                        _ => None,
+                    }
+                    .map(|s| s.params.clone())
+                    .unwrap_or_default();
+                    self.member_read_pending = false;
+                    self.bind_params(&f.params, &params);
+                    let prev_async = std::mem::replace(&mut self.in_async, f.r#async);
+                    self.tc_seq(&body.statements);
+                    self.in_async = prev_async;
+                    let body_read_pending = self.member_read_pending;
+                    for (fname, rhs_ids) in scan.rhs_by_field {
+                        let Some(a) = acc.get_mut(&fname) else { continue };
+                        if body_read_pending {
+                            a.method_read_pending = true;
+                        }
+                        if scan.reads_self.contains(&fname) {
+                            a.reads_self = true;
+                        }
+                        if let Some(others) = scan.reads_other_target.get(&fname) {
+                            a.reads_other_target.extend(others.iter().cloned());
+                        }
+                        for id in rhs_ids {
+                            if let Some(t) = self.a.ty.get(&id).cloned()
+                                && !matches!(t, Ty::Error | Ty::Void | Ty::Never)
+                            {
+                                a.collected.push(t.widen_lits());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.file = save_file;
+    }
+
+    fn finalize_js_fields_batch(
+        &mut self,
+        class_key: &str,
+        class: Option<&'a Class<'a>>,
+        fields: &[(String, bool)],
+        acc: &HashMap<String, JsFieldAcc>,
+    ) -> HashMap<String, (Option<Ty>, bool)> {
+        let mut results: HashMap<String, (Option<Ty>, bool)> = HashMap::default();
+        for (fname, optional) in fields {
+            let Some(a) = acc.get(fname) else { continue };
+            if a.from_unsettled_method {
+                results.insert(fname.clone(), (None, true));
+                continue;
+            }
+            if a.saw_unsettled && a.reads_self && a.method_read_pending {
+                let prev = std::mem::replace(&mut self.member_read_pending, false);
+                let found = match class {
+                    Some(c) => self.infer_js_field_ty(class_key, c, fname, *optional),
+                    None => self.infer_es5_js_field_ty(class_key, fname, *optional),
+                };
+                let pending_flag = std::mem::replace(&mut self.member_read_pending, prev);
+                results.insert(fname.clone(), (found, pending_flag));
+                continue;
+            }
+            let found = if a.collected.is_empty() {
+                None
+            } else if let Some(mut ty) = self.join_types(a.collected.clone()) {
+                if matches!(ty, Ty::Null | Ty::Undef) {
+                    ty = Ty::Any;
+                }
+                if (*optional || !a.in_ctor) && !matches!(ty, Ty::Undef | Ty::Any | Ty::Unknown) {
+                    ty = ty.opt_with(Nullish::UNDEF);
+                }
+                Some(ty)
+            } else {
+                None
+            };
+            results.insert(fname.clone(), (found, a.saw_unsettled));
+        }
+        // If any independent field in this batch is guaranteed to settle right now,
+        // defer sibling fields whose RHS read another unsettled target field so
+        // they re-evaluate on the very next pass with their sibling's settled type.
+        let any_clean_settling = fields.iter().any(|(fname, _)| {
+            let is_settling = results.get(fname).is_some_and(|(found, saw_unsettled)| {
+                !*saw_unsettled
+                    && found.as_ref().is_some_and(|ty| {
+                        !matches!(ty, Ty::Error | Ty::Never)
+                            && *ty != PENDING
+                            && !self.has_refused(ty)
+                    })
+            });
+            is_settling && acc.get(fname).is_none_or(|a| a.reads_other_target.is_empty())
+        });
+        if any_clean_settling {
+            for (fname, _) in fields {
+                if acc.get(fname).is_some_and(|a| !a.reads_other_target.is_empty()) {
+                    results.insert(fname.clone(), (None, true));
+                }
+            }
+        }
+        results
+    }
+
+    /// Infer all unsettled JS fields of `class` in a single pass over its
+    /// constructor, methods, accessors, and statically mixed-in members.
+    fn infer_js_fields_batch(
+        &mut self,
+        class_key: &str,
+        class: &'a Class<'a>,
+        fields: &[(String, bool)],
+    ) -> HashMap<String, (Option<Ty>, bool)> {
+        let Some(info) = self.a.classes.get(class_key).cloned() else {
+            return HashMap::default();
+        };
+        let targets: HashSet<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+        let mut acc: HashMap<String, JsFieldAcc> = fields
+            .iter()
+            .map(|(n, _)| (n.clone(), JsFieldAcc::default()))
+            .collect();
+        let prev_elsewhere = std::mem::replace(&mut self.runs_elsewhere, true);
+        let prev_pending = std::mem::replace(&mut self.member_read_pending, false);
+        let prev_field = self.inferring_js_field.take();
+        let ctor_key = format!("ctor:{class_key}");
+        for el in &class.body.body {
+            let ClassElement::MethodDefinition(m) = el else { continue };
+            if m.r#static {
+                continue;
+            }
+            let Some(body) = &m.value.body else { continue };
+            let scan = collect_js_fields_in_body(body, &targets);
+            if scan.rhs_by_field.is_empty() {
+                continue;
+            }
+            let is_ctor = m.kind == MethodDefinitionKind::Constructor;
+            let (params, method_unsettled): (Vec<Ty>, bool) = match m.kind {
+                MethodDefinitionKind::Constructor => (
+                    info.ctor.clone().unwrap_or_default(),
+                    self.unsettled.contains(&ctor_key),
+                ),
+                MethodDefinitionKind::Method => crate::infer::member_name(&self.a, &m.key)
+                    .and_then(|n| info.methods.get(&n))
+                    .map(|s| (s.params.clone(), self.unsettled.contains(&s.ll_name)))
+                    .unwrap_or_default(),
+                MethodDefinitionKind::Get => crate::infer::member_name(&self.a, &m.key)
+                    .and_then(|n| info.getters.get(&n))
+                    .map(|s| (s.params.clone(), self.unsettled.contains(&s.ll_name)))
+                    .unwrap_or_default(),
+                MethodDefinitionKind::Set => crate::infer::member_name(&self.a, &m.key)
+                    .and_then(|n| info.setters.get(&n))
+                    .map(|s| (s.params.clone(), self.unsettled.contains(&s.ll_name)))
+                    .unwrap_or_default(),
+            };
+            if method_unsettled {
+                for fname in scan.rhs_by_field.keys() {
+                    if let Some(a) = acc.get_mut(fname) {
+                        if is_ctor {
+                            a.in_ctor = true;
+                        }
+                        a.saw_unsettled = true;
+                        a.from_unsettled_method = true;
+                    }
+                }
+                continue;
+            }
+            if scan
+                .rhs_by_field
+                .keys()
+                .all(|fname| acc.get(fname).is_some_and(|a| a.from_unsettled_method))
+            {
+                continue;
+            }
+            self.member_read_pending = false;
+            self.bind_params(&m.value.params, &params);
+            let prev_async = std::mem::replace(&mut self.in_async, m.value.r#async);
+            self.tc_seq(&body.statements);
+            self.in_async = prev_async;
+            let body_read_pending = self.member_read_pending;
+            for (fname, rhs_ids) in scan.rhs_by_field {
+                let Some(a) = acc.get_mut(&fname) else { continue };
+                if is_ctor {
+                    a.in_ctor = true;
+                }
+                if body_read_pending {
+                    a.method_read_pending = true;
+                }
+                if scan.reads_self.contains(&fname) {
+                    a.reads_self = true;
+                }
+                if let Some(others) = scan.reads_other_target.get(&fname) {
+                    a.reads_other_target.extend(others.iter().cloned());
+                }
+                for id in rhs_ids {
+                    match self.a.ty.get(&id).cloned() {
+                        Some(t) if !matches!(t, Ty::Error | Ty::Void | Ty::Never) => {
+                            a.collected.push(t.widen_lits());
+                        }
+                        Some(Ty::Error | Ty::Void | Ty::Never) | None => {
+                            a.saw_unsettled = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.scan_js_mixins_batch(class_key, &info, &targets, &mut acc);
+        self.inferring_js_field = prev_field;
+        self.member_read_pending = prev_pending;
+        self.runs_elsewhere = prev_elsewhere;
+        self.finalize_js_fields_batch(class_key, Some(class), fields, &acc)
     }
 
     fn infer_es5_js_field_ty(
@@ -514,6 +893,7 @@ impl<'a> Infer<'a> {
         let mut collected: Vec<Ty> = Vec::new();
         let mut in_ctor = false;
         let mut saw_unsettled = false;
+        let mut blocked_by_unsettled_method = false;
         let mut sources: Vec<(bool, &'a Function<'a>, Vec<Ty>, Option<String>)> = Vec::new();
         if let Some(local) = unit.local_node_id(es5.ctor_node)
             && let oxc_ast::AstKind::Function(f) = nodes.kind(local)
@@ -543,6 +923,8 @@ impl<'a> Infer<'a> {
             }
             if key.as_ref().is_some_and(|k| self.unsettled.contains(k)) {
                 saw_unsettled = true;
+                blocked_by_unsettled_method = true;
+                break;
             }
             self.bind_params(&f.params, &params);
             let prev_async = std::mem::replace(&mut self.in_async, f.r#async);
@@ -562,7 +944,9 @@ impl<'a> Infer<'a> {
         }
         // Also scan any statically mixed-in members (data field initializers
         // and `this.<field> = ...` writes inside mixin methods/accessors).
-        if let Some(mixins) = self.a.class_mixins.get(class_key).cloned() {
+        if !blocked_by_unsettled_method
+            && let Some(mixins) = self.a.class_mixins.get(class_key).cloned()
+        {
             let save_file = self.file;
             for m in mixins {
                 self.file = m.file;
@@ -621,7 +1005,7 @@ impl<'a> Infer<'a> {
         // form a false cycle across sibling fields.
         self.member_read_pending = prev_pending || saw_unsettled;
         self.runs_elsewhere = prev_elsewhere;
-        if collected.is_empty() {
+        if blocked_by_unsettled_method || collected.is_empty() {
             return None;
         }
         let mut ty = self.join_types(collected)?;
@@ -632,6 +1016,110 @@ impl<'a> Infer<'a> {
             ty = ty.opt_with(Nullish::UNDEF);
         }
         Some(ty)
+    }
+
+    fn infer_es5_js_fields_batch(
+        &mut self,
+        class_key: &str,
+        fields: &[(String, bool)],
+    ) -> HashMap<String, (Option<Ty>, bool)> {
+        let Some(es5) = self.a.es5_classes.get(class_key).cloned() else {
+            return HashMap::default();
+        };
+        let Some(info) = self.a.classes.get(class_key).cloned() else {
+            return HashMap::default();
+        };
+        let targets: HashSet<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+        let mut acc: HashMap<String, JsFieldAcc> = fields
+            .iter()
+            .map(|(n, _)| (n.clone(), JsFieldAcc::default()))
+            .collect();
+        let unit = self.graph.unit(es5.file);
+        let nodes = unit.semantic.nodes();
+        let mut sources: Vec<(bool, &'a Function<'a>, Vec<Ty>, Option<String>)> = Vec::new();
+        if let Some(local) = unit.local_node_id(es5.ctor_node)
+            && let oxc_ast::AstKind::Function(f) = nodes.kind(local)
+        {
+            sources.push((true, f, info.ctor.clone().unwrap_or_default(), Some(format!("ctor:{class_key}"))));
+        }
+        for (mname, fn_node) in &es5.methods {
+            if let Some(local) = unit.local_node_id(*fn_node)
+                && let oxc_ast::AstKind::Function(f) = nodes.kind(local)
+            {
+                let (params, key) = info
+                    .methods
+                    .get(mname)
+                    .map(|s| (s.params.clone(), Some(s.ll_name.clone())))
+                    .unwrap_or_default();
+                sources.push((false, f, params, key));
+            }
+        }
+        let prev_elsewhere = std::mem::replace(&mut self.runs_elsewhere, true);
+        let prev_pending = std::mem::replace(&mut self.member_read_pending, false);
+        let prev_field = self.inferring_js_field.take();
+        for (is_ctor, f, params, key) in sources {
+            let Some(body) = &f.body else { continue };
+            let scan = collect_js_fields_in_body(body, &targets);
+            if scan.rhs_by_field.is_empty() {
+                continue;
+            }
+            if key.as_ref().is_some_and(|k| self.unsettled.contains(k)) {
+                for fname in scan.rhs_by_field.keys() {
+                    if let Some(a) = acc.get_mut(fname) {
+                        if is_ctor {
+                            a.in_ctor = true;
+                        }
+                        a.saw_unsettled = true;
+                        a.from_unsettled_method = true;
+                    }
+                }
+                continue;
+            }
+            if scan
+                .rhs_by_field
+                .keys()
+                .all(|fname| acc.get(fname).is_some_and(|a| a.from_unsettled_method))
+            {
+                continue;
+            }
+            self.member_read_pending = false;
+            self.bind_params(&f.params, &params);
+            let prev_async = std::mem::replace(&mut self.in_async, f.r#async);
+            self.tc_seq(&body.statements);
+            self.in_async = prev_async;
+            let body_read_pending = self.member_read_pending;
+            for (fname, rhs_ids) in scan.rhs_by_field {
+                let Some(a) = acc.get_mut(&fname) else { continue };
+                if is_ctor {
+                    a.in_ctor = true;
+                }
+                if body_read_pending {
+                    a.method_read_pending = true;
+                }
+                if scan.reads_self.contains(&fname) {
+                    a.reads_self = true;
+                }
+                if let Some(others) = scan.reads_other_target.get(&fname) {
+                    a.reads_other_target.extend(others.iter().cloned());
+                }
+                for id in rhs_ids {
+                    match self.a.ty.get(&id).cloned() {
+                        Some(t) if !matches!(t, Ty::Error | Ty::Void | Ty::Never) => {
+                            a.collected.push(t.widen_lits());
+                        }
+                        Some(Ty::Error | Ty::Void | Ty::Never) | None => {
+                            a.saw_unsettled = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.scan_js_mixins_batch(class_key, &info, &targets, &mut acc);
+        self.inferring_js_field = prev_field;
+        self.member_read_pending = prev_pending;
+        self.runs_elsewhere = prev_elsewhere;
+        self.finalize_js_fields_batch(class_key, None, fields, &acc)
     }
 
     /// Settle member types before layouts and representation inference consume
@@ -699,6 +1187,8 @@ impl<'a> Infer<'a> {
                 self.scope = scope;
                 self.type_params.clear();
                 if let Some(args) = self.class_args.get(&key) { self.type_params.push(args.clone()); }
+                let mut local_fields: HashSet<String> = HashSet::default();
+                let mut local_statics: HashSet<String> = HashSet::default();
                 for element in &class.body.body {
                     let (name, body) = match element {
                         ClassElement::MethodDefinition(method)
@@ -761,6 +1251,15 @@ impl<'a> Infer<'a> {
                     {
                         self.pending_member_returns.insert(sig.ll_name.clone());
                     }
+                    match body {
+                        MemberBody::Field(_) => {
+                            local_fields.insert(name.clone());
+                        }
+                        MemberBody::StaticField(_) => {
+                            local_statics.insert(name.clone());
+                        }
+                        _ => {}
+                    }
                     pending.push(PendingMember { file, scope, class: key.clone(), name, body });
                     added = true;
                 }
@@ -785,7 +1284,7 @@ impl<'a> Infer<'a> {
                         }) {
                             continue;
                         }
-                        if pending.iter().any(|p| p.class == key && p.name == field.name && matches!(p.body, MemberBody::Field(_) | MemberBody::JsField(..))) {
+                        if !local_fields.insert(field.name.clone()) {
                             continue;
                         }
                         pending.push(PendingMember {
@@ -814,7 +1313,7 @@ impl<'a> Infer<'a> {
                             }) {
                                 continue;
                             }
-                            if pending.iter().any(|p| p.class == key && p.name == field.name && matches!(p.body, MemberBody::StaticField(_))) {
+                            if !local_statics.insert(field.name.clone()) {
                                 continue;
                             }
                             pending.push(PendingMember {
@@ -932,6 +1431,11 @@ impl<'a> Infer<'a> {
                 .filter(|key| !self.settled_members.get(*key).is_some_and(|set| set.contains(EVERY_MEMBER)))
                 .cloned()
                 .collect();
+            let mut pending_names: HashSet<(String, String)> = if mixin_keys.is_empty() {
+                HashSet::default()
+            } else {
+                pending.iter().map(|p| (p.class.clone(), p.name.clone())).collect()
+            };
             for key in mixin_keys {
                 seen_mixins.insert(key.clone());
                 let Some(info) = self.a.classes.get(&key).cloned() else { continue };
@@ -960,7 +1464,7 @@ impl<'a> Infer<'a> {
                     if self.settled_members.get(&key).is_some_and(|set| !set.is_empty() && set.contains(&mkey)) {
                         continue;
                     }
-                    if pending.iter().any(|p| p.class == key && p.name == m.name) {
+                    if !pending_names.insert((key.clone(), m.name.clone())) {
                         continue;
                     }
                     self.pending_member_returns.insert(sig.ll_name.clone());
@@ -976,9 +1480,8 @@ impl<'a> Infer<'a> {
             }
             // Each flattened view names its implementation, including newly
             // registered generic instances.
-            for (class, info) in &self.a.classes {
-                if indexed.contains(class) || only.is_some_and(|o| o != class) { continue; }
-                indexed.insert(class.clone());
+            let mut index_class = |class: &String, info: &ClassInfo| {
+                if !indexed.insert(class.clone()) { return; }
                 for (index, field) in info.fields.iter().enumerate() {
                     if matches!(field.ty, Ty::Error) {
                         let owner = info.field_origins.get(&field.name).unwrap_or(class);
@@ -994,7 +1497,39 @@ impl<'a> Infer<'a> {
                         }
                     }
                 }
+            };
+            if let Some(only_cls) = only {
+                if let Some((class, info)) = self.a.classes.get_key_value(only_cls) {
+                    index_class(class, info);
+                }
+            } else {
+                for (class, info) in &self.a.classes {
+                    index_class(class, info);
+                }
             }
+            let mut js_field_batches: HashMap<String, Vec<(String, bool)>> = HashMap::default();
+            let mut es5_js_field_batches: HashMap<String, Vec<(String, bool)>> = HashMap::default();
+            for member in &pending {
+                match member.body {
+                    MemberBody::JsField(_, optional) => {
+                        js_field_batches
+                            .entry(member.class.clone())
+                            .or_default()
+                            .push((member.name.clone(), optional));
+                    }
+                    MemberBody::Es5JsField(optional) => {
+                        es5_js_field_batches
+                            .entry(member.class.clone())
+                            .or_default()
+                            .push((member.name.clone(), optional));
+                    }
+                    _ => {}
+                }
+            }
+            let mut js_batch_results: HashMap<String, HashMap<String, (Option<Ty>, bool)>> =
+                HashMap::default();
+            let mut es5_batch_results: HashMap<String, HashMap<String, (Option<Ty>, bool)>> =
+                HashMap::default();
             let mut changed = false;
             pending.retain(|member| {
                 self.file = member.file;
@@ -1076,10 +1611,68 @@ impl<'a> Infer<'a> {
                     }
                     MemberBody::Field(init) => Some(self.in_body_elsewhere(init, None)),
                     MemberBody::JsField(class, optional) => {
-                        self.infer_js_field_ty(&member.class, class, &member.name, optional)
+                        if !js_batch_results.contains_key(&member.class)
+                            && let Some(batch) = js_field_batches.remove(&member.class)
+                        {
+                            let active: Vec<(String, bool)> = self
+                                .a
+                                .classes
+                                .get(&member.class)
+                                .map(|ci| {
+                                    batch
+                                        .into_iter()
+                                        .filter(|(n, _)| {
+                                            ci.field(n)
+                                                .is_some_and(|(_, f)| matches!(f.ty, Ty::Error))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if active.len() > 1 {
+                                let res = self.infer_js_fields_batch(&member.class, class, &active);
+                                js_batch_results.insert(member.class.clone(), res);
+                            }
+                        }
+                        if let Some(res) = js_batch_results.get_mut(&member.class)
+                            && let Some((found, saw_unsettled)) = res.remove(&member.name)
+                        {
+                            self.member_read_pending = saw_unsettled;
+                            found
+                        } else {
+                            self.infer_js_field_ty(&member.class, class, &member.name, optional)
+                        }
                     }
                     MemberBody::Es5JsField(optional) => {
-                        self.infer_es5_js_field_ty(&member.class, &member.name, optional)
+                        if !es5_batch_results.contains_key(&member.class)
+                            && let Some(batch) = es5_js_field_batches.remove(&member.class)
+                        {
+                            let active: Vec<(String, bool)> = self
+                                .a
+                                .classes
+                                .get(&member.class)
+                                .map(|ci| {
+                                    batch
+                                        .into_iter()
+                                        .filter(|(n, _)| {
+                                            ci.field(n)
+                                                .is_some_and(|(_, f)| matches!(f.ty, Ty::Error))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if active.len() > 1 {
+                                let res = self.infer_es5_js_fields_batch(&member.class, &active);
+                                es5_batch_results.insert(member.class.clone(), res);
+                            }
+                        }
+                        if let Some(res) = es5_batch_results.get_mut(&member.class)
+                            && let Some((found, saw_unsettled)) = res.remove(&member.name)
+                        {
+                            self.member_read_pending = saw_unsettled;
+                            found
+                        } else {
+                            self.infer_es5_js_field_ty(&member.class, &member.name, optional)
+                        }
                     }
                     MemberBody::StaticField(init) => {
                         let t = self.tc_expr(init, None);
@@ -1198,14 +1791,27 @@ impl<'a> Infer<'a> {
         // written only inside static getters/methods (never at top level, e.g.
         // `Ticker._shared`) falls back from `Ty::Error` to `Ty::Any`.
         if !self.probing {
-            for key in self.a.class_order.clone() {
-                if let Some(&(f, _, _)) = self.class_sources.get(&key)
+            if let Some(only_cls) = only {
+                if let Some(&(f, _, _)) = self.class_sources.get(only_cls)
                     && self.graph.unit(f).program.source_type.is_javascript()
-                    && let Some(ci) = self.a.classes.get_mut(&key)
+                    && let Some(ci) = self.a.classes.get_mut(only_cls)
                 {
                     for sf in &mut ci.statics {
                         if sf.ty == Ty::Error {
                             sf.ty = Ty::Any;
+                        }
+                    }
+                }
+            } else {
+                for key in self.a.class_order.clone() {
+                    if let Some(&(f, _, _)) = self.class_sources.get(&key)
+                        && self.graph.unit(f).program.source_type.is_javascript()
+                        && let Some(ci) = self.a.classes.get_mut(&key)
+                    {
+                        for sf in &mut ci.statics {
+                            if sf.ty == Ty::Error {
+                                sf.ty = Ty::Any;
+                            }
                         }
                     }
                 }
@@ -1215,7 +1821,7 @@ impl<'a> Infer<'a> {
         self.scope = scope;
         self.file = file;
         self.inferring_members = false;
-        self.infer_member_yields();
+        self.infer_member_yields(only);
         self.pending_member_returns.clear();
         self.member_read_pending = outer_pending;
     }
@@ -1252,6 +1858,7 @@ impl<'a> Infer<'a> {
         let quiet = std::mem::replace(&mut self.quiet, true);
         let file = self.file;
         self.probing = true;
+        self.rebuild_pending_index();
         // Bounded rather than run out, which is what `perry` does to a
         // dynamic-import fold: a chain of helpers deeper than this is refused
         // by name instead of searched for, and the refusal costs nothing
@@ -1292,13 +1899,16 @@ impl<'a> Infer<'a> {
                 self.typecheck(p);
             }
             let settled = self.settle();
-            if !settled && self.container == was {
+            if (!settled && self.container == was) || (self.pending.is_empty() && !self.empties) {
                 break;
             }
         }
         self.probing = false;
         self.quiet = quiet;
+        self.pending_index.clear();
         let mut js_settled_any = false;
+        type MethodSetterMap = HashMap<String, Vec<(String, String, bool)>>;
+        let mut method_setter_owners: Option<MethodSetterMap> = None;
         for p in std::mem::take(&mut self.pending) {
             // A file reached only for its types is never evaluated or walked
             // by `infer_params`, so its unannotated internal helpers have no
@@ -1325,24 +1935,49 @@ impl<'a> Infer<'a> {
                         }
                     }
                     PendingKind::Method => {
-                        let mut touched: Vec<String> = Vec::new();
-                        for (cname, info) in self.a.classes.iter_mut() {
-                            for sig in info.methods.values_mut().chain(info.setters.values_mut()) {
-                                if sig.ll_name != p.key {
-                                    continue;
-                                }
-                                for s in &p.slots {
-                                    let t = if s.clash.is_some() || s.unresolved { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
-                                    let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
-                                    if let Some(slot) = sig.params.get_mut(s.at) {
-                                        *slot = settled;
+                        let owners = method_setter_owners.get_or_insert_with(|| {
+                            let mut map: HashMap<String, Vec<(String, String, bool)>> =
+                                HashMap::default();
+                            for (cname, info) in &self.a.classes {
+                                for (mname, sig) in &info.methods {
+                                    if self.unsettled.contains(&sig.ll_name) {
+                                        map.entry(sig.ll_name.clone())
+                                            .or_default()
+                                            .push((cname.clone(), mname.clone(), false));
                                     }
                                 }
-                                touched.push(cname.clone());
+                                for (mname, sig) in &info.setters {
+                                    if self.unsettled.contains(&sig.ll_name) {
+                                        map.entry(sig.ll_name.clone())
+                                            .or_default()
+                                            .push((cname.clone(), mname.clone(), true));
+                                    }
+                                }
                             }
-                        }
-                        for cname in touched {
-                            self.forget_members(&cname);
+                            map
+                        });
+                        if let Some(entries) = owners.remove(&p.key) {
+                            let mut touched: Vec<String> = Vec::with_capacity(entries.len());
+                            for (cname, mname, is_setter) in entries {
+                                if let Some(info) = self.a.classes.get_mut(&cname) {
+                                    let table = if is_setter { &mut info.setters } else { &mut info.methods };
+                                    if let Some(sig) = table.get_mut(&mname)
+                                        && sig.ll_name == p.key
+                                    {
+                                        for s in &p.slots {
+                                            let t = if s.clash.is_some() || s.unresolved { Ty::Any } else { s.seen.clone().unwrap_or(Ty::Any) };
+                                            let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
+                                            if let Some(slot) = sig.params.get_mut(s.at) {
+                                                *slot = settled;
+                                            }
+                                        }
+                                        touched.push(cname);
+                                    }
+                                }
+                            }
+                            for cname in touched {
+                                self.forget_members(&cname);
+                            }
                         }
                     }
                     PendingKind::Ctor(cname) => {
@@ -1397,6 +2032,7 @@ impl<'a> Infer<'a> {
     fn settle(&mut self) -> bool {
         let mut moved = false;
         let mut waiting = Vec::new();
+        let mut method_owners: Option<HashMap<String, Vec<(String, String)>>> = None;
         for p in std::mem::take(&mut self.pending) {
             let done = p.slots.iter().all(|s| s.seen.is_some() && s.clash.is_none() && !s.unresolved);
             if !done {
@@ -1421,28 +2057,43 @@ impl<'a> Infer<'a> {
                     }
                 }
                 PendingKind::Method => {
-                    let mut touched: Vec<String> = Vec::new();
-                    for (cname, info) in self.a.classes.iter_mut() {
-                        for sig in info.methods.values_mut() {
-                            if sig.ll_name != p.key {
-                                continue;
-                            }
-                            for s in &p.slots {
-                                let Some(mut t) = s.seen.clone() else { continue };
-                                if is_js && t == Ty::Null {
-                                    t = Ty::Any;
+                    let owners = method_owners.get_or_insert_with(|| {
+                        let mut map: HashMap<String, Vec<(String, String)>> = HashMap::default();
+                        for (cname, info) in &self.a.classes {
+                            for (mname, sig) in &info.methods {
+                                if self.unsettled.contains(&sig.ll_name) {
+                                    map.entry(sig.ll_name.clone())
+                                        .or_default()
+                                        .push((cname.clone(), mname.clone()));
                                 }
-                                let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
-                                sig.params[s.at] = match sig.params[s.at].nullish() {
-                                    Some(n) => settled.opt_with(n),
-                                    None => settled,
-                                };
                             }
-                            touched.push(cname.clone());
                         }
-                    }
-                    for cname in touched {
-                        self.forget_members(&cname);
+                        map
+                    });
+                    if let Some(entries) = owners.remove(&p.key) {
+                        let mut touched: Vec<String> = Vec::with_capacity(entries.len());
+                        for (cname, mname) in entries {
+                            if let Some(info) = self.a.classes.get_mut(&cname)
+                                && let Some(sig) = info.methods.get_mut(&mname)
+                                && sig.ll_name == p.key
+                            {
+                                for s in &p.slots {
+                                    let Some(mut t) = s.seen.clone() else { continue };
+                                    if is_js && t == Ty::Null {
+                                        t = Ty::Any;
+                                    }
+                                    let settled = if s.rest { Ty::Array(Arc::new(t)) } else { t };
+                                    sig.params[s.at] = match sig.params[s.at].nullish() {
+                                        Some(n) => settled.opt_with(n),
+                                        None => settled,
+                                    };
+                                }
+                                touched.push(cname);
+                            }
+                        }
+                        for cname in touched {
+                            self.forget_members(&cname);
+                        }
                     }
                 }
                 PendingKind::Ctor(cname) => {
@@ -1470,7 +2121,32 @@ impl<'a> Infer<'a> {
             moved = true;
         }
         self.pending = waiting;
+        self.rebuild_pending_index();
         moved
+    }
+
+    fn rebuild_pending_index(&mut self) {
+        self.pending_index.clear();
+        self.pending_index.reserve(self.pending.len());
+        for (i, p) in self.pending.iter().enumerate() {
+            self.pending_index.insert(p.key.clone(), i);
+        }
+    }
+
+    fn pending_pos(&mut self, key: &str) -> Option<usize> {
+        if !self.unsettled.contains(key) {
+            return None;
+        }
+        if self.pending_index.len() != self.pending.len() {
+            self.rebuild_pending_index();
+        }
+        if let Some(&idx) = self.pending_index.get(key)
+            && self.pending.get(idx).is_some_and(|p| p.key == key)
+        {
+            return Some(idx);
+        }
+        self.rebuild_pending_index();
+        self.pending_index.get(key).copied()
     }
 
     /// Files a function's parameters as waiting on their call sites.
@@ -1497,7 +2173,9 @@ impl<'a> Infer<'a> {
             .into_iter()
             .map(|(at, span, rest)| Slot { at, span, rest, seen: None, clash: None, unresolved: false })
             .collect();
+        let idx = self.pending.len();
         self.unsettled.insert(key.clone());
+        self.pending_index.insert(key.clone(), idx);
         self.pending.push(Pending { key, kind, file: self.file, slots });
     }
 
@@ -1517,84 +2195,84 @@ impl<'a> Infer<'a> {
         self.observe_arg_types(key, &seen, None);
     }
 
+    fn observe_slot_ty(&mut self, p_idx: usize, s_idx: usize, is_js: bool, got: Ty) {
+        // `never`, `void`, and refused recovery types carry no evidence,
+        // and mark the slot unresolved so `settle()` waits for a later
+        // round once this call site's argument settles.
+        if matches!(got, Ty::Never | Ty::Void) || got.refused() {
+            self.pending[p_idx].slots[s_idx].unresolved = true;
+            return;
+        }
+        let got = if matches!(got.inner(), Ty::Any) {
+            Ty::Any
+        } else {
+            got.widen_lits()
+        };
+        let prev = self.pending[p_idx].slots[s_idx].seen.clone();
+        match prev {
+            None => self.pending[p_idx].slots[s_idx].seen = Some(got),
+            Some(ref prev) if *prev == got => {}
+            Some(prev) => {
+                let fn_this_mismatch = is_js
+                    && matches!(
+                        (prev.inner(), got.inner()),
+                        (Ty::Fn(a), Ty::Fn(b)) if a.this_param != b.this_param
+                    );
+                let merged = if prev == Ty::Any || got == Ty::Any {
+                    Some(Ty::Any)
+                } else if prev == Ty::Null && !matches!(got, Ty::Null | Ty::Undef) {
+                    Some(got.clone().opt_with(crate::ty::Nullish::NULL))
+                } else if prev == Ty::Undef && !matches!(got, Ty::Null | Ty::Undef) {
+                    Some(got.clone().opt_with(crate::ty::Nullish::UNDEF))
+                } else if got == Ty::Null {
+                    Some(prev.clone().opt_with(crate::ty::Nullish::NULL))
+                } else if got == Ty::Undef {
+                    Some(prev.clone().opt_with(crate::ty::Nullish::UNDEF))
+                } else if !fn_this_mismatch && self.subsumes(&got, &prev) {
+                    Some(prev.clone())
+                } else if !fn_this_mismatch && self.subsumes(&prev, &got) {
+                    Some(got.clone())
+                } else {
+                    None
+                };
+                if let Some(m) = merged {
+                    self.pending[p_idx].slots[s_idx].seen = Some(m);
+                } else if self.pending[p_idx].slots[s_idx].clash.is_none() {
+                    self.pending[p_idx].slots[s_idx].clash = Some((prev, got));
+                }
+            }
+        }
+    }
+
     fn observe_arg_types(&mut self, key: &str, seen: &[Option<Ty>], seen_rest: Option<Ty>) {
-        let Some(p_idx) = self.pending.iter().position(|p| p.key == key) else { return };
+        let Some(p_idx) = self.pending_pos(key) else { return };
+        let is_js = self
+            .graph
+            .unit(self.pending[p_idx].file)
+            .program
+            .source_type
+            .is_javascript();
         let slot_count = self.pending[p_idx].slots.len();
         for s_idx in 0..slot_count {
             let (at, is_rest) = (
                 self.pending[p_idx].slots[s_idx].at,
                 self.pending[p_idx].slots[s_idx].rest,
             );
-            let mut items: Vec<Ty> = Vec::new();
             if is_rest {
                 for arg_idx in at..seen.len() {
                     if let Some(Some(t)) = seen.get(arg_idx) {
-                        items.push(t.clone());
+                        self.observe_slot_ty(p_idx, s_idx, is_js, t.clone());
                     }
                 }
                 if let Some(ref rt) = seen_rest {
-                    items.push(rt.clone());
+                    self.observe_slot_ty(p_idx, s_idx, is_js, rt.clone());
                 }
             } else if let Some(Some(t)) = seen.get(at) {
-                items.push(t.clone());
+                self.observe_slot_ty(p_idx, s_idx, is_js, t.clone());
             } else if at >= seen.len()
                 && let Some(ref rt) = seen_rest
             {
-                items.push(rt.clone());
-            }
-            for got in items {
-                // `never`, `void`, and refused recovery types carry no evidence,
-                // and mark the slot unresolved so `settle()` waits for a later
-                // round once this call site's argument settles.
-                if matches!(got, Ty::Never | Ty::Void) || got.refused() {
-                    self.pending[p_idx].slots[s_idx].unresolved = true;
-                    continue;
-                }
-                let got = if matches!(got.inner(), Ty::Any) {
-                    Ty::Any
-                } else {
-                    got.widen_lits()
-                };
-                let prev = self.pending[p_idx].slots[s_idx].seen.clone();
-                match prev {
-                    None => self.pending[p_idx].slots[s_idx].seen = Some(got),
-                    Some(ref prev) if *prev == got => {}
-                    Some(prev) => {
-                        let is_js = self
-                            .graph
-                            .unit(self.pending[p_idx].file)
-                            .program
-                            .source_type
-                            .is_javascript();
-                        let fn_this_mismatch = is_js
-                            && matches!(
-                                (prev.inner(), got.inner()),
-                                (Ty::Fn(a), Ty::Fn(b)) if a.this_param != b.this_param
-                            );
-                        let merged = if prev == Ty::Any || got == Ty::Any {
-                            Some(Ty::Any)
-                        } else if prev == Ty::Null && !matches!(got, Ty::Null | Ty::Undef) {
-                            Some(got.clone().opt_with(crate::ty::Nullish::NULL))
-                        } else if prev == Ty::Undef && !matches!(got, Ty::Null | Ty::Undef) {
-                            Some(got.clone().opt_with(crate::ty::Nullish::UNDEF))
-                        } else if got == Ty::Null {
-                            Some(prev.clone().opt_with(crate::ty::Nullish::NULL))
-                        } else if got == Ty::Undef {
-                            Some(prev.clone().opt_with(crate::ty::Nullish::UNDEF))
-                        } else if !fn_this_mismatch && self.subsumes(&got, &prev) {
-                            Some(prev.clone())
-                        } else if !fn_this_mismatch && self.subsumes(&prev, &got) {
-                            Some(got.clone())
-                        } else {
-                            None
-                        };
-                        if let Some(m) = merged {
-                            self.pending[p_idx].slots[s_idx].seen = Some(m);
-                        } else if self.pending[p_idx].slots[s_idx].clash.is_none() {
-                            self.pending[p_idx].slots[s_idx].clash = Some((prev, got));
-                        }
-                    }
-                }
+                self.observe_slot_ty(p_idx, s_idx, is_js, rt.clone());
             }
         }
     }

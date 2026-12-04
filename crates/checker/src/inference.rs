@@ -1318,7 +1318,7 @@ impl Checker<'_> {
             l.reverse_mapped = Some((property_type, links_mapped, links_constraint));
             properties.push(id);
         }
-        Resolved { properties, call_signatures: Vec::new(), construct_signatures: Vec::new(), index_infos }
+        Resolved::from_properties(properties, Vec::new(), Vec::new(), index_infos, &self.symbols)
     }
 
     /// `getTypeOfReverseMappedSymbol`.
@@ -1408,7 +1408,7 @@ impl Checker<'_> {
             Vec::new()
         };
         let result = self.create_anonymous_type(None, None);
-        self.resolved.insert(result, Rc::new(Resolved { properties, call_signatures: Vec::new(), construct_signatures: Vec::new(), index_infos }));
+        self.resolved.insert(result, Rc::new(Resolved::from_properties(properties, Vec::new(), Vec::new(), index_infos, &self.symbols)));
         result
     }
 

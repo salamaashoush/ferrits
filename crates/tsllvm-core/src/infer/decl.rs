@@ -6235,15 +6235,15 @@ impl<'a> Infer<'a> {
     /// into it past its declared type. The key stays the declared one, so
     /// every spelling of the type is still this layout.
     fn widen_fields(&mut self, key: &[(String, Ty, bool)], mut fields: Vec<Field>) -> Vec<Field> {
-        if self.held_past.is_empty() {
+        let Some(per_field) = self.held_past_by_layout.get(key).cloned() else {
             return fields;
-        }
+        };
         for (field, (name, ..)) in fields.iter_mut().zip(key) {
-            let Some(held) = self.held_past.get(&(key.to_vec(), name.clone())).cloned() else { continue };
+            let Some(held) = per_field.get(name) else { continue };
             let mut parts = UnionParts::default();
             self.collect_member(field.ty.clone(), &mut parts);
             for t in held {
-                self.collect_member(t, &mut parts);
+                self.collect_member(t.clone(), &mut parts);
             }
             field.ty = self.assemble_union(Span::default(), parts);
         }

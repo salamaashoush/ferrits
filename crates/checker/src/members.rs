@@ -152,10 +152,11 @@ impl<'a> Checker<'a> {
     }
 
     fn inherit(&self, r: &mut Resolved, base: &Resolved) {
-        for p in &base.properties {
-            let name = &self.symbols.get(*p).name;
-            if !r.properties.iter().any(|q| self.symbols.get(*q).name == *name) {
-                r.properties.push(*p);
+        for &p in &base.properties {
+            let name = &self.symbols.get(p).name;
+            if !r.property_map.contains_key(name.as_str()) {
+                r.property_map.insert(name.clone(), p);
+                r.properties.push(p);
             }
         }
         if r.call_signatures.is_empty() {
@@ -217,7 +218,9 @@ impl<'a> Checker<'a> {
                     if !self.symbol_is_value(id) {
                         continue;
                     }
-                    r.properties.push(id);
+                    let sym_name = &self.symbols.get(id).name;
+                    let key = if *sym_name == name { name } else { sym_name.clone() };
+                    r.push_property(id, key);
                 }
             }
         }
@@ -299,6 +302,7 @@ impl<'a> Checker<'a> {
             let n = &self.symbols.get(*p).name;
             n != internal::CONSTRUCTOR
         });
+        r.property_map.remove(internal::CONSTRUCTOR);
         let ctor = self.symbols.get(class).exports.as_ref().and_then(|e| e.get(internal::CONSTRUCTOR)).copied();
         let declared = self.get_declared_type_of_symbol(class);
         let params = self.interface_type_parameters(declared);
@@ -468,9 +472,10 @@ impl<'a> Checker<'a> {
             id
         };
         props.push(length);
-        Rc::make_mut(&mut r).properties.retain(|p| self.symbols.get(*p).name != "length");
-        props.extend(r.properties.clone());
-        Rc::make_mut(&mut r).properties = props;
+        let rm = Rc::make_mut(&mut r);
+        rm.properties.retain(|p| self.symbols.get(*p).name != "length");
+        props.extend(rm.properties.iter().copied());
+        rm.set_properties(props, &self.symbols);
         Rc::unwrap_or_clone(r)
     }
 

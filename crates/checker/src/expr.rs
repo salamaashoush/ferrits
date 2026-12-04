@@ -61,7 +61,13 @@ impl<'a> Checker<'a> {
 
     /// `checkExpressionCachedEx`.
     pub(crate) fn check_expression_cached_ex(&mut self, f: FileId, e: &'a Expression<'a>, mode: CheckMode) -> TypeId {
-        if mode != CheckMode::NORMAL {
+        if mode != CheckMode::NORMAL
+            || self.stores_keep_declared
+            || !self.inference_context_infos.is_empty()
+            || !self.contextual_binding_patterns.is_empty()
+            || !self.in_check_identifier.is_empty()
+            || self.contextual_infos.iter().any(|c| !c.is_cache)
+        {
             return self.check_expression_ex(f, e, mode);
         }
         let key = Self::decl(f, e.node_id());
@@ -73,7 +79,9 @@ impl<'a> Checker<'a> {
         let t = self.check_expression_ex(f, e, mode);
         self.flow.type_cache = save_cache;
         self.flow.loop_stack = save_stack;
-        self.node_types.insert(key, t);
+        if t != self.silent_never {
+            self.node_types.insert(key, t);
+        }
         t
     }
 
@@ -1969,7 +1977,7 @@ impl<'a> Checker<'a> {
     /// `instantiateTypeWithSingleGenericCallSignature`: a generic function
     /// passed where a non-generic one is expected, instantiated in the
     /// context of the signature expected.
-    fn instantiate_type_with_single_generic_call_signature(&mut self, f: FileId, e: &'a Expression<'a>, t: TypeId, mode: CheckMode) -> TypeId {
+    pub(crate) fn instantiate_type_with_single_generic_call_signature(&mut self, f: FileId, e: &'a Expression<'a>, t: TypeId, mode: CheckMode) -> TypeId {
         if !mode.has(CheckMode::INFERENTIAL) && !mode.has(CheckMode::SKIP_GENERIC_FUNCTIONS) {
             return t;
         }

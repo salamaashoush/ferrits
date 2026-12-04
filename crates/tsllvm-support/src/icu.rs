@@ -710,7 +710,7 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
     // whose only `Intl` is `localeCompare` was half its ICU.
     let formats = surfaces.number || surfaces.list || surfaces.plural || surfaces.relative || surfaces.display
         || surfaces.datetime || surfaces.duration || surfaces.locale || surfaces.zone || surfaces.supported
-        || surfaces.segmenter || surfaces.shaping;
+        || surfaces.segmenter;
     // The main tree's own root, pool and index, which every locale's main
     // bundle is read through. A collator reads the `coll/` tree, which has
     // its own, and nothing of a locale's main bundle: a program whose only
@@ -871,6 +871,14 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
             }
         }
     }
+    let brkitr_dicts = surfaces.segmenter
+        || every
+        || stems.iter().any(|s| {
+            matches!(s.split('_').next(), Some("ja" | "zh" | "ko" | "th" | "km" | "lo" | "my"))
+        });
+    if surfaces.shaping && brkitr_dicts {
+        out.insert("nfkc.nrm".to_string());
+    }
     for item in all {
         let (dir, base) = match item.rsplit_once('/') {
             Some((d, b)) => (format!("{d}/"), b.to_string()),
@@ -882,9 +890,16 @@ pub fn roots(pkg: &Package, needs: &Needs, surfaces: &Surfaces, all: &[String]) 
         if !base.ends_with(".res") {
             // A dictionary the break iterator loads by name rather than by
             // locale: there is no `brkitr/ja.res` behind Japanese word
-            // breaking, there is `brkitr/cjdict.dict`. And `coll/ucadata.icu`
-            // is the table every collator reads, which `coll/root.res` names
-            // as a dependency and the closure would find anyway.
+            // breaking, there is `brkitr/cjdict.dict`. Skia's `SkUnicode`
+            // needs only the rule `.brk` files for bidi/grapheme/word/line
+            // breaks, not the ~3 MB of CJK/SEA `.dict` files unless
+            // `Intl.Segmenter` or a CJK/SEA locale is requested. And
+            // `coll/ucadata.icu` is the table every collator reads, which
+            // `coll/root.res` names as a dependency and the closure would
+            // find anyway.
+            if dir == "brkitr/" && base.ends_with(".dict") && !brkitr_dicts {
+                continue;
+            }
             if !dir.is_empty() {
                 out.insert(item.clone());
             }

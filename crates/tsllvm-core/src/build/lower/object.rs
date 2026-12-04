@@ -291,6 +291,20 @@ impl<'a> Builder<'a> {
     }
 
     fn property_adapter(&mut self, prototype: &Ty, presence: Option<bool>) -> R<String> {
+        let canonical;
+        let prototype = if !prototype.is_opt()
+            && let Ty::Fn(sig) = prototype.inner()
+            && !sig.construct
+            && !sig.callable_constructor
+            && !sig.abstract_construct
+            && sig.properties.is_none()
+            && crate::infer::class_constructed(sig).is_none()
+        {
+            canonical = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
+            &canonical
+        } else {
+            prototype
+        };
         let cache_key = (prototype.clone(), presence);
         if let Some(name) = self.property_getters.get(&cache_key) { return Ok(name.clone()); }
         let name = format!("ts.property.get.{}", self.property_getters.len());

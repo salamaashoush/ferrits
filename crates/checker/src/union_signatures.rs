@@ -19,7 +19,7 @@ impl Checker<'_> {
         let construct_lists: Vec<Vec<SignatureId>> = types.iter().map(|t| self.get_signatures_of_type(*t, true)).collect();
         let construct_signatures = self.get_union_signatures(&construct_lists);
         let index_infos = self.get_union_index_infos(types);
-        Resolved { properties: Vec::new(), call_signatures, construct_signatures, index_infos }
+        Resolved { call_signatures, construct_signatures, index_infos, ..Resolved::default() }
     }
 
     /// `resolveIntersectionTypeMembers`. A mixin constructor's construct
@@ -52,7 +52,7 @@ impl Checker<'_> {
                 self.append_index_info(&mut index_infos, info, false);
             }
         }
-        Resolved { properties: Vec::new(), call_signatures, construct_signatures, index_infos }
+        Resolved { call_signatures, construct_signatures, index_infos, ..Resolved::default() }
     }
 
     /// `getUnionSignatures`: the signatures every member has, matched by

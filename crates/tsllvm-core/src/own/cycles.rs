@@ -331,6 +331,23 @@ struct RuntimeCall {
     args: Vec<u32>,
 }
 
+/// A dispatch slot for virtual or witness calls whose targets share one
+/// lazily unified parameter/return hub.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SlotKey {
+    Virtual(String, u32),
+    Bound(Option<u32>, u32),
+}
+
+/// Lazily unified target parameters and return value for a polymorphic slot.
+/// Each position stores `(typed_hub, any_loose)`: the union of all typed-fn
+/// targets at that position (or `NONE`) and whether any target is `LOOSE`.
+#[derive(Default)]
+struct SlotHub {
+    params: Vec<Option<(u32, bool)>>,
+    ret: Option<(u32, bool)>,
+}
+
 /// Which lambdas each position that can hold a function may hold, as a
 /// union-find over those positions.
 struct Funcs<'a> {
@@ -342,13 +359,16 @@ struct Funcs<'a> {
     parent: Vec<u32>,
     rank: Vec<u8>,
     /// At a class's root: the functions made into it, by number.
-    fns: Vec<Vec<u32>>,
+    fns: Vec<HashSet<u32>>,
     /// At a class's root: it also holds whatever the loose class holds.
     reads_loose: Vec<bool>,
     /// Classes whose functions were stored as an `unknown`.
     to_loose: Vec<u32>,
     keys: HashMap<Key, u32>,
     names: Vec<String>,
+    /// Body index for each entry in `names`, resolved once to avoid hashing
+    /// `by_name` inside the `settle` fixpoint loop.
+    name_body: Vec<Option<u32>>,
     name_id: HashMap<String, u32>,
     /// A function's captured environment, by its representative layout.
     env_of: HashMap<u32, u32>,
@@ -357,8 +377,10 @@ struct Funcs<'a> {
     /// What each function-property helper was handed as its function.
     propertied: Vec<u32>,
     bound: HashSet<(u32, u32)>,
-    slots: HashMap<(String, u32), Vec<String>>,
-    witness_entries: HashMap<u32, Vec<String>>,
+    slots: HashMap<(String, u32), Vec<u32>>,
+    witness_entries: HashMap<(u32, u32), Vec<u32>>,
+    witness_entries_any: HashMap<u32, Vec<u32>>,
+    slot_hubs: HashMap<SlotKey, SlotHub>,
     declaring: HashMap<(String, u32), String>,
     shape_group: Vec<u32>,
     env_rep: Vec<u32>,
@@ -391,6 +413,7 @@ impl<'a> Funcs<'a> {
             to_loose: Vec::new(),
             keys: HashMap::default(),
             names: Vec::new(),
+            name_body: Vec::new(),
             name_id: HashMap::default(),
             env_of: HashMap::default(),
             closure_calls: Vec::new(),
@@ -399,6 +422,8 @@ impl<'a> Funcs<'a> {
             bound: HashSet::default(),
             slots: HashMap::default(),
             witness_entries: HashMap::default(),
+            witness_entries_any: HashMap::default(),
+            slot_hubs: HashMap::default(),
             declaring: HashMap::default(),
             shape_group: Vec::new(),
             env_rep: env_representatives(envs),
@@ -420,22 +445,35 @@ impl<'a> Funcs<'a> {
     /// witnesses' entries.
     fn tables(&mut self, witnesses: &std::collections::BTreeMap<String, WitnessTable>) {
         let a = self.a;
+        let mut descendants: HashMap<&str, Vec<&str>> = HashMap::default();
+        for k in &a.class_order {
+            let mut c = Some(k.as_str());
+            for _ in 0..=a.classes.len() {
+                let Some(name) = c else { break };
+                descendants.entry(name).or_default().push(k.as_str());
+                c = a.classes.get(name).and_then(|i| i.base.as_deref());
+            }
+        }
         for (class, info) in &a.classes {
+            let subs = descendants.get(class.as_str()).map(Vec::as_slice).unwrap_or(&[]);
             for (slot, vslot) in info.vslots.iter().enumerate() {
                 let mut impls = Vec::new();
-                for k in &a.class_order {
-                    if !crate::infer::Infer::derives_from(a, k, class) {
-                        continue;
-                    }
+                for &k in subs {
                     let Some(sub) = a.classes.get(k) else { continue };
                     if sub.abstract_members.contains(vslot) {
                         continue;
                     }
-                    if let Some(symbol) = a.slot_impl(k, vslot) {
-                        impls.push(symbol.trim_start_matches('@').to_string());
+                    if let Some(symbol) = a.slot_impl(k, vslot)
+                        && let Some(&bid) = self.by_name.get(symbol.trim_start_matches('@'))
+                    {
+                        impls.push(bid);
                     }
                 }
-                self.slots.insert((class.clone(), slot as u32 + 2), impls);
+                if !impls.is_empty() {
+                    impls.sort_unstable();
+                    impls.dedup();
+                    self.slots.insert((class.clone(), slot as u32 + 2), impls);
+                }
             }
             // The class that put a field where it is: a field three classes
             // up is one position whichever class below it is read through.
@@ -452,11 +490,25 @@ impl<'a> Funcs<'a> {
             }
         }
         for table in witnesses.values() {
-            for (slot, entry) in table.entries.iter().enumerate() {
-                if let Some(e) = entry {
-                    self.witness_entries.entry(slot as u32).or_default().push(e.trim_start_matches('@').to_string());
+            for (slot, entry) in table.entries.iter().chain(&table.properties).enumerate() {
+                if let Some(e) = entry
+                    && let Some(&bid) = self.by_name.get(e.trim_start_matches('@'))
+                {
+                    let slot = slot as u32;
+                    if let Some(view) = table.view {
+                        self.witness_entries.entry((view, slot)).or_default().push(bid);
+                    }
+                    self.witness_entries_any.entry(slot).or_default().push(bid);
                 }
             }
+        }
+        for ids in self.witness_entries.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        for ids in self.witness_entries_any.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
         }
         // A shape, its twins and the layouts it widens to are one position
         // per field: a slot of one may hold any of them, prefix-compatible.
@@ -491,7 +543,7 @@ impl<'a> Funcs<'a> {
         let n = self.parent.len() as u32;
         self.parent.push(n);
         self.rank.push(0);
-        self.fns.push(Vec::new());
+        self.fns.push(HashSet::default());
         self.reads_loose.push(false);
         n
     }
@@ -534,10 +586,11 @@ impl<'a> Funcs<'a> {
         self.parent[y as usize] = x;
         let moved = std::mem::take(&mut self.fns[y as usize]);
         let into = &mut self.fns[x as usize];
-        for m in moved {
-            if !into.contains(&m) {
-                into.push(m);
-            }
+        if moved.len() > into.len() {
+            let prev = std::mem::replace(into, moved);
+            into.extend(prev);
+        } else {
+            into.extend(moved);
         }
         self.reads_loose[x as usize] |= self.reads_loose[y as usize];
     }
@@ -563,7 +616,9 @@ impl<'a> Funcs<'a> {
             return *i;
         }
         let i = self.names.len() as u32;
+        let body = self.by_name.get(name).copied();
         self.names.push(name.to_string());
+        self.name_body.push(body);
         self.name_id.insert(name.to_string(), i);
         i
     }
@@ -571,9 +626,7 @@ impl<'a> Funcs<'a> {
     fn make(&mut self, at: u32, func: u32) {
         let at = if at == NONE { LOOSE } else { at };
         let r = self.find(at);
-        if !self.fns[r as usize].contains(&func) {
-            self.fns[r as usize].push(func);
-        }
+        self.fns[r as usize].insert(func);
     }
 
     fn key(&mut self, k: Key, ty: Option<&Ty>) -> u32 {
@@ -623,11 +676,27 @@ impl<'a> Funcs<'a> {
     }
 
     fn contents(&mut self, ty: &Ty) -> u32 {
+        match ty.inner() {
+            Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Iter(e) => {
+                if !loose(e) && !fn_typed(e) {
+                    return NONE;
+                }
+            }
+            Ty::Map(_, v) => {
+                if !loose(v) && !fn_typed(v) {
+                    return NONE;
+                }
+            }
+            Ty::ReadableStream(_)
+            | Ty::StreamController(_)
+            | Ty::WritableStream(_)
+            | Ty::WritableController
+            | Ty::EventTarget
+            | Ty::StreamWrap => {}
+            _ => return NONE,
+        }
         let Some(c) = container(ty) else { return NONE };
         let held = held(&c);
-        if held.as_ref().is_some_and(|t| !loose(t) && !fn_typed(t)) {
-            return NONE;
-        }
         self.key(Key::Contents(c), held.as_ref())
     }
 
@@ -708,15 +777,131 @@ impl<'a> Funcs<'a> {
     }
 
     fn bind(&mut self, args: &[u32], dest: u32, callee: u32, offset: usize) {
-        let body = &self.bodies[callee as usize];
-        let params: Vec<u32> = body.params.iter().map(|p| self.local(callee as usize, *p)).collect();
-        for (k, arg) in args.iter().enumerate() {
-            if let Some(p) = params.get(k + offset) {
-                self.flow(*p, *arg);
+        let n_params = self.bodies[callee as usize].params.len();
+        for (k, &arg) in args.iter().enumerate() {
+            let idx = k + offset;
+            if idx < n_params {
+                let param_local = self.bodies[callee as usize].params[idx];
+                let p = self.local(callee as usize, param_local);
+                self.flow(p, arg);
             }
         }
         let ret = self.ret(callee);
         self.flow(dest, ret);
+    }
+
+    fn slot_targets(&self, key: &SlotKey) -> &[u32] {
+        match key {
+            SlotKey::Virtual(class, slot) => self
+                .slots
+                .get(&(class.clone(), *slot))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            SlotKey::Bound(Some(view), slot) => self
+                .witness_entries
+                .get(&(*view, *slot))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            SlotKey::Bound(None, slot) => self
+                .witness_entries_any
+                .get(slot)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        }
+    }
+
+    fn compute_slot_param(&mut self, key: &SlotKey, k: usize, offset: usize) -> (u32, bool) {
+        let idx = k + offset;
+        let mut any_loose = false;
+        let mut typed = Vec::new();
+        for &t in self.slot_targets(key) {
+            let body = &self.bodies[t as usize];
+            if idx < body.params.len() {
+                let p = self.local(t as usize, body.params[idx]);
+                if p == LOOSE {
+                    any_loose = true;
+                } else if p != NONE {
+                    typed.push(p);
+                }
+            }
+        }
+        let mut typed_hub = NONE;
+        for p in typed {
+            if typed_hub == NONE {
+                typed_hub = p;
+            } else {
+                self.union(typed_hub, p);
+            }
+        }
+        (typed_hub, any_loose)
+    }
+
+    fn compute_slot_ret(&mut self, key: &SlotKey) -> (u32, bool) {
+        let targets: Vec<u32> = self.slot_targets(key).to_vec();
+        let mut any_loose = false;
+        let mut typed_hub = NONE;
+        for t in targets {
+            let r = self.ret(t);
+            if r == LOOSE {
+                any_loose = true;
+            } else if r != NONE {
+                if typed_hub == NONE {
+                    typed_hub = r;
+                } else {
+                    self.union(typed_hub, r);
+                }
+            }
+        }
+        (typed_hub, any_loose)
+    }
+
+    fn bind_slot(&mut self, key: SlotKey, args: &[u32], dest: u32, offset: usize) {
+        for (k, &arg) in args.iter().enumerate() {
+            if arg == NONE {
+                continue;
+            }
+            let cached = self
+                .slot_hubs
+                .get(&key)
+                .and_then(|h| h.params.get(k))
+                .and_then(|x| *x);
+            let (typed_hub, any_loose) = match cached {
+                Some(pair) => pair,
+                None => {
+                    let pair = self.compute_slot_param(&key, k, offset);
+                    let hub = self.slot_hubs.entry(key.clone()).or_default();
+                    if hub.params.len() <= k {
+                        hub.params.resize(k + 1, None);
+                    }
+                    hub.params[k] = Some(pair);
+                    pair
+                }
+            };
+            if typed_hub != NONE {
+                self.flow(typed_hub, arg);
+            }
+            if any_loose {
+                self.flow(LOOSE, arg);
+            }
+        }
+        if dest != NONE {
+            let cached = self.slot_hubs.get(&key).and_then(|h| h.ret);
+            let (typed_hub, any_loose) = match cached {
+                Some(pair) => pair,
+                None => {
+                    let pair = self.compute_slot_ret(&key);
+                    let hub = self.slot_hubs.entry(key).or_default();
+                    hub.ret = Some(pair);
+                    pair
+                }
+            };
+            if typed_hub != NONE {
+                self.flow(dest, typed_hub);
+            }
+            if any_loose {
+                self.flow(dest, LOOSE);
+            }
+        }
     }
 
     fn rvalue(&mut self, b: usize, rv: &RValue, dst: u32, dst_ty: &Ty) {
@@ -746,7 +931,9 @@ impl<'a> Funcs<'a> {
                 for x in args {
                     nodes.push(self.operand(b, x));
                 }
-                if let Some(c) = self.by_name.get(format!("ts.{class}.ctor").as_str()).copied() {
+                if nodes.iter().any(|&n| n != NONE)
+                    && let Some(c) = self.by_name.get(format!("ts.{class}.ctor").as_str()).copied()
+                {
                     self.bind(&nodes, NONE, c, 0);
                 }
             }
@@ -813,7 +1000,11 @@ impl<'a> Funcs<'a> {
         let by_name = |s: &Self, n: &str| s.by_name.get(n.trim_start_matches('@')).copied();
         match func {
             Callee::Static(name) => match by_name(self, name) {
-                Some(t) => self.bind(&nodes, dest, t, 0),
+                Some(t) => {
+                    if dest != NONE || nodes.iter().any(|&n| n != NONE) {
+                        self.bind(&nodes, dest, t, 0);
+                    }
+                }
                 None => {
                     if let Some(row) = crate::rt::find(name.trim_start_matches('@')) {
                         self.helper(b, args, &nodes, dest, dest_ty, row.own);
@@ -821,21 +1012,39 @@ impl<'a> Funcs<'a> {
                 }
             },
             Callee::Virtual { class, slot, .. } => {
-                for name in self.slots.get(&(class.clone(), *slot)).cloned().unwrap_or_default() {
-                    if let Some(t) = by_name(self, &name) {
-                        self.bind(&nodes, dest, t, 0);
-                    }
+                if dest == NONE && nodes.iter().all(|&n| n == NONE) {
+                    return;
+                }
+                let key = SlotKey::Virtual(class.clone(), *slot);
+                let targets = self.slot_targets(&key);
+                if targets.len() == 1 {
+                    let t = targets[0];
+                    self.bind(&nodes, dest, t, 0);
+                } else if targets.len() > 1 {
+                    self.bind_slot(key, &nodes, dest, 0);
                 }
             }
-            Callee::Bound { slot, .. } => {
-                for name in self.witness_entries.get(slot).cloned().unwrap_or_default() {
-                    if let Some(t) = by_name(self, &name) {
-                        self.bind(&nodes, dest, t, 1);
-                    }
+            Callee::Bound { witness, slot } => {
+                if dest == NONE && nodes.iter().all(|&n| n == NONE) {
+                    return;
+                }
+                let view = match self.operand_ty(b, witness).inner() {
+                    Ty::Iface(v) => Some(*v),
+                    _ => None,
+                };
+                let key = SlotKey::Bound(view, *slot);
+                let targets = self.slot_targets(&key);
+                if targets.len() == 1 {
+                    let t = targets[0];
+                    self.bind(&nodes, dest, t, 1);
+                } else if targets.len() > 1 {
+                    self.bind_slot(key, &nodes, dest, 1);
                 }
             }
             Callee::Lambda { func, .. } => {
-                if let Some(t) = by_name(self, func) {
+                if (dest != NONE || nodes.iter().any(|&n| n != NONE))
+                    && let Some(t) = by_name(self, func)
+                {
                     self.bind(&nodes, dest, t, 1);
                 }
             }
@@ -993,11 +1202,15 @@ impl<'a> Funcs<'a> {
     /// What the loose class holds: every function stored as an `unknown`.
     fn loose_fns(&mut self) -> Vec<u32> {
         let root = self.find(LOOSE);
-        let mut out: Vec<u32> = self.fns[root as usize].clone();
+        let mut seen_roots: HashSet<u32> = HashSet::default();
+        seen_roots.insert(root);
+        let mut out: Vec<u32> = self.fns[root as usize].iter().copied().collect();
         let sources = self.to_loose.clone();
         for s in sources {
             let r = self.find(s);
-            out.extend_from_slice(&self.fns[r as usize]);
+            if seen_roots.insert(r) {
+                out.extend(self.fns[r as usize].iter().copied());
+            }
         }
         out.sort_unstable();
         out.dedup();
@@ -1012,12 +1225,12 @@ impl<'a> Funcs<'a> {
             return loose_fns.to_vec();
         }
         let r = self.find(e);
-        let mut out = self.fns[r as usize].clone();
+        let mut out: Vec<u32> = self.fns[r as usize].iter().copied().collect();
         if self.reads_loose[r as usize] {
             out.extend_from_slice(loose_fns);
-            out.sort_unstable();
-            out.dedup();
         }
+        out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -1032,9 +1245,12 @@ impl<'a> Funcs<'a> {
         let mut bound_loose_fns: HashSet<u32> = HashSet::default();
         let mut any_loose_call = false;
         let base = self.closure_calls.len() as u32;
+        let mut seen_closure: Vec<(u32, usize)> = vec![(NONE, 0); self.closure_calls.len()];
+        let total_rt_fns: usize = self.runtime_calls.iter().map(|rc| rc.fns.len()).sum();
+        let mut seen_runtime: Vec<(u32, usize)> = vec![(NONE, 0); total_rt_fns];
         loop {
             let mut grew = false;
-            for i in 0..self.closure_calls.len() {
+            for (i, seen_entry) in seen_closure.iter_mut().enumerate() {
                 let callee = self.closure_calls[i].callee;
                 if callee == NONE {
                     continue;
@@ -1053,9 +1269,14 @@ impl<'a> Funcs<'a> {
                     }
                     continue;
                 }
-                let direct = self.fns[r as usize].clone();
+                let len = self.fns[r as usize].len();
+                if len == 0 || *seen_entry == (r, len) {
+                    continue;
+                }
+                *seen_entry = (r, len);
+                let direct: Vec<u32> = self.fns[r as usize].iter().copied().collect();
                 for f in direct {
-                    let Some(t) = self.by_name.get(self.names[f as usize].as_str()).copied() else { continue };
+                    let Some(t) = self.name_body[f as usize] else { continue };
                     if !self.bound.insert((i as u32, t)) {
                         continue;
                     }
@@ -1065,9 +1286,12 @@ impl<'a> Funcs<'a> {
                     self.bind(&args, dest, t, 1);
                 }
             }
+            let mut rt_pos = 0usize;
             for i in 0..self.runtime_calls.len() {
-                let fns = self.runtime_calls[i].fns.clone();
-                for e in fns {
+                let n_fns = self.runtime_calls[i].fns.len();
+                for k in 0..n_fns {
+                    let e = self.runtime_calls[i].fns[k];
+                    let slot = rt_pos + k;
                     if e == NONE {
                         continue;
                     }
@@ -1084,9 +1308,14 @@ impl<'a> Funcs<'a> {
                         }
                         continue;
                     }
-                    let direct = self.fns[r as usize].clone();
+                    let len = self.fns[r as usize].len();
+                    if len == 0 || seen_runtime[slot] == (r, len) {
+                        continue;
+                    }
+                    seen_runtime[slot] = (r, len);
+                    let direct: Vec<u32> = self.fns[r as usize].iter().copied().collect();
                     for f in direct {
-                        let Some(t) = self.by_name.get(self.names[f as usize].as_str()).copied() else { continue };
+                        let Some(t) = self.name_body[f as usize] else { continue };
                         if !self.bound.insert((base + i as u32, t)) {
                             continue;
                         }
@@ -1095,22 +1324,20 @@ impl<'a> Funcs<'a> {
                         self.bind(&args, NONE, t, 1);
                     }
                 }
+                rt_pos += n_fns;
             }
             if any_loose_call {
                 let loose_fns = self.loose_fns();
                 for f in loose_fns {
-                    let Some(t) = self.by_name.get(self.names[f as usize].as_str()).copied() else { continue };
+                    let Some(t) = self.name_body[f as usize] else { continue };
                     if !bound_loose_fns.insert(t) {
                         continue;
                     }
                     grew = true;
-                    let params: Vec<u32> = self.bodies[t as usize]
-                        .params
-                        .iter()
-                        .skip(1)
-                        .map(|p| self.local(t as usize, *p))
-                        .collect();
-                    for p in params {
+                    let n_params = self.bodies[t as usize].params.len();
+                    for pi in 1..n_params {
+                        let param_local = self.bodies[t as usize].params[pi];
+                        let p = self.local(t as usize, param_local);
                         self.flow(p, LOOSE);
                     }
                     let ret = self.ret(t);
@@ -1125,8 +1352,8 @@ impl<'a> Funcs<'a> {
 }
 
 /// A counted field by its index, its type, whether it is a cell, and the
-/// nodes it reaches.
-type FieldReach = (u32, Ty, bool, std::rc::Rc<[usize]>);
+/// direct graph targets (original nodes or hubs) it emits.
+type FieldReach = (u32, Ty, bool, Vec<usize>);
 
 /// A node of the cycle graph: a layout, or the closures of one lambda.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -1135,102 +1362,231 @@ enum Node {
     Lambda(u32),
 }
 
+/// Auxiliary hub nodes allocated at indices `n_orig .. out.len()` to factor
+/// broad type and function sets so each field emits O(1) edges while
+/// preserving exact reachability and SCCs on original nodes.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Hub {
+    Unknown,
+    Described,
+    Sum(u32),
+    Iface(u32),
+    Class(String),
+    Shape(u32),
+    Union(u32),
+    LooseFns,
+    FnRoot(u32),
+}
+
 struct Graph<'a, 'b> {
     a: &'a Analysis,
     f: &'b mut Funcs<'a>,
     described: &'a [Ty],
-    receivers: HashMap<u32, Vec<Ty>>,
-    loose_fns: Vec<u32>,
-    lambda_ids: HashMap<u32, usize>,
+    receivers: &'a HashMap<u32, Vec<Ty>>,
+    loose_fns: &'a [u32],
+    lambda_ids: &'a HashMap<u32, usize>,
     index: &'a HashMap<Node, usize>,
-    /// Each class and every class that derives from it, as graph node indices.
-    descendants: HashMap<String, Vec<usize>>,
-    memo: HashMap<(Ty, u32), std::rc::Rc<[usize]>>,
+    direct_children: &'a HashMap<String, Vec<String>>,
+    hub_ids: HashMap<Hub, usize>,
+    out: Vec<Vec<usize>>,
 }
 
 impl Graph<'_, '_> {
-    /// The node indices a value of this type may be or hold, held at the
-    /// position `at` where it is a function.
-    fn reach(&mut self, t: &Ty, at: u32, out: &mut HashSet<usize>, seen: &mut HashSet<(Ty, u32)>, depth: u32) {
-        // A type that holds itself, which a linked list is, would walk forever.
-        if depth > 24 || !seen.insert((t.clone(), at)) {
-            return;
+    /// Get or lazily construct an auxiliary hub node and populate its outgoing
+    /// edges once.
+    fn hub(&mut self, hub: Hub) -> usize {
+        if let Some(&id) = self.hub_ids.get(&hub) {
+            return id;
         }
-        let a = self.a;
-        let index = self.index;
-        let push = |n: Node, out: &mut HashSet<usize>| {
-            if let Some(&id) = index.get(&n) {
-                out.insert(id);
-            }
-        };
-        match t.inner() {
-            Ty::Unknown | Ty::Sum(_) => {
-                if let Some(members) = a.tagged_members(t.inner()) {
+        let id = self.out.len();
+        self.out.push(Vec::new());
+        self.hub_ids.insert(hub.clone(), id);
+        let mut edges = Vec::new();
+        match hub {
+            Hub::Unknown => {
+                if let Some(members) = self.a.tagged_members(&Ty::Unknown) {
                     for member in members {
-                        self.reach(&member, LOOSE, out, seen, depth + 1);
+                        self.emit_type(&member, LOOSE, &mut edges, 0);
                     }
                 }
             }
-            Ty::Described => {
+            Hub::Described => {
                 let described = self.described;
                 for member in described {
-                    self.reach(member, LOOSE, out, seen, depth + 1);
+                    self.emit_type(member, LOOSE, &mut edges, 0);
                 }
+            }
+            Hub::Sum(s) => {
+                if let Some(members) = self.a.tagged_members(&Ty::Sum(s)) {
+                    for member in members {
+                        self.emit_type(&member, LOOSE, &mut edges, 0);
+                    }
+                }
+            }
+            Hub::Iface(i) => {
+                let receivers = self.receivers;
+                if let Some(rs) = receivers.get(&i) {
+                    for receiver in rs {
+                        self.emit_type(receiver, LOOSE, &mut edges, 0);
+                    }
+                }
+            }
+            Hub::Class(c) => {
+                let native = crate::infer::Infer::native_of(self.a, &c);
+                if native.is_none() || native == Some(Ty::EventTarget) {
+                    if native == Some(Ty::EventTarget) {
+                        let held = self.f.contents(&Ty::EventTarget);
+                        self.emit_functions(held, &mut edges);
+                    }
+                    if let Some(&cid) = self.index.get(&Node::Layout(FieldOwner::Class(c.clone()))) {
+                        edges.push(cid);
+                    }
+                    let direct_children = self.direct_children;
+                    if let Some(kids) = direct_children.get(&c) {
+                        for child in kids {
+                            if native.is_none() && !direct_children.contains_key(child) {
+                                if let Some(&cid) = self.index.get(&Node::Layout(FieldOwner::Class(child.clone()))) {
+                                    edges.push(cid);
+                                }
+                            } else {
+                                let ch = self.hub(Hub::Class(child.clone()));
+                                edges.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            Hub::Shape(i) => {
+                // Non-transitive: direct edges to the shape, its layout twins,
+                // and the shapes it widens to.
+                for &twin in self.a.layout_twins.get(i as usize).into_iter().flatten() {
+                    if let Some(&tid) = self.index.get(&Node::Layout(FieldOwner::Shape(twin))) {
+                        edges.push(tid);
+                    }
+                }
+                if let Some(&sid) = self.index.get(&Node::Layout(FieldOwner::Shape(i))) {
+                    edges.push(sid);
+                }
+                for &wider in self.a.widened.get(&i).into_iter().flatten() {
+                    if let Some(&wid) = self.index.get(&Node::Layout(FieldOwner::Shape(wider))) {
+                        edges.push(wid);
+                    }
+                }
+            }
+            Hub::Union(u) => {
+                if let Some(info) = self.a.unions.get(u as usize) {
+                    for (_, owner) in &info.members {
+                        if let Some(&oid) = self.index.get(&Node::Layout(owner.clone())) {
+                            edges.push(oid);
+                        }
+                    }
+                }
+            }
+            Hub::LooseFns => {
+                for &f in self.loose_fns {
+                    if let Some(&lid) = self.lambda_ids.get(&f) {
+                        edges.push(lid);
+                    }
+                }
+            }
+            Hub::FnRoot(r) => {
+                for &f in &self.f.fns[r as usize] {
+                    if let Some(&lid) = self.lambda_ids.get(&f) {
+                        edges.push(lid);
+                    }
+                }
+                if self.f.reads_loose[r as usize] && !self.loose_fns.is_empty() {
+                    let lh = self.hub(Hub::LooseFns);
+                    edges.push(lh);
+                }
+            }
+        }
+        if edges.len() > 1 {
+            edges.sort_unstable();
+            edges.dedup();
+        }
+        edges.retain(|&t| t != id);
+        self.out[id] = edges;
+        id
+    }
+
+    /// Emit direct graph targets (original nodes or hubs) reachable from a
+    /// value of type `t` held at function position `at`.
+    fn emit_type(&mut self, t: &Ty, at: u32, out: &mut Vec<usize>, depth: u32) {
+        if depth > 24 {
+            return;
+        }
+        match t.inner() {
+            Ty::Unknown => {
+                let h = self.hub(Hub::Unknown);
+                out.push(h);
+            }
+            Ty::Sum(s) => {
+                let h = self.hub(Hub::Sum(*s));
+                out.push(h);
+            }
+            Ty::Described => {
+                let h = self.hub(Hub::Described);
+                out.push(h);
             }
             // The target reaches its registrations, as any target does, and
             // the block of whichever class under this one was constructed.
             // An event reaches nothing the walk can follow.
-            Ty::Class(c) if let Some(native) = crate::infer::Infer::native_of(a, c) => {
-                if native == Ty::EventTarget {
-                    let held = self.f.contents(&Ty::EventTarget);
-                    self.functions(held, out);
-                    if let Some(ids) = self.descendants.get(c) {
-                        out.extend(ids.iter().copied());
-                    }
-                }
-            }
             Ty::Class(c) => {
-                if let Some(ids) = self.descendants.get(c) {
-                    out.extend(ids.iter().copied());
+                let native = crate::infer::Infer::native_of(self.a, c);
+                if let Some(ref n) = native
+                    && *n != Ty::EventTarget
+                {
+                    return;
+                }
+                if native.is_none() && !self.direct_children.contains_key(c) {
+                    if let Some(&cid) = self.index.get(&Node::Layout(FieldOwner::Class(c.clone()))) {
+                        out.push(cid);
+                    }
+                } else {
+                    let h = self.hub(Hub::Class(c.clone()));
+                    out.push(h);
                 }
             }
             Ty::Iface(i) => {
                 // A witness owns its actual receiver, not fields of its view.
-                for receiver in self.receivers.get(i).cloned().unwrap_or_default() {
-                    self.reach(&receiver, LOOSE, out, seen, depth + 1);
+                if self.receivers.contains_key(i) {
+                    let h = self.hub(Hub::Iface(*i));
+                    out.push(h);
                 }
             }
             Ty::Shape(i) => {
-                for twin in a.layout_twins.get(*i as usize).into_iter().flatten() {
-                    push(Node::Layout(FieldOwner::Shape(*twin)), out);
-                }
-                push(Node::Layout(FieldOwner::Shape(*i)), out);
-                // A structural slot can contain any recorded prefix-compatible
-                // allocation, including another index with the same fields.
-                for wider in a.widened.get(i).into_iter().flatten() {
-                    push(Node::Layout(FieldOwner::Shape(*wider)), out);
+                let has_twins = self.a.layout_twins.get(*i as usize).is_some_and(|ts| !ts.is_empty());
+                let has_widened = self.a.widened.get(i).is_some_and(|ws| !ws.is_empty());
+                if has_twins || has_widened {
+                    let h = self.hub(Hub::Shape(*i));
+                    out.push(h);
+                } else if let Some(&sid) = self.index.get(&Node::Layout(FieldOwner::Shape(*i))) {
+                    out.push(sid);
                 }
             }
             Ty::Tuple(items) => {
-                if let Some(i) = a.tuple_shape.get(items.as_slice()) {
-                    push(Node::Layout(FieldOwner::Tuple(*i)), out);
+                if let Some(&i) = self.a.tuple_shape.get(items.as_slice())
+                    && let Some(&tid) = self.index.get(&Node::Layout(FieldOwner::Tuple(i)))
+                {
+                    out.push(tid);
                 }
                 for x in items {
-                    self.reach(x, at, out, seen, depth + 1);
+                    self.emit_type(x, at, out, depth + 1);
                 }
             }
             // A container owns what it holds, and a function in it is one of
             // those its type's contents were ever handed.
             Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) => {
                 let held = self.f.contents(t);
-                self.reach(e, held, out, seen, depth + 1);
+                self.emit_type(e, held, out, depth + 1);
             }
             Ty::Map(key, value) => {
                 let held = self.f.contents(t);
-                self.reach(key, LOOSE, out, seen, depth + 1);
-                self.reach(value, held, out, seen, depth + 1);
+                self.emit_type(key, LOOSE, out, depth + 1);
+                self.emit_type(value, held, out, depth + 1);
             }
-            Ty::Fn(_) => self.functions(at, out),
+            Ty::Fn(_) => self.emit_functions(at, out),
             Ty::EventTarget
             | Ty::ReadableStream(_)
             | Ty::StreamController(_)
@@ -1238,14 +1594,13 @@ impl Graph<'_, '_> {
             | Ty::WritableController
             | Ty::StreamWrap => {
                 let held = self.f.contents(t);
-                self.functions(held, out);
+                self.emit_functions(held, out);
             }
-            Ty::Union(u) => {
-                if let Some(info) = a.unions.get(*u as usize) {
-                    for (_, owner) in &info.members {
-                        push(Node::Layout(owner.clone()), out);
-                    }
-                }
+            Ty::Union(u)
+                if self.a.unions.get(*u as usize).is_some_and(|info| !info.members.is_empty()) =>
+            {
+                let h = self.hub(Hub::Union(*u));
+                out.push(h);
             }
             // Everything else the traversal cannot follow, so it is not an
             // edge: leaving one out costs a cycle through it, and putting one
@@ -1254,30 +1609,229 @@ impl Graph<'_, '_> {
         }
     }
 
-    /// The closures a position holding functions may hold.
-    fn functions(&mut self, at: u32, out: &mut HashSet<usize>) {
-        let loose = std::mem::take(&mut self.loose_fns);
-        for f in self.f.fns_of(at, &loose) {
-            if let Some(&id) = self.lambda_ids.get(&f) {
-                out.insert(id);
-            }
+    /// Emit the hub node for the closures a position holding functions may hold.
+    fn emit_functions(&mut self, at: u32, out: &mut Vec<usize>) {
+        if at == NONE {
+            return;
         }
-        self.loose_fns = loose;
+        if at == LOOSE {
+            if !self.loose_fns.is_empty() {
+                let h = self.hub(Hub::LooseFns);
+                out.push(h);
+            }
+            return;
+        }
+        let r = self.f.find(at);
+        let has_direct = !self.f.fns[r as usize].is_empty();
+        let reads_loose = self.f.reads_loose[r as usize];
+        if !has_direct {
+            if reads_loose && !self.loose_fns.is_empty() {
+                let h = self.hub(Hub::LooseFns);
+                out.push(h);
+            }
+            return;
+        }
+        let h = self.hub(Hub::FnRoot(r));
+        out.push(h);
+    }
+}
+
+struct LiveLayouts<'a> {
+    a: &'a Analysis,
+    described: &'a [Ty],
+    receivers: &'a HashMap<u32, Vec<Ty>>,
+    seen_tys: HashSet<Ty>,
+    shapes: HashSet<u32>,
+    tuples: HashSet<u32>,
+    shape_queue: Vec<u32>,
+    tuple_queue: Vec<u32>,
+}
+
+impl<'a> LiveLayouts<'a> {
+    fn new(a: &'a Analysis, described: &'a [Ty], receivers: &'a HashMap<u32, Vec<Ty>>) -> Self {
+        Self {
+            a,
+            described,
+            receivers,
+            seen_tys: HashSet::default(),
+            shapes: HashSet::default(),
+            tuples: HashSet::default(),
+            shape_queue: Vec::new(),
+            tuple_queue: Vec::new(),
+        }
     }
 
-    fn reach_field(&mut self, ty: &Ty, at: u32) -> std::rc::Rc<[usize]> {
-        let at = if at == NONE || at == LOOSE { at } else { self.f.find(at) };
-        if let Some(hit) = self.memo.get(&(ty.clone(), at)) {
-            return std::rc::Rc::clone(hit);
+    fn add_shape(&mut self, i: u32) {
+        let a = self.a;
+        if (i as usize) >= a.shapes.len() || !self.shapes.insert(i) {
+            return;
         }
-        let mut set = HashSet::default();
-        let mut seen = HashSet::default();
-        self.reach(ty, at, &mut set, &mut seen, 0);
-        let mut out: Vec<usize> = set.into_iter().collect();
-        out.sort_unstable();
-        let rc: std::rc::Rc<[usize]> = std::rc::Rc::from(out);
-        self.memo.insert((ty.clone(), at), std::rc::Rc::clone(&rc));
-        rc
+        self.shape_queue.push(i);
+        for &twin in a.layout_twins.get(i as usize).into_iter().flatten() {
+            self.add_shape(twin);
+        }
+        for &wider in a.widened.get(&i).into_iter().flatten() {
+            self.add_shape(wider);
+        }
+    }
+
+    fn add_tuple(&mut self, i: u32) {
+        if (i as usize) >= self.a.shapes.len() || !self.tuples.insert(i) {
+            return;
+        }
+        self.tuple_queue.push(i);
+    }
+
+    fn visit_owner(&mut self, owner: &FieldOwner) {
+        let a = self.a;
+        match owner {
+            FieldOwner::Shape(i) => self.add_shape(*i),
+            FieldOwner::Tuple(i) => self.add_tuple(*i),
+            FieldOwner::Union(u) => {
+                if let Some(info) = a.unions.get(*u as usize) {
+                    for (_, m) in &info.members {
+                        self.visit_owner(m);
+                    }
+                }
+            }
+            FieldOwner::Sum(s) => self.visit_ty(&Ty::Sum(*s)),
+            FieldOwner::Unknown => self.visit_ty(&Ty::Unknown),
+            FieldOwner::Cell(t) => self.visit_ty(t),
+            _ => {}
+        }
+    }
+
+    fn visit_place(&mut self, p: &Place) {
+        if let Place::Field { owner, .. } = p {
+            self.visit_owner(owner);
+        }
+    }
+
+    fn visit_operand(&mut self, op: &Operand) {
+        if let Operand::Copy(p) | Operand::Move(p) = op {
+            self.visit_place(p);
+        }
+    }
+
+    fn visit_rvalue(&mut self, rv: &RValue) {
+        match rv {
+            RValue::Object { shape, .. } => self.add_shape(*shape),
+            RValue::Tuple { shape, .. } => self.add_tuple(*shape),
+            RValue::Array { elem, .. } => self.visit_ty(elem),
+            RValue::Load(p) => self.visit_place(p),
+            RValue::Box(_, ty) | RValue::Unbox(_, ty) | RValue::FromBits(_, ty) => {
+                self.visit_ty(ty);
+            }
+            RValue::SumNew { desc: Some(ty), .. } => self.visit_ty(ty),
+            RValue::UnionTag { union, .. } => self.visit_ty(&Ty::Union(*union)),
+            RValue::NapiFrom(b) => self.visit_ty(&b.1),
+            RValue::NapiInto(b) => self.visit_ty(&b.1),
+            _ => {}
+        }
+        rvalue_reads(rv, &mut |op| self.visit_operand(op));
+    }
+
+    fn visit_body(&mut self, body: &Body) {
+        self.visit_ty(&body.ret.0);
+        for local in &body.locals {
+            self.visit_ty(&local.ty);
+        }
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                match &st.kind {
+                    StmtKind::Assign(p, rv) => {
+                        self.visit_place(p);
+                        self.visit_rvalue(rv);
+                    }
+                    StmtKind::Eval(rv) => self.visit_rvalue(rv),
+                    StmtKind::Dup(op) | StmtKind::Drop(op) => self.visit_operand(op),
+                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                }
+            }
+        }
+    }
+
+    fn visit_ty(&mut self, t: &Ty) {
+        let a = self.a;
+        let described = self.described;
+        let receivers = self.receivers;
+        let inner = t.inner();
+        if self.seen_tys.contains(inner) {
+            return;
+        }
+        self.seen_tys.insert(inner.clone());
+        match inner {
+            Ty::Shape(i) => self.add_shape(*i),
+            Ty::Tuple(items) => {
+                if let Some(&i) = a.tuple_shape.get(items.as_slice()) {
+                    self.add_tuple(i);
+                }
+                for x in items {
+                    self.visit_ty(x);
+                }
+            }
+            Ty::Union(u) => {
+                if let Some(info) = a.unions.get(*u as usize) {
+                    for (_, m) in &info.members {
+                        self.visit_owner(m);
+                    }
+                }
+            }
+            Ty::Unknown | Ty::Sum(_) => {
+                if let Some(members) = a.tagged_members(inner) {
+                    for m in members {
+                        self.visit_ty(&m);
+                    }
+                }
+            }
+            Ty::Described => {
+                for m in described {
+                    self.visit_ty(m);
+                }
+            }
+            Ty::Iface(i) => {
+                if let Some(rs) = receivers.get(i) {
+                    for r in rs {
+                        self.visit_ty(r);
+                    }
+                }
+            }
+            Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Iter(e) => self.visit_ty(e),
+            Ty::Map(k, v) => {
+                self.visit_ty(k);
+                self.visit_ty(v);
+            }
+            _ => {}
+        }
+    }
+
+    fn drain(&mut self) {
+        let a = self.a;
+        loop {
+            let mut progressed = false;
+            while let Some(i) = self.shape_queue.pop() {
+                progressed = true;
+                if let Some(sh) = a.shapes.get(i as usize) {
+                    for f in &sh.fields {
+                        self.visit_ty(&f.ty);
+                    }
+                    if crate::infer::shape_rest_slot(a, i).is_some() {
+                        self.visit_ty(&crate::infer::rest_ty());
+                    }
+                }
+            }
+            while let Some(i) = self.tuple_queue.pop() {
+                progressed = true;
+                if let Some(sh) = a.shapes.get(i as usize) {
+                    for f in &sh.fields {
+                        self.visit_ty(&f.ty);
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
     }
 }
 
@@ -1306,7 +1860,7 @@ pub fn analyse(
             propertied.extend(funcs.fns_of(e, &loose_fns));
         }
         propertied.extend(loose_fns.iter().copied());
-        propertied.retain(|f| funcs.by_name.contains_key(funcs.names[*f as usize].as_str()));
+        propertied.retain(|f| funcs.name_body[*f as usize].is_some());
         loose_fns.extend(propertied.iter().copied());
         loose_fns.sort_unstable();
         loose_fns.dedup();
@@ -1326,20 +1880,52 @@ pub fn analyse(
     // function's address alone is nothing the collector walks.
     let lambdas: HashSet<u32> = (0..funcs.names.len() as u32)
         .filter(|f| {
-            funcs
-                .by_name
-                .get(funcs.names[*f as usize].as_str())
-                .is_some_and(|b| propertied.contains(f) || bodies[*b as usize].env_shape.is_some())
+            funcs.name_body[*f as usize]
+                .is_some_and(|b| propertied.contains(f) || bodies[b as usize].env_shape.is_some())
         })
         .collect();
     let env_of = funcs.env_of.clone();
     let names = funcs.names.clone();
+    let mut live = LiveLayouts::new(a, described, &receivers);
+    for body in bodies {
+        live.visit_body(body);
+    }
+    for slot in envs.iter().flatten() {
+        live.visit_ty(&slot.ty);
+    }
+    for ty in described {
+        live.visit_ty(ty);
+    }
+    for table in witnesses.values() {
+        live.visit_ty(&table.receiver);
+    }
+    for c in &a.class_order {
+        if let Some(ci) = a.classes.get(c) {
+            for f in &ci.fields {
+                live.visit_ty(&f.ty);
+            }
+            if crate::infer::class_rest_slot(a, c).is_some() {
+                live.visit_ty(&crate::infer::rest_ty());
+            }
+        }
+    }
+    if !propertied.is_empty() {
+        live.visit_ty(&Ty::Unknown);
+    }
+    live.drain();
+    let mut live_shapes: Vec<u32> = live.shapes.into_iter().collect();
+    live_shapes.sort_unstable();
+    let mut live_tuples: Vec<u32> = live.tuples.into_iter().collect();
+    live_tuples.sort_unstable();
+
     let mut nodes: Vec<Node> = Vec::new();
     for c in &a.class_order {
         nodes.push(Node::Layout(FieldOwner::Class(c.clone())));
     }
-    for i in 0..a.shapes.len() as u32 {
+    for i in live_shapes {
         nodes.push(Node::Layout(FieldOwner::Shape(i)));
+    }
+    for i in live_tuples {
         nodes.push(Node::Layout(FieldOwner::Tuple(i)));
     }
     let reps = crate::mir::env_representatives(envs);
@@ -1361,63 +1947,73 @@ pub fn analyse(
         .iter()
         .filter_map(|&f| index.get(&Node::Lambda(f)).map(|&id| (f, id)))
         .collect();
-    let mut descendants_names: HashMap<String, Vec<String>> = HashMap::default();
-    let mut descendants: HashMap<String, Vec<usize>> = HashMap::default();
+    let mut direct_children: HashMap<String, Vec<String>> = HashMap::default();
     for k in &a.class_order {
-        let kid = index.get(&Node::Layout(FieldOwner::Class(k.clone()))).copied();
-        let mut c = Some(k.clone());
-        for _ in 0..=a.classes.len() {
-            let Some(name) = c else { break };
-            descendants_names.entry(name.clone()).or_default().push(k.clone());
-            if let Some(id) = kid {
-                descendants.entry(name.clone()).or_default().push(id);
-            }
-            c = a.classes.get(&name).and_then(|i| i.base.clone());
+        if let Some(base) = a.classes.get(k).and_then(|ci| ci.base.as_deref()) {
+            direct_children.entry(base.to_string()).or_default().push(k.clone());
         }
     }
+
+    // Each original node's edges (to original nodes or hubs), and for a layout
+    // what direct targets each counted field emits.
+    let n_orig = nodes.len();
     let mut g = Graph {
         a,
         f: &mut funcs,
         described,
-        receivers,
-        loose_fns,
-        lambda_ids,
+        receivers: &receivers,
+        loose_fns: &loose_fns,
+        lambda_ids: &lambda_ids,
         index: &index,
-        descendants,
-        memo: HashMap::default(),
+        direct_children: &direct_children,
+        hub_ids: HashMap::default(),
+        out: vec![Vec::new(); n_orig],
     };
-
-    // Each node's edges, and for a layout what each counted field reaches.
-    let n = nodes.len();
-    let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut field_sets: Vec<Vec<FieldReach>> = vec![Vec::new(); n];
-    for x in 0..n {
+    let mut field_sets: Vec<Vec<FieldReach>> = vec![Vec::new(); n_orig];
+    for x in 0..n_orig {
         let mut ids: Vec<usize> = Vec::new();
         match nodes[x].clone() {
             Node::Layout(owner @ FieldOwner::Env(r)) => {
                 let at = g.f.key(Key::Env(r), None);
                 for (i, ty, cell) in counted_fields(a, envs, &owner) {
-                    let reached: std::rc::Rc<[usize]> = if cell {
-                        std::rc::Rc::from(index.get(&Node::Layout(FieldOwner::Cell(ty.clone()))).copied().into_iter().collect::<Vec<_>>())
+                    let mut targets = Vec::new();
+                    if cell {
+                        if let Some(&id) = index.get(&Node::Layout(FieldOwner::Cell(ty.clone()))) {
+                            targets.push(id);
+                        }
                     } else {
-                        g.reach_field(&ty, at)
-                    };
-                    ids.extend(reached.iter().copied());
-                    field_sets[x].push((i, ty, cell, reached));
+                        g.emit_type(&ty, at, &mut targets, 0);
+                    }
+                    if targets.len() > 1 {
+                        targets.sort_unstable();
+                        targets.dedup();
+                    }
+                    ids.extend_from_slice(&targets);
+                    field_sets[x].push((i, ty, cell, targets));
                 }
             }
             Node::Layout(FieldOwner::Cell(t)) => {
                 let at = g.f.cell(&t);
-                let reached = g.reach_field(&t, at);
-                ids.extend(reached.iter().copied());
-                field_sets[x].push((0, t.clone(), false, reached));
+                let mut targets = Vec::new();
+                g.emit_type(&t, at, &mut targets, 0);
+                if targets.len() > 1 {
+                    targets.sort_unstable();
+                    targets.dedup();
+                }
+                ids.extend_from_slice(&targets);
+                field_sets[x].push((0, t, false, targets));
             }
             Node::Layout(owner) => {
                 for (i, ty, cell) in counted_fields(a, envs, &owner) {
                     let at = g.f.field(&owner, i);
-                    let reached = g.reach_field(&ty, at);
-                    ids.extend(reached.iter().copied());
-                    field_sets[x].push((i, ty, cell, reached));
+                    let mut targets = Vec::new();
+                    g.emit_type(&ty, at, &mut targets, 0);
+                    if targets.len() > 1 {
+                        targets.sort_unstable();
+                        targets.dedup();
+                    }
+                    ids.extend_from_slice(&targets);
+                    field_sets[x].push((i, ty, cell, targets));
                 }
             }
             Node::Lambda(f) => {
@@ -1427,16 +2023,20 @@ pub fn analyse(
                     ids.push(id);
                 }
                 if propertied.contains(&f) {
-                    ids.extend(g.reach_field(&Ty::Unknown, LOOSE).iter().copied());
+                    let h = g.hub(Hub::Unknown);
+                    ids.push(h);
                 }
             }
         }
-        ids.sort_unstable();
-        ids.dedup();
-        out[x] = ids;
+        if ids.len() > 1 {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        g.out[x] = ids;
     }
+    let out = g.out;
     let comp = components(&out);
-    let cyclic: Vec<bool> = (0..n).map(|x| comp.size[comp.of[x]] > 1 || out[x].contains(&x)).collect();
+    let cyclic: Vec<bool> = (0..n_orig).map(|x| comp.size[comp.of[x]] > 1 || out[x].contains(&x)).collect();
     let mut candidate: HashSet<FieldOwner> = HashSet::default();
     let mut traced_lambdas: HashSet<String> = HashSet::default();
     for (x, node) in nodes.iter().enumerate() {
@@ -1465,17 +2065,24 @@ pub fn analyse(
             _ => None,
         })
         .collect();
-    let mut roots: HashSet<String> = HashSet::default();
+    let mut visited_family: HashSet<String> = HashSet::default();
     for c in families {
         let mut root = c;
-        while let Some(b) = a.classes.get(&root).and_then(|ci| ci.base.clone()) {
+        for _ in 0..=a.classes.len() {
+            let Some(b) = a.classes.get(&root).and_then(|ci| ci.base.clone()) else { break };
             root = b;
         }
-        if roots.insert(root.clone())
-            && let Some(kids) = descendants_names.get(&root)
-        {
-            for k in kids {
-                candidate.insert(FieldOwner::Class(k.clone()));
+        if visited_family.insert(root.clone()) {
+            let mut stack = vec![root];
+            while let Some(cur) = stack.pop() {
+                candidate.insert(FieldOwner::Class(cur.clone()));
+                if let Some(kids) = direct_children.get(&cur) {
+                    for k in kids {
+                        if visited_family.insert(k.clone()) {
+                            stack.push(k.clone());
+                        }
+                    }
+                }
             }
         }
     }
@@ -1491,7 +2098,7 @@ pub fn analyse(
     // layout's own component.
     let mut followed: HashSet<(FieldOwner, u32)> = HashSet::default();
     let mut traced: HashSet<FieldOwner> = candidate.clone();
-    for x in 0..n {
+    for x in 0..n_orig {
         if !cyclic[x] {
             continue;
         }
@@ -1506,7 +2113,7 @@ pub fn analyse(
             }
         };
         for (i, ty, _, ids) in &field_sets[x] {
-            if !ids.iter().any(|t| cyclic[*t] && comp.of[*t] == comp.of[x]) {
+            if !ids.iter().any(|&t| comp.of[t] == comp.of[x]) {
                 continue;
             }
             followed.insert((owner.clone(), *i));
@@ -1637,62 +2244,68 @@ struct Components {
     size: Vec<usize>,
 }
 
-/// Iterative Kosaraju traversal: each node's component and each component's
-/// size, in linear time and storage. Explicit stacks keep long type chains
-/// off the compiler's call stack.
+/// Iterative Tarjan SCC traversal: each node's component and each component's
+/// size in a single DFS pass without allocating a reverse graph. Explicit
+/// heap stacks keep long type chains off the compiler's call stack.
 fn components(edges: &[Vec<usize>]) -> Components {
     let n = edges.len();
-    let mut reverse = vec![Vec::new(); n];
-    for (node, children) in edges.iter().enumerate() {
-        for &child in children {
-            reverse[child].push(node);
-        }
-    }
-    let mut seen = vec![false; n];
-    let mut order = Vec::with_capacity(n);
-    let mut frames = Vec::new();
+    const UNVISITED: u32 = u32::MAX;
+    let mut index = vec![UNVISITED; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut frames: Vec<(usize, usize)> = Vec::new();
+    let mut of = vec![0usize; n];
+    let mut size: Vec<usize> = Vec::new();
+    let mut next_index: u32 = 0;
+
     for root in 0..n {
-        if seen[root] {
+        if index[root] != UNVISITED {
             continue;
         }
-        seen[root] = true;
+        index[root] = next_index;
+        lowlink[root] = next_index;
+        next_index += 1;
+        stack.push(root);
+        on_stack[root] = true;
         frames.push((root, 0));
-        while let Some(&(node, next)) = frames.last() {
-            if let Some(&child) = edges[node].get(next) {
-                frames.last_mut().expect("a pending traversal frame").1 += 1;
-                if !seen[child] {
-                    seen[child] = true;
-                    frames.push((child, 0));
+
+        while let Some(&(v, ei)) = frames.last() {
+            if ei < edges[v].len() {
+                frames.last_mut().expect("a pending traversal frame").1 = ei + 1;
+                let w = edges[v][ei];
+                if index[w] == UNVISITED {
+                    index[w] = next_index;
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    frames.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(index[w]);
                 }
             } else {
                 frames.pop();
-                order.push(node);
-            }
-        }
-    }
-    seen.fill(false);
-    let mut of = vec![0; n];
-    let mut size = Vec::new();
-    let mut pending = Vec::new();
-    for root in order.into_iter().rev() {
-        if seen[root] {
-            continue;
-        }
-        let c = size.len();
-        size.push(0);
-        seen[root] = true;
-        pending.push(root);
-        while let Some(node) = pending.pop() {
-            of[node] = c;
-            size[c] += 1;
-            for &parent in &reverse[node] {
-                if !seen[parent] {
-                    seen[parent] = true;
-                    pending.push(parent);
+                if lowlink[v] == index[v] {
+                    let c = size.len();
+                    let mut count = 0usize;
+                    while let Some(w) = stack.pop() {
+                        on_stack[w] = false;
+                        of[w] = c;
+                        count += 1;
+                        if w == v {
+                            break;
+                        }
+                    }
+                    size.push(count);
+                }
+                if let Some(&(parent, _)) = frames.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
                 }
             }
         }
     }
+
     Components { of, size }
 }
 

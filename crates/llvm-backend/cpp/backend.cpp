@@ -364,7 +364,15 @@ int32_t tsllvm_compile_ir(
   auto t_parse_start = Clock::now();
   llvm::LLVMContext ctx;
   llvm::SMDiagnostic diag;
-  auto buf = llvm::MemoryBuffer::getMemBufferCopy(llvm::StringRef(ir_ptr, ir_len), "module.ll");
+  std::unique_ptr<llvm::MemoryBuffer> buf;
+  if (ir_len > 0 && ir_ptr[ir_len - 1] == '\0') {
+    // Caller supplied an explicit trailing NUL byte inside the slice; wrap
+    // directly with zero copy while satisfying LLLexer's NUL-terminator rule.
+    buf = llvm::MemoryBuffer::getMemBuffer(
+        llvm::StringRef(ir_ptr, ir_len - 1), "module.ll", /*RequiresNullTerminator=*/true);
+  } else {
+    buf = llvm::MemoryBuffer::getMemBufferCopy(llvm::StringRef(ir_ptr, ir_len), "module.ll");
+  }
   std::unique_ptr<llvm::Module> mod = llvm::parseIR(*buf, diag, ctx);
   if (!mod) {
     std::string msg;
@@ -372,6 +380,22 @@ int32_t tsllvm_compile_ir(
     diag.print("tsllvm", os);
     set_err(err_out, msg);
     return 3;
+  }
+  buf.reset();
+  // Reclaim local value names parsed by LLParser (which requires them in each
+  // Function's ValueSymbolTable while resolving `%name` references) before
+  // enabling DiscardValueNames for optimization and codegen.
+  for (llvm::Function &f : *mod) {
+    if (f.isDeclaration()) continue;
+    for (llvm::Argument &arg : f.args()) {
+      if (arg.hasName()) arg.setName("");
+    }
+    for (llvm::BasicBlock &bb : f) {
+      if (bb.hasName()) bb.setName("");
+      for (llvm::Instruction &inst : bb) {
+        if (inst.hasName()) inst.setName("");
+      }
+    }
   }
   ctx.setDiscardValueNames(true);
   auto t_parse_end = Clock::now();

@@ -1398,7 +1398,16 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::If { cond: is, then: yes, else_: next });
                     self.start(yes);
                     let iface = Ty::Iface(view);
-                    let (rv, _, _) = if matches!(candidate, Ty::Shape(_))
+                    let plain_fn = matches!(
+                        &candidate,
+                        Ty::Fn(sig)
+                            if !sig.construct
+                                && !sig.callable_constructor
+                                && !sig.abstract_construct
+                                && sig.properties.is_none()
+                                && crate::infer::class_constructed(sig).is_none()
+                    );
+                    let (rv, _, _) = if (matches!(candidate, Ty::Shape(_)) || plain_fn)
                         && self.a.shapes[view as usize].index_value.is_none()
                     {
                         self.witness(RValue::Use(value.clone()), Ty::Unknown, Repr::F64, view, &iface, Repr::F64)
@@ -1815,7 +1824,48 @@ impl<'a> Builder<'a> {
         Ok(self.into_temp(call, want, Repr::F64))
     }
 
+    /// Whether `object_fields` reads no fields, getters, methods, or rest
+    /// entries from `from` for `shape`, so the reader ignores its argument
+    /// and always constructs a zeroed `shape` object.
+    fn object_reads_nothing(&self, from: &Ty, shape: u32) -> bool {
+        if from.ll_repr(Repr::F64) != "ptr" {
+            return false;
+        }
+        let Some(layout) = self.a.shapes.get(shape as usize) else {
+            return false;
+        };
+        match from.inner() {
+            Ty::Iface(_) => false,
+            Ty::Shape(own) => {
+                !self.may_hold_rest(*own)
+                    && self.a.shapes.get(*own as usize).is_some_and(|sh| {
+                        layout.fields.iter().all(|f| {
+                            sh.field(&f.name).is_none() && sh.accessor(true, &f.name).is_none()
+                        })
+                    })
+            }
+            Ty::Class(cls) => self.a.classes.get(cls).is_some_and(|ci| {
+                layout.fields.iter().all(|f| {
+                    ci.field(&f.name).is_none()
+                        && self.a.proto_slot(cls, &f.name).is_none()
+                        && !ci.getters.contains_key(&f.name)
+                        && !ci.methods.contains_key(&f.name)
+                })
+            }),
+            Ty::Fn(sig) => layout.fields.iter().all(|f| {
+                !matches!(f.name.as_str(), "name" | "length")
+                    && sig.properties.is_none_or(|p| {
+                        self.a.shapes.get(p as usize).is_some_and(|sh| {
+                            sh.field(&f.name).is_none() && sh.accessor(true, &f.name).is_none()
+                        })
+                    })
+            }),
+            _ => matches!(from.inner(), Ty::Undef | Ty::Null | Ty::Void),
+        }
+    }
+
     fn object_reader(&mut self, from: &Ty, shape: u32) -> R<String> {
+        let from = if self.object_reads_nothing(from, shape) { &Ty::Undef } else { from };
         let key = (from.clone(), shape);
         if let Some(name) = self.object_readers.get(&key) { return Ok(name.clone()); }
         let name = format!("ts.object.layout.{}", self.object_readers.len());
@@ -2012,6 +2062,127 @@ impl<'a> Builder<'a> {
         })
         .take(count)
         .collect();
+        // Large layouts pre-allocate the zeroed object up front and store each
+        // decoded field directly into it, so at most one counted local (`obj`)
+        // is live across field reads instead of O(F) locals generating O(F^2)
+        // unwind cleanup drops.
+        if layout.fields.len() > 8 {
+            let owner = FieldOwner::Shape(shape);
+            let presence_slot = self.presence_of(&owner);
+            let zero_fields: Vec<Operand> =
+                layout.fields.iter().map(|f| zero_of(&f.ty, f.repr)).collect();
+            // Initialise all presence bits to 1 (and any gathered key log) up
+            // front so `Place::Field` stores never append duplicate entries to
+            // an ordered layout's log; after the loop the exact presence words
+            // are written back (which forgets absent optional keys from the log).
+            let mut init_present = crate::mir::Presence::default();
+            for index in 0..layout.fields.len() {
+                init_present.set(index);
+            }
+            let mut init_spread = Vec::new();
+            if let Some(log) = order {
+                init_present.log = Some(vec![self.gathered_log(shape, log, &mut init_spread)]);
+            }
+            let obj_op = self.into_temp(
+                RValue::Object {
+                    shape,
+                    fields: zero_fields,
+                    present: init_present,
+                    spread: init_spread,
+                    on_stack: false,
+                },
+                self.a.shape_ty(shape),
+                Repr::F64,
+            );
+            let obj = obj_op.local().expect("`into_temp` answers a local");
+            let mut static_present = crate::mir::Presence::default();
+            for (index, field) in layout.fields.iter().enumerate() {
+                let (held, held_ty, held_repr) = read(self, field)?;
+                if tracks && field.may_be_absent() {
+                    let (word, bit) = (index / 32, (index % 32) as u32);
+                    let gone = self.is_undefined(held.clone(), &held_ty);
+                    let here = self.into_temp(RValue::Unary(UnOp::Not, gone), Ty::Bool, Repr::Int);
+                    let (yes, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: here, then: yes, else_: next });
+                    self.start(yes);
+                    let with = self.into_temp(
+                        RValue::Binary(
+                            BinOp::BitOr,
+                            Operand::Copy(Place::Local(words[word])),
+                            Operand::Const(Const::Int(1i64 << bit)),
+                        ),
+                        Ty::Num,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Assign(Place::Local(words[word]), RValue::Use(with)));
+                    self.terminate(Term::Goto(next));
+                    self.start(next);
+                } else {
+                    static_present.set(index);
+                }
+                let want_ll = field.ty.ll_repr(field.repr);
+                let operand_ll = |body: &Body, v: &Operand| -> &'static str {
+                    match v {
+                        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                            let d = &body.locals[*l as usize];
+                            if d.boxed { "ptr" } else { d.ty.ll_repr(body.repr_of(*l)) }
+                        }
+                        Operand::Const(c) => match c {
+                            Const::Int(_) => "i64",
+                            Const::F64(_) => "double",
+                            Const::Bool(_) => "i1",
+                            _ => "ptr",
+                        },
+                        _ => want_ll,
+                    }
+                };
+                let value = if held_ty == Ty::Unknown {
+                    let v = self.narrowed_slot(RValue::Use(held), &field.ty, field.repr)?;
+                    (operand_ll(&self.body, &v) == want_ll).then_some(v)
+                } else {
+                    let (rv, t, r) = self.convert(RValue::Use(held), held_ty, held_repr, &field.ty, field.repr);
+                    if t.ll_repr(r) == want_ll {
+                        let v = self.materialise(rv, t, r);
+                        let got = operand_ll(&self.body, &v);
+                        let ok = got == want_ll
+                            || (got != "ptr" && want_ll != "ptr")
+                            || (want_ll == "double" && matches!(v, Operand::Const(Const::Undef)));
+                        ok.then_some(v)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(value) = value {
+                    self.emit(StmtKind::Assign(
+                        Place::Field { base: obj, index: index as u32, owner: owner.clone() },
+                        RValue::Use(value),
+                    ));
+                }
+            }
+            if let Some(first) = presence_slot {
+                for (w, &word_local) in words.iter().enumerate() {
+                    let fixed = i64::from(static_present.word(w));
+                    let bits = if fixed == 0 {
+                        Operand::Copy(Place::Local(word_local))
+                    } else {
+                        self.into_temp(
+                            RValue::Binary(
+                                BinOp::BitOr,
+                                Operand::Copy(Place::Local(word_local)),
+                                Operand::Const(Const::Int(fixed)),
+                            ),
+                            Ty::Num,
+                            Repr::Int,
+                        )
+                    };
+                    self.emit(StmtKind::Assign(
+                        Place::Field { base: obj, index: first + w as u32, owner: owner.clone() },
+                        RValue::Use(bits),
+                    ));
+                }
+            }
+            return Ok(obj_op);
+        }
         let mut fields = Vec::with_capacity(layout.fields.len());
         let mut present = crate::mir::Presence::default();
         let mut carried: Vec<Vec<(u32, u32)>> = vec![Vec::new(); words.len()];
@@ -2036,11 +2207,37 @@ impl<'a> Builder<'a> {
             } else {
                 present.set(index);
             }
+            let want_ll = field.ty.ll_repr(field.repr);
+            let operand_ll = |body: &Body, v: &Operand| -> &'static str {
+                match v {
+                    Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                        let d = &body.locals[*l as usize];
+                        if d.boxed { "ptr" } else { d.ty.ll_repr(body.repr_of(*l)) }
+                    }
+                    Operand::Const(c) => match c {
+                        Const::Int(_) => "i64",
+                        Const::F64(_) => "double",
+                        Const::Bool(_) => "i1",
+                        _ => "ptr",
+                    },
+                    _ => want_ll,
+                }
+            };
             let value = if held_ty == Ty::Unknown {
-                self.narrowed_slot(RValue::Use(held), &field.ty, field.repr)?
+                let v = self.narrowed_slot(RValue::Use(held), &field.ty, field.repr)?;
+                if operand_ll(&self.body, &v) == want_ll { v } else { zero_of(&field.ty, field.repr) }
             } else {
                 let (rv, t, r) = self.convert(RValue::Use(held), held_ty, held_repr, &field.ty, field.repr);
-                self.materialise(rv, t, r)
+                if t.ll_repr(r) == want_ll {
+                    let v = self.materialise(rv, t, r);
+                    let got = operand_ll(&self.body, &v);
+                    let ok = got == want_ll
+                        || (got != "ptr" && want_ll != "ptr")
+                        || (want_ll == "double" && matches!(v, Operand::Const(Const::Undef)));
+                    if ok { v } else { zero_of(&field.ty, field.repr) }
+                } else {
+                    zero_of(&field.ty, field.repr)
+                }
             };
             fields.push(value);
         }

@@ -81,7 +81,7 @@ impl Checker<'_> {
         let f = self.flags(t);
         if f.intersects(TypeFlags::OBJECT) {
             let r = self.resolve_structured_type_members(t);
-            if let Some(p) = r.properties.iter().copied().find(|p| self.symbols.get(*p).name == name) {
+            if let Some(&p) = r.property_map.get(name) {
                 return Some(p);
             }
             if skip_augment {
@@ -125,7 +125,7 @@ impl Checker<'_> {
             return None;
         }
         let r = self.resolve_structured_type_members(t);
-        r.properties.iter().copied().find(|p| self.symbols.get(*p).name == name)
+        r.property_map.get(name).copied()
     }
 
     /// `getPropertyOfUnionOrIntersectionType`: a partial property of a

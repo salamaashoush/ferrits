@@ -10,6 +10,56 @@
 
 // ----------------------------------------------------------------- arrays
 
+// Fast refcount guards for strings and container elements. Under `--stats` and
+// `--rc-check`, every dup/drop still goes through the full helper so inert
+// counts and poison checks remain exact.
+static inline void map_str_dup_fast(TsString *s) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  ts_str_dup(s);
+#else
+  if (s && tsi_rc_read(&s->rc) != TS_RC_PERSISTENT) ts_str_dup(s);
+#endif
+}
+
+static inline void map_str_drop_fast(TsString *s) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  ts_str_drop(s);
+#else
+  if (s && tsi_rc_read(&s->rc) != TS_RC_PERSISTENT) ts_str_drop(s);
+#endif
+}
+
+static inline int elem_needs_rc_any(int32_t any, void *v) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  (void)any;
+  (void)v;
+  return 1;
+#else
+  if (!v || v == tsi_null) return 0;
+  if (any == TSI_ANY_UNKNOWN && !tsi_num_is_cell(v)) return 0;
+  return 1;
+#endif
+}
+
+static inline int elem_needs_rc(const TsElemOps *ops, void *v) {
+  return elem_needs_rc_any(ops->any, v);
+}
+
+// Heap-allocated small arrays carry a 32-byte (4-word) inline buffer directly
+// behind the 56-byte `TsArray` header (88 bytes total, fitting a single bump
+// size class). `struct TsArray` itself stays 56 bytes for embedded/stack uses.
+#define TS_ARRAY_INLINE_BYTES 32
+
+typedef struct {
+  TsArray a;
+  uint64_t inline_data[TS_ARRAY_INLINE_BYTES / sizeof(uint64_t)];
+} TsHeapArray;
+
+static inline int array_uses_inline(const TsArray *a) {
+  return ((uint32_t)a->kind & TS_ARRAY_INLINE) != 0
+         && a->data == (const char *)((const TsHeapArray *)(const void *)a)->inline_data;
+}
+
 // What an array with no room points at: an address no write ever reaches,
 // since a store into an array of capacity zero grows it first, and one that is
 // never handed to `free` or `realloc`.
@@ -32,6 +82,10 @@ char *tsi_payload_alloc(size_t n, int zeroed) {
 }
 
 void tsi_array_payload_free(TsArray *a) {
+  if (array_uses_inline(a)) {
+    a->data = NULL;
+    return;
+  }
   if (a->data && a->data != tsi_no_payload) {
     const size_t n = (size_t)(a->cap * a->elem_size);
     if (n <= TS_PAYLOAD_SMALL) {
@@ -59,6 +113,23 @@ static inline void array_set_eops(TsArray *a, const TsElemOps *eops) {
 }
 
 TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
+  // Small arrays up to 32 bytes of payload live in a single `TsHeapArray`
+  // block (88 bytes) with zero separate payload allocation or free.
+  if (elem_size > 0 && elem_size <= TS_ARRAY_INLINE_BYTES && len >= 0
+      && (size_t)len <= (size_t)(TS_ARRAY_INLINE_BYTES / (size_t)elem_size)) {
+    TsHeapArray *ha = tsi_bump_k(sizeof(TsHeapArray), TS_K_ARRAY_HDR);
+    TsArray *a = &ha->a;
+    a->rc = 1;
+    a->kind = (int32_t)(TS_OBJ_ARRAY | TS_ARRAY_INLINE);
+    a->len = len;
+    a->cap = (int64_t)(TS_ARRAY_INLINE_BYTES / (size_t)elem_size);
+    a->elem_size = elem_size;
+    a->data = (char *)ha->inline_data;
+    a->owner = NULL;
+    memset(ha->inline_data, 0, sizeof ha->inline_data);
+    array_set_eops(a, eops);
+    return a;
+  }
   // The header comes from the bump chunks, recycled through its size class.
   // It once measured slower there, `03_array_write` at twice the time and a
   // compiled type checker at 193 ms against 142, and both were the chunks'
@@ -104,6 +175,21 @@ TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
 // the invariant that mattered: a slot past the end is read as a hole and a
 // counted one is released.
 TsArray *tsi_array_uninit(int64_t elem_size, int64_t len, const TsElemOps *eops) {
+  if (elem_size > 0 && elem_size <= TS_ARRAY_INLINE_BYTES && len >= 0
+      && (size_t)len <= (size_t)(TS_ARRAY_INLINE_BYTES / (size_t)elem_size)) {
+    TsHeapArray *ha = tsi_bump_k(sizeof(TsHeapArray), TS_K_ARRAY_HDR);
+    TsArray *a = &ha->a;
+    a->rc = 1;
+    a->kind = (int32_t)(TS_OBJ_ARRAY | TS_ARRAY_INLINE);
+    a->len = len;
+    a->cap = (int64_t)(TS_ARRAY_INLINE_BYTES / (size_t)elem_size);
+    a->elem_size = elem_size;
+    a->data = (char *)ha->inline_data;
+    a->owner = NULL;
+    array_set_eops(a, eops);
+    if (a->cap > len) memset(a->data + len * elem_size, 0, (size_t)((a->cap - len) * elem_size));
+    return a;
+  }
   TsArray *a = tsi_bump_k(sizeof(TsArray), TS_K_ARRAY_HDR);
   a->rc = 1;
   a->kind = TS_OBJ_ARRAY;
@@ -135,6 +221,21 @@ void ts_array_dup(TsArray *a) {
   tsi_rc_dup_read(&a->rc, n);
 }
 
+// Whether a small traced array currently holds any child the cycle collector
+// would follow. An array with none has out-degree zero in the cycle graph and
+// cannot lie on a cycle.
+static inline int array_has_traced_child(const TsArray *a) {
+  if (a->len == 0) return 0;
+  if (a->len > 8) return 1;
+  const int32_t child = a->eops->child;
+  const char *at = a->data;
+  const int64_t w = a->elem_size;
+  for (int64_t i = 0, n = a->len; i < n; i++, at += w) {
+    if (tsi_child_of(ts_load_ptr(at), child)) return 1;
+  }
+  return 0;
+}
+
 // Split so the count that does not reach zero can be inlined into the caller,
 // which is the whole of most releases: the walk over the elements and the two
 // ways of giving the block back are what make this too big to inline whole.
@@ -160,7 +261,8 @@ void ts_array_drop(TsArray *a) {
     // collector would make first, made here so that an array already waiting
     // costs no call. A compiled checker's arrays of types were released
     // millions of times between collections, each a call that returned.
-    if (tsi_rc_read(&a->rc) > 0 && !((uint32_t)a->kind & TS_BUFFERED) && !a->owner && a->eops && a->eops->child)
+    if (tsi_rc_read(&a->rc) > 0 && !((uint32_t)a->kind & TS_BUFFERED) && !a->owner && a->eops && a->eops->child
+        && array_has_traced_child(a))
       tsi_cycle_candidate((TsCounted *)a);
     return;
   }
@@ -293,6 +395,7 @@ void tsi_array_free_blocks(TsArray *a) {
     tsi_bump_free(t, sizeof(TsTemplateStrings));
     return;
   }
+  const size_t hdr_size = ((uint32_t)a->kind & TS_ARRAY_INLINE) ? sizeof(TsHeapArray) : sizeof(TsArray);
   // A view frees nothing of the payload: the bytes belong to the buffer and to
   // every other view of it, and what it gives back is the reference it holds.
   if (a->owner) {
@@ -300,16 +403,16 @@ void tsi_array_free_blocks(TsArray *a) {
     a->owner = NULL;
     a->data = NULL;
 #ifdef TS_RC_CHECK
-    memset(a, TS_POISON, sizeof(TsArray));
+    memset(a, TS_POISON, hdr_size);
 #endif
-    tsi_bump_free(a, sizeof(TsArray));
+    tsi_bump_free(a, hdr_size);
     return;
   }
   tsi_array_payload_free(a);
 #ifdef TS_RC_CHECK
-  memset(a, TS_POISON, sizeof(TsArray));
+  memset(a, TS_POISON, hdr_size);
 #endif
-  tsi_bump_free(a, sizeof(TsArray));
+  tsi_bump_free(a, hdr_size);
 }
 
 __attribute__((noinline)) static void array_free(TsArray *a) {
@@ -320,7 +423,8 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
   // A buffered root whose last reference is gone must not be mistaken for
   // an externally held value if a child release triggers collection.
   if (collected) a->rc = 0;
-  if (a->eops && a->eops->drop) {
+  const TsElemOps *ops = a->eops;
+  if (ops && ops->drop) {
     // The stride, the payload and the release are held rather than read per
     // element. The call in the loop can write anything as far as the compiler
     // knows, so it reloaded all four of them each time round and put an `imul`
@@ -329,12 +433,26 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
     // array: its last external reference is being released, so an element
     // that reaches back would be a cycle, which is the
     // collector's and not this loop's.
-    void (*drop)(void *) = a->eops->drop;
     const char *at = a->data;
-    int64_t w = a->elem_size;
-    for (int64_t i = 0, n = a->len; i < n; i++, at += w) drop(ts_load_ptr(at));
+    const int64_t w = a->elem_size;
+    const int64_t n = a->len;
+    if (ops->any == TSI_ANY_STR) {
+      for (int64_t i = 0; i < n; i++, at += w) map_str_drop_fast((TsString *)ts_load_ptr(at));
+    } else if (ops->any == TSI_ANY_UNKNOWN) {
+      void (*drop)(void *) = ops->drop;
+      for (int64_t i = 0; i < n; i++, at += w) {
+        void *v = ts_load_ptr(at);
+        if (elem_needs_rc_any(TSI_ANY_UNKNOWN, v)) drop(v);
+      }
+    } else {
+      void (*drop)(void *) = ops->drop;
+      for (int64_t i = 0; i < n; i++, at += w) {
+        void *v = ts_load_ptr(at);
+        if (elem_needs_rc_any(TSI_ANY_NONE, v)) drop(v);
+      }
+    }
   }
-  if (collected) tsi_cycle_free((TsCounted *)a);
+  if ((uint32_t)a->kind & TS_BUFFERED) tsi_cycle_free((TsCounted *)a);
   else tsi_array_free_blocks(a);
 }
 
@@ -508,6 +626,17 @@ __attribute__((noinline, cold)) static void grow_to(TsArray *a, int64_t cap) {
     const size_t used = (size_t)(a->len * a->elem_size);
     a->data = tsi_region_realloc_raw(tsi_region_of(a), a->data, carried, used, rwant);
     a->cap = rn;
+    return;
+  }
+  if (array_uses_inline(a)) {
+    // Growing out of the inline buffer: keep `TS_ARRAY_INLINE` set on `a->kind`
+    // because the header block size is still `sizeof(TsHeapArray)`.
+    d = tsi_payload_alloc(want, 0);
+    const size_t used = (size_t)(a->len * a->elem_size);
+    if (used) memcpy(d, a->data, used);
+    memset(d + used, 0, want - used);
+    a->data = d;
+    a->cap = n;
     return;
   }
   if (want <= TS_PAYLOAD_SMALL) {
@@ -1168,18 +1297,14 @@ enum { TS_MAP_KEY_NUM = 0, TS_MAP_KEY_STR = 1, TS_MAP_KEY_OBJ = 2 };
 // that is always empty, so every probe misses through the same loop with no
 // test in front of it.
 //
-// The inline room this replaced held eight entries and sixteen slots in
-// every table, 384 bytes before anything was put in it. Of a compiled
-// checker's 166,000 tables, 23% stayed empty and 39% held one entry, so that
-// room was most of its 272 MB of tables. What a table carries now is room for
-// two entries and their four slots, eighty bytes: a table of one or two
-// takes no block at all, which is most of them and every record a request
-// builds, and the 160 bytes of entries and index it saved them is twice what
-// every table pays. Past two the entries take room for four and the index
-// eight, and both double from there. The probe is the same loop either way,
+// The inline room holds eight entries and sixteen index slots (320 bytes inline,
+// 408 bytes total for `TsMap`, fitting cleanly in the bump size classes): every
+// 1–8 key object or dictionary takes zero `map_block` allocations and zero
+// separate frees, while past eight the entries start at sixteen and the index at
+// thirty-two and both double from there. The probe is the same loop either way,
 // so a table of a thousand keys pays nothing for the small ones.
-#define TS_MAP_INLINE 2
-#define TS_MAP_FIRST 4
+#define TS_MAP_INLINE 8
+#define TS_MAP_FIRST 16
 static uint32_t map_no_index[1];
 
 
@@ -1226,10 +1351,15 @@ static inline const TsElemOps *entry_vops(const TsMap *m, const MapEntry *e) {
 }
 
 static void map_release_entry(TsMap *m, MapEntry *e) {
-  if (m->key_kind == TS_MAP_KEY_STR) ts_str_drop(e->ks);
-  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->drop) m->kops->drop(e->ks);
+  if (m->key_kind == TS_MAP_KEY_STR) map_str_drop_fast(e->ks);
+  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->drop) {
+    if (elem_needs_rc(m->kops, e->ks)) m->kops->drop(e->ks);
+  }
   const TsElemOps *vops = entry_vops(m, e);
-  if (vops && vops->drop) vops->drop(ts_load_ptr((const char *)&e->val));
+  if (vops && vops->drop) {
+    void *v = ts_load_ptr((const char *)&e->val);
+    if (elem_needs_rc(vops, v)) vops->drop(v);
+  }
 }
 
 // An entry being deleted. `for...in` visits each key the object had when the
@@ -1242,7 +1372,10 @@ static void map_release_entry(TsMap *m, MapEntry *e) {
 static void map_bury(TsMap *m, MapEntry *e) {
   if (m->iterators && m->key_kind == TS_MAP_KEY_STR) {
     const TsElemOps *vops = entry_vops(m, e);
-    if (vops && vops->drop) vops->drop(ts_load_ptr((const char *)&e->val));
+    if (vops && vops->drop) {
+      void *v = ts_load_ptr((const char *)&e->val);
+      if (elem_needs_rc(vops, v)) vops->drop(v);
+    }
     e->kept = 1;
     return;
   }
@@ -1251,7 +1384,7 @@ static void map_bury(TsMap *m, MapEntry *e) {
 
 static void map_drop_kept(MapEntry *e) {
   if (!e->kept) return;
-  ts_str_drop(e->ks);
+  map_str_drop_fast(e->ks);
   e->kept = 0;
 }
 
@@ -2093,9 +2226,11 @@ uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot) {
 // The entry keeps its original key, and the caller is about to overwrite the
 // value through this slot, so the one already there is let go here.
 static uint64_t *map_replace(TsMap *m, MapEntry *e) {
-  if (m->vops && m->vops->drop) {
-    m->vops->drop(ts_load_ptr((const char *)&e->val));
+  const TsElemOps *vops = m->vops;
+  if (vops && vops->drop) {
+    void *v = ts_load_ptr((const char *)&e->val);
     e->val = 0;
+    if (elem_needs_rc(vops, v)) vops->drop(v);
   }
   return &e->val;
 }
@@ -2152,8 +2287,10 @@ static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
   // mostly to miss. tsc-ts spent 180 million instructions in that walk under
   // `getResolvedSymbol` alone.
   if (m->used == m->cap || (m->len + 1) * 2 > m->index_cap) map_grow(m);
-  if (m->key_kind == TS_MAP_KEY_STR) ts_str_dup(ks);
-  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->dup) m->kops->dup(ks);
+  if (m->key_kind == TS_MAP_KEY_STR) map_str_dup_fast(ks);
+  else if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->dup) {
+    if (elem_needs_rc(m->kops, ks)) m->kops->dup(ks);
+  }
   MapEntry *e = &m->entries[m->used];
   // `set` and `add` both normalise `-0` to `+0`, so the key a program reads
   // back is what node answers; the hash already treated them as one key.
@@ -2213,9 +2350,12 @@ void tsi_map_set_enumerable(TsMap *m, TsString *key, int enumerable) {
 // The value's reference is taken before the old one is let go, so
 // `m.set(k, m.get(k))` hands the slot the reference it already held.
 static inline void map_value_dup(TsMap *m, uint64_t bits) {
-  void *value;
-  memcpy(&value, &bits, sizeof value);
-  if (m->vops && m->vops->dup) m->vops->dup(value);
+  const TsElemOps *vops = m->vops;
+  if (vops && vops->dup) {
+    void *value;
+    memcpy(&value, &bits, sizeof value);
+    if (elem_needs_rc(vops, value)) vops->dup(value);
+  }
 }
 
 void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits) {
@@ -2304,6 +2444,29 @@ void ts_map_dup(TsMap *m) {
   m->rc++;
 }
 
+// Whether a small table currently holds any child the cycle collector would
+// follow (`tsi_map_trace`). A table with none has out-degree zero in the cycle
+// graph and cannot lie on a cycle; skipping `tsi_cycle_candidate` avoids
+// buffering empty maps and transient primitive-valued records.
+static inline int map_has_traced_child(const TsMap *m) {
+  if (m->len == 0) return 0;
+  if (m->used > 8) return 1;
+  const int check_k = m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->child;
+  const int32_t kchild = check_k ? m->kops->child : TS_CHILD_NONE;
+  const int check_v = (m->vops && m->vops->child) || m->poisoned;
+  for (int64_t i = 0; i < m->used; i++) {
+    const MapEntry *e = &m->entries[i];
+    if (!e->live) continue;
+    if (check_k && tsi_child_of(e->ks, kchild)) return 1;
+    if (check_v) {
+      const TsElemOps *vops = entry_vops(m, e);
+      if (vops && vops->child && tsi_child_of(ts_load_ptr((const char *)&e->val), vops->child))
+        return 1;
+    }
+  }
+  return 0;
+}
+
 void ts_map_drop(TsMap *m) {
   tsi_stat_rc(TS_RCS_MAP, TS_RCS_DROP);
   if (!m || m->rc == TS_RC_PERSISTENT) {
@@ -2316,15 +2479,54 @@ void ts_map_drop(TsMap *m) {
     rc_fail("drop of a map with a corrupt kind, probably already freed", m);
 #endif
   if (--m->rc > 0) {
-    if (((uint32_t)m->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED) tsi_cycle_candidate((TsCounted *)m);
+    if (((uint32_t)m->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED && map_has_traced_child(m))
+      tsi_cycle_candidate((TsCounted *)m);
     return;
   }
   tsi_stat_rc(TS_RCS_MAP, TS_RCS_FREED);
-  for (int64_t i = 0; i < m->used; i++) {
-    if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
-    else map_drop_kept(&m->entries[i]);
+  MapEntry *entries = m->entries;
+  const int64_t used = m->used;
+  const int32_t key_kind = m->key_kind;
+  const TsElemOps *vops = m->vops;
+  const int32_t poisoned = m->poisoned;
+  if (__builtin_expect(!poisoned && key_kind == TS_MAP_KEY_STR, 1)) {
+    void (*vdrop)(void *) = vops ? vops->drop : NULL;
+    if (!vdrop) {
+      for (int64_t i = 0; i < used; i++) {
+        MapEntry *e = &entries[i];
+        if (e->live) map_str_drop_fast(e->ks);
+        else map_drop_kept(e);
+      }
+    } else if (vops->any == TSI_ANY_STR) {
+      for (int64_t i = 0; i < used; i++) {
+        MapEntry *e = &entries[i];
+        if (e->live) {
+          map_str_drop_fast(e->ks);
+          map_str_drop_fast((TsString *)ts_load_ptr((const char *)&e->val));
+        } else {
+          map_drop_kept(e);
+        }
+      }
+    } else {
+      const int32_t vany = vops->any;
+      for (int64_t i = 0; i < used; i++) {
+        MapEntry *e = &entries[i];
+        if (e->live) {
+          map_str_drop_fast(e->ks);
+          void *v = ts_load_ptr((const char *)&e->val);
+          if (elem_needs_rc_any(vany, v)) vdrop(v);
+        } else {
+          map_drop_kept(e);
+        }
+      }
+    }
+  } else {
+    for (int64_t i = 0; i < used; i++) {
+      if (entries[i].live) map_release_entry(m, &entries[i]);
+      else map_drop_kept(&entries[i]);
+    }
   }
-  if ((uint32_t)m->kind & TS_TRACED) tsi_cycle_free((TsCounted *)m);
+  if ((uint32_t)m->kind & TS_BUFFERED) tsi_cycle_free((TsCounted *)m);
   else tsi_map_free_blocks(m);
 }
 
@@ -3245,9 +3447,15 @@ void ts_array_push_unknown(TsArray *a, void *value) {
 int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out) {
   TsArray *array = value;
   if (position >= array->len) return 0;
+  const TsElemOps *ops = array->eops;
+  if (__builtin_expect(ops && ops->any == TSI_ANY_UNKNOWN && array->elem_size == TS_PTR, 1)) {
+    void *v = ts_load_ptr(array->data + position * TS_PTR);
+    if (ops->dup && elem_needs_rc_any(TSI_ANY_UNKNOWN, v)) ops->dup(v);
+    *out = (uint64_t)(uintptr_t)v;
+    return 1;
+  }
   if (array->elem_size > (int64_t)sizeof(uint64_t))
     tsi_throw_named("TypeError", "this array has no element conversion to unknown");
-  const TsElemOps *ops = array->eops;
   uint64_t bits = 0;
   memcpy(&bits, array->data + position * array->elem_size, (size_t)array->elem_size);
   value = (void *)(uintptr_t)bits;
@@ -3589,15 +3797,31 @@ void *ts_iter_next_slot(TsIter *it) {
 /// literal that contains a spread.
 void ts_array_adopt(TsArray *dst, TsArray *src) {
   // A payload moves only between two arrays that free it the same way: one
-  // a region holds is the region's, so it is copied into or out of one.
-  if (((uint32_t)dst->kind ^ (uint32_t)src->kind) & TS_IN_REGION) {
-    if (!((uint32_t)dst->kind & TS_IN_REGION)) tsi_array_payload_free(dst);
-    dst->data = tsi_no_payload;
+  // a region holds is the region's, and an inline payload lives inside `src`'s
+  // header block, so either case copies instead of stealing the pointer.
+  if ((((uint32_t)dst->kind ^ (uint32_t)src->kind) & TS_IN_REGION) || array_uses_inline(src)) {
+    if (!((uint32_t)dst->kind & TS_IN_REGION)) {
+      if (array_uses_inline(dst)) {
+        dst->cap = src->elem_size > 0 && src->elem_size <= TS_ARRAY_INLINE_BYTES
+                       ? (int64_t)(TS_ARRAY_INLINE_BYTES / (size_t)src->elem_size)
+                       : 0;
+        if (dst->cap == 0) dst->data = tsi_no_payload;
+      } else {
+        tsi_array_payload_free(dst);
+        dst->data = tsi_no_payload;
+        dst->cap = 0;
+      }
+    } else {
+      dst->data = tsi_no_payload;
+      dst->cap = 0;
+    }
     dst->len = 0;
-    dst->cap = 0;
     dst->elem_size = src->elem_size;
-    if (src->len) grow_to(dst, src->len);
-    memcpy(dst->data, src->data, (size_t)(src->len * src->elem_size));
+    if (src->len > dst->cap) grow_to(dst, src->len);
+    if (src->len) memcpy(dst->data, src->data, (size_t)(src->len * src->elem_size));
+    if (dst->cap > src->len && !((uint32_t)dst->kind & TS_IN_REGION)) {
+      memset(dst->data + src->len * src->elem_size, 0, (size_t)((dst->cap - src->len) * src->elem_size));
+    }
     dst->len = src->len;
     array_set_eops(dst, src->eops);
     if (!((uint32_t)src->kind & TS_IN_REGION)) tsi_array_payload_free(src);
@@ -3774,6 +3998,87 @@ void ts_map_extend(TsMap *into, TsMap *from) {
   // words.
   const int boxes = into != from && into->vops && into->vops->any == TSI_ANY_UNKNOWN && from->vops
                     && from->vops->any != TSI_ANY_UNKNOWN && ts_map_values_boxable(from);
+  if (into != from && !boxes && from->poisoned == 0 && into->poisoned == 0
+      && into->key_kind == TS_MAP_KEY_STR && from->key_kind == TS_MAP_KEY_STR && from->len > 0) {
+    if (into->used == 0) {
+      const int32_t need = from->len;
+      if (need > into->cap) {
+        if (into->entries && into->entries != into->inline_entries) {
+          map_block_free(into, into->entries, sizeof(MapEntry) * (size_t)into->cap);
+        }
+        if (need <= TS_MAP_INLINE) {
+          into->cap = TS_MAP_INLINE;
+          into->entries = into->inline_entries;
+        } else {
+          int64_t cap = TS_MAP_FIRST;
+          while (cap < need) cap *= 2;
+          into->cap = (int32_t)cap;
+          into->entries = map_block(into, sizeof(MapEntry) * (size_t)cap);
+        }
+      }
+      int64_t want_idx = 2 * TS_MAP_INLINE;
+      while (want_idx < (int64_t)need * 2) want_idx *= 2;
+      if (into->index == map_no_index || want_idx > into->index_cap) {
+        if (into->index != map_no_index && into->index != into->inline_index) {
+          map_block_free(into, into->index, sizeof *into->index * (size_t)into->index_cap);
+        }
+        into->index_cap = (int32_t)want_idx;
+        into->index = want_idx <= 2 * TS_MAP_INLINE
+                          ? into->inline_index
+                          : map_block(into, sizeof *into->index * (size_t)want_idx);
+      }
+      memset(into->index, 0, sizeof *into->index * (size_t)into->index_cap);
+      const TsElemOps *vops = into->vops;
+      void (*vdup)(void *) = vops ? vops->dup : NULL;
+      const int32_t vany = vops ? vops->any : TSI_ANY_NONE;
+      const uint64_t mask = (uint64_t)(into->index_cap - 1);
+      MapEntry *dst = into->entries;
+      uint32_t *idx = into->index;
+      const MapEntry *src = from->entries;
+      const int64_t from_used = from->used;
+      int32_t w = 0;
+      for (int64_t i = 0; i < from_used; i++) {
+        const MapEntry *e = &src[i];
+        if (!e->live) continue;
+        TsString *ks = e->ks;
+        map_str_dup_fast(ks);
+        uint64_t val = e->val;
+        if (vdup) {
+          void *v;
+          memcpy(&v, &val, sizeof v);
+          if (elem_needs_rc_any(vany, v)) vdup(v);
+        }
+        MapEntry *d = &dst[w];
+        d->kn = 0;
+        d->ks = ks;
+        d->val = val;
+        d->hash = e->hash;
+        d->live = MAP_LIVE;
+        d->enumerable = 1;
+        d->kept = 0;
+        uint64_t slot = e->hash & mask;
+        while (idx[slot]) slot = (slot + 1) & mask;
+        idx[slot] = (uint32_t)(w + 1);
+        w++;
+      }
+      into->used = w;
+      into->len = w;
+      map_forget_order(into);
+      return;
+    }
+    for (int64_t i = 0; i < from->used; i++) {
+      const MapEntry *e = &from->entries[i];
+      if (!e->live) continue;
+      uint64_t val = e->val;
+      uint32_t h = e->hash;
+      TsString *ks = e->ks;
+      map_value_dup(into, val);
+      MapEntry *found = map_find_str(into, h, ks);
+      uint64_t *slot = found ? map_replace(into, found) : map_append(into, h, 0, ks);
+      *slot = val;
+    }
+    return;
+  }
   for (int64_t i = 0; i < from->used; i++) {
     if (!from->entries[i].live) continue;
     MapEntry *e = &from->entries[i];

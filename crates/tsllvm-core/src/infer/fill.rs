@@ -193,16 +193,17 @@ impl<'a> Infer<'a> {
         } else {
             self.agreed(&args)
         };
-        let result = match (kind, one) {
-            (Empty::Array | Empty::Dict, _)
-                if field.is_none() && self.container_from_uses(&targets, kind).is_some() =>
-            {
-                self.container_from_uses(&targets, kind)
-            }
-            (Empty::Array, Some(one)) => Some(Ty::Array(Arc::new(one))),
-            (Empty::Set, Some(one)) => Some(Ty::Set(Arc::new(one))),
-            (Empty::Map, Some(one)) => self.agreed(&vals).map(|v| Ty::Map(Arc::new(one), Arc::new(v))),
-            (Empty::Dict, Some(one)) => Some(Ty::Dict(Arc::new(one))),
+        let from_uses = if field.is_none() && matches!(kind, Empty::Array | Empty::Dict) {
+            self.container_from_uses(&targets, kind)
+        } else {
+            None
+        };
+        let result = match (kind, one, from_uses) {
+            (Empty::Array | Empty::Dict, _, Some(t)) => Some(t),
+            (Empty::Array, Some(one), _) => Some(Ty::Array(Arc::new(one))),
+            (Empty::Set, Some(one), _) => Some(Ty::Set(Arc::new(one))),
+            (Empty::Map, Some(one), _) => self.agreed(&vals).map(|v| Ty::Map(Arc::new(one), Arc::new(v))),
+            (Empty::Dict, Some(one), _) => Some(Ty::Dict(Arc::new(one))),
             _ => None,
         };
         self.bound_to = saved;

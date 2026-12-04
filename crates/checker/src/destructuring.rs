@@ -252,7 +252,7 @@ impl<'a> Checker<'a> {
         }
         let mut result = self.create_anonymous_type(None, None);
         self.types[result.0 as usize].object_flags |= ObjectFlags::OBJECT_LITERAL | ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL;
-        self.resolved.insert(result, Rc::new(Resolved { properties, ..Resolved::default() }));
+        self.resolved.insert(result, Rc::new(Resolved::from_properties(properties, Vec::new(), Vec::new(), Vec::new(), &self.symbols)));
         if let Some(rest) = &o.rest {
             let t = self.pattern_target_type(f, &rest.target);
             let t = self.get_reduced_type(t);
@@ -326,7 +326,7 @@ impl<'a> Checker<'a> {
         let index_infos = self.index_infos_of_type(source);
         let result = self.create_anonymous_type(symbol, None);
         self.types[result.0 as usize].object_flags |= ObjectFlags::OBJECT_REST_TYPE;
-        self.resolved.insert(result, Rc::new(Resolved { properties, index_infos, ..Resolved::default() }));
+        self.resolved.insert(result, Rc::new(Resolved::from_properties(properties, Vec::new(), Vec::new(), index_infos, &self.symbols)));
         result
     }
 
@@ -392,7 +392,7 @@ impl<'a> Checker<'a> {
                 }
                 let result = self.create_anonymous_type(None, None);
                 self.types[result.0 as usize].object_flags |= object_flags;
-                self.resolved.insert(result, Rc::new(Resolved { properties, index_infos, ..Resolved::default() }));
+                self.resolved.insert(result, Rc::new(Resolved::from_properties(properties, Vec::new(), Vec::new(), index_infos, &self.symbols)));
                 if include_pattern {
                     self.pattern_for_type.insert(result, (f, o.node_id()));
                 }
@@ -507,7 +507,7 @@ impl<'a> Checker<'a> {
                 let object_flags = self.object_flags(t);
                 let result = self.create_anonymous_type(symbol, None);
                 self.types[result.0 as usize].object_flags = object_flags;
-                self.resolved.insert(result, Rc::new(Resolved { properties, index_infos, ..Resolved::default() }));
+                self.resolved.insert(result, Rc::new(Resolved::from_properties(properties, Vec::new(), Vec::new(), index_infos, &self.symbols)));
                 result
             }
             BindingPattern::ArrayPattern(a) if self.is_tuple_type(t) => {

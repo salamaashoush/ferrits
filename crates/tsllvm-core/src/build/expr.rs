@@ -1091,7 +1091,11 @@ impl<'a> Builder<'a> {
         if let Ty::Opt(inner, _) = want
             && !ty.is_opt() && !tagged(ty.inner()) && &ty != inner.as_ref()
         {
-            let (rv, _, r) = self.convert(rv, ty, repr, inner, wr);
+            let (rv, got, r) = self.convert(rv, ty, repr, inner, wr);
+            let want_ll = inner.ll_repr(wr);
+            if got != **inner && got.ll_repr(r) != want_ll {
+                return (rv, got, r);
+            }
             return self.convert(rv, (**inner).clone(), r, want, wr);
         }
         // A typed function into a `Function`, which is the one assignment
@@ -2633,8 +2637,17 @@ impl<'a> Builder<'a> {
                 };
                 self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: self.desc_tag(of) }, Ty::Bool, Repr::Int)
             };
+            let plain_fn = matches!(
+                &source,
+                Ty::Fn(sig)
+                    if !sig.construct
+                        && !sig.callable_constructor
+                        && !sig.abstract_construct
+                        && sig.properties.is_none()
+                        && crate::infer::class_constructed(sig).is_none()
+            );
             let next = self.fresh();
-            if described && by_name && matches!(source, Ty::Shape(_)) {
+            if described && by_name && (matches!(source, Ty::Shape(_)) || plain_fn) {
                 any_boxed = true;
                 self.terminate(Term::If { cond: is, then: boxed, else_: next });
                 self.start(next);

@@ -315,7 +315,40 @@ pub struct IndexInfo {
 pub struct Resolved {
     /// In declaration order, which is the order `typeToString` prints them.
     pub properties: Vec<SymbolId>,
+    /// First property symbol by name, kept in sync with `properties` for O(1) lookups.
+    pub property_map: rustc_hash::FxHashMap<String, SymbolId>,
     pub call_signatures: Vec<SignatureId>,
     pub construct_signatures: Vec<SignatureId>,
     pub index_infos: Vec<IndexInfo>,
+}
+
+impl Resolved {
+    pub fn build_property_map(properties: &[SymbolId], symbols: &crate::binder::Symbols) -> rustc_hash::FxHashMap<String, SymbolId> {
+        let mut map = rustc_hash::FxHashMap::with_capacity_and_hasher(properties.len(), Default::default());
+        for &p in properties {
+            map.entry(symbols.get(p).name.clone()).or_insert(p);
+        }
+        map
+    }
+
+    pub fn from_properties(
+        properties: Vec<SymbolId>,
+        call_signatures: Vec<SignatureId>,
+        construct_signatures: Vec<SignatureId>,
+        index_infos: Vec<IndexInfo>,
+        symbols: &crate::binder::Symbols,
+    ) -> Self {
+        let property_map = Self::build_property_map(&properties, symbols);
+        Self { properties, property_map, call_signatures, construct_signatures, index_infos }
+    }
+
+    pub fn push_property(&mut self, id: SymbolId, name: String) {
+        self.properties.push(id);
+        self.property_map.entry(name).or_insert(id);
+    }
+
+    pub fn set_properties(&mut self, properties: Vec<SymbolId>, symbols: &crate::binder::Symbols) {
+        self.property_map = Self::build_property_map(&properties, symbols);
+        self.properties = properties;
+    }
 }
