@@ -160,12 +160,13 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     crate::generators::run(&mut all);
     let mutable_fields = crate::facts::mutable_fields(analysis, &all);
     crate::forward::run(&mut all);
-    crate::own::storage::run(&mut all, analysis);
+    crate::fold::globals(&mut all, &mut b.strings, analysis.target.ptr_bytes);
     crate::inline::run(&mut all, analysis);
     for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
     crate::fold::globals(&mut all, &mut b.strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut all, &b.strings);
     for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
+    crate::own::storage::run(&mut all, analysis);
     let mut frames = std::mem::take(&mut b.frames);
     for body in &mut all {
         coro::split(body, &mut frames);
@@ -266,15 +267,11 @@ pub fn module(
     module_impl(graph, analysis, input, opts, None)
 }
 
-/// Like [`module`], allowing eligible programs to bypass textual `.ll`
-/// emission and compile straight from MIR via `LLVMBuilderRef` (`emit_ir`).
-pub fn module_for_link(
+fn resolve_direct_llvm_opts(
     graph: &loader::Graph<'_>,
-    analysis: &infer::Analysis,
-    input: &Path,
     opts: &Options,
     tc: &Toolchain,
-) -> Module {
+) -> Option<llvm_backend::CodegenOpts> {
     let build = &graph.config.build;
     let opt = opts
         .opt
@@ -294,8 +291,82 @@ pub fn module_for_link(
         })
         .unwrap_or(false);
     let sanitize = opts.sanitize || opts.tsan;
-    let cg = direct_llvm_opts(&opt, lto, sanitize, debug_symbols, cflags_user, tc);
+    direct_llvm_opts(&opt, lto, sanitize, debug_symbols, cflags_user, tc)
+}
+
+/// Like [`module`], allowing eligible programs to bypass textual `.ll`
+/// emission and compile straight from MIR via `LLVMBuilderRef` (`emit_ir`).
+pub fn module_for_link(
+    graph: &loader::Graph<'_>,
+    analysis: &infer::Analysis,
+    input: &Path,
+    opts: &Options,
+    tc: &Toolchain,
+) -> Module {
+    let cg = resolve_direct_llvm_opts(graph, opts, tc);
     module_impl(graph, analysis, input, opts, cg.as_ref())
+}
+
+/// Builds a linkable `(Module, Toolchain)` while dropping the AST early.
+///
+/// Loads, checks, lowers initial MIR, drops the parser allocator and AST graph
+/// early, and then runs optimisation, reference counting, cycle analysis, and
+/// LLVM IR emission before returning `(Module, Toolchain)`.
+pub fn build_for_link(input: &Path, opts: &Options) -> (Module, Toolchain) {
+    let allocator = Allocator::default();
+    let graph = load(input, &allocator, opts);
+    let tc = Toolchain::select(graph.compilation.target.triple.clone());
+    let analysis = analyze(&graph, opts);
+    let direct_cg = resolve_direct_llvm_opts(&graph, opts, &tc);
+    let t1 = std::time::Instant::now();
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+    let artifacts = match build_mir_initial(&graph, &analysis, phase) {
+        Ok(a) => a,
+        Err(unreported) => {
+            for e in &unreported {
+                report(&graph, e);
+            }
+            std::process::exit(1);
+        }
+    };
+    let module_name = input.file_name().unwrap().to_string_lossy().to_string();
+    let module = if analysis.wasm.is_empty() {
+        // Free the parser arena, ASTs, source buffers, and oxc semantic tables
+        // BEFORE storage, inlining, RC, cycle analysis, and IR emission allocate.
+        drop(graph);
+        drop(allocator);
+        llvm_backend::elf_link::trim_heap();
+        match finish_mir_and_emit(&analysis, artifacts, &module_name, opts, direct_cg.as_ref()) {
+            Ok(m) => m,
+            Err(unreported) => {
+                for e in &unreported {
+                    eprintln!("tsllvm: {}", e.msg);
+                }
+                std::process::exit(1);
+            }
+        }
+    } else {
+        let res = finish_mir_and_emit(&analysis, artifacts, &module_name, opts, direct_cg.as_ref());
+        match res {
+            Ok(m) => {
+                drop(graph);
+                drop(allocator);
+                m
+            }
+            Err(unreported) => {
+                for e in &unreported {
+                    report(&graph, e);
+                }
+                std::process::exit(1);
+            }
+        }
+    };
+    if phase {
+        eprintln!("total mir and ir: {} ms", t1.elapsed().as_millis());
+    }
+    drop(analysis);
+    llvm_backend::elf_link::trim_heap();
+    (module, tc)
 }
 
 fn module_impl(
@@ -307,14 +378,17 @@ fn module_impl(
 ) -> Module {
     let module_name = input.file_name().unwrap().to_string_lossy().to_string();
     let t1 = std::time::Instant::now();
-    let MirBuildOutput { ir, direct_objects, rt_symbols, icu } = match build_via_mir(
-        graph,
-        analysis,
-        &module_name,
-        opts.fast_math,
-        opts.rc_check,
-        direct_cg,
-    ) {
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+    let artifacts = match build_mir_initial(graph, analysis, phase) {
+        Ok(a) => a,
+        Err(unreported) => {
+            for e in &unreported {
+                report(graph, e);
+            }
+            std::process::exit(1);
+        }
+    };
+    let module = match finish_mir_and_emit(analysis, artifacts, &module_name, opts, direct_cg) {
         Ok(res) => res,
         Err(unreported) => {
             for e in &unreported {
@@ -323,18 +397,10 @@ fn module_impl(
             std::process::exit(1);
         }
     };
-    if std::env::var_os("TSLLVM_PHASES").is_some() {
+    if phase {
         eprintln!("total mir and ir: {} ms", t1.elapsed().as_millis());
     }
-    Module {
-        cpu: graph.compilation.cpu.clone(),
-        ir,
-        direct_objects: direct_objects.into_iter().map(DirectObject).collect(),
-        rt_symbols,
-        icu,
-        napi: napi_link(graph),
-        config: graph.config.build.clone(),
-    }
+    module
 }
 
 /// Where a build goes. `run` builds into a cache directory so repeated runs do
@@ -578,6 +644,7 @@ fn link_impl(
         let chunks = shard::split_opts(ir, n_shards, import_bodies);
         // Free the monolithic IR buffer before LLVM codegen allocates contexts.
         drop(owned_ir);
+        llvm_backend::elf_link::trim_heap();
         let n_chunks = chunks.len();
         if phase {
             eprintln!("shard ({n_chunks} shards): {} ms", t_split.elapsed().as_millis());
@@ -601,7 +668,7 @@ fn link_impl(
         objects.push(o);
     }
     if let Some(w) = &tc.wasm {
-        let strip = !(sanitize || opts.rc_check || debug_symbols);
+        let strip = !(sanitize || opts.rc_check || debug_symbols) && std::env::var_os("TSLLVM_NO_STRIP").is_none();
         link_wasm(
             &WasmLink {
                 features: &crate::toolchain::wasm_opt_features(cpu.info().unwrap_or_else(|e| fail(&e))),
@@ -624,7 +691,7 @@ fn link_impl(
     }
 
     let pie = opts.pie || build.pie.unwrap_or(!opts.release);
-    let strip_all = !(sanitize || opts.rc_check || debug_symbols);
+    let strip_all = !(sanitize || opts.rc_check || debug_symbols) && std::env::var_os("TSLLVM_NO_STRIP").is_none();
     let t_link = std::time::Instant::now();
     if try_link_direct_lld(
         exe,
@@ -1592,9 +1659,18 @@ fn dump_repr(a: &infer::Analysis, graph: &loader::Graph<'_>) {
 /// later, which is much harder to trace back than a failure here.
 ///
 /// The error is what stopped it and has not been reported yet.
+struct PruneTables<'a> {
+    fn_thunks: &'a mut std::collections::BTreeSet<String>,
+    views: &'a mut std::collections::BTreeMap<u32, Vec<mir::ViewArm>>,
+    recasts: &'a mut mir::Recasts,
+    witnesses: &'a mut std::collections::BTreeMap<String, mir::WitnessTable>,
+    envs: &'a [Vec<mir::EnvSlot>],
+    global_types: &'a [(String, crate::ty::Ty)],
+}
+
 fn prune_unreachable(
     bodies: &mut Vec<mir::Body>,
-    b: &mut build::Builder<'_>,
+    tables: &mut PruneTables<'_>,
     frames: &[Vec<mir::FrameSlot>],
     analysis: &infer::Analysis,
     phase: bool,
@@ -1614,6 +1690,11 @@ fn prune_unreachable(
         }
     }
     class_roots.extend(analysis.synth_errors.iter().cloned());
+    let shape_roots: HashSet<u32> = if analysis.napi_addons.is_empty() {
+        HashSet::default()
+    } else {
+        (0..analysis.shapes.len() as u32).collect()
+    };
     let mut extra: rustc_hash::FxHashMap<String, Vec<String>> = rustc_hash::FxHashMap::default();
     let mut wasm_thunks: HashSet<String> = HashSet::default();
     for inst in &analysis.wasm {
@@ -1627,25 +1708,12 @@ fn prune_unreachable(
             }
         }
     }
-    for name in &b.fn_thunks {
+    for name in tables.fn_thunks.iter() {
         if let Some(sig) = analysis.fns.get(name) {
             extra
                 .entry(format!("ts.{name}.thunk"))
                 .or_default()
                 .push(sig.ll_name.trim_start_matches('@').to_string());
-        }
-    }
-    for (view, arms) in &b.views {
-        let edges = extra.entry(format!("ts.view.{view}")).or_default();
-        edges.push(crate::mir::absent_witness(*view));
-        edges.extend(arms.iter().map(|a| a.table.trim_start_matches('@').to_string()));
-    }
-    for ((from, to), (arms, fallback)) in &b.recasts {
-        let edges = extra.entry(format!("ts.recast.{from}.{to}")).or_default();
-        edges.push(fallback.trim_start_matches('@').to_string());
-        for (src, dst) in arms {
-            edges.push(src.trim_start_matches('@').to_string());
-            edges.push(dst.trim_start_matches('@').to_string());
         }
     }
     let described = emit::described_types(bodies, analysis);
@@ -1677,9 +1745,10 @@ fn prune_unreachable(
             desc_roots.insert(id);
         }
     }
-    let global_tys: rustc_hash::FxHashMap<String, crate::ty::Ty> = b
-        .global_types()
-        .into_iter()
+    let global_tys: rustc_hash::FxHashMap<String, crate::ty::Ty> = tables
+        .global_types
+        .iter()
+        .cloned()
         .collect();
     let collect_builtins = |root: &crate::ty::Ty, out: &mut HashSet<crate::ty::Ty>| {
         let mut stack: Vec<crate::ty::Ty> = vec![root.clone()];
@@ -1790,7 +1859,7 @@ fn prune_unreachable(
             mir::FieldOwner::Shape(s) | mir::FieldOwner::Tuple(s) => {
                 analysis.shapes.get(*s as usize)?.fields.get(i).map(|f| &f.ty)
             }
-            mir::FieldOwner::Env(e) => b.envs.get(*e as usize)?.get(i).map(|s| &s.ty),
+            mir::FieldOwner::Env(e) => tables.envs.get(*e as usize)?.get(i).map(|s| &s.ty),
             mir::FieldOwner::Frame(f) => frames.get(*f as usize)?.get(i).map(|s| &s.ty),
             _ => None,
         }
@@ -1821,8 +1890,11 @@ fn prune_unreachable(
     let reach_in = mir::ReachInput {
         roots: &roots,
         class_roots: &class_roots,
+        shape_roots: &shape_roots,
         extra: &extra,
-        witnesses: &b.witnesses,
+        witnesses: tables.witnesses,
+        views: tables.views,
+        recasts: tables.recasts,
         desc_ids: &desc_ids,
         desc_classes: &desc_classes,
         desc_roots: &desc_roots,
@@ -1837,9 +1909,9 @@ fn prune_unreachable(
     let before = bodies.len();
     bodies.retain(|b| live.bodies.contains(b.name.trim_start_matches('@')));
     mir::prune_dead_guards(bodies, &live, &desc_ids, &desc_classes, &derives);
-    b.fn_thunks.retain(|k| wasm_thunks.contains(k) || live.bodies.contains(&format!("ts.{k}.thunk")));
-    b.witnesses.retain(|sym, _| live.bodies.contains(sym.trim_start_matches('@')));
-    for table in b.witnesses.values_mut() {
+    tables.fn_thunks.retain(|k| wasm_thunks.contains(k) || live.bodies.contains(&format!("ts.{k}.thunk")));
+    tables.witnesses.retain(|sym, _| live.bodies.contains(sym.trim_start_matches('@')));
+    for table in tables.witnesses.values_mut() {
         if let Some(v) = &table.value
             && !live.bodies.contains(v.trim_start_matches('@'))
         {
@@ -1854,7 +1926,7 @@ fn prune_unreachable(
         }
     }
     {
-        let (witnesses, envs) = (&mut b.witnesses, &b.envs);
+        let (witnesses, envs) = (&mut *tables.witnesses, tables.envs);
         mir::compact_witness_slots(
             bodies,
             witnesses,
@@ -1874,8 +1946,23 @@ fn prune_unreachable(
             },
         );
     }
-    b.views.retain(|view, _| live.bodies.contains(&format!("ts.view.{view}")));
-    b.recasts.retain(|(from, to), _| live.bodies.contains(&format!("ts.recast.{from}.{to}")));
+    tables.views.retain(|view, arms| {
+        if !live.bodies.contains(&format!("ts.view.{view}")) {
+            return false;
+        }
+        arms.retain(|arm| live.bodies.contains(arm.table.trim_start_matches('@')));
+        true
+    });
+    tables.recasts.retain(|(from, to), (arms, _)| {
+        if !live.bodies.contains(&format!("ts.recast.{from}.{to}")) {
+            return false;
+        }
+        arms.retain(|(src, dst)| {
+            live.bodies.contains(src.trim_start_matches('@'))
+                && live.bodies.contains(dst.trim_start_matches('@'))
+        });
+        true
+    });
     if phase {
         eprintln!(
             "  {label}: {} ms ({} of {} bodies, {} of {} classes kept)",
@@ -2004,23 +2091,39 @@ fn fold_bodies_parallel(bodies: &mut Vec<mir::Body>, strings: &mut Vec<String>, 
     }
 }
 
-struct MirBuildOutput {
-    ir: String,
-    direct_objects: Vec<PathBuf>,
-    rt_symbols: Vec<String>,
+/// Owned MIR and metadata detached from `loader::Graph` and `oxc_allocator` so
+/// the frontend AST arena can be freed before optimisation, RC, and IR emission.
+struct MirArtifacts {
+    bodies: Vec<mir::Body>,
+    direct: Vec<usize>,
+    strings: Vec<String>,
+    frames: Vec<Vec<mir::FrameSlot>>,
+    envs: Vec<Vec<mir::EnvSlot>>,
+    fn_thunks: std::collections::BTreeSet<String>,
+    fn_meta: std::collections::BTreeMap<String, build::FnMeta>,
+    fn_meta_used: bool,
+    witnesses: std::collections::BTreeMap<String, mir::WitnessTable>,
+    views: std::collections::BTreeMap<u32, Vec<mir::ViewArm>>,
+    recasts: mir::Recasts,
+    str_index_used: bool,
+    global_types: Vec<(String, crate::ty::Ty)>,
+    global_defs: Vec<(String, &'static str, String, bool)>,
     icu: icu::Needs,
+    cpu: crate::cpu::Config,
+    target_attributes: String,
+    napi: Vec<String>,
+    has_addons: bool,
+    config: crate::config::Build,
+    tp: std::time::Instant,
+    phase: bool,
 }
 
-fn build_via_mir(
+fn build_mir_initial(
     graph: &loader::Graph<'_>,
     analysis: &infer::Analysis,
-    module_name: &str,
-    fast_math: bool,
-    rc_check: bool,
-    direct_cg: Option<&llvm_backend::CodegenOpts>,
-) -> Result<MirBuildOutput, Vec<infer::Error>> {
+    phase: bool,
+) -> Result<MirArtifacts, Vec<infer::Error>> {
     let tp = std::time::Instant::now();
-    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let mut b = build::Builder::new(analysis, graph);
     b.declare_globals();
     b.declare_statics();
@@ -2031,11 +2134,23 @@ fn build_via_mir(
     if phase {
         eprintln!("  build_all: {} ms ({} bodies)", tp.elapsed().as_millis(), bodies.len());
     }
+    let global_types = b.global_types();
     // Prune unreachable bodies, dead class guards and dead pure global
     // initialisers BEFORE devirtualisation, storage planning, inlining and
     // counting: dead closures must not become speculative targets in `devirt`,
     // and dead library code need not be analysed or optimised.
-    let _ = prune_unreachable(&mut bodies, &mut b, &[], analysis, phase, "reach(pre)");
+    {
+        let mut tables = PruneTables {
+            fn_thunks: &mut b.fn_thunks,
+            views: &mut b.views,
+            recasts: &mut b.recasts,
+            witnesses: &mut b.witnesses,
+            envs: &b.envs,
+            global_types: &global_types,
+        };
+        let _ = prune_unreachable(&mut bodies, &mut tables, &[], analysis, phase, "reach(pre)");
+    }
+    llvm_backend::elf_link::trim_heap();
     // What every `tsllvm:parallel` body touches, followed through the calls it
     // makes. Here rather than at the call it was lowered from, because that is
     // where the whole program is in hand: a recursive `join` is the shape the
@@ -2046,13 +2161,75 @@ fn build_via_mir(
     // below, which is after this: a `parMap` whose body called a helper bound
     // to a local was refused for naming no body, and it named one all along.
     let targets = devirt::targets(&bodies);
-    let mut direct: Vec<usize> = crate::mir::par_map_lpt(&mut bodies, 24, |body| {
+    let direct: Vec<usize> = crate::mir::par_map_lpt(&mut bodies, 24, |body| {
         devirt::run(body, &targets)
     });
     drop(targets);
     if let Some(e) = b.check_parallel(&bodies) {
         return Err(vec![e]);
     }
+    let global_defs = b.global_defs();
+    let artifacts = MirArtifacts {
+        bodies,
+        direct,
+        strings: std::mem::take(&mut b.strings),
+        frames: std::mem::take(&mut b.frames),
+        envs: std::mem::take(&mut b.envs),
+        fn_thunks: std::mem::take(&mut b.fn_thunks),
+        fn_meta: std::mem::take(&mut b.fn_meta),
+        fn_meta_used: b.fn_meta_used,
+        witnesses: std::mem::take(&mut b.witnesses),
+        views: std::mem::take(&mut b.views),
+        recasts: std::mem::take(&mut b.recasts),
+        str_index_used: b.str_index_used,
+        global_types,
+        global_defs,
+        icu: b.icu.clone(),
+        cpu: graph.compilation.cpu.clone(),
+        target_attributes: graph.compilation.cpu.function_attributes().unwrap_or_else(|e| fail(&e)),
+        napi: napi_link(graph),
+        has_addons: !graph.addons.is_empty(),
+        config: graph.config.build.clone(),
+        tp,
+        phase,
+    };
+    drop(b);
+    Ok(artifacts)
+}
+
+fn finish_mir_and_emit(
+    analysis: &infer::Analysis,
+    artifacts: MirArtifacts,
+    module_name: &str,
+    opts: &Options,
+    direct_cg: Option<&llvm_backend::CodegenOpts>,
+) -> Result<Module, Vec<infer::Error>> {
+    let MirArtifacts {
+        mut bodies,
+        mut direct,
+        mut strings,
+        mut frames,
+        envs,
+        mut fn_thunks,
+        fn_meta,
+        fn_meta_used,
+        mut witnesses,
+        mut views,
+        mut recasts,
+        str_index_used,
+        global_types,
+        global_defs,
+        icu,
+        cpu,
+        target_attributes,
+        napi,
+        has_addons,
+        config,
+        tp,
+        phase,
+    } = artifacts;
+    let fast_math = opts.fast_math;
+    let rc_check = opts.rc_check;
     // Before inlining takes the ramp apart and before the split makes the
     // generator a state machine, either of which leaves nothing to copy; and
     // before counting, which then sees a generator run in place as the
@@ -2065,23 +2242,24 @@ fn build_via_mir(
         eprintln!("  gen+fwd: {} ms", ts.elapsed().as_millis());
     }
     let ts = std::time::Instant::now();
-    crate::own::storage::run(&mut bodies, analysis);
-    if phase {
-        eprintln!("  storage: {} ms", ts.elapsed().as_millis());
-    }
-    let ts = std::time::Instant::now();
+    crate::fold::globals(&mut bodies, &mut strings, analysis.target.ptr_bytes);
     crate::inline::run(&mut bodies, analysis);
     if phase {
         eprintln!("  inline: {} ms", ts.elapsed().as_millis());
     }
     let ts = std::time::Instant::now();
-    fold_bodies_parallel(&mut bodies, &mut b.strings, analysis.target.ptr_bytes);
-    crate::fold::globals(&mut bodies, &mut b.strings, analysis.target.ptr_bytes);
-    crate::integer::run(&mut bodies, &b.strings);
+    fold_bodies_parallel(&mut bodies, &mut strings, analysis.target.ptr_bytes);
+    crate::fold::globals(&mut bodies, &mut strings, analysis.target.ptr_bytes);
+    crate::integer::run(&mut bodies, &strings);
     direct.resize(bodies.len(), 0);
-    fold_bodies_parallel(&mut bodies, &mut b.strings, analysis.target.ptr_bytes);
+    fold_bodies_parallel(&mut bodies, &mut strings, analysis.target.ptr_bytes);
     if phase {
         eprintln!("  fold+int: {} ms", ts.elapsed().as_millis());
+    }
+    let ts = std::time::Instant::now();
+    crate::own::storage::run(&mut bodies, analysis);
+    if phase {
+        eprintln!("  storage: {} ms", ts.elapsed().as_millis());
     }
     // Before counting, because the spill of a live local into the frame is an
     // ordinary field store and the release pass has to see it as one. That is
@@ -2090,7 +2268,6 @@ fn build_via_mir(
         eprintln!("  build mir: {} ms ({} bodies)", tp.elapsed().as_millis(), bodies.len());
     }
     let tc = std::time::Instant::now();
-    let mut frames = std::mem::take(&mut b.frames);
     for body in &mut bodies {
         coro::split(body, &mut frames);
         crate::mir::clear_unreachable(body);
@@ -2108,7 +2285,7 @@ fn build_via_mir(
         bodies.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
     let tr_new = std::time::Instant::now();
-    let mut program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &bodies, mutable_fields);
+    let mut program = crate::own::count::Program::new(analysis, &envs, &frames, &global_types, &bodies, mutable_fields);
     let t_prog_new = tr_new.elapsed().as_millis();
 
     let tr_prep = std::time::Instant::now();
@@ -2135,7 +2312,7 @@ fn build_via_mir(
     let t_prep = tr_prep.elapsed().as_millis();
 
     let tr_inter = std::time::Instant::now();
-    let indirect = crate::own::count::indirect_entries(analysis, &bodies, &b.witnesses);
+    let indirect = crate::own::count::indirect_entries(analysis, &bodies, &witnesses);
     program.infer_answers(&bodies, &indirect);
     program.infer_owned_params(&bodies, &indirect);
     drop(indirect);
@@ -2211,23 +2388,33 @@ fn build_via_mir(
     // The roots are the whole of the correctness argument: they are the
     // symbols the module names from outside a body, and the module is what the
     // linker resolves. Everything else is found from them by the walk.
-    let (live, live_descs) = prune_unreachable(&mut bodies, &mut b, &frames, analysis, phase, "reach");
+    let (live, live_descs) = {
+        let mut tables = PruneTables {
+            fn_thunks: &mut fn_thunks,
+            views: &mut views,
+            recasts: &mut recasts,
+            witnesses: &mut witnesses,
+            envs: &envs,
+            global_types: &global_types,
+        };
+        prune_unreachable(&mut bodies, &mut tables, &frames, analysis, phase, "reach")
+    };
+    drop(global_types);
 
     let te = std::time::Instant::now();
-    let strings = std::mem::take(&mut b.strings);
     let mut e = emit::Emitter::new(analysis, &strings);
-    e.target_attributes = graph.compilation.cpu.function_attributes().unwrap_or_else(|e| fail(&e));
+    e.target_attributes = target_attributes;
 
-    e.envs = std::sync::Arc::new(std::mem::take(&mut b.envs));
+    e.envs = std::sync::Arc::new(envs);
     e.frames = std::sync::Arc::new(frames);
-    e.fn_thunks = std::mem::take(&mut b.fn_thunks);
-    if b.fn_meta_used {
-        e.fn_meta = std::mem::take(&mut b.fn_meta).into_iter().collect();
+    e.fn_thunks = fn_thunks;
+    if fn_meta_used {
+        e.fn_meta = fn_meta.into_iter().collect();
     }
-    e.witnesses = std::sync::Arc::new(std::mem::take(&mut b.witnesses));
-    e.views = std::sync::Arc::new(std::mem::take(&mut b.views));
-    e.recasts = std::sync::Arc::new(std::mem::take(&mut b.recasts));
-    e.used_str_index = b.str_index_used;
+    e.witnesses = std::sync::Arc::new(witnesses);
+    e.views = std::sync::Arc::new(views);
+    e.recasts = std::sync::Arc::new(recasts);
+    e.used_str_index = str_index_used;
     e.live_bodies = std::sync::Arc::new(live.bodies);
     e.live_builtins = Some(std::sync::Arc::new(live.builtins));
     e.live_descs = Some(std::sync::Arc::new(live_descs));
@@ -2293,9 +2480,6 @@ fn build_via_mir(
     }
     e.set_wasm(wasm, wasm_inits);
     e.live_classes = std::sync::Arc::new(live.classes);
-    let global_defs = b.global_defs();
-    let icu = b.icu.clone();
-    drop(b);
     e.globals_of(&global_defs);
 
     #[cfg(tsllvm_has_llvm)]
@@ -2310,7 +2494,7 @@ fn build_via_mir(
         let builds_unknown = emit::builds_unknown(&bodies);
         let builds_sql_cell = emit::builds_sql_cell(&bodies);
         let has_unported_features = !analysis.wasm.is_empty()
-            || !graph.addons.is_empty()
+            || has_addons
             || !analysis.regexes.is_empty()
             || !analysis.worklet_modules.is_empty()
             || !analysis.worker_files.is_empty()
@@ -2349,6 +2533,10 @@ fn build_via_mir(
             let stem = format!("direct-{}", std::process::id());
             match crate::emit_ir::compile_direct_cgus(&direct_in, &out_dir, &stem, cg_opts) {
                 Ok((obj_paths, stats, rt_symbols)) => {
+                    drop(bodies);
+                    drop(e);
+                    drop(strings);
+                    llvm_backend::elf_link::trim_heap();
                     if phase {
                         eprintln!(
                             "  emit+codegen (direct IRBuilder, {} CGU): {} ms (parse={} us, opt={} ms, emit={} ms)",
@@ -2359,11 +2547,14 @@ fn build_via_mir(
                             stats.emit_us / 1000,
                         );
                     }
-                    return Ok(MirBuildOutput {
+                    return Ok(Module {
+                        cpu,
                         ir: String::new(),
-                        direct_objects: obj_paths,
+                        direct_objects: obj_paths.into_iter().map(DirectObject).collect(),
                         rt_symbols,
                         icu,
+                        napi,
+                        config,
                     });
                 }
                 Err(err_msg) => fail(&format!("direct LLVM IRBuilder failed: {err_msg}")),
@@ -2371,24 +2562,28 @@ fn build_via_mir(
         }
     }
     #[cfg(not(tsllvm_has_llvm))]
-    let _ = direct_cg;
+    let _ = (direct_cg, has_addons);
 
     let ir = e.module(&bodies, module_name);
     drop(bodies);
     let mut rt_symbols = e.runtime_symbols();
     drop(e);
     drop(strings);
+    llvm_backend::elf_link::trim_heap();
     if !analysis.wasm.is_empty() {
         rt_symbols.push("ts_wasm_trap".to_string());
     }
     if phase {
         eprintln!("  emit: {} ms ({} bytes)", te.elapsed().as_millis(), ir.len());
     }
-    Ok(MirBuildOutput {
+    Ok(Module {
+        cpu,
         ir,
         direct_objects: Vec::new(),
         rt_symbols,
         icu,
+        napi,
+        config,
     })
 }
 

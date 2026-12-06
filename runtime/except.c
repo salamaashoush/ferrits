@@ -211,11 +211,10 @@ void *tsi_error_of(void *v, const TsElemOps *ops) {
   if (ops != tsi_unknown_ops || !tsi_unknown_ready()) return NULL;
   uintptr_t bits = (uintptr_t)v;
   if (tsi_unknown_slot[bits & 7] != TSI_UNK_DESC) return NULL;
-  const char *box = (const char *)(bits & ~(uintptr_t)7);
+  void *box = (void *)(bits & ~(uintptr_t)7);
   int64_t id;
   void *inner;
-  memcpy(&id, box, sizeof id);
-  memcpy(&inner, box + 8, sizeof inner);
+  tsi_desc_unpack(box, &id, &inner);
   return tsi_desc_is_error(id) ? inner : NULL;
 }
 

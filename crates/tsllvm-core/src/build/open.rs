@@ -761,6 +761,7 @@ impl<'a> Builder<'a> {
         self.layout_setters.insert(shape, name.clone());
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body.small = true;
         let object = self.body.new_local(Ty::Shape(shape), Repr::F64, None);
         let key = self.body.new_local(Ty::Str, Repr::F64, None);
         let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
@@ -966,89 +967,229 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    fn class_is_js(&self, class: &str) -> bool {
+        self.a
+            .class_declarations
+            .get(class)
+            .is_some_and(|(file, _, _)| self.graph.unit(*file).program.source_type.is_javascript())
+    }
+
+    /// Partition `cls`'s declared fields and setters into those that must be
+    /// checked on `cls` itself vs those inherited identically from `base`.
+    #[expect(clippy::type_complexity)]
+    fn class_own_set_members(
+        &self,
+        cls: &str,
+    ) -> (Option<String>, Vec<(usize, crate::infer::Field)>, Vec<(String, FnSig)>) {
+        let info = &self.a.classes[cls];
+        let is_js = self.class_is_js(cls);
+        let delegate_base = info.base.clone().filter(|b| {
+            self.a.classes.contains_key(b)
+                && !self.a.unbuilt_classes.contains(b)
+                && self.class_is_js(b) == is_js
+        });
+        let base_info = delegate_base.as_deref().map(|b| &self.a.classes[b]);
+        let mut own_fields = Vec::new();
+        for (index, field) in info.fields.iter().enumerate() {
+            if field.name.starts_with('#') || field.name.starts_with("@@") || field.name.starts_with('\0') {
+                continue;
+            }
+            if let Some(bi) = base_info
+                && bi
+                    .fields
+                    .get(index)
+                    .is_some_and(|bf| bf.name == field.name && bf.ty == field.ty && bf.repr == field.repr)
+            {
+                continue;
+            }
+            own_fields.push((index, field.clone()));
+        }
+        let mut own_setters = Vec::new();
+        for (sname, st) in &info.setters {
+            if sname.starts_with('#') || sname.starts_with("@@") {
+                continue;
+            }
+            if info.fields.iter().any(|f| f.name == *sname) {
+                continue;
+            }
+            if let (Some(base), Some(bi)) = (delegate_base.as_deref(), base_info)
+                && !bi
+                    .abstract_members
+                    .iter()
+                    .any(|s| matches!(s, crate::infer::VSlot::Set(n) if n == sname))
+                && let Some(bst) = bi.setters.get(sname)
+                && st.params.first() == bst.params.first()
+                && st.param_repr.first() == bst.param_repr.first()
+            {
+                let member = crate::infer::VSlot::Set(sname.clone());
+                let same_dispatch = self.virtual_slot(base, &member).is_some()
+                    || (self.virtual_slot(cls, &member).is_none()
+                        && self.exact_impl(cls, &member) == self.exact_impl(base, &member)
+                        && st.ll_name == bst.ll_name);
+                if same_dispatch {
+                    continue;
+                }
+            }
+            own_setters.push((sname.clone(), st.clone()));
+        }
+        (delegate_base, own_fields, own_setters)
+    }
+
+    /// Outlined per-exact-class declared property setter returning `bool`
+    /// (`true` if a declared field or setter matched, `false` otherwise).
+    /// Checks only `cls`'s own/overridden fields and setters and delegates
+    /// inherited members to `base`'s exact setter, eliminating quadratic
+    /// duplication across deep/wide class hierarchies.
+    fn class_exact_declared_setter(&mut self, class: &str) -> R<Option<(String, String)>> {
+        let mut cur = class.to_string();
+        let (delegate_base, own_fields, own_setters) = loop {
+            let (base, fields, setters) = self.class_own_set_members(&cur);
+            if fields.is_empty() && setters.is_empty() {
+                if let Some(base) = base {
+                    cur = base;
+                    continue;
+                }
+                return Ok(None);
+            }
+            break (base, fields, setters);
+        };
+        let name = format!("ts.class.eset.{cur}");
+        if self.lifted.contains(&name) {
+            return Ok(Some((name, cur)));
+        }
+        let base_target = match &delegate_base {
+            Some(base) => self.class_exact_declared_setter(base)?,
+            None => None,
+        };
+        if !self.lifted.insert(name.clone()) {
+            return Ok(Some((name, cur)));
+        }
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Bool, Repr::Int));
+        self.body.small = true;
+        let object = self.body.new_local(Ty::Class(cur.clone()), Repr::F64, None);
+        let key_l = self.body.new_local(Ty::Str, Repr::F64, None);
+        let value_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.extend([object, key_l, value_l]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let prev_js_nullable = self.js_nullable_narrow.replace(self.class_is_js(&cur));
+        #[expect(clippy::redundant_closure_call)]
+        let built = (|| -> R<()> {
+            let recv = Operand::Copy(Place::Local(object));
+            let key = Operand::Copy(Place::Local(key_l));
+            let value = Operand::Copy(Place::Local(value_l));
+            let owner = FieldOwner::Class(cur.clone());
+            for (index, field) in own_fields {
+                let fname = Operand::Const(Const::Str(self.intern(&field.name)));
+                let same = self.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
+                let same = self.into_temp(same, Ty::Bool, Repr::Int);
+                let (found, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: same, then: found, else_: next });
+                self.start(found);
+                match self.narrowed_slot(RValue::Use(value.clone()), &field.ty, field.repr) {
+                    Ok(held_val) => {
+                        self.emit(StmtKind::Assign(
+                            Place::Field { base: object, index: index as u32, owner: owner.clone() },
+                            RValue::Use(held_val),
+                        ));
+                        self.terminate(Term::Return(Some(Operand::Const(Const::Bool(true)))));
+                    }
+                    Err(_) => {
+                        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(refuse));
+                        self.terminate(Term::Unreachable);
+                    }
+                }
+                self.start(next);
+            }
+            for (sname, st) in own_setters {
+                let fname = Operand::Const(Const::Str(self.intern(&sname)));
+                let same = self.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
+                let same = self.into_temp(same, Ty::Bool, Repr::Int);
+                let (found, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: same, then: found, else_: next });
+                self.start(found);
+                let want = st.params.first().cloned().unwrap_or(Ty::Unknown);
+                let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
+                match self.narrowed_slot(RValue::Use(value.clone()), &want, wr) {
+                    Ok(held_val) => {
+                        let member = crate::infer::VSlot::Set(sname);
+                        let rv = match self.virtual_slot(&cur, &member) {
+                            Some(slot) => self.call_with(
+                                Callee::Virtual { recv: recv.clone(), class: cur.clone(), slot },
+                                vec![recv.clone(), held_val],
+                                Ty::Void,
+                                Repr::Int,
+                            ),
+                            None => {
+                                let sym = self.exact_impl(&cur, &member).unwrap_or_else(|| st.ll_name.clone());
+                                self.user_call(sym, vec![recv.clone(), held_val], Ty::Void, Repr::Int)
+                            }
+                        };
+                        self.emit(StmtKind::Eval(rv));
+                        self.terminate(Term::Return(Some(Operand::Const(Const::Bool(true)))));
+                    }
+                    Err(_) => {
+                        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(refuse));
+                        self.terminate(Term::Unreachable);
+                    }
+                }
+                self.start(next);
+            }
+            if let Some((base_fn, base_cls)) = base_target {
+                let (cv, ct, cr) = self.convert(
+                    RValue::Use(recv),
+                    Ty::Class(cur.clone()),
+                    Repr::F64,
+                    &Ty::Class(base_cls),
+                    Repr::F64,
+                );
+                let base_obj = self.materialise(cv, ct, cr);
+                let hit = self.user_call(base_fn, vec![base_obj, key, value], Ty::Bool, Repr::Int);
+                let hit = self.into_temp(hit, Ty::Bool, Repr::Int);
+                self.terminate(Term::Return(Some(hit)));
+            } else {
+                self.terminate(Term::Return(Some(Operand::Const(Const::Bool(false)))));
+            }
+            Ok(())
+        })();
+        self.js_nullable_narrow = prev_js_nullable;
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        if let Err(e) = built {
+            self.lifted.remove(&name);
+            return Err(e);
+        }
+        self.extra.push(body);
+        Ok(Some((name, cur)))
+    }
+
     /// Try writing a dynamically-named property onto a class's declared fields
     /// or setters. Returns early (`Term::Return(None)`) when matched; falls
     /// through to the caller's continuation block when no declared member matches.
-    fn class_declared_set(&mut self, object: LocalId, recv: &Operand, class: &str, key: &Operand, value: &Operand) -> R<()> {
+    fn class_declared_set(&mut self, recv: &Operand, class: &str, key: &Operand, value: &Operand) -> R<()> {
         self.each_class_layout(recv, class, false, |b, held| {
-            let owner = FieldOwner::Class(held.to_string());
-            let info = b.a.classes[held].clone();
-            let is_js_class = b
-                .a
-                .class_declarations
-                .get(held)
-                .is_some_and(|(file, _, _)| b.graph.unit(*file).program.source_type.is_javascript());
-            let prev_js_nullable = b.js_nullable_narrow;
-            b.js_nullable_narrow = Some(is_js_class);
-            let res: R<()> = {
-                for (index, field) in info.fields.iter().enumerate() {
-                    if field.name.starts_with('#') || field.name.starts_with("@@") || field.name.starts_with('\0') {
-                        continue;
-                    }
-                    let fname = Operand::Const(Const::Str(b.intern(&field.name)));
-                    let same = b.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
-                    let same = b.into_temp(same, Ty::Bool, Repr::Int);
-                    let (found, next) = (b.fresh(), b.fresh());
-                    b.terminate(Term::If { cond: same, then: found, else_: next });
-                    b.start(found);
-                    match b.narrowed_slot(RValue::Use(value.clone()), &field.ty, field.repr) {
-                        Ok(held_val) => {
-                            b.emit(StmtKind::Assign(
-                                Place::Field { base: object, index: index as u32, owner: owner.clone() },
-                                RValue::Use(held_val),
-                            ));
-                            b.terminate(Term::Return(None));
-                        }
-                        Err(_) => {
-                            let refuse = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-                            b.emit(StmtKind::Eval(refuse));
-                            b.terminate(Term::Unreachable);
-                        }
-                    }
-                    b.start(next);
-                }
-                for (sname, st) in &info.setters {
-                    if sname.starts_with('#') || sname.starts_with("@@") {
-                        continue;
-                    }
-                    let fname = Operand::Const(Const::Str(b.intern(sname)));
-                    let same = b.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
-                    let same = b.into_temp(same, Ty::Bool, Repr::Int);
-                    let (found, next) = (b.fresh(), b.fresh());
-                    b.terminate(Term::If { cond: same, then: found, else_: next });
-                    b.start(found);
-                    let want = st.params.first().cloned().unwrap_or(Ty::Unknown);
-                    let wr = st.param_repr.first().copied().unwrap_or(Repr::F64);
-                    match b.narrowed_slot(RValue::Use(value.clone()), &want, wr) {
-                        Ok(held_val) => {
-                            let member = crate::infer::VSlot::Set(sname.clone());
-                            let rv = match b.virtual_slot(held, &member) {
-                                Some(slot) => b.call_with(
-                                    Callee::Virtual { recv: recv.clone(), class: held.to_string(), slot },
-                                    vec![recv.clone(), held_val],
-                                    Ty::Void,
-                                    Repr::Int,
-                                ),
-                                None => {
-                                    let sym = b.exact_impl(held, &member).unwrap_or_else(|| st.ll_name.clone());
-                                    b.user_call(sym, vec![recv.clone(), held_val], Ty::Void, Repr::Int)
-                                }
-                            };
-                            b.emit(StmtKind::Eval(rv));
-                            b.terminate(Term::Return(None));
-                        }
-                        Err(_) => {
-                            let refuse = b.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-                            b.emit(StmtKind::Eval(refuse));
-                            b.terminate(Term::Unreachable);
-                        }
-                    }
-                    b.start(next);
-                }
-                Ok(())
+            let Some((setter, target_cls)) = b.class_exact_declared_setter(held)? else {
+                return Ok(());
             };
-            b.js_nullable_narrow = prev_js_nullable;
-            res
+            let (cv, ct, cr) = b.convert(
+                RValue::Use(recv.clone()),
+                Ty::Class(class.to_string()),
+                Repr::F64,
+                &Ty::Class(target_cls),
+                Repr::F64,
+            );
+            let target_obj = b.materialise(cv, ct, cr);
+            let matched = b.user_call(setter, vec![target_obj, key.clone(), value.clone()], Ty::Bool, Repr::Int);
+            let matched = b.into_temp(matched, Ty::Bool, Repr::Int);
+            let (done, miss) = (b.fresh(), b.fresh());
+            b.terminate(Term::If { cond: matched, then: done, else_: miss });
+            b.start(done);
+            b.terminate(Term::Return(None));
+            b.start(miss);
+            Ok(())
         })
     }
 
@@ -1062,6 +1203,7 @@ impl<'a> Builder<'a> {
         self.class_setters.insert(class.to_string(), name.clone());
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body.small = true;
         let object = self.body.new_local(Ty::Class(class.to_string()), Repr::F64, None);
         let key = self.body.new_local(Ty::Str, Repr::F64, None);
         let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
@@ -1071,7 +1213,7 @@ impl<'a> Builder<'a> {
         let built = (|| -> R<()> {
             let recv = Operand::Copy(Place::Local(object));
             let (key, value) = (Operand::Copy(Place::Local(key)), Operand::Copy(Place::Local(value)));
-            self.class_declared_set(object, &recv, class, &key, &value)?;
+            self.class_declared_set(&recv, class, &key, &value)?;
             let rest = self.open_class_rest(&recv, class)?;
             self.dict_set(rest, key, value);
             self.terminate(Term::Return(None));
@@ -1171,7 +1313,7 @@ impl<'a> Builder<'a> {
             let obj_op = Operand::Copy(Place::Local(object));
             let key_op = Operand::Copy(Place::Local(key));
             let val_op = Operand::Copy(Place::Local(value));
-            self.class_declared_set(object, &obj_op, class, &key_op, &val_op)?;
+            self.class_declared_set(&obj_op, class, &key_op, &val_op)?;
             self.terminate(Term::Return(None));
             Ok(())
         })();

@@ -236,12 +236,22 @@ pub struct Emitter<'a> {
     /// order the bodies happened to be walked in. `just reproducible` is what
     /// that is for.
     desc_types: Arc<[Ty]>,
+    /// Mapping from `TS_OBJ_PLAIN` layout id to `desc_id` (`-1` if not inlineable).
+    /// Non-native classes and unique shapes travel directly under `SumSlot::Desc`
+    /// with zero 16-byte `TS_OBJ_DESC` heap allocation.
+    layout_to_desc: Arc<[i64]>,
+    /// `desc_id`s in `desc_types` that are always stored inline as bare `TS_OBJ_PLAIN`
+    /// pointers rather than wrapped in a 16-byte `TS_OBJ_DESC` box.
+    inline_desc_ids: Arc<rustc_hash::FxHashSet<i64>>,
     /// What the program asks a described box about, and under which tag: two
     /// tagged types carrying a box number it differently.
     desc_tests: BTreeSet<(crate::mir::DescAsk, u8)>,
     /// String constants this file wrote for itself, by content. The intern
     /// table is the builder's and closed by the time these are wanted.
     static_strings: std::collections::BTreeMap<String, String>,
+    /// Indices into `self.strings` actually referenced by the emitted module,
+    /// so dead interned literals from pruned bodies are omitted.
+    used_strings: BTreeSet<usize>,
     /// Whether floating point arithmetic may be reassociated. Off by default,
     /// because `(a + b) + c` and `a + (b + c)` are different doubles.
     pub fast_math: bool,
@@ -512,8 +522,11 @@ impl<'a> Emitter<'a> {
             compact_rc: false,
             vdrops: BTreeSet::new(),
             desc_types: Arc::from([]),
+            layout_to_desc: Arc::from([]),
+            inline_desc_ids: Arc::new(rustc_hash::FxHashSet::default()),
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
+            used_strings: BTreeSet::new(),
             used_str_index: false,
             used_str_char_code_at: false,
             rc_check: false,
@@ -681,6 +694,124 @@ impl<'a> Emitter<'a> {
         self.used_rt.insert(name);
     }
 
+    fn str_sym(&mut self, i: usize) -> String {
+        self.used_strings.insert(i);
+        format!("@.str.{i}")
+    }
+
+    /// Representative `%Env.*` IDs actually referenced by live bodies,
+    /// coroutine frames, or the cycle table. Pruning dead and duplicate
+    /// environment types keeps the preamble small across sharded modules.
+    fn collect_live_envs(&self, bodies: &[Body]) -> BTreeSet<u32> {
+        let mut live = BTreeSet::new();
+        let rep = |id: u32| self.env_representative.get(id as usize).copied().unwrap_or(id);
+        let visit_place = |p: &Place, live: &mut BTreeSet<u32>| {
+            if let Place::Field { owner: FieldOwner::Env(e), .. } = p {
+                live.insert(rep(*e));
+            }
+        };
+        let visit_op = |o: &Operand, live: &mut BTreeSet<u32>| {
+            if let Some(p) = o.place() {
+                visit_place(p, live);
+            }
+        };
+        let visit_rv = |rv: &RValue, live: &mut BTreeSet<u32>| match rv {
+            RValue::Closure { env_shape, env, .. } => {
+                live.insert(rep(*env_shape));
+                for o in env {
+                    visit_op(o, live);
+                }
+            }
+            RValue::Member { env_shape, of, .. } => {
+                live.insert(rep(*env_shape));
+                visit_op(of, live);
+            }
+            RValue::Load(p) => visit_place(p, live),
+            RValue::Use(o)
+            | RValue::Unary(_, o)
+            | RValue::Cast { val: o, .. }
+            | RValue::Len(o)
+            | RValue::NewCell(o)
+            | RValue::Box(o, _) => visit_op(o, live),
+            RValue::Binary(_, l, r) => {
+                visit_op(l, live);
+                visit_op(r, live);
+            }
+            RValue::Object { fields, .. } => {
+                for o in fields {
+                    visit_op(o, live);
+                }
+            }
+            RValue::New { args, .. }
+            | RValue::Call { args, .. }
+            | RValue::Array { items: args, .. } => {
+                for o in args {
+                    visit_op(o, live);
+                }
+            }
+            _ => {}
+        };
+        for b in bodies {
+            if let Some(e) = b.env_shape {
+                live.insert(rep(e));
+            }
+            for blk in &b.blocks {
+                for s in &blk.stmts {
+                    match &s.kind {
+                        StmtKind::Assign(p, rv) => {
+                            visit_place(p, &mut live);
+                            visit_rv(rv, &mut live);
+                        }
+                        StmtKind::Eval(rv) => visit_rv(rv, &mut live),
+                        StmtKind::Dup(o) | StmtKind::Drop(o) => visit_op(o, &mut live),
+                        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                    }
+                }
+                match &blk.term {
+                    Term::Call { dest, args, .. } => {
+                        if let Some(p) = dest {
+                            visit_place(p, &mut live);
+                        }
+                        for o in args {
+                            visit_op(o, &mut live);
+                        }
+                    }
+                    Term::Await { promise, dest, .. } => {
+                        visit_op(promise, &mut live);
+                        if let Some(p) = dest {
+                            visit_place(p, &mut live);
+                        }
+                    }
+                    Term::If { cond, .. } => visit_op(cond, &mut live),
+                    Term::Switch { scrutinee, .. } => visit_op(scrutinee, &mut live),
+                    Term::Return(Some(o)) => visit_op(o, &mut live),
+                    Term::Yield { value, .. } | Term::Throw { value, .. } => {
+                        visit_op(value, &mut live);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for frame in self.frames.iter() {
+            for held in frame {
+                if let Some(e) = held.env {
+                    live.insert(rep(e));
+                }
+            }
+        }
+        for entry in &self.cyclic.table {
+            if let Some(FieldOwner::Env(e)) = entry {
+                live.insert(rep(*e));
+            }
+        }
+        for owner in self.cyclic.id.keys() {
+            if let FieldOwner::Env(e) = owner {
+                live.insert(rep(*e));
+            }
+        }
+        live
+    }
+
     // ------------------------------------------------------------ module
 
     pub fn analyse_cycles(&mut self, bodies: &[Body]) {
@@ -717,6 +848,7 @@ impl<'a> Emitter<'a> {
             matches!(n, "ts_port_receive_num" | "ts_port_receive_ptr" | "ts_port_has_message")
         });
         self.starts_worker_by_value = reaches_helper(bodies, |n| n == "ts_worker_new_at");
+        self.init_inline_desc_tables();
         let desc_types = Arc::clone(&self.desc_types);
         let desc_ops: Vec<_> = desc_types.iter()
             .map(|ty| {
@@ -731,6 +863,12 @@ impl<'a> Emitter<'a> {
         m.push_str(PRELUDE);
         let _ = writeln!(m, "@tsi_desc_count = constant i32 {}", desc_ops.len());
         let _ = writeln!(m, "@tsi_desc_ops = constant [{} x ptr] [{}]", desc_ops.len(), desc_ops.join(", "));
+        if !self.layout_to_desc.is_empty() {
+            let entries: Vec<String> = self.layout_to_desc.iter().map(|id| format!("i64 {id}")).collect();
+            let _ = writeln!(m, "@tsi_layout_to_desc_count = hidden constant i32 {}", self.layout_to_desc.len());
+            let _ = writeln!(m, "@tsi_layout_to_desc = hidden constant [{} x i64] [{}]", self.layout_to_desc.len(), entries.join(", "));
+        }
+        m.push_str(&self.desc_id_body());
 
         m.push_str(&self.desc_resolve_body());
         m.push_str(&self.desc_identity_body());
@@ -746,8 +884,13 @@ impl<'a> Emitter<'a> {
             let defined: BTreeSet<String> = bodies.iter().map(|b| b.name.clone())
                 .chain(self.fn_thunks.iter().map(|k| format!("ts.{k}.thunk")))
                 .collect();
+            let used = &mut self.used_strings;
             let rows: Vec<String> = self.fn_meta.iter().filter(|(sym, _)| defined.contains(sym)).map(|(sym, m)| {
-                let base = m.base.map_or("null".to_string(), |b| format!("@.str.{b}"));
+                used.insert(m.name as usize);
+                let base = m.base.map_or("null".to_string(), |b| {
+                    used.insert(b as usize);
+                    format!("@.str.{b}")
+                });
                 format!("{{ ptr, ptr, i64, i64, ptr }} {{ ptr @{sym}, ptr @.str.{}, i64 {}, i64 {}, ptr {base} }}", m.name, m.length, m.kind as i64)
             }).collect();
             let _ = writeln!(m, "@ts.fn.meta.rows = private constant [{} x {{ ptr, ptr, i64, i64, ptr }}] [{}]", rows.len(), rows.join(", "));
@@ -755,26 +898,7 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(m, "@ts_fn_meta_count = global i64 {}", rows.len());
         }
 
-        // String literals are constants in read-only memory with a count of
-        // zero, which is what marks them persistent so a release leaves them
-        // alone rather than faulting on a write.
-        for (i, s) in self.strings.iter().enumerate() {
-            // The bytes the runtime holds, which are the text's own but for
-            // half a surrogate pair: `ty::LONE` has how a name carries one.
-            let (bytes, units) = crate::ty::wtf8(s);
-            let _ = writeln!(
-                m,
-                "@.sdata.{i} = private unnamed_addr constant [{} x i8] c\"{}\\00\"",
-                bytes.len() + 1,
-                escape(&bytes)
-            );
-            let _ = writeln!(
-                m,
-                "@.str.{i} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @.sdata.{i}, ptr null, ptr null, i64 {units}, i32 {}, i32 0 }}, align 16",
-                bytes.len(),
-                str_hash(&bytes) as i32
-            );
-        }
+        let live_envs = self.collect_live_envs(bodies);
 
         // Structural layouts, then nominal ones. A polymorphic class carries a
         // vtable pointer in field zero, which is why every field index the MIR
@@ -799,13 +923,15 @@ impl<'a> Emitter<'a> {
         for (layout, tys) in tuple_layouts(self.a) {
             let _ = writeln!(m, "%T.{layout} = type {{ {} }}", tys.join(", "));
         }
-        for (i, fields) in self.envs.iter().enumerate() {
-            let f = if fields.is_empty() {
-                "i8".to_string()
-            } else {
-                fields.iter().map(|f| f.ll).collect::<Vec<_>>().join(", ")
-            };
-            let _ = writeln!(m, "%Env.{i} = type {{ {f} }}");
+        for &i in &live_envs {
+            if let Some(fields) = self.envs.get(i as usize) {
+                let f = if fields.is_empty() {
+                    "i8".to_string()
+                } else {
+                    fields.iter().map(|f| f.ll).collect::<Vec<_>>().join(", ")
+                };
+                let _ = writeln!(m, "%Env.{i} = type {{ {f} }}");
+            }
         }
         for (i, fields) in self.frames.iter().enumerate() {
             let f = if fields.is_empty() {
@@ -978,7 +1104,7 @@ impl<'a> Emitter<'a> {
                 .strings
                 .iter()
                 .position(|s| s.is_empty())
-                .map_or("null".to_string(), |i| format!("@.str.{i}"));
+                .map_or("null".to_string(), |i| self.str_sym(i));
             // `(message?: string, options?: ErrorOptions)`, both optional
             // and so followed by the count every call appends. A message
             // left off is the empty string, which is what node's `message`
@@ -1006,10 +1132,10 @@ impl<'a> Emitter<'a> {
                     .strings
                     .iter()
                     .position(|s| *s == sub)
-                    .map_or("null".to_string(), |i| format!("@.str.{i}"));
+                    .map_or("null".to_string(), |i| self.str_sym(i));
                 if sub == "DOMException" {
                     let default_name = self.strings.iter().position(|s| s == "Error")
-                        .map_or("null".to_string(), |i| format!("@.str.{i}"));
+                        .map_or("null".to_string(), |i| self.str_sym(i));
                     let _ = write!(m,
                         "\ndefine void @ts.DOMException.ctor(ptr %arg.this, ptr %m, ptr %n, i64 %argc) #0 {{\nentry:\n  \
                          %hasm = icmp ne ptr %m, null\n  \
@@ -1107,7 +1233,7 @@ impl<'a> Emitter<'a> {
             1
         };
         if worker_count > 1 {
-            self.emit_bodies_parallel(bodies, worker_count, &mut m);
+            self.emit_bodies_parallel(bodies, worker_count, &live_envs, &mut m);
         } else {
             for b in bodies {
                 let text = self.function(b);
@@ -1119,6 +1245,10 @@ impl<'a> Emitter<'a> {
                 m.push_str(&text);
             }
         }
+        // Emit post-body helpers, globals, and metadata into a small tail
+        // buffer, then append with `reserve_exact` so a large module buffer
+        // never triggers a 2x capacity doubling after body emission.
+        let mut head_and_bodies = std::mem::take(&mut m);
 
         // Every coroutine frame needs its release written: the spawner hands
         // the symbol to `ts_spawn`, which is the only thing that knows when
@@ -1420,6 +1550,27 @@ impl<'a> Emitter<'a> {
             m.push_str(&g);
         }
 
+        // String literals actually referenced by the emitted module, in
+        // read-only memory with a count of zero so releases leave them alone.
+        for &i in &self.used_strings {
+            let s = &self.strings[i];
+            // The bytes the runtime holds, which are the text's own but for
+            // half a surrogate pair: `ty::LONE` has how a name carries one.
+            let (bytes, units) = crate::ty::wtf8(s);
+            let _ = writeln!(
+                m,
+                "@.sdata.{i} = private unnamed_addr constant [{} x i8] c\"{}\\00\"",
+                bytes.len() + 1,
+                escape(&bytes)
+            );
+            let _ = writeln!(
+                m,
+                "@.str.{i} = private unnamed_addr constant %TsString {{ i32 0, i32 0, i64 {}, ptr @.sdata.{i}, ptr null, ptr null, i64 {units}, i32 {}, i32 0 }}, align 16",
+                bytes.len(),
+                str_hash(&bytes) as i32
+            );
+        }
+
         m.push_str(&self.globals);
         if self.word_division_used { m.push_str(integer::WORD_DIVISION); }
         m.push_str(&rt::declarations(&self.used_rt));
@@ -1501,88 +1652,134 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(m, "!{ty} = !{{!\"{name}\", !0}}");
             let _ = writeln!(m, "!{} = !{{!{ty}, !{ty}, i64 0}}", tbaa_tag(*n));
         }
-        m
+        head_and_bodies.reserve_exact(m.len());
+        head_and_bodies.push_str(&m);
+        drop(m);
+        head_and_bodies
     }
 
     /// Pre-seed deduplicated drop/finalize maps and TBAA IDs deterministically,
-    /// then emit `bodies` across `worker_count` threads in LPT-balanced bins
-    /// and reassemble in exact original body order for bit-for-bit reproducibility.
-    fn emit_bodies_parallel(&mut self, bodies: &[Body], worker_count: usize, m: &mut String) {
-        self.pre_seed_dedup();
+    /// then emit `bodies` across `worker_count` threads in consecutive
+    /// LPT-balanced waves so peak RAM stays bounded by one wave rather than
+    /// duplicating the entire module text, while preserving exact original body
+    /// order for bit-for-bit reproducibility.
+    fn emit_bodies_parallel(
+        &mut self,
+        bodies: &[Body],
+        worker_count: usize,
+        live_envs: &BTreeSet<u32>,
+        m: &mut String,
+    ) {
+        self.pre_seed_dedup(live_envs);
         self.pre_seed_tbaa(bodies);
-
-        // Assign bodies to workers via deterministic LPT bin-packing by
-        // statement + block weight so multi-megabyte functions never collide.
-        let mut order: Vec<(usize, usize)> = bodies
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                let weight: usize = b.blocks.iter().map(|blk| blk.stmts.len() + 2).sum();
-                (i, weight.max(1))
-            })
-            .collect();
-        order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut bins: Vec<Vec<usize>> = vec![Vec::new(); worker_count];
-        let mut loads = vec![0usize; worker_count];
-        for (idx, weight) in order {
-            let mut best = 0;
-            for w in 1..worker_count {
-                if loads[w] < loads[best] {
-                    best = w;
-                }
-            }
-            bins[best].push(idx);
-            loads[best] += weight;
-        }
-        // Keep each worker's local order deterministic (by original index).
-        for bin in &mut bins {
-            bin.sort_unstable();
-        }
 
         let mut workers: Vec<Emitter<'a>> =
             std::iter::repeat_with(|| self.fork_worker()).take(worker_count).collect();
-        let mut worker_outputs: Vec<Vec<(usize, String, Vec<Ty>)>> = vec![Vec::new(); worker_count];
-
+        let mut emitted_deferred: HashSet<String> = HashSet::default();
         let native_classes = crate::own::table::native_classes_handle();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for ((worker, bin), out_slot) in workers
-                .iter_mut()
-                .zip(bins.iter())
-                .zip(worker_outputs.iter_mut())
-            {
-                let nc = std::sync::Arc::clone(&native_classes);
-                handles.push(scope.spawn(move || {
-                    crate::own::table::with_native_classes(nc, || {
-                        out_slot.reserve(bin.len());
-                        for &idx in bin {
-                            worker.clone_roots.clear();
-                            let text = worker.function(&bodies[idx]);
-                            let roots = std::mem::take(&mut worker.clone_roots);
-                            out_slot.push((idx, text, roots));
-                        }
-                    });
-                }));
-            }
-            for h in handles {
-                h.join().expect("parallel body emitter thread panicked");
-            }
-        });
-        drop(bins);
 
-        let mut ordered_texts: Vec<String> = vec![String::new(); bodies.len()];
-        let mut ordered_roots: Vec<Vec<Ty>> = vec![Vec::new(); bodies.len()];
-        let mut total_bytes = 0usize;
-        for chunk in worker_outputs {
-            for (idx, text, roots) in chunk {
-                total_bytes += text.len();
-                ordered_texts[idx] = text;
-                ordered_roots[idx] = roots;
+        const WAVES: usize = 8;
+        let wave_len = if bodies.len() > 2048 {
+            bodies.len().div_ceil(WAVES)
+        } else {
+            bodies.len()
+        };
+
+        for wave in bodies.chunks(wave_len.max(1)) {
+            // Assign bodies in this wave to workers via deterministic LPT
+            // bin-packing by statement + block weight so multi-megabyte
+            // functions never collide.
+            let mut order: Vec<(usize, usize)> = wave
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let weight: usize = b.blocks.iter().map(|blk| blk.stmts.len() + 2).sum();
+                    (i, weight.max(1))
+                })
+                .collect();
+            order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut bins: Vec<Vec<usize>> = vec![Vec::new(); worker_count];
+            let mut loads = vec![0usize; worker_count];
+            for (idx, weight) in order {
+                let mut best = 0;
+                for w in 1..worker_count {
+                    if loads[w] < loads[best] {
+                        best = w;
+                    }
+                }
+                bins[best].push(idx);
+                loads[best] += weight;
+            }
+            // Keep each worker's local order deterministic (by local index).
+            for bin in &mut bins {
+                bin.sort_unstable();
+            }
+
+            let mut worker_outputs: Vec<Vec<(usize, String, Vec<Ty>)>> = vec![Vec::new(); worker_count];
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for ((worker, bin), out_slot) in workers
+                    .iter_mut()
+                    .zip(bins.iter())
+                    .zip(worker_outputs.iter_mut())
+                {
+                    let nc = std::sync::Arc::clone(&native_classes);
+                    handles.push(scope.spawn(move || {
+                        crate::own::table::with_native_classes(nc, || {
+                            out_slot.reserve(bin.len());
+                            for &idx in bin {
+                                worker.clone_roots.clear();
+                                let text = worker.function(&wave[idx]);
+                                let roots = std::mem::take(&mut worker.clone_roots);
+                                out_slot.push((idx, text, roots));
+                            }
+                        });
+                    }));
+                }
+                for h in handles {
+                    h.join().expect("parallel body emitter thread panicked");
+                }
+            });
+            drop(bins);
+
+            let mut ordered_texts: Vec<String> = vec![String::new(); wave.len()];
+            let mut ordered_roots: Vec<Vec<Ty>> = vec![Vec::new(); wave.len()];
+            let mut wave_bytes = 0usize;
+            for chunk in worker_outputs {
+                for (idx, text, roots) in chunk {
+                    wave_bytes += text.len();
+                    ordered_texts[idx] = text;
+                    ordered_roots[idx] = roots;
+                }
+            }
+            for roots in ordered_roots {
+                self.clone_roots.extend(roots);
+            }
+
+            let mut wave_deferred: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            for worker in &mut workers {
+                for (k, v) in std::mem::take(&mut worker.deferred_globals) {
+                    if !emitted_deferred.contains(&k) {
+                        wave_deferred.entry(k).or_insert(v);
+                    }
+                }
+            }
+            for k in wave_deferred.keys() {
+                emitted_deferred.insert(k.clone());
+            }
+            let deferred_bytes: usize = wave_deferred.values().map(String::len).sum();
+            m.reserve_exact(deferred_bytes + wave_bytes);
+            for def in wave_deferred.into_values() {
+                m.push_str(&def);
+                drop(def);
+            }
+            for text in ordered_texts {
+                m.push_str(&text);
+                drop(text);
             }
         }
-        for roots in ordered_roots {
-            self.clone_roots.extend(roots);
-        }
+
         for worker in workers {
             self.merge_worker(worker);
         }
@@ -1591,23 +1788,11 @@ impl<'a> Emitter<'a> {
             "parallel emit missed TBAA names: {:?}",
             self.missed_tbaa
         );
-
-        let deferred = std::mem::take(&mut self.deferred_globals);
-        let deferred_bytes: usize = deferred.values().map(String::len).sum();
-        m.reserve(deferred_bytes + total_bytes);
-        for def in deferred.into_values() {
-            m.push_str(&def);
-            drop(def);
-        }
-        for text in ordered_texts {
-            m.push_str(&text);
-            drop(text);
-        }
     }
 
-    fn pre_seed_dedup(&mut self) {
+    fn pre_seed_dedup(&mut self, live_envs: &BTreeSet<u32>) {
         let mut owners: Vec<FieldOwner> = Vec::with_capacity(
-            self.a.shapes.len() + self.a.class_order.len() + self.envs.len() + 16,
+            self.a.shapes.len() + self.a.class_order.len() + live_envs.len() + 16,
         );
         for i in 0..self.a.shapes.len() as u32 {
             owners.push(FieldOwner::Shape(i));
@@ -1618,7 +1803,7 @@ impl<'a> Emitter<'a> {
         for c in &self.a.class_order {
             owners.push(FieldOwner::Class(c.clone()));
         }
-        for i in 0..self.envs.len() as u32 {
+        for &i in live_envs {
             owners.push(FieldOwner::Env(i));
         }
         for raw in owners {
@@ -1839,8 +2024,11 @@ impl<'a> Emitter<'a> {
             compact_rc: self.compact_rc,
             vdrops: BTreeSet::new(),
             desc_types: Arc::clone(&self.desc_types),
+            layout_to_desc: Arc::clone(&self.layout_to_desc),
+            inline_desc_ids: Arc::clone(&self.inline_desc_ids),
             desc_tests: BTreeSet::new(),
             static_strings: std::collections::BTreeMap::new(),
+            used_strings: BTreeSet::new(),
             fast_math: self.fast_math,
             drops: std::collections::BTreeMap::new(),
             drop_dedup: Arc::clone(&self.drop_dedup),
@@ -1918,6 +2106,7 @@ impl<'a> Emitter<'a> {
         self.vdrops.extend(w.vdrops);
         self.desc_tests.extend(w.desc_tests);
         self.static_strings.extend(w.static_strings);
+        self.used_strings.extend(w.used_strings);
         self.drops.extend(w.drops);
         self.finalizes.extend(w.finalizes);
         self.cells.extend(w.cells);
@@ -4972,6 +5161,106 @@ impl<'a> Emitter<'a> {
     /// A switch rather than a word stored beside the value: which types the
     /// program can box is known here, so the arms are constants and a program
     /// that boxes one type folds to that one.
+    fn init_inline_desc_tables(&mut self) {
+        let mut shape_lid_counts: HashMap<u32, usize> = HashMap::default();
+        for ty in self.desc_types.iter() {
+            if !self.desc_live(ty) { continue; }
+            if let Ty::Shape(s) = ty {
+                let rep = self.representative(&FieldOwner::Shape(*s));
+                if let Some(lid) = self.a.layout_id(&rep) {
+                    *shape_lid_counts.entry(lid).or_default() += 1;
+                }
+            }
+        }
+        let mut inline_ids: rustc_hash::FxHashSet<i64> = rustc_hash::FxHashSet::default();
+        let mut class_desc_map: HashMap<String, i64> = HashMap::default();
+        let mut pairs: Vec<(u32, i64)> = Vec::new();
+        let mut max_lid: usize = 0;
+
+        for (idx, ty) in self.desc_types.iter().enumerate() {
+            if !self.desc_live(ty) { continue; }
+            let did = idx as i64;
+            match ty {
+                Ty::Class(c) => {
+                    if self.a.classes.get(c).is_some_and(|ci| ci.native.is_none() && !self.a.unbuilt_classes.contains(c))
+                        && crate::infer::Infer::native_of(self.a, c).is_none()
+                        && let Some(lid) = self.a.layout_id(&FieldOwner::Class(c.clone()))
+                    {
+                        inline_ids.insert(did);
+                        class_desc_map.insert(c.clone(), did);
+                        pairs.push((lid, did));
+                        max_lid = max_lid.max(lid as usize + 1);
+                    }
+                }
+                Ty::Shape(s)
+                    if !self.a.widened_layout(*s) && !self.a.widened.contains_key(s) =>
+                {
+                    let rep = self.representative(&FieldOwner::Shape(*s));
+                    if let Some(lid) = self.a.layout_id(&rep)
+                        && shape_lid_counts.get(&lid).copied() == Some(1)
+                    {
+                        inline_ids.insert(did);
+                        pairs.push((lid, did));
+                        max_lid = max_lid.max(lid as usize + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Map every non-native built subclass to its nearest inlineable ancestor
+        // in `desc_types` so polymorphic upcasts resolve without `tsi_desc_resolve`.
+        if !class_desc_map.is_empty() {
+            for (cname, ci) in &self.a.classes {
+                if ci.native.is_some()
+                    || self.a.unbuilt_classes.contains(cname)
+                    || crate::infer::Infer::native_of(self.a, cname).is_some()
+                    || class_desc_map.contains_key(cname)
+                {
+                    continue;
+                }
+                let mut cur = ci.base.as_deref();
+                let mut found = None;
+                while let Some(b) = cur {
+                    if let Some(&did) = class_desc_map.get(b) {
+                        found = Some(did);
+                        break;
+                    }
+                    cur = self.a.classes.get(b).and_then(|bi| bi.base.as_deref());
+                }
+                if let Some(did) = found
+                    && let Some(lid) = self.a.layout_id(&FieldOwner::Class(cname.clone()))
+                {
+                    pairs.push((lid, did));
+                    max_lid = max_lid.max(lid as usize + 1);
+                }
+            }
+        }
+        let mut table = vec![-1i64; max_lid];
+        for (lid, did) in pairs {
+            table[lid as usize] = did;
+        }
+        self.layout_to_desc = Arc::from(table);
+        self.inline_desc_ids = Arc::new(inline_ids);
+    }
+
+    fn is_inline_desc(&self, ty: &Ty) -> bool {
+        if self.inline_desc_ids.is_empty() {
+            return false;
+        }
+        let id = self.desc_id(ty);
+        id >= 0 && self.inline_desc_ids.contains(&id)
+    }
+
+    fn desc_id_body(&self) -> String {
+        if self.layout_to_desc.is_empty() {
+            return "\ndefine internal i64 @ts.desc.id(ptr %bare) alwaysinline #0 {\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %none, label %read\nread:\n  %id = load i64, ptr %bare\n  ret i64 %id\nnone:\n  ret i64 -1\n}\n".into();
+        }
+        let n = self.layout_to_desc.len();
+        format!(
+            "\ndefine internal i64 @ts.desc.id(ptr %bare) alwaysinline #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %none, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %inline, label %boxed\ninline:\n  %sh = lshr i32 %kind, 8\n  %lid = and i32 %sh, 524287\n  %ok = icmp ult i32 %lid, {n}\n  br i1 %ok, label %lookup, label %none\nlookup:\n  %idx = zext i32 %lid to i64\n  %slot = getelementptr inbounds [{n} x i64], ptr @tsi_layout_to_desc, i64 0, i64 %idx\n  %did = load i64, ptr %slot\n  ret i64 %did\nboxed:\n  %bid = load i64, ptr %bare\n  ret i64 %bid\nnone:\n  ret i64 -1\n}}\n\ndefine internal ptr @ts.desc.unbox(ptr %bare) alwaysinline #0 {{\nentry:\n  %null = icmp eq ptr %bare, null\n  br i1 %null, label %ret_null, label %nonnull\nnonnull:\n  %kp = getelementptr inbounds i8, ptr %bare, i64 -4\n  %kind = load i32, ptr %kp\n  %tag = and i32 %kind, 255\n  %plain = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %ret_bare, label %boxed\nret_bare:\n  ret ptr %bare\nboxed:\n  %slot = getelementptr inbounds i8, ptr %bare, i64 8\n  %val = load ptr, ptr %slot\n  ret ptr %val\nret_null:\n  ret ptr null\n}}\n"
+        )
+    }
+
     fn desc_word_body(&mut self) -> String {
         let desc_types = Arc::clone(&self.desc_types);
         let words: Vec<String> = desc_types
@@ -4990,7 +5279,7 @@ impl<'a> Emitter<'a> {
         // to be well formed.
         let fallback = self.static_string("object");
         format!(
-            "\ndefine internal ptr @ts.desc.word(ptr %p) #0 {{\nentry:\n               %z = ptrtoint ptr %p to i64\n               %bare = and i64 %z, -8\n               %at = inttoptr i64 %bare to ptr\n               %id = load i64, ptr %at\n               switch i64 %id, label %other [ {} ]\n{arms}other:\n  ret ptr {fallback}\n}}\n",
+            "\ndefine internal ptr @ts.desc.word(ptr %p) #0 {{\nentry:\n               %z = ptrtoint ptr %p to i64\n               %bare = and i64 %z, -8\n               %at = inttoptr i64 %bare to ptr\n               %id = call i64 @ts.desc.id(ptr %at)\n               switch i64 %id, label %other [ {} ]\n{arms}other:\n  ret ptr {fallback}\n}}\n",
             labels.join(" ")
         )
     }
@@ -5005,7 +5294,7 @@ impl<'a> Emitter<'a> {
     /// the id word out of a value under another tag would read a string's
     /// length.
     fn desc_is_body(&mut self, ask: &crate::mir::DescAsk, tag: u8) -> String {
-        let hits: Vec<String> = self
+        let hit_ids: Vec<i64> = self
             .desc_types
             .iter()
             .enumerate()
@@ -5022,18 +5311,54 @@ impl<'a> Emitter<'a> {
                 crate::mir::DescAsk::ArrayBufferView => matches!(t, Ty::TypedArray(_) | Ty::DataView),
                 crate::mir::DescAsk::Word(w) => crate::ty::type_of_name(t) == *w,
             })
-            .map(|(i, _)| format!("i64 {i}, label %yes"))
+            .map(|(i, _)| i as i64)
             .collect();
         let sym = desc_is_symbol(ask, tag);
-        if hits.is_empty() {
+        if hit_ids.is_empty() {
             return format!(
                 "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  ret i1 false\n}}\n"
             );
         }
-        format!(
-            "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n               %z = ptrtoint ptr %p to i64\n               %tag = and i64 %z, 7\n               %is = icmp eq i64 %tag, {tag}\n               br i1 %is, label %read, label %no\n             read:\n               %bare = and i64 %z, -8\n               %at = inttoptr i64 %bare to ptr\n               %id = load i64, ptr %at\n               switch i64 %id, label %no [ {} ]\n             yes:\n  ret i1 true\n             no:\n  ret i1 false\n}}\n",
-            hits.join(" ")
-        )
+        let hit_set: rustc_hash::FxHashSet<i64> = hit_ids.iter().copied().collect();
+        let boxed_arms: Vec<String> = hit_ids
+            .iter()
+            .filter(|id| !self.inline_desc_ids.contains(*id))
+            .map(|i| format!("i64 {i}, label %yes"))
+            .collect();
+        let plain_arms: Vec<String> = self
+            .layout_to_desc
+            .iter()
+            .enumerate()
+            .filter(|(_, did)| **did >= 0 && hit_set.contains(*did))
+            .map(|(lid, _)| {
+                let kind_key = TS_OBJ_PLAIN | ((lid as u32) << 8);
+                format!("i32 {kind_key}, label %yes")
+            })
+            .collect();
+        if self.layout_to_desc.is_empty() {
+            return format!(
+                "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %at = inttoptr i64 %bare to ptr\n  %id = load i64, ptr %at\n  switch i64 %id, label %no [ {} ]\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}}\n",
+                boxed_arms.join(" ")
+            );
+        }
+        match (plain_arms.is_empty(), boxed_arms.is_empty()) {
+            (false, true) => format!(
+                "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %nz = icmp ne i64 %bare, 0\n  br i1 %nz, label %hdr, label %no\nhdr:\n  %at = inttoptr i64 %bare to ptr\n  %kp = getelementptr inbounds i8, ptr %at, i64 -4\n  %kind = load i32, ptr %kp\n  %key = and i32 %kind, 134217727\n  switch i32 %key, label %no [ {} ]\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}}\n",
+                plain_arms.join(" ")
+            ),
+            (true, false) => format!(
+                "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %nz = icmp ne i64 %bare, 0\n  br i1 %nz, label %hdr, label %no\nhdr:\n  %at = inttoptr i64 %bare to ptr\n  %kp = getelementptr inbounds i8, ptr %at, i64 -4\n  %kind = load i32, ptr %kp\n  %ktag = and i32 %kind, 255\n  %plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %no, label %boxed\nboxed:\n  %id = load i64, ptr %at\n  switch i64 %id, label %no [ {} ]\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}}\n",
+                boxed_arms.join(" ")
+            ),
+            (false, false) => format!(
+                "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %nz = icmp ne i64 %bare, 0\n  br i1 %nz, label %hdr, label %no\nhdr:\n  %at = inttoptr i64 %bare to ptr\n  %kp = getelementptr inbounds i8, ptr %at, i64 -4\n  %kind = load i32, ptr %kp\n  %ktag = and i32 %kind, 255\n  %plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %check_plain, label %boxed\ncheck_plain:\n  %key = and i32 %kind, 134217727\n  switch i32 %key, label %no [ {} ]\nboxed:\n  %id = load i64, ptr %at\n  switch i64 %id, label %no [ {} ]\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}}\n",
+                plain_arms.join(" "),
+                boxed_arms.join(" ")
+            ),
+            (true, true) => format!(
+                "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  ret i1 false\n}}\n"
+            ),
+        }
     }
 
     /// Releasing a described box: the value it holds goes first, through that
@@ -5045,93 +5370,262 @@ impl<'a> Emitter<'a> {
     fn desc_drop_body(&mut self) -> String {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
-        let desc_count = self.desc_types.len();
-        self.rt_used("ts_obj_release");
-        self.rt_used("tsi_cycle_free");
+        // Only described types whose wrapped value is traced AND can actually
+        // lie on a cycle need buffering into `tsi_cycle_candidate`. Non-cyclic
+        // classes, shapes, and tuples (even if traced as non-cyclic members of
+        // a union) can never close a cycle through a described box.
+        let cyclic_desc_ids: Vec<usize> = self
+            .desc_types
+            .iter()
+            .enumerate()
+            .filter(|(i, ty)| {
+                if self.inline_desc_ids.contains(&(*i as i64)) {
+                    return false;
+                }
+                if !self.desc_live(ty) || self.cyclic.traced_child(ty).is_none() {
+                    return false;
+                }
+                match ty.inner() {
+                    Ty::Class(c) if crate::own::table::native_base(c).is_none() => {
+                        self.cyclic.is_candidate(&FieldOwner::Class(c.clone()))
+                            || self.a.deferred_targets.contains(c)
+                    }
+                    Ty::Shape(i) => {
+                        self.cyclic.is_candidate(&FieldOwner::Shape(*i))
+                            || self.a.widened.get(i).is_some_and(|ws| {
+                                ws.iter().any(|w| self.cyclic.is_candidate(&FieldOwner::Shape(*w)))
+                            })
+                    }
+                    Ty::Tuple(items) => self
+                        .a
+                        .tuple_shape
+                        .get(items.as_slice())
+                        .is_some_and(|i| self.cyclic.is_candidate(&FieldOwner::Tuple(*i))),
+                    _ => true,
+                }
+            })
+            .map(|(i, _)| i)
+            .collect();
         self.rt_used("ts_free");
         let null = self.t();
         self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
         self.line_fmt(format_args!("br i1 {null}, label %done, label %nonnull"));
         self.body.push_str("nonnull:\n");
-        let dead = self.t();
-        self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr %p)"));
-        let last = self.t();
-        self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
-        self.line("%header = getelementptr inbounds i8, ptr %p, i64 -8");
-        if desc_count > 0 {
-            self.rt_used("tsi_cycle_candidate");
-            self.line_fmt(format_args!("br i1 {last}, label %free, label %alive"));
-            self.body.push_str("alive:\n");
-            // Only offer to the collector when still positively counted and not
-            // already waiting in its buffer (sign bit of `kind`). Checking the
-            // box's `TsElemOps.child` inline avoids `tsi_traceable` on every
-            // non-last drop.
-            let kp = self.t();
-            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %header, i64 4"));
-            let kind = self.t();
-            self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
-            let buffered = self.t();
-            self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
-            let rc = self.t();
-            self.line_fmt(format_args!("{rc} = load i32, ptr %header"));
-            let counted = self.t();
-            self.line_fmt(format_args!("{counted} = icmp sgt i32 {rc}, 0"));
-            let not_buffered = self.t();
-            self.line_fmt(format_args!("{not_buffered} = xor i1 {buffered}, true"));
-            let offer = self.t();
-            self.line_fmt(format_args!("{offer} = and i1 {counted}, {not_buffered}"));
-            self.line_fmt(format_args!("br i1 {offer}, label %check_traced, label %done"));
-            self.body.push_str("check_traced:\n");
-            let id = self.t();
-            self.line_fmt(format_args!("{id} = load i64, ptr %p"));
-            let in_range = self.t();
-            self.line_fmt(format_args!("{in_range} = icmp ult i64 {id}, {desc_count}"));
-            self.line_fmt(format_args!("br i1 {in_range}, label %load_ops, label %done"));
-            self.body.push_str("load_ops:\n");
-            let slot = self.t();
-            self.line_fmt(format_args!(
-                "{slot} = getelementptr inbounds [{desc_count} x ptr], ptr @tsi_desc_ops, i64 0, i64 {id}"
-            ));
-            let ops = self.t();
-            self.line_fmt(format_args!("{ops} = load ptr, ptr {slot}"));
-            let has_ops = self.t();
-            self.line_fmt(format_args!("{has_ops} = icmp ne ptr {ops}, null"));
-            self.line_fmt(format_args!("br i1 {has_ops}, label %check_child, label %done"));
-            self.body.push_str("check_child:\n");
-            let cp = self.t();
-            self.line_fmt(format_args!("{cp} = getelementptr inbounds %TsElemOps, ptr {ops}, i32 0, i32 3"));
-            let child = self.t();
-            self.line_fmt(format_args!("{child} = load i32, ptr {cp}"));
-            let traced = self.t();
-            self.line_fmt(format_args!("{traced} = icmp ne i32 {child}, 0"));
-            self.line_fmt(format_args!("br i1 {traced}, label %buffer, label %done"));
-            self.body.push_str("buffer:\n");
-            self.line("call void @tsi_cycle_candidate(ptr %header)");
+        if !self.inline_desc_ids.is_empty() {
+            let kpp = self.t();
+            self.line_fmt(format_args!("{kpp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+            let kind0 = self.t();
+            self.line_fmt(format_args!("{kind0} = load i32, ptr {kpp}"));
+            let ktag = self.t();
+            self.line_fmt(format_args!("{ktag} = and i32 {kind0}, 255"));
+            let is_plain = self.t();
+            self.line_fmt(format_args!("{is_plain} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"));
+            self.line_fmt(format_args!("br i1 {is_plain}, label %plain, label %boxed"));
+            self.body.push_str("plain:\n");
+            if !self.rc_check {
+                let hp = self.t();
+                self.line_fmt(format_args!("{hp} = getelementptr inbounds i8, ptr %p, i64 -8"));
+                let rc = self.t();
+                self.line_fmt(format_args!("{rc} = load i32, ptr {hp}"));
+                let pers = self.t();
+                self.line_fmt(format_args!("{pers} = icmp eq i32 {rc}, 0"));
+                self.line_fmt(format_args!("br i1 {pers}, label %done, label %plain_live"));
+                self.body.push_str("plain_live:\n");
+                let many = self.t();
+                self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
+                self.line_fmt(format_args!("br i1 {many}, label %plain_fast, label %plain_slow"));
+                self.body.push_str("plain_fast:\n");
+                let less = self.t();
+                self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
+                self.line_fmt(format_args!("store i32 {less}, ptr {hp}"));
+                let watched = self.t();
+                self.line_fmt(format_args!("{watched} = and i32 {kind0}, {}", (TS_TRACED | TS_BUFFERED) as i32));
+                let needs_cycle = self.t();
+                self.line_fmt(format_args!("{needs_cycle} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
+                self.line_fmt(format_args!("br i1 {needs_cycle}, label %plain_buf, label %done"));
+                self.body.push_str("plain_buf:\n");
+                self.rt_used("tsi_cycle_candidate");
+                self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {hp})"));
+                self.line("br label %done");
+                self.body.push_str("plain_slow:\n");
+            }
+            self.line("call void @ts.desc.plain_drop(ptr %p)");
             self.line("br label %done");
-        } else {
-            self.line_fmt(format_args!("br i1 {last}, label %free, label %done"));
+            self.body.push_str("boxed:\n");
         }
-        self.body.push_str("free:\n");
-        self.line("call void @ts.desc.let_go(ptr %p)");
-        let kpf = self.t();
-        self.line_fmt(format_args!("{kpf} = getelementptr inbounds i8, ptr %p, i64 -4"));
-        let kindf = self.t();
-        self.line_fmt(format_args!("{kindf} = load i32, ptr {kpf}"));
-        let held = self.t();
-        self.line_fmt(format_args!("{held} = icmp slt i32 {kindf}, 0"));
-        self.line_fmt(format_args!("br i1 {held}, label %buffered, label %unbuffered"));
-        self.body.push_str("buffered:\n");
-        self.line("call void @tsi_cycle_free(ptr %header)");
-        self.line("br label %done");
-        self.body.push_str("unbuffered:\n");
-        self.line("call void @ts_free(ptr %p, i64 16)");
-        self.line("br label %done");
+        let boxed_drop = if !self.inline_desc_ids.is_empty() && !self.rc_check {
+            self.line("call void @ts.desc.boxed_drop(ptr %p)");
+            self.line("br label %done");
+            self.body.push_str("done:\n");
+            self.line("ret void");
+            let drop_body = std::mem::take(&mut self.body);
+            let saved_inner_tmp = std::mem::replace(&mut self.tmp, 0);
+            let last = self.emit_obj_release("%p", true);
+            if !cyclic_desc_ids.is_empty() {
+                self.line("%header = getelementptr inbounds i8, ptr %p, i64 -8");
+                self.rt_used("tsi_cycle_candidate");
+                self.rt_used("tsi_cycle_free");
+                self.line_fmt(format_args!("br i1 {last}, label %free, label %alive"));
+                self.body.push_str("alive:\n");
+                let kp = self.t();
+                self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %header, i64 4"));
+                let kind = self.t();
+                self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
+                let buffered = self.t();
+                self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
+                let rc = self.t();
+                self.line_fmt(format_args!("{rc} = load i32, ptr %header"));
+                let counted = self.t();
+                self.line_fmt(format_args!("{counted} = icmp sgt i32 {rc}, 0"));
+                let not_buffered = self.t();
+                self.line_fmt(format_args!("{not_buffered} = xor i1 {buffered}, true"));
+                let offer = self.t();
+                self.line_fmt(format_args!("{offer} = and i1 {counted}, {not_buffered}"));
+                self.line_fmt(format_args!("br i1 {offer}, label %check_traced, label %done"));
+                self.body.push_str("check_traced:\n");
+                let id = self.t();
+                self.line_fmt(format_args!("{id} = load i64, ptr %p"));
+                let arms: Vec<String> = cyclic_desc_ids
+                    .iter()
+                    .map(|i| format!("i64 {i}, label %buffer"))
+                    .collect();
+                self.line_fmt(format_args!("switch i64 {id}, label %done [ {} ]", arms.join(" ")));
+                self.body.push_str("buffer:\n");
+                self.line("call void @tsi_cycle_candidate(ptr %header)");
+                self.line("br label %done");
+            } else {
+                self.line_fmt(format_args!("br i1 {last}, label %free, label %done"));
+            }
+            self.body.push_str("free:\n");
+            self.line("call void @ts.desc.let_go(ptr %p)");
+            if !cyclic_desc_ids.is_empty() {
+                let kpf = self.t();
+                self.line_fmt(format_args!("{kpf} = getelementptr inbounds i8, ptr %p, i64 -4"));
+                let kindf = self.t();
+                self.line_fmt(format_args!("{kindf} = load i32, ptr {kpf}"));
+                let held = self.t();
+                self.line_fmt(format_args!("{held} = icmp slt i32 {kindf}, 0"));
+                self.line_fmt(format_args!("br i1 {held}, label %buffered, label %unbuffered"));
+                self.body.push_str("buffered:\n");
+                self.line("call void @tsi_cycle_free(ptr %header)");
+                self.line("br label %done");
+                self.body.push_str("unbuffered:\n");
+            }
+            self.line("call void @ts_free(ptr %p, i64 16)");
+            self.line("br label %done");
+            self.body.push_str("done:\n");
+            self.line("ret void");
+            let boxed_body = std::mem::replace(&mut self.body, drop_body);
+            self.tmp = saved_inner_tmp;
+            format!("\ndefine internal void @ts.desc.boxed_drop(ptr %p) optsize minsize noinline #0 {{\nentry:\n{boxed_body}}}\n")
+        } else {
+            let last = self.emit_obj_release("%p", true);
+            if !cyclic_desc_ids.is_empty() {
+                self.line("%header = getelementptr inbounds i8, ptr %p, i64 -8");
+                self.rt_used("tsi_cycle_candidate");
+                self.rt_used("tsi_cycle_free");
+                self.line_fmt(format_args!("br i1 {last}, label %free, label %alive"));
+                self.body.push_str("alive:\n");
+                // Only offer to the collector when still positively counted and not
+                // already waiting in its buffer (sign bit of `kind`), and only for
+                // the compile-time set of cyclic described type IDs.
+                let kp = self.t();
+                self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %header, i64 4"));
+                let kind = self.t();
+                self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
+                let buffered = self.t();
+                self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
+                let rc = self.t();
+                self.line_fmt(format_args!("{rc} = load i32, ptr %header"));
+                let counted = self.t();
+                self.line_fmt(format_args!("{counted} = icmp sgt i32 {rc}, 0"));
+                let not_buffered = self.t();
+                self.line_fmt(format_args!("{not_buffered} = xor i1 {buffered}, true"));
+                let offer = self.t();
+                self.line_fmt(format_args!("{offer} = and i1 {counted}, {not_buffered}"));
+                self.line_fmt(format_args!("br i1 {offer}, label %check_traced, label %done"));
+                self.body.push_str("check_traced:\n");
+                let id = self.t();
+                self.line_fmt(format_args!("{id} = load i64, ptr %p"));
+                let arms: Vec<String> = cyclic_desc_ids
+                    .iter()
+                    .map(|i| format!("i64 {i}, label %buffer"))
+                    .collect();
+                self.line_fmt(format_args!("switch i64 {id}, label %done [ {} ]", arms.join(" ")));
+                self.body.push_str("buffer:\n");
+                self.line("call void @tsi_cycle_candidate(ptr %header)");
+                self.line("br label %done");
+            } else {
+                self.line_fmt(format_args!("br i1 {last}, label %free, label %done"));
+            }
+            self.body.push_str("free:\n");
+            self.line("call void @ts.desc.let_go(ptr %p)");
+            if !cyclic_desc_ids.is_empty() {
+                let kpf = self.t();
+                self.line_fmt(format_args!("{kpf} = getelementptr inbounds i8, ptr %p, i64 -4"));
+                let kindf = self.t();
+                self.line_fmt(format_args!("{kindf} = load i32, ptr {kpf}"));
+                let held = self.t();
+                self.line_fmt(format_args!("{held} = icmp slt i32 {kindf}, 0"));
+                self.line_fmt(format_args!("br i1 {held}, label %buffered, label %unbuffered"));
+                self.body.push_str("buffered:\n");
+                self.line("call void @tsi_cycle_free(ptr %header)");
+                self.line("br label %done");
+                self.body.push_str("unbuffered:\n");
+            }
+            self.line("call void @ts_free(ptr %p, i64 16)");
+            self.line("br label %done");
+            self.body.push_str("done:\n");
+            self.line("ret void");
+            String::new()
+        };
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        let drop = format!("\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n");
+        let plain_drop = if self.inline_desc_ids.is_empty() {
+            String::new()
+        } else {
+            self.desc_plain_drop_body()
+        };
+        drop + &boxed_drop + &plain_drop + &self.desc_let_go_body()
+    }
+
+    /// Outlined slow-path destructor dispatch for inline `TS_OBJ_PLAIN`
+    /// objects dropped through `unknown` (only reached on `rc == 1` freeing or
+    /// atomic counts, keeping `@ts.desc.drop` small enough to inline).
+    fn desc_plain_drop_body(&mut self) -> String {
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+        let prev_compact = std::mem::replace(&mut self.compact_rc, true);
+        let inline_live: Vec<(usize, Ty)> = self
+            .desc_types
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(i, t)| self.inline_desc_ids.contains(&(*i as i64)) && crate::mir::rc_managed(t))
+            .collect();
+        if !inline_live.is_empty() {
+            let pid = self.t();
+            self.line_fmt(format_args!("{pid} = call i64 @ts.desc.id(ptr %p)"));
+            let arms: Vec<String> = inline_live
+                .iter()
+                .map(|(i, _)| format!("i64 {i}, label %pdrop{i}"))
+                .collect();
+            self.line_fmt(format_args!("switch i64 {pid}, label %done [ {} ]", arms.join(" ")));
+            for (i, t) in &inline_live {
+                let _ = writeln!(self.body, "pdrop{i}:");
+                self.emit_release("%p", t);
+                self.line("br label %done");
+            }
+        } else {
+            self.line("br label %done");
+        }
         self.body.push_str("done:\n");
         self.line("ret void");
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        let drop = format!("\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n");
-        drop + &self.desc_let_go_body()
+        self.compact_rc = prev_compact;
+        format!("\ndefine internal void @ts.desc.plain_drop(ptr %p) optsize minsize noinline #0 {{\nentry:\n{body}}}\n")
     }
 
     /// What a described box holds, let go: the release its id names. The
@@ -5146,8 +5640,31 @@ impl<'a> Emitter<'a> {
             .iter()
             .cloned()
             .enumerate()
-            .filter(|(_, t)| self.desc_live(t) && crate::mir::rc_managed(t))
+            .filter(|(i, t)| {
+                !self.inline_desc_ids.contains(&(*i as i64))
+                    && self.desc_live(t)
+                    && crate::mir::rc_managed(t)
+            })
             .collect();
+        let null = self.t();
+        self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
+        self.line_fmt(format_args!("br i1 {null}, label %done, label %nonnull"));
+        self.body.push_str("nonnull:\n");
+        if !self.inline_desc_ids.is_empty() {
+            let kp = self.t();
+            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr %p, i64 -4"));
+            let kind = self.t();
+            self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
+            let ktag = self.t();
+            self.line_fmt(format_args!("{ktag} = and i32 {kind}, 255"));
+            let is_plain = self.t();
+            self.line_fmt(format_args!("{is_plain} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"));
+            self.line_fmt(format_args!("br i1 {is_plain}, label %plain, label %boxed"));
+            self.body.push_str("plain:\n");
+            self.line("call void @ts.desc.drop(ptr %p)");
+            self.line("br label %done");
+            self.body.push_str("boxed:\n");
+        }
         if !live.is_empty() {
             let id = self.t();
             self.line_fmt(format_args!("{id} = load i64, ptr %p"));
@@ -5488,7 +6005,6 @@ impl<'a> Emitter<'a> {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
 
-        self.rt_used("ts_obj_release");
         self.rt_used("ts_free");
         if !wider.is_empty() {
             // Which layout this is, from the number every one of them wrote
@@ -5629,10 +6145,7 @@ impl<'a> Emitter<'a> {
                 self.body.push_str("self:\n");
             }
         }
-        let dead = self.t();
-        self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr %p)"));
-        let last = self.t();
-        self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
+        let last = self.emit_obj_release("%p", false);
         // A release that did not reach zero is the only way a value whose
         // layout can reach itself becomes garbage, so that is where the
         // collector is offered one. Only the layouts `src/cycle.rs` named as
@@ -7405,12 +7918,8 @@ impl<'a> Emitter<'a> {
                         self.rt_used("ts_obj_dup");
                         self.line_fmt(format_args!("call void @ts_obj_dup(ptr {bare})"));
                     } else {
-                        self.rt_used("ts_obj_release");
                         self.rt_used("ts_free");
-                        let dead = self.t();
-                        self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr {bare})"));
-                        let last = self.t();
-                        self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
+                        let last = self.emit_obj_release(&bare, true);
                         let keep = format!("keep{t}");
                         self.line_fmt(format_args!("br i1 {last}, label %free{t}, label %{keep}"));
                         let _ = writeln!(self.body, "free{t}:");
@@ -7575,12 +8084,8 @@ impl<'a> Emitter<'a> {
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
         let prev_compact = std::mem::replace(&mut self.compact_rc, true);
-        self.rt_used("ts_obj_release");
         self.rt_used("ts_free");
-        let dead = self.t();
-        self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr %p)"));
-        let last = self.t();
-        self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
+        let last = self.emit_obj_release("%p", false);
         self.line_fmt(format_args!("br i1 {last}, label %free, label %done"));
         self.body.push_str("free:\n");
         if crate::own::table::runtime_counts(inner) {
@@ -7799,6 +8304,15 @@ impl<'a> Emitter<'a> {
             }
             return self.emit_closure_release(v);
         }
+        if (drop_is(ty, "ts_array_drop") || drop_is(ty, "ts_map_drop")) && !self.rc_check {
+            let drop = if drop_is(ty, "ts_array_drop") { "ts_array_drop" } else { "ts_map_drop" };
+            if self.compact_rc {
+                self.rt_used(drop);
+                self.line_fmt(format_args!("call void @{drop}(ptr {v})"));
+                return;
+            }
+            return self.emit_counted_head_release(v, drop);
+        }
         if let Some((_, drop)) = crate::own::table::counting_ops(ty) {
             self.rt_used(drop);
             if self.compact_rc {
@@ -7854,11 +8368,7 @@ impl<'a> Emitter<'a> {
                 // `ts_obj_release` answers zero for a null pointer and for the
                 // `null` singleton, whose header reads as persistent, so
                 // neither reaches the load below.
-                self.rt_used("ts_obj_release");
-                let dead = self.t();
-                self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr {v})"));
-                let last = self.t();
-                self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
+                let last = self.emit_obj_release(v, false);
                 let live = format!("vd{}", self.tmp);
                 let after = format!("vda{}", self.tmp);
                 self.line_fmt(format_args!("br i1 {last}, label %{live}, label %{after}"));
@@ -7904,16 +8414,29 @@ impl<'a> Emitter<'a> {
             }
         }
         let sym = self.layout_drop(&owner);
-        // A layout the collector watches has a release too big to inline, and
-        // nearly every call of it was a count above one going down by one and
-        // a value already waiting in the buffer: the whole of that is here,
-        // and only the last release and a first offer to the collector call.
-        // A count of zero or below, persistent or shared, takes the call as
-        // well, the function being where those are told apart.
-        if self.cyclic.is_candidate(&owner) && !self.rc_check && !self.compact_rc {
+        // Inline `null` / `rc == 0` / `rc > 1 -> dec` fast path for non-compact
+        // layouts so hot code skips out-of-line `@ts.drop.*` calls whenever a
+        // release does not free. For cyclic candidates this also checks
+        // `TS_BUFFERED` and calls `tsi_cycle_candidate` on first offer; for
+        // non-cyclic shapes/classes/tuples (with no widened/deferred cyclic
+        // runtime target) no cycle buffering is needed at all.
+        let is_cyclic = self.cyclic.is_candidate(&owner);
+        let inline_non_cyclic = !is_cyclic
+            && match &owner {
+                FieldOwner::Shape(i) => !self.a.widened.get(i).is_some_and(|ws| {
+                    ws.iter().any(|w| self.cyclic.is_candidate(&FieldOwner::Shape(*w)))
+                }),
+                FieldOwner::Class(c) => {
+                    !self.a.deferred_targets.contains(c)
+                        && !crate::infer::Infer::has_descendant(self.a, c)
+                }
+                FieldOwner::Tuple(_) => true,
+                _ => false,
+            };
+        if (is_cyclic || inline_non_cyclic) && !self.rc_check && !self.compact_rc {
             let n = self.tmp;
-            let (check, fast, offer, slow, done) =
-                (format!("rc{n}"), format!("rf{n}"), format!("ro{n}"), format!("rs{n}"), format!("rd{n}"));
+            let (check, fast, slow, done) =
+                (format!("rc{n}"), format!("rf{n}"), format!("rs{n}"), format!("rd{n}"));
             let null = self.t();
             self.line_fmt(format_args!("{null} = icmp eq ptr {v}, null"));
             self.line_fmt(format_args!("br i1 {null}, label %{done}, label %{check}"));
@@ -7936,16 +8459,19 @@ impl<'a> Emitter<'a> {
             let less = self.t();
             self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
             self.line_fmt(format_args!("store i32 {less}, ptr {h}"));
-            let kp = self.t();
-            self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
-            let kind = self.t();
-            self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
-            let buffered = self.t();
-            self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
-            self.line_fmt(format_args!("br i1 {buffered}, label %{done}, label %{offer}"));
-            let _ = writeln!(self.body, "{offer}:");
-            self.rt_used("tsi_cycle_candidate");
-            self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {h})"));
+            if is_cyclic {
+                let offer = format!("ro{n}");
+                let kp = self.t();
+                self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
+                let kind = self.t();
+                self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
+                let buffered = self.t();
+                self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
+                self.line_fmt(format_args!("br i1 {buffered}, label %{done}, label %{offer}"));
+                let _ = writeln!(self.body, "{offer}:");
+                self.rt_used("tsi_cycle_candidate");
+                self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {h})"));
+            }
             self.line_fmt(format_args!("br label %{done}"));
             let _ = writeln!(self.body, "{slow}:");
             self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
@@ -7961,6 +8487,124 @@ impl<'a> Emitter<'a> {
     /// function that captures nothing, which is persistent: neither frees,
     /// and each was a call. Only the last release, a count shared across
     /// threads and a first offer to the collector call into the runtime.
+    /// Inline fast-path release for compiler-allocated objects whose `TsHeader`
+    /// sits 8 bytes before `p` (`TS_OBJ_PLAIN`, `TS_OBJ_DESC`, boxed numbers,
+    /// cells, polymorphic classes). Returns an `i1` SSA name that is `true` iff
+    /// this release dropped the final reference. Under `--rc-check`, delegates
+    /// to `@ts_obj_release` so kind/poison assertions still run.
+    fn emit_obj_release(&mut self, p: &str, known_nonnull: bool) -> String {
+        if self.rc_check {
+            self.rt_used("ts_obj_release");
+            let dead = self.t();
+            self.line_fmt(format_args!("{dead} = call i32 @ts_obj_release(ptr {p})"));
+            let last = self.t();
+            self.line_fmt(format_args!("{last} = icmp ne i32 {dead}, 0"));
+            return last;
+        }
+        let n = self.tmp;
+        let (chk, nn, loc, npos, sh, merge) = (
+            format!("orc{n}"),
+            format!("orn{n}"),
+            format!("orl{n}"),
+            format!("orp{n}"),
+            format!("ors{n}"),
+            format!("orm{n}"),
+        );
+        if !known_nonnull {
+            self.line_fmt(format_args!("br label %{chk}"));
+            let _ = writeln!(self.body, "{chk}:");
+            let null = self.t();
+            self.line_fmt(format_args!("{null} = icmp eq ptr {p}, null"));
+            self.line_fmt(format_args!("br i1 {null}, label %{merge}, label %{nn}"));
+            let _ = writeln!(self.body, "{nn}:");
+        }
+        let h = self.t();
+        self.line_fmt(format_args!("{h} = getelementptr inbounds i8, ptr {p}, i64 -{TS_HDR}"));
+        let rc = self.t();
+        self.line_fmt(format_args!("{rc} = load i32, ptr {h}"));
+        let pos = self.t();
+        self.line_fmt(format_args!("{pos} = icmp sgt i32 {rc}, 0"));
+        self.line_fmt(format_args!("br i1 {pos}, label %{loc}, label %{npos}"));
+        let _ = writeln!(self.body, "{loc}:");
+        let next = self.t();
+        self.line_fmt(format_args!("{next} = sub i32 {rc}, 1"));
+        self.line_fmt(format_args!("store i32 {next}, ptr {h}"));
+        let is1 = self.t();
+        self.line_fmt(format_args!("{is1} = icmp eq i32 {rc}, 1"));
+        self.line_fmt(format_args!("br label %{merge}"));
+        let _ = writeln!(self.body, "{npos}:");
+        let pers = self.t();
+        self.line_fmt(format_args!("{pers} = icmp eq i32 {rc}, 0"));
+        self.line_fmt(format_args!("br i1 {pers}, label %{merge}, label %{sh}"));
+        let _ = writeln!(self.body, "{sh}:");
+        let was = self.t();
+        self.line_fmt(format_args!("{was} = atomicrmw add ptr {h}, i32 1 acq_rel"));
+        let sdead = self.t();
+        self.line_fmt(format_args!("{sdead} = icmp eq i32 {was}, -1"));
+        self.line_fmt(format_args!("br label %{merge}"));
+        let _ = writeln!(self.body, "{merge}:");
+        let last = self.t();
+        if known_nonnull {
+            self.line_fmt(format_args!(
+                "{last} = phi i1 [ {is1}, %{loc} ], [ false, %{npos} ], [ {sdead}, %{sh} ]"
+            ));
+        } else {
+            self.line_fmt(format_args!(
+                "{last} = phi i1 [ false, %{chk} ], [ {is1}, %{loc} ], [ false, %{npos} ], [ {sdead}, %{sh} ]"
+            ));
+        }
+        last
+    }
+
+    /// Inline fast-path release for runtime-counted head objects (`TsArray` and
+    /// `TsMap`, both starting with `{ int32_t rc; int32_t kind; }`). Persistent
+    /// values (`rc == 0`) and single-threaded `rc > 1` values that do not need
+    /// cycle buffering skip the runtime call altogether.
+    fn emit_counted_head_release(&mut self, v: &str, drop: &'static str) {
+        self.rt_used(drop);
+        let n = self.tmp;
+        let (check, counted, many_blk, fast, slow, done) = (
+            format!("hc{n}"),
+            format!("hk{n}"),
+            format!("hm{n}"),
+            format!("hf{n}"),
+            format!("hs{n}"),
+            format!("hd{n}"),
+        );
+        let null = self.t();
+        self.line_fmt(format_args!("{null} = icmp eq ptr {v}, null"));
+        self.line_fmt(format_args!("br i1 {null}, label %{done}, label %{check}"));
+        let _ = writeln!(self.body, "{check}:");
+        let rc = self.t();
+        self.line_fmt(format_args!("{rc} = load i32, ptr {v}"));
+        let persistent = self.t();
+        self.line_fmt(format_args!("{persistent} = icmp eq i32 {rc}, 0"));
+        self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}"));
+        let _ = writeln!(self.body, "{counted}:");
+        let many = self.t();
+        self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
+        self.line_fmt(format_args!("br i1 {many}, label %{many_blk}, label %{slow}"));
+        let _ = writeln!(self.body, "{many_blk}:");
+        let kp = self.t();
+        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {v}, i64 4"));
+        let kind = self.t();
+        self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
+        let watched = self.t();
+        self.line_fmt(format_args!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
+        let needs_cycle = self.t();
+        self.line_fmt(format_args!("{needs_cycle} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
+        self.line_fmt(format_args!("br i1 {needs_cycle}, label %{slow}, label %{fast}"));
+        let _ = writeln!(self.body, "{fast}:");
+        let less = self.t();
+        self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
+        self.line_fmt(format_args!("store i32 {less}, ptr {v}"));
+        self.line_fmt(format_args!("br label %{done}"));
+        let _ = writeln!(self.body, "{slow}:");
+        self.line_fmt(format_args!("call void @{drop}(ptr {v})"));
+        self.line_fmt(format_args!("br label %{done}"));
+        let _ = writeln!(self.body, "{done}:");
+    }
+
     fn emit_closure_release(&mut self, v: &str) {
         self.rt_used("ts_closure_drop");
         let n = self.tmp;
@@ -8288,13 +8932,18 @@ impl<'a> Emitter<'a> {
                 .filter_map(|(l, layout, _)| self.a.layout_id(layout).map(|id| (l.clone(), id)))
                 .collect();
             let n = ids.iter().map(|(_, id)| *id).max().unwrap_or(0) + 1;
+            let strings = self.strings;
+            let used = &mut self.used_strings;
             let entries: Vec<String> = (0..n)
                 .map(|shape| match ids.iter().find(|(_, id)| *id == shape) {
                     // The builder interns every member's literal before asking
                     // for this, so a miss is a bug there rather than a program
                     // this cannot compile.
-                    Some((lit, _)) => match self.strings.iter().position(|s| s == lit) {
-                        Some(i) => format!("ptr @.str.{i}"),
+                    Some((lit, _)) => match strings.iter().position(|s| s == lit) {
+                        Some(i) => {
+                            used.insert(i);
+                            format!("ptr @.str.{i}")
+                        }
                         None => unreachable!("union literal {lit} was never interned"),
                     },
                     None => "ptr null".to_string(),
@@ -9201,13 +9850,14 @@ impl<'a> Emitter<'a> {
                     self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {envp}, i64 -4"));
                     self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
                 }
+                let env_rep = self.env_representative.get(*env_shape as usize).copied().unwrap_or(*env_shape);
                 for (i, e) in env.iter().enumerate() {
                     let (v, ll) = self.operand(b, e);
                     let want = self.field_ll(&FieldOwner::Env(*env_shape), i as u32);
                     let v = self.coerce(&v, &ll, &want);
                     let p = self.t();
                     self.line_fmt(format_args!(
-                        "{p} = getelementptr inbounds %Env.{env_shape}, ptr {envp}, i32 0, i32 {i}"
+                        "{p} = getelementptr inbounds %Env.{env_rep}, ptr {envp}, i32 0, i32 {i}"
                     ));
                     self.line_fmt(format_args!("store {want} {v}, ptr {p}"));
                 }
@@ -9403,8 +10053,19 @@ impl<'a> Emitter<'a> {
                 (obj, "ptr".into())
             }
             RValue::Object { shape, fields, present, spread, on_stack } => {
-                let size = self.a.shapes.get(*shape as usize).map(|s| s.size).unwrap_or(8);
+                let owner = FieldOwner::Shape(*shape);
+                let sh_opt = self.a.shapes.get(*shape as usize);
+                let size = sh_opt.map(|s| s.size).unwrap_or(8);
+                let kind = self.kind_word(&owner);
+                let fully_init = !self.rc_check
+                    && !fields.is_empty()
+                    && sh_opt.is_some_and(|s| fields.len() == s.fields.len())
+                    && self.presence_slot(&owner).is_none()
+                    && crate::infer::shape_order_slot(self.a, *shape).is_none()
+                    && crate::infer::shape_log(self.a, *shape).is_none()
+                    && crate::infer::shape_rest_slot(self.a, *shape).is_none();
                 let obj = self.t();
+                let mut kind_written = false;
                 if *on_stack {
                     // The frame's, on the same terms as a frame object of a
                     // class: eight header bytes zeroed once in the entry
@@ -9415,13 +10076,22 @@ impl<'a> Emitter<'a> {
                     self.frame_allocas.push(format!("store [8 x i8] zeroinitializer, ptr {raw}"));
                     self.line_fmt(format_args!("{obj} = getelementptr inbounds {ty}, ptr {raw}, i32 0, i32 1"));
                 } else if let Some(region) = self.into_region.take() {
-                    let made = self.region_alloc(&region, size, &FieldOwner::Shape(*shape));
+                    let made = self.region_alloc(&region, size, &owner);
                     self.line_fmt(format_args!("{obj} = getelementptr inbounds i8, ptr {made}, i64 0"));
+                } else if fully_init {
+                    // Every struct field is stored unconditionally below, so
+                    // skip zeroing and set the kind word in `ts_alloc_raw`.
+                    self.rt_used("ts_alloc_raw");
+                    let k = kind.unwrap_or(TS_OBJ_PLAIN);
+                    self.line_fmt(format_args!("{obj} = call ptr @ts_alloc_raw(i64 {size}, i32 {k})"));
+                    kind_written = true;
                 } else {
                     self.rt_used("ts_alloc");
                     self.line_fmt(format_args!("{obj} = call ptr @ts_alloc(i64 {size})"));
                 }
-                if let Some(k) = self.kind_word(&FieldOwner::Shape(*shape)) {
+                if !kind_written
+                    && let Some(k) = kind
+                {
                     let kp = self.t();
                     self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
                     self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
@@ -9623,6 +10293,14 @@ impl<'a> Emitter<'a> {
                     // takes the value over rather than a reference to it, the
                     // operand already having been moved in by `rc.rs`.
                     crate::ty::SumSlot::Desc => {
+                        if desc.as_ref().is_some_and(|t| self.is_inline_desc(t)) {
+                            // Inline-header `Desc`: the object's own `TS_OBJ_PLAIN`
+                            // header carries its `layout_id` (`@tsi_layout_to_desc`),
+                            // so zero heap or stack wrapper is needed.
+                            let z = self.t();
+                            self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
+                            z
+                        } else {
                         let id = desc.as_ref().map_or(-1, |t| self.desc_id(t));
                         let id = if matches!(desc, Some(Ty::Class(c)) if self.a.classes.get(c).is_some_and(|c| c.polymorphic)) {
                             let actual = self.t();
@@ -9658,6 +10336,7 @@ impl<'a> Emitter<'a> {
                         let z = self.t();
                         self.line_fmt(format_args!("{z} = ptrtoint ptr {p} to i64"));
                         z
+                        }
                     }
                 };
                 let tagged = self.t();
@@ -9704,13 +10383,23 @@ impl<'a> Emitter<'a> {
                     // been decided by the test that narrowed the box.
                     crate::ty::SumSlot::Desc => {
                         let bare = self.untag(&v);
-                        let slot = self.t();
-                        self.line_fmt(format_args!(
-                            "{slot} = getelementptr inbounds i8, ptr {bare}, i64 8"
-                        ));
-                        let t = self.t();
-                        self.line_fmt(format_args!("{t} = load ptr, ptr {slot}"));
-                        (t, "ptr".into())
+                        if self.is_inline_desc(ty) {
+                            (bare, "ptr".into())
+                        } else if !self.layout_to_desc.is_empty()
+                            && matches!(ty.inner(), Ty::Class(_) | Ty::Shape(_))
+                        {
+                            let t = self.t();
+                            self.line_fmt(format_args!("{t} = call ptr @ts.desc.unbox(ptr {bare})"));
+                            (t, "ptr".into())
+                        } else {
+                            let slot = self.t();
+                            self.line_fmt(format_args!(
+                                "{slot} = getelementptr inbounds i8, ptr {bare}, i64 8"
+                            ));
+                            let t = self.t();
+                            self.line_fmt(format_args!("{t} = load ptr, ptr {slot}"));
+                            (t, "ptr".into())
+                        }
                     }
                 }
             }
@@ -9726,7 +10415,7 @@ impl<'a> Emitter<'a> {
                 let (v, _) = self.operand(b, value);
                 let bare = self.untag(&v);
                 let t = self.t();
-                self.line_fmt(format_args!("{t} = load i64, ptr {bare}"));
+                self.line_fmt(format_args!("{t} = call i64 @ts.desc.id(ptr {bare})"));
                 (t, "i64".into())
             }
             RValue::DescWord(value) => {
@@ -9786,44 +10475,28 @@ impl<'a> Emitter<'a> {
     }
 
     /// A number as the untagged word a tagged union holds it in, which is
-    /// `tsi_num_put`'s encoding: an integer the word can carry is the word,
-    /// the top bit set and the value above where the tag goes, and anything
-    /// else, `-0` and a fraction among them, is a cell. A widening to
-    /// `unknown` allocated for every number, a loop counter included.
+    /// `tsi_num_put`'s encoding: any IEEE-754 f64 whose bottom 4 mantissa bits
+    /// are zero (all integers up to ±2^49, all Float32 values, dyadic fractions
+    /// like 0.5/0.25/0.125, `-0.0`, `±Infinity`, canonical `NaN`) travels inline
+    /// with bit 63 set (`TSI_NUM_MARK`) and bits 62..3 holding `bits >> 1`;
+    /// anything else allocates an 8-byte cell.
     fn num_word(&mut self, v: &str) -> String {
         if !self.num_inline() {
             return self.num_cell(v);
         }
-        self.intrinsics.insert("declare i64 @llvm.fptosi.sat.i64.f64(double)".into());
         let k = self.label_id();
-        let i = self.t();
-        self.line_fmt(format_args!("{i} = call i64 @llvm.fptosi.sat.i64.f64(double {v})"));
-        let back = self.t();
-        self.line_fmt(format_args!("{back} = sitofp i64 {i} to double"));
-        let exact = self.t();
-        self.line_fmt(format_args!("{exact} = fcmp oeq double {back}, {v}"));
-        let lo = self.t();
-        self.line_fmt(format_args!("{lo} = icmp sgt i64 {i}, -4503599627370496"));
-        let hi = self.t();
-        self.line_fmt(format_args!("{hi} = icmp slt i64 {i}, 4503599627370496"));
         let bits = self.t();
         self.line_fmt(format_args!("{bits} = bitcast double {v} to i64"));
-        let signed_zero = self.t();
-        self.line_fmt(format_args!("{signed_zero} = icmp ne i64 {bits}, -9223372036854775808"));
-        let a = self.t();
-        self.line_fmt(format_args!("{a} = and i1 {exact}, {lo}"));
-        let b = self.t();
-        self.line_fmt(format_args!("{b} = and i1 {a}, {hi}"));
+        let lo = self.t();
+        self.line_fmt(format_args!("{lo} = and i64 {bits}, 15"));
         let ok = self.t();
-        self.line_fmt(format_args!("{ok} = and i1 {b}, {signed_zero}"));
+        self.line_fmt(format_args!("{ok} = icmp eq i64 {lo}, 0"));
         self.line_fmt(format_args!("br i1 {ok}, label %nw{k}i, label %nw{k}c"));
         let _ = writeln!(self.body, "nw{k}i:");
         let sh = self.t();
-        self.line_fmt(format_args!("{sh} = shl i64 {i}, 3"));
-        let held = self.t();
-        self.line_fmt(format_args!("{held} = and i64 {sh}, 9223372036854775800"));
+        self.line_fmt(format_args!("{sh} = lshr i64 {bits}, 1"));
         let word = self.t();
-        self.line_fmt(format_args!("{word} = or i64 {held}, -9223372036854775808"));
+        self.line_fmt(format_args!("{word} = or i64 {sh}, -9223372036854775808"));
         self.line_fmt(format_args!("br label %nw{k}j"));
         let _ = writeln!(self.body, "nw{k}c:");
         let cell = self.num_cell(v);
@@ -9862,10 +10535,10 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(self.body, "nr{k}i:");
         let up = self.t();
         self.line_fmt(format_args!("{up} = shl i64 {z}, 1"));
-        let down = self.t();
-        self.line_fmt(format_args!("{down} = ashr i64 {up}, 4"));
+        let raw = self.t();
+        self.line_fmt(format_args!("{raw} = and i64 {up}, -16"));
         let held = self.t();
-        self.line_fmt(format_args!("{held} = sitofp i64 {down} to double"));
+        self.line_fmt(format_args!("{held} = bitcast i64 {raw} to double"));
         self.line_fmt(format_args!("br label %nr{k}j"));
         let _ = writeln!(self.body, "nr{k}c:");
         let m = self.t();
@@ -10072,7 +10745,7 @@ impl<'a> Emitter<'a> {
             Const::Int(i) => i.to_string(),
             Const::F64(bits) => format!("0x{:016X}", bits),
             Const::Bool(v) => v.to_string(),
-            Const::Str(i) => format!("@.str.{i}"),
+            Const::Str(i) => self.str_sym(*i as usize),
             Const::Null => NULL_VALUE.into(),
             Const::Undef => "null".into(),
             Const::FnRef(n) => {

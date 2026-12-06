@@ -795,6 +795,15 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 int64_t tsi_desc_resolve(void *, int64_t);
 
 void *tsi_unknown_desc(void *v, int64_t id) {
+  if (v) {
+    const TsHeader *h = ts_header(v);
+    if ((h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+      uint32_t lid = ((uint32_t)h->kind >> 8) & TS_ID_MASK;
+      if (lid < (uint32_t)tsi_layout_to_desc_count && tsi_layout_to_desc[lid] >= 0) {
+        return tsi_unknown(v, TSI_UNK_DESC);
+      }
+    }
+  }
   id = tsi_desc_resolve(v, id);
   void *box = ts_alloc_raw(16, TS_OBJ_DESC);
   memcpy(box, &id, sizeof id);
@@ -847,9 +856,8 @@ int64_t tsi_bigint_desc = -1;
 void ts_set_bigint_desc(int64_t id) { tsi_bigint_desc = id; }
 
 // The value a described box holds, and which type said so.
-static void desc_parts(const void *bare, int64_t *id, void **held) {
-  memcpy(id, bare, sizeof *id);
-  memcpy(held, (const char *)bare + 8, sizeof *held);
+static void desc_parts(void *bare, int64_t *id, void **held) {
+  tsi_desc_unpack(bare, id, held);
 }
 
 // Two tagged values compared as `===` compares them.

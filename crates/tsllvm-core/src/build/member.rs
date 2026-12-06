@@ -11,6 +11,9 @@ use super::witness::MethodThis;
 pub(in crate::build) enum DescribedMiss {
     Undefined,
     Runtime,
+    /// Like `Runtime`, but binds class methods to their receiver (`MethodThis::Object`)
+    /// for call-site lookups (`recv.prop(...)`) where `this` is supplied.
+    RuntimeBound,
 }
 
 /// The type a getter defined on a function is held at: no parameters, and
@@ -161,7 +164,7 @@ impl<'a> Builder<'a> {
                 let (is_desc, not_desc) = (self.fresh(), self.fresh());
                 self.terminate(Term::If { cond: both, then: is_desc, else_: not_desc });
                 self.start(not_desc);
-                let rv = if mode == 2 {
+                let rv = if mode >= 2 {
                     let key = Operand::Const(Const::Str(self.intern(prop)));
                     self.rt_call("ts_unknown_member", vec![subject.clone(), key], Ty::Unknown, Repr::F64)
                 } else {
@@ -186,14 +189,33 @@ impl<'a> Builder<'a> {
                 join,
                 |b, t| b.described_holds(t, prop),
                 |b, object, holder| {
-                    let (rv, t, r) = b.member_on_as(
-                        (object, holder.clone(), Repr::F64),
-                        prop,
-                        Ty::Unknown,
-                        Repr::F64,
-                        None,
-                        Span::default(),
-                    )?;
+                    let (rv, t, r) = if mode == 3
+                        && let Ty::Class(cls) = holder
+                        && let Some(info) = b.a.classes.get(cls)
+                        && !info.getters.contains_key(prop)
+                        && info.field(prop).is_none()
+                        && b.a.proto_slot(cls, prop).is_none()
+                        && (info.own_slot(prop).is_some() || info.methods.contains_key(prop))
+                    {
+                        b.class_method_value(
+                            cls,
+                            prop,
+                            object,
+                            &Ty::Unknown,
+                            Repr::F64,
+                            Span::default(),
+                            MethodThis::Object,
+                        )?
+                    } else {
+                        b.member_on_as(
+                            (object, holder.clone(), Repr::F64),
+                            prop,
+                            Ty::Unknown,
+                            Repr::F64,
+                            None,
+                            Span::default(),
+                        )?
+                    };
                     let (rv, _, _) = b.convert(rv, t, r, &Ty::Unknown, Repr::F64);
                     b.emit(StmtKind::Assign(Place::Local(out), rv));
                     Ok(())
@@ -235,6 +257,7 @@ impl<'a> Builder<'a> {
             DescribedMiss::Undefined if !matches!(of.inner(), Ty::Unknown | Ty::Any) => 0,
             DescribedMiss::Undefined => 1,
             DescribedMiss::Runtime => 2,
+            DescribedMiss::RuntimeBound => 3,
         };
         let ids = self.a.described_ids();
         let any_holder = ids.iter().any(|t| self.described_holds(t, prop));
@@ -245,7 +268,7 @@ impl<'a> Builder<'a> {
         });
         if !any_holder {
             if any_rest {
-                let getter = self.desc_rest_getter(mode)?;
+                let getter = self.desc_rest_getter(mode.min(2))?;
                 let key = Operand::Const(Const::Str(self.intern(prop)));
                 let rv = self.user_call(getter, vec![subject.clone(), key], Ty::Unknown, Repr::F64);
                 return Ok((rv, Ty::Unknown, Repr::F64));
@@ -261,7 +284,7 @@ impl<'a> Builder<'a> {
                     )
                     .0
                 }
-                DescribedMiss::Runtime => {
+                DescribedMiss::Runtime | DescribedMiss::RuntimeBound => {
                     let key = Operand::Const(Const::Str(self.intern(prop)));
                     self.rt_call("ts_unknown_member", vec![subject.clone(), key], Ty::Unknown, Repr::F64)
                 }
@@ -871,6 +894,16 @@ impl<'a> Builder<'a> {
         let _ty = self.node_ty(node);
         let _repr = self.node_repr(node);
         let prop = m.property.name.as_str();
+        // `arguments.length` on a lazily-materialized `arguments`: read the
+        // argument count directly without allocating or populating the array.
+        if prop == "length"
+            && let Expression::Identifier(id) = m.object.without_parentheses()
+            && id.name == "arguments"
+            && self.lazy_arguments.is_some()
+        {
+            let rv = self.lazy_arguments_length()?;
+            return Ok(self.convert(rv, Ty::Num, Repr::Int, &_ty, _repr));
+        }
         // `x.constructor.name`: answer the runtime class name directly instead
         // of materialising a callable constructor closure for every subclass.
         if prop == "name"

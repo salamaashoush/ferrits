@@ -75,6 +75,10 @@ pub struct Cyclic {
     tagged: HashMap<Ty, Vec<(Ty, crate::ty::SumSlot, u8)>>,
     tuple_of: HashMap<Vec<Ty>, u32>,
     union_members: HashMap<u32, Vec<FieldOwner>>,
+    /// Interface views whose live receivers can reach a traced value.
+    traced_ifaces: HashSet<u32>,
+    /// Whether any live described type can reach a traced value.
+    has_traced_described: bool,
 }
 
 impl Cyclic {
@@ -140,7 +144,7 @@ impl Cyclic {
                 let mut encoding = CHILD_TAGGED;
                 for (member, slot, tag) in slots {
                     let child = match slot {
-                        crate::ty::SumSlot::Desc => Some(CHILD_OBJECT),
+                        crate::ty::SumSlot::Desc => self.has_traced_described.then_some(CHILD_OBJECT),
                         crate::ty::SumSlot::Ptr => traced_child(member),
                         _ => None,
                     };
@@ -164,7 +168,7 @@ impl Cyclic {
                 .id
                 .contains_key(&FieldOwner::Class(c.clone()))
                 .then_some(CHILD_OBJECT),
-            Ty::Iface(_) => Some(CHILD_OBJECT),
+            Ty::Iface(v) => self.traced_ifaces.contains(v).then_some(CHILD_OBJECT),
             Ty::Shape(i) => self
                 .id
                 .contains_key(&FieldOwner::Shape(*i))
@@ -223,6 +227,33 @@ impl Cyclic {
             _ => false,
         }
     }
+
+    /// Compute `has_traced_described` and `traced_ifaces` from the live
+    /// described types and live witness receivers by fixed point so `Described`
+    /// and `Iface` slots only trace when a live value behind them can reach a
+    /// traced layout or container cycle.
+    fn finalize_traced(&mut self, described: &[Ty], receivers: &HashMap<u32, Vec<Ty>>) {
+        loop {
+            let mut changed = false;
+            if !self.has_traced_described
+                && described.iter().any(|ty| self.traced_child(ty).is_some())
+            {
+                self.has_traced_described = true;
+                changed = true;
+            }
+            for (&view, rs) in receivers {
+                if !self.traced_ifaces.contains(&view)
+                    && rs.iter().any(|r| self.traced_child(r).is_some())
+                {
+                    self.traced_ifaces.insert(view);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
 }
 
 /// Mirrors `TS_CHILD_OBJECT` and `TS_CHILD_HEAD` in `runtime/rt.h`: whether a
@@ -249,9 +280,44 @@ const NONE: u32 = u32::MAX;
 /// `unknown`.
 const LOOSE: u32 = 0;
 
-/// A type whose values say nothing about which function they are.
-fn loose(ty: &Ty) -> bool {
-    matches!(ty.inner(), Ty::Unknown | Ty::Sum(_) | Ty::Iface(_) | Ty::Described)
+/// Precompute which `Sum` indices and `Iface` view ids can hold a function
+/// value (directly or through `Unknown`/`Described`/nested loose types), so
+/// sums like `string | number` or non-function interfaces do not pollute
+/// `LOOSE` function positions.
+fn compute_loose(a: &Analysis, receivers: &HashMap<u32, Vec<Ty>>) -> (Vec<bool>, HashSet<u32>) {
+    let mut sum_loose = vec![false; a.sums.len()];
+    let mut iface_loose: HashSet<u32> = HashSet::default();
+    let ty_loose = |ty: &Ty, sum_loose: &[bool], iface_loose: &HashSet<u32>| -> bool {
+        match ty.inner() {
+            Ty::Unknown | Ty::Described | Ty::Fn(_) => true,
+            Ty::Sum(s) => sum_loose.get(*s as usize).copied().unwrap_or(true),
+            Ty::Iface(v) => iface_loose.contains(v),
+            _ => false,
+        }
+    };
+    loop {
+        let mut changed = false;
+        for (i, sum) in a.sums.iter().enumerate() {
+            if !sum_loose[i]
+                && sum.members.iter().any(|m| ty_loose(m, &sum_loose, &iface_loose))
+            {
+                sum_loose[i] = true;
+                changed = true;
+            }
+        }
+        for (&view, rs) in receivers {
+            if !iface_loose.contains(&view)
+                && rs.iter().any(|r| ty_loose(r, &sum_loose, &iface_loose))
+            {
+                iface_loose.insert(view);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (sum_loose, iface_loose)
 }
 
 fn fn_typed(ty: &Ty) -> bool {
@@ -384,6 +450,8 @@ struct Funcs<'a> {
     declaring: HashMap<(String, u32), String>,
     shape_group: Vec<u32>,
     env_rep: Vec<u32>,
+    sum_loose: Vec<bool>,
+    iface_loose: HashSet<u32>,
 }
 
 impl<'a> Funcs<'a> {
@@ -392,7 +460,10 @@ impl<'a> Funcs<'a> {
         bodies: &'a [Body],
         envs: &[Vec<EnvSlot>],
         witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+        receivers: &HashMap<u32, Vec<Ty>>,
+        live_class_ancestors: &HashSet<String>,
     ) -> Funcs<'a> {
+        let (sum_loose, iface_loose) = compute_loose(a, receivers);
         let by_name = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i as u32)).collect();
         let mut local_base = Vec::with_capacity(bodies.len());
         let mut total = 0u32;
@@ -427,6 +498,8 @@ impl<'a> Funcs<'a> {
             declaring: HashMap::default(),
             shape_group: Vec::new(),
             env_rep: env_representatives(envs),
+            sum_loose,
+            iface_loose,
         };
         let loose = f.fresh();
         debug_assert_eq!(loose, LOOSE);
@@ -437,16 +510,32 @@ impl<'a> Funcs<'a> {
                 f.local_elem[f.local_base[bi] as usize + li] = e;
             }
         }
-        f.tables(witnesses);
+        f.tables(witnesses, live_class_ancestors);
         f
+    }
+
+    fn is_loose(&self, ty: &Ty) -> bool {
+        match ty.inner() {
+            Ty::Unknown | Ty::Described => true,
+            Ty::Sum(s) => self.sum_loose.get(*s as usize).copied().unwrap_or(true),
+            Ty::Iface(v) => self.iface_loose.contains(v),
+            _ => false,
+        }
     }
 
     /// The class hierarchy's dispatch and declaring classes, and the
     /// witnesses' entries.
-    fn tables(&mut self, witnesses: &std::collections::BTreeMap<String, WitnessTable>) {
+    fn tables(
+        &mut self,
+        witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+        live_class_ancestors: &HashSet<String>,
+    ) {
         let a = self.a;
         let mut descendants: HashMap<&str, Vec<&str>> = HashMap::default();
         for k in &a.class_order {
+            if !live_class_ancestors.contains(k) {
+                continue;
+            }
             let mut c = Some(k.as_str());
             for _ in 0..=a.classes.len() {
                 let Some(name) = c else { break };
@@ -455,6 +544,9 @@ impl<'a> Funcs<'a> {
             }
         }
         for (class, info) in &a.classes {
+            if !live_class_ancestors.contains(class) {
+                continue;
+            }
             let subs = descendants.get(class.as_str()).map(Vec::as_slice).unwrap_or(&[]);
             for (slot, vslot) in info.vslots.iter().enumerate() {
                 let mut impls = Vec::new();
@@ -549,7 +641,7 @@ impl<'a> Funcs<'a> {
     }
 
     fn elem_of(&mut self, ty: &Ty) -> u32 {
-        if loose(ty) {
+        if self.is_loose(ty) {
             LOOSE
         } else if fn_typed(ty) {
             self.fresh()
@@ -634,7 +726,7 @@ impl<'a> Funcs<'a> {
             return *e;
         }
         let e = match ty {
-            Some(t) if loose(t) => LOOSE,
+            Some(t) if self.is_loose(t) => LOOSE,
             _ => self.fresh(),
         };
         self.keys.insert(k, e);
@@ -658,7 +750,7 @@ impl<'a> Funcs<'a> {
     /// declared it shares.
     fn field(&mut self, owner: &FieldOwner, index: u32) -> u32 {
         let ty = self.field_ty(owner, index);
-        if ty.as_ref().is_some_and(|t| !loose(t) && !fn_typed(t)) {
+        if ty.as_ref().is_some_and(|t| !self.is_loose(t) && !fn_typed(t)) {
             return NONE;
         }
         let k = match owner {
@@ -678,12 +770,12 @@ impl<'a> Funcs<'a> {
     fn contents(&mut self, ty: &Ty) -> u32 {
         match ty.inner() {
             Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Iter(e) => {
-                if !loose(e) && !fn_typed(e) {
+                if !self.is_loose(e) && !fn_typed(e) {
                     return NONE;
                 }
             }
             Ty::Map(_, v) => {
-                if !loose(v) && !fn_typed(v) {
+                if !self.is_loose(v) && !fn_typed(v) {
                     return NONE;
                 }
             }
@@ -701,7 +793,7 @@ impl<'a> Funcs<'a> {
     }
 
     fn cell(&mut self, ty: &Ty) -> u32 {
-        if !loose(ty) && !fn_typed(ty) {
+        if !self.is_loose(ty) && !fn_typed(ty) {
             return NONE;
         }
         self.key(Key::Cell(ty.clone()), Some(ty))
@@ -713,7 +805,7 @@ impl<'a> Funcs<'a> {
             return LOOSE;
         }
         let ty = body.ret.0.clone();
-        if !loose(&ty) && !fn_typed(&ty) {
+        if !self.is_loose(&ty) && !fn_typed(&ty) {
             return NONE;
         }
         self.key(Key::Ret(b), Some(&ty))
@@ -1386,6 +1478,7 @@ struct Graph<'a, 'b> {
     loose_fns: &'a [u32],
     lambda_ids: &'a HashMap<u32, usize>,
     index: &'a HashMap<Node, usize>,
+    live_class_ancestors: &'a HashSet<String>,
     direct_children: &'a HashMap<String, Vec<String>>,
     hub_ids: HashMap<Hub, usize>,
     out: Vec<Vec<usize>>,
@@ -1404,10 +1497,12 @@ impl Graph<'_, '_> {
         let mut edges = Vec::new();
         match hub {
             Hub::Unknown => {
-                if let Some(members) = self.a.tagged_members(&Ty::Unknown) {
-                    for member in members {
-                        self.emit_type(&member, LOOSE, &mut edges, 0);
-                    }
+                // `unknown`'s non-primitive members are `Array<unknown>`,
+                // `Dict<unknown>` (both self-loops on `Hub::Unknown`), and
+                // `Described` (the live `described` slice passed from `emit`).
+                if !self.described.is_empty() {
+                    let h = self.hub(Hub::Described);
+                    edges.push(h);
                 }
             }
             Hub::Described => {
@@ -1474,10 +1569,18 @@ impl Graph<'_, '_> {
                 }
             }
             Hub::Union(u) => {
-                if let Some(info) = self.a.unions.get(u as usize) {
+                let a = self.a;
+                if let Some(info) = a.unions.get(u as usize) {
                     for (_, owner) in &info.members {
-                        if let Some(&oid) = self.index.get(&Node::Layout(owner.clone())) {
-                            edges.push(oid);
+                        match owner {
+                            FieldOwner::Class(c) => {
+                                self.emit_type(&Ty::Class(c.clone()), LOOSE, &mut edges, 0);
+                            }
+                            _ => {
+                                if let Some(&oid) = self.index.get(&Node::Layout(owner.clone())) {
+                                    edges.push(oid);
+                                }
+                            }
                         }
                     }
                 }
@@ -1518,21 +1621,28 @@ impl Graph<'_, '_> {
         }
         match t.inner() {
             Ty::Unknown => {
-                let h = self.hub(Hub::Unknown);
-                out.push(h);
+                if !self.described.is_empty() {
+                    let h = self.hub(Hub::Unknown);
+                    out.push(h);
+                }
             }
             Ty::Sum(s) => {
                 let h = self.hub(Hub::Sum(*s));
                 out.push(h);
             }
             Ty::Described => {
-                let h = self.hub(Hub::Described);
-                out.push(h);
+                if !self.described.is_empty() {
+                    let h = self.hub(Hub::Described);
+                    out.push(h);
+                }
             }
             // The target reaches its registrations, as any target does, and
             // the block of whichever class under this one was constructed.
             // An event reaches nothing the walk can follow.
             Ty::Class(c) => {
+                if !self.live_class_ancestors.contains(c) {
+                    return;
+                }
                 let native = crate::infer::Infer::native_of(self.a, c);
                 if let Some(ref n) = native
                     && *n != Ty::EventTarget
@@ -1640,6 +1750,7 @@ struct LiveLayouts<'a> {
     a: &'a Analysis,
     described: &'a [Ty],
     receivers: &'a HashMap<u32, Vec<Ty>>,
+    written_shape_rest: &'a HashSet<u32>,
     seen_tys: HashSet<Ty>,
     shapes: HashSet<u32>,
     tuples: HashSet<u32>,
@@ -1648,11 +1759,17 @@ struct LiveLayouts<'a> {
 }
 
 impl<'a> LiveLayouts<'a> {
-    fn new(a: &'a Analysis, described: &'a [Ty], receivers: &'a HashMap<u32, Vec<Ty>>) -> Self {
+    fn new(
+        a: &'a Analysis,
+        described: &'a [Ty],
+        receivers: &'a HashMap<u32, Vec<Ty>>,
+        written_shape_rest: &'a HashSet<u32>,
+    ) -> Self {
         Self {
             a,
             described,
             receivers,
+            written_shape_rest,
             seen_tys: HashSet::default(),
             shapes: HashSet::default(),
             tuples: HashSet::default(),
@@ -1777,7 +1894,12 @@ impl<'a> LiveLayouts<'a> {
                     }
                 }
             }
-            Ty::Unknown | Ty::Sum(_) => {
+            Ty::Unknown => {
+                for m in described {
+                    self.visit_ty(m);
+                }
+            }
+            Ty::Sum(_) => {
                 if let Some(members) = a.tagged_members(inner) {
                     for m in members {
                         self.visit_ty(&m);
@@ -1815,7 +1937,7 @@ impl<'a> LiveLayouts<'a> {
                     for f in &sh.fields {
                         self.visit_ty(&f.ty);
                     }
-                    if crate::infer::shape_rest_slot(a, i).is_some() {
+                    if self.written_shape_rest.contains(&i) {
                         self.visit_ty(&crate::infer::rest_ty());
                     }
                 }
@@ -1835,6 +1957,362 @@ impl<'a> LiveLayouts<'a> {
     }
 }
 
+/// Live classes, live closure environments, and actually written class/rest
+/// slots gathered in one linear pass over the live MIR `bodies`.
+struct MirFacts {
+    live_classes: HashSet<String>,
+    live_class_ancestors: HashSet<String>,
+    direct_children: HashMap<String, Vec<String>>,
+    written_class_fields: HashMap<String, HashSet<u32>>,
+    written_class_rest: HashSet<String>,
+    written_shape_rest: HashSet<u32>,
+    live_envs: HashSet<u32>,
+    live_cell_tys: Vec<Ty>,
+}
+
+fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
+    let mut live_classes: HashSet<String> = HashSet::default();
+    let mut written_class_fields: HashMap<String, HashSet<u32>> = HashMap::default();
+    let mut written_class_rest: HashSet<String> = HashSet::default();
+    let mut raw_shape_rest: Vec<u32> = Vec::new();
+    let mut live_envs: HashSet<u32> = HashSet::default();
+    let mut live_cell_tys: Vec<Ty> = Vec::new();
+
+    // Runtime-constructed error classes whose constructors are synthesized in
+    // LLVM IR rather than MIR bodies (matching `prune_unreachable` roots).
+    let mut error_roots: Vec<&str> = Vec::new();
+    for name in ["Error", "CancellationError"] {
+        if a.classes.contains_key(name) {
+            live_classes.insert(name.to_string());
+            error_roots.push(name);
+        }
+    }
+    for name in &a.synth_errors {
+        if a.classes.contains_key(name) {
+            live_classes.insert(name.clone());
+            error_roots.push(name.as_str());
+        }
+    }
+    for name in error_roots {
+        if let Some(info) = a.classes.get(name) {
+            let entry = written_class_fields.entry(name.to_string()).or_default();
+            for idx in 0..info.fields.len() as u32 {
+                entry.insert(idx);
+            }
+        }
+    }
+
+    fn rep_of(reps: &[u32], i: u32) -> u32 {
+        reps.get(i as usize).copied().unwrap_or(i)
+    }
+
+    fn is_null_or_undef(rv: &RValue) -> bool {
+        matches!(rv, RValue::Use(Operand::Const(Const::Undef | Const::Null)))
+    }
+
+    fn note_place_ref(
+        body: &Body,
+        p: &Place,
+        reps: &[u32],
+        live_envs: &mut HashSet<u32>,
+        live_cell_tys: &mut Vec<Ty>,
+    ) {
+        match p {
+            Place::Field { owner: FieldOwner::Env(i), .. } => {
+                live_envs.insert(rep_of(reps, *i));
+            }
+            Place::Cell(l) => {
+                if let Some(d) = body.locals.get(*l as usize)
+                    && (d.cell || d.borrows.is_none())
+                {
+                    live_cell_tys.push(d.ty.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_owner_write(
+        a: &Analysis,
+        owner: &FieldOwner,
+        index: u32,
+        written_class_fields: &mut HashMap<String, HashSet<u32>>,
+        written_class_rest: &mut HashSet<String>,
+        raw_shape_rest: &mut Vec<u32>,
+    ) {
+        match owner {
+            FieldOwner::Class(c) => {
+                if crate::infer::class_rest_slot(a, c) == Some(index) {
+                    written_class_rest.insert(c.clone());
+                } else {
+                    written_class_fields.entry(c.clone()).or_default().insert(index);
+                }
+            }
+            FieldOwner::Shape(s) if crate::infer::shape_rest_slot(a, *s) == Some(index) => {
+                raw_shape_rest.push(*s);
+            }
+            _ => {}
+        }
+    }
+
+    fn record_write(
+        a: &Analysis,
+        p: &Place,
+        non_null: bool,
+        written_class_fields: &mut HashMap<String, HashSet<u32>>,
+        written_class_rest: &mut HashSet<String>,
+        raw_shape_rest: &mut Vec<u32>,
+    ) {
+        if !non_null {
+            return;
+        }
+        let Place::Field { owner, index, .. } = p else { return };
+        match owner {
+            FieldOwner::Union(u) => {
+                if let Some(info) = a.unions.get(*u as usize) {
+                    for (_, member) in &info.members {
+                        record_owner_write(
+                            a,
+                            member,
+                            *index,
+                            written_class_fields,
+                            written_class_rest,
+                            raw_shape_rest,
+                        );
+                    }
+                }
+            }
+            other => record_owner_write(
+                a,
+                other,
+                *index,
+                written_class_fields,
+                written_class_rest,
+                raw_shape_rest,
+            ),
+        }
+    }
+
+    for body in bodies {
+        if let Some(es) = body.env_shape {
+            live_envs.insert(rep_of(reps, es));
+        }
+        for block in &body.blocks {
+            for st in &block.stmts {
+                match &st.kind {
+                    StmtKind::Assign(p, rv) => {
+                        note_place_ref(body, p, reps, &mut live_envs, &mut live_cell_tys);
+                        record_write(
+                            a,
+                            p,
+                            !is_null_or_undef(rv),
+                            &mut written_class_fields,
+                            &mut written_class_rest,
+                            &mut raw_shape_rest,
+                        );
+                        if matches!(rv, RValue::NewCell(_))
+                            && let Place::Local(l) = p
+                            && let Some(d) = body.locals.get(*l as usize)
+                        {
+                            live_cell_tys.push(d.ty.clone());
+                        }
+                        match rv {
+                            RValue::New { class, .. } | RValue::NativeNew { class } => {
+                                live_classes.insert(class.clone());
+                            }
+                            RValue::Closure { env_shape, .. } | RValue::Member { env_shape, .. } => {
+                                live_envs.insert(rep_of(reps, *env_shape));
+                            }
+                            RValue::Load(lp) => {
+                                note_place_ref(body, lp, reps, &mut live_envs, &mut live_cell_tys);
+                            }
+                            _ => {}
+                        }
+                        rvalue_reads(rv, &mut |op| {
+                            if let Operand::Copy(rp) | Operand::Move(rp) = op {
+                                note_place_ref(body, rp, reps, &mut live_envs, &mut live_cell_tys);
+                            }
+                        });
+                    }
+                    StmtKind::Eval(rv) => {
+                        match rv {
+                            RValue::New { class, .. } | RValue::NativeNew { class } => {
+                                live_classes.insert(class.clone());
+                            }
+                            RValue::Closure { env_shape, .. } | RValue::Member { env_shape, .. } => {
+                                live_envs.insert(rep_of(reps, *env_shape));
+                            }
+                            RValue::Load(lp) => {
+                                note_place_ref(body, lp, reps, &mut live_envs, &mut live_cell_tys);
+                            }
+                            _ => {}
+                        }
+                        rvalue_reads(rv, &mut |op| {
+                            if let Operand::Copy(rp) | Operand::Move(rp) = op {
+                                note_place_ref(body, rp, reps, &mut live_envs, &mut live_cell_tys);
+                            }
+                        });
+                    }
+                    StmtKind::Dup(op) | StmtKind::Drop(op) => {
+                        if let Operand::Copy(rp) | Operand::Move(rp) = op {
+                            note_place_ref(body, rp, reps, &mut live_envs, &mut live_cell_tys);
+                        }
+                    }
+                    StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                }
+            }
+            match &block.term {
+                Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } => {
+                    note_place_ref(body, p, reps, &mut live_envs, &mut live_cell_tys);
+                    record_write(
+                        a,
+                        p,
+                        true,
+                        &mut written_class_fields,
+                        &mut written_class_rest,
+                        &mut raw_shape_rest,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Classes that are either directly constructed or an ancestor of one.
+    let mut live_class_ancestors: HashSet<String> = HashSet::default();
+    for c in &live_classes {
+        let mut cur = Some(c.as_str());
+        for _ in 0..=a.classes.len() {
+            let Some(name) = cur else { break };
+            if !live_class_ancestors.insert(name.to_string()) {
+                break;
+            }
+            cur = a.classes.get(name).and_then(|ci| ci.base.as_deref());
+        }
+    }
+
+    let mut direct_children: HashMap<String, Vec<String>> = HashMap::default();
+    for k in &a.class_order {
+        if !live_class_ancestors.contains(k) {
+            continue;
+        }
+        if let Some(base) = a.classes.get(k).and_then(|ci| ci.base.as_deref()) {
+            direct_children.entry(base.to_string()).or_default().push(k.clone());
+        }
+    }
+
+    // A deferred downcast target can hold a base or sibling at runtime, so a
+    // write through it can land on any live member of its hierarchy.
+    let family_root = |start: &str| -> String {
+        let mut root = start.to_string();
+        for _ in 0..=a.classes.len() {
+            let Some(b) = a.classes.get(&root).and_then(|ci| ci.base.clone()) else { break };
+            root = b;
+        }
+        root
+    };
+    let deferred: Vec<String> = a.deferred_targets.iter().cloned().collect();
+    for c in &deferred {
+        let fields = written_class_fields.get(c).cloned();
+        let rest = written_class_rest.contains(c);
+        if fields.is_none() && !rest {
+            continue;
+        }
+        let root = family_root(c);
+        let mut seen: HashSet<String> = HashSet::default();
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(ref fs) = fields
+                && let Some(info) = a.classes.get(&cur)
+            {
+                let n = info.fields.len() as u32;
+                let entry = written_class_fields.entry(cur.clone()).or_default();
+                for &idx in fs {
+                    if idx < n {
+                        entry.insert(idx);
+                    }
+                }
+            }
+            if rest && crate::infer::class_rest_slot(a, &cur).is_some() {
+                written_class_rest.insert(cur.clone());
+            }
+            if let Some(kids) = direct_children.get(&cur) {
+                for k in kids {
+                    stack.push(k.clone());
+                }
+            }
+        }
+    }
+
+    // Propagate base-class field and rest-slot writes down to every live
+    // subclass, since a `Base`-typed receiver can hold any derived instance.
+    let mut propagated: HashSet<String> = HashSet::default();
+    for c in &a.class_order {
+        if !live_class_ancestors.contains(c) {
+            continue;
+        }
+        let is_root = a
+            .classes
+            .get(c)
+            .and_then(|ci| ci.base.as_deref())
+            .is_none_or(|b| !live_class_ancestors.contains(b));
+        if !is_root || !propagated.insert(c.clone()) {
+            continue;
+        }
+        let mut stack = vec![c.clone()];
+        while let Some(cur) = stack.pop() {
+            let parent_fields = written_class_fields.get(&cur).cloned();
+            let parent_rest = written_class_rest.contains(&cur);
+            if let Some(kids) = direct_children.get(&cur) {
+                for child in kids {
+                    if !propagated.insert(child.clone()) {
+                        continue;
+                    }
+                    if let Some(ref pf) = parent_fields {
+                        written_class_fields
+                            .entry(child.clone())
+                            .or_default()
+                            .extend(pf.iter().copied());
+                    }
+                    if parent_rest && crate::infer::class_rest_slot(a, child).is_some() {
+                        written_class_rest.insert(child.clone());
+                    }
+                    stack.push(child.clone());
+                }
+            }
+        }
+    }
+
+    // Propagate shape rest-slot writes across layout twins (identical memory
+    // layout) and widened shapes.
+    let mut written_shape_rest: HashSet<u32> = HashSet::default();
+    while let Some(s) = raw_shape_rest.pop() {
+        if crate::infer::shape_rest_slot(a, s).is_none() || !written_shape_rest.insert(s) {
+            continue;
+        }
+        if let Some(twins) = a.layout_twins.get(s as usize) {
+            raw_shape_rest.extend(twins.iter().copied());
+        }
+        if let Some(widers) = a.widened.get(&s) {
+            raw_shape_rest.extend(widers.iter().copied());
+        }
+    }
+
+    MirFacts {
+        live_classes,
+        live_class_ancestors,
+        direct_children,
+        written_class_fields,
+        written_class_rest,
+        written_shape_rest,
+        live_envs,
+        live_cell_tys,
+    }
+}
+
 /// The functions followed, then the graph over what they found, then the
 /// components.
 pub fn analyse(
@@ -1845,7 +2323,21 @@ pub fn analyse(
     witnesses: &std::collections::BTreeMap<String, WitnessTable>,
     function_properties: bool,
 ) -> Cyclic {
-    let mut funcs = Funcs::new(a, bodies, envs, witnesses);
+    let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
+    for table in witnesses.values() {
+        if let Some(view) = table.view {
+            receivers.entry(view).or_default().push(table.receiver.clone());
+        }
+    }
+    for types in receivers.values_mut() {
+        types.sort();
+        types.dedup();
+    }
+
+    let reps = crate::mir::env_representatives(envs);
+    let mut facts = collect_mir_facts(a, bodies, &reps);
+
+    let mut funcs = Funcs::new(a, bodies, envs, witnesses, &receivers, &facts.live_class_ancestors);
     funcs.read();
     funcs.settle();
     let mut loose_fns = funcs.loose_fns();
@@ -1866,16 +2358,6 @@ pub fn analyse(
         loose_fns.dedup();
     }
 
-    let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
-    for table in witnesses.values() {
-        if let Some(view) = table.view {
-            receivers.entry(view).or_default().push(table.receiver.clone());
-        }
-    }
-    for types in receivers.values_mut() {
-        types.sort();
-        types.dedup();
-    }
     // A closure is a node where its lambda is a body this program has; a
     // function's address alone is nothing the collector walks.
     let lambdas: HashSet<u32> = (0..funcs.names.len() as u32)
@@ -1885,13 +2367,20 @@ pub fn analyse(
         })
         .collect();
     let env_of = funcs.env_of.clone();
+    for &r in env_of.values() {
+        facts.live_envs.insert(r);
+    }
     let names = funcs.names.clone();
-    let mut live = LiveLayouts::new(a, described, &receivers);
+    let mut live = LiveLayouts::new(a, described, &receivers, &facts.written_shape_rest);
     for body in bodies {
         live.visit_body(body);
     }
-    for slot in envs.iter().flatten() {
-        live.visit_ty(&slot.ty);
+    for (i, slots) in envs.iter().enumerate() {
+        if reps.get(i).is_some_and(|r| facts.live_envs.contains(r)) {
+            for slot in slots {
+                live.visit_ty(&slot.ty);
+            }
+        }
     }
     for ty in described {
         live.visit_ty(ty);
@@ -1900,11 +2389,17 @@ pub fn analyse(
         live.visit_ty(&table.receiver);
     }
     for c in &a.class_order {
+        if !facts.live_classes.contains(c) {
+            continue;
+        }
         if let Some(ci) = a.classes.get(c) {
-            for f in &ci.fields {
-                live.visit_ty(&f.ty);
+            let written = facts.written_class_fields.get(c);
+            for (idx, f) in ci.fields.iter().enumerate() {
+                if written.is_some_and(|w| w.contains(&(idx as u32))) {
+                    live.visit_ty(&f.ty);
+                }
             }
-            if crate::infer::class_rest_slot(a, c).is_some() {
+            if facts.written_class_rest.contains(c) {
                 live.visit_ty(&crate::infer::rest_ty());
             }
         }
@@ -1920,7 +2415,9 @@ pub fn analyse(
 
     let mut nodes: Vec<Node> = Vec::new();
     for c in &a.class_order {
-        nodes.push(Node::Layout(FieldOwner::Class(c.clone())));
+        if facts.live_classes.contains(c) {
+            nodes.push(Node::Layout(FieldOwner::Class(c.clone())));
+        }
     }
     for i in live_shapes {
         nodes.push(Node::Layout(FieldOwner::Shape(i)));
@@ -1928,13 +2425,20 @@ pub fn analyse(
     for i in live_tuples {
         nodes.push(Node::Layout(FieldOwner::Tuple(i)));
     }
-    let reps = crate::mir::env_representatives(envs);
     for (i, r) in reps.iter().enumerate() {
-        if *r == i as u32 {
+        if *r == i as u32 && facts.live_envs.contains(r) {
             nodes.push(Node::Layout(FieldOwner::Env(i as u32)));
         }
     }
-    let mut cells: Vec<Ty> = envs.iter().flatten().filter(|s| s.cell).map(|s| s.ty.clone()).collect();
+    let mut cells: Vec<Ty> = envs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| reps.get(*i).is_some_and(|r| facts.live_envs.contains(r)))
+        .flat_map(|(_, slots)| slots.iter())
+        .filter(|s| s.cell)
+        .map(|s| s.ty.clone())
+        .chain(facts.live_cell_tys)
+        .collect();
     cells.sort();
     cells.dedup();
     nodes.extend(cells.iter().map(|t| Node::Layout(FieldOwner::Cell(t.clone()))));
@@ -1947,12 +2451,7 @@ pub fn analyse(
         .iter()
         .filter_map(|&f| index.get(&Node::Lambda(f)).map(|&id| (f, id)))
         .collect();
-    let mut direct_children: HashMap<String, Vec<String>> = HashMap::default();
-    for k in &a.class_order {
-        if let Some(base) = a.classes.get(k).and_then(|ci| ci.base.as_deref()) {
-            direct_children.entry(base.to_string()).or_default().push(k.clone());
-        }
-    }
+    let direct_children = &facts.direct_children;
 
     // Each original node's edges (to original nodes or hubs), and for a layout
     // what direct targets each counted field emits.
@@ -1965,7 +2464,8 @@ pub fn analyse(
         loose_fns: &loose_fns,
         lambda_ids: &lambda_ids,
         index: &index,
-        direct_children: &direct_children,
+        live_class_ancestors: &facts.live_class_ancestors,
+        direct_children,
         hub_ids: HashMap::default(),
         out: vec![Vec::new(); n_orig],
     };
@@ -1975,7 +2475,14 @@ pub fn analyse(
         match nodes[x].clone() {
             Node::Layout(owner @ FieldOwner::Env(r)) => {
                 let at = g.f.key(Key::Env(r), None);
-                for (i, ty, cell) in counted_fields(a, envs, &owner) {
+                for (i, ty, cell) in counted_fields(
+                    a,
+                    envs,
+                    &owner,
+                    &facts.written_class_fields,
+                    &facts.written_class_rest,
+                    &facts.written_shape_rest,
+                ) {
                     let mut targets = Vec::new();
                     if cell {
                         if let Some(&id) = index.get(&Node::Layout(FieldOwner::Cell(ty.clone()))) {
@@ -2004,7 +2511,14 @@ pub fn analyse(
                 field_sets[x].push((0, t, false, targets));
             }
             Node::Layout(owner) => {
-                for (i, ty, cell) in counted_fields(a, envs, &owner) {
+                for (i, ty, cell) in counted_fields(
+                    a,
+                    envs,
+                    &owner,
+                    &facts.written_class_fields,
+                    &facts.written_class_rest,
+                    &facts.written_shape_rest,
+                ) {
                     let at = g.f.field(&owner, i);
                     let mut targets = Vec::new();
                     g.emit_type(&ty, at, &mut targets, 0);
@@ -2022,7 +2536,7 @@ pub fn analyse(
                 {
                     ids.push(id);
                 }
-                if propertied.contains(&f) {
+                if propertied.contains(&f) && !described.is_empty() {
                     let h = g.hub(Hub::Unknown);
                     ids.push(h);
                 }
@@ -2091,7 +2605,9 @@ pub fn analyse(
         .filter_map(|ty| a.tagged_slots(&ty).map(|slots| (ty, slots)))
         .collect();
     if candidate.is_empty() {
-        return Cyclic { tagged, ..Cyclic::default() };
+        let mut out = Cyclic { tagged, ..Cyclic::default() };
+        out.finalize_traced(described, &receivers);
+        return out;
     }
 
     // Which fields each traversal follows: those that may hold a node of the
@@ -2170,7 +2686,7 @@ pub fn analyse(
         .enumerate()
         .map(|(i, u)| (i as u32, u.members.iter().map(|(_, m)| m.clone()).collect()))
         .collect();
-    Cyclic {
+    let mut out = Cyclic {
         id,
         candidate,
         table,
@@ -2179,13 +2695,24 @@ pub fn analyse(
         tagged,
         tuple_of: a.tuple_shape.clone(),
         union_members,
-    }
+        traced_ifaces: HashSet::default(),
+        has_traced_described: false,
+    };
+    out.finalize_traced(described, &receivers);
+    out
 }
 
 
 /// The counted fields of a layout, by its own index, and whether each is a
 /// cell: what its traversal and its release read.
-fn counted_fields(a: &Analysis, envs: &[Vec<EnvSlot>], owner: &FieldOwner) -> Vec<(u32, Ty, bool)> {
+fn counted_fields(
+    a: &Analysis,
+    envs: &[Vec<EnvSlot>],
+    owner: &FieldOwner,
+    written_class_fields: &HashMap<String, HashSet<u32>>,
+    written_class_rest: &HashSet<String>,
+    written_shape_rest: &HashSet<u32>,
+) -> Vec<(u32, Ty, bool)> {
     let pick = |fs: &[crate::infer::Field]| -> Vec<(u32, Ty, bool)> {
         fs.iter()
             .enumerate()
@@ -2194,17 +2721,35 @@ fn counted_fields(a: &Analysis, envs: &[Vec<EnvSlot>], owner: &FieldOwner) -> Ve
             .collect()
     };
     match owner {
-        FieldOwner::Class(c) => a.classes.get(c).map(|i| {
-            let mut fields = pick(&i.fields);
-            if let Some(rest) = crate::infer::class_rest_slot(a, c) {
-                fields.push((rest, crate::infer::rest_ty(), false));
-            }
-            fields
-        }).unwrap_or_default(),
+        FieldOwner::Class(c) => a
+            .classes
+            .get(c)
+            .map(|i| {
+                let written = written_class_fields.get(c);
+                let mut fields: Vec<(u32, Ty, bool)> = i
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, f)| {
+                        crate::own::table::runtime_counts(&f.ty)
+                            && written.is_some_and(|w| w.contains(&(*idx as u32)))
+                    })
+                    .map(|(idx, f)| (idx as u32, f.ty.clone(), false))
+                    .collect();
+                if written_class_rest.contains(c)
+                    && let Some(rest) = crate::infer::class_rest_slot(a, c)
+                {
+                    fields.push((rest, crate::infer::rest_ty(), false));
+                }
+                fields
+            })
+            .unwrap_or_default(),
         FieldOwner::Tuple(i) => a.shapes.get(*i as usize).map(|s| pick(&s.fields)).unwrap_or_default(),
         FieldOwner::Shape(i) => {
             let mut fields = a.shapes.get(*i as usize).map(|s| pick(&s.fields)).unwrap_or_default();
-            if let Some(rest) = crate::infer::shape_rest_slot(a, *i) {
+            if written_shape_rest.contains(i)
+                && let Some(rest) = crate::infer::shape_rest_slot(a, *i)
+            {
                 fields.push((rest, crate::infer::rest_ty(), false));
             }
             fields

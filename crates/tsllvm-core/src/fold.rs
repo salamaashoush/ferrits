@@ -2,6 +2,7 @@ use num_bigint::{BigInt, Sign};
 use num_traits::{FromPrimitive, ToPrimitive};
 
 use crate::mir::*;
+use crate::ty::Ty;
 
 mod globals;
 pub use globals::run as globals;
@@ -41,16 +42,44 @@ type Answer = Result<Value, Fact>;
 fn discardable(rv: &RValue) -> bool {
     let scalar = |o: &Operand| matches!(o, Operand::Const(_) | Operand::Copy(Place::Local(_)) | Operand::Move(Place::Local(_)));
     match rv {
-        RValue::Use(o) | RValue::Unary(_, o) | RValue::Cast { val: o, .. } => scalar(o),
+        RValue::Use(o)
+        | RValue::Unary(_, o)
+        | RValue::Cast { val: o, .. }
+        | RValue::Len(o)
+        | RValue::SumNew { value: o, .. }
+        | RValue::SumTag(o)
+        | RValue::SumGet { value: o, .. }
+        | RValue::SumRetag { value: o, .. }
+        | RValue::DescIs { value: o, .. }
+        | RValue::DescWord(o)
+        | RValue::DescId(o)
+        | RValue::IsInstance { value: o, .. }
+        | RValue::IsExactClass { value: o, .. }
+        | RValue::UnionTag { value: o, .. }
+        | RValue::UnionIndex(o)
+        | RValue::Box(o, _)
+        | RValue::Unbox(o, _)
+        | RValue::ToBits(o) => scalar(o),
+        RValue::Load(Place::Local(_) | Place::Field { .. }) => true,
         RValue::Binary(op, a, b) => *op != BinOp::Concat && scalar(a) && scalar(b),
-        RValue::Integer { args, .. } | RValue::Call { func: Callee::Intrinsic(..), args } => args.iter().all(scalar),
+        RValue::Integer { args, .. }
+        | RValue::Array { items: args, .. }
+        | RValue::Call { func: Callee::Intrinsic(..), args } => args.iter().all(scalar),
+        RValue::Call { func: Callee::Runtime(name), args } => {
+            (crate::rt::find(name).is_some_and(|r| {
+                r.flags.has(crate::rt::Flag::PURE) && !r.flags.has(crate::rt::Flag::LOOP)
+            }) || matches!(*name, "ts_array_own_rest" | "ts_array_lend"))
+                && args.iter().all(scalar)
+        }
+        RValue::Tuple { items, length, .. } => scalar(length) && items.iter().all(scalar),
+        RValue::Object { fields, spread, .. } => spread.is_empty() && fields.iter().all(scalar),
         _ => false,
     }
 }
 
 fn operand(o: &Operand, facts: &[Fact], strings: &[String]) -> Answer {
     match o {
-        Operand::Copy(Place::Local(l)) => match &facts[*l as usize] {
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => match &facts[*l as usize] {
             Fact::Known(value) => Ok(value.clone()),
             fact => Err(fact.clone()),
         },
@@ -224,6 +253,50 @@ fn runtime(name: &str, args: &[Operand], facts: &[Fact], strings: &[String]) -> 
     if value.bits() > MAX_BITS { Err(Fact::Unknown) } else { Ok(Value::Big(value)) }
 }
 
+fn evaluate_with_sums(
+    rv: &RValue,
+    facts: &[Fact],
+    sum_defs: &[Option<(u8, Option<Ty>)>],
+    strings: &[String],
+) -> Answer {
+    match rv {
+        RValue::SumTag(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) => {
+            match &sum_defs[*l as usize] {
+                Some((tag, _)) => Ok(Value::Int(*tag as i64)),
+                None => Err(Fact::Unknown),
+            }
+        }
+        RValue::DescIs {
+            value: Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)),
+            ask,
+            tag,
+        } => match &sum_defs[*l as usize] {
+            Some((actual_tag, _)) if *actual_tag != *tag => Ok(Value::Bool(false)),
+            Some((_, Some(desc))) => match ask {
+                DescAsk::Exact(want) if !matches!(desc, Ty::Class(_)) => Ok(Value::Bool(desc == want)),
+                DescAsk::Word(word)
+                    if matches!(
+                        desc,
+                        Ty::Class(_)
+                            | Ty::Shape(_)
+                            | Ty::Array(_)
+                            | Ty::Tuple(_)
+                            | Ty::Map(..)
+                            | Ty::Set(_)
+                            | Ty::TypedArray(_)
+                    ) =>
+                {
+                    Ok(Value::Bool(*word == "object"))
+                }
+                DescAsk::Word(word) if matches!(desc, Ty::Fn(_)) => Ok(Value::Bool(*word == "function")),
+                _ => Err(Fact::Unknown),
+            },
+            _ => Err(Fact::Unknown),
+        },
+        _ => evaluate(rv, facts, strings),
+    }
+}
+
 fn evaluate(rv: &RValue, facts: &[Fact], strings: &[String]) -> Answer {
     match rv {
         RValue::Use(value) => operand(value, facts, strings),
@@ -236,22 +309,41 @@ fn evaluate(rv: &RValue, facts: &[Fact], strings: &[String]) -> Answer {
             Ok(Value::Int(value))
         }
         RValue::Cast { op: CastOp::IntToF64, val } => Ok(Value::Float((int(operand(val, facts, strings)?)? as f64).to_bits())),
-        RValue::Binary(op, a, b) => {
-            let (a, b) = (int(operand(a, facts, strings)?)?, int(operand(b, facts, strings)?)?);
-            let value = match op {
-                BinOp::Add => a.checked_add(b), BinOp::Sub => a.checked_sub(b), BinOp::Mul => a.checked_mul(b),
-                BinOp::Div => a.checked_div(b), BinOp::Rem => a.checked_rem(b),
-                BinOp::BitAnd => Some(a & b), BinOp::BitOr => Some(a | b), BinOp::BitXor => Some(a ^ b),
-                BinOp::Shl if (0..64).contains(&b) => Some(a.wrapping_shl(b as u32)),
-                BinOp::Shr if (0..64).contains(&b) => Some(a >> b),
-                BinOp::UShr if (0..64).contains(&b) => Some(((a as u64) >> b) as i64),
-                BinOp::Eq => return Ok(Value::Bool(a == b)), BinOp::Ne => return Ok(Value::Bool(a != b)),
-                BinOp::Lt => return Ok(Value::Bool(a < b)), BinOp::Le => return Ok(Value::Bool(a <= b)),
-                BinOp::Gt => return Ok(Value::Bool(a > b)), BinOp::Ge => return Ok(Value::Bool(a >= b)),
-                _ => None,
-            };
-            value.map(Value::Int).ok_or(Fact::Unknown)
-        }
+        RValue::Unary(UnOp::Not, val) => match operand(val, facts, strings)? {
+            Value::Bool(b) => Ok(Value::Bool(!b)),
+            _ => Err(Fact::Unknown),
+        },
+        RValue::Binary(op, a, b) => match (operand(a, facts, strings)?, operand(b, facts, strings)?) {
+            (Value::Int(a), Value::Int(b)) => {
+                let value = match op {
+                    BinOp::Add => a.checked_add(b), BinOp::Sub => a.checked_sub(b), BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div => a.checked_div(b), BinOp::Rem => a.checked_rem(b),
+                    BinOp::BitAnd => Some(a & b), BinOp::BitOr => Some(a | b), BinOp::BitXor => Some(a ^ b),
+                    BinOp::Shl if (0..64).contains(&b) => Some(a.wrapping_shl(b as u32)),
+                    BinOp::Shr if (0..64).contains(&b) => Some(a >> b),
+                    BinOp::UShr if (0..64).contains(&b) => Some(((a as u64) >> b) as i64),
+                    BinOp::Eq => return Ok(Value::Bool(a == b)), BinOp::Ne => return Ok(Value::Bool(a != b)),
+                    BinOp::Lt => return Ok(Value::Bool(a < b)), BinOp::Le => return Ok(Value::Bool(a <= b)),
+                    BinOp::Gt => return Ok(Value::Bool(a > b)), BinOp::Ge => return Ok(Value::Bool(a >= b)),
+                    _ => None,
+                };
+                value.map(Value::Int).ok_or(Fact::Unknown)
+            }
+            (Value::Bool(a), Value::Bool(b)) => match op {
+                BinOp::BitAnd => Ok(Value::Bool(a && b)),
+                BinOp::BitOr => Ok(Value::Bool(a || b)),
+                BinOp::BitXor => Ok(Value::Bool(a ^ b)),
+                BinOp::Eq => Ok(Value::Bool(a == b)),
+                BinOp::Ne => Ok(Value::Bool(a != b)),
+                _ => Err(Fact::Unknown),
+            },
+            (Value::Str(a), Value::Str(b)) => match op {
+                BinOp::Eq => Ok(Value::Bool(a == b)),
+                BinOp::Ne => Ok(Value::Bool(a != b)),
+                _ => Err(Fact::Unknown),
+            },
+            _ => Err(Fact::Unknown),
+        },
         _ => Err(Fact::Unknown),
     }
 }
@@ -280,15 +372,63 @@ fn emit(value: Value, strings: &mut Vec<String>, ptr_bytes: u64) -> RValue {
 }
 
 pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
+    let uninit = uninitialised_reads(body);
     let mut facts = vec![Fact::Unseen; body.locals.len()];
     for &p in &body.params { facts[p as usize] = Fact::Unknown; }
-    for l in uninitialised_reads(body) { facts[l as usize] = Fact::Unknown; }
+    for &l in &uninit { facts[l as usize] = Fact::Unknown; }
+
+    // Track single-definition `SumNew` tags/descriptors so `SumTag` and `DescIs`
+    // over freshly-boxed values fold without a runtime tag or descriptor check.
+    let mut def_count = vec![0u32; body.locals.len()];
+    for &p in &body.params { def_count[p as usize] = 2; }
+    for &l in &uninit { def_count[l as usize] = 2; }
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StmtKind::Assign(Place::Local(l), _) = &stmt.kind {
+                def_count[*l as usize] = def_count[*l as usize].saturating_add(1);
+            }
+        }
+        if let Some(l) = crate::mir::terminator_writes(&block.term) {
+            def_count[l as usize] = def_count[l as usize].saturating_add(2);
+        }
+    }
+    let mut sum_defs: Vec<Option<(u8, Option<Ty>)>> = vec![None; body.locals.len()];
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StmtKind::Assign(Place::Local(l), RValue::SumNew { tag, desc, .. }) = &stmt.kind
+                && def_count[*l as usize] == 1
+            {
+                sum_defs[*l as usize] = Some((*tag, desc.clone()));
+            }
+        }
+    }
+    loop {
+        let mut grew = false;
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                if let StmtKind::Assign(
+                    Place::Local(l),
+                    RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)))
+                    | RValue::Load(Place::Local(src)),
+                ) = &stmt.kind
+                    && def_count[*l as usize] == 1
+                    && sum_defs[*l as usize].is_none()
+                    && let Some(info) = sum_defs[*src as usize].clone()
+                {
+                    sum_defs[*l as usize] = Some(info);
+                    grew = true;
+                }
+            }
+        }
+        if !grew { break; }
+    }
+
     loop {
         let mut changed = false;
         for block in &body.blocks {
             for stmt in &block.stmts {
                 if let StmtKind::Assign(Place::Local(l), rv) = &stmt.kind {
-                    let value = evaluate(rv, &facts, strings).map_or_else(|f| f, Fact::Known);
+                    let value = evaluate_with_sums(rv, &facts, &sum_defs, strings).map_or_else(|f| f, Fact::Known);
                     changed |= facts[*l as usize].merge(value);
                 }
             }
@@ -306,7 +446,7 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
     for block in &mut body.blocks {
         for stmt in &mut block.stmts {
             if let StmtKind::Assign(_, rv) = &mut stmt.kind
-                && let Ok(value) = evaluate(rv, &facts, strings)
+                && let Ok(value) = evaluate_with_sums(rv, &facts, &sum_defs, strings)
             { *rv = emit(value, strings, ptr_bytes); }
         }
         if let Term::Call { func: Callee::Runtime(name), args, dest, ret, .. } = &block.term
@@ -316,12 +456,42 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
                 block.stmts.push(Stmt::new(StmtKind::Assign(dest.clone(), emit(value, strings, ptr_bytes)), block.span));
             }
             block.term = Term::Goto(*ret);
+            pruned = true;
         }
         if let Term::If { cond, then, else_ } = &block.term
             && let Ok(Value::Bool(value)) = operand(cond, &facts, strings)
         {
             block.term = Term::Goto(if value { *then } else { *else_ });
             pruned = true;
+        }
+        if let Term::Switch { scrutinee, arms, default } = &block.term
+            && let Ok(value) = operand(scrutinee, &facts, strings)
+        {
+            let matched = match &value {
+                Value::Int(v) if arms.iter().all(|(c, _)| matches!(c, Const::Int(_))) => Some(
+                    arms.iter()
+                        .find_map(|(c, target)| matches!(c, Const::Int(n) if n == v).then_some(*target))
+                        .unwrap_or(*default),
+                ),
+                Value::Bool(v) if arms.iter().all(|(c, _)| matches!(c, Const::Bool(_))) => Some(
+                    arms.iter()
+                        .find_map(|(c, target)| matches!(c, Const::Bool(b) if b == v).then_some(*target))
+                        .unwrap_or(*default),
+                ),
+                Value::Str(v) if arms.iter().all(|(c, _)| matches!(c, Const::Str(_))) => Some(
+                    arms.iter()
+                        .find_map(|(c, target)| match c {
+                            Const::Str(id) if strings.get(*id as usize).is_some_and(|s| s == v) => Some(*target),
+                            _ => None,
+                        })
+                        .unwrap_or(*default),
+                ),
+                _ => None,
+            };
+            if let Some(target) = matched {
+                block.term = Term::Goto(target);
+                pruned = true;
+            }
         }
     }
     if pruned { crate::mir::clear_unreachable(body); }
@@ -343,8 +513,13 @@ pub fn run(body: &mut Body, strings: &mut Vec<String>, ptr_bytes: u64) {
                 // read of a frame group's member, which is there to keep the
                 // whole group alive to the body's exit (`own::storage`).
                 let holds_group = matches!(&stmt.kind, StmtKind::Eval(RValue::Use(Operand::Copy(Place::Local(l)))) if locals[*l as usize].group.is_some());
-                let dead = matches!(&stmt.kind, StmtKind::Assign(Place::Local(l), rv) if !read[*l as usize] && (discardable(rv) || evaluate(rv, &facts, strings).is_ok()))
-                    || (!holds_group && matches!(&stmt.kind, StmtKind::Eval(rv) if discardable(rv)));
+                let dead = matches!(
+                    &stmt.kind,
+                    StmtKind::Assign(Place::Local(l), rv)
+                        if !read[*l as usize]
+                            && locals[*l as usize].group.is_none()
+                            && (discardable(rv) || evaluate_with_sums(rv, &facts, &sum_defs, strings).is_ok())
+                ) || (!holds_group && matches!(&stmt.kind, StmtKind::Eval(rv) if discardable(rv)));
                 changed |= dead;
                 !dead
             });

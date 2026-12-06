@@ -57,6 +57,9 @@ impl<'a> Builder<'a> {
             properties: Vec::new(), view: Some(shape),
         });
         self.view_tables.entry(shape).or_default().insert(symbol.to_string());
+        if self.defer_witnesses {
+            return;
+        }
         if self.erased_views.contains(&shape) {
             self.ensure_witness_value(symbol);
         }
@@ -80,6 +83,9 @@ impl<'a> Builder<'a> {
         let declared = 3 * self.a.shapes[view as usize].fields.len();
         if entry as usize >= declared { return; } // Dynamic properties have their own requests.
         if !self.view_entries.entry(view).or_default().insert(entry) { return; }
+        if self.defer_witnesses {
+            return;
+        }
         let tables = self.tables_of_view(view);
         for symbol in tables { self.ensure_witness_entry(&symbol, view, entry); }
     }
@@ -341,6 +347,9 @@ impl<'a> Builder<'a> {
             properties.push((name.to_string(), access));
             properties.len() - 1
         };
+        if self.defer_witnesses {
+            return self.a.shapes[view as usize].witness_property_slot(index);
+        }
         let tables = self.tables_of_view(view);
         for symbol in tables { self.ensure_view_property(&symbol, view, index); }
         self.a.shapes[view as usize].witness_property_slot(index)
@@ -627,6 +636,9 @@ impl<'a> Builder<'a> {
     /// Tables created later pick up the same request in ensure_witness_table.
     pub(in crate::build) fn erase_view(&mut self, shape: u32) {
         if !self.erased_views.insert(shape) { return; }
+        if self.defer_witnesses {
+            return;
+        }
         let tables = self.tables_of_view(shape);
         for symbol in tables { self.ensure_witness_value(&symbol); }
     }
@@ -1984,6 +1996,11 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn ensure_views(&mut self, view: u32) {
+        if self.defer_witnesses {
+            self.wanted_views.insert(view);
+            self.views.entry(view).or_default();
+            return;
+        }
         if self.views.contains_key(&view) {
             return;
         }
@@ -2038,6 +2055,263 @@ impl<'a> Builder<'a> {
         }
         self.ensure_witness_table(&crate::mir::absent_witness(view), &Ty::Undef, view);
         self.views.insert(view, arms);
+    }
+
+    /// Incrementally materialize `ViewArm`s for a live `view` using only live
+    /// shapes, live interfaces, and live classes. Returns `true` if any new arm
+    /// or witness table was added.
+    pub(in crate::build) fn materialize_view_arms(
+        &mut self,
+        view: u32,
+        live_shapes: &HashSet<u32>,
+        live_classes: &HashSet<String>,
+        live_ifaces: &HashSet<u32>,
+    ) -> bool {
+        let mut changed = false;
+        let absent = crate::mir::absent_witness(view);
+        if !self.witnesses.contains_key(&absent) {
+            self.ensure_witness_table(&absent, &Ty::Undef, view);
+            changed = true;
+        }
+        let existing: HashSet<String> = self
+            .views
+            .get(&view)
+            .map(|arms| arms.iter().map(|a| a.table.clone()).collect())
+            .unwrap_or_default();
+
+        let boxed = std::cell::RefCell::default();
+        let assuming = std::cell::RefCell::default();
+        let widened = std::cell::RefCell::default();
+        let viewed = std::cell::RefCell::default();
+        let relation = crate::relation::TypeRelation {
+            a: self.a,
+            boxed: &boxed,
+            assuming: &assuming,
+            widened: &widened,
+            viewed: &viewed,
+            no_views: true,
+            type_level: false,
+            js_erased: true,
+        };
+        let mut candidates: Vec<(bool, u32, Ty)> = Vec::new();
+        let mut shape_ids: Vec<u32> = live_shapes
+            .iter()
+            .chain(live_ifaces.iter())
+            .copied()
+            .collect();
+        shape_ids.sort_unstable();
+        shape_ids.dedup();
+        for i in shape_ids {
+            let Some(sh) = self.a.shapes.get(i as usize) else { continue };
+            if sh.fields.is_empty() {
+                continue;
+            }
+            if i == view {
+                if live_shapes.contains(&i) {
+                    candidates.push((false, i, Ty::Shape(i)));
+                }
+                continue;
+            }
+            let is_view = self.a.viewed.contains(&i) || self.a.is_method_shape(i);
+            if is_view {
+                if live_ifaces.contains(&i) && relation.satisfies_view(&Ty::Iface(i), view) {
+                    candidates.push((true, i, Ty::Iface(i)));
+                }
+                if live_shapes.contains(&i)
+                    && !self.a.is_method_shape(i)
+                    && relation.satisfies_view(&Ty::Shape(i), view)
+                {
+                    candidates.push((false, i, Ty::Shape(i)));
+                }
+            } else if live_shapes.contains(&i) && relation.satisfies_view(&Ty::Shape(i), view) {
+                candidates.push((false, i, Ty::Shape(i)));
+            }
+        }
+        let mut class_names: Vec<String> = live_classes.iter().cloned().collect();
+        class_names.sort();
+        for name in class_names {
+            if self.a.unbuilt_classes.contains(&name)
+                || self.a.proto_objects.values().any(|p| p == &name)
+                || !self.a.classes.contains_key(&name)
+            {
+                continue;
+            }
+            let ty = Ty::Class(name.clone());
+            if let Some(id) = self.a.layout_id(&FieldOwner::Class(name))
+                && relation.satisfies_view(&ty, view)
+            {
+                candidates.push((false, id, ty));
+            }
+        }
+        let mut new_arms = Vec::new();
+        for (is_view, id, ty) in candidates {
+            let symbol = format!("vt.{}.{}", view, crate::ty::sanitise_ty(&format!("{}", ty.inner())));
+            if !self.witnesses.contains_key(&symbol) {
+                self.ensure_witness_table(&symbol, &ty, view);
+                changed = true;
+            }
+            if !existing.contains(&symbol) {
+                new_arms.push(crate::mir::ViewArm { is_view, id, table: symbol });
+                changed = true;
+            }
+        }
+        if !new_arms.is_empty() {
+            let entry = self.views.entry(view).or_default();
+            entry.extend(new_arms);
+            entry.sort_by(|a, b| (a.is_view, a.id, &a.table).cmp(&(b.is_view, b.id, &b.table)));
+        }
+        changed
+    }
+
+    /// Incrementally materialize recast arms for a live `(from, to)` recast pair
+    /// using only live witness tables belonging to `from`.
+    pub(in crate::build) fn materialize_recast_arms(
+        &mut self,
+        from: u32,
+        to: u32,
+        fallback: &str,
+        live_bodies: &HashSet<String>,
+    ) -> bool {
+        let fits = |me: &Self, t: &Ty, to: u32| {
+            let wanted = &me.a.shapes[to as usize];
+            if wanted.index_value.is_some() {
+                return false;
+            }
+            if me.view_properties.get(&to).is_some_and(|ps| ps.iter().any(|(_, a)| matches!(a, PropertyAccess::Layout(_)))) {
+                return false;
+            }
+            let boxed = std::cell::RefCell::default();
+            let assuming = std::cell::RefCell::default();
+            let widened = std::cell::RefCell::default();
+            let viewed = std::cell::RefCell::default();
+            let relation = crate::relation::TypeRelation {
+                a: me.a,
+                boxed: &boxed,
+                assuming: &assuming,
+                widened: &widened,
+                viewed: &viewed,
+                no_views: true,
+                type_level: false,
+                js_erased: true,
+            };
+            let has = |name: &str| -> Option<Ty> {
+                match t {
+                    Ty::Shape(s) => me.a.shapes[*s as usize].fields.iter().find(|f| f.name == name).map(|f| f.ty.clone()),
+                    Ty::Class(c) => me.a.classes.get(c).and_then(|ci| ci.fields.iter().find(|f| f.name == name)).map(|f| f.ty.clone()),
+                    _ => None,
+                }
+            };
+            match t {
+                Ty::Shape(_) | Ty::Class(_) => wanted.fields.iter().all(|m| match has(&m.name) {
+                    Some(ty) => ty == m.ty || relation.compatible(&ty, &m.ty),
+                    None => m.optional,
+                }),
+                Ty::Dict(v) => **v == Ty::Unknown,
+                _ => false,
+            }
+        };
+        let mut changed = false;
+        let existing: HashSet<(String, String)> = self
+            .recasts
+            .get(&(from, to))
+            .map(|(arms, _)| arms.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut new_arms = Vec::new();
+        for symbol in self.tables_of_view(from) {
+            if !live_bodies.contains(symbol.trim_start_matches('@')) {
+                continue;
+            }
+            let receiver = self.witnesses[&symbol].receiver.clone();
+            if !fits(self, &receiver, to) {
+                continue;
+            }
+            let target = format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())));
+            if !self.witnesses.contains_key(&target) {
+                self.ensure_witness_table(&target, &receiver, to);
+                changed = true;
+            }
+            let pair = (symbol, target);
+            if !existing.contains(&pair) {
+                new_arms.push(pair);
+                changed = true;
+            }
+        }
+        let entry = self
+            .recasts
+            .entry((from, to))
+            .or_insert_with(|| (Vec::new(), fallback.to_string()));
+        if !new_arms.is_empty() {
+            entry.0.extend(new_arms);
+            entry.0.sort();
+            entry.0.dedup();
+        }
+        changed
+    }
+
+    /// Materialize only the witness value / entry / property adapter bodies
+    /// actually demanded by `live` witness tables and `live.bound_slots`.
+    pub(in crate::build) fn materialize_witness_slots(&mut self, live: &crate::mir::Reached) -> bool {
+        let mut changed = false;
+        let live_syms: Vec<String> = self
+            .witnesses
+            .keys()
+            .filter(|sym| live.bodies.contains(sym.trim_start_matches('@')))
+            .cloned()
+            .collect();
+        let mut slots_by_view: HashMap<u32, Vec<u32>> = HashMap::default();
+        let mut wildcard_slots: Vec<u32> = Vec::new();
+        for &(opt_v, slot) in &live.bound_slots {
+            if slot == crate::mir::WitnessTable::ALWAYS_NULL_SLOT {
+                continue;
+            }
+            match opt_v {
+                Some(v) => slots_by_view.entry(v).or_default().push(slot),
+                None => wildcard_slots.push(slot),
+            }
+        }
+        for v in slots_by_view.values_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+        wildcard_slots.sort_unstable();
+        wildcard_slots.dedup();
+
+        for sym in live_syms {
+            let Some(view) = self.witnesses.get(&sym).and_then(|t| t.view) else { continue };
+            if (live.iface_value_live || self.erased_views.contains(&view))
+                && self.witnesses[&sym].value.is_none()
+            {
+                self.ensure_witness_value(&sym);
+                if self.witnesses[&sym].value.is_some() {
+                    changed = true;
+                }
+            }
+            let declared = 3 * self.a.shapes[view as usize].fields.len() as u32;
+            let view_slots = slots_by_view.get(&view).map(Vec::as_slice).unwrap_or(&[]);
+            for &slot in view_slots.iter().chain(wildcard_slots.iter()) {
+                if slot < declared {
+                    if self.view_entries.get(&view).is_some_and(|e| e.contains(&slot))
+                        && self.witnesses[&sym].entries.get(slot as usize).is_none_or(Option::is_none)
+                    {
+                        self.ensure_witness_entry(&sym, view, slot);
+                        if self.witnesses[&sym].entries.get(slot as usize).is_some_and(Option::is_some) {
+                            changed = true;
+                        }
+                    }
+                } else {
+                    let idx = (slot - declared) as usize;
+                    if self.view_properties.get(&view).is_some_and(|p| idx < p.len())
+                        && self.witnesses[&sym].properties.get(idx).is_none_or(Option::is_none)
+                    {
+                        self.ensure_view_property(&sym, view, idx);
+                        if self.witnesses[&sym].properties.get(idx).is_some_and(Option::is_some) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Bound closures and interface entries share class dispatch and ABI

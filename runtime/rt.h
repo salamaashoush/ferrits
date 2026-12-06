@@ -1192,6 +1192,27 @@ void ts_set_unknown_layout(void *true_v, void *false_v, const int32_t *tags,
 // reference the caller was holding, which is the same rule the emitted widening
 // keeps.
 void *tsi_unknown_desc(void *v, int64_t id);
+// Mapping from `TS_OBJ_PLAIN` layout id (bits 8..26 of `TsHeader.kind`) to
+// `desc_id` (`-1` when not inlineable). Non-native classes and unique shapes
+// travel directly under `TSI_UNK_DESC` with zero 16-byte wrapper allocation.
+extern const int64_t tsi_layout_to_desc[];
+extern const int32_t tsi_layout_to_desc_count;
+static inline void tsi_desc_unpack(void *bare, int64_t *id, void **held) {
+  if (!bare) {
+    *id = -1;
+    *held = NULL;
+    return;
+  }
+  const TsHeader *h = ts_header(bare);
+  if ((h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+    uint32_t lid = ((uint32_t)h->kind >> 8) & TS_ID_MASK;
+    *id = lid < (uint32_t)tsi_layout_to_desc_count ? tsi_layout_to_desc[lid] : -1;
+    *held = bare;
+    return;
+  }
+  memcpy(id, bare, sizeof *id);
+  memcpy(held, (const char *)bare + 8, sizeof *held);
+}
 // A number as an `unknown`, `tsi_num_put`'s word, or `undefined` and `null`
 // for the two payloads an optional number spells them with.
 void *tsi_unknown_num(double v);
@@ -1261,12 +1282,14 @@ void ts_obj_dup(void *p);
 // runs on, which is what tells the two apart, and a 32-bit word has no bit to
 // spare, so there every number keeps its cell. `crates/tsllvm/src/emit.rs`
 // writes the same encoding inline: `num_word` and `num_of_word`.
+// A number whose IEEE-754 f64 representation has zero bottom four mantissa
+// bits (`(bits & 0xF) == 0`) travels in the sixty bits between the top mark
+// bit and the low three-bit sum tag — covering every integer up to +-2^49,
+// every Float32 value, every dyadic fraction like 0.5/0.25/0.125, -0.0,
+// +-Infinity, and canonical NaN with zero heap allocation.
 #if UINTPTR_MAX > 0xffffffffu
 #define TSI_NUM_INLINE 1
 #define TSI_NUM_MARK ((uintptr_t)1 << 63)
-// Two to the fifty-second: every integer below it is a double exactly, and
-// it fits the sixty bits between the mark and the tag with room to spare.
-#define TSI_NUM_LIMIT 4503599627370496.0
 #else
 #define TSI_NUM_INLINE 0
 #endif
@@ -1285,22 +1308,26 @@ static inline int tsi_num_is_cell(const void *word) {
 static inline double tsi_num_get(const void *word) {
   const uintptr_t w = (uintptr_t)word;
 #if TSI_NUM_INLINE
-  if (w & TSI_NUM_MARK) return (double)((intptr_t)(w << 1) >> 4);
+  if (w & TSI_NUM_MARK) {
+    const uint64_t raw = ((uint64_t)w << 1) & ~UINT64_C(0xF);
+    double d;
+    memcpy(&d, &raw, sizeof d);
+    return d;
+  }
 #endif
   double d;
   memcpy(&d, (const void *)(w & ~(uintptr_t)7), sizeof d);
   return d;
 }
 
-// A number under `tag`: in the word where it is an integer the word carries,
-// `-0` excepted, which is not one, and otherwise in a cell of its own.
+// A number under `tag`: in the word when its bottom four IEEE-754 mantissa
+// bits are zero, and otherwise in an eight-byte heap cell.
 static inline void *tsi_num_put(double v, uintptr_t tag) {
 #if TSI_NUM_INLINE
   uint64_t bits;
   memcpy(&bits, &v, sizeof bits);
-  if (v > -TSI_NUM_LIMIT && v < TSI_NUM_LIMIT && v == (double)(int64_t)v && bits != ((uint64_t)1 << 63)) {
-    const uintptr_t held = ((uintptr_t)(intptr_t)(int64_t)v << 3) & ~TSI_NUM_MARK;
-    return (void *)(TSI_NUM_MARK | held | tag);
+  if ((bits & UINT64_C(0xF)) == 0) {
+    return (void *)(TSI_NUM_MARK | (uintptr_t)(bits >> 1) | tag);
   }
 #endif
   void *cell = ts_alloc_raw(8, TS_OBJ_PLAIN);

@@ -774,8 +774,7 @@ void *ts_clone_unknown(void *v, void *memo) {
   }
   int64_t id;
   void *inner;
-  memcpy(&id, bare, sizeof id);
-  memcpy(&inner, (char *)bare + 8, sizeof inner);
+  tsi_desc_unpack(bare, &id, &inner);
   TsCloneFn f = NULL;
   if (id >= 0 && id < tsi_desc_clone_count)
     f = tsi_desc_clone[id];

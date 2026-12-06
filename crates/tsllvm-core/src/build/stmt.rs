@@ -1867,6 +1867,7 @@ impl<'a> Builder<'a> {
         self.unwind_entry.clear();
         self.cleanups.clear();
         self.arguments_local = None;
+        self.lazy_arguments = None;
         let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
         self.body.params.push(fr);
         let entry = self.fresh();

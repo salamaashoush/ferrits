@@ -55,10 +55,20 @@ impl<'a> Builder<'a> {
         let Some(base) = recv.local() else {
             return err(self.file, span, "fusing over this expression is not supported yet");
         };
-        let Some(src_elem) = sty.inner().clone().into_elem() else {
-            return err(self.file, span, "fusing needs an array");
+        let recv_prim = match sty.inner() {
+            Ty::TypedArray(p) => Some(*p),
+            _ => None,
         };
-        let src_repr = self.elem_r(&src_elem);
+        let (src_elem, src_repr) = match recv_prim {
+            Some(p) => (p.elem_ty(), p.repr()),
+            None => {
+                let Some(elem) = sty.inner().clone().into_elem() else {
+                    return err(self.file, span, "fusing needs an array");
+                };
+                let r = self.elem_r(&elem);
+                (elem, r)
+            }
+        };
 
         // Callbacks are evaluated once, before the loop, in source order. One
         // that is built in place has no closure to evaluate, and an arrow
@@ -89,8 +99,16 @@ impl<'a> Builder<'a> {
             });
         }
         let sink_cb = match &sink {
-            Sink::Reduce { cb, .. } | Sink::ForEach { cb } | Sink::Search { cb, .. } => {
-                self.callback_value(cb)?
+            Sink::Reduce { cb, .. } | Sink::Search { cb, .. } => self.callback_value(cb)?,
+            Sink::ForEach { cb } => {
+                if let Some(prim) = recv_prim
+                    && adapters.is_empty()
+                    && self.inlinable_foreach_callback(cb, prim)
+                {
+                    None
+                } else {
+                    self.callback_value(cb)?
+                }
             }
             Sink::Collect => None,
         };
@@ -168,6 +186,7 @@ impl<'a> Builder<'a> {
             });
         }
         let sink_counter = match &sink {
+            Sink::ForEach { .. } if adapters.is_empty() => None,
             Sink::ForEach { .. } | Sink::Search { .. } => {
                 let c = self.body.new_temp(Ty::Num, Repr::Int);
                 self.emit(StmtKind::Assign(
@@ -178,6 +197,10 @@ impl<'a> Builder<'a> {
             }
             _ => None,
         };
+        // A typed array's length is fixed across iteration, matching Node's
+        // `TypedArray.prototype.forEach` snapshot of `[[ArrayLength]]`.
+        let fixed_len = recv_prim
+            .map(|_| self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int));
 
         let head = self.fresh();
         let body_b = self.fresh();
@@ -186,7 +209,10 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
 
         self.start(head);
-        let len = self.into_temp(RValue::Len(recv), Ty::Num, Repr::Int);
+        let len = match &fixed_len {
+            Some(l) => l.clone(),
+            None => self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int),
+        };
         let more = self.into_temp(
             RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
             Ty::Bool,
@@ -214,16 +240,17 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: more, then: go, else_: exit });
             self.start(go);
         }
-        let mut val = self.into_temp(
-            RValue::Load(Place::Index {
-                base,
-                index: Box::new(Operand::Copy(Place::Local(idx))),
-            }),
-            src_elem.clone(),
-            src_repr,
-        );
-        let mut vty = if src_elem.is_num() { Ty::Num } else { src_elem };
-        let mut vr = src_repr;
+        let load = RValue::Load(Place::Index {
+            base,
+            index: Box::new(Operand::Copy(Place::Local(idx))),
+        });
+        let (load, item_ty, item_repr) = match recv_prim {
+            Some(p) => self.elem_after_load(p, load),
+            None => (load, src_elem, src_repr),
+        };
+        let mut val = self.into_temp(load, item_ty.clone(), item_repr);
+        let mut vty = if item_ty.is_num() { Ty::Num } else { item_ty };
+        let mut vr = item_repr;
 
         for (k, a) in adapters.iter().enumerate() {
             // `take` and `drop` hand nothing to a callback, so neither reads
@@ -415,23 +442,48 @@ impl<'a> Builder<'a> {
                 self.start(miss);
             }
             (Sink::ForEach { cb }, closure) => {
-                let c = sink_counter.expect("forEach counts");
-                let cur =
-                    self.into_temp(RValue::Use(Operand::Copy(Place::Local(c))), Ty::Num, Repr::Int);
-                self.emit(StmtKind::Assign(
-                    Place::Local(c),
-                    RValue::Binary(
-                        BinOp::Add,
-                        Operand::Copy(Place::Local(c)),
-                        Operand::Const(Const::Int(1)),
-                    ),
-                ));
-                let rv = match closure {
+                let cur = match sink_counter {
+                    Some(c) => {
+                        let cur = self.into_temp(
+                            RValue::Use(Operand::Copy(Place::Local(c))),
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Assign(
+                            Place::Local(c),
+                            RValue::Binary(
+                                BinOp::Add,
+                                Operand::Copy(Place::Local(c)),
+                                Operand::Const(Const::Int(1)),
+                            ),
+                        ));
+                        cur
+                    }
+                    None => Operand::Copy(Place::Local(idx)),
+                };
+                match closure {
                     None => {
-                        let feed = [(val, vty.clone(), vr), (cur, Ty::Num, Repr::Int)];
-                        self.inline_callback(cb, &feed, &Ty::Void, Some(Repr::Int))?
-                            .expect("a callback with no closure is built in place")
-                            .0
+                        let feed = if adapters.is_empty() {
+                            vec![
+                                (val, vty.clone(), vr),
+                                (cur, Ty::Num, Repr::Int),
+                                (recv, sty, sr),
+                            ]
+                        } else {
+                            vec![
+                                (val, vty.clone(), vr),
+                                (cur, Ty::Num, Repr::Int),
+                            ]
+                        };
+                        if let Some((rv, rt, rr)) = self.inline_callback(cb, &feed, &Ty::Void, Some(Repr::Int))? {
+                            if crate::mir::rc_managed(&rt) {
+                                self.into_temp(rv, rt, rr);
+                            } else {
+                                self.emit(StmtKind::Eval(rv));
+                            }
+                        } else {
+                            self.inline_foreach_body(cb, &feed)?;
+                        }
                     }
                     Some(f) => {
                         let cur = self.coerce(cur, Ty::Num, Repr::Int, Repr::F64);
@@ -446,13 +498,11 @@ impl<'a> Builder<'a> {
                         let rv = self.closure_call(Callee::Closure(f), args, 2, answers.clone(), Repr::F64);
                         if answers != Ty::Void {
                             self.into_temp(rv, answers, Repr::F64);
-                            RValue::Use(Operand::Const(Const::Undef))
                         } else {
-                            rv
+                            self.emit(StmtKind::Eval(rv));
                         }
                     }
-                };
-                self.emit(StmtKind::Eval(rv));
+                }
             }
         }
         self.terminate(Term::Goto(step));
@@ -579,6 +629,216 @@ impl<'a> Builder<'a> {
         Some((params, body))
     }
 
+    /// Build a block-bodied `forEach` arrow callback directly inside the fused
+    /// loop so no closure or environment is allocated per call.
+    fn inline_foreach_body(
+        &mut self,
+        cb: &'a Expression<'a>,
+        args: &[(Operand, Ty, Repr)],
+    ) -> R<()> {
+        let Expression::ArrowFunctionExpression(f) = cb.without_parentheses() else {
+            unreachable!("inlinable_foreach_callback requires an arrow function");
+        };
+        let mut bound = Vec::with_capacity(f.params.items.len());
+        for (p, (val, ty, repr)) in f.params.items.iter().zip(args) {
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else { unreachable!() };
+            let Some(sym) = self.sym_of(id) else { unreachable!() };
+            let pty = self.var_ty(sym);
+            let prepr = self.var_repr(sym);
+            let l = self.body.new_local(pty.clone(), prepr, Some(id.name.to_string()));
+            self.emit(StmtKind::StorageLive(l));
+            let (rv, _, _) =
+                self.convert(RValue::Use(val.clone()), ty.clone(), *repr, &pty, prepr);
+            self.emit(StmtKind::Assign(Place::Local(l), rv));
+            self.vars.insert(sym, l);
+            bound.push(l);
+        }
+        if let ArrowFunctionBody::FunctionBody(fb) = &f.body
+            && !matches!(
+                fb.statements.as_slice(),
+                [Statement::ReturnStatement(r)] if r.argument.is_none()
+            )
+        {
+            self.scoped(&fb.statements)?;
+        }
+        for l in bound {
+            self.emit(StmtKind::StorageDead(l));
+        }
+        Ok(())
+    }
+
+    /// Whether `cb` is a `TypedArray.prototype.forEach` arrow callback that can
+    /// be inlined directly into a zero-allocation indexed loop.
+    fn inlinable_foreach_callback(&self, cb: &'a Expression<'a>, prim: crate::ty::Prim) -> bool {
+        let Expression::ArrowFunctionExpression(f) = cb.without_parentheses() else {
+            return false;
+        };
+        if f.r#async || f.params.rest.is_some() || f.params.items.len() > 3 {
+            return false;
+        }
+        for (idx, p) in f.params.items.iter().enumerate() {
+            if p.initializer.is_some() {
+                return false;
+            }
+            let BindingPattern::BindingIdentifier(id) = &p.pattern else {
+                return false;
+            };
+            let Some(sym) = self.sym_of(id) else {
+                return false;
+            };
+            if self.a.boxed.contains(&sym) {
+                return false;
+            }
+            let pty = self.var_ty(sym);
+            let ok_ty = match idx {
+                0 => {
+                    let et = prim.elem_ty();
+                    pty == et
+                        || (et.is_num() && pty.is_num())
+                        || matches!(pty.inner(), Ty::Unknown | Ty::Any)
+                }
+                1 => pty.is_num() || matches!(pty.inner(), Ty::Unknown | Ty::Any),
+                2 => {
+                    matches!(pty.inner(), Ty::TypedArray(p2) if *p2 == prim)
+                        || matches!(pty.inner(), Ty::Unknown | Ty::Any)
+                }
+                _ => false,
+            };
+            if !ok_ty {
+                return false;
+            }
+        }
+        self.foreach_body_inlinable(f)
+    }
+
+    fn foreach_body_inlinable(&self, f: &'a ArrowFunctionExpression<'a>) -> bool {
+        use oxc_ast_visit::Visit;
+        struct Checker<'b, 'a> {
+            b: &'b Builder<'a>,
+            bad: bool,
+            loop_depth: u32,
+        }
+        impl<'a> Visit<'a> for Checker<'_, 'a> {
+            fn visit_return_statement(&mut self, _: &ReturnStatement<'a>) {
+                self.bad = true;
+            }
+            fn visit_throw_statement(&mut self, _: &ThrowStatement<'a>) {
+                self.bad = true;
+            }
+            fn visit_try_statement(&mut self, _: &TryStatement<'a>) {
+                self.bad = true;
+            }
+            fn visit_break_statement(&mut self, it: &BreakStatement<'a>) {
+                if self.loop_depth == 0 || it.label.is_some() {
+                    self.bad = true;
+                }
+            }
+            fn visit_continue_statement(&mut self, it: &ContinueStatement<'a>) {
+                if self.loop_depth == 0 || it.label.is_some() {
+                    self.bad = true;
+                }
+            }
+            fn visit_labeled_statement(&mut self, _: &LabeledStatement<'a>) {
+                self.bad = true;
+            }
+            fn visit_switch_statement(&mut self, _: &SwitchStatement<'a>) {
+                self.bad = true;
+            }
+            fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+                self.loop_depth += 1;
+                oxc_ast_visit::walk::walk_for_statement(self, it);
+                self.loop_depth -= 1;
+            }
+            fn visit_while_statement(&mut self, it: &WhileStatement<'a>) {
+                self.loop_depth += 1;
+                oxc_ast_visit::walk::walk_while_statement(self, it);
+                self.loop_depth -= 1;
+            }
+            fn visit_do_while_statement(&mut self, it: &DoWhileStatement<'a>) {
+                self.loop_depth += 1;
+                oxc_ast_visit::walk::walk_do_while_statement(self, it);
+                self.loop_depth -= 1;
+            }
+            fn visit_for_in_statement(&mut self, _: &ForInStatement<'a>) {
+                self.bad = true;
+            }
+            fn visit_for_of_statement(&mut self, _: &ForOfStatement<'a>) {
+                self.bad = true;
+            }
+            fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {
+                self.bad = true;
+            }
+            fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {
+                self.bad = true;
+            }
+            fn visit_class(&mut self, _: &Class<'a>) {
+                self.bad = true;
+            }
+            fn visit_await_expression(&mut self, _: &AwaitExpression<'a>) {
+                self.bad = true;
+            }
+            fn visit_yield_expression(&mut self, _: &YieldExpression<'a>) {
+                self.bad = true;
+            }
+            fn visit_super(&mut self, _: &Super) {
+                self.bad = true;
+            }
+            fn visit_import_expression(&mut self, _: &ImportExpression<'a>) {
+                self.bad = true;
+            }
+            fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+                if it.name == "arguments" {
+                    self.bad = true;
+                }
+            }
+            fn visit_expression(&mut self, expr: &Expression<'a>) {
+                if matches!(expr, Expression::ImportMeta(_) | Expression::NewTarget(_)) {
+                    self.bad = true;
+                    return;
+                }
+                oxc_ast_visit::walk::walk_expression(self, expr);
+            }
+            fn visit_variable_declaration(&mut self, it: &VariableDeclaration<'a>) {
+                if !matches!(it.kind, VariableDeclarationKind::Const | VariableDeclarationKind::Let) {
+                    self.bad = true;
+                    return;
+                }
+                for decl in &it.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &decl.id {
+                        if !self.b.sym_of(id).is_some_and(|s| !self.b.a.boxed.contains(&s)) {
+                            self.bad = true;
+                            return;
+                        }
+                    } else {
+                        self.bad = true;
+                        return;
+                    }
+                }
+                oxc_ast_visit::walk::walk_variable_declaration(self, it);
+            }
+        }
+        let mut checker = Checker { b: self, bad: false, loop_depth: 0 };
+        match &f.body {
+            ArrowFunctionBody::FunctionBody(fb) => {
+                if let [Statement::ReturnStatement(r)] = fb.statements.as_slice() {
+                    if let Some(arg) = &r.argument {
+                        checker.visit_expression(arg);
+                    }
+                } else {
+                    checker.visit_function_body(fb);
+                }
+            }
+            other => {
+                if let Some(expr) = other.as_expression() {
+                    checker.visit_expression(expr);
+                } else {
+                    return false;
+                }
+            }
+        }
+        !checker.bad
+    }
+
     /// Whether this call is the end of a chain of array adapters worth fusing,
     /// and if so what the chain is.
     ///
@@ -591,13 +851,32 @@ impl<'a> Builder<'a> {
         c: &'a CallExpression<'a>,
         m: &'a StaticMemberExpression<'a>,
     ) -> Option<Chain<'a>> {
+        let name = m.property.name.as_str();
+        // Standalone `TypedArray.prototype.forEach(cb)` with an inline arrow
+        // callback fuses directly into an indexed loop with zero closure or
+        // environment allocation. Typed arrays have fixed length and no holes.
+        if name == "forEach"
+            && !c.optional
+            && !m.optional
+            && !self.a.asserted_receivers.contains(&c.node_id())
+            && c.arguments.len() == 1
+            && let Ty::TypedArray(prim) = self.node_ty(m.object.node_id())
+            && let Some(cb) = c.arguments[0].as_expression()
+            && self.inlinable_foreach_callback(cb, prim)
+        {
+            return Some(Chain {
+                source: &m.object,
+                adapters: Vec::new(),
+                sink: Sink::ForEach { cb },
+                over_iter: false,
+            });
+        }
         // Which of the two chains this is, and so which links may be in it.
         // An iterator has `take` and `drop`; an array has neither, `slice`
         // being a copy rather than a stage.
         let over_iter = matches!(self.node_ty(m.object.node_id()).inner(), Ty::Iter(_));
         let stages: &[&str] =
             if over_iter { &["map", "filter", "take", "drop"] } else { &["map", "filter"] };
-        let name = m.property.name.as_str();
         let sink = match name {
             n if stages.contains(&n) => Sink::Collect,
             // An iterator's `toArray` is the collecting sink written out. An

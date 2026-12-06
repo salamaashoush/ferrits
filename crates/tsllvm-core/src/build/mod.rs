@@ -63,6 +63,7 @@ struct SavedState<'a> {
     this_local: Option<LocalId>,
     detached: bool,
     arguments_local: Option<LocalId>,
+    lazy_arguments: Option<lambda::LazyArguments>,
     reachable: HashSet<BlockId>,
     dead: bool,
     guarded: bool,
@@ -425,6 +426,11 @@ pub struct Builder<'a> {
     /// source names it. There is no symbol to look one up by, `arguments`
     /// being a binding the language makes rather than the program.
     arguments_local: Option<LocalId>,
+    /// Deferred `arguments` materialization when all formal parameters are
+    /// immutable: `arguments.length` reads `argc` directly without allocating
+    /// an array, and the array is only populated on the first read of
+    /// `arguments` itself.
+    lazy_arguments: Option<lambda::LazyArguments>,
     /// Coroutine frame layouts, one per async function.
     pub frames: Vec<Vec<FrameSlot>>,
     /// Which frame belongs to which async function.
@@ -649,6 +655,12 @@ pub struct Builder<'a> {
     view_properties: std::collections::BTreeMap<u32, Vec<(String, witness::PropertyAccess)>>,
     /// Per view, the tables `ts.view.<shape>` switches over: `ensure_views`.
     pub views: std::collections::BTreeMap<u32, Vec<crate::mir::ViewArm>>,
+    /// When true, witness slot bodies and `ensure_views` arms are deferred until
+    /// `build_all` runs its demand-driven reachability fixpoint, avoiding
+    /// generating hundreds of thousands of dead witness adapters in RAM.
+    defer_witnesses: bool,
+    /// Views requested via `ensure_views` while `defer_witnesses` is enabled.
+    wanted_views: std::collections::BTreeSet<u32>,
     /// Each view read as another, with the table that reads through the
     /// first view, which is the answer for an object that is not a layout.
     recast_pairs: std::collections::BTreeMap<(u32, u32), String>,

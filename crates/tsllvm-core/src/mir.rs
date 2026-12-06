@@ -647,8 +647,11 @@ pub type Recasts = std::collections::BTreeMap<(u32, u32), (Vec<(String, String)>
 pub struct ReachInput<'a> {
     pub roots: &'a std::collections::BTreeSet<String>,
     pub class_roots: &'a std::collections::BTreeSet<String>,
+    pub shape_roots: &'a HashSet<u32>,
     pub extra: &'a HashMap<String, Vec<String>>,
     pub witnesses: &'a std::collections::BTreeMap<String, WitnessTable>,
+    pub views: &'a std::collections::BTreeMap<u32, Vec<ViewArm>>,
+    pub recasts: &'a Recasts,
     pub desc_ids: &'a HashMap<Ty, i64>,
     pub desc_classes: &'a HashMap<i64, String>,
     pub desc_roots: &'a HashSet<i64>,
@@ -910,15 +913,18 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     // Rapid Type Analysis + block-level CFG reachability:
     // - A virtual method is live only when BOTH its concrete class is live AND
     //   a virtual call site on an ancestor invokes that slot.
-    // - A `then` branch guarded by `IsInstance { class: k }` or
-    //   `DescIs { ask: DescAsk::Class(k) }` is entered only once some live
-    //   class derives from `k`.
+    // - A `then` branch guarded by `IsInstance { class: k }` is entered only
+    //   once some live class derives from `k`; `DescIs { ask: DescAsk::Class(k) }`
+    //   additionally requires a described subclass of `k` to be boxed in `live_descs`.
     // - A `DescId` switch arm is entered only once that descriptor id is boxed
     //   in live code (and, for a class arm, once a live class derives from it).
+    // - `ts.view.<v>` and `ts.recast.<from>.<to>` arms wake only once their
+    //   concrete receiver class/shape/view or source witness table is live.
     // - Pure global initialisers and `lazy_init` node stdlib module initialisers
     //   are deferred until some live block reads a global they write.
     let mut live: HashSet<String> = HashSet::default();
     let mut classes: HashSet<String> = HashSet::default();
+    let mut live_shapes: HashSet<u32> = input.shape_roots.clone();
     let mut live_globals: HashSet<String> = HashSet::default();
     let mut builtins: HashSet<Ty> = HashSet::default();
     let mut live_descs: HashSet<i64> = HashSet::default();
@@ -932,10 +938,25 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     let mut pending_descs: Vec<i64> = Vec::new();
     let mut waiting_class: HashMap<String, Vec<(usize, BlockId)>> = HashMap::default();
     let mut waiting_exact_class: HashMap<String, Vec<(usize, BlockId)>> = HashMap::default();
+    let mut waiting_desc_class: HashMap<String, Vec<(usize, BlockId)>> = HashMap::default();
     let mut waiting_desc: HashMap<i64, Vec<(usize, BlockId)>> = HashMap::default();
     let mut waiting_global: HashMap<String, Vec<(usize, BlockId, usize)>> = HashMap::default();
     let mut waiting_init: WaitingInits = HashMap::default();
+    let mut waiting_view_class: HashMap<String, Vec<String>> = HashMap::default();
+    let mut waiting_view_shape: HashMap<u32, Vec<String>> = HashMap::default();
+    let mut waiting_view_iface: HashMap<u32, Vec<String>> = HashMap::default();
+    let mut waiting_recast_src: HashMap<String, Vec<String>> = HashMap::default();
     let mut callback_checked: HashSet<String> = HashSet::default();
+    let view_by_sym: HashMap<String, u32> = input
+        .views
+        .keys()
+        .map(|&v| (format!("ts.view.{v}"), v))
+        .collect();
+    let recast_by_sym: HashMap<String, (u32, u32)> = input
+        .recasts
+        .keys()
+        .map(|&(from, to)| (format!("ts.recast.{from}.{to}"), (from, to)))
+        .collect();
 
     for r in input.roots {
         if live.insert(r.clone()) {
@@ -950,6 +971,9 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     for &id in input.desc_roots {
         if live_descs.insert(id) {
             pending_descs.push(id);
+        }
+        if let Some(cls) = input.desc_classes.get(&id) {
+            boxed_class_bases.insert(cls.clone());
         }
     }
 
@@ -1113,20 +1137,37 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
             push_sym(name.trim_start_matches('@').to_string(), live, queue);
         }
     };
+    let desc_class_live = |guard_class: &str,
+                           live_descs: &HashSet<i64>,
+                           classes: &HashSet<String>| -> bool {
+        live_descs.iter().any(|id| {
+            input.desc_classes.get(id).is_some_and(|cls| {
+                (input.derives)(cls, guard_class)
+                    && classes.iter().any(|live_c| (input.derives)(live_c, cls))
+            })
+        })
+    };
     let note_callee_witness = |body: &Body,
                                func: &Callee,
                                iface_value_live: &mut bool,
                                live_witness_syms: &[String],
                                live_witnesses_by_view: &HashMap<u32, Vec<String>>,
                                live_bound_slots: &mut HashSet<(Option<u32>, u32)>,
+                               classes: &HashSet<String>,
+                               boxed_class_bases: &mut HashSet<String>,
+                               live_descs: &mut HashSet<i64>,
+                               pending_descs: &mut Vec<i64>,
                                live: &mut HashSet<String>,
                                queue: &mut Vec<String>| {
         match func {
             Callee::Runtime(rt) if *rt == "ts_iface_value" && !*iface_value_live => {
                 *iface_value_live = true;
                 for sym in live_witness_syms {
-                    if let Some(val) = input.witnesses.get(sym.as_str()).and_then(|t| t.value.as_deref()) {
+                    if let Some(table) = input.witnesses.get(sym.as_str())
+                        && let Some(val) = table.value.as_deref()
+                    {
                         push_sym(val.trim_start_matches('@').to_string(), live, queue);
+                        mark_desc_ty(&table.receiver, classes, boxed_class_bases, live_descs, pending_descs);
                     }
                 }
             }
@@ -1246,6 +1287,10 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                             &live_witness_syms,
                             &live_witnesses_by_view,
                             &mut live_bound_slots,
+                            &classes,
+                            &mut boxed_class_bases,
+                            &mut live_descs,
+                            &mut pending_descs,
                             &mut live,
                             &mut queue,
                         );
@@ -1274,7 +1319,14 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                     RValue::Use(o) => {
                         scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
                     }
-                    RValue::Object { fields, spread, .. } => {
+                    RValue::Object { shape, fields, spread, .. } => {
+                        if live_shapes.insert(*shape)
+                            && let Some(tables) = waiting_view_shape.remove(shape)
+                        {
+                            for t in tables {
+                                push_sym(t, &mut live, &mut queue);
+                            }
+                        }
                         for o in fields.iter().chain(spread.iter().map(|(o, _)| o)) {
                             scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
                         }
@@ -1398,6 +1450,10 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                             &live_witness_syms,
                             &live_witnesses_by_view,
                             &mut live_bound_slots,
+                            &classes,
+                            &mut boxed_class_bases,
+                            &mut live_descs,
+                            &mut pending_descs,
                             &mut live,
                             &mut queue,
                         );
@@ -1510,6 +1566,13 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                             waiting_exact_class.entry(guard_class.to_string()).or_default().push((bi, *then));
                         }
                     }
+                    BlockGuard::DescClass(guard_class) => {
+                        if desc_class_live(guard_class, &live_descs, &classes) {
+                            push_block(bi, *then, &mut visited, &mut block_queue);
+                        } else {
+                            waiting_desc_class.entry(guard_class.to_string()).or_default().push((bi, *then));
+                        }
+                    }
                     BlockGuard::DescExact(ty) => {
                         if let Some(&id) = input.desc_ids.get(ty) {
                             let desc_ok = live_descs.contains(&id);
@@ -1566,16 +1629,29 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                     push_block(bi, 0, &mut visited, &mut block_queue);
                 }
             }
+            if let Some(targets) = waiting_recast_src.remove(name.as_str()) {
+                for dst in targets {
+                    push_sym(dst, &mut live, &mut queue);
+                }
+            }
             if let Some(table) = input.witnesses.get(name.as_str()) {
-                mark_desc_ty(&table.receiver, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                 live_witness_syms.push(name.clone());
                 if let Some(v) = table.view {
+                    let first = !live_witnesses_by_view.contains_key(&v);
                     live_witnesses_by_view.entry(v).or_default().push(name.clone());
+                    if first
+                        && let Some(tables) = waiting_view_iface.remove(&v)
+                    {
+                        for t in tables {
+                            push_sym(t, &mut live, &mut queue);
+                        }
+                    }
                 }
                 if iface_value_live
                     && let Some(val) = table.value.as_deref()
                 {
                     push_sym(val.trim_start_matches('@').to_string(), &mut live, &mut queue);
+                    mark_desc_ty(&table.receiver, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                 }
                 let slots: Vec<u32> = live_bound_slots
                     .iter()
@@ -1585,6 +1661,65 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                     .collect();
                 for slot in slots {
                     wake_witness_slot(&name, slot, &mut live, &mut queue);
+                }
+            }
+            if let Some(&view) = view_by_sym.get(name.as_str()) {
+                push_sym(absent_witness(view), &mut live, &mut queue);
+                if let Some(arms) = input.views.get(&view) {
+                    for arm in arms {
+                        let table_sym = arm.table.trim_start_matches('@');
+                        if arm.is_view {
+                            if live_witnesses_by_view.contains_key(&arm.id) {
+                                push_sym(table_sym.to_string(), &mut live, &mut queue);
+                            } else {
+                                waiting_view_iface
+                                    .entry(arm.id)
+                                    .or_default()
+                                    .push(table_sym.to_string());
+                            }
+                        } else {
+                            match input.witnesses.get(table_sym).map(|t| t.receiver.inner()) {
+                                Some(Ty::Class(c)) => {
+                                    if classes.contains(c) {
+                                        push_sym(table_sym.to_string(), &mut live, &mut queue);
+                                    } else {
+                                        waiting_view_class
+                                            .entry(c.clone())
+                                            .or_default()
+                                            .push(table_sym.to_string());
+                                    }
+                                }
+                                Some(Ty::Shape(s)) => {
+                                    if live_shapes.contains(s) {
+                                        push_sym(table_sym.to_string(), &mut live, &mut queue);
+                                    } else {
+                                        waiting_view_shape
+                                            .entry(*s)
+                                            .or_default()
+                                            .push(table_sym.to_string());
+                                    }
+                                }
+                                _ => push_sym(table_sym.to_string(), &mut live, &mut queue),
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(&pair) = recast_by_sym.get(name.as_str())
+                && let Some((arms, fallback)) = input.recasts.get(&pair)
+            {
+                push_sym(fallback.trim_start_matches('@').to_string(), &mut live, &mut queue);
+                for (src, dst) in arms {
+                    let src_bare = src.trim_start_matches('@');
+                    let dst_bare = dst.trim_start_matches('@');
+                    if live.contains(src_bare) {
+                        push_sym(dst_bare.to_string(), &mut live, &mut queue);
+                    } else {
+                        waiting_recast_src
+                            .entry(src_bare.to_string())
+                            .or_default()
+                            .push(dst_bare.to_string());
+                    }
                 }
             }
             if let Some(names) = input.extra.get(name.as_str()) {
@@ -1608,11 +1743,32 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                     waiting_class.entry(cls.clone()).or_default().extend(blks);
                 }
             }
+            if let Some(cls) = input.desc_classes.get(&id)
+                && classes.iter().any(|live_c| (input.derives)(live_c, cls))
+            {
+                let woken_keys: Vec<String> = waiting_desc_class
+                    .keys()
+                    .filter(|k| (input.derives)(cls, k))
+                    .cloned()
+                    .collect();
+                for k in woken_keys {
+                    if let Some(blks) = waiting_desc_class.remove(&k) {
+                        for (bi, b) in blks {
+                            push_block(bi, b, &mut visited, &mut block_queue);
+                        }
+                    }
+                }
+            }
             continue;
         }
         if let Some(class) = pending_classes.pop() {
             if let Some(base) = crate::own::table::native_base(&class) {
                 (input.collect_builtins)(&base, &mut builtins);
+            }
+            if let Some(tables) = waiting_view_class.remove(&class) {
+                for t in tables {
+                    push_sym(t, &mut live, &mut queue);
+                }
             }
             if let Some(blks) = waiting_exact_class.remove(&class) {
                 for (bi, b) in blks {
@@ -1631,6 +1787,18 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                 .collect();
             for k in woken_keys {
                 if let Some(blks) = waiting_class.remove(&k) {
+                    for (bi, b) in blks {
+                        push_block(bi, b, &mut visited, &mut block_queue);
+                    }
+                }
+            }
+            let woken_desc_keys: Vec<String> = waiting_desc_class
+                .keys()
+                .filter(|k| (input.derives)(&class, k) && desc_class_live(k, &live_descs, &classes))
+                .cloned()
+                .collect();
+            for k in woken_desc_keys {
+                if let Some(blks) = waiting_desc_class.remove(&k) {
                     for (bi, b) in blks {
                         push_block(bi, b, &mut visited, &mut block_queue);
                     }
@@ -1659,6 +1827,9 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     Reached {
         bodies: live,
         classes,
+        shapes: live_shapes,
+        live_ifaces: live_witnesses_by_view.keys().copied().collect(),
+        iface_value_live,
         globals: live_globals,
         builtins,
         descs: live_descs,
@@ -1669,6 +1840,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
 enum BlockGuard<'a> {
     Class(&'a str),
     ExactClass(&'a str),
+    DescClass(&'a str),
     DescExact(&'a Ty),
 }
 
@@ -1683,7 +1855,7 @@ fn block_guard<'a>(blk: &'a Block, cond: &Operand) -> Option<BlockGuard<'a>> {
         }
         return match rv {
             RValue::IsInstance { class, .. } => Some(BlockGuard::Class(class.as_str())),
-            RValue::DescIs { ask: DescAsk::Class(class), .. } => Some(BlockGuard::Class(class.as_str())),
+            RValue::DescIs { ask: DescAsk::Class(class), .. } => Some(BlockGuard::DescClass(class.as_str())),
             RValue::IsExactClass { class, .. } => Some(BlockGuard::ExactClass(class.as_str())),
             RValue::DescIs { ask: DescAsk::Exact(ty), .. } => Some(BlockGuard::DescExact(ty)),
             _ => None,
@@ -1751,6 +1923,11 @@ pub fn prune_dead_guards(
     derives: &dyn Fn(&str, &str) -> bool,
 ) {
     let class_live = |k: &str| live.classes.iter().any(|c| derives(c, k));
+    let desc_class_live = |k: &str| {
+        live.descs.iter().any(|id| {
+            desc_classes.get(id).is_some_and(|cls| derives(cls, k) && class_live(cls))
+        })
+    };
     let desc_exact_live = |ty: &Ty| {
         desc_ids.get(ty).is_some_and(|id| {
             live.descs.contains(id) && desc_classes.get(id).is_none_or(|cls| class_live(cls))
@@ -1886,6 +2063,7 @@ pub fn prune_dead_guards(
                 block_guard(blk, cond).is_some_and(|g| match g {
                     BlockGuard::Class(k) => !class_live(k),
                     BlockGuard::ExactClass(k) => !live.classes.contains(k),
+                    BlockGuard::DescClass(k) => !desc_class_live(k),
                     BlockGuard::DescExact(ty) => !desc_exact_live(ty),
                 })
             } else {
@@ -1895,8 +2073,8 @@ pub fn prune_dead_guards(
             for st in &mut blk.stmts {
                 if let StmtKind::Assign(_, rv) = &mut st.kind {
                     let dead = match rv {
-                        RValue::IsInstance { class, .. }
-                        | RValue::DescIs { ask: DescAsk::Class(class), .. } => !class_live(class),
+                        RValue::IsInstance { class, .. } => !class_live(class),
+                        RValue::DescIs { ask: DescAsk::Class(class), .. } => !desc_class_live(class),
                         RValue::IsExactClass { class, .. } => !live.classes.contains(class),
                         RValue::DescIs { ask: DescAsk::Exact(ty), .. } => !desc_exact_live(ty),
                         _ => false,
@@ -1940,6 +2118,9 @@ pub fn prune_dead_guards(
 pub struct Reached {
     pub bodies: HashSet<String>,
     pub classes: HashSet<String>,
+    pub shapes: HashSet<u32>,
+    pub live_ifaces: HashSet<u32>,
+    pub iface_value_live: bool,
     pub globals: HashSet<String>,
     pub builtins: HashSet<Ty>,
     pub descs: HashSet<i64>,

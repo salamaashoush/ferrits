@@ -15,15 +15,124 @@ impl AdapterInput<'_> {
     fn fixed(&self) -> usize { self.sig.params.len() - usize::from(self.sig.rest) }
 }
 
+#[derive(Clone)]
+pub(in crate::build) struct LazyArguments {
+    pub local: LocalId,
+    pub parameters: Vec<LocalId>,
+    pub rest: bool,
+    pub argc: LocalId,
+}
+
 impl<'a> Builder<'a> {
+    pub(in crate::build) fn params_immutable(&self, params: &FormalParameters<'a>) -> bool {
+        if params.rest.is_some() {
+            return false;
+        }
+        let scoping = self.sem().scoping();
+        params.items.iter().all(|p| {
+            if p.initializer.is_some() {
+                return false;
+            }
+            match &p.pattern {
+                BindingPattern::BindingIdentifier(id) => {
+                    let Some(sym) = id.symbol_id.get() else { return false };
+                    !scoping.get_resolved_references(sym).any(|r| r.is_write())
+                }
+                _ => true,
+            }
+        })
+    }
+
+    pub(in crate::build) fn prepare_lazy_arguments(
+        &mut self, parameters: Vec<LocalId>, rest: bool, argc: LocalId,
+    ) {
+        let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
+        self.emit(StmtKind::Assign(Place::Local(arr), RValue::Use(Operand::Const(Const::Null))));
+        self.arguments_local = Some(arr);
+        self.lazy_arguments = Some(LazyArguments { local: arr, parameters, rest, argc });
+    }
+
+    pub(in crate::build) fn lazy_arguments_length(&mut self) -> R<RValue> {
+        let lazy = self.lazy_arguments.clone().expect("lazy_arguments present");
+        let fixed = lazy.parameters.len() - usize::from(lazy.rest);
+        let argc = Operand::Copy(Place::Local(lazy.argc));
+        let fixed_count = if fixed == 0 {
+            Operand::Const(Const::Int(0))
+        } else {
+            let lim = Operand::Const(Const::Int(fixed as i64));
+            let lt = self.into_temp(
+                RValue::Binary(BinOp::Lt, argc.clone(), lim.clone()),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let out = self.temp(Ty::Num, Repr::Int);
+            let (then_b, else_b, join) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: lt, then: then_b, else_: else_b });
+            self.start(then_b);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(argc)));
+            self.terminate(Term::Goto(join));
+            self.start(else_b);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(lim)));
+            self.terminate(Term::Goto(join));
+            self.start(join);
+            Operand::Copy(Place::Local(out))
+        };
+        if lazy.rest {
+            let rest_param = lazy.parameters[fixed];
+            let rest_ty = self.body.ty_of(rest_param).clone();
+            let rest_len = match rest_ty.inner() {
+                Ty::Tuple(items) => Operand::Const(Const::Int(items.len() as i64)),
+                Ty::Array(_) => self.into_temp(
+                    RValue::Len(Operand::Copy(Place::Local(rest_param))),
+                    Ty::Num,
+                    Repr::Int,
+                ),
+                _ => unreachable!("a rest parameter has an array or tuple representation"),
+            };
+            Ok(RValue::Binary(BinOp::Add, fixed_count, rest_len))
+        } else {
+            Ok(RValue::Use(fixed_count))
+        }
+    }
+
+    pub(in crate::build) fn ensure_arguments_local(&mut self) -> R<Option<LocalId>> {
+        let Some(arr) = self.arguments_local else {
+            return Ok(None);
+        };
+        let Some(lazy) = self.lazy_arguments.clone() else {
+            return Ok(Some(arr));
+        };
+        let is_null = self.into_temp(
+            RValue::Binary(BinOp::Eq, Operand::Copy(Place::Local(arr)), Operand::Const(Const::Null)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (build_b, done_b) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: is_null, then: build_b, else_: done_b });
+        self.start(build_b);
+        self.populate_arguments_into(arr, &lazy.parameters, lazy.rest, lazy.argc)?;
+        self.terminate(Term::Goto(done_b));
+        self.start(done_b);
+        Ok(Some(arr))
+    }
+
     pub(in crate::build) fn materialize_arguments(
         &mut self, parameters: &[LocalId], rest: bool, argc: LocalId,
+    ) -> R<()> {
+        let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
+        self.populate_arguments_into(arr, parameters, rest, argc)?;
+        self.arguments_local = Some(arr);
+        self.lazy_arguments = None;
+        Ok(())
+    }
+
+    fn populate_arguments_into(
+        &mut self, arr: LocalId, parameters: &[LocalId], rest: bool, argc: LocalId,
     ) -> R<()> {
         let made = self.into_temp(
             RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
             Ty::Array(Arc::new(Ty::Unknown)), Repr::F64,
         );
-        let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
         self.emit(StmtKind::Assign(Place::Local(arr), RValue::Use(made)));
         let recv = Operand::Copy(Place::Local(arr));
         let fixed = parameters.len() - usize::from(rest);
@@ -57,7 +166,6 @@ impl<'a> Builder<'a> {
                 _ => unreachable!("a rest parameter has an array or tuple representation"),
             }
         }
-        self.arguments_local = Some(arr);
         Ok(())
     }
 
@@ -448,7 +556,7 @@ impl<'a> Builder<'a> {
             }
         }
         if captures_arguments {
-            match self.arguments_local {
+            match self.ensure_arguments_local()? {
                 Some(l) => env_values.push(Operand::Copy(Place::Local(l))),
                 None => {
                     return err(
@@ -968,6 +1076,7 @@ impl<'a> Builder<'a> {
     ) -> R<Body> {
         let name = lam.ll_name.trim_start_matches('@').to_string();
         self.arguments_local = None;
+        self.lazy_arguments = None;
         let env;
         match frame {
             // A coroutine takes its frame and reads everything out of it.
@@ -1150,7 +1259,11 @@ impl<'a> Builder<'a> {
         {
             let shift = 1 + usize::from(lam.this_param.is_some());
             let parameters = self.body.params[shift..shift + lam.params.len()].to_vec();
-            self.materialize_arguments(&parameters, lam.rest, argc)?;
+            if frame.is_none() && self.params_immutable(params) {
+                self.prepare_lazy_arguments(parameters, lam.rest, argc);
+            } else {
+                self.materialize_arguments(&parameters, lam.rest, argc)?;
+            }
         }
 
         if frame.is_none() {
@@ -1373,6 +1486,7 @@ impl<'a> Builder<'a> {
         self.unwind_entry.clear();
         self.cleanups.clear();
         self.arguments_local = None;
+        self.lazy_arguments = None;
 
         let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
         self.body.params.push(fr);
@@ -1812,6 +1926,7 @@ impl<'a> Builder<'a> {
             this_local: self.this_local.take(),
             detached: std::mem::take(&mut self.detached),
             arguments_local: self.arguments_local.take(),
+            lazy_arguments: self.lazy_arguments.take(),
         }
     }
 
@@ -1827,6 +1942,7 @@ impl<'a> Builder<'a> {
         self.this_local = s.this_local;
         self.detached = s.detached;
         self.arguments_local = s.arguments_local;
+        self.lazy_arguments = s.lazy_arguments;
         self.reachable = s.reachable;
         self.dead = s.dead;
         self.guarded = s.guarded;

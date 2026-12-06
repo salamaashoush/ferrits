@@ -294,7 +294,8 @@ impl<'a> Builder<'a> {
     /// Each stage is kept going past what it refused, so the answer is the
     /// whole list and not the first of it.
     pub fn build_all(&mut self) -> Result<Vec<Body>, Vec<Error>> {
-        let stages: [Stage<'a>; 6] = [
+        self.defer_witnesses = true;
+        let stages: [Stage<'a>; 5] = [
             Self::build_functions,
             Self::build_classes,
             Self::build_spawners,
@@ -303,31 +304,261 @@ impl<'a> Builder<'a> {
             // dead-code walk keeps it: nothing in the module names them, the
             // caller being `ts_worker_start` through a pointer.
             Self::build_workers,
-            // Last, because a witness entry lowered by any body above may ask
-            // for one.
-            Self::build_detached,
         ];
         let mut bodies = Vec::new();
         for stage in stages {
             let built = stage(self);
             bodies.extend(self.kept(built).unwrap_or_default());
         }
-        self.settle_ctor_unboxers();
-        self.settle_recasts();
-        // `settle_recasts` can request additional witness entries whose
-        // unbound method thunks queue detached bodies, so drain them too.
-        while !self.detached_wanted.is_empty() || !self.deferred_ctor_unboxers.is_empty() {
-            if !self.detached_wanted.is_empty() {
-                let built = self.build_detached();
-                bodies.extend(self.kept(built).unwrap_or_default());
-            }
-            self.settle_ctor_unboxers();
-            self.settle_recasts();
-        }
-        // Lambdas are lifted out of the expressions that made them.
+        // Lambdas and helpers lifted while lowering user bodies.
         bodies.extend(std::mem::take(&mut self.extra));
+        // Demand-driven fixpoint: materialize only the views, recasts, witness
+        // slots, detached methods, and constructor unboxers reachable from
+        // `main` + workers, avoiding building hundreds of thousands of dead
+        // witness adapters before `reach(pre)` discards them.
+        self.settle_live_witnesses(&mut bodies);
+        self.defer_witnesses = false;
         self.stub_unbuilt_methods(&mut bodies);
         if self.refusals.is_empty() { Ok(bodies) } else { Err(std::mem::take(&mut self.refusals)) }
+    }
+
+    fn settle_live_witnesses(&mut self, bodies: &mut Vec<Body>) {
+        // Ensure every declared recast pair is present in `self.recasts` (with
+        // empty arms initially) so `mir::reachable_bodies` recognises
+        // `ts.recast.<from>.<to>` symbols as live demands.
+        for (&pair, fallback) in &self.recast_pairs {
+            self.recasts.entry(pair).or_insert_with(|| (Vec::new(), fallback.clone()));
+        }
+
+        let mut class_roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for name in ["Error", "CancellationError"] {
+            if self.a.classes.contains_key(name) {
+                class_roots.insert(name.to_string());
+            }
+        }
+        class_roots.extend(self.a.synth_errors.iter().cloned());
+        let shape_roots: HashSet<u32> = if self.a.napi_addons.is_empty() {
+            HashSet::default()
+        } else {
+            (0..self.a.shapes.len() as u32).collect()
+        };
+        let mut wasm_roots: Vec<String> = Vec::new();
+        for inst in &self.a.wasm {
+            for (k, imp) in inst.module.imports.iter().enumerate() {
+                if matches!(imp.ty, crate::wasm::ExternTy::Func(_))
+                    && let Some(crate::wasm::Bind::Module { file, name }) = inst.binds.get(k)
+                    && let Some(key) = self
+                        .a
+                        .exports
+                        .get(*file as usize)
+                        .and_then(|e| e.get(name))
+                        .and_then(|e| e.func.as_ref())
+                {
+                    wasm_roots.push(format!("ts.{key}.thunk"));
+                }
+            }
+        }
+        let global_tys: HashMap<String, Ty> = self.global_types().into_iter().collect();
+        let collect_builtins = |_: &Ty, _: &mut HashSet<Ty>| {};
+        let collect_rt_builtins = |_: &str, _: &mut HashSet<Ty>| {};
+        let derives = |sub: &str, base: &str| crate::infer::Infer::derives_from(self.a, sub, base);
+        let dispatch = |concrete: &str, base: &str, slot: u32| -> Option<String> {
+            if !crate::infer::Infer::derives_from(self.a, concrete, base) {
+                return None;
+            }
+            let ci = self.a.classes.get(base)?;
+            let m = slot.checked_sub(2).and_then(|i| ci.vslots.get(i as usize))?;
+            let sub = self.a.classes.get(concrete)?;
+            if sub.abstract_members.contains(m) {
+                return None;
+            }
+            self.a.slot_impl(concrete, m)
+        };
+
+        // Precompute `desc_ids` / `desc_classes` using `Analysis::described_ids()`
+        // prefix order (matching `RValue::DescId` switch arms and `emit.rs`),
+        // appending any builder-only `SumNew` types incrementally as witness
+        // adapters and detached bodies are materialized.
+        let mut desc_list: Vec<Ty> = self.a.described_ids();
+        let mut desc_seen: HashSet<Ty> = desc_list.iter().cloned().collect();
+        let mut desc_ids: HashMap<Ty, i64> = desc_list
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| (ty.clone(), i as i64))
+            .collect();
+        let mut desc_classes: HashMap<i64, String> = desc_list
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ty)| match ty {
+                Ty::Class(c) => Some((i as i64, c.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut desc_roots: HashSet<i64> = HashSet::default();
+        let root_tys = [
+            Ty::Str,
+            Ty::Dict(Arc::new(Ty::Unknown)),
+            Ty::Array(Arc::new(Ty::Unknown)),
+        ];
+        for root_ty in &root_tys {
+            if let Some(&id) = desc_ids.get(root_ty) {
+                desc_roots.insert(id);
+            }
+        }
+        for c in &class_roots {
+            if let Some(&id) = desc_ids.get(&Ty::Class(c.clone())) {
+                desc_roots.insert(id);
+            }
+        }
+        let mut scanned_bodies: usize = 0;
+
+        loop {
+            if scanned_bodies < bodies.len() {
+                let mut fresh_descs: std::collections::BTreeSet<Ty> =
+                    std::collections::BTreeSet::new();
+                for b in &bodies[scanned_bodies..] {
+                    for blk in &b.blocks {
+                        for st in &blk.stmts {
+                            if let StmtKind::Assign(_, RValue::SumNew { desc: Some(t), .. })
+                            | StmtKind::Eval(RValue::SumNew { desc: Some(t), .. }) = &st.kind
+                                && !desc_seen.contains(t)
+                            {
+                                fresh_descs.insert(t.clone());
+                            }
+                        }
+                    }
+                }
+                scanned_bodies = bodies.len();
+                if !fresh_descs.is_empty() {
+                    for ty in
+                        crate::infer::with_descendants(self.a, fresh_descs.into_iter().collect())
+                    {
+                        if desc_seen.insert(ty.clone()) {
+                            let id = desc_list.len() as i64;
+                            desc_ids.insert(ty.clone(), id);
+                            if let Ty::Class(c) = &ty {
+                                desc_classes.insert(id, c.clone());
+                                if class_roots.contains(c) {
+                                    desc_roots.insert(id);
+                                }
+                            } else if root_tys.contains(&ty) {
+                                desc_roots.insert(id);
+                            }
+                            desc_list.push(ty);
+                        }
+                    }
+                }
+            }
+            for (&pair, fallback) in &self.recast_pairs {
+                self.recasts.entry(pair).or_insert_with(|| (Vec::new(), fallback.clone()));
+            }
+            let mut roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for body in bodies.iter() {
+                if body.is_entry || body.is_worker {
+                    roots.insert(body.name.trim_start_matches('@').to_string());
+                }
+            }
+            for r in &wasm_roots {
+                roots.insert(r.clone());
+            }
+            let mut extra: HashMap<String, Vec<String>> = HashMap::default();
+            for name in &self.fn_thunks {
+                if let Some(sig) = self.a.fns.get(name) {
+                    extra
+                        .entry(format!("ts.{name}.thunk"))
+                        .or_default()
+                        .push(sig.ll_name.trim_start_matches('@').to_string());
+                }
+            }
+            let live = {
+                let analysis = self.a;
+                let envs = &self.envs;
+                let frames = &self.frames;
+                let field_ty = |owner: &FieldOwner, index: u32| -> Option<&Ty> {
+                    let i = index as usize;
+                    match owner {
+                        FieldOwner::Class(c) => analysis.classes.get(c)?.fields.get(i).map(|f| &f.ty),
+                        FieldOwner::Shape(s) | FieldOwner::Tuple(s) => {
+                            analysis.shapes.get(*s as usize)?.fields.get(i).map(|f| &f.ty)
+                        }
+                        FieldOwner::Env(e) => envs.get(*e as usize)?.get(i).map(|s| &s.ty),
+                        FieldOwner::Frame(f) => frames.get(*f as usize)?.get(i).map(|s| &s.ty),
+                        _ => None,
+                    }
+                };
+                let reach_in = crate::mir::ReachInput {
+                    roots: &roots,
+                    class_roots: &class_roots,
+                    shape_roots: &shape_roots,
+                    extra: &extra,
+                    witnesses: &self.witnesses,
+                    views: &self.views,
+                    recasts: &self.recasts,
+                    desc_ids: &desc_ids,
+                    desc_classes: &desc_classes,
+                    desc_roots: &desc_roots,
+                    global_tys: &global_tys,
+                    dispatch: &dispatch,
+                    derives: &derives,
+                    collect_builtins: &collect_builtins,
+                    field_ty: &field_ty,
+                    collect_rt_builtins: &collect_rt_builtins,
+                };
+                crate::mir::reachable_bodies(bodies, &reach_in)
+            };
+
+            let mut changed = false;
+
+            // 1. Materialize view arms only for live views and live shapes/classes/ifaces.
+            let wanted_views: Vec<u32> = self.wanted_views.iter().copied().collect();
+            for view in wanted_views {
+                if live.bodies.contains(&format!("ts.view.{view}"))
+                    && self.materialize_view_arms(view, &live.shapes, &live.classes, &live.live_ifaces)
+                {
+                    changed = true;
+                }
+            }
+
+            // 2. Materialize recast arms only for live recast pairs and live source witnesses.
+            let recast_pairs: Vec<((u32, u32), String)> =
+                self.recast_pairs.iter().map(|(&k, v)| (k, v.clone())).collect();
+            for ((from, to), fallback) in recast_pairs {
+                if live.bodies.contains(&format!("ts.recast.{from}.{to}"))
+                    && self.materialize_recast_arms(from, to, &fallback, &live.bodies)
+                {
+                    changed = true;
+                }
+            }
+
+            // 3. Materialize witness value/entry/property adapters only for live tables & slots.
+            if self.materialize_witness_slots(&live) {
+                changed = true;
+            }
+
+            // 4. Materialize detached methods queued by built bodies.
+            if !self.detached_wanted.is_empty() {
+                let built = self.build_detached();
+                let kept = self.kept(built).unwrap_or_default();
+                if !kept.is_empty() {
+                    bodies.extend(kept);
+                    changed = true;
+                }
+            }
+            // 4b. Once live views/recasts/witnesses have converged, settle any
+            // deferred constructor unboxers (which inspect `self.witnesses`).
+            if !changed && !self.deferred_ctor_unboxers.is_empty() {
+                self.settle_ctor_unboxers();
+                changed = true;
+            }
+
+            if !self.extra.is_empty() {
+                bodies.extend(std::mem::take(&mut self.extra));
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// Emit unreachable stubs for statically referenced methods/functions whose
@@ -903,7 +1134,12 @@ impl<'a> Builder<'a> {
         if sig.reads_arguments {
             let shift = self.body.params.len() - sig.params.len() - 1;
             let parameters = self.body.params[shift..shift + sig.params.len()].to_vec();
-            self.materialize_arguments(&parameters, sig.rest, self.argc.expect("arguments needs a count"))?;
+            let argc = self.argc.expect("arguments needs a count");
+            if self.params_immutable(params) {
+                self.prepare_lazy_arguments(parameters, sig.rest, argc);
+            } else {
+                self.materialize_arguments(&parameters, sig.rest, argc)?;
+            }
         }
         self.parameter_defaults(params, &sig.params, &sig.param_repr)?;
         self.scoped(&fbody.statements)?;
@@ -1841,7 +2077,12 @@ impl<'a> Builder<'a> {
         if sig.reads_arguments {
             let shift = self.body.params.len() - sig.params.len() - 1;
             let parameters = self.body.params[shift..shift + sig.params.len()].to_vec();
-            self.materialize_arguments(&parameters, sig.rest, self.argc.expect("arguments needs a count"))?;
+            let argc = self.argc.expect("arguments needs a count");
+            if self.params_immutable(params) {
+                self.prepare_lazy_arguments(parameters, sig.rest, argc);
+            } else {
+                self.materialize_arguments(&parameters, sig.rest, argc)?;
+            }
         }
         self.parameter_defaults(params, &sig.params, &sig.param_repr)?;
         self.scoped(&fbody.statements)?;
@@ -1980,6 +2221,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn reserve_argc(&mut self, needed: bool) {
         self.argc = None;
         self.arguments_local = None;
+        self.lazy_arguments = None;
         if !needed {
             return;
         }
@@ -2065,7 +2307,12 @@ impl<'a> Builder<'a> {
         if sig.reads_arguments {
             let shift = self.body.params.len() - sig.params.len() - 1;
             let parameters = self.body.params[shift..shift + sig.params.len()].to_vec();
-            self.materialize_arguments(&parameters, sig.rest, self.argc.expect("arguments needs a count"))?;
+            let argc = self.argc.expect("arguments needs a count");
+            if self.params_immutable(params) {
+                self.prepare_lazy_arguments(parameters, sig.rest, argc);
+            } else {
+                self.materialize_arguments(&parameters, sig.rest, argc)?;
+            }
         }
         self.parameter_defaults(params, &sig.params, &sig.param_repr)?;
         // A concise arrow answers with its expression, so what would be the

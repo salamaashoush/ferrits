@@ -36,7 +36,18 @@ static inline int elem_needs_rc_any(int32_t any, void *v) {
   return 1;
 #else
   if (!v || v == tsi_null) return 0;
-  if (any == TSI_ANY_UNKNOWN && !tsi_num_is_cell(v)) return 0;
+  if (any == TSI_ANY_UNKNOWN) {
+    if (!tsi_num_is_cell(v)) return 0;
+    const uintptr_t w = (uintptr_t)v;
+    const uint32_t tag = (uint32_t)(w & 7u);
+    if (tag) {
+      if (tag == tsi_unknown_tag[TSI_UNK_BOOL]) return 0;
+      if (tag == tsi_unknown_tag[TSI_UNK_STR]) {
+        const TsString *s = (const TsString *)(w & ~(uintptr_t)7u);
+        if (!s || tsi_rc_read(&s->rc) == TS_RC_PERSISTENT) return 0;
+      }
+    }
+  }
   return 1;
 #endif
 }
@@ -45,10 +56,10 @@ static inline int elem_needs_rc(const TsElemOps *ops, void *v) {
   return elem_needs_rc_any(ops->any, v);
 }
 
-// Heap-allocated small arrays carry a 32-byte (4-word) inline buffer directly
-// behind the 56-byte `TsArray` header (88 bytes total, fitting a single bump
+// Heap-allocated small arrays carry a 48-byte (6-word) inline buffer directly
+// behind the 56-byte `TsArray` header (104 bytes total, fitting a single bump
 // size class). `struct TsArray` itself stays 56 bytes for embedded/stack uses.
-#define TS_ARRAY_INLINE_BYTES 32
+#define TS_ARRAY_INLINE_BYTES 48
 
 typedef struct {
   TsArray a;
@@ -113,8 +124,8 @@ static inline void array_set_eops(TsArray *a, const TsElemOps *eops) {
 }
 
 TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops) {
-  // Small arrays up to 32 bytes of payload live in a single `TsHeapArray`
-  // block (88 bytes) with zero separate payload allocation or free.
+  // Small arrays up to 48 bytes of payload live in a single `TsHeapArray`
+  // block (104 bytes) with zero separate payload allocation or free.
   if (elem_size > 0 && elem_size <= TS_ARRAY_INLINE_BYTES && len >= 0
       && (size_t)len <= (size_t)(TS_ARRAY_INLINE_BYTES / (size_t)elem_size)) {
     TsHeapArray *ha = tsi_bump_k(sizeof(TsHeapArray), TS_K_ARRAY_HDR);
@@ -270,6 +281,17 @@ void ts_array_drop(TsArray *a) {
   // way a thread-local value carries it. A shared array reaches its last
   // reference from below, which leaves a zero that means persistent.
   tsi_stat_rc(TS_RCS_ARR, TS_RCS_FREED);
+  if (__builtin_expect(a->len == 0 && !a->owner
+                       && ((uint32_t)a->kind
+                           & (TS_BUFFERED | TS_ARRAY_MATCH | TS_ARRAY_TEMPLATE | TS_ARRAY_INLINE))
+                              == TS_ARRAY_INLINE
+                       && array_uses_inline(a), 0)) {
+#ifdef TS_RC_CHECK
+    memset(a, TS_POISON, sizeof(TsHeapArray));
+#endif
+    tsi_bump_free(a, sizeof(TsHeapArray));
+    return;
+  }
   a->rc = 1;
   array_free(a);
 }
@@ -452,8 +474,20 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
       }
     }
   }
-  if ((uint32_t)a->kind & TS_BUFFERED) tsi_cycle_free((TsCounted *)a);
-  else tsi_array_free_blocks(a);
+  if ((uint32_t)a->kind & TS_BUFFERED) {
+    tsi_cycle_free((TsCounted *)a);
+  } else if (__builtin_expect(!a->owner
+                              && ((uint32_t)a->kind
+                                  & (TS_ARRAY_MATCH | TS_ARRAY_TEMPLATE | TS_ARRAY_INLINE))
+                                     == TS_ARRAY_INLINE
+                              && array_uses_inline(a), 1)) {
+#ifdef TS_RC_CHECK
+    memset(a, TS_POISON, sizeof(TsHeapArray));
+#endif
+    tsi_bump_free(a, sizeof(TsHeapArray));
+  } else {
+    tsi_array_free_blocks(a);
+  }
 }
 
 // What a frame array holds, let go where the frame's local dies. The array
@@ -1576,8 +1610,7 @@ uint32_t tsi_sum_hash(void *p, int64_t slots) {
     case TSI_SUM_DESC: {
       int64_t id;
       void *held;
-      memcpy(&id, x, sizeof id);
-      memcpy(&held, (const char *)x + 8, sizeof held);
+      tsi_desc_unpack(x, &id, &held);
       if (id == tsi_bigint_desc) return tsi_bigint_hash((const TsBigInt *)held);
       held = tsi_desc_identity(held, id);
       return addr_hash(held);
@@ -1682,8 +1715,13 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   m->query = NULL;
   m->poisoned = 0;
   m->iterators = 0;
-  m->cap = 0;
-  m->entries = NULL;
+  if (key_kind == TS_MAP_KEY_STR) {
+    m->cap = TS_MAP_INLINE;
+    m->entries = m->inline_entries;
+  } else {
+    m->cap = 0;
+    m->entries = NULL;
+  }
   m->index_cap = 1;
   m->index = map_no_index;
   return m;
@@ -1753,7 +1791,12 @@ static void map_reindex(TsMap *m, int64_t new_cap) {
 refill:;
   for (int64_t i = 0; i < m->used; i++) {
     if (m->entries[i].live != MAP_LIVE) continue;
-    uint64_t slot = m->entries[i].hash & (uint64_t)(new_cap - 1);
+    uint32_t h = m->entries[i].hash;
+    if (!h && m->key_kind == TS_MAP_KEY_STR) {
+      h = str_hash(m->entries[i].ks);
+      m->entries[i].hash = h;
+    }
+    uint64_t slot = h & (uint64_t)(new_cap - 1);
     while (m->index[slot]) slot = (slot + 1) & (uint64_t)(new_cap - 1);
     m->index[slot] = (uint32_t)(i + 1);
   }
@@ -1789,10 +1832,38 @@ static void map_compact(TsMap *m) {
   m->used = w;
 }
 
+// Two keys whose hashes agree, compared by their bytes. Out of line because
+// what a probe by a string wants inline is the identity test in front of it,
+// which is what `m.get(keys[i])` hits every time; a key spelled twice pays
+// this call and the `memcmp` it makes either way.
+__attribute__((noinline)) static int str_key_eq(TsString *a, TsString *b) {
+  return a->len == b->len && tsi_bytes_eq(tsi_bytes(a), tsi_bytes(b), (size_t)a->len);
+}
+
+// Small string-keyed tables stay in linear-inline mode (`index == map_no_index`,
+// `used <= TS_MAP_INLINE`) so tiny option objects and records never hash keys
+// or zero an index table.
+static inline MapEntry *map_find_str_linear(TsMap *m, TsString *ks) {
+  MapEntry *entries = m->entries;
+  const int64_t used = m->used;
+  const uint32_t khash = (uint32_t)__atomic_load_n(&ks->hash, __ATOMIC_RELAXED);
+  for (int64_t i = 0; i < used; i++) {
+    MapEntry *e = &entries[i];
+    if (e->live != MAP_LIVE) continue;
+    if (e->ks == ks) return e;
+    if (khash && e->hash && e->hash != khash) continue;
+    if (e->ks->len == ks->len && str_key_eq(e->ks, ks)) return e;
+  }
+  return NULL;
+}
+
 // The index never names a dead entry: a delete zeroes its slot and rebuilds
 // the index, a clear zeroes the whole of it, and a rebuild skips what is not
 // live. So a probe reads the entry's hash and its key and nothing else.
 static MapEntry *map_find_hashed(TsMap *m, uint32_t h, double kn, TsString *ks) {
+  if (m->key_kind == TS_MAP_KEY_STR && m->index == map_no_index) {
+    return ks ? map_find_str_linear(m, ks) : NULL;
+  }
   uint64_t mask = (uint64_t)(m->index_cap - 1);
   uint64_t slot = h & mask;
   while (m->index[slot]) {
@@ -1804,6 +1875,9 @@ static MapEntry *map_find_hashed(TsMap *m, uint32_t h, double kn, TsString *ks) 
 }
 
 static MapEntry *map_find_entry(TsMap *m, double kn, TsString *ks) {
+  if (m->key_kind == TS_MAP_KEY_STR && m->index == map_no_index) {
+    return ks ? map_find_str_linear(m, ks) : NULL;
+  }
   return map_find_hashed(m, map_hash(m, kn, ks), kn, ks);
 }
 
@@ -1844,14 +1918,6 @@ static inline MapEntry *map_find_num(TsMap *m, uint32_t h, double kn, int nan) {
     slot = (slot + 1) & mask;
   }
   return NULL;
-}
-
-// Two keys whose hashes agree, compared by their bytes. Out of line because
-// what a probe by a string wants inline is the identity test in front of it,
-// which is what `m.get(keys[i])` hits every time; a key spelled twice pays
-// this call and the `memcmp` it makes either way.
-__attribute__((noinline)) static int str_key_eq(TsString *a, TsString *b) {
-  return a->len == b->len && tsi_bytes_eq(tsi_bytes(a), tsi_bytes(b), (size_t)a->len);
 }
 
 // A table keyed by strings never holds `undefined`, a store of one being a
@@ -1924,7 +1990,8 @@ static uint64_t *global_record_resolve(TsMap *m, TsString *key) {
     if (!value) return NULL;
     ts_map_set_str(m, key, (uint64_t)(uintptr_t)value);
     if (m->vops && m->vops->drop) m->vops->drop(value);
-    MapEntry *entry = map_find_str(m, str_hash(key), key);
+    MapEntry *entry = m->index == map_no_index ? map_find_str_linear(m, key)
+                                               : map_find_str(m, str_hash(key), key);
     return entry ? &entry->val : NULL;
   }
   return NULL;
@@ -1936,7 +2003,7 @@ static uint64_t *global_record_resolve(TsMap *m, TsString *key) {
 void ts_map_poison_str(TsMap *m, TsString *key, void *cell) {
   tsi_unknown_ops->dup(cell);
   uint32_t h = str_hash(key);
-  MapEntry *e = map_find_str(m, h, key);
+  MapEntry *e = m->index == map_no_index ? map_find_str_linear(m, key) : map_find_str(m, h, key);
   if (!e && m->poisoned) e = map_find_poisoned(m, 0, key);
   if (e) {
     const TsElemOps *vops = entry_vops(m, e);
@@ -1973,16 +2040,28 @@ void ts_map_whole(TsMap *m) {
 // `key in record`, which a poisoned name answers as node does.
 int32_t ts_map_has_str(TsMap *m, TsString *key) {
   if (!key) return 0;
-  if (map_find_str(m, str_hash(key), key)) return 1;
+  MapEntry *entry = m->index == map_no_index ? map_find_str_linear(m, key)
+                                             : map_find_str(m, str_hash(key), key);
+  if (entry) return 1;
   return m->poisoned && map_find_poisoned(m, 0, key);
+}
+
+__attribute__((noinline)) static uint64_t *map_slot_str_indexed(TsMap *m, TsString *key) {
+  MapEntry *entry = map_find_str(m, str_hash(key), key);
+  if (!entry && m->property_get && global_record_count) return global_record_resolve(m, key);
+  return entry ? &entry->val : NULL;
 }
 
 uint64_t *ts_map_slot_str(TsMap *m, TsString *key) {
   map_want_kind(m, TS_MAP_KEY_STR);
   if (!key) return NULL;
-  MapEntry *entry = map_find_str(m, str_hash(key), key);
-  if (!entry && m->property_get && global_record_count) return global_record_resolve(m, key);
-  return entry ? &entry->val : NULL;
+  if (__builtin_expect(m->index == map_no_index, 1)) {
+    MapEntry *entry = m->used ? map_find_str_linear(m, key) : NULL;
+    if (!entry && __builtin_expect(m->property_get && global_record_count, 0))
+      return global_record_resolve(m, key);
+    return entry ? &entry->val : NULL;
+  }
+  return map_slot_str_indexed(m, key);
 }
 
 // A table keyed by a sum holds a number as a cell under the sum's tag for
@@ -2337,6 +2416,24 @@ static inline uint64_t *map_add(TsMap *m, uint32_t h, double kn, TsString *ks) {
 }
 
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
+  if (m->key_kind == TS_MAP_KEY_STR && m->index == map_no_index) {
+    MapEntry *found = m->used ? map_find_str_linear(m, ks) : NULL;
+    if (found) return map_replace(m, found);
+    if (__builtin_expect(m->poisoned == 0 && m->used < TS_MAP_INLINE, 1)) {
+      map_str_dup_fast(ks);
+      MapEntry *e = &m->entries[m->used++];
+      e->kn = 0;
+      e->ks = ks;
+      e->val = 0;
+      e->hash = (uint32_t)__atomic_load_n(&ks->hash, __ATOMIC_RELAXED);
+      e->live = MAP_LIVE;
+      e->enumerable = 1;
+      e->kept = 0;
+      m->len++;
+      return &e->val;
+    }
+    return map_add(m, str_hash(ks), 0, ks);
+  }
   uint32_t h = map_hash(m, kn, ks);
   MapEntry *found = map_find_hashed(m, h, kn, ks);
   return found ? map_replace(m, found) : map_add(m, h, kn, ks);
@@ -2383,28 +2480,62 @@ void ts_map_set_f64(TsMap *m, double key, uint64_t bits) {
   *slot = bits;
 }
 
-void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
-  map_want_kind(m, TS_MAP_KEY_STR);
-  map_value_dup(m, bits);
+__attribute__((noinline)) static void map_set_str_slow(TsMap *m, TsString *key, uint64_t bits) {
   uint32_t h = str_hash(key);
-  MapEntry *found = map_find_str(m, h, key);
+  MapEntry *found = m->index == map_no_index ? NULL : map_find_str(m, h, key);
   uint64_t *slot = found ? map_replace(m, found) : map_add(m, h, 0, key);
   *slot = bits;
 }
 
+void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
+  map_want_kind(m, TS_MAP_KEY_STR);
+  map_value_dup(m, bits);
+  if (__builtin_expect(m->index == map_no_index, 1)) {
+    MapEntry *found = m->used ? map_find_str_linear(m, key) : NULL;
+    if (found) {
+      *map_replace(m, found) = bits;
+      return;
+    }
+    if (__builtin_expect(m->poisoned == 0 && m->used < TS_MAP_INLINE, 1)) {
+      map_str_dup_fast(key);
+      MapEntry *e = &m->entries[m->used++];
+      e->kn = 0;
+      e->ks = key;
+      e->val = bits;
+      e->hash = (uint32_t)__atomic_load_n(&key->hash, __ATOMIC_RELAXED);
+      e->live = MAP_LIVE;
+      e->enumerable = 1;
+      e->kept = 0;
+      m->len++;
+      return;
+    }
+  }
+  map_set_str_slow(m, key, bits);
+}
+
 int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
-  uint32_t h = map_hash(m, kn, ks);
-  uint64_t slot = h & (uint64_t)(m->index_cap - 1);
-  while (m->index[slot]) {
-    MapEntry *e = &m->entries[m->index[slot] - 1];
-    if (e->live && e->hash == h && map_eq(m, e, kn, ks)) {
+  if (m->key_kind == TS_MAP_KEY_STR && m->index == map_no_index) {
+    MapEntry *e = ks ? map_find_str_linear(m, ks) : NULL;
+    if (e) {
       map_bury(m, e);
       e->live = 0;
       m->len--;
-      map_unindex(m, slot);
       return 1;
     }
-    slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
+  } else {
+    uint32_t h = map_hash(m, kn, ks);
+    uint64_t slot = h & (uint64_t)(m->index_cap - 1);
+    while (m->index[slot]) {
+      MapEntry *e = &m->entries[m->index[slot] - 1];
+      if (e->live && e->hash == h && map_eq(m, e, kn, ks)) {
+        map_bury(m, e);
+        e->live = 0;
+        m->len--;
+        map_unindex(m, slot);
+        return 1;
+      }
+      slot = (slot + 1) & (uint64_t)(m->index_cap - 1);
+    }
   }
   MapEntry *e = m->poisoned ? map_find_poisoned(m, kn, ks) : NULL;
   if (!e) return 0;
@@ -2486,6 +2617,15 @@ void ts_map_drop(TsMap *m) {
   tsi_stat_rc(TS_RCS_MAP, TS_RCS_FREED);
   MapEntry *entries = m->entries;
   const int64_t used = m->used;
+  if (__builtin_expect(used == 0 && !((uint32_t)m->kind & TS_BUFFERED)
+                       && (!entries || entries == m->inline_entries)
+                       && (m->index == map_no_index || m->index == m->inline_index), 0)) {
+#ifdef TS_RC_CHECK
+    memset(m, TS_POISON, sizeof(TsMap));
+#endif
+    tsi_bump_free(m, sizeof(TsMap));
+    return;
+  }
   const int32_t key_kind = m->key_kind;
   const TsElemOps *vops = m->vops;
   const int32_t poisoned = m->poisoned;
@@ -2526,8 +2666,17 @@ void ts_map_drop(TsMap *m) {
       else map_drop_kept(&entries[i]);
     }
   }
-  if ((uint32_t)m->kind & TS_BUFFERED) tsi_cycle_free((TsCounted *)m);
-  else tsi_map_free_blocks(m);
+  if ((uint32_t)m->kind & TS_BUFFERED) {
+    tsi_cycle_free((TsCounted *)m);
+  } else if (__builtin_expect((!m->entries || m->entries == m->inline_entries)
+                              && (m->index == map_no_index || m->index == m->inline_index), 1)) {
+#ifdef TS_RC_CHECK
+    memset(m, TS_POISON, sizeof(TsMap));
+#endif
+    tsi_bump_free(m, sizeof(TsMap));
+  } else {
+    tsi_map_free_blocks(m);
+  }
 }
 
 // The collector separates releasing children from freeing storage so every
@@ -2985,7 +3134,8 @@ TsString *ts_record_walk_key(TsMap *m, TsArray *order, TsArray *names, int64_t i
     return e->ks;
   }
   if (!e->kept) return NULL;
-  const MapEntry *now = map_find_str(m, str_hash(e->ks), e->ks);
+  const MapEntry *now = m->index == map_no_index ? map_find_str_linear(m, e->ks)
+                                                 : map_find_str(m, str_hash(e->ks), e->ks);
   if (!now && m->poisoned) now = map_find_poisoned(m, 0, e->ks);
   if (!now || !now->enumerable) return NULL;
   ts_str_dup(now->ks);
@@ -3401,8 +3551,7 @@ static int unknown_into_slot(const TsElemOps *ops, void *value, uint64_t *stored
       if (slot != TSI_UNK_DESC) return 0;
       int64_t id = 0;
       void *inner = NULL;
-      memcpy(&id, bare, sizeof id);
-      memcpy(&inner, (char *)bare + 8, sizeof inner);
+      tsi_desc_unpack(bare, &id, &inner);
       if (ops->desc < 0 || !tsi_desc_assignable(id, ops->desc)) return 0;
       if (ops->dup && inner) ops->dup(inner);
       *stored = (uint64_t)(uintptr_t)inner;
@@ -4002,6 +4151,44 @@ void ts_map_extend(TsMap *into, TsMap *from) {
       && into->key_kind == TS_MAP_KEY_STR && from->key_kind == TS_MAP_KEY_STR && from->len > 0) {
     if (into->used == 0) {
       const int32_t need = from->len;
+      const TsElemOps *vops = into->vops;
+      void (*vdup)(void *) = vops ? vops->dup : NULL;
+      const int32_t vany = vops ? vops->any : TSI_ANY_NONE;
+      const MapEntry *src = from->entries;
+      const int64_t from_used = from->used;
+      if (need <= TS_MAP_INLINE && into->index == map_no_index) {
+        if (into->entries != into->inline_entries) {
+          if (into->entries) map_block_free(into, into->entries, sizeof(MapEntry) * (size_t)into->cap);
+          into->cap = TS_MAP_INLINE;
+          into->entries = into->inline_entries;
+        }
+        MapEntry *dst = into->entries;
+        int32_t w = 0;
+        for (int64_t i = 0; i < from_used; i++) {
+          const MapEntry *e = &src[i];
+          if (!e->live) continue;
+          TsString *ks = e->ks;
+          map_str_dup_fast(ks);
+          uint64_t val = e->val;
+          if (vdup) {
+            void *v;
+            memcpy(&v, &val, sizeof v);
+            if (elem_needs_rc_any(vany, v)) vdup(v);
+          }
+          MapEntry *d = &dst[w++];
+          d->kn = 0;
+          d->ks = ks;
+          d->val = val;
+          d->hash = e->hash ? e->hash : (uint32_t)__atomic_load_n(&ks->hash, __ATOMIC_RELAXED);
+          d->live = MAP_LIVE;
+          d->enumerable = 1;
+          d->kept = 0;
+        }
+        into->used = w;
+        into->len = w;
+        map_forget_order(into);
+        return;
+      }
       if (need > into->cap) {
         if (into->entries && into->entries != into->inline_entries) {
           map_block_free(into, into->entries, sizeof(MapEntry) * (size_t)into->cap);
@@ -4028,14 +4215,9 @@ void ts_map_extend(TsMap *into, TsMap *from) {
                           : map_block(into, sizeof *into->index * (size_t)want_idx);
       }
       memset(into->index, 0, sizeof *into->index * (size_t)into->index_cap);
-      const TsElemOps *vops = into->vops;
-      void (*vdup)(void *) = vops ? vops->dup : NULL;
-      const int32_t vany = vops ? vops->any : TSI_ANY_NONE;
       const uint64_t mask = (uint64_t)(into->index_cap - 1);
       MapEntry *dst = into->entries;
       uint32_t *idx = into->index;
-      const MapEntry *src = from->entries;
-      const int64_t from_used = from->used;
       int32_t w = 0;
       for (int64_t i = 0; i < from_used; i++) {
         const MapEntry *e = &src[i];
@@ -4048,15 +4230,16 @@ void ts_map_extend(TsMap *into, TsMap *from) {
           memcpy(&v, &val, sizeof v);
           if (elem_needs_rc_any(vany, v)) vdup(v);
         }
+        uint32_t h = e->hash ? e->hash : str_hash(ks);
         MapEntry *d = &dst[w];
         d->kn = 0;
         d->ks = ks;
         d->val = val;
-        d->hash = e->hash;
+        d->hash = h;
         d->live = MAP_LIVE;
         d->enumerable = 1;
         d->kept = 0;
-        uint64_t slot = e->hash & mask;
+        uint64_t slot = h & mask;
         while (idx[slot]) slot = (slot + 1) & mask;
         idx[slot] = (uint32_t)(w + 1);
         w++;
@@ -4070,9 +4253,32 @@ void ts_map_extend(TsMap *into, TsMap *from) {
       const MapEntry *e = &from->entries[i];
       if (!e->live) continue;
       uint64_t val = e->val;
-      uint32_t h = e->hash;
       TsString *ks = e->ks;
       map_value_dup(into, val);
+      if (into->index == map_no_index) {
+        MapEntry *found = map_find_str_linear(into, ks);
+        if (found) {
+          *map_replace(into, found) = val;
+          continue;
+        }
+        if (into->used < TS_MAP_INLINE) {
+          map_str_dup_fast(ks);
+          MapEntry *d = &into->entries[into->used++];
+          d->kn = 0;
+          d->ks = ks;
+          d->val = val;
+          d->hash = e->hash ? e->hash : (uint32_t)__atomic_load_n(&ks->hash, __ATOMIC_RELAXED);
+          d->live = MAP_LIVE;
+          d->enumerable = 1;
+          d->kept = 0;
+          into->len++;
+          continue;
+        }
+        uint32_t h = e->hash ? e->hash : str_hash(ks);
+        *map_append(into, h, 0, ks) = val;
+        continue;
+      }
+      uint32_t h = e->hash ? e->hash : str_hash(ks);
       MapEntry *found = map_find_str(into, h, ks);
       uint64_t *slot = found ? map_replace(into, found) : map_append(into, h, 0, ks);
       *slot = val;
@@ -4249,8 +4455,7 @@ void ts_map_set_str_unknown(TsMap *m, TsString *key, void *value) {
       } else if (slot == TSI_UNK_DESC) {
         int64_t id = 0;
         void *inner = NULL;
-        memcpy(&id, bare, sizeof id);
-        memcpy(&inner, (char *)bare + 8, sizeof inner);
+        tsi_desc_unpack(bare, &id, &inner);
         if (ops->desc >= 0 && tsi_desc_assignable(id, ops->desc)) {
           stored = (uint64_t)(uintptr_t)inner;
           fits = 1;

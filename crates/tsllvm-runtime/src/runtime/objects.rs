@@ -479,7 +479,6 @@ pub fn program_objects_llvm(
 
     let mut objects: Vec<PathBuf> = Vec::with_capacity(chunks.len());
     let mut pending: Vec<(usize, String, PathBuf)> = Vec::new();
-    let mut total_ir_bytes: usize = 0;
     for (i, text) in chunks.into_iter().enumerate() {
         let key = module_key_llvm(&text, opts);
         let object = cache.join(format!("{key}.o"));
@@ -489,7 +488,6 @@ pub fn program_objects_llvm(
             drop(text);
             continue;
         }
-        total_ir_bytes = total_ir_bytes.saturating_add(text.len());
         let staging = cache.join(format!("{key}.{}.o", std::process::id()));
         pending.push((i, text, staging));
     }
@@ -498,11 +496,15 @@ pub fn program_objects_llvm(
     let mut stats_all: Vec<llvm_backend::CompileStats> = Vec::with_capacity(pending.len());
     if pending.len() == 1 {
         let (i, mut text, staging) = pending.remove(0);
+        let sz = text.len();
         // Append an explicit NUL terminator so `tsllvm_compile_ir` can wrap the
         // buffer zero-copy while satisfying `LLLexer`'s NUL-terminator invariant.
         text.push('\0');
         let res = llvm_backend::compile_ir_timed(&text, &staging, opts);
         drop(text);
+        if sz >= 8 * 1024 * 1024 {
+            llvm_backend::elf_link::trim_heap();
+        }
         match res {
             Ok(st) => stats_all.push(st),
             Err(e) => fail(&format!("LLVM failed to assemble the module: {e}")),
@@ -511,20 +513,36 @@ pub fn program_objects_llvm(
             objects[i] = staging;
         }
     } else if !pending.is_empty() {
-        // Schedule the largest shards first (LPT) so straggler CGUs start at t=0.
+        // Schedule the largest shards first (LPT) so straggler CGUs start at t=0,
+        // bounded by a dynamic in-flight IR byte budget so mega-shards do not
+        // expand concurrently in LLVM and spike RSS.
+        const BYTE_BUDGET: usize = 160 * 1024 * 1024;
+        const TRIM_THRESHOLD: usize = 8 * 1024 * 1024;
+        type QueueState = (std::collections::VecDeque<(usize, String, PathBuf)>, usize);
+        struct ActiveBudget<'a> {
+            state: &'a std::sync::Mutex<QueueState>,
+            cv: &'a std::sync::Condvar,
+            sz: usize,
+        }
+        impl Drop for ActiveBudget<'_> {
+            fn drop(&mut self) {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.1 = guard.1.saturating_sub(self.sz);
+                drop(guard);
+                self.cv.notify_all();
+            }
+        }
+
         pending.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.len()));
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        let max_workers = if total_ir_bytes > 64 * 1024 * 1024 {
-            // Bound concurrent LLVMContext memory on huge modules (each active
-            // context typically uses ~12x its shard's textual IR size in RSS).
-            let avg_shard = (total_ir_bytes / pending.len()).max(1);
-            let mem_budget = (2 * 1024 * 1024 * 1024) / (avg_shard.saturating_mul(12)).max(1);
-            cores.min(pending.len()).min(mem_budget.clamp(2, 8)).max(1)
-        } else {
-            cores.min(pending.len()).max(1)
-        };
-        let queue = std::sync::Mutex::new(std::collections::VecDeque::from(pending));
-        let queue_ref = &queue;
+        let max_workers = cores.min(pending.len()).clamp(1, 8);
+        let state = std::sync::Mutex::new((std::collections::VecDeque::from(pending), 0usize));
+        let cv = std::sync::Condvar::new();
+        let state_ref = &state;
+        let cv_ref = &cv;
         let results: Vec<(usize, PathBuf, Result<llvm_backend::CompileStats, String>)> =
             std::thread::scope(|s| {
                 let handles: Vec<_> = std::iter::repeat_with(|| {
@@ -532,15 +550,35 @@ pub fn program_objects_llvm(
                             let mut local = Vec::new();
                             loop {
                                 let item = {
-                                    let mut q = queue_ref
+                                    let mut guard = state_ref
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    q.pop_front()
+                                    loop {
+                                        let Some(front) = guard.0.front() else {
+                                            break None;
+                                        };
+                                        let sz = front.1.len();
+                                        if guard.1 == 0 || guard.1.saturating_add(sz) <= BYTE_BUDGET {
+                                            let Some(popped) = guard.0.pop_front() else {
+                                                break None;
+                                            };
+                                            guard.1 = guard.1.saturating_add(sz);
+                                            break Some((popped, sz));
+                                        }
+                                        guard = cv_ref
+                                            .wait(guard)
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    }
                                 };
-                                let Some((i, mut text, staging)) = item else { break };
+                                let Some(((i, mut text, staging), sz)) = item else { break };
+                                let budget = ActiveBudget { state: state_ref, cv: cv_ref, sz };
                                 text.push('\0');
                                 let res = llvm_backend::compile_ir_timed(&text, &staging, opts);
                                 drop(text);
+                                if sz >= TRIM_THRESHOLD {
+                                    llvm_backend::elf_link::trim_heap();
+                                }
+                                drop(budget);
                                 local.push((i, staging, res));
                             }
                             local

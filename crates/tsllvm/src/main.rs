@@ -260,37 +260,33 @@ impl Run for Build {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        let (module, tc) = {
+        if let Some(kind) = self.emit.as_deref() {
             let allocator = Allocator::default();
             let graph = driver::load(&self.file, &allocator, &opts);
-            let tc = Toolchain::select(graph.compilation.target.triple.clone());
             let analysis = driver::analyze(&graph, &opts);
-            if let Some(kind) = self.emit.as_deref() {
-                let text = match kind {
-                    "mir" => match driver::mir_text(&graph, &analysis) {
-                        Ok(text) => text,
-                        Err(errors) => {
-                            for e in &errors {
-                                driver::report(&graph, e);
-                            }
-                            std::process::exit(1);
+            let text = match kind {
+                "mir" => match driver::mir_text(&graph, &analysis) {
+                    Ok(text) => text,
+                    Err(errors) => {
+                        for e in &errors {
+                            driver::report(&graph, e);
                         }
-                    },
-                    _ => driver::module(&graph, &analysis, &self.file, &opts).ir,
-                };
-                match &self.output {
-                    Some(path) => {
-                        if let Err(e) = std::fs::write(path, text) {
-                            fail(&format!("writing {}: {e}", path.display()));
-                        }
+                        std::process::exit(1);
                     }
-                    None => print!("{text}"),
+                },
+                _ => driver::module(&graph, &analysis, &self.file, &opts).ir,
+            };
+            match &self.output {
+                Some(path) => {
+                    if let Err(e) = std::fs::write(path, text) {
+                        fail(&format!("writing {}: {e}", path.display()));
+                    }
                 }
-                return;
+                None => print!("{text}"),
             }
-            let module = driver::module_for_link(&graph, &analysis, &self.file, &opts, &tc);
-            (module, tc)
-        };
+            return;
+        }
+        let (module, tc) = driver::build_for_link(&self.file, &opts);
         let exe = driver::exe_path(&self.file, self.output.as_deref(), false, tc.wasm.is_some());
         driver::link_owned(module, &opts, &tc, &exe);
         eprintln!("wrote {}", exe.display());
@@ -320,14 +316,7 @@ impl Run for RunProgram {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        let (module, tc) = {
-            let allocator = Allocator::default();
-            let graph = driver::load(&self.file, &allocator, &opts);
-            let tc = Toolchain::select(graph.compilation.target.triple.clone());
-            let analysis = driver::analyze(&graph, &opts);
-            let module = driver::module_for_link(&graph, &analysis, &self.file, &opts, &tc);
-            (module, tc)
-        };
+        let (module, tc) = driver::build_for_link(&self.file, &opts);
         let exe = driver::exe_path(&self.file, None, true, tc.wasm.is_some());
         driver::link_owned(module, &opts, &tc, &exe);
         driver::run(&exe, &self.args, &tc);

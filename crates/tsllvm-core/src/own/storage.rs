@@ -1244,15 +1244,92 @@ impl<'a> LayoutView<'a> {
     }
 }
 
+/// Conservative summary for an opaque or edge-budget-overflowed body, refined
+/// by a linear scan over `body.blocks` for array parameters that are strictly
+/// read-only (`RValue::Len` and element loads) and never escape.
+fn unknown_with_readonly_params(body: &Body) -> Summary {
+    let n = body.params.len();
+    let mut s = Summary::unknown(n);
+    let readonly: Vec<(usize, LocalId)> = body
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| {
+            let d = &body.locals[p as usize];
+            (!d.boxed && !d.cell && matches!(d.ty, crate::ty::Ty::Array(_))).then_some((i, p))
+        })
+        .collect();
+    if readonly.is_empty() {
+        return s;
+    }
+    let mut ok = vec![true; readonly.len()];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            match &st.kind {
+                StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => continue,
+                StmtKind::Assign(
+                    Place::Local(_),
+                    RValue::Len(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))),
+                ) if readonly.iter().any(|(_, p)| p == src) => continue,
+                StmtKind::Assign(
+                    Place::Local(dst),
+                    RValue::Load(Place::Index { base, index }),
+                ) if readonly.iter().any(|(_, p)| p == base) => {
+                    let idx_local = index.local();
+                    for (k, &(_, p)) in readonly.iter().enumerate() {
+                        if *dst == p || idx_local == Some(p) {
+                            ok[k] = false;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let (reads, write) = crate::mir::statement_effects(&st.kind);
+            for (k, &(_, p)) in readonly.iter().enumerate() {
+                if ok[k] && (write == Some(p) || reads.contains(&p)) {
+                    ok[k] = false;
+                }
+            }
+        }
+        let treads = crate::mir::terminator_reads(&blk.term);
+        let twrite = crate::mir::terminator_writes(&blk.term);
+        for (k, &(_, p)) in readonly.iter().enumerate() {
+            if ok[k] && (twrite == Some(p) || treads.contains(&p)) {
+                ok[k] = false;
+            }
+        }
+    }
+    for (k, &(i, _)) in readonly.iter().enumerate() {
+        if ok[k] {
+            s.keeps[i] = false;
+            s.grows[i] = false;
+            s.dirties[i] = false;
+            s.fills[i] = false;
+            s.fills_answer[i] = false;
+            s.cyclic[i] = false;
+            s.answers[i] = false;
+            s.fresh_holds[i] = false;
+            for row in &mut s.held_by {
+                if i < row.len() {
+                    row[i] = false;
+                }
+            }
+            s.held_by[i].fill(false);
+        }
+    }
+    s
+}
+
 fn summarise(body: &Body, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -> Summary {
     let n = body.params.len();
     if opaque(body) {
-        return Summary::unknown(n);
+        return unknown_with_readonly_params(body);
     }
     let mut w = Walk::new(body, sums, true);
     w.settle();
     if w.overflowed {
-        return Summary::unknown(n);
+        return unknown_with_readonly_params(body);
     }
     let gone = w.gone();
     let outliving = w.outliving(&HashSet::default());

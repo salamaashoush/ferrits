@@ -2626,33 +2626,19 @@ impl<'a> Builder<'a> {
         let boxed = self.fresh();
         let mut any_boxed = false;
         let by_name = self.a.shapes[shape as usize].index_value.is_none();
+        let mut non_desc_sources = Vec::new();
+        let mut desc_sources = Vec::new();
         for source in sources {
             let described = self.a.slot_of(of, &source).is_none() && source != want;
-            let is = if !described {
-                self.narrow_test(&value, of, &source).unwrap_or(Operand::Const(Const::Bool(false)))
+            if described {
+                desc_sources.push(source);
             } else {
-                let ask = match &source {
-                    Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
-                    other => crate::mir::DescAsk::Exact(other.clone()),
-                };
-                self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: self.desc_tag(of) }, Ty::Bool, Repr::Int)
-            };
-            let plain_fn = matches!(
-                &source,
-                Ty::Fn(sig)
-                    if !sig.construct
-                        && !sig.callable_constructor
-                        && !sig.abstract_construct
-                        && sig.properties.is_none()
-                        && crate::infer::class_constructed(sig).is_none()
-            );
-            let next = self.fresh();
-            if described && by_name && (matches!(source, Ty::Shape(_)) || plain_fn) {
-                any_boxed = true;
-                self.terminate(Term::If { cond: is, then: boxed, else_: next });
-                self.start(next);
-                continue;
+                non_desc_sources.push(source);
             }
+        }
+        for source in non_desc_sources {
+            let is = self.narrow_test(&value, of, &source).unwrap_or(Operand::Const(Const::Bool(false)));
+            let next = self.fresh();
             let adapt = self.fresh();
             self.terminate(Term::If { cond: is, then: adapt, else_: next });
             self.start(adapt);
@@ -2665,6 +2651,154 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Assign(Place::Local(out), rv));
             self.terminate(Term::Goto(join));
             self.start(next);
+        }
+        if desc_sources.len() >= 2 {
+            let desc_ids = self.a.described_ids();
+            let desc_tag = self.desc_tag(of);
+            let after_desc = self.fresh();
+            let held_tag = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+            let is_desc = self.into_temp(
+                RValue::Binary(BinOp::Eq, held_tag, Operand::Const(Const::Int(i64::from(desc_tag)))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let non_null = self.into_temp(
+                RValue::Binary(BinOp::Ne, value.clone(), Operand::Const(Const::Null)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let non_undef = self.into_temp(
+                RValue::Binary(BinOp::Ne, value.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let present = self.into_temp(RValue::Binary(BinOp::BitAnd, non_null, non_undef), Ty::Bool, Repr::Int);
+            let both = self.into_temp(RValue::Binary(BinOp::BitAnd, is_desc, present), Ty::Bool, Repr::Int);
+            let read_id = self.fresh();
+            self.terminate(Term::If { cond: both, then: read_id, else_: after_desc });
+            self.start(read_id);
+            let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
+            let default_bb = self.fresh();
+            let mut arms: Vec<(Const, BlockId)> = Vec::new();
+            let mut source_blocks: Vec<Option<BlockId>> = vec![None; desc_sources.len()];
+            let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+            let is_plain_fn = |source: &Ty| {
+                matches!(
+                    source,
+                    Ty::Fn(sig)
+                        if !sig.construct
+                            && !sig.callable_constructor
+                            && !sig.abstract_construct
+                            && sig.properties.is_none()
+                            && crate::infer::class_constructed(sig).is_none()
+                )
+            };
+            for (i, dty) in desc_ids.iter().enumerate() {
+                let matched = desc_sources.iter().position(|source| match source {
+                    Ty::Class(c) => matches!(
+                        dty,
+                        Ty::Class(k) if k == c || crate::infer::Infer::derives_from(self.a, k, c)
+                    ),
+                    other => other == dty,
+                });
+                let Some(sidx) = matched else { continue };
+                let source = &desc_sources[sidx];
+                if by_name && (matches!(source, Ty::Shape(_)) || is_plain_fn(source)) {
+                    any_boxed = true;
+                    arms.push((Const::Int(i as i64), boxed));
+                } else {
+                    let arm_bb = *source_blocks[sidx].get_or_insert_with(|| {
+                        let b = self.fresh();
+                        plan.push((b, source.clone()));
+                        b
+                    });
+                    arms.push((Const::Int(i as i64), arm_bb));
+                }
+            }
+            self.terminate(Term::Switch { scrutinee: id.clone(), arms, default: default_bb });
+            for (arm_bb, source) in plan {
+                self.start(arm_bb);
+                let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
+                let (rv, _, _) = self.witness(RValue::Use(got), source, Repr::F64, shape, &want, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+            }
+            self.start(default_bb);
+            // Any builder-only (`fresh`) type gets `desc_id >= desc_ids.len()`;
+            // guard the fallback chain with a single compare so misses in
+            // `desc_ids` exit immediately.
+            let is_fresh = self.into_temp(
+                RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(desc_ids.len() as i64))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let fresh_bb = self.fresh();
+            self.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: after_desc });
+            self.start(fresh_bb);
+            for (sidx, source) in desc_sources.into_iter().enumerate() {
+                if source_blocks[sidx].is_some() && !matches!(source, Ty::Class(_)) {
+                    continue;
+                }
+                let ask = match &source {
+                    Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                    other => crate::mir::DescAsk::Exact(other.clone()),
+                };
+                let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: desc_tag }, Ty::Bool, Repr::Int);
+                let next = self.fresh();
+                if by_name && (matches!(source, Ty::Shape(_)) || is_plain_fn(&source)) {
+                    any_boxed = true;
+                    self.terminate(Term::If { cond: is, then: boxed, else_: next });
+                    self.start(next);
+                    continue;
+                }
+                if let Some(existing) = source_blocks[sidx] {
+                    self.terminate(Term::If { cond: is, then: existing, else_: next });
+                    self.start(next);
+                    continue;
+                }
+                let adapt = self.fresh();
+                self.terminate(Term::If { cond: is, then: adapt, else_: next });
+                self.start(adapt);
+                let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
+                let (rv, _, _) = self.witness(RValue::Use(got), source, Repr::F64, shape, &want, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(next);
+            }
+            self.terminate(Term::Goto(after_desc));
+            self.start(after_desc);
+        } else {
+            for source in desc_sources {
+                let ask = match &source {
+                    Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                    other => crate::mir::DescAsk::Exact(other.clone()),
+                };
+                let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: self.desc_tag(of) }, Ty::Bool, Repr::Int);
+                let plain_fn = matches!(
+                    &source,
+                    Ty::Fn(sig)
+                        if !sig.construct
+                            && !sig.callable_constructor
+                            && !sig.abstract_construct
+                            && sig.properties.is_none()
+                            && crate::infer::class_constructed(sig).is_none()
+                );
+                let next = self.fresh();
+                if by_name && (matches!(source, Ty::Shape(_)) || plain_fn) {
+                    any_boxed = true;
+                    self.terminate(Term::If { cond: is, then: boxed, else_: next });
+                    self.start(next);
+                    continue;
+                }
+                let adapt = self.fresh();
+                self.terminate(Term::If { cond: is, then: adapt, else_: next });
+                self.start(adapt);
+                let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
+                let (rv, _, _) = self.witness(RValue::Use(got), source, Repr::F64, shape, &want, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(next);
+            }
         }
         for (member, subs) in below {
             let Ty::Class(base) = &member else { continue };
@@ -3012,39 +3146,152 @@ impl<'a> Builder<'a> {
         let out = self.temp(want.clone(), repr);
         let join = self.fresh();
         let tag = self.desc_tag(of);
+        let desc_ids = self.a.described_ids();
+        let direct_hit = self.fresh();
+        let mut switch_arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut adapt_plan: Vec<(BlockId, Ty, crate::ty::FnTy)> = Vec::new();
+        let mut fresh_adapt: Vec<(Ty, crate::ty::FnTy)> = Vec::new();
+        let mut fresh_direct: Vec<Ty> = Vec::new();
+        let mut seen_ids: HashSet<usize> = HashSet::default();
         for source in sources {
             let Ty::Fn(signature) = &source else { continue };
-            let matches = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source.clone()), tag }, Ty::Bool, Repr::Int);
-            let adapt = self.fresh();
-            let next = self.fresh();
-            self.terminate(Term::If { cond: matches, then: adapt, else_: next });
-            self.start(adapt);
-            let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
-            let (rv, _, _) = self.fn_adapter(RValue::Use(got), (**signature).clone(), target.clone(), &want, repr);
-            self.emit(StmtKind::Assign(Place::Local(out), rv));
-            self.terminate(Term::Goto(join));
-            self.start(next);
+            if let Some(i) = desc_ids.iter().position(|t| t == &source) {
+                if seen_ids.insert(i) {
+                    let b = self.fresh();
+                    switch_arms.push((Const::Int(i as i64), b));
+                    adapt_plan.push((b, source.clone(), (**signature).clone()));
+                }
+            } else {
+                fresh_adapt.push((source.clone(), (**signature).clone()));
+            }
         }
-        if !has_foreign {
-            let got = self.tagged_member_read(of, &want, value, repr);
-            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(got)));
-            self.terminate(Term::Goto(join));
-        } else {
+        if has_foreign {
             for direct in std::iter::once(want.clone()).chain(abi_same) {
-                let matches = self.into_temp(RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(direct), tag }, Ty::Bool, Repr::Int);
-                let hit = self.fresh();
+                if let Some(i) = desc_ids.iter().position(|t| t == &direct) {
+                    if seen_ids.insert(i) {
+                        switch_arms.push((Const::Int(i as i64), direct_hit));
+                    }
+                } else {
+                    fresh_direct.push(direct);
+                }
+            }
+        }
+        let fallback_bb = self.fresh();
+        if !switch_arms.is_empty() {
+            let held_tag = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+            let is_desc = self.into_temp(
+                RValue::Binary(BinOp::Eq, held_tag, Operand::Const(Const::Int(i64::from(tag)))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let non_null = self.into_temp(
+                RValue::Binary(BinOp::Ne, value.clone(), Operand::Const(Const::Null)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let non_undef = self.into_temp(
+                RValue::Binary(BinOp::Ne, value.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let present = self.into_temp(RValue::Binary(BinOp::BitAnd, non_null, non_undef), Ty::Bool, Repr::Int);
+            let both = self.into_temp(RValue::Binary(BinOp::BitAnd, is_desc, present), Ty::Bool, Repr::Int);
+            let read_id = self.fresh();
+            self.terminate(Term::If { cond: both, then: read_id, else_: fallback_bb });
+            self.start(read_id);
+            let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
+            let default_bb = if fresh_adapt.is_empty() && fresh_direct.is_empty() {
+                fallback_bb
+            } else {
+                self.fresh()
+            };
+            self.terminate(Term::Switch { scrutinee: id.clone(), arms: switch_arms, default: default_bb });
+            for (b, source, sig) in adapt_plan {
+                self.start(b);
+                let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
+                let (rv, _, _) = self.fn_adapter(RValue::Use(got), sig, target.clone(), &want, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+            }
+            if default_bb != fallback_bb {
+                self.start(default_bb);
+                let is_fresh = self.into_temp(
+                    RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(desc_ids.len() as i64))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let fresh_bb = self.fresh();
+                self.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: fallback_bb });
+                self.start(fresh_bb);
+                for (source, sig) in fresh_adapt {
+                    let matches = self.into_temp(
+                        RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source.clone()), tag },
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let adapt = self.fresh();
+                    let next = self.fresh();
+                    self.terminate(Term::If { cond: matches, then: adapt, else_: next });
+                    self.start(adapt);
+                    let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
+                    let (rv, _, _) = self.fn_adapter(RValue::Use(got), sig, target.clone(), &want, repr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(next);
+                }
+                for direct in fresh_direct {
+                    let matches = self.into_temp(
+                        RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(direct), tag },
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let next = self.fresh();
+                    self.terminate(Term::If { cond: matches, then: direct_hit, else_: next });
+                    self.start(next);
+                }
+                self.terminate(Term::Goto(fallback_bb));
+            }
+        } else {
+            for (source, sig) in fresh_adapt {
+                let matches = self.into_temp(
+                    RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source.clone()), tag },
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let adapt = self.fresh();
                 let next = self.fresh();
-                self.terminate(Term::If { cond: matches, then: hit, else_: next });
-                self.start(hit);
-                let got = self.tagged_member_read(of, &want, value.clone(), repr);
-                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(got)));
+                self.terminate(Term::If { cond: matches, then: adapt, else_: next });
+                self.start(adapt);
+                let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
+                let (rv, _, _) = self.fn_adapter(RValue::Use(got), sig, target.clone(), &want, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
                 self.start(next);
             }
+            for direct in fresh_direct {
+                let matches = self.into_temp(
+                    RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(direct), tag },
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let next = self.fresh();
+                self.terminate(Term::If { cond: matches, then: direct_hit, else_: next });
+                self.start(next);
+            }
+            self.terminate(Term::Goto(fallback_bb));
+        }
+        self.start(fallback_bb);
+        if !has_foreign {
+            self.terminate(Term::Goto(direct_hit));
+        } else {
             let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(refuse));
             self.terminate(Term::Unreachable);
         }
+        self.start(direct_hit);
+        let got = self.tagged_member_read(of, &want, value, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(got)));
+        self.terminate(Term::Goto(join));
         self.start(join);
         (RValue::Use(Operand::Copy(Place::Local(out))), want, repr)
     }
@@ -4586,7 +4833,7 @@ impl<'a> Builder<'a> {
         // `arguments`, which no scope holds a symbol for: the body built it on
         // entry from its own parameters and the count it was called with.
         if id.name == "arguments"
-            && let Some(l) = self.arguments_local
+            && let Some(l) = self.ensure_arguments_local()?
         {
             return Ok((RValue::Use(Operand::Copy(Place::Local(l))), Ty::Arguments, Repr::F64));
         }

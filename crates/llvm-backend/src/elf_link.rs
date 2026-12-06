@@ -358,7 +358,7 @@ pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
         args.push(format!("-L{}", dir.display()));
     }
 
-    // LTO optimization level, parallel FatLTO partitioning, and ThinLTO cache.
+    // LTO optimization level, parallel FatLTO partitioning, and ThinLTO jobs/cache.
     if spec.lto != LtoMode::Off {
         let lto_o = match spec.opt {
             OptLevel::O0 => "--lto-O0",
@@ -367,15 +367,15 @@ pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
             OptLevel::O3 => "--lto-O3",
         };
         args.push(lto_o.into());
+        let total_obj_bytes: u64 = spec
+            .objects
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
         if spec.lto == LtoMode::Fat {
             // Parallelise FatLTO backend codegen for large programs while
             // keeping tiny binaries (e.g. examples/hello.ts) on the default
             // single partition for minimum size and zero cross-partition overhead.
-            let total_obj_bytes: u64 = spec
-                .objects
-                .iter()
-                .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                .sum();
             let user_set_partitions = spec
                 .ldflags_user
                 .iter()
@@ -391,11 +391,29 @@ pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
                 }
             }
         }
-        if spec.lto == LtoMode::Thin
-            && let Some(cache) = spec.thinlto_cache_dir
-        {
-            args.push(format!("--thinlto-cache-dir={}", cache.display()));
-            args.push("--thinlto-cache-policy=cache_size_bytes=4g".into());
+        if spec.lto == LtoMode::Thin {
+            // Cap concurrent ThinLTO backend codegen threads so large bitcode
+            // modules do not spawn one LLVM backend per hardware core and spike RSS.
+            let user_set_jobs = spec
+                .ldflags_user
+                .iter()
+                .any(|f| f.contains("thinlto-jobs"));
+            if !user_set_jobs {
+                let cores =
+                    std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+                let jobs = if total_obj_bytes > 32 * 1024 * 1024 {
+                    cores.clamp(1, 4)
+                } else if total_obj_bytes > 8 * 1024 * 1024 {
+                    cores.clamp(1, 6)
+                } else {
+                    cores.clamp(1, 8)
+                };
+                args.push(format!("--thinlto-jobs={jobs}"));
+            }
+            if let Some(cache) = spec.thinlto_cache_dir {
+                args.push(format!("--thinlto-cache-dir={}", cache.display()));
+                args.push("--thinlto-cache-policy=cache_size_bytes=4g".into());
+            }
         }
     }
 
@@ -467,3 +485,23 @@ pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
 
     crate::link_elf(&args, spec.o3_extra_tuning)
 }
+
+/// Returns freed heap pages from glibc arenas back to the OS.
+///
+/// No-op on non-glibc targets.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint that releases free
+    // pages at the top of arenas back to the kernel without invalidating any
+    // live allocations.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+/// Returns freed heap pages back to the OS (no-op on non-glibc targets).
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim_heap() {}

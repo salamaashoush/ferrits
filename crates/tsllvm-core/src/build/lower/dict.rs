@@ -141,20 +141,12 @@ impl<'a> Builder<'a> {
             }
             // A value of no declared properties spreads whatever it
             // turns out to have: a record's entries, and those of an
-            // object of some layout the program boxes.
+            // object of some layout the program boxes, written directly
+            // into `d` without allocating a throwaway `TsMap`.
             Ty::Unknown | Ty::Sum(_) if matches!(vty, Ty::Unknown | Ty::Any) => {
                 let (rv, t, r) = self.convert(RValue::Use(src), st.clone(), sr, &Ty::Unknown, Repr::F64);
                 let value = self.materialise(rv, t, r);
-                let given = self.temp(crate::infer::rest_ty(), Repr::F64);
-                self.emit(StmtKind::Assign(Place::Local(given), RValue::Use(Operand::Const(Const::Undef))));
-                self.spread_record(&value, given);
-                let call = self.rt_call(
-                    "ts_map_extend",
-                    vec![d.clone(), Operand::Copy(Place::Local(given))],
-                    Ty::Void,
-                    Repr::Int,
-                );
-                self.emit(StmtKind::Eval(call));
+                self.spread_unknown_into(d, &value);
             }
             _ => {
                 return err(

@@ -18,6 +18,8 @@ extern const TsElemOps *const tsi_desc_ops[1];
 extern const int32_t tsi_desc_count;
 extern const TsCloneFn tsi_desc_clone[1];
 extern const int32_t tsi_desc_clone_count;
+extern const int64_t tsi_layout_to_desc[1];
+extern const int32_t tsi_layout_to_desc_count;
 
 __attribute__((weak, visibility("hidden"))) const TsTraceEntry tsi_trace_table[1];
 __attribute__((weak, visibility("hidden"))) const int32_t tsi_trace_count = 0;
@@ -25,6 +27,8 @@ __attribute__((weak, visibility("hidden"))) const TsElemOps *const tsi_desc_ops[
 __attribute__((weak, visibility("hidden"))) const int32_t tsi_desc_count = 0;
 __attribute__((weak, visibility("hidden"))) const TsCloneFn tsi_desc_clone[1];
 __attribute__((weak, visibility("hidden"))) const int32_t tsi_desc_clone_count = 0;
+__attribute__((weak, visibility("hidden"))) const int64_t tsi_layout_to_desc[1] = { -1 };
+__attribute__((weak, visibility("hidden"))) const int32_t tsi_layout_to_desc_count = 0;
 
 int32_t tsi_guard(void (*)(void *), void *);
 void tsi_protect(void (*)(void *), void (*)(void *), void *);

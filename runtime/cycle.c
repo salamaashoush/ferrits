@@ -65,6 +65,7 @@ extern const int32_t tsi_trace_count;
 // a call into `_tlv_get_addr`, once per variable: a candidate's buffering read
 // five of them and paid five calls, where one structure is one call a function.
 static const size_t roots_floor = 8192;
+static const size_t roots_idle_max = 65536;
 
 struct Collector {
   // The candidate roots, and how many may gather before a collection runs.
@@ -86,6 +87,7 @@ struct Collector {
   // tree it keeps to the end walks it a quarter as often, and the garbage a
   // cycle holds waits at most four times as long.
   size_t roots_limit;
+  size_t idle_floor;
   size_t traced;
   // Set while a collection is running: one while it walks, when a release from
   // inside it buffers nothing, and two while the doomed let go of what they
@@ -137,7 +139,7 @@ struct Collector {
   int finish_registered;
 };
 
-TSI_PER_THREAD(struct Collector, cc_of, {.roots_limit = 8192});
+TSI_PER_THREAD(struct Collector, cc_of, {.roots_limit = 8192, .idle_floor = 8192});
 #define cc (*TSI_HERE(cc_of))
 
 
@@ -489,7 +491,7 @@ static void free_block(TsCounted *h) {
 #define TS_RECLAIM_WINDOW 16
 // Reached only for a block the collector is holding, which a drop tests for
 // in line first, so it stays out of the drop's own code.
-__attribute__((cold)) void tsi_cycle_free(TsCounted *h) {
+void tsi_cycle_free(TsCounted *h) {
   set_colour(h, TS_BLACK);
   if (!buffered(h)) {
     free_block(h);
@@ -713,6 +715,7 @@ static void free_white(TsCounted *h) {
 static void collect(int full) {
   struct Collector *const k = &cc;
   if (k->collecting || k->roots_len == 0) return;
+  const size_t roots_before = k->roots_len;
   k->collecting = 1;
   k->traced = 0;
   k->doomed_len = 0;
@@ -811,8 +814,19 @@ static void collect(int full) {
   // buffered, and pacing on the whole walk made each wait four times the
   // last: 8,192 roots, then 30,000, then 120,000, and peak memory that grew
   // with the number of requests served.
+  // When almost none of the buffered candidates were cycles, back off the
+  // minimum trigger threshold up to `roots_idle_max` so workloads with
+  // short-lived non-cyclic candidates do not repeatedly flush small buffers;
+  // reset as soon as real cycles appear.
+  if (found * 64 < roots_before) {
+    size_t next_floor = k->idle_floor ? k->idle_floor * 2 : roots_floor * 2;
+    k->idle_floor = next_floor < roots_idle_max ? next_floor : roots_idle_max;
+  } else if (found * 16 >= roots_before) {
+    k->idle_floor = roots_floor;
+  }
+  const size_t floor = k->idle_floor > roots_floor ? k->idle_floor : roots_floor;
   const size_t factor = found * 16 < k->traced ? 16 : 4;
-  k->roots_limit = blackened * factor > roots_floor ? blackened * factor : roots_floor;
+  k->roots_limit = blackened * factor > floor ? blackened * factor : floor;
   k->roots_limit += old_kept;
   k->full_due = old_kept * 2 > k->roots_limit;
   if (full) {
