@@ -8,11 +8,6 @@
 
 use super::*;
 
-/// Why Annex B's HTML methods are not built. One sentence, thirteen members.
-const HTML_METHOD: &str = "it is an Annex B method that wraps the receiver in an HTML tag, \
-                           which is in the specification so the web does not break and has \
-                           nothing to do with strings; write the markup where the markup is";
-
 members! {
     "String.prototype" {
         fn toUpperCase() -> Str = Lower::Rt("ts_str_upper", &[Recv]);
@@ -50,25 +45,20 @@ members! {
         opt0 matchAll(Str) -> (Iter<MatchResult>) = Lower::Custom(crate::build::lower::string::pattern);
         opt0 search(Str) -> Num = Lower::Custom(crate::build::lower::string::pattern);
 
-        // Annex B's HTML methods, which wrap the receiver in a tag. They are
-        // in the specification only so that the web does not break, every one
-        // of them builds markup by string concatenation that no program should
-        // be writing, and none has anything to do with strings. Refused rather
-        // than left undeclared so a program reaching one is told it is a
-        // decision rather than a gap.
-        fn anchor(Str) -> Str = Lower::Refused(HTML_METHOD);
-        fn big() -> Str = Lower::Refused(HTML_METHOD);
-        fn blink() -> Str = Lower::Refused(HTML_METHOD);
-        fn bold() -> Str = Lower::Refused(HTML_METHOD);
-        fn fixed() -> Str = Lower::Refused(HTML_METHOD);
-        fn fontcolor(Str) -> Str = Lower::Refused(HTML_METHOD);
-        fn fontsize(Str) -> Str = Lower::Refused(HTML_METHOD);
-        fn italics() -> Str = Lower::Refused(HTML_METHOD);
-        fn link(Str) -> Str = Lower::Refused(HTML_METHOD);
-        fn small() -> Str = Lower::Refused(HTML_METHOD);
-        fn strike() -> Str = Lower::Refused(HTML_METHOD);
-        fn sub() -> Str = Lower::Refused(HTML_METHOD);
-        fn sup() -> Str = Lower::Refused(HTML_METHOD);
+        // Annex B's HTML wrapper methods (`CreateHTML`).
+        opt0 anchor(_) -> Str = Lower::Custom(crate::build::lower::string::html);
+        fn big() -> Str = Lower::Rt("ts_str_html", &[Recv, Const(S("big")), Const(S("")), Const(S(""))]);
+        fn blink() -> Str = Lower::Rt("ts_str_html", &[Recv, Const(S("blink")), Const(S("")), Const(S(""))]);
+        fn bold() -> Str = Lower::Rt("ts_str_html", &[Recv, Const(S("b")), Const(S("")), Const(S(""))]);
+        fn fixed() -> Str = Lower::Rt("ts_str_html", &[Recv, Const(S("tt")), Const(S("")), Const(S(""))]);
+        opt0 fontcolor(_) -> Str = Lower::Custom(crate::build::lower::string::html);
+        opt0 fontsize(_) -> Str = Lower::Custom(crate::build::lower::string::html);
+        fn italics() -> Str = Lower::Rt("ts_str_html", &[Recv, Const(S("i")), Const(S("")), Const(S(""))]);
+        opt0 link(_) -> Str = Lower::Custom(crate::build::lower::string::html);
+        fn small() -> Str = Lower::Rt("ts_str_html", &[Recv, Const(S("small")), Const(S("")), Const(S(""))]);
+        fn strike() -> Str = Lower::Rt("ts_str_html", &[Recv, Const(S("strike")), Const(S("")), Const(S(""))]);
+        fn sub() -> Str = Lower::Rt("ts_str_html", &[Recv, Const(S("sub")), Const(S("")), Const(S(""))]);
+        fn sup() -> Str = Lower::Rt("ts_str_html", &[Recv, Const(S("sup")), Const(S("")), Const(S(""))]);
 
         // The fourth argument says whether an end was written at all, which is
         // not the same as it being zero: `slice(2)` runs to the end and

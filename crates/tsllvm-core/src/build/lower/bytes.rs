@@ -361,22 +361,24 @@ pub fn static_from<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)>
     let Ty::TypedArray(p) = cx.ty.inner().clone() else {
         return err(b.file, cx.span, format!("`{}` does not answer a typed array", cx.name()));
     };
+    let is_bigint = matches!(p, crate::ty::Prim::I64 | crate::ty::Prim::U64);
+    let elem_ty = if is_bigint { Ty::BigInt } else { Ty::Num };
     let src = if cx.name() == "of" {
         let n = cx.call.arguments.len();
-        let items = b.args_as(cx.call, &vec![Ty::Num; n], &vec![Repr::F64; n])?;
+        let items = b.args_as(cx.call, &vec![elem_ty.clone(); n], &vec![Repr::F64; n])?;
         b.into_temp(
-            RValue::Array { elem: Ty::Num, elem_repr: Repr::F64, items, on_stack: false },
-            Ty::Array(Arc::new(Ty::Num)),
+            RValue::Array { elem: elem_ty.clone(), elem_repr: Repr::F64, items, on_stack: false },
+            Ty::Array(Arc::new(elem_ty)),
             Repr::F64,
         )
     } else {
-        let numbers = Ty::Array(Arc::new(Ty::Num));
-        let (rv, t, r) = b.array_from(cx.call, numbers.clone(), Repr::F64, cx.span)?;
-        let (rv, t, r) = b.convert(rv, t, r, &numbers, Repr::F64);
+        let arr_ty = Ty::Array(Arc::new(elem_ty));
+        let (rv, t, r) = b.array_from(cx.call, arr_ty.clone(), Repr::F64, cx.span)?;
+        let (rv, t, r) = b.convert(rv, t, r, &arr_ty, Repr::F64);
         b.materialise(rv, t, r)
     };
     let ty = Ty::TypedArray(p);
-    let src_int = b.a.elem_repr(&Ty::Num) == Repr::Int;
+    let src_int = !is_bigint && b.a.elem_repr(&Ty::Num) == Repr::Int;
     let rv = b.rt_call(
         "ts_bytes_from_array",
         vec![

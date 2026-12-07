@@ -335,6 +335,10 @@ function matchPart(compiled: CompiledPart, value: string): URLPatternComponentRe
 }
 
 export class URLPattern {
+  get [Symbol.toStringTag](): string {
+    return "URLPattern";
+  }
+
   readonly #protocol: CompiledPart;
   readonly #username: CompiledPart;
   readonly #password: CompiledPart;

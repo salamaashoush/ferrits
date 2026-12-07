@@ -206,6 +206,24 @@ pub fn number_to_locale<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, R
     Ok((rv, Ty::Str, Repr::F64))
 }
 
+/// `(1234567n).toLocaleString(locales, options)`, using ICU's arbitrary-precision
+/// decimal formatter (`unumf_formatDecimal`) over the base-10 string of the BigInt.
+pub fn bigint_to_locale<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let dec_rv = b.rt_call(
+        "ts_bigint_to_radix",
+        vec![recv, Operand::Const(Const::F64(10.0f64.to_bits()))],
+        Ty::Str,
+        Repr::F64,
+    );
+    let dec = b.materialise(dec_rv, Ty::Str, Repr::F64);
+    let rest = number_args(b, cx.call.arguments.first(), cx.call.arguments.get(1), cx.span)?;
+    let mut args = vec![rest[0].clone(), dec];
+    args.extend(rest[1..].iter().cloned());
+    let rv = b.rt_call("ts_intl_decimal_once", args, Ty::Str, Repr::F64);
+    Ok((rv, Ty::Str, Repr::F64))
+}
+
 /// `new Intl.NumberFormat(locales, options)`, as a locale and a skeleton.
 pub fn number_format_args<'a>(
     b: &mut Builder<'a>,
@@ -214,7 +232,7 @@ pub fn number_format_args<'a>(
     number_args(b, n.arguments.first(), n.arguments.get(1), n.span)
 }
 
-fn number_args<'a>(
+pub(crate) fn number_args<'a>(
     b: &mut Builder<'a>,
     locales: Option<&'a Argument<'a>>,
     options: Option<&'a Argument<'a>>,
@@ -967,7 +985,7 @@ pub fn datetime_args<'a>(
 /// The slot, the locale, the skeleton, the zone, the cycle and the two
 /// lengths, which is what both ways in take: `new Intl.DateTimeFormat` and the
 /// three `toLocale*` members that build no object at all.
-fn datetime_operands<'a>(
+pub(crate) fn datetime_operands<'a>(
     b: &mut Builder<'a>,
     locales: Option<&'a Argument<'a>>,
     options: Option<&'a Argument<'a>>,

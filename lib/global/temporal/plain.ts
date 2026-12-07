@@ -212,6 +212,10 @@ class Scan {
 }
 
 export class PlainDate {
+  get [Symbol.toStringTag](): string {
+    return "Temporal.PlainDate";
+  }
+
   readonly year: number;
   readonly month: number;
   readonly day: number;
@@ -413,6 +417,10 @@ export class PlainDate {
 }
 
 export class PlainTime {
+  get [Symbol.toStringTag](): string {
+    return "Temporal.PlainTime";
+  }
+
   constructor(
     readonly hour: number = 0,
     readonly minute: number = 0,
@@ -509,6 +517,10 @@ export class PlainTime {
 }
 
 export class PlainDateTime {
+  get [Symbol.toStringTag](): string {
+    return "Temporal.PlainDateTime";
+  }
+
   readonly year: number;
   readonly month: number;
   readonly day: number;
@@ -741,6 +753,10 @@ export class PlainDateTime {
 }
 
 export class PlainYearMonth {
+  get [Symbol.toStringTag](): string {
+    return "Temporal.PlainYearMonth";
+  }
+
   readonly year: number;
   readonly month: number;
 
@@ -887,6 +903,10 @@ export class PlainYearMonth {
 }
 
 export class PlainMonthDay {
+  get [Symbol.toStringTag](): string {
+    return "Temporal.PlainMonthDay";
+  }
+
   constructor(readonly month: number, readonly day: number) {}
 
   static from(item: string | PlainDateLike, options?: AssignOptions): PlainMonthDay {

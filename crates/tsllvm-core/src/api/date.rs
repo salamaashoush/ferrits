@@ -11,11 +11,6 @@
 
 use super::*;
 
-/// Why the three Annex B members are not built.
-const ANNEX_B_DATE: &str = "it is an Annex B member kept so the web does not break: `getYear` \
-                            answers the year less 1900, `setYear` is its other half, and \
-                            `toGMTString` is the name `toUTCString` had before it";
-
 // Which field `ts_date_field` answers. The names are the runtime's enum and
 // the two have to agree, which is what keeping them one line apart is for.
 const FULL_YEAR: Lit = I(0);
@@ -157,12 +152,10 @@ members! {
         opt0 toLocaleTimeString(_, Opts) -> Str =
             Lower::Custom(crate::build::lower::intl::date_to_locale_time);
 
-        // Annex B. `getYear` answers the year less 1900, which was a mistake
-        // in 1995 and is in the specification so the web does not break;
-        // `setYear` is its other half and `toGMTString` is an alias of
-        // `toUTCString` under the name it had before that one existed.
-        fn getYear() -> Num = Lower::Refused(ANNEX_B_DATE);
-        fn setYear(Num) -> Num = Lower::Refused(ANNEX_B_DATE);
-        fn toGMTString() -> Str = Lower::Refused(ANNEX_B_DATE);
+        // Annex B. `getYear` answers the year less 1900, `setYear` maps 0..99
+        // to 1900..1999, and `toGMTString` is an alias of `toUTCString`.
+        fn getYear() -> Num = Lower::Rt("ts_date_get_year", &[Recv]);
+        fn setYear(Num) -> Num = Lower::Rt("ts_date_set_year", &[Recv, At(0)]);
+        fn toGMTString() -> Str = Lower::Rt("ts_date_utc_string", &[Recv]);
 }
 }

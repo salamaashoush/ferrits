@@ -32,7 +32,7 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     // ---- the language
     m.insert("Object.prototype", "({ a: 1 })");
     m.insert("Function.prototype", "((x: number) => x)");
-    m.insert("Boolean.prototype", "true");
+    m.insert("Boolean.prototype", "(true)");
     m.insert("Symbol.prototype", "Symbol(\"s\")");
     m.insert("Number.prototype", "(1)");
     m.insert("BigInt.prototype", "(1n)");
@@ -409,7 +409,17 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("AbortSignal", "abort") => return Some(vec!["new Error(\"x\")"]),
         ("Object", "is") => return Some(vec!["1", "2"]),
         ("Object", "fromEntries") => return Some(vec!["[[\"a\", 1]]"]),
+        ("Object", "groupBy") => return Some(vec!["[1, 2]", "(x: number) => x > 1 ? \"hi\" : \"lo\""]),
+        ("Map", "groupBy") => return Some(vec!["[1, 2]", "(x: number) => x > 1"]),
+        ("String", "raw") => return Some(vec!["({ raw: [\"a\", \"b\"] })", "1"]),
+        ("Symbol", "keyFor") => return Some(vec!["Symbol.for(\"a\")"]),
         ("Promise", "withResolvers") => return Some(vec![]),
+        ("Promise.prototype", "finally") => return Some(vec!["() => {}"]),
+        ("Reflect", "apply") => return Some(vec!["(x: number) => x", "null", "[1]"]),
+        ("Reflect", "deleteProperty") => return Some(vec!["({ a: 1 } as Record<string, number>)", "\"a\""]),
+        ("AsyncDisposableStack.prototype", "defer") => return Some(vec!["async () => {}"]),
+        ("Temporal.PlainDate.prototype", "toZonedDateTime") => return Some(vec!["\"UTC\""]),
+        ("Temporal.ZonedDateTime.prototype", "getTimeZoneTransition") => return Some(vec!["\"next\""]),
         ("Iterator", "zipKeyed") => return Some(vec!["({ n: [1, 2], s: [\"a\", \"b\"] })"]),
         ("Temporal.Duration.prototype", "total") => return Some(vec!["\"hours\""]),
         ("Temporal.Instant", "from") => return Some(vec!["\"2026-01-01T00:00:00Z\""]),

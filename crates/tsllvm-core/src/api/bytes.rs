@@ -95,6 +95,20 @@ members! {
             Lower::Custom(crate::build::lower::bytes::static_from);
         prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(8));
     }
+    "BigInt64Array" {
+        opt1 from([BigInt], _) -> (Prim<I64>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<I64>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(8));
+    }
+    "BigUint64Array" {
+        opt1 from([BigInt], _) -> (Prim<U64>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        rest of() -> (Prim<U64>) =
+            Lower::Custom(crate::build::lower::bytes::static_from);
+        prop BYTES_PER_ELEMENT() -> Num = Lower::Const(I(8));
+    }
 
     "Uint8Array.prototype" {
         fn toHex() -> Str = Lower::Rt("ts_bytes_to_hex", &[Recv]);

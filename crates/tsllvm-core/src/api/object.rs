@@ -32,11 +32,8 @@ members! {
             Lower::Custom(crate::build::lower::object::proto_to_string);
         fn valueOf() -> _ from proto_value_of_ty =
             Lower::Custom(crate::build::lower::object::proto_value_of);
-        opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(
-            "on a plain object it is `toString` under another name, which answers \
-             `[object Object]` and tells a reader nothing; the members that mean something \
-             are `Number.prototype.toLocaleString` and the `Intl` surfaces"
-        );
+        opt0 toLocaleString(_, Opts) -> Str =
+            Lower::Custom(crate::build::lower::object::proto_to_string);
 
         // Annex B, and all five are about a prototype chain this compiler does
         // not have: a layout has fixed offsets and a class has a vtable, and

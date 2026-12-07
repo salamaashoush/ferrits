@@ -92,4 +92,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_str_canonical", "ptr", &["ptr", "i32"], Flag::NONE),
     rt("ts_str_raw", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_str_raw_str", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_str_html", "ptr", &["ptr", "ptr", "ptr", "ptr"], Flag::NOUNWIND),
 ];

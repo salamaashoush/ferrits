@@ -34,6 +34,10 @@ export interface InstantDifferenceOptions {
 }
 
 export class Instant {
+  get [Symbol.toStringTag](): string {
+    return "Temporal.Instant";
+  }
+
   readonly epochNanoseconds: bigint;
 
   constructor(epochNanoseconds: bigint) {

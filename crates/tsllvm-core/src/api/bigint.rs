@@ -30,11 +30,8 @@ members! {
             Lower::Rt("ts_bigint_to_radix", &[Recv, AtOr(0, F(10.0))]);
         fn valueOf() -> _ from recv_ty =
             Lower::Custom(crate::build::lower::number::identity);
-        opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(
-            "it groups the digits of a value a double cannot hold, and the formatter here \
-             takes one; `Number.prototype.toLocaleString` is the built half and is exact \
-             below 2^53"
-        );
+        opt0 toLocaleString(_, Opts) -> Str =
+            Lower::Custom(crate::build::lower::intl::bigint_to_locale);
     }
 
     "BigInt" {

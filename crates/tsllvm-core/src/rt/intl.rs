@@ -32,6 +32,12 @@ pub(super) static MEMBERS: &[Rt] = &[
         &["ptr", "double", "ptr", "ptr", "ptr", "double", "double"],
         Flag::NONE,
     ),
+    rt(
+        "ts_intl_decimal_once",
+        "ptr",
+        &["ptr", "ptr", "ptr", "ptr", "ptr", "double", "double"],
+        Flag::NONE,
+    ),
     rt("ts_intl_number_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_number_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_intl_number_format", "ptr", &["ptr", "double"], Flag::NONE),

@@ -1470,3 +1470,22 @@ double tsi_date_equivalent(double ms) {
 
 TsString *ts_date_utc_string(TsDate *d) { return tsi_date_text(d, TSI_DATE_UTC, NULL, 0); }
 TsString *ts_date_day_string(TsDate *d) { return tsi_date_text(d, TSI_DATE_DAY, NULL, 0); }
+
+double ts_date_get_year(TsDate *d) {
+  double y = ts_date_field(d, F_FULL_YEAR, 0);
+  return isnan(y) ? (double)NAN : y - 1900.0;
+}
+
+double ts_date_set_year(TsDate *d, double year) {
+  if (!d) return (double)NAN;
+  if (isnan(year)) {
+    d->ms = (double)NAN;
+    d->off_ms = TS_DATE_NO_OFF;
+    d->have[0] = 0;
+    d->have[1] = 0;
+    return (double)NAN;
+  }
+  double yi = trunc(year);
+  double full = (yi >= 0.0 && yi <= 99.0) ? yi + 1900.0 : yi;
+  return ts_date_set(d, F_FULL_YEAR, 0, full, 0.0, 0.0, 0.0, 1);
+}

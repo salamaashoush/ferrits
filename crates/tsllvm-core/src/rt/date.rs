@@ -41,6 +41,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `intl.rs`'s, the name being ICU's.
     rt("ts_date_utc_string", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_date_day_string", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_date_get_year", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_date_set_year", "double", &["ptr", "double"], Flag::NOUNWIND),
     rt("ts_date_iso", "ptr", &["ptr"], Flag::NONE),
     // The same string for `console.log`, which prints an invalid date as two
     // words where `toISOString` throws. Inspecting a value is not converting

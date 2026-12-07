@@ -153,6 +153,10 @@ export function checkTime(nanoseconds: bigint): bigint {
 }
 
 export class Duration {
+  get [Symbol.toStringTag](): string {
+    return "Temporal.Duration";
+  }
+
   readonly years: number;
   readonly months: number;
   readonly weeks: number;

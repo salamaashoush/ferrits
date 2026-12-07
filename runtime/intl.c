@@ -2154,6 +2154,35 @@ TsString *ts_intl_number_once(
   return out;
 }
 
+TsString *ts_intl_decimal_once(
+  UNumberFormatter **slot, TsString *decimal, TsString *tag, TsString *skeleton,
+  TsString *keywords, double low, double high
+) {
+  TsiLocale loc;
+  int owned = 0;
+  UNumberFormatter *fmt =
+    tsi_number_shared(slot, tag, skeleton, keywords, low, high, &loc, &owned);
+  static UFormattedNumber *shared;
+  UErrorCode err = U_ZERO_ERROR;
+  UFormattedNumber *r = slot ? shared : NULL;
+  if (!r) {
+    r = unumf_openResult(&err);
+    if (U_FAILURE(err)) tsi_icu_failed(err);
+    if (slot) shared = r;
+  }
+  const char *bytes = decimal ? tsi_bytes(decimal) : "0";
+  int32_t len = decimal ? (int32_t)decimal->len : 1;
+  unumf_formatDecimal(fmt, bytes, len, r, &err);
+  const UFormattedValue *v = unumf_resultAsValue(r, &err);
+  int32_t n = 0;
+  const UChar *ustr = ufmtval_getString(v, &n, &err);
+  if (U_FAILURE(err)) tsi_icu_failed(err);
+  TsString *out = tsi_from_utf16(ustr, n);
+  if (!slot) unumf_closeResult(r);
+  if (owned) unumf_close(fmt);
+  return out;
+}
+
 // --------------------------------------------------------------- list format
 
 struct TsListFormat {

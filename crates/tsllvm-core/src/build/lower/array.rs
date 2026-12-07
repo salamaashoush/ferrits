@@ -717,6 +717,118 @@ impl<'a> Builder<'a> {
                 let out = self.join_op(recv, elem, elem_repr, sep, span)?;
                 Ok((RValue::Use(out), ty, repr))
             }
+            "toLocaleString" => {
+                let comma = Operand::Const(Const::Str(self.intern(",")));
+                let elem_inner = elem.inner();
+                if elem_inner.is_num() || matches!(elem_inner, Ty::BigInt | Ty::Date) {
+                    let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                    let str_arr_ty = Ty::Array(Arc::new(Ty::Str));
+                    let seed = self.rt_call(
+                        "ts_array_new",
+                        vec![
+                            Operand::Const(Const::Int(8)),
+                            len.clone(),
+                            Operand::Const(Const::ElemOps(Ty::Str)),
+                        ],
+                        str_arr_ty.clone(),
+                        Repr::F64,
+                    );
+                    let out_arr = self.into_temp(seed, str_arr_ty, Repr::F64);
+                    let (Some(obase), Some(rbase)) = (out_arr.local(), recv.local()) else {
+                        let out = self.join_op(recv, elem, elem_repr, comma, span)?;
+                        return Ok((RValue::Use(out), ty, repr));
+                    };
+                    let rest = if matches!(elem_inner, Ty::Date) {
+                        super::intl::datetime_operands(
+                            self,
+                            c.arguments.first(),
+                            c.arguments.get(1),
+                            span,
+                            super::intl::DateNeeds::All,
+                        )?
+                    } else {
+                        super::intl::number_args(
+                            self,
+                            c.arguments.first(),
+                            c.arguments.get(1),
+                            span,
+                        )?
+                    };
+                    let i = self.body.new_temp(Ty::Num, Repr::Int);
+                    self.emit(StmtKind::Assign(
+                        Place::Local(i),
+                        RValue::Use(Operand::Const(Const::Int(0))),
+                    ));
+                    let head = self.fresh();
+                    let body_b = self.fresh();
+                    let exit = self.fresh();
+                    self.terminate(Term::Goto(head));
+                    self.start(head);
+                    let cond = self.into_temp(
+                        RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(i)), len),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    self.terminate(Term::If { cond, then: body_b, else_: exit });
+                    self.start(body_b);
+                    let at = || Box::new(Operand::Copy(Place::Local(i)));
+                    let item = self.into_temp(
+                        RValue::Load(Place::Index { base: rbase, index: at() }),
+                        elem.clone(),
+                        elem_repr,
+                    );
+                    let formatted_rv = if elem_inner.is_num() {
+                        let (rv, t, r) = self.convert(
+                            RValue::Use(item),
+                            elem.clone(),
+                            elem_repr,
+                            &Ty::Num,
+                            Repr::F64,
+                        );
+                        let num_op = self.materialise(rv, t, r);
+                        let mut args = vec![rest[0].clone(), num_op];
+                        args.extend(rest[1..].iter().cloned());
+                        self.rt_call("ts_intl_number_once", args, Ty::Str, Repr::F64)
+                    } else if matches!(elem_inner, Ty::BigInt) {
+                        let dec_rv = self.rt_call(
+                            "ts_bigint_to_radix",
+                            vec![item, Operand::Const(Const::F64(10.0f64.to_bits()))],
+                            Ty::Str,
+                            Repr::F64,
+                        );
+                        let dec = self.materialise(dec_rv, Ty::Str, Repr::F64);
+                        let mut args = vec![rest[0].clone(), dec];
+                        args.extend(rest[1..].iter().cloned());
+                        self.rt_call("ts_intl_decimal_once", args, Ty::Str, Repr::F64)
+                    } else {
+                        let ms_rv = self.rt_call("ts_date_time", vec![item], Ty::Num, Repr::F64);
+                        let ms = self.materialise(ms_rv, Ty::Num, Repr::F64);
+                        let mut args = vec![rest[0].clone(), ms];
+                        args.extend(rest[1..].iter().cloned());
+                        self.rt_call("ts_intl_datetime_once", args, Ty::Str, Repr::F64)
+                    };
+                    let formatted = self.materialise(formatted_rv, Ty::Str, Repr::F64);
+                    self.emit(StmtKind::Assign(
+                        Place::Index { base: obase, index: at() },
+                        RValue::Use(formatted),
+                    ));
+                    self.emit(StmtKind::Assign(
+                        Place::Local(i),
+                        RValue::Binary(
+                            BinOp::Add,
+                            Operand::Copy(Place::Local(i)),
+                            Operand::Const(Const::Int(1)),
+                        ),
+                    ));
+                    self.terminate(Term::Goto(head));
+                    self.start(exit);
+                    let out = self.join_op(out_arr, &Ty::Str, Repr::F64, comma, span)?;
+                    Ok((RValue::Use(out), ty, repr))
+                } else {
+                    let out = self.join_op(recv, elem, elem_repr, comma, span)?;
+                    Ok((RValue::Use(out), ty, repr))
+                }
+            }
             "reverse" => {
                 let rv = self.rt_call("ts_array_reverse", vec![recv.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(rv));

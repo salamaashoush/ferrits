@@ -49,6 +49,34 @@ pub fn normalize<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok(b.convert(rv, Ty::Str, Repr::F64, &cx.ty, cx.repr))
 }
 
+/// Annex B HTML wrapper methods that take an optional attribute value
+/// (`anchor`, `link`, `fontcolor`, `fontsize`).
+pub fn html<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let (tag, attr) = match cx.name() {
+        "anchor" => ("a", "name"),
+        "link" => ("a", "href"),
+        "fontcolor" => ("font", "color"),
+        "fontsize" => ("font", "size"),
+        other => return err(b.file, cx.span, format!("unknown HTML wrapper `{other}`")),
+    };
+    let val = match cx.call.arguments.first().and_then(|a| a.as_expression()) {
+        Some(expr) => {
+            let (rv, ty, r) = b.expr(expr)?;
+            let op = b.materialise(rv, ty.clone(), r);
+            b.to_string_op(op, &ty, r, expr.span())?
+        }
+        None => {
+            let i = b.intern("undefined");
+            Operand::Const(Const::Str(i))
+        }
+    };
+    let tag_op = Operand::Const(Const::Str(b.intern(tag)));
+    let attr_op = Operand::Const(Const::Str(b.intern(attr)));
+    let rv = b.rt_call("ts_str_html", vec![recv, tag_op, attr_op, val], Ty::Str, Repr::F64);
+    Ok(b.convert(rv, Ty::Str, Repr::F64, &cx.ty, cx.repr))
+}
+
 /// `String.raw(template, ...substitutions)` called as a regular function.
 ///
 /// The tagged-template form `String.raw\`...\`` is lowered directly by

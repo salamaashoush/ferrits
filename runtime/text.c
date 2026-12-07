@@ -3569,3 +3569,57 @@ TsString *ts_str_raw_str(TsString *raw, TsArray *subs) {
   if (owned != stack_owned) free(owned);
   return res;
 }
+
+// ECMA-262 Annex B CreateHTML(string, tag, attribute, value).
+TsString *ts_str_html(TsString *s, TsString *tag, TsString *attr, TsString *val) {
+  const char *sb = s ? tsi_bytes(s) : "";
+  int64_t slen = s ? s->len : 0;
+  int64_t su16 = s ? s->u16len : 0;
+  const char *tb = tag ? tsi_bytes(tag) : "";
+  int64_t tlen = tag ? tag->len : 0;
+  const char *ab = attr ? tsi_bytes(attr) : "";
+  int64_t alen = attr ? attr->len : 0;
+  const char *vb = val ? tsi_bytes(val) : "";
+  int64_t vlen = val ? val->len : 0;
+  int64_t vu16 = val ? val->u16len : 0;
+  int64_t quotes = 0;
+  if (alen > 0) {
+    for (int64_t i = 0; i < vlen; i++) {
+      if (vb[i] == '"') quotes++;
+    }
+  }
+  // "<" + tag + (" " + attr + "=\"" + escaped_val + "\"")? + ">" + s + "</" + tag + ">"
+  int64_t extra = alen > 0 ? (1 + alen + 2 + vlen + quotes * 5 + 1) : 0;
+  int64_t total_bytes = 1 + tlen + extra + 1 + slen + 2 + tlen + 1;
+  int64_t total_u16 = 1 + tlen + (alen > 0 ? (1 + alen + 2 + vu16 + quotes * 5 + 1) : 0) + 1 + su16 + 2 + tlen + 1;
+  char *buf = tsi_bump_k((size_t)total_bytes + 1, TS_K_STR_DATA);
+  char *p = buf;
+  *p++ = '<';
+  memcpy(p, tb, (size_t)tlen); p += tlen;
+  if (alen > 0) {
+    *p++ = ' ';
+    memcpy(p, ab, (size_t)alen); p += alen;
+    *p++ = '=';
+    *p++ = '"';
+    for (int64_t i = 0; i < vlen; i++) {
+      if (vb[i] == '"') {
+        memcpy(p, "&quot;", 6);
+        p += 6;
+      } else {
+        *p++ = vb[i];
+      }
+    }
+    *p++ = '"';
+  }
+  *p++ = '>';
+  if (slen > 0) {
+    memcpy(p, sb, (size_t)slen);
+    p += slen;
+  }
+  *p++ = '<';
+  *p++ = '/';
+  memcpy(p, tb, (size_t)tlen); p += tlen;
+  *p++ = '>';
+  *p = '\0';
+  return tsi_str_known(buf, total_bytes, total_u16);
+}

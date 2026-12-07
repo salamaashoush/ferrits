@@ -79,6 +79,10 @@ export interface TransitionOptions {
 }
 
 export class ZonedDateTime {
+  get [Symbol.toStringTag](): string {
+    return "Temporal.ZonedDateTime";
+  }
+
   private wall: PlainDateTime | undefined;
   private zone: Zone | undefined;
 
@@ -116,10 +120,12 @@ export class ZonedDateTime {
     );
   }
 
-  static compare(one: ZonedDateTime, two: ZonedDateTime): number {
-    return one.epochNanoseconds < two.epochNanoseconds
+  static compare(one: ZonedDateTime | string, two: ZonedDateTime | string): number {
+    const a = typeof one === "string" ? ZonedDateTime.from(one) : one;
+    const b = typeof two === "string" ? ZonedDateTime.from(two) : two;
+    return a.epochNanoseconds < b.epochNanoseconds
       ? -1
-      : one.epochNanoseconds > two.epochNanoseconds ? 1 : 0;
+      : a.epochNanoseconds > b.epochNanoseconds ? 1 : 0;
   }
 
   get calendarId(): string {

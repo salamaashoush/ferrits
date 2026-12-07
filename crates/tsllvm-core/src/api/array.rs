@@ -101,11 +101,7 @@ members! {
         // calls `toLocaleString` on each element, so what it answers depends on
         // the element type.
         fn toString() -> Str = Lower::Custom(crate::build::lower::array::method);
-        opt0 toLocaleString(Str, Opts) -> Str = Lower::Refused(
-            "it calls `toLocaleString` on each element, and which surface that is depends on \
-             the element type; `join` is the same walk without that claim, and \
-             `map(x => x.toLocaleString(l))` is the one with it"
-        );
+        opt0 toLocaleString(_, Opts) -> Str = Lower::Custom(crate::build::lower::array::method);
 }
 }
 
