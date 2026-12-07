@@ -313,7 +313,7 @@ export class Http2ServerResponse extends Stream {
     this.#stream.uncork();
   }
 
-  setTrailer(name: string, value: OutgoingHttpHeader): void {
+  setTrailer(name: string, value: string | number | string[]): void {
     this.#trailers[name.toLowerCase()] = value;
   }
 
