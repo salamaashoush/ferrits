@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **7057** built
-- **1011** declared and refused by name
-- **393** refused, and not in the API table at all
-- **128** on a type that does not exist here
+- **7238** built
+- **1004** declared and refused by name
+- **337** refused, and not in the API table at all
+- **92** on a type that does not exist here
 - **153** on a module this compiler does not implement
-- **396** known to the checker, no probe could call them
+- **314** known to the checker, no probe could call them
 - 9138 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,20 +31,20 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 3120 of 3449 built members compile, 329 refused by name
+### `wasm32-wasip1`: 3271 of 3630 built members compile, 359 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
-- `node:dns`, 33: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:dns/promises`, 31: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
+- `node:dns`, 35: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:dns/promises`, 32: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
-- `node:http`, 42: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:http2`, 49: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:https`, 12: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http`, 49: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http2`, 56: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:https`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:net`, 40: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:tls`, 33: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:tls`, 39: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
@@ -52,10 +52,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 3406 of 3449 built members compile, 43 refused by name
+### `wasm32-wasip2`: 3581 of 3630 built members compile, 49 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
+- `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
@@ -64,10 +64,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 3406 of 3449 built members compile, 43 refused by name
+### `wasm32-wasip3`: 3581 of 3630 built members compile, 49 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
+- `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
@@ -76,20 +76,20 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 3142 of 3449 built members compile, 307 refused by name
+### `wasm32-wasip1-threads`: 3293 of 3630 built members compile, 337 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
-- `node:dns`, 33: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:dns/promises`, 31: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
+- `node:dns`, 35: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:dns/promises`, 32: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
-- `node:http`, 42: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:http2`, 49: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:https`, 12: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http`, 49: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http2`, 56: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:https`, 13: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:net`, 40: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:tls`, 33: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:tls`, 39: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
@@ -323,17 +323,16 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 
 
-### standard library through ES2025: 500 of 608 built
+### standard library through ES2025: 501 of 608 built
 
-****, 500 of 608.
-16 undeclared, 29 declared, 500 built, 56 unclear, 7 no-type.
+****, 501 of 608.
+16 undeclared, 28 declared, 501 built, 56 unclear, 7 no-type.
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `waitAsync` declared: `Atomics.waitAsync` is declared and not built yet
 - `BigInt.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `BYTES_PER_ELEMENT` no-type: `DataView` is a type here rather than a value: there is no `DataView` to call or read, only values that are one
 - `DataView.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
@@ -807,20 +806,16 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `rejects` unclear: `assert.rejects` has to be awaited inside an `async` function here
 - `strict` undeclared: `assert.strict.strict` is not supported
 
-### `node:async_hooks`: 76 of 82 built
+### `node:async_hooks`: 79 of 82 built
 
 - `AsyncLocalStorage` undeclared: `async_hooks.AsyncLocalStorage` is not supported
 - `node:async_hooks.AsyncResource.bind` undeclared: `AsyncResource.bind` is not supported
-- `node:async_hooks.AsyncResource.prototype.asyncId` declared: `AsyncResource.prototype.asyncId` is declared and not built yet
 - `node:async_hooks.AsyncResource.prototype.bind` declared: `AsyncResource.prototype.bind` is declared and not built yet
-- `node:async_hooks.AsyncResource.prototype.emitDestroy` declared: `AsyncResource.prototype.emitDestroy` is declared and not built yet
-- `node:async_hooks.AsyncResource.prototype.triggerAsyncId` declared: `AsyncResource.prototype.triggerAsyncId` is declared and not built yet
 
-### `node:buffer`: 118 of 122 built
+### `node:buffer`: 119 of 122 built
 
 - `Blob` unclear: `new Blob` needs its parts
 - `File` unclear: `new File` needs its parts
-- `resolveObjectURL` undeclared: `buffer.resolveObjectURL` is not supported
 - `node:buffer.Buffer.Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 
 ### `node:child_process`: 10 of 13 built
@@ -840,106 +835,30 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:console.Console.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
 - `node:console.Console.prototype.trace` declared: `Console.prototype.trace` is declared and not built yet
 
-### `node:crypto`: 114 of 212 built
+### `node:crypto`: 190 of 212 built
 
 - `Certificate` undeclared: `Certificate` is not a class
-- `DiffieHellman` undeclared: `crypto.createDiffieHellman` is not supported
-- `DiffieHellmanGroup` undeclared: `DiffieHellmanGroup` is not a class
-- `ECDH` undeclared: `crypto.createECDH` is not supported
-- `Sign` undeclared: `crypto.createSign` is not supported
-- `Verify` undeclared: `crypto.createVerify` is not supported
-- `X509Certificate` undeclared: `X509Certificate` is not a class
 - `argon2` undeclared: `crypto.argon2` is not supported
 - `argon2Sync` undeclared: `crypto.argon2Sync` is not supported
-- `checkPrime` undeclared: `crypto.checkPrime` is not supported
-- `checkPrimeSync` undeclared: `crypto.checkPrimeSync` is not supported
-- `createDiffieHellman` undeclared: `crypto.createDiffieHellman` is not supported
-- `createDiffieHellmanGroup` undeclared: `crypto.createDiffieHellmanGroup` is not supported
-- `createECDH` undeclared: `crypto.createECDH` is not supported
 - `createMac` undeclared: `crypto.createMac` is not supported
-- `createSign` undeclared: `crypto.createSign` is not supported
-- `createVerify` undeclared: `crypto.createVerify` is not supported
 - `decapsulate` undeclared: `crypto.decapsulate` is not supported
-- `diffieHellman` undeclared: `crypto.diffieHellman` is not supported
 - `encapsulate` undeclared: `crypto.encapsulate` is not supported
 - `generateKeyPair` undeclared: `crypto.generateKeyPair` is not supported
-- `generatePrime` undeclared: `crypto.generatePrime` is not supported
-- `generatePrimeSync` undeclared: `crypto.generatePrimeSync` is not supported
-- `getDiffieHellman` undeclared: `crypto.getDiffieHellman` is not supported
 - `parsePKCS12` declared: `crypto.parsePKCS12` is declared and not built yet
 - `privateDecrypt` undeclared: `crypto.privateDecrypt` is not supported
 - `privateEncrypt` undeclared: `crypto.privateEncrypt` is not supported
 - `publicDecrypt` undeclared: `crypto.publicDecrypt` is not supported
 - `publicEncrypt` undeclared: `crypto.publicEncrypt` is not supported
-- `scrypt` undeclared: `crypto.scrypt` is not supported
-- `scryptSync` undeclared: `crypto.scryptSync` is not supported
 - `secureHeapUsed` undeclared: `crypto.secureHeapUsed` is not supported
 - `setEngine` undeclared: `crypto.setEngine` is not supported
 - `setFips` undeclared: `crypto.setFips` is not supported
-- `sign` undeclared: `crypto.sign` is not supported
-- `verify` undeclared: `crypto.verify` is not supported
 - `node:crypto.Certificate.exportChallenge` undeclared: `Certificate` is not exported by `node:crypto`
 - `node:crypto.Certificate.exportPublicKey` undeclared: `Certificate` is not exported by `node:crypto`
 - `node:crypto.Certificate.verifySpkac` undeclared: `Certificate` is not exported by `node:crypto`
 - `node:crypto.Certificate.prototype.exportChallenge` unclear: no receiver could be written for this surface
 - `node:crypto.Certificate.prototype.exportPublicKey` unclear: no receiver could be written for this surface
 - `node:crypto.Certificate.prototype.verifySpkac` unclear: no receiver could be written for this surface
-- `node:crypto.DiffieHellman.prototype.computeSecret` no-type: `DiffieHellman` is not exported by `node:crypto`
-- `node:crypto.DiffieHellman.prototype.generateKeys` no-type: `DiffieHellman` is not exported by `node:crypto`
-- `node:crypto.DiffieHellman.prototype.getGenerator` no-type: `DiffieHellman` is not exported by `node:crypto`
-- `node:crypto.DiffieHellman.prototype.getPrime` no-type: `DiffieHellman` is not exported by `node:crypto`
-- `node:crypto.DiffieHellman.prototype.getPrivateKey` no-type: `DiffieHellman` is not exported by `node:crypto`
-- `node:crypto.DiffieHellman.prototype.getPublicKey` no-type: `DiffieHellman` is not exported by `node:crypto`
-- `node:crypto.DiffieHellman.prototype.setPrivateKey` no-type: `DiffieHellman` is not exported by `node:crypto`
-- `node:crypto.DiffieHellman.prototype.setPublicKey` no-type: `DiffieHellman` is not exported by `node:crypto`
-- `node:crypto.DiffieHellmanGroup.prototype.computeSecret` unclear: no receiver could be written for this surface
-- `node:crypto.DiffieHellmanGroup.prototype.generateKeys` unclear: no receiver could be written for this surface
-- `node:crypto.DiffieHellmanGroup.prototype.getGenerator` unclear: no receiver could be written for this surface
-- `node:crypto.DiffieHellmanGroup.prototype.getPrime` unclear: no receiver could be written for this surface
-- `node:crypto.DiffieHellmanGroup.prototype.getPrivateKey` unclear: no receiver could be written for this surface
-- `node:crypto.DiffieHellmanGroup.prototype.getPublicKey` unclear: no receiver could be written for this surface
-- `node:crypto.ECDH.convertKey` undeclared: `ECDH` is not exported by `node:crypto`
-- `node:crypto.ECDH.prototype.computeSecret` no-type: `ECDH` is not exported by `node:crypto`
-- `node:crypto.ECDH.prototype.generateKeys` no-type: `ECDH` is not exported by `node:crypto`
-- `node:crypto.ECDH.prototype.getPrivateKey` no-type: `ECDH` is not exported by `node:crypto`
-- `node:crypto.ECDH.prototype.getPublicKey` no-type: `ECDH` is not exported by `node:crypto`
-- `node:crypto.ECDH.prototype.setPrivateKey` no-type: `ECDH` is not exported by `node:crypto`
-- `node:crypto.ECDH.prototype.setPublicKey` no-type: `ECDH` is not exported by `node:crypto`
-- `node:crypto.KeyObject.from` undeclared: `KeyObject.from` is not supported
 - `node:crypto.KeyObject.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `node:crypto.KeyObject.prototype.toCryptoKey` undeclared: `KeyObject` has no method `toCryptoKey`
-- `node:crypto.Sign.prototype.sign` no-type: `Sign` is not exported by `node:crypto`
-- `node:crypto.Sign.prototype.update` no-type: `Sign` is not exported by `node:crypto`
-- `node:crypto.Verify.prototype.update` no-type: `Verify` is not exported by `node:crypto`
-- `node:crypto.Verify.prototype.verify` no-type: `Verify` is not exported by `node:crypto`
-- `node:crypto.X509Certificate.prototype.ca` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.checkEmail` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.checkHost` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.checkIP` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.checkIssued` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.checkPrivateKey` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.fingerprint` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.fingerprint256` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.fingerprint512` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.infoAccess` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.issuer` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.issuerCertificate` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.keyUsage` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.publicKey` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.raw` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.serialNumber` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.signatureAlgorithm` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.signatureAlgorithmOid` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.subject` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.subjectAltName` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.toJSON` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.toLegacyObject` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.toString` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.validFrom` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.validFromDate` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.validTo` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.validToDate` unclear: no receiver could be written for this surface
-- `node:crypto.X509Certificate.prototype.verify` unclear: no receiver could be written for this surface
 
 ### `node:dgram`: 29 of 30 built
 
@@ -949,14 +868,11 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `node:diagnostics_channel.Channel.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
 
-### `node:dns`: 63 of 65 built
+### `node:dns`: 65 of 65 built
 
-- `lookup` unclear: `lookup` needs its callback, which is its last argument
-- `lookupService` unclear: expected `number`, found `() => void`
 
-### `node:dns/promises`: 60 of 61 built
+### `node:dns/promises`: 61 of 61 built
 
-- `lookupService` unclear: `dns/promises.lookupService` needs 2 arguments
 
 ### `node:domain`: 0 of 12 built
 
@@ -967,76 +883,29 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `(the module itself, called)` unclear: a constructor must be invoked with `new`
 - `EventEmitterAsyncResource` unclear: `EventEmitterAsyncResource` is not a function
 
-### `node:ffi`: 3 of 65 built
+### `node:ffi`: 49 of 65 built
 
-- `dlclose` unclear: expected `DynamicLibrary`, found `(number) => number`
-- `dlopen` unclear: `dlopen` takes 1..2 argument(s)
-- `dlsym` unclear: expected `DynamicLibrary`, found `null`
-- `exportArrayBuffer` unclear: expected `ArrayBuffer`, found `null`
-- `exportArrayBufferView` unclear: expected `Uint8Array`, found `null`
-- `exportBuffer` unclear: expected `Buffer`, found `null`
-- `exportString` unclear: expected `string`, found `null`
+- `dlclose` unclear: expected `DynamicLibrary`, found `void`
+- `dlopen` unclear: `dlopen` answers a record
+- `dlsym` unclear: expected `DynamicLibrary`, found `void`
 - `getCurrentEventLoop` declared: `ffi.getCurrentEventLoop` is declared and not built: the loop a C callback would be posted to, which a callback here does not need: a thunk runs the closure on the thread that called it, which is node's own rule too
-- `getFloat32` unclear: `getFloat32` takes 2..2 argument(s)
-- `getFloat64` unclear: `getFloat64` takes 2..2 argument(s)
-- `getInt16` unclear: `getInt16` takes 2..2 argument(s)
-- `getInt32` unclear: `getInt32` takes 2..2 argument(s)
-- `getInt64` unclear: `getInt64` takes 2..2 argument(s)
-- `getInt8` unclear: `getInt8` takes 2..2 argument(s)
 - `getRawPointer` declared: `ffi.getRawPointer` is declared and not built: a foreign function is an address here rather than an object with a property, so `getSymbol` is what answers one
-- `getUint16` unclear: `getUint16` takes 2..2 argument(s)
-- `getUint32` unclear: `getUint32` takes 2..2 argument(s)
-- `getUint64` unclear: `getUint64` takes 2..2 argument(s)
-- `getUint8` unclear: `getUint8` takes 2..2 argument(s)
-- `setFloat32` unclear: expected `bigint`, found `null`
-- `setFloat64` unclear: expected `bigint`, found `null`
-- `setInt16` unclear: expected `bigint`, found `null`
-- `setInt32` unclear: expected `bigint`, found `null`
-- `setInt64` unclear: expected `bigint`, found `null`
-- `setInt8` unclear: expected `bigint`, found `null`
-- `setUint16` unclear: expected `bigint`, found `null`
-- `setUint32` unclear: expected `bigint`, found `null`
-- `setUint64` unclear: expected `bigint`, found `null`
-- `setUint8` unclear: expected `bigint`, found `null`
-- `toArrayBuffer` unclear: `toArrayBuffer` takes 2..2 argument(s)
-- `toBuffer` unclear: `toBuffer` takes 2..2 argument(s)
-- `node:ffi.DynamicLibrary.prototype.Symbol(Symbol.dispose)` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.DynamicLibrary.prototype.close` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.DynamicLibrary.prototype.functions` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.DynamicLibrary.prototype.getFunction` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.DynamicLibrary.prototype.getFunctions` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.DynamicLibrary.prototype.getSymbol` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.DynamicLibrary.prototype.getSymbols` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.DynamicLibrary.prototype.refCallback` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.DynamicLibrary.prototype.registerCallback` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.DynamicLibrary.prototype.unrefCallback` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.DynamicLibrary.prototype.unregisterCallback` no-type: `dlopen` is not defined. It is `node:ffi`'s: `import { dlopen } from "node:ffi"`
-- `node:ffi.types.ARRAY_BUFFER` undeclared: `ffi.types` is not supported
-- `node:ffi.types.BOOL` undeclared: `ffi.types` is not supported
-- `node:ffi.types.BUFFER` undeclared: `ffi.types` is not supported
-- `node:ffi.types.CHAR` undeclared: `ffi.types` is not supported
-- `node:ffi.types.DOUBLE` undeclared: `ffi.types` is not supported
-- `node:ffi.types.FLOAT` undeclared: `ffi.types` is not supported
-- `node:ffi.types.FLOAT_32` undeclared: `ffi.types` is not supported
-- `node:ffi.types.FLOAT_64` undeclared: `ffi.types` is not supported
-- `node:ffi.types.FUNCTION` undeclared: `ffi.types` is not supported
-- `node:ffi.types.INT_16` undeclared: `ffi.types` is not supported
-- `node:ffi.types.INT_32` undeclared: `ffi.types` is not supported
-- `node:ffi.types.INT_64` undeclared: `ffi.types` is not supported
-- `node:ffi.types.INT_8` undeclared: `ffi.types` is not supported
-- `node:ffi.types.POINTER` undeclared: `ffi.types` is not supported
-- `node:ffi.types.STRING` undeclared: `ffi.types` is not supported
-- `node:ffi.types.UINT_16` undeclared: `ffi.types` is not supported
-- `node:ffi.types.UINT_32` undeclared: `ffi.types` is not supported
-- `node:ffi.types.UINT_64` undeclared: `ffi.types` is not supported
-- `node:ffi.types.UINT_8` undeclared: `ffi.types` is not supported
-- `node:ffi.types.VOID` undeclared: `ffi.types` is not supported
+- `node:ffi.DynamicLibrary.prototype.Symbol(Symbol.dispose)` no-type: cannot declare a variable of type void
+- `node:ffi.DynamicLibrary.prototype.close` no-type: cannot declare a variable of type void
+- `node:ffi.DynamicLibrary.prototype.functions` no-type: cannot declare a variable of type void
+- `node:ffi.DynamicLibrary.prototype.getFunction` no-type: cannot declare a variable of type void
+- `node:ffi.DynamicLibrary.prototype.getFunctions` no-type: cannot declare a variable of type void
+- `node:ffi.DynamicLibrary.prototype.getSymbol` no-type: cannot declare a variable of type void
+- `node:ffi.DynamicLibrary.prototype.getSymbols` no-type: cannot declare a variable of type void
+- `node:ffi.DynamicLibrary.prototype.refCallback` no-type: cannot declare a variable of type void
+- `node:ffi.DynamicLibrary.prototype.registerCallback` no-type: cannot declare a variable of type void
+- `node:ffi.DynamicLibrary.prototype.unrefCallback` no-type: cannot declare a variable of type void
+- `node:ffi.DynamicLibrary.prototype.unregisterCallback` no-type: cannot declare a variable of type void
 
-### `node:fs`: 179 of 187 built
+### `node:fs`: 180 of 187 built
 
 - `FileReadStream` unclear: `FileReadStream` is not a function
 - `ReadStream` unclear: `ReadStream` is not a function
-- `Utf8Stream` undeclared: `fs.Utf8Stream` is not supported
 - `glob` unclear: `glob` needs its callback, which is its last argument
 - `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:fs.Dir.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
@@ -1046,7 +915,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:fs/promises`: 32 of 32 built
 
 
-### `node:http`: 70 of 150 built
+### `node:http`: 77 of 150 built
 
 - `CloseEvent` undeclared: `http.CloseEvent` is not supported
 - `IncomingMessage` unclear: this constructor expects at least 1 argument(s), got 0
@@ -1054,15 +923,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `ServerResponse` unclear: this constructor expects at least 1 argument(s), got 0
 - `WebSocket` undeclared: `http.WebSocket` is not supported
 - `node:http.Agent.prototype.addRequest` unclear: `Agent.addRequest` expects 2 argument(s), got 3
-- `node:http.Agent.prototype.createConnection` unclear: `Agent.createConnection` expects 1..2 argument(s), got 3
 - `node:http.Agent.prototype.createSocket` unclear: expected `ClientRequest`, found `string`
-- `node:http.Agent.prototype.keepSocketAlive` unclear: `Agent.keepSocketAlive` expects 1 argument(s), got 3
-- `node:http.Agent.prototype.removeSocket` unclear: `Agent.removeSocket` expects 2 argument(s), got 3
-- `node:http.Agent.prototype.reuseSocket` unclear: `Agent.reuseSocket` expects 2 argument(s), got 3
-- `node:http.ClientRequest.prototype.onSocket` unclear: `ClientRequest.onSocket` expects 1..2 argument(s), got 3
-- `node:http.OutgoingMessage.prototype.addTrailers` unclear: `OutgoingMessage.addTrailers` expects 1 argument(s), got 3
-- `node:http.OutgoingMessage.prototype.pipe` unclear: `OutgoingMessage.pipe` expects 1 argument(s), got 3
-- `node:http.OutgoingMessage.prototype.setHeaders` unclear: `OutgoingMessage.setHeaders` expects 1 argument(s), got 3
+- `node:http.Agent.prototype.keepSocketAlive` unclear: `Agent.keepSocketAlive` expects 1 argument(s), got 2
+- `node:http.Agent.prototype.reuseSocket` unclear: expected `ClientRequest`, found `{ host: string; port: number }`
+- `node:http.OutgoingMessage.prototype.pipe` unclear: `T` is `Writable$unknown` here, and `pipe` declares it extends `WritableStream<Uint8Array>`
 - `node:http.STATUS_CODES.100` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.101` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.102` unclear: no probe could be written for this name
@@ -1126,26 +990,16 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:http.STATUS_CODES.509` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.510` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.511` unclear: no probe could be written for this name
-- `node:http.ServerResponse.prototype.assignSocket` unclear: `ServerResponse.assignSocket` expects 1 argument(s), got 3
-- `node:http.ServerResponse.prototype.detachSocket` unclear: `ServerResponse.detachSocket` expects 1 argument(s), got 3
 
-### `node:http2`: 306 of 316 built
+### `node:http2`: 313 of 316 built
 
 - `Http2ServerRequest` unclear: `new Http2ServerRequest` expects 3..3 argument(s), got 0
 - `Http2ServerResponse` unclear: `new Http2ServerResponse` expects 2..2 argument(s), got 0
 - `performServerHandshake` unclear: expected `Socket$2`, found `string`
-- `node:http2.Http2ServerResponse.prototype.cork` undeclared: `Http2ServerResponse` has no method `cork`
-- `node:http2.Http2ServerResponse.prototype.createPushResponse` undeclared: `Http2ServerResponse` has no method `createPushResponse`
-- `node:http2.Http2ServerResponse.prototype.flushHeaders` undeclared: `Http2ServerResponse` has no method `flushHeaders`
-- `node:http2.Http2ServerResponse.prototype.setTrailer` undeclared: `Http2ServerResponse` has no method `setTrailer`
-- `node:http2.Http2ServerResponse.prototype.uncork` undeclared: `Http2ServerResponse` has no method `uncork`
-- `node:http2.Http2ServerResponse.prototype.writableObjectMode` undeclared: `Http2ServerResponse` has no property `writableObjectMode`
-- `node:http2.Http2ServerResponse.prototype.writeInformation` undeclared: `Http2ServerResponse` has no method `writeInformation`
 
-### `node:https`: 12 of 14 built
+### `node:https`: 13 of 14 built
 
-- `node:https.Agent.prototype.createConnection` unclear: `Agent$2.createConnection` expects 1..2 argument(s), got 3
-- `node:https.Agent.prototype.keepSocketAlive` unclear: `Agent$2.keepSocketAlive` expects 1 argument(s), got 3
+- `node:https.Agent.prototype.keepSocketAlive` unclear: `Agent$2.keepSocketAlive` expects 1 argument(s), got 2
 
 ### `node:inspector`: 0 of 25 built
 
@@ -1189,7 +1043,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `createSlidingWindowHistogram` unclear: missing property `chunks`
 - `importHistogram` undeclared: `perf_hooks.importHistogram` is not supported
 
-### `node:process`: 96 of 244 built
+### `node:process`: 98 of 244 built
 
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `addUncaughtExceptionCaptureCallback` undeclared: `process.addUncaughtExceptionCaptureCallback` is not supported
@@ -1200,10 +1054,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `domain` undeclared: `process.domain` is not supported
 - `execve` undeclared: `process.execve` is not supported
 - `finalization` undeclared: `process.finalization` is not supported
-- `moduleLoadList` undeclared: `process.moduleLoadList` is not supported
 - `ref` undeclared: `process.ref` is not supported
 - `setSourceMapsEnabled` declared: `process.setSourceMapsEnabled` is declared and not built: a compiled program has no JavaScript frames for a source map to name
-- `setUncaughtExceptionCaptureCallback` unclear: expected `((Error) => void) | null`, found `number`
 - `unref` undeclared: `process.unref` is not supported
 - `node:process.config.target_defaults.cflags` undeclared: `string` has no property `target_defaults`
 - `node:process.config.target_defaults.conditions` undeclared: `string` has no property `target_defaults`
@@ -1346,20 +1198,11 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:querystring`: 7 of 7 built
 
 
-### `node:readline`: 6 of 18 built
+### `node:readline`: 15 of 18 built
 
 - `createInterface` unclear: `createInterface` takes its options written out at the call, as `{ input: process.stdin, output: process.stdout }`
 - `emitKeypressEvents` declared: `readline.emitKeypressEvents` is declared and not built yet
-- `node:readline.promises.Interface` no-type: unknown class `Interface`
-- `node:readline.promises.Readline` no-type: unknown class `Readline`
 - `node:readline.promises.createInterface` unclear: `readline/promises.createInterface` takes 0 to 1 argument(s)
-- `node:readline.promises.Interface.prototype.question` unclear: no receiver could be written for this surface
-- `node:readline.promises.Readline.prototype.clearLine` no-type: unknown class `Readline`
-- `node:readline.promises.Readline.prototype.clearScreenDown` no-type: unknown class `Readline`
-- `node:readline.promises.Readline.prototype.commit` no-type: unknown class `Readline`
-- `node:readline.promises.Readline.prototype.cursorTo` no-type: unknown class `Readline`
-- `node:readline.promises.Readline.prototype.moveCursor` no-type: unknown class `Readline`
-- `node:readline.promises.Readline.prototype.rollback` no-type: unknown class `Readline`
 
 ### `node:repl`: 0 of 18 built
 
@@ -1369,16 +1212,14 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 5 members, one reason: `node:sea` is not one of the node modules this compiler implements
 
-### `node:sqlite`: 75 of 83 built
+### `node:sqlite`: 77 of 83 built
 
-- `backup` unclear: expected `DatabaseSync`, found `string`
 - `node:sqlite.DatabaseSync.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `node:sqlite.DatabaseSync.prototype.aggregate` unclear: `aggregate` takes its options written out at the call, as `{ start: 0, step: (acc, v) => acc + v }`
 - `node:sqlite.DatabaseSync.prototype.createTagStore` declared: `DatabaseSync.prototype.createTagStore` is declared and not built yet
 - `node:sqlite.Session.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `node:sqlite.StatementSync.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `node:sqlite.StatementSync.prototype.setReturnArrays` declared: `StatementSync.prototype.setReturnArrays` is declared and not built: what a statement answers is its type here, settled where it was prepared, and a call cannot change one a program is already compiled against; `Object.values` of a row reads it positionally
-- `node:sqlite.StatementSync.prototype.stat` unclear: expected `"autoindex" | "memused" | "reprepare" | "run" | "sort"`, found `"a"`
 
 ### `node:stream`: 164 of 170 built
 
@@ -1431,34 +1272,16 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:timers/promises`: 4 of 4 built
 
 
-### `node:tls`: 36 of 44 built
+### `node:tls`: 43 of 44 built
 
 - `checkServerIdentity` unclear: expected `PeerCertificate`, found `(number) => number`
-- `connect` unclear: expected `number | ConnectionOptions`, found `string`
-- `convertALPNProtocols` unclear: expected `string[] | Uint8Array`, found `string`
-- `node:tls.Server.prototype.addContext` unclear: `Server$3.addContext` expects 2 argument(s), got 3
-- `node:tls.Server.prototype.setSecureContext` unclear: `Server$3.setSecureContext` expects 1 argument(s), got 3
-- `node:tls.Server.prototype.setTicketKeys` unclear: `Server$3.setTicketKeys` expects 1 argument(s), got 5
-- `node:tls.TLSSocket.prototype.renegotiate` unclear: `TLSSocket.renegotiate` expects 2 argument(s), got 5
-- `node:tls.TLSSocket.prototype.setKeyCert` unclear: `TLSSocket.setKeyCert` expects 1 argument(s), got 3
 
 ### `node:trace_events`: 0 of 2 built
 
 2 members, one reason: `node:trace_events` is not one of the node modules this compiler implements
 
-### `node:tty`: 1 of 12 built
+### `node:tty`: 12 of 12 built
 
-- `ReadStream` undeclared: `ReadStream` is not a class
-- `WriteStream` undeclared: `WriteStream` is not a class
-- `node:tty.ReadStream.prototype.setRawMode` no-type: `ReadStream` is not a class
-- `node:tty.WriteStream.prototype.clearLine` no-type: `WriteStream` is not a class
-- `node:tty.WriteStream.prototype.clearScreenDown` no-type: `WriteStream` is not a class
-- `node:tty.WriteStream.prototype.cursorTo` no-type: `WriteStream` is not a class
-- `node:tty.WriteStream.prototype.getColorDepth` no-type: `WriteStream` is not a class
-- `node:tty.WriteStream.prototype.getWindowSize` no-type: `WriteStream` is not a class
-- `node:tty.WriteStream.prototype.hasColors` no-type: `WriteStream` is not a class
-- `node:tty.WriteStream.prototype.isTTY` no-type: `WriteStream` is not a class
-- `node:tty.WriteStream.prototype.moveCursor` no-type: `WriteStream` is not a class
 
 ### `node:url`: 19 of 19 built
 
@@ -1482,15 +1305,11 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:wasi.WASI.prototype.finalizeBindings` undeclared: `WASI` has no method `finalizeBindings`
 - `node:wasi.WASI.prototype.getImportObject` declared: `WASI.prototype.getImportObject` is declared and not built yet
 
-### `node:worker_threads`: 16 of 37 built
+### `node:worker_threads`: 20 of 37 built
 
-- `BroadcastChannel` no-type: unknown class `BroadcastChannel`
 - `MessagePort` declared: `MessagePort` is declared but not implemented yet
 - `SHARE_ENV` unclear: cannot declare a variable of type void
-- `isMarkedAsUntransferable` declared: `worker_threads.isMarkedAsUntransferable` is declared and not built yet
 - `locks` unclear: cannot declare a variable of type void
-- `markAsUncloneable` declared: `worker_threads.markAsUncloneable` is declared and not built yet
-- `markAsUntransferable` declared: `worker_threads.markAsUntransferable` is declared and not built yet
 - `moveMessagePortToContext` declared: `worker_threads.moveMessagePortToContext` is declared and not built yet
 - `postMessageToThread` declared: `worker_threads.postMessageToThread` is declared and not built yet
 - `receiveMessageOnPort` unclear: `receiveMessageOnPort` takes a `MessagePort`, and this is a `string`

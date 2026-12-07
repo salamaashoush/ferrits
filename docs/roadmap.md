@@ -27,15 +27,15 @@ ES2027 is tracked against a pinned draft until publication.
 compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    840        30          16        7          0       59    952
+ECMAScript                    841        29          16        7          0       59    952
 Web APIs                      342         7          66       74          0       95    584
-node modules and globals     2327        55         311       47        153      242   3135
+node modules and globals     2507        49         255       11        153      160   3135
 tsllvm: modules              3548       919           0        0          0        0   4467
 
-wasm32-wasip1               3120 of 3449 built members compile, 329 refused by name, 0 failed
-wasm32-wasip2               3406 of 3449 built members compile, 43 refused by name, 0 failed
-wasm32-wasip3               3406 of 3449 built members compile, 43 refused by name, 0 failed
-wasm32-wasip1-threads       3142 of 3449 built members compile, 307 refused by name, 0 failed
+wasm32-wasip1               3271 of 3630 built members compile, 359 refused by name, 0 failed
+wasm32-wasip2               3581 of 3630 built members compile, 49 refused by name, 0 failed
+wasm32-wasip3               3581 of 3630 built members compile, 49 refused by name, 0 failed
+wasm32-wasip1-threads       3293 of 3630 built members compile, 337 refused by name, 0 failed
 
 ES2015                    24 of 25 built
 ES2016                     1 of 1 built
@@ -50,29 +50,29 @@ ES2024                     1 of 1 built
 ES2025                     3 of 3 built
 ES2026                    17 of 17 built
 ES2027                   266 of 269 built
-standard library through ES2025   500 of 608 built
+standard library through ES2025   501 of 608 built
 
 globals                        2 of 3 built
 node:assert                   37 of 41 built
 node:assert/strict            18 of 22 built
-node:async_hooks              76 of 82 built
-node:buffer                  118 of 122 built
+node:async_hooks              79 of 82 built
+node:buffer                  119 of 122 built
 node:child_process            10 of 13 built
 node:cluster                   0 of 19 built
 node:console                  42 of 46 built
-node:crypto                  114 of 212 built
+node:crypto                  190 of 212 built
 node:dgram                    29 of 30 built
 node:diagnostics_channel      21 of 22 built
-node:dns                      63 of 65 built
-node:dns/promises             60 of 61 built
+node:dns                      65 of 65 built
+node:dns/promises             61 of 61 built
 node:domain                    0 of 12 built
 node:events                   31 of 33 built
-node:ffi                       3 of 65 built
-node:fs                      179 of 187 built
+node:ffi                      49 of 65 built
+node:fs                      180 of 187 built
 node:fs/promises              32 of 32 built
-node:http                     70 of 150 built
-node:http2                   306 of 316 built
-node:https                    12 of 14 built
+node:http                     77 of 150 built
+node:http2                   313 of 316 built
+node:https                    13 of 14 built
 node:inspector                 0 of 25 built
 node:inspector/promises        0 of 7 built
 node:module                   20 of 33 built
@@ -80,13 +80,13 @@ node:net                      55 of 55 built
 node:os                      146 of 146 built
 node:path                     28 of 28 built
 node:perf_hooks               34 of 40 built
-node:process                  96 of 244 built
+node:process                  98 of 244 built
 node:punycode                  7 of 7 built
 node:querystring               7 of 7 built
-node:readline                  6 of 18 built
+node:readline                 15 of 18 built
 node:repl                      0 of 18 built
 node:sea                       0 of 5 built
-node:sqlite                   75 of 83 built
+node:sqlite                   77 of 83 built
 node:stream                  164 of 170 built
 node:stream/consumers          6 of 6 built
 node:stream/promises           2 of 2 built
@@ -96,15 +96,15 @@ node:test                     16 of 18 built
 node:test/reporters            5 of 5 built
 node:timers                    7 of 7 built
 node:timers/promises           4 of 4 built
-node:tls                      36 of 44 built
+node:tls                      43 of 44 built
 node:trace_events              0 of 2 built
-node:tty                       1 of 12 built
+node:tty                      12 of 12 built
 node:url                      19 of 19 built
 node:util                     90 of 93 built
 node:v8                        0 of 51 built
 node:vm                        0 of 14 built
 node:wasi                      3 of 5 built
-node:worker_threads           16 of 37 built
+node:worker_threads           20 of 37 built
 node:zlib                    252 of 358 built
 
 tsllvm:audio                  37 of 37 built
