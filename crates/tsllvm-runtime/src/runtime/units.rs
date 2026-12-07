@@ -1306,7 +1306,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 128] = [
+pub const RUNTIME_UNITS: [&str; 130] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -1390,6 +1390,10 @@ pub const RUNTIME_UNITS: [&str; 128] = [
     // calling an addon would drain the loop. That is 105 KB against 409 on
     // `benchmarks/napi/addon.ts`.
     "napi_async.c",
+    // Public C/C++ Native Package SDK (`<tsllvm.h>`): synchronous core in
+    // `sdk.c` and event-loop/threadpool helpers in `sdk_async.c` so programs
+    // linking synchronous native packages pull zero event-loop code.
+    "sdk.c", "sdk_async.c",
     // `node:child_process`'s synchronous half. Its own unit because it is on
     // no other program's path: nothing else here spawns, and `posix_spawn`,
     // `waitpid` and a poll over three descriptors belong nowhere near the

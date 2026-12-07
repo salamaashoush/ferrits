@@ -17,8 +17,9 @@ use crate::{api, emit, fail, rt};
 /// Ratchet ceiling on the number of C translation units in `RUNTIME_UNITS`.
 ///
 /// New Node/Web/ECMA surfaces belong in TypeScript under `lib/` (`docs/design/runtime.md`),
-/// not in `runtime/*.c`. Lower this ceiling whenever a C unit is migrated to `lib/`.
-pub const MAX_RUNTIME_C_UNITS: usize = 128;
+/// not in `runtime/*.c`. Temporarily 130 while `sdk.c` and `sdk_async.c` land
+/// ahead of extracting raylib's 9 `gfx*.c` units (which drops this to 121).
+pub const MAX_RUNTIME_C_UNITS: usize = 130;
 
 /// What the four checks agree on, for the report.
 pub struct Agreed {
@@ -107,6 +108,9 @@ pub fn check() -> Result<Agreed, Vec<String>> {
     // orphaned top-level `.c` files linger in `runtime/`, and verify every
     // `lib/` module registered in `api::libs` is packed.
     problems.extend(check_runtime_hygiene());
+    // Public C/C++ SDK header hygiene: verify `<tsllvm.h>` compiles cleanly
+    // standalone under C11, C23, and C++20 with zero internal header leakage.
+    problems.extend(check_sdk_headers());
     if problems.is_empty() {
         return Ok(Agreed {
             helpers: rt::count(),
@@ -160,6 +164,57 @@ fn check_runtime_hygiene() -> Vec<String> {
             problems.push(format!(
                 "library entry `{spec}` points to `{rel}`, which is missing from the packed `lib/` tree"
             ));
+        }
+    }
+    problems
+}
+
+/// Verify that the public `<tsllvm.h>` C/C++ SDK header is self-contained and
+/// warning-free under C11, C23, and C++20 using only the public include dir.
+fn check_sdk_headers() -> Vec<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let inc = crate::runtime::pack::sdk_include_dir();
+    if !inc.join("tsllvm.h").is_file() {
+        return vec![format!(
+            "public SDK header `tsllvm.h` is missing from {}",
+            inc.display()
+        )];
+    }
+    let mut problems = Vec::new();
+    let probe = b"#include <tsllvm.h>\nint tsllvm_sdk_probe(void) { return (int)tsllvm_abi_version(); }\n";
+    let modes: &[(&str, &str)] = &[("c", "c11"), ("c", "c23"), ("c++", "c++20")];
+    for &(lang, std) in modes {
+        let mut child = match Command::new(clang())
+            .args([
+                "-x", lang,
+                &format!("-std={std}"),
+                "-fsyntax-only",
+                "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                "-I", &inc.display().to_string(),
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                problems.push(format!("could not run clang for SDK header check ({std}): {e}"));
+                continue;
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(probe);
+        }
+        match child.wait_with_output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => problems.push(format!(
+                "`<tsllvm.h>` failed standalone {std} compile check:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )),
+            Err(e) => problems.push(format!("SDK header check ({std}) failed: {e}")),
         }
     }
     problems

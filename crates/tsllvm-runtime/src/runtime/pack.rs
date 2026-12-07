@@ -229,3 +229,14 @@ pub fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/icu/data").display()),
     ]
 }
+
+/// Public C/C++ SDK include directory (`<tsllvm.h>`, `<tsllvm/window.h>`).
+pub fn sdk_include_dir() -> PathBuf {
+    runtime_dir().join("include")
+}
+
+/// Bundled SDL3 header directory, exposed to native packages requesting the
+/// `"window"` host capability.
+pub fn sdl_include_dir() -> PathBuf {
+    runtime_dir().join("vendor/sdl3/include")
+}

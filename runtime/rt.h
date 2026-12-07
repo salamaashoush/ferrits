@@ -297,6 +297,7 @@ enum {
   TS_OBJ_HTTP2_SESSION = 0xA9,
   TS_OBJ_QUIC_ENDPOINT = 0xAA,
   TS_OBJ_QUIC_SESSION = 0xAB,
+  TS_OBJ_EXTERNAL = 0xAC,
 };
 
 // A value the compiler lays out carries its count in the eight bytes *before*

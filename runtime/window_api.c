@@ -1015,3 +1015,15 @@ TsPromise *ts_window_mode(double id, double operation, int32_t enabled) {
   return ts_promise_resolved_owned(0, NULL);
 #endif
 }
+
+#ifndef TS_BROWSER
+#include "include/tsllvm/window.h"
+
+tsllvm_window *tsllvm_window_acquire_id(double id) {
+  return (tsllvm_window *)(void *)tsi_window_acquire_id(id);
+}
+
+double tsllvm_window_frame_interval(double id) {
+  return tsi_window_frame_interval(id);
+}
+#endif

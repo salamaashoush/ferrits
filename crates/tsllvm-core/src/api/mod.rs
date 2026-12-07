@@ -1235,6 +1235,8 @@ pub static MODULES: &[&str] = &[
     // Immutable object graphs shared between threads by reference rather
     // than copied: `publish` and `sharesPublishedGraphs`.
     "tsllvm:threads",
+    // Event-loop frame pacing (`frameGap`) and bounded pumping (`pumpLoop`).
+    "tsllvm:loop",
     // A pseudoterminal and a child on the far end of it, which node has no
     // surface for at all: a terminal pane in a TUI needs one, and
     // `child_process` cannot give a child a controlling terminal.
