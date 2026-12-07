@@ -419,7 +419,7 @@ typedef struct TsExternal {
   void *ptr;
   tsllvm_finalizer finalize;
   void *hint;
-  size_t alloc_bytes;
+  uint64_t alloc_bytes;
 } TsExternal;
 
 static_assert(sizeof(TsExternal) % 8 == 0, "TsExternal inline payload must be 8-byte aligned");

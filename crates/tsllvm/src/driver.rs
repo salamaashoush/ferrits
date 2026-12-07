@@ -53,6 +53,12 @@ pub struct Module {
     pub icu: icu::Needs,
     /// The linker flags for every Node-API addon the program imports.
     pub napi: Vec<String>,
+    /// Active reached `[native]` groups, in consumer-before-provider link order.
+    pub native_groups: Vec<tsllvm_support::native_config::ResolvedNativeGroup>,
+    /// Compile-time C↔TS ABI verification probes indexed into `native_groups`.
+    pub native_abi_probes: Vec<(usize, Vec<crate::runtime::native::AbiProbeFn>)>,
+    /// Browser host JS plugins `(package_root, spec)` from active native groups.
+    pub browser_hosts: Vec<(PathBuf, tsllvm_support::native_config::BrowserHostSpec)>,
 }
 
 impl Module {
@@ -292,6 +298,12 @@ fn resolve_direct_llvm_opts(
         })
         .unwrap_or(false);
     let sanitize = opts.sanitize || opts.tsan;
+    if !graph.native_groups.is_empty()
+        && lto != Lto::Off
+        && crate::runtime::native::has_bitcode_version_mismatch(tc)
+    {
+        return None;
+    }
     direct_llvm_opts(&opt, lto, sanitize, debug_symbols, cflags_user, tc)
 }
 
@@ -566,12 +578,33 @@ fn link_impl(
         custom_cflags: !cflags_user.is_empty(),
     };
     let rt_refs: Vec<&str> = module.rt_symbols.iter().map(String::as_str).collect();
-    let components = if rt_refs.is_empty() {
+    let mut components = if rt_refs.is_empty() {
         crate::rt::needed_components(ir, &[], canvas)
     } else {
         crate::rt::needed_components("", &rt_refs, canvas)
     };
-    let runtime = runtime_objects_for(
+    let native_opts = crate::runtime::native::NativeBuildOpts {
+        opt,
+        lto,
+        rc_check: opts.rc_check,
+        stats: opts.stats,
+        sanitize,
+        sanitize_flags,
+        cflags_user,
+        tc,
+    };
+    for (idx, probes) in &module.native_abi_probes {
+        if let Some(group) = module.native_groups.get(*idx) {
+            crate::runtime::native::verify_native_abi(group, probes, &native_opts);
+        }
+    }
+    let native = crate::runtime::native::build_native_groups(&module.native_groups, &native_opts);
+    if native.needs_window && !components.contains(&Component::Gfx) {
+        components.push(Component::Gfx);
+        components = Component::expand_deps(&components, canvas);
+    }
+    let mut runtime = native.archives;
+    runtime.extend(runtime_objects_for(
         &cflags,
         opt,
         sanitize,
@@ -582,7 +615,7 @@ fn link_impl(
         &components,
         None,
         tc,
-    );
+    ));
 
     // Everything that reaches the program's own module, which is the key of
     // the object cache as well as the command that fills it.
@@ -629,7 +662,13 @@ fn link_impl(
     let icu_obj = icu_data_object(&dir, sym_ir, &module.icu, &opts.icu, opt, tc);
     let extra_inputs: Vec<String> =
         published(tc, module.napi.iter().cloned().chain(canvas_link(sym_ir)));
-    let sys_libs = gl_libraries(sym_ir);
+    let mut sys_libs = native.link_flags.clone();
+    let gl_libs = gl_libraries(sym_ir);
+    if !gl_libs.is_empty() {
+        sys_libs.extend(gl_libs);
+    } else if native.needs_window {
+        sys_libs.extend(sdl_libraries());
+    }
 
     // Import small callees for optimization while emitting each symbol once;
     // splitting must not hide their bodies from pre-link vectorization.
@@ -670,18 +709,22 @@ fn link_impl(
     }
     if let Some(w) = &tc.wasm {
         let strip = !(sanitize || opts.rc_check || debug_symbols) && std::env::var_os("TSLLVM_NO_STRIP").is_none();
+        let mut wasm_ldflags = native.link_flags;
+        wasm_ldflags.extend(ldflags_user.iter().cloned());
         link_wasm(
             &WasmLink {
                 features: &crate::toolchain::wasm_opt_features(cpu.info().unwrap_or_else(|e| fail(&e))),
                 objects: &objects,
                 runtime: &runtime,
                 asm_flags: &asm_flags,
-                ldflags_user: &ldflags_user,
+                ldflags_user: &wasm_ldflags,
                 scratch: &dir,
                 opt,
                 lto,
                 strip,
                 release: opts.release,
+                browser_hosts: &module.browser_hosts,
+                allow_direct_lld: !native.bitcode_version_mismatch,
             },
             tc,
             w,
@@ -694,7 +737,8 @@ fn link_impl(
     let pie = opts.pie || build.pie.unwrap_or(!opts.release);
     let strip_all = !(sanitize || opts.rc_check || debug_symbols) && std::env::var_os("TSLLVM_NO_STRIP").is_none();
     let t_link = std::time::Instant::now();
-    if try_link_direct_lld(
+    if !native.bitcode_version_mismatch
+        && try_link_direct_lld(
         exe,
         &objects,
         &extra_inputs,
@@ -1185,10 +1229,13 @@ struct WasmLink<'a> {
     lto: Lto,
     strip: bool,
     release: bool,
+    browser_hosts: &'a [(PathBuf, tsllvm_support::native_config::BrowserHostSpec)],
+    allow_direct_lld: bool,
 }
 
 fn try_link_wasm_direct_lld(link: &WasmLink<'_>, w: &crate::target::Wasm, exe: &Path) -> bool {
-    if !llvm_backend::available()
+    if !link.allow_direct_lld
+        || !llvm_backend::available()
         || !llvm_backend::has_lld_wasm()
         || std::env::var_os("TSLLVM_USE_CLANG").is_some()
         || w.component()
@@ -1322,7 +1369,7 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
             wasm_opt(w, exe, link.features);
         }
         if w.browser {
-            write_browser_host(exe);
+            write_browser_host(exe, link.browser_hosts);
         }
         return;
     }
@@ -1403,7 +1450,7 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
         wasm_opt(w, exe, link.features);
     }
     if w.browser {
-        write_browser_host(exe);
+        write_browser_host(exe, link.browser_hosts);
     }
 }
 
@@ -1415,7 +1462,10 @@ fn link_wasm(link: &WasmLink<'_>, tc: &Toolchain, w: &crate::target::Wasm, exe: 
 /// written over on every build. `<name>.html` is a page that loads it and
 /// is written once: it is the program's, and a program that has made its
 /// own keeps it.
-fn write_browser_host(exe: &Path) {
+fn write_browser_host(
+    exe: &Path,
+    browser_hosts: &[(PathBuf, tsllvm_support::native_config::BrowserHostSpec)],
+) {
     let host = crate::runtime_dir().join("browser");
     let dir = exe.parent().unwrap_or(Path::new("."));
     // The host, and the DOM's imports beside it: `tsllvm.js` loads the
@@ -1428,6 +1478,49 @@ fn write_browser_host(exe: &Path) {
         }
     }
     let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
+    // Copy declarative browser host plugins and write `<stem>.hosts.json`.
+    let mut headed = false;
+    let mut plugin_entries: Vec<String> = Vec::with_capacity(browser_hosts.len());
+    for (pkg_root, spec) in browser_hosts {
+        let src = pkg_root.join(&spec.file);
+        let bytes = match std::fs::read(&src) {
+            Ok(b) => b,
+            Err(e) => fail(&format!("reading browser host plugin {}: {e}", src.display())),
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::{Hash, Hasher};
+        bytes.hash(&mut h);
+        let hash8 = format!("{:08x}", (h.finish() & 0xffff_ffff) as u32);
+        let base = src.file_name().and_then(|n| n.to_str()).unwrap_or("host.js");
+        let dest_name = format!("tsllvm-host-{hash8}-{base}");
+        let dest = dir.join(&dest_name);
+        if let Err(e) = copy_host(&src, &dest) {
+            fail(&format!("writing browser host plugin {}: {e}", dest.display()));
+        }
+        headed |= spec.headed;
+        let mods_json: Vec<String> = spec
+            .wasm_modules
+            .iter()
+            .map(|m| format!("\"{}\"", m.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect();
+        plugin_entries.push(format!(
+            "{{\"file\":\"./{dest_name}\",\"modules\":[{}]}}",
+            mods_json.join(",")
+        ));
+    }
+    let hosts_json = format!(
+        "{{\"headed\":{},\"plugins\":[{}]}}\n",
+        if headed { "true" } else { "false" },
+        plugin_entries.join(",")
+    );
+    let hosts_path = dir.join(format!("{stem}.hosts.json"));
+    let staged_hosts = hosts_path.with_extension(format!("hosts-{}.part", std::process::id()));
+    if let Err(e) = std::fs::write(&staged_hosts, &hosts_json)
+        .and_then(|()| std::fs::rename(&staged_hosts, &hosts_path))
+    {
+        let _ = std::fs::remove_file(&staged_hosts);
+        fail(&format!("writing {}: {e}", hosts_path.display()));
+    }
     let html = dir.join(format!("{stem}.html"));
     if html.exists() {
         return;
@@ -2115,6 +2208,10 @@ struct MirArtifacts {
     napi: Vec<String>,
     has_addons: bool,
     config: crate::config::Build,
+    native_groups: Vec<tsllvm_support::native_config::ResolvedNativeGroup>,
+    native_sym_groups: rustc_hash::FxHashMap<String, usize>,
+    native_pkg_deps: Vec<(PathBuf, Vec<PathBuf>)>,
+    native_abi_probes: Vec<(usize, Vec<crate::runtime::native::AbiProbeFn>)>,
     tp: std::time::Instant,
     phase: bool,
 }
@@ -2170,6 +2267,8 @@ fn build_mir_initial(
         return Err(vec![e]);
     }
     let global_defs = b.global_defs();
+    let (native_groups, native_sym_groups, native_pkg_deps, native_abi_probes) =
+        collect_native_metadata(graph, analysis)?;
     let artifacts = MirArtifacts {
         bodies,
         direct,
@@ -2191,6 +2290,10 @@ fn build_mir_initial(
         napi: napi_link(graph),
         has_addons: !graph.addons.is_empty(),
         config: graph.config.build.clone(),
+        native_groups,
+        native_sym_groups,
+        native_pkg_deps,
+        native_abi_probes,
         tp,
         phase,
     };
@@ -2226,6 +2329,10 @@ fn finish_mir_and_emit(
         napi,
         has_addons,
         config,
+        native_groups,
+        native_sym_groups,
+        native_pkg_deps,
+        native_abi_probes,
         tp,
         phase,
     } = artifacts;
@@ -2402,6 +2509,14 @@ fn finish_mir_and_emit(
     };
     drop(global_types);
 
+    let (active_native_groups, active_abi_probes, browser_hosts) = filter_active_native(
+        &bodies,
+        &native_groups,
+        &native_sym_groups,
+        &native_pkg_deps,
+        &native_abi_probes,
+    );
+
     let te = std::time::Instant::now();
     let mut e = emit::Emitter::new(analysis, &strings);
     e.target_attributes = target_attributes;
@@ -2556,6 +2671,9 @@ fn finish_mir_and_emit(
                         icu,
                         napi,
                         config,
+                        native_groups: active_native_groups,
+                        native_abi_probes: active_abi_probes,
+                        browser_hosts,
                     });
                 }
                 Err(err_msg) => fail(&format!("direct LLVM IRBuilder failed: {err_msg}")),
@@ -2585,7 +2703,274 @@ fn finish_mir_and_emit(
         icu,
         napi,
         config,
+        native_groups: active_native_groups,
+        native_abi_probes: active_abi_probes,
+        browser_hosts,
     })
+}
+
+/// Runs compile-time C↔TS ABI verification for all active native groups with
+/// `abi-headers` (used by `tsllvm check`).
+pub fn verify_native(module: &Module, opts: &Options, tc: &Toolchain) {
+    if module.native_abi_probes.is_empty() {
+        return;
+    }
+    let build = &module.config;
+    let opt = opts
+        .opt
+        .clone()
+        .or_else(|| build.opt.clone())
+        .unwrap_or_else(|| if opts.release { "-O3" } else { "-O1" }.to_string());
+    let lto = opts.lto.or(build.lto).unwrap_or(if opts.release { Lto::Fat } else { Lto::Off });
+    let sanitize = opts.sanitize || opts.tsan;
+    let native_opts = crate::runtime::native::NativeBuildOpts {
+        opt: &opt,
+        lto,
+        rc_check: opts.rc_check,
+        stats: opts.stats,
+        sanitize,
+        sanitize_flags: &[],
+        cflags_user: &module.cpu.flags,
+        tc,
+    };
+    for (idx, probes) in &module.native_abi_probes {
+        if let Some(group) = module.native_groups.get(*idx) {
+            crate::runtime::native::verify_native_abi(group, probes, &native_opts);
+        }
+    }
+}
+
+type NativeMetadata = (
+    Vec<tsllvm_support::native_config::ResolvedNativeGroup>,
+    rustc_hash::FxHashMap<String, usize>,
+    Vec<(PathBuf, Vec<PathBuf>)>,
+    Vec<(usize, Vec<crate::runtime::native::AbiProbeFn>)>,
+);
+
+fn collect_native_metadata(
+    graph: &loader::Graph<'_>,
+    analysis: &infer::Analysis,
+) -> Result<NativeMetadata, Vec<infer::Error>> {
+    if graph.native_groups.is_empty() {
+        return Ok((Vec::new(), rustc_hash::FxHashMap::default(), Vec::new(), Vec::new()));
+    }
+    // Check for duplicate C symbol names declared across distinct native groups.
+    let mut sym_owner: rustc_hash::FxHashMap<&str, (usize, crate::loader::FileId, oxc_span::Span)> =
+        rustc_hash::FxHashMap::default();
+    let mut errs = Vec::new();
+    let mut probes_by_group: std::collections::BTreeMap<
+        usize,
+        Vec<crate::runtime::native::AbiProbeFn>,
+    > = std::collections::BTreeMap::new();
+
+    for (group_idx, file, span, sig) in &analysis.native_decls {
+        if sig.refused.is_some() {
+            continue;
+        }
+        if let Some(&(prev_group, _, _)) = sym_owner.get(sig.symbol.as_str()) {
+            if prev_group != *group_idx {
+                let prev_pkg = graph
+                    .native_groups
+                    .get(prev_group)
+                    .map(|g| g.package_name.as_str())
+                    .unwrap_or("unknown");
+                let cur_pkg = graph
+                    .native_groups
+                    .get(*group_idx)
+                    .map(|g| g.package_name.as_str())
+                    .unwrap_or("unknown");
+                errs.push(infer::Error::new(
+                    *file,
+                    *span,
+                    format!(
+                        "native C symbol `{}` is declared by both `{prev_pkg}` and `{cur_pkg}`",
+                        sig.symbol
+                    ),
+                ));
+                continue;
+            }
+        } else {
+            sym_owner.insert(sig.symbol.as_str(), (*group_idx, *file, *span));
+        }
+
+        if graph
+            .native_groups
+            .get(*group_idx)
+            .is_some_and(|g| !g.abi_headers.is_empty())
+        {
+            let unit = &graph.units[*file as usize];
+            let ts_line = line_of_offset(unit.source, span.start as usize);
+            let mut c_params: Vec<Vec<String>> = Vec::with_capacity(sig.params.len() + 2);
+            for p in &sig.params {
+                match p.ty {
+                    crate::ty::NativeType::Slice(prim) => {
+                        let base = p.ty.c_param_types()[0];
+                        let const_ptr = format!("const {base}");
+                        let _ = prim;
+                        c_params.push(vec![base.to_string(), const_ptr]);
+                        c_params.push(vec!["size_t".to_string()]);
+                    }
+                    crate::ty::NativeType::RawPtr => {
+                        c_params.push(vec!["void *".to_string(), "const void *".to_string()]);
+                    }
+                    other => {
+                        for &t in other.c_param_types() {
+                            c_params.push(vec![t.to_string()]);
+                        }
+                    }
+                }
+            }
+            probes_by_group
+                .entry(*group_idx)
+                .or_default()
+                .push(crate::runtime::native::AbiProbeFn {
+                    symbol: sig.symbol.clone(),
+                    c_ret: sig.ret.c_ret_type().to_string(),
+                    c_params,
+                    ts_file: unit.path.to_string_lossy().into_owned(),
+                    ts_line,
+                });
+        }
+    }
+    if !errs.is_empty() {
+        return Err(errs);
+    }
+
+    let pkg_deps: Vec<(PathBuf, Vec<PathBuf>)> = graph
+        .compilation
+        .features
+        .packages
+        .iter()
+        .map(|(root, pkg)| {
+            let edges: Vec<PathBuf> = pkg.edges.values().cloned().collect();
+            (root.clone(), edges)
+        })
+        .collect();
+
+    let sym_groups: rustc_hash::FxHashMap<String, usize> = sym_owner
+        .into_iter()
+        .map(|(sym, (g, _, _))| (sym.to_string(), g))
+        .collect();
+
+    Ok((
+        graph.native_groups.clone(),
+        sym_groups,
+        pkg_deps,
+        probes_by_group.into_iter().collect(),
+    ))
+}
+
+fn line_of_offset(source: &str, offset: usize) -> u32 {
+    let end = offset.min(source.len());
+    let mut line = 1u32;
+    for b in source.as_bytes()[..end].iter() {
+        if *b == b'\n' {
+            line += 1;
+        }
+    }
+    line
+}
+
+type ActiveNative = (
+    Vec<tsllvm_support::native_config::ResolvedNativeGroup>,
+    Vec<(usize, Vec<crate::runtime::native::AbiProbeFn>)>,
+    Vec<(PathBuf, tsllvm_support::native_config::BrowserHostSpec)>,
+);
+
+fn filter_active_native(
+    bodies: &[mir::Body],
+    native_groups: &[tsllvm_support::native_config::ResolvedNativeGroup],
+    native_sym_groups: &rustc_hash::FxHashMap<String, usize>,
+    pkg_deps: &[(PathBuf, Vec<PathBuf>)],
+    all_probes: &[(usize, Vec<crate::runtime::native::AbiProbeFn>)],
+) -> ActiveNative {
+    if native_groups.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    // 1. Collect group indices directly reached by surviving Callee::Native calls.
+    let mut reached_groups: HashSet<usize> = HashSet::default();
+    for body in bodies {
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                if let mir::StmtKind::Assign(_, mir::RValue::Call { func: Callee::Native(sig), .. })
+                | mir::StmtKind::Eval(mir::RValue::Call { func: Callee::Native(sig), .. }) =
+                    &stmt.kind
+                    && let Some(&g) = native_sym_groups.get(&sig.symbol)
+                {
+                    reached_groups.insert(g);
+                }
+            }
+            if let mir::Term::Call { func: Callee::Native(sig), .. } = &block.term
+                && let Some(&g) = native_sym_groups.get(&sig.symbol)
+            {
+                reached_groups.insert(g);
+            }
+        }
+    }
+    if reached_groups.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    // 2. Include sibling groups in the same package (e.g. vendor C group + shim group)
+    //    plus pure-C provider groups (bindings.is_empty()) in transitive package deps.
+    let mut active_pkgs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for &idx in &reached_groups {
+        if let Some(g) = native_groups.get(idx) {
+            active_pkgs.insert(g.package_root.clone());
+        }
+    }
+    let deps_map: std::collections::HashMap<&Path, &[PathBuf]> = pkg_deps
+        .iter()
+        .map(|(k, v)| (k.as_path(), v.as_slice()))
+        .collect();
+    let mut dep_pkgs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut queue: Vec<PathBuf> = active_pkgs.iter().cloned().collect();
+    while let Some(pkg) = queue.pop() {
+        if let Some(edges) = deps_map.get(pkg.as_path()) {
+            for dep in *edges {
+                if dep_pkgs.insert(dep.clone()) {
+                    queue.push(dep.clone());
+                }
+            }
+        }
+    }
+
+    // 3. Compact active groups in original consumer-before-provider order and remap probe indices.
+    let mut out_groups = Vec::new();
+    let mut remap: rustc_hash::FxHashMap<usize, usize> = rustc_hash::FxHashMap::default();
+    let mut browser_hosts = Vec::new();
+    for (orig_idx, group) in native_groups.iter().enumerate() {
+        let keep = reached_groups.contains(&orig_idx)
+            || active_pkgs.contains(&group.package_root)
+            || (group.bindings.is_empty() && dep_pkgs.contains(&group.package_root));
+        if keep {
+            let new_idx = out_groups.len();
+            remap.insert(orig_idx, new_idx);
+            for bh in &group.browser_hosts {
+                browser_hosts.push((group.package_root.clone(), bh.clone()));
+            }
+            out_groups.push(group.clone());
+        }
+    }
+    let mut out_probes = Vec::new();
+    for (orig_idx, probes) in all_probes {
+        if let Some(&new_idx) = remap.get(orig_idx) {
+            out_probes.push((
+                new_idx,
+                probes
+                    .iter()
+                    .map(|p| crate::runtime::native::AbiProbeFn {
+                        symbol: p.symbol.clone(),
+                        c_ret: p.c_ret.clone(),
+                        c_params: p.c_params.clone(),
+                        ts_file: p.ts_file.clone(),
+                        ts_line: p.ts_line,
+                    })
+                    .collect(),
+            ));
+        }
+    }
+    (out_groups, out_probes, browser_hosts)
 }
 
 /// Prebuilds modular runtime component archives into the sysroot.

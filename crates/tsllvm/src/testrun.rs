@@ -917,6 +917,39 @@ pub fn graph_stamp(graph: &crate::loader::Graph<'_>) -> Vec<(PathBuf, u64)> {
         source.hash(&mut hash);
         seen.insert(path.clone(), hash.finish());
     }
+    for group in &graph.native_groups {
+        use std::hash::{Hash, Hasher};
+        let mut hash_file = |p: PathBuf| {
+            if let Ok(bytes) = std::fs::read(&p) {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                bytes.hash(&mut h);
+                seen.insert(p, h.finish());
+            }
+        };
+        for rel in &group.sources {
+            hash_file(group.package_root.join(rel));
+        }
+        for rel in &group.abi_headers {
+            hash_file(group.package_root.join(rel));
+        }
+        for bh in &group.browser_hosts {
+            hash_file(group.package_root.join(&bh.file));
+        }
+        for inc in &group.includes {
+            let dir = group.package_root.join(inc);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if matches!(
+                        p.extension().and_then(|e| e.to_str()),
+                        Some("h" | "hh" | "hpp" | "hxx" | "inc")
+                    ) {
+                        hash_file(p);
+                    }
+                }
+            }
+        }
+    }
     let mut out: Vec<(PathBuf, u64)> = seen.into_iter().collect();
     out.sort();
     out

@@ -2,6 +2,7 @@
 //! archive they become, and the packed tree they are compiled from.
 
 pub mod nasm;
+pub mod native;
 pub mod objects;
 pub mod pack;
 pub mod sysroot;

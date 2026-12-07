@@ -117,6 +117,8 @@ class Host {
     this.root.entries.set("tmp", this.mkdir());
     this.fds = new Map();
     this.nextFd = 4;
+    this.extraPromising = [];
+    this.hostFinishers = [];
   }
 
   // ----------------------------------------------------------------- start
@@ -166,6 +168,43 @@ class Host {
     if (WebAssembly.Module.imports(module).some((i) => i.module === "dom")) {
       imports.dom = this.checked(this.observing((await import("./tsllvm-dom.js")).imports(this)), ["js_drop"]);
     }
+    // Load any declarative browser-host JS plugins declared by native packages
+    // in `<stem>.hosts.json` (generated beside the `.wasm` by `tsllvm`).
+    const hostsUrl = this.url.replace(/\.wasm(\?.*)?$/, ".hosts.json");
+    if (hostsUrl !== this.url) {
+      try {
+        const res = await fetch(hostsUrl);
+        if (res.ok) {
+          const meta = await res.json();
+          for (const plugin of meta?.plugins ?? []) {
+            const mod = await import(plugin.file);
+            if (typeof mod.register === "function") {
+              const reg = await mod.register(this);
+              if (reg?.tsllvm) Object.assign(imports.tsllvm, this.checked(reg.tsllvm));
+              if (reg?.modules) {
+                for (const [mname, mobj] of Object.entries(reg.modules)) {
+                  imports[mname] = mobj;
+                }
+              }
+              if (Array.isArray(reg?.promising)) this.extraPromising.push(...reg.promising);
+              if (typeof reg?.onFinish === "function") this.hostFinishers.push(reg.onFinish);
+            } else if (typeof mod.imports === "function") {
+              const imp = await mod.imports(this);
+              const mods = plugin.modules ?? [];
+              if (mods.length === 1 && imp && typeof imp === "object" && !(mods[0] in imp)) {
+                imports[mods[0]] = imp;
+              } else {
+                for (const mname of mods) {
+                  if (imp && mname in imp) imports[mname] = imp[mname];
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Standalone .wasm served without a .hosts.json manifest: ignore.
+      }
+    }
     const instance = await WebAssembly.instantiate(module, imports);
     this.syncExports = instance.exports;
     this.sp = instance.exports.__stack_pointer ?? null;
@@ -190,7 +229,7 @@ class Host {
     if (!this.jspi) return exports;
     const out = Object.assign({}, exports);
     for (const name of ["__main_void", "tsllvm_turn", "tsllvm_dom_fire", "tsllvm_dom_frame", "tsllvm_dom_notify",
-      "tsllvm_ws_open", "tsllvm_ws_message", "tsllvm_ws_error", "tsllvm_ws_close"]) {
+      "tsllvm_ws_open", "tsllvm_ws_message", "tsllvm_ws_error", "tsllvm_ws_close", ...this.extraPromising]) {
       if (typeof exports[name] !== "function") continue;
       const call = WebAssembly.promising(exports[name]);
       out[name] = (...args) => this.onStack(call, args);
@@ -510,6 +549,10 @@ class Host {
     for (const id of this.fetches.keys()) this.fetchClose(id);
     for (const ws of this.sockets.values()) ws.close();
     this.sockets.clear();
+    for (const fn of this.hostFinishers) {
+      try { fn(); }
+      catch (error) { console.error(error); }
+    }
     this.audioClose();
     for (const fd of [1, 2]) {
       const tail = this.decoders[fd].decode();
@@ -1916,7 +1959,7 @@ class Host {
     w.caretFrame = id;
   }
 
-  openCanvas(width, height, scale, canvas = undefined) {
+  openCanvas(width, height, scale, canvas = undefined, onClose = undefined) {
     if (this.finished) throw new Error("tsllvm: the page has finished");
     if (canvas === undefined) {
       canvas = this.options.canvas ?? document.getElementById("tsllvm");
@@ -1931,7 +1974,7 @@ class Host {
     canvas ??= document.createElement("canvas");
     const owner = { host: this, canvas, created, closed: false, refed: true,
       width, height, scale: scale || 1, contextKind: null, context: null,
-      leases: 0, transitions: new Map(), modeWanted: new Map() };
+      leases: 0, transitions: new Map(), modeWanted: new Map(), onClose };
     canvas[CANVAS_OWNER] = owner;
     this.canvases.add(owner);
     try {
@@ -1999,6 +2042,7 @@ class Host {
     this.releaseCanvas(owner);
     if (owner.created) owner.canvas.remove();
     owner.context = null;
+    owner.onClose?.();
     if (this.gfxOwner === owner) {
       this.gfxOwner = null;
       this.canvas = null;

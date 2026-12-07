@@ -340,22 +340,24 @@ impl Run for Check {
     type Output = ();
     fn run(self) {
         let opts = self.options.resolve();
-        // A check compiles no C, so a WebAssembly triple needs no wasi-sdk
-        // here: the spelling is held to and what the target refuses is read
-        // off the module below.
-        match opts.target.as_deref() {
+        let tc = match opts.target.as_deref() {
             Some(t) if tsllvm::target::is_wasm(t) => {
                 tsllvm::toolchain::wasm_of(t);
+                None
             }
-            _ => {
-                Toolchain::select(opts.target.clone());
-            }
-        }
+            _ => Some(Toolchain::select(opts.target.clone())),
+        };
         let allocator = Allocator::default();
         let graph = driver::load(&self.file, &allocator, &opts);
         let analysis = driver::analyze(&graph, &opts);
         let module = driver::module(&graph, &analysis, &self.file, &opts);
         driver::refusals(&module.rt_decl_index(), opts.target.as_deref());
+        if let Some(tc) = tc.as_ref() {
+            driver::verify_native(&module, &opts, tc);
+        } else if !module.native_abi_probes.is_empty() && tsllvm::toolchain::wasi_sdk().is_some() {
+            let tc = Toolchain::select(graph.compilation.target.triple);
+            driver::verify_native(&module, &opts, &tc);
+        }
         eprintln!("{}: ok", self.file.display());
     }
 }
@@ -695,11 +697,25 @@ impl Run for Configuration {
         let packages: Vec<_> = build.features.packages.iter().map(|(root, package)| serde_json::json!({
             "path": root, "features": package.enabled, "dependencies": package.edges
         })).collect();
+        let native: Vec<_> = graph.native_groups.iter().map(|g| serde_json::json!({
+            "package": g.package_name,
+            "name": g.name,
+            "root": g.package_root,
+            "sources": g.sources,
+            "bindings": g.bindings,
+            "capabilities": g.capabilities,
+            "abiHeaders": g.abi_headers,
+            "browserHosts": g.browser_hosts.iter().map(|b| serde_json::json!({
+                "file": b.file,
+                "wasmModules": b.wasm_modules,
+                "headed": b.headed
+            })).collect::<Vec<_>>()
+        })).collect();
         let value = serde_json::json!({
             "target": { "arch": build.target.arch, "os": build.target.os, "environment": build.target.environment,
                 "abi": build.target.abi, "vendor": build.target.vendor, "pointerWidth": build.target.layout.ptr_bytes * 8,
                 "threads": build.target.threads, "cpu": cpu.cpu, "features": cpu.enabled },
-            "debug": build.debug, "packages": packages
+            "debug": build.debug, "packages": packages, "native": native
         });
         println!("{}", serde_json::to_string_pretty(&value).unwrap());
     }
