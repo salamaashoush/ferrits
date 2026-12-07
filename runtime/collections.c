@@ -17,7 +17,14 @@ static inline void map_str_dup_fast(TsString *s) {
 #if defined(TS_STATS) || defined(TS_RC_CHECK)
   ts_str_dup(s);
 #else
-  if (s && tsi_rc_read(&s->rc) != TS_RC_PERSISTENT) ts_str_dup(s);
+  if (!s) return;
+  int32_t rc = tsi_rc_read(&s->rc);
+  if (rc == TS_RC_PERSISTENT) return;
+  if (__builtin_expect(rc > 0, 1)) {
+    s->rc = rc + 1;
+    return;
+  }
+  ts_str_dup(s);
 #endif
 }
 
@@ -25,7 +32,14 @@ static inline void map_str_drop_fast(TsString *s) {
 #if defined(TS_STATS) || defined(TS_RC_CHECK)
   ts_str_drop(s);
 #else
-  if (s && tsi_rc_read(&s->rc) != TS_RC_PERSISTENT) ts_str_drop(s);
+  if (!s) return;
+  int32_t rc = tsi_rc_read(&s->rc);
+  if (rc == TS_RC_PERSISTENT) return;
+  if (__builtin_expect(rc > 1, 1)) {
+    s->rc = rc - 1;
+    return;
+  }
+  ts_str_drop(s);
 #endif
 }
 
@@ -68,24 +82,19 @@ static inline __attribute__((always_inline)) void elem_dup_unknown_fast(void *v,
   const uint32_t tag = (uint32_t)(w & 7u);
   if (tag) {
     if (tag == tsi_unknown_tag[TSI_UNK_BOOL]) return;
-    void *bare = (void *)(w & ~(uintptr_t)7u);
-    if (tag == tsi_unknown_tag[TSI_UNK_STR]) {
-      TsString *s = (TsString *)bare;
-      int32_t rc = tsi_rc_read(&s->rc);
-      if (rc == TS_RC_PERSISTENT) return;
-      if (__builtin_expect(rc > 0, 1)) {
-        s->rc = rc + 1;
-        return;
-      }
-      ts_str_dup(s);
-      return;
-    }
+    char *bare = (char *)(w & ~(uintptr_t)7u);
+    int32_t *rcp = NULL;
     if (tag == tsi_unknown_tag[TSI_UNK_DESC] || tag == tsi_unknown_tag[TSI_UNK_NUM]) {
-      TsHeader *h = ts_header(bare);
-      int32_t rc = tsi_rc_read(&h->rc);
+      rcp = (int32_t *)(void *)(bare - TS_HDR);
+    } else if (tag == tsi_unknown_tag[TSI_UNK_STR] || tag == tsi_unknown_tag[TSI_UNK_REC]
+               || tag == tsi_unknown_tag[TSI_UNK_ARR]) {
+      rcp = (int32_t *)(void *)bare;
+    }
+    if (rcp) {
+      int32_t rc = tsi_rc_read(rcp);
       if (rc == TS_RC_PERSISTENT) return;
       if (__builtin_expect(rc > 0, 1)) {
-        h->rc = rc + 1;
+        *rcp = rc + 1;
         return;
       }
     }
@@ -136,6 +145,26 @@ static inline __attribute__((always_inline)) void elem_drop_unknown_fast(void *v
         ts_free(bare, 8);
         return;
       }
+    } else if (tag == tsi_unknown_tag[TSI_UNK_REC]) {
+      TsCounted *c = (TsCounted *)bare;
+      int32_t rc = c->rc;
+      if (rc == TS_RC_PERSISTENT) return;
+      if (__builtin_expect(rc > 1 && ((uint32_t)c->kind & (TS_TRACED | TS_BUFFERED)) != TS_TRACED, 1)) {
+        c->rc = rc - 1;
+        return;
+      }
+      ts_map_drop((TsMap *)bare);
+      return;
+    } else if (tag == tsi_unknown_tag[TSI_UNK_ARR]) {
+      TsArray *a = (TsArray *)bare;
+      int32_t rc = tsi_rc_read(&a->rc);
+      if (rc == TS_RC_PERSISTENT) return;
+      if (__builtin_expect(rc > 1 && (!a->eops || !a->eops->child || ((uint32_t)a->kind & TS_BUFFERED) || a->owner), 1)) {
+        a->rc = rc - 1;
+        return;
+      }
+      ts_array_drop(a);
+      return;
     }
   }
   vdrop(v);
@@ -328,19 +357,62 @@ static inline int child_is_live_traced(TsCounted *c) {
   return (kind & TS_KIND_MASK) != TS_OBJ_PLAIN && tsi_traceable(c);
 }
 
+// Fast inline cycle-child check for an `unknown`-tagged value, avoiding
+// out-of-line `tsi_child_of` / `tsi_traceable` calls for primitives, strings,
+// boxed numbers, records, arrays, and plain compiler-laid-out objects.
+static inline int unknown_is_live_traced(void *v, int32_t child) {
+  if (!v || v == tsi_null || !tsi_num_is_cell(v)) return 0;
+  const uintptr_t w = (uintptr_t)v;
+  const uint32_t tag = (uint32_t)(w & 7u);
+  if (!tag) return 0;
+  if (tag == tsi_unknown_tag[TSI_UNK_BOOL]
+      || tag == tsi_unknown_tag[TSI_UNK_STR]
+      || tag == tsi_unknown_tag[TSI_UNK_NUM]) {
+    return 0;
+  }
+  void *bare = (void *)(w & ~(uintptr_t)7u);
+  if (!bare) return 0;
+  if (tag == tsi_unknown_tag[TSI_UNK_DESC]) {
+    TsHeader *h = ts_header(bare);
+    if (tsi_rc_read(&h->rc) <= 0) return 0;
+    const uint32_t kind = (uint32_t)h->kind;
+    if ((kind & TS_KIND_MASK) == TS_OBJ_PLAIN) return (kind & TS_TRACED) != 0;
+    return child_is_live_traced(tsi_child_of(v, child));
+  }
+  if (tag == tsi_unknown_tag[TSI_UNK_REC]) {
+    TsCounted *c = (TsCounted *)bare;
+    return c->rc > 0 && ((uint32_t)c->kind & TS_TRACED) != 0;
+  }
+  if (tag == tsi_unknown_tag[TSI_UNK_ARR]) {
+    TsArray *a = (TsArray *)bare;
+    return tsi_rc_read(&a->rc) > 0 && !a->owner && a->eops && a->eops->child;
+  }
+  return child_is_live_traced(tsi_child_of(v, child));
+}
+
 // Whether a small traced array currently holds any child the cycle collector
 // would follow. An array with none has out-degree zero in the cycle graph and
 // cannot lie on a cycle.
 static inline int array_has_traced_child(const TsArray *a) {
   if (a->len == 0) return 0;
-  if (a->len > 8) return 1;
-  const int32_t child = a->eops->child;
+  if (a->len > 16) return 1;
   const char *at = a->data;
   const int64_t w = a->elem_size;
+  const int32_t child = a->eops->child;
+  if (a->eops->any == TSI_ANY_UNKNOWN) {
+    for (int64_t i = 0, n = a->len; i < n; i++, at += w) {
+      if (unknown_is_live_traced(ts_load_ptr(at), child)) return 1;
+    }
+    return 0;
+  }
   for (int64_t i = 0, n = a->len; i < n; i++, at += w) {
     if (child_is_live_traced(tsi_child_of(ts_load_ptr(at), child))) return 1;
   }
   return 0;
+}
+
+__attribute__((noinline)) static void array_maybe_buffer(TsArray *a) {
+  if (array_has_traced_child(a)) tsi_cycle_candidate((TsCounted *)a);
 }
 
 // Split so the count that does not reach zero can be inlined into the caller,
@@ -368,16 +440,15 @@ void ts_array_drop(TsArray *a) {
     // collector would make first, made here so that an array already waiting
     // costs no call. A compiled checker's arrays of types were released
     // millions of times between collections, each a call that returned.
-    if (tsi_rc_read(&a->rc) > 0 && !((uint32_t)a->kind & TS_BUFFERED) && !a->owner && a->eops && a->eops->child
-        && array_has_traced_child(a))
-      tsi_cycle_candidate((TsCounted *)a);
+    if (tsi_rc_read(&a->rc) > 0 && !((uint32_t)a->kind & TS_BUFFERED) && !a->owner && a->eops && a->eops->child)
+      array_maybe_buffer(a);
     return;
   }
   // At one, because `array_free` and everything under it read the count the
   // way a thread-local value carries it. A shared array reaches its last
   // reference from below, which leaves a zero that means persistent.
   tsi_stat_rc(TS_RCS_ARR, TS_RCS_FREED);
-  if (__builtin_expect(a->len == 0 && !a->owner
+  if (__builtin_expect((a->len == 0 || !a->eops || !a->eops->drop) && !a->owner
                        && ((uint32_t)a->kind
                            & (TS_BUFFERED | TS_ARRAY_MATCH | TS_ARRAY_TEMPLATE | TS_ARRAY_INLINE))
                               == TS_ARRAY_INLINE
@@ -1857,12 +1928,18 @@ TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, cons
   m->query = NULL;
   m->poisoned = 0;
   m->iterators = 0;
-  // The region's bytes arrive zeroed, so the inline entries and the inline
-  // index are a table ready for its first keys with nothing to grow.
+  // The region's bytes arrive zeroed, so the inline entries are ready for
+  // their first keys with nothing to grow; string-keyed tables stay in
+  // linear-inline mode just like `ts_map_new`.
   m->cap = TS_MAP_INLINE;
   m->entries = m->inline_entries;
-  m->index_cap = 2 * TS_MAP_INLINE;
-  m->index = m->inline_index;
+  if (key_kind == TS_MAP_KEY_STR) {
+    m->index_cap = 1;
+    m->index = map_no_index;
+  } else {
+    m->index_cap = 2 * TS_MAP_INLINE;
+    m->index = m->inline_index;
+  }
   m->kind = (int32_t)((uint32_t)m->kind | TS_IN_REGION);
   int counted = (kops && kops->drop) || (vops && vops->drop) || key_kind == TS_MAP_KEY_STR;
   if (!closed && counted) ts_region_adopt(region, m, map_region_release);
@@ -1942,6 +2019,15 @@ static inline __attribute__((always_inline)) MapEntry *map_find_str_linear(TsMap
   MapEntry *entries = m->entries;
   const int64_t used = m->used;
   const uint32_t khash = (uint32_t)__atomic_load_n(&ks->hash, __ATOMIC_RELAXED);
+  if (__builtin_expect(m->len == used && m->poisoned == 0, 1)) {
+    for (int64_t i = 0; i < used; i++) {
+      MapEntry *e = &entries[i];
+      if (e->ks == ks) return e;
+      if (khash && e->hash && e->hash != khash) continue;
+      if (e->ks->len == ks->len && str_key_eq(e->ks, ks)) return e;
+    }
+    return NULL;
+  }
   for (int64_t i = 0; i < used; i++) {
     MapEntry *e = &entries[i];
     if (e->live != MAP_LIVE) continue;
@@ -2141,9 +2227,14 @@ int32_t ts_map_has_str(TsMap *m, TsString *key) {
   return m->poisoned && map_find_poisoned(m, 0, key);
 }
 
+__attribute__((noinline, cold)) static uint64_t *map_slot_str_miss(TsMap *m, TsString *key) {
+  if (m->property_get && global_record_count) return global_record_resolve(m, key);
+  return NULL;
+}
+
 __attribute__((noinline)) static uint64_t *map_slot_str_indexed(TsMap *m, TsString *key) {
   MapEntry *entry = map_find_str(m, str_hash(key), key);
-  if (!entry && m->property_get && global_record_count) return global_record_resolve(m, key);
+  if (!entry && __builtin_expect(m->property_get != NULL, 0)) return map_slot_str_miss(m, key);
   return entry ? &entry->val : NULL;
 }
 
@@ -2152,9 +2243,9 @@ uint64_t *ts_map_slot_str(TsMap *m, TsString *key) {
   if (!key) return NULL;
   if (__builtin_expect(m->index == map_no_index, 1)) {
     MapEntry *entry = m->used ? map_find_str_linear(m, key) : NULL;
-    if (!entry && __builtin_expect(m->property_get && global_record_count, 0))
-      return global_record_resolve(m, key);
-    return entry ? &entry->val : NULL;
+    if (entry) return &entry->val;
+    if (__builtin_expect(m->property_get != NULL, 0)) return map_slot_str_miss(m, key);
+    return NULL;
   }
   return map_slot_str_indexed(m, key);
 }
@@ -2372,7 +2463,7 @@ uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot) {
   int kind;
   switch (ops->any) {
     case TSI_ANY_UNKNOWN:
-      if (ops->dup) ops->dup(value);
+      if (ops->dup) elem_dup_unknown_fast(value, ops->dup);
       return bits;
     case TSI_ANY_OPT_NUM:
       if (bits == TS_OPT_NUM_UNDEF) return 0;
@@ -2542,7 +2633,7 @@ void tsi_map_set_enumerable(TsMap *m, TsString *key, int enumerable) {
 
 // The value's reference is taken before the old one is let go, so
 // `m.set(k, m.get(k))` hands the slot the reference it already held.
-static inline void map_value_dup(TsMap *m, uint64_t bits) {
+static inline __attribute__((always_inline)) void map_value_dup(TsMap *m, uint64_t bits) {
   const TsElemOps *vops = m->vops;
   if (vops && vops->dup) {
     void *value;
@@ -2609,13 +2700,15 @@ void ts_map_set_str_hint(TsMap *m, TsString *key, uint64_t bits, int32_t fresh) 
 
 void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
   map_want_kind(m, TS_MAP_KEY_STR);
-  map_value_dup(m, bits);
   if (__builtin_expect(m->index == map_no_index, 1)) {
     MapEntry *found = m->used ? map_find_str_linear(m, key) : NULL;
     if (found) {
+      if (found->val == bits) return;
+      map_value_dup(m, bits);
       *map_replace(m, found) = bits;
       return;
     }
+    map_value_dup(m, bits);
     if (__builtin_expect(m->poisoned == 0 && m->used < TS_MAP_INLINE, 1)) {
       map_str_dup_fast(key);
       MapEntry *e = &m->entries[m->used++];
@@ -2629,6 +2722,8 @@ void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
       m->len++;
       return;
     }
+  } else {
+    map_value_dup(m, bits);
   }
   map_set_str_slow(m, key, bits);
 }
@@ -2701,7 +2796,22 @@ void ts_map_dup(TsMap *m) {
 // buffering empty maps and transient primitive-valued records.
 static inline int map_has_traced_child(const TsMap *m) {
   if (m->len == 0) return 0;
-  if (m->used > 8) return 1;
+  if (m->used > 16) return 1;
+  if (__builtin_expect(!m->poisoned && m->key_kind == TS_MAP_KEY_STR && m->vops && m->vops->any == TSI_ANY_UNKNOWN, 1)) {
+    const MapEntry *entries = m->entries;
+    const int64_t used = m->used;
+    const int32_t vchild = m->vops->child;
+    if (m->len == used) {
+      for (int64_t i = 0; i < used; i++) {
+        if (unknown_is_live_traced(ts_load_ptr((const char *)&entries[i].val), vchild)) return 1;
+      }
+      return 0;
+    }
+    for (int64_t i = 0; i < used; i++) {
+      if (entries[i].live && unknown_is_live_traced(ts_load_ptr((const char *)&entries[i].val), vchild)) return 1;
+    }
+    return 0;
+  }
   const int check_k = m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->child;
   const int32_t kchild = check_k ? m->kops->child : TS_CHILD_NONE;
   const int check_v = (m->vops && m->vops->child) || m->poisoned;
@@ -2718,23 +2828,11 @@ static inline int map_has_traced_child(const TsMap *m) {
   return 0;
 }
 
-void ts_map_drop(TsMap *m) {
-  tsi_stat_rc(TS_RCS_MAP, TS_RCS_DROP);
-  if (!m || m->rc == TS_RC_PERSISTENT) {
-    tsi_stat_rc(TS_RCS_MAP, TS_RCS_INERT);
-    return;
-  }
-#ifdef TS_RC_CHECK
-  if (m->rc < 0) rc_fail("drop of a map whose count is already negative", m);
-  if ((m->kind & TS_KIND_MASK) != TS_OBJ_MAP)
-    rc_fail("drop of a map with a corrupt kind, probably already freed", m);
-#endif
-  if (--m->rc > 0) {
-    if (((uint32_t)m->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED && map_has_traced_child(m))
-      tsi_cycle_candidate((TsCounted *)m);
-    return;
-  }
-  tsi_stat_rc(TS_RCS_MAP, TS_RCS_FREED);
+__attribute__((noinline)) static void map_maybe_buffer(TsMap *m) {
+  if (map_has_traced_child(m)) tsi_cycle_candidate((TsCounted *)m);
+}
+
+__attribute__((noinline)) static void map_free(TsMap *m) {
   MapEntry *entries = m->entries;
   const int64_t used = m->used;
   if (__builtin_expect(used == 0 && !((uint32_t)m->kind & TS_BUFFERED)
@@ -2815,6 +2913,25 @@ void ts_map_drop(TsMap *m) {
   } else {
     tsi_map_free_blocks(m);
   }
+}
+
+void ts_map_drop(TsMap *m) {
+  tsi_stat_rc(TS_RCS_MAP, TS_RCS_DROP);
+  if (!m || m->rc == TS_RC_PERSISTENT) {
+    tsi_stat_rc(TS_RCS_MAP, TS_RCS_INERT);
+    return;
+  }
+#ifdef TS_RC_CHECK
+  if (m->rc < 0) rc_fail("drop of a map whose count is already negative", m);
+  if ((m->kind & TS_KIND_MASK) != TS_OBJ_MAP)
+    rc_fail("drop of a map with a corrupt kind, probably already freed", m);
+#endif
+  if (--m->rc > 0) {
+    if (((uint32_t)m->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED) map_maybe_buffer(m);
+    return;
+  }
+  tsi_stat_rc(TS_RCS_MAP, TS_RCS_FREED);
+  map_free(m);
 }
 
 // The collector separates releasing children from freeing storage so every
@@ -4452,17 +4569,32 @@ void ts_map_extend(TsMap *into, TsMap *from) {
       map_forget_order(into);
       return;
     }
+    const TsElemOps *vops = into->vops;
+    void (*vdup)(void *) = vops ? vops->dup : NULL;
+    const int32_t vany = vops ? vops->any : TSI_ANY_NONE;
     for (int64_t i = 0; i < from->used; i++) {
       const MapEntry *e = &from->entries[i];
       if (!e->live) continue;
       uint64_t val = e->val;
       TsString *ks = e->ks;
-      map_value_dup(into, val);
       if (into->index == map_no_index) {
         MapEntry *found = map_find_str_linear(into, ks);
         if (found) {
+          if (found->val == val) continue;
+          if (vdup) {
+            void *v;
+            memcpy(&v, &val, sizeof v);
+            if (vany == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, vdup);
+            else if (elem_needs_rc_any(vany, v)) vdup(v);
+          }
           *map_replace(into, found) = val;
           continue;
+        }
+        if (vdup) {
+          void *v;
+          memcpy(&v, &val, sizeof v);
+          if (vany == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, vdup);
+          else if (elem_needs_rc_any(vany, v)) vdup(v);
         }
         if (into->used < TS_MAP_INLINE) {
           map_str_dup_fast(ks);
@@ -4483,6 +4615,13 @@ void ts_map_extend(TsMap *into, TsMap *from) {
       }
       uint32_t h = e->hash ? e->hash : str_hash(ks);
       MapEntry *found = map_find_str(into, h, ks);
+      if (found && found->val == val) continue;
+      if (vdup) {
+        void *v;
+        memcpy(&v, &val, sizeof v);
+        if (vany == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, vdup);
+        else if (elem_needs_rc_any(vany, v)) vdup(v);
+      }
       uint64_t *slot = found ? map_replace(into, found) : map_append(into, h, 0, ks);
       *slot = val;
     }

@@ -5517,7 +5517,7 @@ impl<'a> Emitter<'a> {
             self.line("ret void");
             let boxed_body = std::mem::replace(&mut self.body, drop_body);
             self.tmp = saved_inner_tmp;
-            format!("\ndefine internal void @ts.desc.boxed_drop(ptr %p) optsize minsize noinline #0 {{\nentry:\n{boxed_body}}}\n")
+            format!("\ndefine internal void @ts.desc.boxed_drop(ptr %p) noinline #0 {{\nentry:\n{boxed_body}}}\n")
         } else {
             let last = self.emit_obj_release("%p", true);
             if !cyclic_desc_ids.is_empty() {
