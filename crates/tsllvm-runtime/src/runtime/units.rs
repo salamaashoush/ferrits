@@ -216,13 +216,10 @@ impl Unit {
         {
             return Component::Media;
         }
-        if n.starts_with("vendor/raylib/")
-            || n.starts_with("vendor/raygui/")
-            || n.starts_with("vendor/sdl3/")
+        if n.starts_with("vendor/sdl3/")
             || n.starts_with("vendor/dawn/")
             || n.starts_with("webgpu")
             || n.starts_with("window_")
-            || n.starts_with("gfx")
             || matches!(n, "canvas.c" | "skia.cc")
         {
             return Component::Gfx;
@@ -493,45 +490,7 @@ pub fn runtime_units(
         let flags = if name == "sqlite.c" { &runtime_sqlite } else { cflags };
         units.push(Unit::new(p, name, flags));
     }
-    // `-fno-strict-aliasing` is raylib's own Makefile's and stays: its image
-    // and mesh code reads the same buffer through more than one element type.
-    // The native SDL adapter shares window ownership with the platform layer;
-    // only its GL context and rendering state belong to raylib.
-    // Under the browser the platform is `PLATFORM_WEB`, whose file the
-    // vendored tree does not carry: `rcore.c` includes it by a relative
-    // name, finds nothing beside itself, and takes `runtime/browser/`'s,
-    // which is this project's platform over the page. The GL profile is ES
-    // 3.0, which is WebGL 2, and its headers are the import declarations
-    // under the same directory. miniaudio is built with its custom backend
-    // alone, which is the page's device in `raudio_web.c`: every other one
-    // is a sound server's or Emscripten's, and its null backend would want
-    // a thread.
     let browser = tc.wasm.as_ref().is_some_and(|w| w.browser);
-    let platform: Vec<String> = if browser {
-        vec![
-            "-DPLATFORM_WEB".to_string(),
-            "-DGRAPHICS_API_OPENGL_ES3".to_string(),
-            format!("-I{}", super::pack::runtime_dir().join("browser").display()),
-            "-DMA_ENABLE_ONLY_SPECIFIC_BACKENDS".to_string(),
-            "-DMA_ENABLE_CUSTOM".to_string(),
-        ]
-    } else {
-        vec!["-DPLATFORM_DESKTOP_SDL".to_string(), "-DUSING_SDL3_PROJECT".to_string(), "-DGRAPHICS_API_OPENGL_33".to_string()]
-    };
-    let raylib_flags: Vec<String> = vendor_flags
-        .iter()
-        .cloned()
-        .chain(platform)
-        .chain([
-            "-D_GNU_SOURCE".to_string(),
-            "-fno-strict-aliasing".to_string(),
-            // Somebody else's code, and clang warns about it by default even
-            // with this project's own set filtered out: a tautological pointer
-            // comparison in stb_vorbis, which nobody here can act on and which
-            // would otherwise print on every build a program ever does.
-            "-w".to_string(),
-        ])
-        .collect();
     let sqlite_flags: Vec<String> =
         vendor_flags.iter().cloned().chain(SQLITE_DEFINES.iter().map(|d| (*d).into())).collect();
     // stb_vorbis for `decodeAudioData`, which carries the same tautological
@@ -681,9 +640,6 @@ pub fn runtime_units(
         let name = VENDOR_UNITS[i];
         let flags = match name {
             n if n.starts_with("vendor/opus/") => &opus_flags,
-            n if n.starts_with("vendor/raylib/") || n.starts_with("vendor/raygui/") => {
-                &raylib_flags
-            }
             "vendor/sqlite/sqlite3.c" => &sqlite_flags,
             n if n.starts_with("vendor/zlib-ng/") => &zng_flags,
             n if n.starts_with("vendor/stb/") => &stb_flags,
@@ -1044,10 +1000,7 @@ pub fn runtime_units(
     // Native cross builds still need a target SDL/GL SDK. Browser graphics use
     // the page's platform adapter and do not link the native window system.
     if tc.cross() && !browser {
-        units.retain(|u| {
-            let n = u.obj.as_str();
-            !u.name.starts_with("window_") && !n.starts_with("vendor_raylib_") && !n.starts_with("vendor_raygui_")
-        });
+        units.retain(|u| !u.name.starts_with("window_"));
     }
     // The page's own units, which every build that is not a page leaves out.
     if !browser {
@@ -1206,15 +1159,6 @@ pub const WASI_ABSENT_GFX: &[(&str, &str)] = &[
     ("webgpu_surface.c", "`tsllvm:webgpu`: WASI has no GPU host"),
     ("canvas.c", "`tsllvm:canvas`: WASI has no GPU host to draw through"),
     ("webgpu_web.c", "`tsllvm:webgpu`: WASI has no GPU host"),
-    ("gfx.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_core.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_shapes.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_textures.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_text.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_models.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_audio.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_gl.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
-    ("gfx_gui.c", "`tsllvm:raylib`: raylib's web platform is Emscripten's, a browser supplying WebGL and the frame loop, and this build is WASI"),
 ];
 
 /// The units a preview 1 build leaves out on top of those: everything over
@@ -1272,7 +1216,7 @@ pub const BROWSER_ONLY: &[&str] = &["fetch_web.c", "ws_web.c", "dom.c", "dom_api
 
 /// The vendored directories no WASI build carries.
 pub const WASM_ABSENT_VENDOR: &[&str] = &[
-    "vendor/raylib/", "vendor/raygui/", "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/",
+    "vendor/termbox2/", "vendor/pffft/", "vendor/dr_libs/", "vendor/stb/", "vendor/opus/",
     "vendor/libyuv/", "vendor/skcms/", "vendor/libvpx/", "vendor/dav1d/", "vendor/libaom/", "vendor/openh264/",
     "vendor/libjpeg-turbo/",
 ];
@@ -1306,7 +1250,7 @@ pub(super) fn source_prefix_map(root: &Path) -> String {
 /// is compiled with the program rather than prebuilt: `-flto` is what lets a
 /// dup and a drop inline into the code the emitter wrote, and that only works
 /// while the runtime is bitcode at link time.
-pub const RUNTIME_UNITS: [&str; 130] = [
+pub const RUNTIME_UNITS: [&str; 121] = [
     "webgpu.c", "webgpu_surface.c", "webgpu_web.c", "canvas.c",
     // Web Audio. `audio.c` is the engine and owns the loop; the samples, the
     // timeline, the processors and the periodic waves are units of their own
@@ -1417,16 +1361,7 @@ pub const RUNTIME_UNITS: [&str; 130] = [
     // on the loop, and `LOOP` is a property of the unit: beside the clocks in
     // `sys.c` it would have every program that reads one drain a loop.
     "histogram.c",
-    // `tsllvm:raylib`. One unit per capability, all six generated from `raylib.h`
-    // by `runtime/vendor/raylib/genshim.py`, with the hand-written half in
-    // front of them: 568 wrappers nobody should read and 23 that had to be
-    // written.
-    "window_sdl.c", "window_api.c", "window_gamepad.c", "gfx.c", "gfx_core.c", "gfx_shapes.c", "gfx_textures.c", "gfx_text.c",
-    "gfx_models.c", "gfx_audio.c",
-    // rlgl, raylib's own OpenGL abstraction, and raygui, its immediate-mode
-    // UI. Both are libraries raylib ships beside itself and both are bound by
-    // the same generator from the same parse.
-    "gfx_gl.c", "gfx_gui.c",
+    "window_sdl.c", "window_api.c", "window_gamepad.c",
 ];
 
 /// The vendored ones, which are somebody else's code and are compiled without
@@ -2796,7 +2731,7 @@ pub const NASM_UNITS: [&str; 84] = [
     "zlib/zutil.c",
 ];
 
-pub const VENDOR_UNITS: [&str; 282] = [
+pub const VENDOR_UNITS: [&str; 275] = [
     "vendor/picohttpparser/picohttpparser.c",
     // QuickJS-ng's libregexp, which matches what the compiled matcher cannot.
     "vendor/libregexp/libregexp.c",
@@ -2959,22 +2894,6 @@ pub const VENDOR_UNITS: [&str; 282] = [
     // the one unit that asks it for the implementation; see the NOTICE beside
     // it for the two patches the vendored copy carries.
     "vendor/termbox2/termbox2.c",
-    // raylib, which is `tsllvm:raylib`. Six units, zlib licence, pure C: no
-    // libstdc++, which is what makes it compatible with a runtime that goes
-    // out of its way not to link one.
-    //
-    // Every `SUPPORT_FILEFORMAT_*` in `config.h` is on, which is the opposite
-    // trim and deliberate: the formats are code that is already vendored, and
-    // a game whose textures happen to be JPEG should not meet a refusal that
-    // exists only because raylib's default build is sized for a demo.
-    "vendor/raylib/rcore.c", "vendor/raylib/rshapes.c",
-    "vendor/raylib/rtextures.c", "vendor/raylib/rtext.c",
-    "vendor/raylib/rmodels.c", "vendor/raylib/raudio.c",
-    // raygui, which is `tsllvm:raylib/gui`. One header, 61 controls, and the
-    // reason a tool with a properties panel is a hundred lines of TypeScript.
-    // A vendored unit rather than one of ours, so raygui's own warnings are
-    // not this project's to answer.
-    "vendor/raygui/raygui.c",
     // SQLite, which is `node:sqlite`. One translation unit of 269,668 lines,
     // public domain, generated by `vendor/sqlite/update.sh` rather than taken
     // from the zip sqlite.org publishes: two of the defines only take effect

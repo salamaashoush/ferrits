@@ -194,9 +194,7 @@ pub fn vendor_include() -> Vec<String> {
         format!("-I{}", dir.join("vendor/ngtcp2/includes").display()),
         format!("-I{}", dir.join("vendor/nghttp3/includes").display()),
         format!("-I{}", dir.join("vendor/termbox2").display()),
-        format!("-I{}", dir.join("vendor/raylib").display()),
         format!("-I{}", dir.join("vendor/sdl3/include").display()),
-        format!("-I{}", dir.join("vendor/raygui").display()),
         format!("-I{}", dir.join("vendor/sqlite").display()),
         // libopus's public headers, which `audio_decode.c` includes; its
         // private ones stay on its own units' path.

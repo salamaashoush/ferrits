@@ -7,7 +7,7 @@
 // click would arrive, and reads it back through `tsllvm:raylib` on the next
 // frame, so the wiring from the page's event to `CORE.Input` is what is held.
 
-import { window as win, draw, frame, mouse } from "tsllvm:raylib";
+import { window as win, draw, frame, mouse } from "@tsllvm/raylib";
 import { Vector2 } from "@tsllvm/math/linear";
 import { RAYWHITE } from "@tsllvm/math/colors";
 import { document, HTMLCanvasElement, MouseEvent } from "tsllvm:dom";

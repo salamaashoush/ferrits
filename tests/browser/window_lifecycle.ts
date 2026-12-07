@@ -1,4 +1,4 @@
-import { window as win, input } from "tsllvm:raylib";
+import { window as win, input } from "@tsllvm/raylib";
 import { document, HTMLCanvasElement, KeyboardEvent } from "tsllvm:dom";
 
 function check(value: boolean, message: string): void {

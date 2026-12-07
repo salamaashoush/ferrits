@@ -20,7 +20,7 @@
 //
 //     tsllvm run examples/raylib/coexist.ts
 
-import { window, draw, frame } from "tsllvm:raylib";
+import { window, draw, frame } from "@tsllvm/raylib";
 import { Vector2 } from "@tsllvm/math/linear";
 import { RAYWHITE, BLACK, DARKGRAY } from "@tsllvm/math/colors";
 import { createServer } from "node:http";

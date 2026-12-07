@@ -1642,11 +1642,6 @@ pub fn refusals(ir: &str, target: Option<&str>) {
     if ir.contains("@ts_audio_device_") && !browser {
         fail(&format!("--target {t}: `AudioContext` needs a target SDL3 SDK"));
     }
-    if ir.contains("@ts_gfx_") && !browser {
-        fail(&format!(
-            "--target {t}: `tsllvm:raylib` needs a target SDL3 and OpenGL SDK"
-        ));
-    }
     if let Some(w) = wasm
         && let Some(why) = wasm_refusal(ir, &w)
     {
@@ -3058,23 +3053,12 @@ pub fn build_sysroot(
     }
 }
 
-/// What linking raylib needs, and only where the program reached it.
-///
-/// `@ts_gfx_` in the module is the question: a program that imported
-/// `tsllvm:raylib` and called nothing in it emits no reference, needs no GL
-/// context, and should not carry a `DT_NEEDED` on the display server for a
-/// window it never opens.
-///
 /// Native windows use the host's SDL3 library; its platform backend owns the
 /// display connection. An `AudioContext` plays through the same library's
 /// audio device. Programs that reach neither do not link it.
 fn gl_libraries(ir: &str) -> Vec<String> {
-    let graphics = ir.contains("@ts_gfx_");
     let windows = ir.contains("@ts_window_") || ir.contains("@ts_gpu_canvas") || ir.contains("@ts_audio_device_");
-    if !graphics && !windows {
-        return Vec::new();
-    }
-    if graphics { graphics_libraries() } else { sdl_libraries() }
+    if windows { sdl_libraries() } else { Vec::new() }
 }
 
 /// SDL3 alone, which is what a window and an audio device link.

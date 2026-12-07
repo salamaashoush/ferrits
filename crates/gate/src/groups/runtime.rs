@@ -171,9 +171,8 @@ fn compile_all(ctx: &Ctx) -> Result<Objects, String> {
         .filter(|u| matches!(u.kind, "runtime" | "vendor" | "cxx" | "asm"))
         .collect();
     let linkable = |u: &Unit| -> bool {
-        !(u.name.starts_with("gfx") || u.name.starts_with("window_") || u.name.starts_with("webgpu")
-            || u.name == "audio_device.c"
-            || u.name.starts_with("vendor/raylib/") || u.name.starts_with("vendor/raygui/"))
+        !(u.name.starts_with("window_") || u.name.starts_with("webgpu")
+            || u.name == "audio_device.c")
     };
     let results: Mutex<Vec<Option<Result<PathBuf, String>>>> = Mutex::new(std::iter::repeat_with(|| None).take(wanted.len()).collect());
     let next = std::sync::atomic::AtomicUsize::new(0);

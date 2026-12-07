@@ -17,9 +17,9 @@ use crate::{api, emit, fail, rt};
 /// Ratchet ceiling on the number of C translation units in `RUNTIME_UNITS`.
 ///
 /// New Node/Web/ECMA surfaces belong in TypeScript under `lib/` (`docs/design/runtime.md`),
-/// not in `runtime/*.c`. Temporarily 130 while `sdk.c` and `sdk_async.c` land
-/// ahead of extracting raylib's 9 `gfx*.c` units (which drops this to 121).
-pub const MAX_RUNTIME_C_UNITS: usize = 130;
+/// not in `runtime/*.c`. Ratcheted down to 121 after extracting raylib's 9
+/// `gfx*.c` units into `@tsllvm/raylib`.
+pub const MAX_RUNTIME_C_UNITS: usize = 121;
 
 /// What the four checks agree on, for the report.
 pub struct Agreed {

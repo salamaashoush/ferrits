@@ -10,7 +10,7 @@
 //     ./overhead_shaped empty         the loop alone
 //     ./overhead_shaped empty 200     the same, for that many frames
 
-import { window, draw, frame, setFps, Texture, Image } from "tsllvm:raylib";
+import { window, draw, frame, setFps, Texture, Image } from "@tsllvm/raylib";
 import { Vector2, Rectangle } from "@tsllvm/math/linear";
 import { Color, RAYWHITE, RED, BLACK } from "@tsllvm/math/colors";
 

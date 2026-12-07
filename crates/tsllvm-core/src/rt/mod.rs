@@ -571,14 +571,6 @@ pub fn component_of(name: &str) -> crate::runtime::units::Component {
                     self::canvas::MEMBERS,
                     self::webgpu::MEMBERS,
                     self::window::MEMBERS,
-                    self::raylib::audio::MEMBERS,
-                    self::raylib::core::MEMBERS,
-                    self::raylib::gl::MEMBERS,
-                    self::raylib::gui::MEMBERS,
-                    self::raylib::models::MEMBERS,
-                    self::raylib::shapes::MEMBERS,
-                    self::raylib::text::MEMBERS,
-                    self::raylib::textures::MEMBERS,
                 ],
             ),
             (Component::Media, &[self::audio::MEMBERS, self::webcodecs::MEMBERS, self::hardware::MEMBERS]),
@@ -693,10 +685,7 @@ pub fn component_of(name: &str) -> crate::runtime::units::Component {
     }
     if name.starts_with("ts_canvas_")
         || name.starts_with("ts_webgpu_")
-        || name.starts_with("ts_gfx_")
         || name.starts_with("ts_window_")
-        || name.starts_with("ts_rl_")
-        || name.starts_with("ts_gui_")
     {
         return Component::Gfx;
     }

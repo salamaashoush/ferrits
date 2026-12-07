@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **7238** built
-- **1004** declared and refused by name
+- **6280** built
+- **977** declared and refused by name
 - **337** refused, and not in the API table at all
 - **92** on a type that does not exist here
 - **153** on a module this compiler does not implement
 - **314** known to the checker, no probe could call them
-- 9138 members in all
+- 8153 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -2400,6 +2400,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `tsllvm:internal/ws_upgrade`: 2 of 2 built
 
 
+### `tsllvm:loop`: 2 of 2 built
+
+
 ### `tsllvm:math`: 1 of 1 built
 
 
@@ -2432,66 +2435,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `tsllvm:pty`: 7 of 7 built
 
-
-### `tsllvm:raylib`: 32 of 32 built
-
-
-### `tsllvm:raylib/gui`: 3 of 3 built
-
-
-### `tsllvm:raylib/loop`: 6 of 6 built
-
-
-### `tsllvm:raylib/raw/audio`: 84 of 90 built
-
-- `attachAudioMixedProcessor` declared: `raylib/raw/audio.attachAudioMixedProcessor` is declared and not built yet
-- `attachAudioStreamProcessor` declared: `raylib/raw/audio.attachAudioStreamProcessor` is declared and not built yet
-- `detachAudioMixedProcessor` declared: `raylib/raw/audio.detachAudioMixedProcessor` is declared and not built yet
-- `detachAudioStreamProcessor` declared: `raylib/raw/audio.detachAudioStreamProcessor` is declared and not built yet
-- `setAudioStreamCallback` declared: `raylib/raw/audio.setAudioStreamCallback` is declared and not built yet
-- `unloadWaveSamples` declared: `raylib/raw/audio.unloadWaveSamples` is declared and not built yet
-
-### `tsllvm:raylib/raw/core`: 219 of 232 built
-
-- `getWindowHandle` declared: `raylib/raw/core.getWindowHandle` is declared and not built yet
-- `memAlloc` declared: `raylib/raw/core.memAlloc` is declared and not built yet
-- `memFree` declared: `raylib/raw/core.memFree` is declared and not built yet
-- `memRealloc` declared: `raylib/raw/core.memRealloc` is declared and not built yet
-- `setLoadFileDataCallback` declared: `raylib/raw/core.setLoadFileDataCallback` is declared and not built yet
-- `setLoadFileTextCallback` declared: `raylib/raw/core.setLoadFileTextCallback` is declared and not built yet
-- `setSaveFileDataCallback` declared: `raylib/raw/core.setSaveFileDataCallback` is declared and not built yet
-- `setSaveFileTextCallback` declared: `raylib/raw/core.setSaveFileTextCallback` is declared and not built yet
-- `setTraceLogCallback` declared: `raylib/raw/core.setTraceLogCallback` is declared and not built yet
-- `traceLog` declared: `raylib/raw/core.traceLog` is declared and not built yet
-- `unloadDirectoryFiles` declared: `raylib/raw/core.unloadDirectoryFiles` is declared and not built yet
-- `unloadDroppedFiles` declared: `raylib/raw/core.unloadDroppedFiles` is declared and not built yet
-- `unloadFileText` declared: `raylib/raw/core.unloadFileText` is declared and not built yet
-
-### `tsllvm:raylib/raw/gl`: 162 of 163 built
-
-- `rlGetProcAddress` declared: `raylib/raw/gl.rlGetProcAddress` is declared and not built yet
-
-### `tsllvm:raylib/raw/gui`: 61 of 61 built
-
-
-### `tsllvm:raylib/raw/models`: 110 of 111 built
-
-- `unloadModelAnimations` declared: `raylib/raw/models.unloadModelAnimations` is declared and not built yet
-
-### `tsllvm:raylib/raw/shapes`: 75 of 75 built
-
-
-### `tsllvm:raylib/raw/text`: 77 of 81 built
-
-- `textFormat` declared: `raylib/raw/text.textFormat` is declared and not built yet
-- `unloadCodepoints` declared: `raylib/raw/text.unloadCodepoints` is declared and not built yet
-- `unloadTextLines` declared: `raylib/raw/text.unloadTextLines` is declared and not built yet
-- `unloadUTF8` declared: `raylib/raw/text.unloadUTF8` is declared and not built yet
-
-### `tsllvm:raylib/raw/textures`: 131 of 133 built
-
-- `unloadImageColors` declared: `raylib/raw/textures.unloadImageColors` is declared and not built yet
-- `unloadImagePalette` declared: `raylib/raw/textures.unloadImagePalette` is declared and not built yet
 
 ### `tsllvm:sql`: 20 of 21 built
 

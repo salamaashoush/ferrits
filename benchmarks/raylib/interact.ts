@@ -16,7 +16,7 @@
 //
 //     tsllvm run benchmarks/raylib/interact.ts
 
-import { window, draw, gui, TextBuffer, mouse, input, Key, AutomationEvent, playAutomationEvent, beginDrawing, endDrawing } from "tsllvm:raylib";
+import { window, draw, gui, TextBuffer, mouse, input, Key, AutomationEvent, playAutomationEvent, beginDrawing, endDrawing } from "@tsllvm/raylib";
 import { Rectangle, Vector2 } from "@tsllvm/math/linear";
 import { Color, RAYWHITE } from "@tsllvm/math/colors";
 

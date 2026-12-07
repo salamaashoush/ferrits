@@ -35,7 +35,7 @@
 
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { window, draw, frame, fps, gui, gl, input, mouse, Key, audio, Sound, Music, Wave, Camera3D, Model, Mesh, Material, Animation, Shader, Canvas, Image, Texture, MaterialMapIndex } from "tsllvm:raylib";
+import { window, draw, frame, fps, gui, gl, input, mouse, Key, audio, Sound, Music, Wave, Camera3D, Model, Mesh, Material, Animation, Shader, Canvas, Image, Texture, MaterialMapIndex } from "@tsllvm/raylib";
 import { Matrix, Rectangle, Vector2, Vector3 } from "@tsllvm/math/linear";
 import { Color, RAYWHITE, LIGHTGRAY, GOLD, LIME, ORANGE } from "@tsllvm/math/colors";
 import { iqm, worm } from "./rig.ts";

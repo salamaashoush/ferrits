@@ -98,15 +98,15 @@ fn raylib_uses_the_shared_window_owner() {
     for source in ["rcore", "rshapes", "rtextures", "rtext"] {
         let object = scratch.0.join(format!("{source}.o"));
         success(Command::new("clang").current_dir(&root)
-            .args(["-std=c23", "-O1", "-g", "-Iruntime/vendor/raylib", "-Iruntime/vendor/sdl3/include"])
-            .args(definitions).arg("-c").arg(format!("runtime/vendor/raylib/{source}.c"))
+            .args(["-std=c23", "-O1", "-g", "-Iruntime/include", "-Ipackages/raylib/vendor/raylib", "-Iruntime/vendor/sdl3/include"])
+            .args(definitions).arg("-c").arg(format!("packages/raylib/vendor/raylib/{source}.c"))
             .arg("-o").arg(&object).output().unwrap());
         objects.push(object);
     }
     let executable = scratch.0.join("raylib-coexistence");
     success(Command::new("clang").current_dir(&root)
         .args(["-std=c23", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
-            "-Iruntime", "-Iruntime/vendor/raylib", "-Iruntime/vendor/sdl3/include"])
+            "-Iruntime", "-Iruntime/include", "-Ipackages/raylib/vendor/raylib", "-Iruntime/vendor/sdl3/include"])
         .args(definitions).args(["tests/window/native.c", "runtime/window_sdl.c"])
         .args(&objects).args(tsllvm::driver::graphics_libraries()).arg("-lm")
         .arg("-o").arg(&executable).output().unwrap());

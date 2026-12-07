@@ -144,16 +144,11 @@ fn headed(module: &Path) -> bool {
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return false;
     }
-    // Prefer declarative `browser-hosts` metadata (`<stem>.hosts.json`) when present.
+    // Declarative `browser-hosts` metadata (`<stem>.hosts.json`) says whether
+    // this page opens a visible window when a display is present.
     let hosts_json = module.with_extension("hosts.json");
-    if let Ok(text) = std::fs::read_to_string(&hosts_json)
-        && (text.contains("\"headed\":true") || text.contains("\"headed\": true"))
-    {
-        return true;
-    }
-    // Temporary fallback for built-in raylib until Phase 4 moves raylib into `@tsllvm/raylib`.
-    let needle: &[u8] = b"glGenTextures";
-    std::fs::read(module).is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+    std::fs::read_to_string(&hosts_json)
+        .is_ok_and(|text| text.contains("\"headed\":true") || text.contains("\"headed\": true"))
 }
 
 pub fn run(module: &Path, args: &[String]) -> ! {

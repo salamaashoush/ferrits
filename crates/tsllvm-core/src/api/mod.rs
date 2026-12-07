@@ -1199,28 +1199,6 @@ pub static MODULES: &[&str] = &[
     // package called that. node's half gets the bare spelling because node
     // gives it one.
     "tsllvm:tui",
-    // raylib, split by what a program is doing rather than by raylib's own
-    // file layout. These are the boundary and their names say so: doubles,
-    // packed colours, `Float64Array` windows and `i64` handles, which is all a
-    // table can spell.
-    //
-    // What a program imports is `tsllvm:raylib`, the TypeScript in `lib/@tsllvm/raylib/`,
-    // where a texture is a class with a `draw` method and a colour is a class
-    // that does not allocate. `tsllvm:raylib/raylib` is the same surface under
-    // raylib's own C names, one function per entry point, so a raylib example
-    // ports across without being rewritten. These eight are under both, and
-    // they are reachable rather than hidden: a binding whose lower half a
-    // program may not reach is one it cannot escape from when the upper half
-    // turns out to be wrong.
-    "tsllvm:raylib/raw/core",
-    "tsllvm:raylib/raw/shapes",
-    "tsllvm:raylib/raw/textures",
-    "tsllvm:raylib/raw/text",
-    "tsllvm:raylib/raw/models",
-    "tsllvm:raylib/raw/audio",
-    // rlgl, raylib's own OpenGL abstraction, and raygui, its immediate-mode UI.
-    "tsllvm:raylib/raw/gl",
-    "tsllvm:raylib/raw/gui",
     // The Web platform's own interfaces, as calls over a handle the page
     // holds, generated from the standard's WebIDL by
     // `runtime/browser/genidl.py`. What a program imports is `tsllvm:dom`,

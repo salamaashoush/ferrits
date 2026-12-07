@@ -6,9 +6,26 @@ const source = await readFile(new URL("../../runtime/browser/tsllvm.js", import.
 const { Host, ExitStatus } = await import("data:text/javascript;base64," + Buffer.from(
   source + "\nexport { Host, ExitStatus };\n//# sourceURL=tsllvm-host-under-test.js",
 ).toString("base64"));
+const rlSource = await readFile(new URL("../../packages/raylib/browser/raylib-host.js", import.meta.url), "utf8");
+const { RaylibHost } = await import("data:text/javascript;base64," + Buffer.from(
+  rlSource + "\nexport { RaylibHost };\n//# sourceURL=raylib-host-under-test.js",
+).toString("base64"));
 
 function host(options = {}) {
   const h = new Host("test.wasm", { args: [], env: {}, ...options });
+  const rl = new RaylibHost(h);
+  h.hostFinishers.push(() => rl.finish());
+  h.rl = rl;
+  h.glImports = () => rl.glImports();
+  h.canvasInit = (...args) => rl.canvasInit(...args);
+  h.canvasClose = () => rl.canvasClose();
+  h.obj = (id) => rl.obj(id);
+  Object.defineProperties(h, {
+    gfxOwner: { get: () => rl.gfxOwner, set: (v) => { rl.gfxOwner = v; } },
+    gl: { get: () => rl.gl, set: (v) => { rl.gl = v; } },
+    uniformsOf: { get: () => rl.uniformsOf },
+    locations: { get: () => rl.locations },
+  });
   h.forgotten = [];
   h.calls = new Map();
   let nextCall = 0;

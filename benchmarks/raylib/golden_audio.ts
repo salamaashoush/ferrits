@@ -6,7 +6,7 @@
 //
 //     tsllvm run benchmarks/raylib/golden_audio.ts
 
-import { audio, Stream, Wave, Music } from "tsllvm:raylib";
+import { audio, Stream, Wave, Music } from "@tsllvm/raylib";
 import { wav } from "../../examples/raylib/wav.ts";
 
 let failures = 0;

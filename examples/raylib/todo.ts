@@ -8,7 +8,7 @@
 //
 //     tsllvm run examples/raylib/todo.ts
 
-import { window, draw, frame, gui, TextBuffer, input, Key, mouse } from "tsllvm:raylib";
+import { window, draw, frame, gui, TextBuffer, input, Key, mouse } from "@tsllvm/raylib";
 import { Rectangle, Vector2 } from "@tsllvm/math/linear";
 import { Color, RAYWHITE, DARKGRAY, LIGHTGRAY, GRAY, RED, GREEN, SKYBLUE, WHITE, BLACK } from "@tsllvm/math/colors";
 

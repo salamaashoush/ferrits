@@ -9,7 +9,7 @@
 //     tsllvm run benchmarks/raylib/pace.ts
 //     tsllvm run --target wasm32-browser benchmarks/raylib/pace.ts
 
-import { window, draw, frame } from "tsllvm:raylib";
+import { window, draw, frame } from "@tsllvm/raylib";
 import { Vector2 } from "@tsllvm/math/linear";
 import { RAYWHITE, DARKGRAY } from "@tsllvm/math/colors";
 

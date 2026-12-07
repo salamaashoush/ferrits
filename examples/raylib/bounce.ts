@@ -5,7 +5,7 @@
 // puts the intermediates on the stack. `p = p.add(v.scale(dt))` is the same
 // code as writing `px += vx * dt` by hand.
 
-import { window, draw, frame, setFps } from "tsllvm:raylib";
+import { window, draw, frame, setFps } from "@tsllvm/raylib";
 import { Vector2, Rectangle } from "@tsllvm/math/linear";
 import { Color, RAYWHITE, BLACK, DARKBLUE } from "@tsllvm/math/colors";
 

@@ -30,7 +30,7 @@ compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 ECMAScript                    841        29          16        7          0       59    952
 Web APIs                      342         7          66       74          0       95    584
 node modules and globals     2507        49         255       11        153      160   3135
-tsllvm: modules              3548       919           0        0          0        0   4467
+tsllvm: modules              2590       892           0        0          0        0   3482
 
 wasm32-wasip1               3271 of 3630 built members compile, 359 refused by name, 0 failed
 wasm32-wasip2               3581 of 3630 built members compile, 49 refused by name, 0 failed
@@ -131,6 +131,7 @@ tsllvm:internal/tcp_wrap       1 of 1 built
 tsllvm:internal/tls_wrap       2 of 2 built
 tsllvm:internal/uv             5 of 5 built
 tsllvm:internal/ws_upgrade     2 of 2 built
+tsllvm:loop                    2 of 2 built
 tsllvm:math                    1 of 1 built
 tsllvm:math/batch              3 of 3 built
 tsllvm:math/colors            27 of 27 built
@@ -142,17 +143,6 @@ tsllvm:media                   1 of 1 built
 tsllvm:media/stream            6 of 6 built
 tsllvm:parallel               16 of 16 built
 tsllvm:pty                     7 of 7 built
-tsllvm:raylib                 32 of 32 built
-tsllvm:raylib/gui              3 of 3 built
-tsllvm:raylib/loop             6 of 6 built
-tsllvm:raylib/raw/audio       84 of 90 built
-tsllvm:raylib/raw/core       219 of 232 built
-tsllvm:raylib/raw/gl         162 of 163 built
-tsllvm:raylib/raw/gui         61 of 61 built
-tsllvm:raylib/raw/models     110 of 111 built
-tsllvm:raylib/raw/shapes      75 of 75 built
-tsllvm:raylib/raw/text        77 of 81 built
-tsllvm:raylib/raw/textures   131 of 133 built
 tsllvm:sql                    20 of 21 built
 tsllvm:threads                 2 of 2 built
 tsllvm:tui                    37 of 37 built

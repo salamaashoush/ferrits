@@ -35,44 +35,6 @@ TS_WEB_IMPORT("cancel_frame") void tsi_web_cancel_frame(double id, int32_t *erro
 // for an unsettled wait.
 TS_WEB_IMPORT("wait") int32_t tsi_web_wait(double ms);
 
-// The window, which is a canvas. `canvas_init` makes the WebGL 2 context
-// and answers 0 where the page has none. The size is the screen's, in CSS
-// pixels, and `scale` is what the backing store is multiplied by: the
-// device's pixel ratio where raylib asked for high DPI, and 1 otherwise.
-TS_WEB_IMPORT("canvas_init") int32_t tsi_web_canvas_init(int32_t width, int32_t height, float scale);
-TS_WEB_IMPORT("canvas_size") void tsi_web_canvas_size(int32_t *width, int32_t *height);
-TS_WEB_IMPORT("canvas_resize") void tsi_web_canvas_resize(int32_t width, int32_t height, float scale);
-TS_WEB_IMPORT("canvas_close") void tsi_web_canvas_close(void);
-TS_WEB_IMPORT("screen_size") void tsi_web_screen_size(int32_t *width, int32_t *height);
-TS_WEB_IMPORT("device_pixel_ratio") float tsi_web_device_pixel_ratio(void);
-TS_WEB_IMPORT("set_title") void tsi_web_set_title(const char *title);
-TS_WEB_IMPORT("fullscreen") void tsi_web_fullscreen(int32_t on);
-TS_WEB_IMPORT("cursor_show") void tsi_web_cursor_show(int32_t shown);
-TS_WEB_IMPORT("cursor_lock") void tsi_web_cursor_lock(int32_t locked);
-TS_WEB_IMPORT("cursor_kind") void tsi_web_cursor_kind(int32_t kind);
-TS_WEB_IMPORT("open_url") void tsi_web_open_url(const char *url);
-TS_WEB_IMPORT("clipboard_set") void tsi_web_clipboard_set(const char *text);
-TS_WEB_IMPORT("clipboard_get") int32_t tsi_web_clipboard_get(char *buf, int32_t cap);
-
-// The gamepads, read once a frame from the page's `navigator.getGamepads()`
-// in the standard mapping: `state` is `TS_WEB_GAMEPAD_WORDS` floats per
-// pad, connected, how many buttons, how many axes, sixteen buttons and
-// eight axes, and the answer is how many pads the page has slots for.
-#define TS_WEB_GAMEPAD_WORDS 27
-TS_WEB_IMPORT("gamepads") int32_t tsi_web_gamepads(float *state, int32_t pads);
-TS_WEB_IMPORT("gamepad_name") int32_t tsi_web_gamepad_name(int32_t pad, char *buf, int32_t cap);
-TS_WEB_IMPORT("gamepad_vibrate") void tsi_web_gamepad_vibrate(int32_t pad, float left, float right, float ms);
-
-// The audio device, which is a Web Audio context and a worklet the page
-// keeps. `audio_open` makes them at the rate asked for, or the context's own
-// where that is 0, and answers the rate, or 0 where the page has no worklet
-// to make; outside a secure context a page has none. The worklet pulls
-// `chunk` frames at a time through `tsllvm_audio_pull` once started.
-TS_WEB_IMPORT("audio_open") int32_t tsi_web_audio_open(int32_t channels, int32_t rate, int32_t chunk);
-TS_WEB_IMPORT("audio_start") void tsi_web_audio_start(void);
-TS_WEB_IMPORT("audio_stop") void tsi_web_audio_stop(void);
-TS_WEB_IMPORT("audio_close") void tsi_web_audio_close(void);
-
 // `fetch`, which is the page's own: the request crosses in pieces and the
 // response comes back through the exports in `runtime/fetch_web.c`. `begin`
 // names the id every later call carries, `pull` is the consumer's appetite
