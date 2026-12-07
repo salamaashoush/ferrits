@@ -79,3 +79,21 @@ export function websocketUnmask(buffer: ArrayBufferView, key: ArrayBufferView): 
   const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
   for (let i = 0; i < bytes.length; i++) bytes[i] = bytes[i]! ^ mask[i & 3]!;
 }
+
+let activeProxyConfig: Record<string, string | undefined> | null = null;
+
+export function setGlobalProxyFromEnv(proxyEnv?: Record<string, string | undefined>): () => void {
+  const prev = activeProxyConfig;
+  const source = proxyEnv ?? process.env;
+  activeProxyConfig = {
+    HTTP_PROXY: source["HTTP_PROXY"] ?? source["http_proxy"],
+    HTTPS_PROXY: source["HTTPS_PROXY"] ?? source["https_proxy"],
+    NO_PROXY: source["NO_PROXY"] ?? source["no_proxy"],
+  };
+  let restored = false;
+  return () => {
+    if (restored) return;
+    restored = true;
+    activeProxyConfig = prev;
+  };
+}

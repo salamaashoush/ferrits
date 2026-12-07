@@ -91,6 +91,7 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("URL.prototype", "new URL(\"http://example.com/a?b=1\")");
     m.insert("URLSearchParams.prototype", "new URLSearchParams(\"a=1&b=2\")");
     m.insert("URLPattern.prototype", "new URLPattern(\"/a/:b\")");
+    m.insert("BroadcastChannel.prototype", "new BroadcastChannel(\"x\")");
     m.insert("Headers.prototype", "new Headers({ a: \"1\" })");
     m.insert("Request.prototype", "new Request(\"http://example.com/\")");
     m.insert("Response.prototype", "new Response(\"x\")");
@@ -143,9 +144,15 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:events.EventEmitter.prototype", "new EventEmitter()");
     m.insert("node:net.Socket.prototype", "net.connect(1, \"127.0.0.1\")");
     m.insert("node:net.Server.prototype", "net.createServer()");
+    m.insert("node:net.BlockList.prototype", "new net.BlockList()");
+    m.insert("node:net.BoundSocket.prototype", "new net.BoundSocket()");
+    m.insert("node:url.Url.prototype", "new url.Url()");
+    m.insert("node:dns.Resolver.prototype", "new dns.Resolver()");
+    m.insert("node:dns/promises.Resolver.prototype", "new dns_promises.Resolver()");
     m.insert("node:dgram.Socket.prototype", "dgram.createSocket(\"udp4\")");
     m.insert("node:http.Server.prototype", "http.createServer(() => {})");
     m.insert("node:http.ClientRequest.prototype", "http.request(\"http://127.0.0.1:1/\")");
+    m.insert("node:http.OutgoingMessage.prototype", "new http.OutgoingMessage()");
     m.insert("node:http.Agent.prototype", "new http.Agent()");
     m.insert("node:https.Server.prototype", "https.createServer({}, () => {})");
     m.insert("node:https.Agent.prototype", "new https.Agent()");
@@ -210,6 +217,8 @@ pub fn wrapper(surface: &str) -> Option<(&'static str, &'static str)> {
     match surface {
         "node:http.IncomingMessage.prototype" => Some(("http.createServer((req, res) => { {stmt} });", "req")),
         "node:http.ServerResponse.prototype" => Some(("http.createServer((req, res) => { {stmt} });", "res")),
+        "node:http2.Http2ServerRequest.prototype" => Some(("http2.createServer((req, res) => { {stmt} });", "req")),
+        "node:http2.Http2ServerResponse.prototype" => Some(("http2.createServer((req, res) => { {stmt} });", "res")),
         _ => None,
     }
 }

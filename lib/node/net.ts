@@ -1953,3 +1953,47 @@ export class BlockList {
     }
   }
 }
+
+export class BoundSocket {
+  #handle: StreamHandle | null;
+  #pipePath: string | null;
+  #closed = false;
+
+  constructor(handle?: StreamHandle | null, pipePath?: string | null) {
+    this.#handle = handle ?? null;
+    this.#pipePath = pipePath ?? null;
+  }
+
+  get isPipe(): boolean {
+    return this.#pipePath !== null;
+  }
+
+  fd(): number {
+    if (this.#closed || !this.#handle) return -1;
+    return this.#handle.fd;
+  }
+
+  address(): AddressInfo | string | null {
+    if (this.#closed) return null;
+    if (this.#pipePath !== null) return this.#pipePath;
+    if (!this.#handle) return null;
+    if (this.#handle.getsockname() !== 0) return null;
+    return {
+      address: this.#handle.sockAddress,
+      family: familyName(this.#handle.sockFamily),
+      port: this.#handle.sockPort,
+    };
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    const h = this.#handle;
+    this.#handle = null;
+    if (h) h.close(noop);
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
+  }
+}
