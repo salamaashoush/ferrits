@@ -585,7 +585,7 @@ static vpx_codec_err_t image2yuvconfig(const vpx_image_t *img,
   return res;
 }
 
-static vpx_codec_err_t vp8_set_reference(vpx_codec_alg_priv_t *ctx,
+static vpx_codec_err_t vp8_dx_set_reference(vpx_codec_alg_priv_t *ctx,
                                          va_list args) {
   vpx_ref_frame_t *data = va_arg(args, vpx_ref_frame_t *);
 
@@ -604,7 +604,7 @@ static vpx_codec_err_t vp8_set_reference(vpx_codec_alg_priv_t *ctx,
   }
 }
 
-static vpx_codec_err_t vp8_get_reference(vpx_codec_alg_priv_t *ctx,
+static vpx_codec_err_t vp8_dx_get_reference(vpx_codec_alg_priv_t *ctx,
                                          va_list args) {
   vpx_ref_frame_t *data = va_arg(args, vpx_ref_frame_t *);
 
@@ -623,7 +623,7 @@ static vpx_codec_err_t vp8_get_reference(vpx_codec_alg_priv_t *ctx,
   }
 }
 
-static vpx_codec_err_t vp8_get_quantizer(vpx_codec_alg_priv_t *ctx,
+static vpx_codec_err_t vp8_dx_get_quantizer(vpx_codec_alg_priv_t *ctx,
                                          va_list args) {
   int *const arg = va_arg(args, int *);
   VP8D_COMP *pbi = ctx->yv12_frame_buffers.pbi[0];
@@ -722,13 +722,13 @@ static vpx_codec_err_t vp8_set_decryptor(vpx_codec_alg_priv_t *ctx,
 }
 
 static vpx_codec_ctrl_fn_map_t vp8_ctf_maps[] = {
-  { VP8_SET_REFERENCE, vp8_set_reference },
-  { VP8_COPY_REFERENCE, vp8_get_reference },
+  { VP8_SET_REFERENCE, vp8_dx_set_reference },
+  { VP8_COPY_REFERENCE, vp8_dx_get_reference },
   { VP8_SET_POSTPROC, vp8_set_postproc },
   { VP8D_GET_LAST_REF_UPDATES, vp8_get_last_ref_updates },
   { VP8D_GET_FRAME_CORRUPTED, vp8_get_frame_corrupted },
   { VP8D_GET_LAST_REF_USED, vp8_get_last_ref_frame },
-  { VPXD_GET_LAST_QUANTIZER, vp8_get_quantizer },
+  { VPXD_GET_LAST_QUANTIZER, vp8_dx_get_quantizer },
   { VPXD_SET_DECRYPTOR, vp8_set_decryptor },
   { -1, NULL },
 };
