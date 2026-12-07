@@ -15,6 +15,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_path_to_file_url", "ptr", &["ptr"], Flag::NONE),
     rt("ts_url_can_parse", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_url_parse", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_url_create_object_url", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_url_revoke_object_url", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_url_href", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_url_protocol", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_url_username", "ptr", &["ptr"], Flag::NOUNWIND),

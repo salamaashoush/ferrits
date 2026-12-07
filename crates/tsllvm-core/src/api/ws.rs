@@ -49,7 +49,18 @@ members! {
             Lower::Rt("ts_ws_server_chain", &[At(0), At(1)]);
     }
 
+    "WebSocket" {
+        prop CONNECTING() -> Num = Lower::Const(I(0));
+        prop OPEN() -> Num = Lower::Const(I(1));
+        prop CLOSING() -> Num = Lower::Const(I(2));
+        prop CLOSED() -> Num = Lower::Const(I(3));
+    }
+
     "WebSocket.prototype" {
+        prop CONNECTING() -> Num = Lower::Const(I(0));
+        prop OPEN() -> Num = Lower::Const(I(1));
+        prop CLOSING() -> Num = Lower::Const(I(2));
+        prop CLOSED() -> Num = Lower::Const(I(3));
         // The four the standard gives a socket, and node's global has them
         // with the same numbers: 0 connecting, 1 open, 2 closing, 3 closed.
         // Five names, two operations, one lowering, exactly as a socket has

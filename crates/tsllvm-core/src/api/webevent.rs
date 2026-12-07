@@ -44,7 +44,18 @@ fn message_data(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 members! {
+    "Event" {
+        prop NONE() -> Num = Lower::Const(I(0));
+        prop CAPTURING_PHASE() -> Num = Lower::Const(I(1));
+        prop AT_TARGET() -> Num = Lower::Const(I(2));
+        prop BUBBLING_PHASE() -> Num = Lower::Const(I(3));
+    }
+
     "Event.prototype" {
+        prop NONE() -> Num = Lower::Const(I(0));
+        prop CAPTURING_PHASE() -> Num = Lower::Const(I(1));
+        prop AT_TARGET() -> Num = Lower::Const(I(2));
+        prop BUBBLING_PHASE() -> Num = Lower::Const(I(3));
         // `type` is the name it fired under, which is the whole of a plain
         // event: `open` on a socket carries nothing else.
         prop r#type() -> Str = Lower::Rt("ts_event_type", &[Recv]);
@@ -56,6 +67,13 @@ members! {
         prop defaultPrevented() -> Bool =
             Lower::Rt("ts_event_default_prevented", &[Recv]);
         fn preventDefault() -> Void = Lower::Rt("ts_event_prevent_default", &[Recv]);
+        prop cancelBubble() -> Bool = Lower::Rt("ts_event_get_cancel_bubble", &[Recv]);
+        set cancelBubble(Bool) -> Void = Lower::Rt("ts_event_set_cancel_bubble", &[Recv, At(0)]);
+        prop returnValue() -> Bool = Lower::Rt("ts_event_get_return_value", &[Recv]);
+        set returnValue(Bool) -> Void = Lower::Rt("ts_event_set_return_value", &[Recv, At(0)]);
+        prop srcElement() -> (Null<EventTarget>) = Lower::Rt("ts_event_target", &[Recv]);
+        opt1 initEvent(Str, Bool, Bool) -> Void =
+            Lower::Rt("ts_event_init", &[Recv, At(0), AtOr(1, B(false)), AtOr(2, B(false)), Const(B(false))]);
 
         // `performance.now()` at construction, which is the one member here
         // whose value an example cannot pin.

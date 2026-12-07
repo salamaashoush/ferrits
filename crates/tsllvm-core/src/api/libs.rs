@@ -119,6 +119,8 @@ pub static GLOBAL_SOURCES: &[(&str, &str)] = &[
     ("AsyncDisposableStack", "lib/global/disposable.ts"),
     ("ServerSentEvents", "lib/global/sse.ts"),
     ("EventSource", "lib/global/eventsource.ts"),
+    ("URLPattern", "lib/global/urlpattern.ts"),
+    ("BroadcastChannel", "lib/global/broadcast_channel.ts"),
     ("requestAnimationFrame", "lib/global/raf.ts"),
     ("cancelAnimationFrame", "lib/global/raf.ts"),
     ("FrameRequestCallback", "lib/global/raf.ts"),

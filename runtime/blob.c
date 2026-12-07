@@ -373,3 +373,55 @@ TsString *ts_file_name(TsBlob *b) {
 }
 
 double ts_file_last_modified(TsBlob *b) { return b ? b->last_modified : 0; }
+
+// `URL.createObjectURL` / `URL.revokeObjectURL`: thread-local registry mapping
+// `blob:nodedata:<uuid>` strings to retained `TsBlob*` handles.
+typedef struct TsObjectUrlEntry {
+  char id[64];
+  TsBlob *blob;
+  struct TsObjectUrlEntry *next;
+} TsObjectUrlEntry;
+
+static _Thread_local TsObjectUrlEntry *object_urls = NULL;
+static _Thread_local uint64_t object_url_seq = 0;
+
+TsString *ts_url_create_object_url(TsBlob *blob) {
+  if (!blob) return ts_str_new_lit("");
+  uint64_t seq = ++object_url_seq;
+  uint64_t a = (uint64_t)(uintptr_t)blob ^ (seq * UINT64_C(0x9E3779B97F4A7C15));
+  uint64_t b = ((uint64_t)(uintptr_t)&object_urls ^ (seq * UINT64_C(0xBF58476D1CE4E5B9)));
+  a ^= a >> 30;
+  a *= UINT64_C(0xBF58476D1CE4E5B9);
+  b ^= b >> 27;
+  b *= UINT64_C(0x94D049BB133111EB);
+  TsObjectUrlEntry *entry = malloc(sizeof *entry);
+  if (!entry) trap("out of memory registering object URL");
+  snprintf(entry->id, sizeof entry->id,
+           "blob:nodedata:%08x-%04x-4%03x-%04x-%012llx",
+           (unsigned)(a >> 32),
+           (unsigned)((a >> 16) & 0xffffu),
+           (unsigned)(a & 0x0fffu),
+           (unsigned)(0x8000u | ((b >> 48) & 0x3fffu)),
+           (unsigned long long)(b & UINT64_C(0xffffffffffff)));
+  ts_blob_dup(blob);
+  entry->blob = blob;
+  entry->next = object_urls;
+  object_urls = entry;
+  return ts_str_new_lit(entry->id);
+}
+
+void ts_url_revoke_object_url(TsString *url) {
+  if (!url) return;
+  const char *s = tsi_cstr(url);
+  TsObjectUrlEntry **pp = &object_urls;
+  while (*pp) {
+    TsObjectUrlEntry *cur = *pp;
+    if (strcmp(cur->id, s) == 0) {
+      *pp = cur->next;
+      ts_blob_drop(cur->blob);
+      free(cur);
+      return;
+    }
+    pp = &cur->next;
+  }
+}

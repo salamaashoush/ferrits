@@ -357,6 +357,14 @@ int32_t ts_event_default_prevented(TsEvent *e) { return e->prevented; }
 void ts_event_prevent_default(TsEvent *e) {
   if (ts_event_cancelable(e)) e->prevented = 1;
 }
+int32_t ts_event_get_cancel_bubble(TsEvent *e) { return e->stopped ? 1 : 0; }
+void ts_event_set_cancel_bubble(TsEvent *e, int32_t on) {
+  if (on) e->stopped = 1;
+}
+int32_t ts_event_get_return_value(TsEvent *e) { return e->prevented ? 0 : 1; }
+void ts_event_set_return_value(TsEvent *e, int32_t ok) {
+  if (!ok && ts_event_cancelable(e)) e->prevented = 1;
+}
 
 int64_t ts_event_data_kind(TsEvent *e) { return e->data_kind; }
 

@@ -12,6 +12,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_event_cancelable", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_default_prevented", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_event_prevent_default", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_get_cancel_bubble", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_set_cancel_bubble", "void", &["ptr", "i32"], Flag::NOUNWIND),
+    rt("ts_event_get_return_value", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_event_set_return_value", "void", &["ptr", "i32"], Flag::NOUNWIND),
     // The five the dispatch window and the constructor decide. `stopPropagation`
     // is a no-op here and is still a member, because a program that calls one
     // and gets a refusal has to be rewritten for nothing: there is no tree, so

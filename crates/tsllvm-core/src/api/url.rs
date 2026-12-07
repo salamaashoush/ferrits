@@ -51,6 +51,11 @@ members! {
         fn pathToFileURL(Str) -> Url = Lower::Rt("ts_path_to_file_url", &[At(0)]);
     }
 
+    "URL" {
+        fn createObjectURL(Blob) -> Str = Lower::Rt("ts_url_create_object_url", &[At(0)]);
+        fn revokeObjectURL(Str) -> Void = Lower::Rt("ts_url_revoke_object_url", &[At(0)]);
+    }
+
     "URL.prototype" {
         prop href() -> Str = Lower::Rt("ts_url_href", &[Recv]);
         prop protocol() -> Str = Lower::Rt("ts_url_protocol", &[Recv]);
