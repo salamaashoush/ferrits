@@ -1,3 +1,4 @@
+// engines-only: Node's callback-based `dgram.Socket` oracle for `dgram_parity.ts`.
 import * as dgram from "node:dgram";
 
 const server = dgram.createSocket("udp4");
