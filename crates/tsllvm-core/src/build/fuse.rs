@@ -482,7 +482,7 @@ impl<'a> Builder<'a> {
                                 self.emit(StmtKind::Eval(rv));
                             }
                         } else {
-                            self.inline_foreach_body(cb, &feed)?;
+                            self.inline_foreach_body(cb, &feed, None)?;
                         }
                     }
                     Some(f) => {
@@ -629,23 +629,49 @@ impl<'a> Builder<'a> {
         Some((params, body))
     }
 
-    /// Build a block-bodied `forEach` arrow callback directly inside the fused
-    /// loop so no closure or environment is allocated per call.
+    /// Build a `forEach` arrow callback directly inside the fused loop so no
+    /// closure or environment is allocated per call. When `recv_narrow` is
+    /// provided (`(sym, local)`), temporarily narrows that receiver variable to
+    /// the concrete array/typed-array local inside the callback body.
     pub(in crate::build) fn inline_foreach_body(
         &mut self,
         cb: &'a Expression<'a>,
         args: &[(Operand, Ty, Repr)],
+        recv_narrow: Option<(SymbolId, LocalId)>,
     ) -> R<()> {
         let Expression::ArrowFunctionExpression(f) = cb.without_parentheses() else {
             unreachable!("inlinable_foreach_callback requires an arrow function");
         };
         let mut bound = Vec::with_capacity(f.params.items.len());
-        let mut prev_vars = Vec::with_capacity(f.params.items.len());
-        for (p, (val, ty, repr)) in f.params.items.iter().zip(args) {
+        let mut prev_vars = Vec::with_capacity(f.params.items.len() + 1);
+        if let Some((rsym, rlocal)) = recv_narrow
+            && let Some(&orig) = self.vars.get(&rsym)
+            && !self.a.boxed.contains(&rsym)
+            && !self.body.locals[orig as usize].boxed
+            && matches!(self.body.locals[orig as usize].ty.inner(), Ty::Unknown | Ty::Any)
+            && !f.params.items.iter().any(|p| {
+                matches!(&p.pattern, BindingPattern::BindingIdentifier(id) if self.sym_of(id) == Some(rsym))
+            })
+            && !self.foreach_body_assigns_sym(f, rsym)
+        {
+            prev_vars.push((rsym, self.vars.insert(rsym, rlocal)));
+        }
+        for (idx, (p, (val, ty, repr))) in f.params.items.iter().zip(args).enumerate() {
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { unreachable!() };
             let Some(sym) = self.sym_of(id) else { unreachable!() };
-            let pty = self.var_ty(sym);
-            let prepr = self.var_repr(sym);
+            let mut pty = self.var_ty(sym);
+            let mut prepr = self.var_repr(sym);
+            // Narrow unannotated `unknown`/`any` callback parameters `(v, i)` to
+            // the known loop element / integer index types when never reassigned,
+            // avoiding per-iteration heap boxing/unboxing of numbers.
+            if matches!(pty.inner(), Ty::Unknown | Ty::Any)
+                && idx <= 1
+                && ty.is_num()
+                && !self.foreach_body_assigns_sym(f, sym)
+            {
+                pty = Ty::Num;
+                prepr = *repr;
+            }
             let l = self.body.new_local(pty.clone(), prepr, Some(id.name.to_string()));
             self.emit(StmtKind::StorageLive(l));
             let (rv, _, _) =
@@ -695,7 +721,7 @@ impl<'a> Builder<'a> {
                 }
             }
         };
-        for (sym, prev) in prev_vars {
+        for (sym, prev) in prev_vars.into_iter().rev() {
             if let Some(old) = prev {
                 self.vars.insert(sym, old);
             } else {
@@ -896,6 +922,39 @@ impl<'a> Builder<'a> {
             }
         }
         !checker.bad
+    }
+
+    fn foreach_body_assigns_sym(&self, f: &'a ArrowFunctionExpression<'a>, target: SymbolId) -> bool {
+        use oxc_ast_visit::Visit;
+        struct AssignCheck<'b, 'a> {
+            b: &'b Builder<'a>,
+            target: SymbolId,
+            assigned: bool,
+        }
+        impl<'a> Visit<'a> for AssignCheck<'_, 'a> {
+            fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it
+                    && self.b.sym_of_ref(id) == Some(self.target)
+                {
+                    self.assigned = true;
+                }
+                oxc_ast_visit::walk::walk_simple_assignment_target(self, it);
+            }
+            fn visit_assignment_target_pattern(&mut self, it: &AssignmentTargetPattern<'a>) {
+                self.assigned = true;
+                oxc_ast_visit::walk::walk_assignment_target_pattern(self, it);
+            }
+        }
+        let mut c = AssignCheck { b: self, target, assigned: false };
+        match &f.body {
+            ArrowFunctionBody::FunctionBody(fb) => c.visit_function_body(fb),
+            other => {
+                if let Some(expr) = other.as_expression() {
+                    c.visit_expression(expr);
+                }
+            }
+        }
+        c.assigned
     }
 
     /// Whether this call is the end of a chain of array adapters worth fusing,

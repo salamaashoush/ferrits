@@ -740,7 +740,6 @@ impl<'a> Builder<'a> {
         let record = Ty::Dict(Arc::new(Ty::Unknown));
         let saved = self.swap_out();
         self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
-        self.body.small = true;
         let dst_l = self.body.new_local(record.clone(), Repr::F64, None);
         let raw_l = self.body.new_local(layout.clone(), Repr::F64, None);
         self.body.params.extend([dst_l, raw_l]);
@@ -755,7 +754,14 @@ impl<'a> Builder<'a> {
                 }
             }
             Ty::Class(class) => {
-                for field in self.a.enumerable_fields(layout).unwrap_or_default() {
+                let fields = self.a.enumerable_fields(layout).unwrap_or_default();
+                let fresh = if fields.len() >= 2 {
+                    let call = self.rt_call("ts_map_is_empty", vec![dst.clone()], Ty::Bool, Repr::Int);
+                    Some(self.materialise(call, Ty::Bool, Repr::Int))
+                } else {
+                    None
+                };
+                for field in fields {
                     let read = match self.named_field_value(&raw, layout, &field.name, self.span) {
                         Ok(Some(read)) => read,
                         Ok(None) => continue,
@@ -777,9 +783,15 @@ impl<'a> Builder<'a> {
                         let (store, skip) = (self.fresh(), self.fresh());
                         self.terminate(Term::If { cond: set, then: store, else_: skip });
                         self.start(store);
-                        self.dict_set(dst.clone(), key, cell);
+                        if let Some(ref fresh) = fresh {
+                            self.dict_set_hint(dst.clone(), key, cell, fresh.clone());
+                        } else {
+                            self.dict_set(dst.clone(), key, cell);
+                        }
                         self.terminate(Term::Goto(skip));
                         self.start(skip);
+                    } else if let Some(ref fresh) = fresh {
+                        self.dict_set_hint(dst.clone(), key, cell, fresh.clone());
                     } else {
                         self.dict_set(dst.clone(), key, cell);
                     }

@@ -60,7 +60,14 @@ impl<'a> Builder<'a> {
                 (Operand::Copy(Place::Local(idx)), Ty::Num, Repr::Int),
                 (recv, recv_ty, Repr::F64),
             ];
-            self.inline_foreach_body(cb, &feed)?;
+            let recv_narrow = match c.callee.without_parentheses() {
+                Expression::StaticMemberExpression(m) => match m.object.without_parentheses() {
+                    Expression::Identifier(id) => self.sym_of_ref(id).map(|sym| (sym, base)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            self.inline_foreach_body(cb, &feed, recv_narrow)?;
             let next = self.into_temp(
                 RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(1))),
                 Ty::Num,

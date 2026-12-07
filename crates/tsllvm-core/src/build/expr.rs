@@ -4981,7 +4981,11 @@ impl<'a> Builder<'a> {
         // lifted out.
         let node = id.node_id();
         match self.node_ty_opt(node) {
-            Some(narrowed) if narrowed != ty && !self.no_narrow => {
+            Some(narrowed)
+                if narrowed != ty
+                    && !self.no_narrow
+                    && !matches!(narrowed.inner(), Ty::Unknown | Ty::Any) =>
+            {
                 let wr = self.node_repr_opt(node).unwrap_or(repr);
                 let scoping = self.sem().scoping();
                 let settled = scoping.get_reference(id.reference_id()).symbol_id()

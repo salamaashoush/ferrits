@@ -59,7 +59,7 @@ static inline int elem_needs_rc(const TsElemOps *ops, void *v) {
 // Inline fast-path dup/drop for `TSI_ANY_UNKNOWN` container elements: skips
 // indirect calls to `ts.dup.Unknown` / `ts.drop.Unknown` for primitives,
 // persistent strings, and non-last plain descriptor objects (`TS_OBJ_PLAIN`).
-static inline void elem_dup_unknown_fast(void *v, void (*vdup)(void *)) {
+static inline __attribute__((always_inline)) void elem_dup_unknown_fast(void *v, void (*vdup)(void *)) {
 #if defined(TS_STATS) || defined(TS_RC_CHECK)
   vdup(v);
 #else
@@ -68,13 +68,19 @@ static inline void elem_dup_unknown_fast(void *v, void (*vdup)(void *)) {
   const uint32_t tag = (uint32_t)(w & 7u);
   if (tag) {
     if (tag == tsi_unknown_tag[TSI_UNK_BOOL]) return;
+    void *bare = (void *)(w & ~(uintptr_t)7u);
     if (tag == tsi_unknown_tag[TSI_UNK_STR]) {
-      TsString *s = (TsString *)(w & ~(uintptr_t)7u);
-      if (s && tsi_rc_read(&s->rc) != TS_RC_PERSISTENT) ts_str_dup(s);
+      TsString *s = (TsString *)bare;
+      int32_t rc = tsi_rc_read(&s->rc);
+      if (rc == TS_RC_PERSISTENT) return;
+      if (__builtin_expect(rc > 0, 1)) {
+        s->rc = rc + 1;
+        return;
+      }
+      ts_str_dup(s);
       return;
     }
-    if (tag == tsi_unknown_tag[TSI_UNK_DESC]) {
-      void *bare = (void *)(w & ~(uintptr_t)7u);
+    if (tag == tsi_unknown_tag[TSI_UNK_DESC] || tag == tsi_unknown_tag[TSI_UNK_NUM]) {
       TsHeader *h = ts_header(bare);
       int32_t rc = tsi_rc_read(&h->rc);
       if (rc == TS_RC_PERSISTENT) return;
@@ -88,7 +94,7 @@ static inline void elem_dup_unknown_fast(void *v, void (*vdup)(void *)) {
 #endif
 }
 
-static inline void elem_drop_unknown_fast(void *v, void (*vdrop)(void *)) {
+static inline __attribute__((always_inline)) void elem_drop_unknown_fast(void *v, void (*vdrop)(void *)) {
 #if defined(TS_STATS) || defined(TS_RC_CHECK)
   vdrop(v);
 #else
@@ -97,19 +103,37 @@ static inline void elem_drop_unknown_fast(void *v, void (*vdrop)(void *)) {
   const uint32_t tag = (uint32_t)(w & 7u);
   if (tag) {
     if (tag == tsi_unknown_tag[TSI_UNK_BOOL]) return;
+    void *bare = (void *)(w & ~(uintptr_t)7u);
     if (tag == tsi_unknown_tag[TSI_UNK_STR]) {
-      TsString *s = (TsString *)(w & ~(uintptr_t)7u);
-      if (s && tsi_rc_read(&s->rc) != TS_RC_PERSISTENT) ts_str_drop(s);
+      TsString *s = (TsString *)bare;
+      int32_t rc = tsi_rc_read(&s->rc);
+      if (rc == TS_RC_PERSISTENT) return;
+      if (__builtin_expect(rc > 1, 1)) {
+        s->rc = rc - 1;
+        return;
+      }
+      ts_str_drop(s);
       return;
     }
     if (tag == tsi_unknown_tag[TSI_UNK_DESC]) {
-      void *bare = (void *)(w & ~(uintptr_t)7u);
       TsHeader *h = ts_header(bare);
       int32_t rc = tsi_rc_read(&h->rc);
       if (rc == TS_RC_PERSISTENT) return;
       if (__builtin_expect(rc > 1 && (h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN
                            && ((uint32_t)h->kind & (TS_TRACED | TS_BUFFERED)) != TS_TRACED, 1)) {
         h->rc = rc - 1;
+        return;
+      }
+    } else if (tag == tsi_unknown_tag[TSI_UNK_NUM]) {
+      TsHeader *h = ts_header(bare);
+      int32_t rc = tsi_rc_read(&h->rc);
+      if (rc == TS_RC_PERSISTENT) return;
+      if (__builtin_expect(rc > 1, 1)) {
+        h->rc = rc - 1;
+        return;
+      }
+      if (__builtin_expect(rc == 1 && h->kind == TS_OBJ_PLAIN, 1)) {
+        ts_free(bare, 8);
         return;
       }
     }
@@ -1914,7 +1938,7 @@ __attribute__((noinline)) static int str_key_eq(TsString *a, TsString *b) {
 // Small string-keyed tables stay in linear-inline mode (`index == map_no_index`,
 // `used <= TS_MAP_INLINE`) so tiny option objects and records never hash keys
 // or zero an index table.
-static inline MapEntry *map_find_str_linear(TsMap *m, TsString *ks) {
+static inline __attribute__((always_inline)) MapEntry *map_find_str_linear(TsMap *m, TsString *ks) {
   MapEntry *entries = m->entries;
   const int64_t used = m->used;
   const uint32_t khash = (uint32_t)__atomic_load_n(&ks->hash, __ATOMIC_RELAXED);
@@ -2743,11 +2767,23 @@ void ts_map_drop(TsMap *m) {
           map_drop_kept(e);
         }
       }
-    } else if (vops->any == TSI_ANY_UNKNOWN && m->len == used) {
-      for (int64_t i = 0; i < used; i++) {
-        MapEntry *e = &entries[i];
-        map_str_drop_fast(e->ks);
-        elem_drop_unknown_fast(ts_load_ptr((const char *)&e->val), vdrop);
+    } else if (vops->any == TSI_ANY_UNKNOWN) {
+      if (__builtin_expect(m->len == used, 1)) {
+        for (int64_t i = 0; i < used; i++) {
+          MapEntry *e = &entries[i];
+          map_str_drop_fast(e->ks);
+          elem_drop_unknown_fast(ts_load_ptr((const char *)&e->val), vdrop);
+        }
+      } else {
+        for (int64_t i = 0; i < used; i++) {
+          MapEntry *e = &entries[i];
+          if (e->live) {
+            map_str_drop_fast(e->ks);
+            elem_drop_unknown_fast(ts_load_ptr((const char *)&e->val), vdrop);
+          } else {
+            map_drop_kept(e);
+          }
+        }
       }
     } else {
       const int32_t vany = vops->any;
@@ -4394,7 +4430,8 @@ void ts_map_extend(TsMap *into, TsMap *from) {
         if (vdup) {
           void *v;
           memcpy(&v, &val, sizeof v);
-          if (elem_needs_rc_any(vany, v)) vdup(v);
+          if (vany == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, vdup);
+          else if (elem_needs_rc_any(vany, v)) vdup(v);
         }
         uint32_t h = e->hash ? e->hash : str_hash(ks);
         MapEntry *d = &dst[w];

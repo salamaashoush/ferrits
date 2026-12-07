@@ -1456,9 +1456,71 @@ impl<'a> Builder<'a> {
             && self.a.any_writes.contains(&m.node_id())
         {
             let (orv, ot, or_) = self.expr(&m.object)?;
+            let (krv, kt, kr) = self.expr(&m.expression)?;
+            if a.operator == AssignmentOperator::Assign
+                && let Ty::TypedArray(prim) = ot.inner()
+                && !prim.is_big()
+                && kt.is_num()
+            {
+                let base_op = self.materialise(orv, ot.clone(), or_);
+                let key_raw = self.materialise(krv, kt.clone(), kr);
+                if let Some(base) = base_op.local() {
+                    let whole = (kr == Repr::F64).then(|| key_raw.clone());
+                    let idx = self.to_int(key_raw);
+                    let len = self.into_temp(RValue::Len(base_op), Ty::Num, Repr::Int);
+                    let nonneg = self.into_temp(
+                        RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let below =
+                        self.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
+                    let mut cond =
+                        self.into_temp(RValue::Binary(BinOp::BitAnd, nonneg, below), Ty::Bool, Repr::Int);
+                    if let Some(w) = whole {
+                        let back = self.to_f64(idx.clone());
+                        let exact =
+                            self.into_temp(RValue::Binary(BinOp::Eq, w, back), Ty::Bool, Repr::Int);
+                        cond = self.into_temp(RValue::Binary(BinOp::BitAnd, cond, exact), Ty::Bool, Repr::Int);
+                    }
+                    let (vrv, vt, vr) = self.expr(&a.right)?;
+                    let v_raw = self.materialise(vrv, vt.clone(), vr);
+                    let (nrv, nt, nr) =
+                        self.convert(RValue::Use(v_raw.clone()), vt.clone(), vr, &Ty::Num, Repr::F64);
+                    let num_v = self.materialise(nrv, nt, nr);
+                    let stored = self.to_elem(*prim, num_v);
+                    let (store_b, join_b) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond, then: store_b, else_: join_b });
+                    self.start(store_b);
+                    self.emit(StmtKind::Assign(
+                        Place::Index { base, index: Box::new(idx) },
+                        RValue::Use(stored),
+                    ));
+                    self.terminate(Term::Goto(join_b));
+                    self.start(join_b);
+                    if discard {
+                        return Ok(discarded());
+                    }
+                    let want = self.node_ty(a.node_id());
+                    let wr = self.node_repr(a.node_id());
+                    return Ok(self.convert(RValue::Use(v_raw), vt, vr, &want, wr));
+                }
+                let (orv, ot, or_) = self.convert(RValue::Use(base_op), ot, or_, &Ty::Unknown, Repr::F64);
+                let recv = self.materialise(orv, ot, or_);
+                let (vrv, vt, vr) = self.expr(&a.right)?;
+                let (vrv, vt, vr) = self.convert(vrv, vt, vr, &Ty::Unknown, Repr::F64);
+                let val = self.materialise(vrv, vt, vr);
+                let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+                self.unknown_member_write(&recv, key, val.clone(), a.span)?;
+                if discard {
+                    return Ok(discarded());
+                }
+                let ty = self.node_ty(a.node_id());
+                let repr = self.node_repr(a.node_id());
+                return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
+            }
             let (orv, ot, or_) = self.convert(orv, ot, or_, &Ty::Unknown, Repr::F64);
             let recv = self.materialise(orv, ot, or_);
-            let (krv, kt, kr) = self.expr(&m.expression)?;
             let key_raw = self.materialise(krv, kt.clone(), kr);
             if a.operator == AssignmentOperator::Assign {
                 let (vrv, vt, vr) = self.expr(&a.right)?;

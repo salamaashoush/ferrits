@@ -107,7 +107,7 @@ impl<'a> Builder<'a> {
                 (Operand::Copy(Place::Local(idx)), Ty::Num, Repr::Int),
                 (recv, recv_ty, Repr::F64),
             ];
-            self.inline_foreach_body(cb, &feed)?;
+            self.inline_foreach_body(cb, &feed, None)?;
             self.terminate(Term::Goto(step_b));
             self.start(step_b);
             let next = self.into_temp(
