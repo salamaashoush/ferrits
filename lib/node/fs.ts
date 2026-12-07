@@ -360,3 +360,44 @@ export function readv<B extends Uint8Array>(
     queueMicrotask(() => done(fail(err), 0, held));
   }
 }
+
+export interface Utf8StreamOptions {
+  dest: string | number;
+  append?: boolean;
+  sync?: boolean;
+}
+
+export class Utf8Stream {
+  private _fd: number;
+  private readonly _ownsFd: boolean;
+  private _closed = false;
+
+  constructor(options: Utf8StreamOptions) {
+    if (typeof options.dest === "number") {
+      this._fd = options.dest;
+      this._ownsFd = false;
+    } else {
+      this._fd = fsBinding.openSync(options.dest, options.append === false ? "w" : "a");
+      this._ownsFd = true;
+    }
+  }
+
+  write(data: string): boolean {
+    if (this._closed) return false;
+    const buf = Buffer.from(data, "utf8");
+    fsBinding.writeSync(this._fd, buf, 0, buf.length, -1);
+    return true;
+  }
+
+  flushSync(): void {}
+
+  end(): void {
+    if (this._closed) return;
+    this._closed = true;
+    if (this._ownsFd) fsBinding.closeSync(this._fd);
+  }
+
+  destroy(): void {
+    this.end();
+  }
+}

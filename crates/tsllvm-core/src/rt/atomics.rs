@@ -29,5 +29,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // on the loop and is not a `LOOP` helper: what it holds up is the thread
     // itself.
     rt("ts_atomics_wait", "ptr", &["ptr", "double", "double", "double", "i32"], Flag::NONE),
+    rt("ts_atomics_wait_async_try", "ptr", &["ptr", "double", "double", "double", "i32"], Flag::NONE),
+    rt("ts_atomics_wait_async_pool", "ptr", &["ptr", "double", "double", "double", "i32"], Flag::NONE),
     rt("ts_atomics_notify", "double", &["ptr", "double", "double", "i32"], Flag::NONE),
 ];

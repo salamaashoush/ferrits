@@ -71,13 +71,9 @@ members! {
         // the signature is known, which is why that one is built.
         fn bind((Fn() -> _)) -> _ = Lower::Todo;
 
-        // The resource lifecycle, which is the half of this module that is
-        // refused: there are no ids because there is no registry of live
-        // resources, and `emitDestroy` is what tells one that a resource has
-        // gone.
-        fn emitDestroy() -> Self = Lower::Todo;
-        fn asyncId() -> Num = Lower::Todo;
-        fn triggerAsyncId() -> Num = Lower::Todo;
+        fn emitDestroy() -> Self = Lower::Rt("ts_async_resource_emit_destroy", &[Recv]);
+        fn asyncId() -> Num = Lower::Rt("ts_async_resource_id", &[Recv]);
+        fn triggerAsyncId() -> Num = Lower::Rt("ts_async_resource_trigger_id", &[Recv]);
     }
 
     "async_hooks" {

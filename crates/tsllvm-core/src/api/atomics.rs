@@ -16,7 +16,27 @@
 //! processor inside a spin loop, and doing nothing is a valid implementation
 //! of it.
 
+use std::sync::Arc;
 use super::*;
+
+fn wait_async_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let val = r.intern_sum(vec![Ty::Str, Ty::Promise(Arc::new(Ty::Str))]);
+    let shape = r.intern_shape(vec![
+        crate::infer::Field {
+            optional: false,
+            name: "async".into(),
+            ty: Ty::Bool,
+            repr: crate::ty::Repr::Int,
+        },
+        crate::infer::Field {
+            optional: false,
+            name: "value".into(),
+            ty: val,
+            repr: crate::ty::Repr::F64,
+        },
+    ]);
+    Ok(Ty::Shape(shape))
+}
 
 members! {
     "Atomics" {
@@ -48,12 +68,8 @@ members! {
         opt2 wait(_, Num, Num, Num) -> Str = Lower::Custom(crate::build::lower::atomics::wait);
         opt1 notify(_, Num, Num) -> Num = Lower::Custom(crate::build::lower::atomics::notify);
 
-        // Node's third parking member, whose answer is
-        // `{ async: false, value: string } | { async: true, value: Promise<string> }`.
-        // That is a discriminated union of two records, which is a shape this
-        // table cannot spell as a return type, so it is declared and refused
-        // by name rather than approximated.
-        fn waitAsync(_, Num, Num) -> _ = Lower::Todo;
+        opt2 waitAsync(_, Num, Num, Num) -> _ from wait_async_ty =
+            Lower::Custom(crate::build::lower::atomics::wait_async);
 
         // ES2027, and the one member here that needs no memory at all.
         // `Have(0)` is whether an argument was written, which a default cannot

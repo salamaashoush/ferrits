@@ -115,6 +115,29 @@ members! {
         fn getCurrentEventLoop() -> BigInt = Lower::Refused(CALLBACK);
     }
 
+    "ffi.types" {
+        prop VOID() -> Str = Lower::Const(S("void"));
+        prop POINTER() -> Str = Lower::Const(S("pointer"));
+        prop BUFFER() -> Str = Lower::Const(S("buffer"));
+        prop ARRAY_BUFFER() -> Str = Lower::Const(S("arraybuffer"));
+        prop FUNCTION() -> Str = Lower::Const(S("function"));
+        prop BOOL() -> Str = Lower::Const(S("bool"));
+        prop CHAR() -> Str = Lower::Const(S("char"));
+        prop STRING() -> Str = Lower::Const(S("string"));
+        prop FLOAT() -> Str = Lower::Const(S("float"));
+        prop DOUBLE() -> Str = Lower::Const(S("double"));
+        prop INT_8() -> Str = Lower::Const(S("int8"));
+        prop UINT_8() -> Str = Lower::Const(S("uint8"));
+        prop INT_16() -> Str = Lower::Const(S("int16"));
+        prop UINT_16() -> Str = Lower::Const(S("uint16"));
+        prop INT_32() -> Str = Lower::Const(S("int32"));
+        prop UINT_32() -> Str = Lower::Const(S("uint32"));
+        prop INT_64() -> Str = Lower::Const(S("int64"));
+        prop UINT_64() -> Str = Lower::Const(S("uint64"));
+        prop FLOAT_32() -> Str = Lower::Const(S("float32"));
+        prop FLOAT_64() -> Str = Lower::Const(S("float64"));
+    }
+
     "DynamicLibrary.prototype" {
         fn close() -> Void = Lower::Rt("ts_ffi_close", &[Recv]);
         // The same reading of a literal `dlopen` does, and the same reason it

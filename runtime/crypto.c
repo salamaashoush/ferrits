@@ -700,3 +700,26 @@ TsCipher *ts_cipher_set_auto_padding(TsCipher *c, int32_t enabled) {
   ts_cipher_dup(c);
   return c;
 }
+
+TsArray *ts_crypto_scrypt(TsArray *pass, TsArray *salt, double keylen, double cost,
+                          double block_size, double parallelization, double maxmem) {
+  if (!(keylen >= 0.0) || keylen > 2147483647.0 || keylen != floor(keylen)) {
+    tsi_throw_named("RangeError", "The value of \"keylen\" is out of range");
+  }
+  size_t klen = (size_t)keylen;
+  uint64_t N = (uint64_t)cost;
+  uint64_t r = (uint64_t)block_size;
+  uint64_t p = (uint64_t)parallelization;
+  size_t mm = (maxmem > 0.0) ? (size_t)maxmem : (size_t)(32 * 1024 * 1024);
+  TsArray *out = ts_array_new(1, (int64_t)klen, NULL);
+  const char *pd = (pass && pass->data) ? (const char *)pass->data : "";
+  size_t plen = pass ? (size_t)pass->len : 0;
+  const uint8_t *sd = (salt && salt->data) ? (const uint8_t *)salt->data : (const uint8_t *)"";
+  size_t slen = salt ? (size_t)salt->len : 0;
+  if (!EVP_PBE_scrypt(pd, plen, sd, slen, N, r, p, mm, (uint8_t *)out->data, klen)) {
+    ts_array_drop(out);
+    ERR_clear_error();
+    tsi_throw_named("Error", "Invalid scrypt params");
+  }
+  return out;
+}

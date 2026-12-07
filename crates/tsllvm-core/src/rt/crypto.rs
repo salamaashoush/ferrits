@@ -39,6 +39,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // count out of range are both errors naming themselves, so neither is
     // `NOUNWIND`.
     rt("ts_crypto_pbkdf2", "ptr", &["ptr", "ptr", "double", "double", "ptr"], Flag::NONE),
+    rt("ts_crypto_scrypt", "ptr", &["ptr", "ptr", "double", "double", "double", "double", "double"], Flag::NONE),
     rt("ts_crypto_random_int", "double", &["double", "double"], Flag::NONE),
 
     // The streaming cipher, which is the `Hash` shape over an

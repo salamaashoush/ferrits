@@ -183,3 +183,81 @@ pub fn notify<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     );
     Ok((rv, Ty::Num, Repr::F64))
 }
+
+/// `Atomics.waitAsync` (ES2024): synchronous `{ async: false, value: "not-equal" | "timed-out" }`
+/// when the value differs or timeout is 0, otherwise submits a pool wait returning
+/// `{ async: true, value: Promise<"ok" | "timed-out"> }`.
+pub fn wait_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let (arr, kind) = view(b, &cx)?;
+    if !matches!(&kind, Operand::Const(Const::Int(4))) {
+        let Some(e) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(b.file, cx.span, "`Atomics.waitAsync` needs an `Int32Array`");
+        };
+        return err(b.file, e.span(), "`Atomics.waitAsync` takes an `Int32Array`");
+    }
+    let index = num(b, &cx, 1, "an index")?;
+    let value = num(b, &cx, 2, "the value it waits on")?;
+    let (timeout, given) = opt(b, &cx, 3)?;
+    let Ty::Shape(shape) = cx.ty.inner().clone() else {
+        return err(b.file, cx.span, "`Atomics.waitAsync` answers with an object");
+    };
+    let sh = b.a.shapes[shape as usize].clone();
+    let (_, vf) = sh.field("value").expect("Atomics.waitAsync value field");
+    let val_ty = vf.ty.clone();
+
+    let try_rv = b.rt_call(
+        "ts_atomics_wait_async_try",
+        vec![arr.clone(), index.clone(), value.clone(), timeout.clone(), given.clone()],
+        Ty::Str.opt(),
+        Repr::F64,
+    );
+    let sync_opt = b.into_temp(try_rv, Ty::Str.opt(), Repr::F64);
+    let is_async = b.into_temp(
+        RValue::Binary(BinOp::Eq, sync_opt.clone(), Operand::Const(Const::Undef)),
+        Ty::Bool,
+        Repr::Int,
+    );
+
+    let out_async = b.body.new_local(Ty::Bool, Repr::Int, None);
+    let out_val = b.body.new_local(val_ty.clone(), Repr::F64, None);
+
+    let async_bb = b.fresh();
+    let sync_bb = b.fresh();
+    let join_bb = b.fresh();
+    b.terminate(Term::If { cond: is_async, then: async_bb, else_: sync_bb });
+
+    b.start(sync_bb);
+    b.emit(StmtKind::Assign(Place::Local(out_async), RValue::Use(Operand::Const(Const::Bool(false)))));
+    let (sv, _, _) = b.convert(RValue::Use(sync_opt), Ty::Str, Repr::F64, &val_ty, Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out_val), sv));
+    b.terminate(Term::Goto(join_bb));
+
+    b.start(async_bb);
+    let pty = Ty::Promise(std::sync::Arc::new(Ty::Str));
+    let prv = b.rt_call(
+        "ts_atomics_wait_async_pool",
+        vec![arr, index, value, timeout, given],
+        pty.clone(),
+        Repr::F64,
+    );
+    let prom = b.into_temp(prv, pty.clone(), Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out_async), RValue::Use(Operand::Const(Const::Bool(true)))));
+    let (pv, _, _) = b.convert(RValue::Use(prom), pty, Repr::F64, &val_ty, Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out_val), pv));
+    b.terminate(Term::Goto(join_bb));
+
+    b.start(join_bb);
+    let mut fields: Vec<(usize, Operand)> = vec![
+        (sh.field("async").expect("async").0, Operand::Copy(Place::Local(out_async))),
+        (sh.field("value").expect("value").0, Operand::Copy(Place::Local(out_val))),
+    ];
+    fields.sort_by_key(|(i, _)| *i);
+    let rv = RValue::Object {
+        shape,
+        fields: fields.into_iter().map(|(_, o)| o).collect(),
+        present: crate::mir::Presence::all(),
+        spread: Vec::new(),
+        on_stack: false,
+    };
+    Ok((rv, cx.ty, cx.repr))
+}

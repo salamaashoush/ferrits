@@ -292,6 +292,49 @@ export class Http2ServerResponse extends Stream {
     for (const k of Object.keys(hints)) headers[k] = hints[k];
     this.#stream.additionalHeaders(headers);
   }
+
+  writeInformation(statusCode: number, headers?: OutgoingHttpHeaders): void {
+    const out: OutgoingHttpHeaders = { ":status": statusCode };
+    if (headers) {
+      for (const k of Object.keys(headers)) out[k] = headers[k];
+    }
+    this.#stream.additionalHeaders(out);
+  }
+
+  flushHeaders(): void {
+    this.#begin();
+  }
+
+  cork(): void {
+    this.#stream.cork();
+  }
+
+  uncork(): void {
+    this.#stream.uncork();
+  }
+
+  setTrailer(name: string, value: OutgoingHttpHeader): void {
+    this.#trailers[name.toLowerCase()] = value;
+  }
+
+  get writableObjectMode(): boolean {
+    return false;
+  }
+
+  createPushResponse(
+    headers: OutgoingHttpHeaders,
+    callback: (err: Error | null, res: Http2ServerResponse) => void,
+  ): void {
+    this.#stream.pushStream(headers, (err, pushStream) => {
+      if (err) {
+        callback(err, undefined as unknown as Http2ServerResponse);
+        return;
+      }
+      const req = new Http2ServerRequest(pushStream, headers as IncomingHttpHeaders, []);
+      const res = new Http2ServerResponse(pushStream, req);
+      callback(null, res);
+    });
+  }
 }
 
 // node's `onServerStream`: a stream a `request` listener is waiting for, as

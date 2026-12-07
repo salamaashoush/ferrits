@@ -16,6 +16,7 @@ members! {
         fn openStdin() -> Stdio = Lower::Rt("ts_stdio", &[Const(F(0.0))]);
         prop noProcessWarnings() -> Bool = Lower::Const(B(false));
         prop sourceMapsEnabled() -> Bool = Lower::Const(B(false));
+        prop moduleLoadList() -> [Str] = Lower::Rt("ts_exec_argv", &[]);
         fn cwd() -> Str = Lower::Rt("ts_cwd", &[]);
         fn chdir(Str) -> Void = Lower::Rt("ts_chdir", &[At(0)]);
         // `SIGABRT` rather than a non-zero exit, so that what a core dump names

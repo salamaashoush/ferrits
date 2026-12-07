@@ -329,3 +329,711 @@ export function generateKey(
 }
 
 export const webcrypto = crypto;
+
+type KeyObj = ReturnType<typeof internal.createSecretKey>;
+type TextEnc = "hex" | "base64" | "base64url" | "latin1" | "utf8" | "utf-8" | "ascii" | "binary";
+
+function asBuf(input: string | Uint8Array | ArrayBuffer, enc: TextEnc = "utf8"): Buffer {
+  if (typeof input === "string") return Buffer.from(input, enc);
+  if (input instanceof ArrayBuffer) return Buffer.from(new Uint8Array(input));
+  return Buffer.from(input);
+}
+
+function encodeBuf(buf: Buffer, enc?: TextEnc): Buffer | string {
+  if (!enc) return buf;
+  return buf.toString(enc);
+}
+
+// ------------------------------------------------------------------- scrypt
+
+export interface ScryptOptions {
+  cost?: number;
+  N?: number;
+  blockSize?: number;
+  r?: number;
+  parallelization?: number;
+  p?: number;
+  maxmem?: number;
+}
+
+export function scryptSync(
+  password: string | Uint8Array | ArrayBuffer,
+  salt: string | Uint8Array | ArrayBuffer,
+  keylen: number,
+  options?: ScryptOptions,
+): Buffer {
+  const N = options?.cost ?? options?.N ?? 16384;
+  const r = options?.blockSize ?? options?.r ?? 8;
+  const p = options?.parallelization ?? options?.p ?? 1;
+  const maxmem = options?.maxmem ?? 32 * 1024 * 1024;
+  return internal._scrypt(toBytes(password), toBytes(salt), keylen, N, r, p, maxmem);
+}
+
+export function scrypt(
+  password: string | Uint8Array | ArrayBuffer,
+  salt: string | Uint8Array | ArrayBuffer,
+  keylen: number,
+  optionsOrCb: ScryptOptions | ((err: Error | null, derivedKey: Buffer) => void),
+  callback?: (err: Error | null, derivedKey: Buffer) => void,
+): void {
+  const opts = typeof optionsOrCb === "function" ? undefined : optionsOrCb;
+  const done = typeof optionsOrCb === "function" ? optionsOrCb : callback;
+  if (typeof done !== "function") throw invalidArgType("callback", "function", done);
+  try {
+    const derived = scryptSync(password, salt, keylen, opts);
+    queueMicrotask(() => done(null, derived));
+  } catch (err) {
+    queueMicrotask(() => done(err as Error, Buffer.alloc(0)));
+  }
+}
+
+// ---------------------------------------------------------- Sign / Verify
+
+function toPrivateKeyObj(key: KeyObj | string | Uint8Array): KeyObj {
+  if (typeof key === "string") return internal.createPrivateKey(key);
+  if (key instanceof Uint8Array) return internal.createPrivateKey(key);
+  return key;
+}
+
+function toPublicKeyObj(key: KeyObj | string | Uint8Array): KeyObj {
+  if (typeof key === "string") return internal.createPublicKey(key);
+  if (key instanceof Uint8Array) return internal.createPublicKey(key);
+  return key;
+}
+
+export function sign(
+  algorithm: string | null | undefined,
+  data: string | Uint8Array | ArrayBuffer,
+  key: KeyObj | string | Uint8Array,
+): Buffer {
+  return internal._signKey(algorithm ?? "", toBytes(data), toPrivateKeyObj(key));
+}
+
+export function verify(
+  algorithm: string | null | undefined,
+  data: string | Uint8Array | ArrayBuffer,
+  key: KeyObj | string | Uint8Array,
+  signature: Uint8Array | ArrayBuffer,
+): boolean {
+  return internal._verifyKey(algorithm ?? "", toBytes(data), toPublicKeyObj(key), toBytes(signature));
+}
+
+export class Sign {
+  private readonly _alg: string;
+  private readonly _chunks: Buffer[] = [];
+
+  constructor(algorithm: string) {
+    this._alg = algorithm;
+  }
+
+  update(data: string | Uint8Array | ArrayBuffer, inputEncoding?: TextEnc): this {
+    this._chunks.push(asBuf(data, inputEncoding ?? "utf8"));
+    return this;
+  }
+
+  sign(privateKey: KeyObj | string | Uint8Array): Buffer;
+  sign(privateKey: KeyObj | string | Uint8Array, outputEncoding: TextEnc): string;
+  sign(privateKey: KeyObj | string | Uint8Array, outputEncoding?: TextEnc): Buffer | string {
+    const joined = Buffer.concat(this._chunks);
+    const sig = internal._signKey(this._alg, joined, toPrivateKeyObj(privateKey));
+    return encodeBuf(sig, outputEncoding);
+  }
+}
+
+export function createSign(algorithm: string): Sign {
+  return new Sign(algorithm);
+}
+
+export class Verify {
+  private readonly _alg: string;
+  private readonly _chunks: Buffer[] = [];
+
+  constructor(algorithm: string) {
+    this._alg = algorithm;
+  }
+
+  update(data: string | Uint8Array | ArrayBuffer, inputEncoding?: TextEnc): this {
+    this._chunks.push(asBuf(data, inputEncoding ?? "utf8"));
+    return this;
+  }
+
+  verify(
+    publicKey: KeyObj | string | Uint8Array,
+    signature: string | Uint8Array | ArrayBuffer,
+    signatureEncoding?: TextEnc,
+  ): boolean {
+    const joined = Buffer.concat(this._chunks);
+    const sigBuf = asBuf(signature, signatureEncoding ?? "utf8");
+    return internal._verifyKey(this._alg, joined, toPublicKeyObj(publicKey), sigBuf);
+  }
+}
+
+export function createVerify(algorithm: string): Verify {
+  return new Verify(algorithm);
+}
+
+// ------------------------------------------------------------ diffieHellman
+
+export function diffieHellman(options: { privateKey: KeyObj; publicKey: KeyObj }): Buffer {
+  return internal._diffieHellman(options.privateKey, options.publicKey);
+}
+
+// ------------------------------------------------------- BigInt Prime Tools
+
+function bufToBigInt(buf: Uint8Array): bigint {
+  let n = 0n;
+  for (let i = 0; i < buf.length; i++) {
+    n = (n << 8n) | BigInt(buf[i]!);
+  }
+  return n;
+}
+
+function bigIntToBuf(n: bigint, minBytes = 0): Buffer {
+  if (n === 0n) return Buffer.alloc(minBytes > 0 ? minBytes : 1);
+  let hex = n.toString(16);
+  if (hex.length % 2 !== 0) hex = "0" + hex;
+  const raw = Buffer.from(hex, "hex");
+  if (raw.length >= minBytes) return raw;
+  const padded = Buffer.alloc(minBytes);
+  raw.copy(padded, minBytes - raw.length);
+  return padded;
+}
+
+function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
+  if (mod === 1n) return 0n;
+  let result = 1n;
+  let b = ((base % mod) + mod) % mod;
+  let e = exp;
+  while (e > 0n) {
+    if ((e & 1n) === 1n) result = (result * b) % mod;
+    e >>= 1n;
+    b = (b * b) % mod;
+  }
+  return result;
+}
+
+const SMALL_PRIMES: bigint[] = [
+  2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n, 41n, 43n, 47n, 53n,
+  59n, 61n, 67n, 71n, 73n, 79n, 83n, 89n, 97n, 101n, 103n, 107n, 109n, 113n, 127n,
+];
+
+function isProbablePrime(n: bigint, checks = 16): boolean {
+  if (n < 2n) return false;
+  for (let i = 0; i < SMALL_PRIMES.length; i++) {
+    const p = SMALL_PRIMES[i]!;
+    if (n === p) return true;
+    if (n % p === 0n) return false;
+  }
+  let d = n - 1n;
+  let s = 0;
+  while ((d & 1n) === 0n) {
+    d >>= 1n;
+    s++;
+  }
+  const bitLen = n.toString(2).length;
+  const byteLen = Math.max(1, Math.ceil(bitLen / 8));
+  const rounds = Math.max(8, checks);
+  for (let i = 0; i < rounds; i++) {
+    let a = 0n;
+    if (i < SMALL_PRIMES.length && SMALL_PRIMES[i]! < n - 1n) {
+      a = SMALL_PRIMES[i]!;
+    } else {
+      a = (bufToBigInt(internal.randomBytes(byteLen)) % (n - 3n)) + 2n;
+    }
+    let x = modPow(a, d, n);
+    if (x === 1n || x === n - 1n) continue;
+    let composite = true;
+    for (let r = 1; r < s; r++) {
+      x = (x * x) % n;
+      if (x === n - 1n) {
+        composite = false;
+        break;
+      }
+    }
+    if (composite) return false;
+  }
+  return true;
+}
+
+export function checkPrimeSync(
+  candidate: bigint | Uint8Array | ArrayBuffer,
+  options?: { checks?: number },
+): boolean {
+  const n = typeof candidate === "bigint" ? candidate : bufToBigInt(toBytes(candidate));
+  return isProbablePrime(n, options?.checks ?? 16);
+}
+
+export function checkPrime(
+  candidate: bigint | Uint8Array | ArrayBuffer,
+  optionsOrCb: { checks?: number } | ((err: Error | null, result: boolean) => void),
+  callback?: (err: Error | null, result: boolean) => void,
+): void {
+  const opts = typeof optionsOrCb === "function" ? undefined : optionsOrCb;
+  const done = typeof optionsOrCb === "function" ? optionsOrCb : callback;
+  if (typeof done !== "function") throw invalidArgType("callback", "function", done);
+  try {
+    const ok = checkPrimeSync(candidate, opts);
+    queueMicrotask(() => done(null, ok));
+  } catch (err) {
+    queueMicrotask(() => done(err as Error, false));
+  }
+}
+
+export interface GeneratePrimeOptions {
+  bigint?: boolean;
+  safe?: boolean;
+  add?: bigint;
+  rem?: bigint;
+}
+
+function randomPrimeBigInt(size: number, safe: boolean): bigint {
+  if (!Number.isInteger(size) || size < 2) {
+    throw outOfRange("size", "an integer >= 2", size);
+  }
+  const byteLen = Math.ceil(size / 8);
+  const topBitMask = 1 << ((size - 1) & 7);
+  const extraBits = byteLen * 8 - size;
+  const clearMask = 0xff >>> extraBits;
+  for (;;) {
+    const buf = internal.randomBytes(byteLen);
+    buf[0] = (buf[0]! & clearMask) | topBitMask;
+    buf[byteLen - 1] = buf[byteLen - 1]! | 1;
+    const n = bufToBigInt(buf);
+    if (safe) {
+      const q = (n - 1n) >> 1n;
+      if (isProbablePrime(q, 8) && isProbablePrime(n, 16)) return n;
+    } else if (isProbablePrime(n, 16)) {
+      return n;
+    }
+  }
+}
+
+export function generatePrimeSync(size: number, options: { bigint: true; safe?: boolean }): bigint;
+export function generatePrimeSync(size: number, options?: GeneratePrimeOptions): ArrayBuffer | bigint;
+export function generatePrimeSync(size: number, options?: GeneratePrimeOptions): ArrayBuffer | bigint {
+  const p = randomPrimeBigInt(size, options?.safe === true);
+  if (options?.bigint) return p;
+  const buf = bigIntToBuf(p, Math.ceil(size / 8));
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+}
+
+export function generatePrime(
+  size: number,
+  optionsOrCb: GeneratePrimeOptions | ((err: Error | null, prime: ArrayBuffer | bigint) => void),
+  callback?: (err: Error | null, prime: ArrayBuffer | bigint) => void,
+): void {
+  const opts = typeof optionsOrCb === "function" ? undefined : optionsOrCb;
+  const done = typeof optionsOrCb === "function" ? optionsOrCb : callback;
+  if (typeof done !== "function") throw invalidArgType("callback", "function", done);
+  try {
+    const p = generatePrimeSync(size, opts);
+    queueMicrotask(() => done(null, p));
+  } catch (err) {
+    queueMicrotask(() => done(err as Error, new ArrayBuffer(0)));
+  }
+}
+
+// ------------------------------------------- DiffieHellman / MODP Groups
+
+const MODP_GROUPS: Record<string, { prime: string; generator: number }> = {
+  modp1: {
+    prime:
+      "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74" +
+      "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437" +
+      "4FE1356D6D51C245E485B576625E7EC6F44C42E9A63A3620FFFFFFFFFFFFFFFF",
+    generator: 2,
+  },
+  modp2: {
+    prime:
+      "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74" +
+      "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437" +
+      "4FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED" +
+      "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF",
+    generator: 2,
+  },
+  modp5: {
+    prime:
+      "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74" +
+      "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437" +
+      "4FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED" +
+      "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF05" +
+      "98DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB" +
+      "9ED529077096966D670C354E4ABC9804F1746C08CA237327FFFFFFFFFFFFFFFF",
+    generator: 2,
+  },
+  modp14: {
+    prime:
+      "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74" +
+      "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437" +
+      "4FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED" +
+      "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF05" +
+      "98DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB" +
+      "9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B" +
+      "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF695581718" +
+      "3995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF",
+    generator: 2,
+  },
+};
+
+export class DiffieHellman {
+  private readonly _prime: bigint;
+  private readonly _primeBytes: number;
+  private readonly _generator: bigint;
+  private _privateKey: bigint | null = null;
+  private _publicKey: bigint | null = null;
+  readonly verifyError = 0;
+
+  constructor(
+    primeOrLength: number | string | Uint8Array | ArrayBuffer,
+    primeEncodingOrGenerator?: TextEnc | number | Uint8Array | ArrayBuffer,
+    generator?: number | string | Uint8Array | ArrayBuffer,
+    generatorEncoding?: TextEnc,
+  ) {
+    if (typeof primeOrLength === "number") {
+      this._prime = randomPrimeBigInt(primeOrLength, false);
+      this._primeBytes = Math.ceil(primeOrLength / 8);
+      if (typeof primeEncodingOrGenerator === "number") {
+        this._generator = BigInt(primeEncodingOrGenerator);
+      } else {
+        this._generator = 2n;
+      }
+    } else {
+      const pEnc: TextEnc = typeof primeEncodingOrGenerator === "string" ? primeEncodingOrGenerator : "utf8";
+      const pBuf = asBuf(primeOrLength, pEnc);
+      this._prime = bufToBigInt(pBuf);
+      this._primeBytes = pBuf.length;
+      if (generator === undefined) {
+        this._generator = typeof primeEncodingOrGenerator === "number" ? BigInt(primeEncodingOrGenerator) : 2n;
+      } else if (typeof generator === "number") {
+        this._generator = BigInt(generator);
+      } else {
+        this._generator = bufToBigInt(asBuf(generator, generatorEncoding ?? "utf8"));
+      }
+    }
+  }
+
+  generateKeys(): Buffer;
+  generateKeys(encoding: TextEnc): string;
+  generateKeys(encoding?: TextEnc): Buffer | string {
+    const rnd = internal.randomBytes(this._primeBytes);
+    let priv = bufToBigInt(rnd) % (this._prime - 2n);
+    if (priv < 2n) priv = 2n;
+    this._privateKey = priv;
+    this._publicKey = modPow(this._generator, priv, this._prime);
+    return encodeBuf(bigIntToBuf(this._publicKey, this._primeBytes), encoding);
+  }
+
+  computeSecret(otherPublicKey: string | Uint8Array | ArrayBuffer, inputEncoding?: TextEnc): Buffer;
+  computeSecret(otherPublicKey: string | Uint8Array | ArrayBuffer, inputEncoding: TextEnc | null | undefined, outputEncoding: TextEnc): string;
+  computeSecret(
+    otherPublicKey: string | Uint8Array | ArrayBuffer,
+    inputEncoding?: TextEnc | null,
+    outputEncoding?: TextEnc,
+  ): Buffer | string {
+    if (this._privateKey === null) throw new Error("No private key set");
+    const other = bufToBigInt(asBuf(otherPublicKey, inputEncoding ?? "utf8"));
+    const secret = modPow(other, this._privateKey, this._prime);
+    return encodeBuf(bigIntToBuf(secret, this._primeBytes), outputEncoding);
+  }
+
+  getPrime(): Buffer;
+  getPrime(encoding: TextEnc): string;
+  getPrime(encoding?: TextEnc): Buffer | string {
+    return encodeBuf(bigIntToBuf(this._prime, this._primeBytes), encoding);
+  }
+
+  getGenerator(): Buffer;
+  getGenerator(encoding: TextEnc): string;
+  getGenerator(encoding?: TextEnc): Buffer | string {
+    return encodeBuf(bigIntToBuf(this._generator, 1), encoding);
+  }
+
+  getPublicKey(): Buffer;
+  getPublicKey(encoding: TextEnc): string;
+  getPublicKey(encoding?: TextEnc): Buffer | string {
+    if (this._publicKey === null) throw new Error("No public key set");
+    return encodeBuf(bigIntToBuf(this._publicKey, this._primeBytes), encoding);
+  }
+
+  getPrivateKey(): Buffer;
+  getPrivateKey(encoding: TextEnc): string;
+  getPrivateKey(encoding?: TextEnc): Buffer | string {
+    if (this._privateKey === null) throw new Error("No private key set");
+    return encodeBuf(bigIntToBuf(this._privateKey, this._primeBytes), encoding);
+  }
+
+  setPublicKey(publicKey: string | Uint8Array | ArrayBuffer, encoding?: TextEnc): void {
+    this._publicKey = bufToBigInt(asBuf(publicKey, encoding ?? "utf8"));
+  }
+
+  setPrivateKey(privateKey: string | Uint8Array | ArrayBuffer, encoding?: TextEnc): void {
+    this._privateKey = bufToBigInt(asBuf(privateKey, encoding ?? "utf8"));
+    this._publicKey = modPow(this._generator, this._privateKey, this._prime);
+  }
+}
+
+export function createDiffieHellman(
+  primeOrLength: number | string | Uint8Array | ArrayBuffer,
+  primeEncodingOrGenerator?: TextEnc | number | Uint8Array | ArrayBuffer,
+  generator?: number | string | Uint8Array | ArrayBuffer,
+  generatorEncoding?: TextEnc,
+): DiffieHellman {
+  return new DiffieHellman(primeOrLength, primeEncodingOrGenerator, generator, generatorEncoding);
+}
+
+export class DiffieHellmanGroup extends DiffieHellman {
+  constructor(name: string) {
+    const grp = MODP_GROUPS[name];
+    if (!grp) throw new Error(`Unknown Diffie-Hellman group: ${name}`);
+    super(Buffer.from(grp.prime, "hex"), undefined, grp.generator);
+  }
+}
+
+export function createDiffieHellmanGroup(name: string): DiffieHellmanGroup {
+  return new DiffieHellmanGroup(name);
+}
+
+export function getDiffieHellman(name: string): DiffieHellmanGroup {
+  return new DiffieHellmanGroup(name);
+}
+
+// --------------------------------------------------------------------- ECDH
+
+function ecFormCode(format?: "compressed" | "uncompressed" | "hybrid"): number {
+  if (format === "compressed") return 1;
+  if (format === "hybrid") return 2;
+  return 0;
+}
+
+export class ECDH {
+  private readonly _curve: string;
+  private _priv: Buffer | null = null;
+  private _pub: Buffer | null = null;
+
+  constructor(curveName: string) {
+    this._curve = curveName;
+  }
+
+  static convertKey(
+    key: string | Uint8Array | ArrayBuffer,
+    curve: string,
+    inputEncoding?: TextEnc,
+    outputEncoding?: TextEnc,
+    format?: "compressed" | "uncompressed" | "hybrid",
+  ): Buffer | string {
+    const out = internal._ecdhConvert(asBuf(key, inputEncoding ?? "utf8"), curve, ecFormCode(format));
+    return encodeBuf(out, outputEncoding);
+  }
+
+  generateKeys(): Buffer;
+  generateKeys(encoding: TextEnc, format?: "compressed" | "uncompressed" | "hybrid"): string;
+  generateKeys(encoding?: TextEnc, format?: "compressed" | "uncompressed" | "hybrid"): Buffer | string {
+    const priv = internal._ecdhGenPriv(this._curve);
+    const pub = internal._ecdhPubFromPriv(this._curve, priv, ecFormCode(format));
+    this._priv = priv;
+    this._pub = pub;
+    return encodeBuf(pub, encoding);
+  }
+
+  computeSecret(otherPublicKey: string | Uint8Array | ArrayBuffer, inputEncoding?: TextEnc): Buffer;
+  computeSecret(otherPublicKey: string | Uint8Array | ArrayBuffer, inputEncoding: TextEnc | null | undefined, outputEncoding: TextEnc): string;
+  computeSecret(
+    otherPublicKey: string | Uint8Array | ArrayBuffer,
+    inputEncoding?: TextEnc | null,
+    outputEncoding?: TextEnc,
+  ): Buffer | string {
+    if (!this._priv) throw new Error("ECDH private key is not set");
+    const secret = internal._ecdhCompute(this._curve, this._priv, asBuf(otherPublicKey, inputEncoding ?? "utf8"));
+    return encodeBuf(secret, outputEncoding);
+  }
+
+  getPrivateKey(): Buffer;
+  getPrivateKey(encoding: TextEnc): string;
+  getPrivateKey(encoding?: TextEnc): Buffer | string {
+    if (!this._priv) throw new Error("ECDH private key is not set");
+    return encodeBuf(Buffer.from(this._priv), encoding);
+  }
+
+  getPublicKey(): Buffer;
+  getPublicKey(encoding: TextEnc, format?: "compressed" | "uncompressed" | "hybrid"): string;
+  getPublicKey(encoding?: TextEnc, format?: "compressed" | "uncompressed" | "hybrid"): Buffer | string {
+    if (!this._priv && !this._pub) throw new Error("ECDH public key is not set");
+    const out = this._priv
+      ? internal._ecdhPubFromPriv(this._curve, this._priv, ecFormCode(format))
+      : Buffer.from(this._pub!);
+    return encodeBuf(out, encoding);
+  }
+
+  setPrivateKey(privateKey: string | Uint8Array | ArrayBuffer, encoding?: TextEnc): void {
+    const priv = asBuf(privateKey, encoding ?? "utf8");
+    this._priv = priv;
+    this._pub = internal._ecdhPubFromPriv(this._curve, priv, 0);
+  }
+
+  setPublicKey(publicKey: string | Uint8Array | ArrayBuffer, encoding?: TextEnc): void {
+    this._pub = asBuf(publicKey, encoding ?? "utf8");
+  }
+}
+
+export function createECDH(curveName: string): ECDH {
+  return new ECDH(curveName);
+}
+
+// --------------------------------------------------------- X509Certificate
+
+interface X509InfoJson {
+  subject: string;
+  issuer: string;
+  validFrom: string;
+  validTo: string;
+  fingerprint: string;
+  fingerprint256: string;
+  fingerprint512: string;
+  serialNumber: string;
+  ca: boolean;
+  signatureAlgorithmOid: string;
+  signatureAlgorithm: string | null;
+  subjectAltName: string | null;
+  rawB64: string;
+  publicKeyPem: string;
+  pem: string;
+}
+
+export class X509Certificate {
+  private readonly _bytes: Buffer;
+  private readonly _info: X509InfoJson;
+  readonly subject: string;
+  readonly issuer: string;
+  readonly subjectAltName: string | undefined;
+  readonly infoAccess: string | undefined = undefined;
+  readonly validFrom: string;
+  readonly validTo: string;
+  readonly validFromDate: Date;
+  readonly validToDate: Date;
+  readonly fingerprint: string;
+  readonly fingerprint256: string;
+  readonly fingerprint512: string;
+  readonly serialNumber: string;
+  readonly raw: Buffer;
+  readonly ca: boolean;
+  readonly keyUsage: string[] | undefined = undefined;
+  readonly signatureAlgorithm: string | undefined;
+  readonly signatureAlgorithmOid: string;
+  readonly issuerCertificate: X509Certificate | undefined = undefined;
+  readonly publicKey: KeyObj;
+
+  constructor(buffer: string | Uint8Array | ArrayBuffer) {
+    this._bytes = toBytes(buffer);
+    const parsed = JSON.parse(internal._x509Info(this._bytes)) as X509InfoJson;
+    this._info = parsed;
+    this.subject = parsed.subject;
+    this.issuer = parsed.issuer;
+    this.subjectAltName = parsed.subjectAltName ?? undefined;
+    this.validFrom = parsed.validFrom;
+    this.validTo = parsed.validTo;
+    this.validFromDate = new Date(parsed.validFrom);
+    this.validToDate = new Date(parsed.validTo);
+    this.fingerprint = parsed.fingerprint;
+    this.fingerprint256 = parsed.fingerprint256;
+    this.fingerprint512 = parsed.fingerprint512;
+    this.serialNumber = parsed.serialNumber.toUpperCase();
+    this.raw = Buffer.from(parsed.rawB64, "base64");
+    this.ca = parsed.ca;
+    this.signatureAlgorithm = parsed.signatureAlgorithm ?? undefined;
+    this.signatureAlgorithmOid = parsed.signatureAlgorithmOid;
+    this.publicKey = internal.createPublicKey(parsed.publicKeyPem);
+  }
+
+  checkEmail(email: string): string | undefined {
+    const san = this.subjectAltName;
+    if (!san) return undefined;
+    const parts = san.split(", ");
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i]!;
+      if (p.startsWith("email:") && p.slice(6).toLowerCase() === email.toLowerCase()) {
+        return p.slice(6);
+      }
+    }
+    return undefined;
+  }
+
+  checkHost(name: string): string | undefined {
+    const target = name.toLowerCase();
+    const san = this.subjectAltName;
+    if (san) {
+      const parts = san.split(", ");
+      for (let i = 0; i < parts.length; i++) {
+        const p = parts[i]!;
+        if (!p.startsWith("DNS:")) continue;
+        const host = p.slice(4).toLowerCase();
+        if (host === target) return p.slice(4);
+        if (host.startsWith("*.")) {
+          const suffix = host.slice(1);
+          if (target.endsWith(suffix) && target.indexOf(".") === target.length - suffix.length) {
+            return p.slice(4);
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  checkIP(ip: string): string | undefined {
+    const san = this.subjectAltName;
+    if (!san) return undefined;
+    const parts = san.split(", ");
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i]!;
+      if (p.startsWith("IP Address:") && p.slice(11) === ip) {
+        return ip;
+      }
+    }
+    return undefined;
+  }
+
+  checkIssued(otherCert: X509Certificate): boolean {
+    if (this.issuer !== otherCert.subject) return false;
+    return this.verify(otherCert.publicKey);
+  }
+
+  checkPrivateKey(privateKey: KeyObj): boolean {
+    return internal._x509CheckPrivateKey(this._bytes, privateKey);
+  }
+
+  verify(publicKey: KeyObj): boolean {
+    return internal._x509Verify(this._bytes, publicKey);
+  }
+
+  toJSON(): string {
+    return this._info.pem;
+  }
+
+  toString(): string {
+    return this._info.pem;
+  }
+
+  toLegacyObject(): {
+    subject: string;
+    issuer: string;
+    valid_from: string;
+    valid_to: string;
+    fingerprint: string;
+    fingerprint256: string;
+    fingerprint512: string;
+    serialNumber: string;
+    raw: Buffer;
+  } {
+    return {
+      subject: this.subject,
+      issuer: this.issuer,
+      valid_from: this.validFrom,
+      valid_to: this.validTo,
+      fingerprint: this.fingerprint,
+      fingerprint256: this.fingerprint256,
+      fingerprint512: this.fingerprint512,
+      serialNumber: this.serialNumber,
+      raw: this.raw,
+    };
+  }
+}
+

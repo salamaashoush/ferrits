@@ -1275,6 +1275,21 @@ void *ts_async_resource_enter(void *ctx) { return tsi_als_install(ctx); }
 
 void ts_async_resource_leave(void *was) { tsi_als_restore(was); }
 
+double ts_async_resource_id(void *p) {
+  return p ? (double)((((uintptr_t)p >> 4) & 0x7fffffff) + 2) : 1.0;
+}
+
+double ts_async_resource_trigger_id(void *p) {
+  TsAlsFrame *f = (TsAlsFrame *)p;
+  if (!f || !f->prev) return 1.0;
+  return (double)((((uintptr_t)f->prev >> 4) & 0x7fffffff) + 2);
+}
+
+void *ts_async_resource_emit_destroy(void *p) {
+  ts_async_resource_dup(p);
+  return p;
+}
+
 static void agen_after_step(TsAsyncGen *g);
 
 // Enter a body, at its start or at whichever `await` parked it. The body

@@ -27,7 +27,10 @@
 #include <pthread.h>
 #include <time.h>
 
+#include "async.h"
+#include "collections.h"
 #include "except.h"
+#include "pool.h"
 #include "rt.h"
 #include "text.h"
 
@@ -383,4 +386,68 @@ double ts_atomics_notify(TsArray *a, double index, double count, int32_t given) 
   if (!(want == want) || want < 0) want = 0;
   int64_t n = want >= 9.2e18 ? INT64_MAX : (int64_t)want;
   return (double)tsi_atomic_notify_at(p, n);
+}
+
+typedef struct {
+  TsWork work;
+  TsArray *arr;
+  int32_t *addr;
+  int32_t expected;
+  int64_t timeout_ns;
+  int outcome;
+  TsPromise *promise;
+} TsWaitAsyncWork;
+
+static void wait_async_run(TsWork *w) {
+  TsWaitAsyncWork *aw = tsi_work_record(TsWaitAsyncWork, w);
+  aw->outcome = tsi_atomic_wait_at(aw->addr, aw->expected, 32, aw->timeout_ns);
+}
+
+static void wait_async_done(TsWork *w) {
+  TsWaitAsyncWork *aw = tsi_work_record(TsWaitAsyncWork, w);
+  const char *label = aw->outcome == 1 ? "not-equal" : (aw->outcome == 2 ? "timed-out" : "ok");
+  tsi_promise_settle_ptr(aw->promise, ts_str_new_lit(label));
+  ts_promise_drop(aw->promise);
+  ts_array_drop(aw->arr);
+  free(aw);
+}
+
+TsString *ts_atomics_wait_async_try(TsArray *a, double index, double value, double timeout,
+                                    int32_t given) {
+  int32_t *p = at_addr(a, index);
+  int32_t expected = (int32_t)at_narrow(value, TS_AT_I32);
+  int32_t cur = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+  if (cur != expected) return ts_str_new_lit("not-equal");
+  double ms = given ? timeout : HUGE_VAL;
+  if (!(ms == ms)) ms = HUGE_VAL;
+  if (ms <= 0.0) return ts_str_new_lit("timed-out");
+  return NULL;
+}
+
+TsPromise *ts_atomics_wait_async_pool(TsArray *a, double index, double value, double timeout,
+                                      int32_t given) {
+  int32_t *p = at_addr(a, index);
+  double ms = given ? timeout : HUGE_VAL;
+  if (!(ms == ms)) ms = HUGE_VAL;
+  if (ms < 0) ms = 0;
+  int64_t ns = isfinite(ms) ? (int64_t)(ms * 1e6) : -1;
+  TsPromise *prom = ts_promise_new_of(&ts_elem_str);
+  TsWaitAsyncWork *aw = calloc(1, sizeof *aw);
+  if (!aw) trap("out of memory in Atomics.waitAsync");
+  aw->work.run = wait_async_run;
+  aw->work.done = wait_async_done;
+  aw->arr = a;
+  ts_array_dup(a);
+  aw->addr = p;
+  aw->expected = (int32_t)at_narrow(value, TS_AT_I32);
+  aw->timeout_ns = ns;
+  aw->promise = prom;
+  ts_promise_dup(prom);
+  if (!tsi_loop_submit(&aw->work)) {
+    tsi_promise_settle_ptr(prom, ts_str_new_lit("timed-out"));
+    ts_promise_drop(prom);
+    ts_array_drop(a);
+    free(aw);
+  }
+  return prom;
 }

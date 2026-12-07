@@ -13730,8 +13730,12 @@ fn record_key_order(sh: &mut crate::infer::Shape, keys: Vec<String>, written: bo
     }
     let first = orders.first().cloned().or_else(|| settle_key_order(&sh.declared_keys, &[]));
     sh.keys = first.unwrap_or_default();
-    sh.key_conflict = orders.len() > 1;
-    sh.key_orders = if orders.len() > 1 { orders } else { Vec::new() };
+    // Runtime C records (`@rec ...`) are allocated with fixed C `sizeof(TsRec...)`
+    // and never carry a trailing order-tag word; adding `key_orders` would grow
+    // their emitted layout past what C allocated and mismatch `ts_free`.
+    let is_runtime_rec = sh.name.as_deref().is_some_and(|n| n.starts_with("@rec "));
+    sh.key_conflict = !is_runtime_rec && orders.len() > 1;
+    sh.key_orders = if !is_runtime_rec && orders.len() > 1 { orders } else { Vec::new() };
     sh.written_order = which;
 }
 

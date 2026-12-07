@@ -159,8 +159,8 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:diagnostics_channel.BoundedChannel.prototype", "diagnostics_channel.boundedChannel(\"x\")");
     m.insert("node:assert.Assert.prototype", "new assert.Assert()");
     m.insert("node:assert.AssertionError.prototype", "new assert.AssertionError({ message: \"e\" })");
-    m.insert("node:tty.ReadStream.prototype", "new tty.ReadStream(0)");
-    m.insert("node:tty.WriteStream.prototype", "new tty.WriteStream(1)");
+    m.insert("node:tty.ReadStream.prototype", "(process.stdin)");
+    m.insert("node:tty.WriteStream.prototype", "(process.stdout)");
     m.insert("node:console.Console.prototype", "new console_.Console(process.stdout)");
     m.insert("node:module.SourceMap.prototype", "new module_.SourceMap({ file: \"a.js\", version: 3, sources: [], names: [], mappings: \"\" })");
     m.insert("node:dns.Resolver.prototype", "new dns.Resolver()");
@@ -190,7 +190,12 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:crypto.Sign.prototype", "crypto_.createSign(\"SHA256\")");
     m.insert("node:crypto.Verify.prototype", "crypto_.createVerify(\"SHA256\")");
     m.insert("node:crypto.ECDH.prototype", "crypto_.createECDH(\"prime256v1\")");
-    m.insert("node:crypto.DiffieHellman.prototype", "crypto_.createDiffieHellman(512)");
+    m.insert("node:crypto.DiffieHellman.prototype", "crypto_.createDiffieHellman(64)");
+    m.insert("node:crypto.DiffieHellmanGroup.prototype", "crypto_.createDiffieHellmanGroup(\"modp1\")");
+    m.insert(
+        "node:crypto.X509Certificate.prototype",
+        "new crypto_.X509Certificate(\"-----BEGIN CERTIFICATE-----\\nMIIBgzCCATWgAwIBAgIUAOKTRr548eWJ5YGJ79j4wicco0QwBQYDK2VwMCgxFDAS\\nBgNVBAMMC2V4YW1wbGUuY29tMRAwDgYDVQQKDAdUZXN0T3JnMB4XDTI2MTIwNzE5\\nNTE0NloXDTM2MTIwNDE5NTE0NlowKDEUMBIGA1UEAwwLZXhhbXBsZS5jb20xEDAO\\nBgNVBAoMB1Rlc3RPcmcwKjAFBgMrZXADIQA8ZlO8JA8M2VaoB0HdR4Wr0FFZ7itU\\n3uBevpFC5shK8KNxMG8wHQYDVR0OBBYEFLqTt/5VZBU8nYtJDWzSkmvsHgUzMA8G\\nA1UdEwEB/wQFMAMBAf8wPQYDVR0RBDYwNIILZXhhbXBsZS5jb22CDCoudGVzdC5s\\nb2NhbIERYWRtaW5AZXhhbXBsZS5jb22HBH8AAAEwBQYDK2VwA0EAUTAhiMAwH+Ez\\n9g90KEGIcKZ/CSEtMXSixWtcjlqHiqFv+IJ6Avl58l3wOdTncl+9zXQgWtAtWmT4\\nUp4VRQ0yBQ==\\n-----END CERTIFICATE-----\")",
+    );
     for (c, f) in [
         ("Gzip", "createGzip"),
         ("Gunzip", "createGunzip"),
@@ -207,7 +212,8 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
         m.insert(leak(format!("node:zlib.{c}.prototype")), leak(format!("zlib.{f}()")));
     }
     m.insert("node:readline.Interface.prototype", "readline.createInterface({ input: process.stdin })");
-    m.insert("node:readline.promises.Readline.prototype", "new readline.promises.Readline(process.stdout)");
+    m.insert("node:readline.promises.Interface.prototype", "readline_promises.createInterface({ input: process.stdin })");
+    m.insert("node:readline.promises.Readline.prototype", "new readline_promises.Readline(process.stdout)");
     m.insert("node:readline/promises.Interface.prototype", "readline_promises.createInterface({ input: process.stdin })");
     m.insert("node:readline/promises.Readline.prototype", "new readline_promises.Readline(process.stdout)");
     m.insert("node:worker_threads.Worker.prototype", "new Worker(\"./w.ts\")");
@@ -225,7 +231,7 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     // The memory a `.wasm` import exports, `files` putting the module beside
     // the probe and `imports_for` naming it.
     m.insert("WebAssembly.Memory.prototype", "(m.memory)");
-    m.insert("node:ffi.DynamicLibrary.prototype", "dlopen(null, {})");
+    m.insert("node:ffi.DynamicLibrary.prototype", "ffi.dlopen(\"libc.so.6\", {})");
     m
 }
 
@@ -491,7 +497,76 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         | ("node:crypto.Decipheriv.prototype", "update") | ("node:crypto.Decipheriv.prototype", "setAAD")
         | ("node:crypto.Decipheriv.prototype", "setAuthTag") => return Some(vec!["new Uint8Array(16)"]),
         ("node:crypto.Cipheriv.prototype", "setAutoPadding") | ("node:crypto.Decipheriv.prototype", "setAutoPadding") => return Some(vec!["false"]),
+        ("Atomics", "waitAsync") => return Some(vec!["new Int32Array(new SharedArrayBuffer(4))", "0", "0", "0"]),
+        ("node:crypto", "scryptSync") => return Some(vec!["\"pw\"", "\"salt\"", "16"]),
+        ("node:crypto", "scrypt") => return Some(vec!["\"pw\"", "\"salt\"", "16", "() => {}"]),
+        ("node:crypto", "sign") => return Some(vec!["\"sha256\"", "\"hi\"", "crypto_.generateKeyPairSync(\"ed25519\").privateKey"]),
+        ("node:crypto", "verify") => return Some(vec!["\"sha256\"", "\"hi\"", "crypto_.generateKeyPairSync(\"ed25519\").publicKey", "new Uint8Array(64)"]),
+        ("node:crypto", "diffieHellman") => return Some(vec!["({ privateKey: crypto_.generateKeyPairSync(\"x25519\").privateKey, publicKey: crypto_.generateKeyPairSync(\"x25519\").publicKey })"]),
+        ("node:crypto", "checkPrimeSync") => return Some(vec!["17n"]),
+        ("node:crypto", "checkPrime") => return Some(vec!["17n", "() => {}"]),
+        ("node:crypto", "generatePrimeSync") => return Some(vec!["16"]),
+        ("node:crypto", "generatePrime") => return Some(vec!["16", "() => {}"]),
+        ("node:crypto", "createSign") | ("node:crypto", "createVerify") => return Some(vec!["\"sha256\""]),
+        ("node:crypto", "createDiffieHellman") => return Some(vec!["64"]),
+        ("node:crypto", "createDiffieHellmanGroup") | ("node:crypto", "getDiffieHellman") => return Some(vec!["\"modp1\""]),
+        ("node:crypto", "createECDH") => return Some(vec!["\"prime256v1\""]),
+        ("node:crypto.ECDH", "convertKey") => return Some(vec!["new Uint8Array(65)", "\"prime256v1\""]),
+        ("node:crypto.ECDH.prototype", "computeSecret") | ("node:crypto.ECDH.prototype", "setPrivateKey") | ("node:crypto.ECDH.prototype", "setPublicKey") => return Some(vec!["new Uint8Array(32)"]),
+        ("node:crypto.DiffieHellman.prototype", "computeSecret") | ("node:crypto.DiffieHellman.prototype", "setPrivateKey") | ("node:crypto.DiffieHellman.prototype", "setPublicKey")
+        | ("node:crypto.DiffieHellmanGroup.prototype", "computeSecret") => return Some(vec!["new Uint8Array(8)"]),
+        ("node:crypto.Sign.prototype", "update") | ("node:crypto.Verify.prototype", "update") => return Some(vec!["\"hi\""]),
+        ("node:crypto.Sign.prototype", "sign") => return Some(vec!["crypto_.generateKeyPairSync(\"ed25519\").privateKey"]),
+        ("node:crypto.Verify.prototype", "verify") => return Some(vec!["crypto_.generateKeyPairSync(\"ed25519\").publicKey", "new Uint8Array(64)"]),
+        ("node:crypto.KeyObject", "from") => return Some(vec!["crypto_.createSecretKey(new Uint8Array(16)).toCryptoKey()"]),
         ("node:crypto.KeyObject.prototype", "equals") => return Some(vec!["crypto_.createSecretKey(new Uint8Array(16))"]),
+        ("node:crypto.X509Certificate.prototype", "checkEmail") | ("node:crypto.X509Certificate.prototype", "checkHost") | ("node:crypto.X509Certificate.prototype", "checkIP") => return Some(vec!["\"example.com\""]),
+        ("node:crypto.X509Certificate.prototype", "checkPrivateKey") => return Some(vec!["crypto_.generateKeyPairSync(\"ed25519\").privateKey"]),
+        ("node:crypto.X509Certificate.prototype", "verify") => return Some(vec!["crypto_.generateKeyPairSync(\"ed25519\").publicKey"]),
+        ("node:crypto.X509Certificate.prototype", "checkIssued") => return Some(vec!["new crypto_.X509Certificate(\"-----BEGIN CERTIFICATE-----\\nMIIBgzCCATWgAwIBAgIUAOKTRr548eWJ5YGJ79j4wicco0QwBQYDK2VwMCgxFDAS\\nBgNVBAMMC2V4YW1wbGUuY29tMRAwDgYDVQQKDAdUZXN0T3JnMB4XDTI2MTIwNzE5\\nNTE0NloXDTM2MTIwNDE5NTE0NlowKDEUMBIGA1UEAwwLZXhhbXBsZS5jb20xEDAO\\nBgNVBAoMB1Rlc3RPcmcwKjAFBgMrZXADIQA8ZlO8JA8M2VaoB0HdR4Wr0FFZ7itU\\n3uBevpFC5shK8KNxMG8wHQYDVR0OBBYEFLqTt/5VZBU8nYtJDWzSkmvsHgUzMA8G\\nA1UdEwEB/wQFMAMBAf8wPQYDVR0RBDYwNIILZXhhbXBsZS5jb22CDCoudGVzdC5s\\nb2NhbIERYWRtaW5AZXhhbXBsZS5jb22HBH8AAAEwBQYDK2VwA0EAUTAhiMAwH+Ez\\n9g90KEGIcKZ/CSEtMXSixWtcjlqHiqFv+IJ6Avl58l3wOdTncl+9zXQgWtAtWmT4\\nUp4VRQ0yBQ==\\n-----END CERTIFICATE-----\")"]),
+        ("node:ffi", "dlopen") => return Some(vec!["\"libc.so.6\"", "({})"]),
+        ("node:ffi", "dlclose") => return Some(vec!["ffi.dlopen(\"libc.so.6\", {})"]),
+        ("node:ffi", "dlsym") => return Some(vec!["ffi.dlopen(\"libc.so.6\", {})", "\"strlen\""]),
+        ("node:ffi", "getInt8") | ("node:ffi", "getUint8") | ("node:ffi", "getInt16") | ("node:ffi", "getUint16")
+        | ("node:ffi", "getInt32") | ("node:ffi", "getUint32") | ("node:ffi", "getInt64") | ("node:ffi", "getUint64")
+        | ("node:ffi", "getFloat32") | ("node:ffi", "getFloat64") | ("node:ffi", "toArrayBuffer") | ("node:ffi", "toBuffer") => return Some(vec!["0n", "0"]),
+        ("node:ffi", "toString") => return Some(vec!["0n"]),
+        ("node:ffi", "setInt8") | ("node:ffi", "setUint8") | ("node:ffi", "setInt16") | ("node:ffi", "setUint16")
+        | ("node:ffi", "setInt32") | ("node:ffi", "setUint32") | ("node:ffi", "setFloat32") | ("node:ffi", "setFloat64") => return Some(vec!["0n", "0", "1"]),
+        ("node:ffi", "setInt64") | ("node:ffi", "setUint64") => return Some(vec!["0n", "0", "1n"]),
+        ("node:ffi", "exportArrayBuffer") => return Some(vec!["new ArrayBuffer(4)", "0n", "4"]),
+        ("node:ffi", "exportArrayBufferView") => return Some(vec!["new Uint8Array(4)", "0n", "4"]),
+        ("node:ffi", "exportBuffer") => return Some(vec!["Buffer.alloc(4)", "0n", "4"]),
+        ("node:ffi", "exportString") => return Some(vec!["\"a\"", "0n", "4"]),
+        ("node:ffi.DynamicLibrary.prototype", "getFunctions") => return Some(vec!["({})"]),
+        ("node:ffi.DynamicLibrary.prototype", "getFunction") => return Some(vec!["\"strlen\"", "({ parameters: [\"string\"], result: \"int32\" })"]),
+        ("node:ffi.DynamicLibrary.prototype", "getSymbol") => return Some(vec!["\"strlen\""]),
+        ("node:process", "setUncaughtExceptionCaptureCallback") => return Some(vec!["() => {}"]),
+        ("node:dns", "lookup") => return Some(vec!["\"localhost\"", "() => {}"]),
+        ("node:dns", "lookupService") => return Some(vec!["\"127.0.0.1\"", "80", "() => {}"]),
+        ("node:dns/promises", "lookupService") => return Some(vec!["\"127.0.0.1\"", "80"]),
+        ("node:sqlite", "backup") => return Some(vec!["new sqlite.DatabaseSync(\":memory:\")", "\":memory:\""]),
+        ("node:sqlite.StatementSync.prototype", "stat") => return Some(vec!["\"run\""]),
+        ("node:worker_threads", "isMarkedAsUntransferable") | ("node:worker_threads", "markAsUntransferable") | ("node:worker_threads", "markAsUncloneable") => return Some(vec!["({})"]),
+        ("node:http.Agent.prototype", "createConnection") | ("node:https.Agent.prototype", "createConnection") => return Some(vec!["({ host: \"127.0.0.1\", port: 80 })"]),
+        ("node:http.Agent.prototype", "keepSocketAlive") | ("node:https.Agent.prototype", "keepSocketAlive")
+        | ("node:http.Agent.prototype", "reuseSocket") | ("node:http.Agent.prototype", "removeSocket") => return Some(vec!["new net.Socket()", "({ host: \"127.0.0.1\", port: 80 })"]),
+        ("node:http.OutgoingMessage.prototype", "addTrailers") => return Some(vec!["({ \"x-a\": \"1\" })"]),
+        ("node:http.OutgoingMessage.prototype", "setHeaders") => return Some(vec!["new Headers()"]),
+        ("node:http.OutgoingMessage.prototype", "pipe") => return Some(vec!["new stream.Writable()"]),
+        ("node:http.ServerResponse.prototype", "assignSocket") | ("node:http.ServerResponse.prototype", "detachSocket")
+        | ("node:http.ClientRequest.prototype", "onSocket") => return Some(vec!["new net.Socket()"]),
+        ("node:http2.Http2ServerResponse.prototype", "setTrailer") => return Some(vec!["\"x-a\"", "\"1\""]),
+        ("node:http2.Http2ServerResponse.prototype", "writeInformation") => return Some(vec!["102"]),
+        ("node:http2.Http2ServerResponse.prototype", "createPushResponse") => return Some(vec!["({ \":path\": \"/a\" })", "() => {}"]),
+        ("node:tls", "convertALPNProtocols") => return Some(vec!["[\"h2\"]", "({ ALPNProtocols: Buffer.alloc(0) })"]),
+        ("node:tls", "connect") => return Some(vec!["({ host: \"127.0.0.1\", port: 443 })"]),
+        ("node:tls.Server.prototype", "addContext") => return Some(vec!["\"example.com\"", "({})"]),
+        ("node:tls.Server.prototype", "setSecureContext") => return Some(vec!["({})"]),
+        ("node:tls.Server.prototype", "setTicketKeys") => return Some(vec!["Buffer.alloc(48)"]),
+        ("node:tls.TLSSocket.prototype", "renegotiate") => return Some(vec!["({})", "() => {}"]),
+        ("node:tls.TLSSocket.prototype", "setKeyCert") => return Some(vec!["({})"]),
+        ("node:readline", "createInterface") | ("node:readline/promises", "createInterface") => return Some(vec!["({ input: process.stdin })"]),
         ("node:fs", "exists") => return Some(vec!["\"a.txt\"", "() => {}"]),
         ("node:fs", "chmod") | ("node:fs", "lchmod") => return Some(vec!["\"a.txt\"", "0o644", "() => {}"]),
         ("node:fs", "chown") | ("node:fs", "lchown") => return Some(vec!["\"a.txt\"", "0", "0", "() => {}"]),
@@ -701,13 +776,26 @@ pub fn imports_for(surface: &str) -> Vec<String> {
     if let Some(module) = module_of(surface) {
         lines.push(format!("import * as {} from \"{module}\";", binding_of(module)));
         if let Some(class) = class_of(surface)
-            && !matches!(class, "Cipheriv" | "Decipheriv" | "KeyObject" | "Hash" | "Hmac")
+            && !matches!(
+                class,
+                "Cipheriv" | "Decipheriv" | "Hash" | "Hmac" | "ReadStream" | "WriteStream" | "DynamicLibrary"
+            )
         {
             lines.push(format!("import {{ {class} }} from \"{module}\";"));
         }
     }
-    if surface == "node:stream/promises" {
+    if surface == "node:stream/promises" || surface == "node:http.OutgoingMessage.prototype" {
         lines.push("import * as stream from \"node:stream\";".to_string());
+    }
+    if surface == "node:http.Agent.prototype"
+        || surface == "node:https.Agent.prototype"
+        || surface == "node:http.ServerResponse.prototype"
+        || surface == "node:http.ClientRequest.prototype"
+    {
+        lines.push("import * as net from \"node:net\";".to_string());
+    }
+    if surface.starts_with("node:readline.promises") {
+        lines.push("import * as readline_promises from \"node:readline/promises\";".to_string());
     }
     // The two surfaces whose receiver or argument is a `.wasm` module, which
     // `files` writes beside the probe.

@@ -10,3 +10,7 @@ export function transcode(
   const text = buf.toString(fromEnc);
   return Buffer.from(text, toEnc);
 }
+
+export function resolveObjectURL(_id: string): Blob | undefined {
+  return undefined;
+}

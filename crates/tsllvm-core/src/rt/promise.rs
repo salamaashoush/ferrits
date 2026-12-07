@@ -182,4 +182,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_async_resource_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_async_resource_enter", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_async_resource_leave", "void", &["ptr"], Flag::NOUNWIND),
+    rt("ts_async_resource_id", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_async_resource_trigger_id", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_async_resource_emit_destroy", "ptr", &["ptr"], Flag::NOUNWIND),
 ];

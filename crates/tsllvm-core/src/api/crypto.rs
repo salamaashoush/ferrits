@@ -78,6 +78,30 @@ members! {
             Lower::Custom(crate::build::lower::crypto::create_private_key);
         fn createPublicKey(_) -> _ from pem_key_ty =
             Lower::Custom(crate::build::lower::crypto::create_public_key);
+
+        // Internal thin BoringSSL primitives consumed by `lib/node/crypto.ts`.
+        fn _scrypt(Bytes, Bytes, Num, Num, Num, Num, Num) -> Buffer =
+            Lower::Rt("ts_crypto_scrypt", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+        fn _signKey(Str, Bytes, KeyObject) -> Buffer =
+            Lower::Rt("ts_crypto_sign_key", &[At(0), At(1), At(2)]);
+        fn _verifyKey(Str, Bytes, KeyObject, Bytes) -> Bool =
+            Lower::Rt("ts_crypto_verify_key", &[At(0), At(1), At(2), At(3)]);
+        fn _diffieHellman(KeyObject, KeyObject) -> Buffer =
+            Lower::Rt("ts_crypto_diffie_hellman", &[At(0), At(1)]);
+        fn _ecdhGenPriv(Str) -> Buffer =
+            Lower::Rt("ts_ecdh_gen_priv", &[At(0)]);
+        fn _ecdhPubFromPriv(Str, Bytes, Num) -> Buffer =
+            Lower::Rt("ts_ecdh_pub_from_priv", &[At(0), At(1), At(2)]);
+        fn _ecdhCompute(Str, Bytes, Bytes) -> Buffer =
+            Lower::Rt("ts_ecdh_compute", &[At(0), At(1), At(2)]);
+        fn _ecdhConvert(Bytes, Str, Num) -> Buffer =
+            Lower::Rt("ts_ecdh_convert", &[At(0), At(1), At(2)]);
+        fn _x509Info(Bytes) -> Str =
+            Lower::Rt("ts_x509_info", &[At(0)]);
+        fn _x509Verify(Bytes, KeyObject) -> Bool =
+            Lower::Rt("ts_x509_verify", &[At(0), At(1)]);
+        fn _x509CheckPrivateKey(Bytes, KeyObject) -> Bool =
+            Lower::Rt("ts_x509_check_private_key", &[At(0), At(1)]);
     }
 
     // The cipher's two halves. They share every helper, being one object;
@@ -223,6 +247,11 @@ members! {
     // node's key, which `crypto` hands out where `crypto.subtle` hands out a
     // `CryptoKey`. The same object underneath; what differs is the surface and
     // the names the two APIs give an algorithm.
+    "KeyObject" {
+        fn from(CryptoKey) -> KeyObject =
+            Lower::Rt("ts_keyobject_from_cryptokey", &[At(0)]);
+    }
+
     "KeyObject.prototype" {
         // Shared with `CryptoKey`, the question and the answer being the same
         // one: which of the three kinds of key this is.
@@ -234,6 +263,8 @@ members! {
         // The bytes a secret key holds, and zero for a key that has none.
         prop symmetricKeySize() -> Num = Lower::Rt("ts_keyobject_size", &[Recv]);
         fn equals(KeyObject) -> Bool = Lower::Rt("ts_keyobject_equals", &[Recv, At(0)]);
+        opt0 toCryptoKey(_, Bool, [Str]) -> CryptoKey =
+            Lower::Rt("ts_keyobject_from_cryptokey", &[Recv]);
         // `format: "pem"` answers a string and `format: "der"` a `Buffer`, so
         // what this answers is a question about what the call wrote rather
         // than about a type. `written_opt` is what reads it, and a format that

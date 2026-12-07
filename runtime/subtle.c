@@ -34,6 +34,7 @@
 
 #include <openssl/aead.h>
 #include <openssl/aes.h>
+#include <openssl/bio.h>
 #include <openssl/bn.h>
 #include <openssl/bytestring.h>
 #include <openssl/cipher.h>
@@ -49,9 +50,11 @@
 #include <openssl/hmac.h>
 #include <openssl/mem.h>
 #include <openssl/nid.h>
+#include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 // ---------------------------------------------------------------- the names
 
@@ -2176,4 +2179,487 @@ TsCryptoKey *ts_keyobject_public(TsArray *pem) {
 
 TsCryptoKey *ts_keyobject_public_str(TsString *pem) {
   return key_from_pem(ts_str_flatten(pem), (size_t)pem->len, KEY_PUBLIC);
+}
+
+TsCryptoKey *ts_keyobject_from_cryptokey(TsCryptoKey *k) {
+  if (!k) tsi_throw_named("TypeError", "Expected a CryptoKey or KeyObject");
+  ts_cryptokey_dup(k);
+  return k;
+}
+
+static const EVP_MD *node_md_of(TsString *s) {
+  if (!s || s->len == 0) return NULL;
+  const char *n = ts_str_flatten(s);
+  int64_t len = s->len;
+#define NM(lit, md) \
+  if (len == (int64_t)(sizeof(lit) - 1) && ascii_same(n, lit, len)) return md
+  NM("sha256", EVP_sha256());
+  NM("sha-256", EVP_sha256());
+  NM("rsa-sha256", EVP_sha256());
+  NM("sha384", EVP_sha384());
+  NM("sha-384", EVP_sha384());
+  NM("rsa-sha384", EVP_sha384());
+  NM("sha512", EVP_sha512());
+  NM("sha-512", EVP_sha512());
+  NM("rsa-sha512", EVP_sha512());
+  NM("sha1", EVP_sha1());
+  NM("sha-1", EVP_sha1());
+  NM("rsa-sha1", EVP_sha1());
+  NM("sha224", EVP_sha224());
+  NM("sha-224", EVP_sha224());
+  NM("rsa-sha224", EVP_sha224());
+  NM("md5", EVP_md5());
+  NM("rsa-md5", EVP_md5());
+#undef NM
+  tsi_throw_named("Error", "Unknown message digest");
+}
+
+TsArray *ts_crypto_sign_key(TsString *alg, TsArray *data, TsCryptoKey *key) {
+  if (!key || !key->pkey) tsi_throw_named("TypeError", "Invalid private key");
+  const EVP_MD *md = (alg && alg->len > 0) ? node_md_of(alg) : NULL;
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx) trap("out of memory in crypto.sign");
+  const uint8_t *buf = (data && data->data) ? (const uint8_t *)data->data : (const uint8_t *)"";
+  size_t len = data ? (size_t)data->len : 0;
+  size_t sig_len = 0;
+  int is_ed = (EVP_PKEY_id(key->pkey) == EVP_PKEY_ED25519);
+  int ok;
+  if (is_ed) {
+    ok = EVP_DigestSignInit(ctx, NULL, NULL, NULL, key->pkey)
+         && EVP_DigestSign(ctx, NULL, &sig_len, buf, len);
+  } else {
+    ok = EVP_DigestSignInit(ctx, NULL, md ? md : EVP_sha256(), NULL, key->pkey)
+         && EVP_DigestSignUpdate(ctx, buf, len)
+         && EVP_DigestSignFinal(ctx, NULL, &sig_len);
+  }
+  if (!ok) {
+    EVP_MD_CTX_free(ctx);
+    ERR_clear_error();
+    tsi_throw_named("Error", "Signing failed");
+  }
+  TsArray *out = ts_array_new(1, (int64_t)sig_len, NULL);
+  if (is_ed) {
+    ok = EVP_DigestSign(ctx, (uint8_t *)out->data, &sig_len, buf, len);
+  } else {
+    ok = EVP_DigestSignFinal(ctx, (uint8_t *)out->data, &sig_len);
+  }
+  EVP_MD_CTX_free(ctx);
+  if (!ok) {
+    ts_array_drop(out);
+    ERR_clear_error();
+    tsi_throw_named("Error", "Signing failed");
+  }
+  out->len = (int64_t)sig_len;
+  return out;
+}
+
+int32_t ts_crypto_verify_key(TsString *alg, TsArray *data, TsCryptoKey *key, TsArray *sig) {
+  if (!key || !key->pkey) tsi_throw_named("TypeError", "Invalid public key");
+  const EVP_MD *md = (alg && alg->len > 0) ? node_md_of(alg) : NULL;
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx) trap("out of memory in crypto.verify");
+  const uint8_t *buf = (data && data->data) ? (const uint8_t *)data->data : (const uint8_t *)"";
+  size_t len = data ? (size_t)data->len : 0;
+  const uint8_t *sbuf = (sig && sig->data) ? (const uint8_t *)sig->data : (const uint8_t *)"";
+  size_t slen = sig ? (size_t)sig->len : 0;
+  int is_ed = (EVP_PKEY_id(key->pkey) == EVP_PKEY_ED25519);
+  int ok;
+  if (is_ed) {
+    ok = EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, key->pkey)
+         && EVP_DigestVerify(ctx, sbuf, slen, buf, len) == 1;
+  } else {
+    ok = EVP_DigestVerifyInit(ctx, NULL, md ? md : EVP_sha256(), NULL, key->pkey)
+         && EVP_DigestVerifyUpdate(ctx, buf, len)
+         && EVP_DigestVerifyFinal(ctx, sbuf, slen) == 1;
+  }
+  EVP_MD_CTX_free(ctx);
+  ERR_clear_error();
+  return ok ? 1 : 0;
+}
+
+TsArray *ts_crypto_diffie_hellman(TsCryptoKey *priv, TsCryptoKey *pub) {
+  if (!priv || !priv->pkey || !pub || !pub->pkey) {
+    tsi_throw_named("TypeError", "Invalid key pair for diffieHellman");
+  }
+  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(priv->pkey, NULL);
+  size_t secret_len = 0;
+  int ok = ctx && EVP_PKEY_derive_init(ctx)
+           && EVP_PKEY_derive_set_peer(ctx, pub->pkey)
+           && EVP_PKEY_derive(ctx, NULL, &secret_len);
+  if (!ok) {
+    if (ctx) EVP_PKEY_CTX_free(ctx);
+    ERR_clear_error();
+    tsi_throw_named("Error", "Diffie-Hellman key derivation failed");
+  }
+  TsArray *out = ts_array_new(1, (int64_t)secret_len, NULL);
+  ok = EVP_PKEY_derive(ctx, (uint8_t *)out->data, &secret_len);
+  EVP_PKEY_CTX_free(ctx);
+  if (!ok) {
+    ts_array_drop(out);
+    ERR_clear_error();
+    tsi_throw_named("Error", "Diffie-Hellman key derivation failed");
+  }
+  out->len = (int64_t)secret_len;
+  return out;
+}
+
+static int ecdh_nid_of(TsString *s) {
+  if (!s) return NID_undef;
+  const char *n = ts_str_flatten(s);
+  int64_t len = s->len;
+#define EC(lit, nid) \
+  if (len == (int64_t)(sizeof(lit) - 1) && ascii_same(n, lit, len)) return nid
+  EC("prime256v1", NID_X9_62_prime256v1);
+  EC("secp256r1", NID_X9_62_prime256v1);
+  EC("P-256", NID_X9_62_prime256v1);
+  EC("secp384r1", NID_secp384r1);
+  EC("P-384", NID_secp384r1);
+  EC("secp521r1", NID_secp521r1);
+  EC("P-521", NID_secp521r1);
+#undef EC
+  tsi_throw_named("Error", "Invalid EC curve name");
+}
+
+static point_conversion_form_t ecdh_form_of(int32_t form) {
+  if (form == 1) return POINT_CONVERSION_COMPRESSED;
+  if (form == 2) return POINT_CONVERSION_HYBRID;
+  return POINT_CONVERSION_UNCOMPRESSED;
+}
+
+TsArray *ts_ecdh_gen_priv(TsString *curve) {
+  int nid = ecdh_nid_of(curve);
+  EC_KEY *ek = EC_KEY_new_by_curve_name(nid);
+  if (!ek || !EC_KEY_generate_key(ek)) {
+    if (ek) EC_KEY_free(ek);
+    ERR_clear_error();
+    tsi_throw_named("Error", "ECDH key generation failed");
+  }
+  const BIGNUM *priv = EC_KEY_get0_private_key(ek);
+  size_t n = (size_t)BN_num_bytes(priv);
+  TsArray *out = ts_array_new(1, (int64_t)n, NULL);
+  BN_bn2bin(priv, (uint8_t *)out->data);
+  EC_KEY_free(ek);
+  return out;
+}
+
+TsArray *ts_ecdh_pub_from_priv(TsString *curve, TsArray *priv_arr, int32_t form) {
+  int nid = ecdh_nid_of(curve);
+  EC_GROUP *grp = EC_GROUP_new_by_curve_name(nid);
+  BIGNUM *priv = BN_bin2bn((const uint8_t *)priv_arr->data, (size_t)priv_arr->len, NULL);
+  EC_POINT *pub = grp ? EC_POINT_new(grp) : NULL;
+  if (!grp || !priv || !pub || !EC_POINT_mul(grp, pub, priv, NULL, NULL, NULL)) {
+    if (pub) EC_POINT_free(pub);
+    if (priv) BN_free(priv);
+    if (grp) EC_GROUP_free(grp);
+    ERR_clear_error();
+    tsi_throw_named("Error", "Failed to derive ECDH public key");
+  }
+  point_conversion_form_t pform = ecdh_form_of(form);
+  size_t n = EC_POINT_point2oct(grp, pub, pform, NULL, 0, NULL);
+  TsArray *out = ts_array_new(1, (int64_t)n, NULL);
+  EC_POINT_point2oct(grp, pub, pform, (uint8_t *)out->data, n, NULL);
+  EC_POINT_free(pub);
+  BN_free(priv);
+  EC_GROUP_free(grp);
+  return out;
+}
+
+TsArray *ts_ecdh_compute(TsString *curve, TsArray *priv_arr, TsArray *other_pub) {
+  int nid = ecdh_nid_of(curve);
+  EC_KEY *ek = EC_KEY_new_by_curve_name(nid);
+  const EC_GROUP *grp = ek ? EC_KEY_get0_group(ek) : NULL;
+  BIGNUM *priv = BN_bin2bn((const uint8_t *)priv_arr->data, (size_t)priv_arr->len, NULL);
+  EC_POINT *peer = grp ? EC_POINT_new(grp) : NULL;
+  if (!ek || !grp || !priv || !peer
+      || !EC_KEY_set_private_key(ek, priv)
+      || !EC_POINT_oct2point(grp, peer, (const uint8_t *)other_pub->data, (size_t)other_pub->len, NULL)) {
+    if (peer) EC_POINT_free(peer);
+    if (priv) BN_free(priv);
+    if (ek) EC_KEY_free(ek);
+    ERR_clear_error();
+    tsi_throw_named("Error", "ECDH computeSecret failed");
+  }
+  size_t field_len = (EC_GROUP_get_degree(grp) + 7) / 8;
+  TsArray *out = ts_array_new(1, (int64_t)field_len, NULL);
+  int got = ECDH_compute_key(out->data, field_len, peer, ek, NULL);
+  EC_POINT_free(peer);
+  BN_free(priv);
+  EC_KEY_free(ek);
+  if (got <= 0) {
+    ts_array_drop(out);
+    ERR_clear_error();
+    tsi_throw_named("Error", "ECDH computeSecret failed");
+  }
+  out->len = (int64_t)got;
+  return out;
+}
+
+TsArray *ts_ecdh_convert(TsArray *key_arr, TsString *curve, int32_t form) {
+  int nid = ecdh_nid_of(curve);
+  EC_GROUP *grp = EC_GROUP_new_by_curve_name(nid);
+  EC_POINT *pt = grp ? EC_POINT_new(grp) : NULL;
+  if (!grp || !pt || !EC_POINT_oct2point(grp, pt, (const uint8_t *)key_arr->data, (size_t)key_arr->len, NULL)) {
+    if (pt) EC_POINT_free(pt);
+    if (grp) EC_GROUP_free(grp);
+    ERR_clear_error();
+    tsi_throw_named("Error", "Failed to convert ECDH key");
+  }
+  point_conversion_form_t pform = ecdh_form_of(form);
+  size_t n = EC_POINT_point2oct(grp, pt, pform, NULL, 0, NULL);
+  TsArray *out = ts_array_new(1, (int64_t)n, NULL);
+  EC_POINT_point2oct(grp, pt, pform, (uint8_t *)out->data, n, NULL);
+  EC_POINT_free(pt);
+  EC_GROUP_free(grp);
+  return out;
+}
+
+static X509 *x509_from_bytes(TsArray *arr) {
+  if (!arr || !arr->data || arr->len <= 0) return NULL;
+  BIO *bio = BIO_new_mem_buf(arr->data, (int)arr->len);
+  X509 *x = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+  if (bio) BIO_free(bio);
+  if (!x) {
+    ERR_clear_error();
+    const uint8_t *p = (const uint8_t *)arr->data;
+    x = d2i_X509(NULL, &p, (long)arr->len);
+  }
+  return x;
+}
+
+typedef struct {
+  char *data;
+  size_t len, cap;
+} X509Buf;
+
+static void x509_buf_put(X509Buf *b, const char *s, size_t n) {
+  if (n == 0) return;
+  if (b->len + n + 1 > b->cap) {
+    size_t nc = b->cap ? b->cap * 2 : 256;
+    while (nc < b->len + n + 1) nc *= 2;
+    b->data = realloc(b->data, nc);
+    if (!b->data) trap("out of memory in x509");
+    b->cap = nc;
+  }
+  memcpy(b->data + b->len, s, n);
+  b->len += n;
+  b->data[b->len] = 0;
+}
+
+static void x509_json_escape(X509Buf *b, const char *s, size_t n) {
+  x509_buf_put(b, "\"", 1);
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c == '"' || c == '\\') {
+      x509_buf_put(b, "\\", 1);
+      x509_buf_put(b, (const char *)&c, 1);
+    } else if (c == '\n') {
+      x509_buf_put(b, "\\n", 2);
+    } else if (c == '\r') {
+      x509_buf_put(b, "\\r", 2);
+    } else if (c == '\t') {
+      x509_buf_put(b, "\\t", 2);
+    } else if (c < 0x20) {
+      char u[8];
+      snprintf(u, sizeof u, "\\u%04x", c);
+      x509_buf_put(b, u, 6);
+    } else {
+      x509_buf_put(b, (const char *)&c, 1);
+    }
+  }
+  x509_buf_put(b, "\"", 1);
+}
+
+static void x509_append_fp(X509Buf *b, X509 *x, const EVP_MD *md) {
+  uint8_t dig[64];
+  unsigned int n = 0;
+  X509_digest(x, md, dig, &n);
+  char hex[200];
+  size_t pos = 0;
+  static const char *H = "0123456789ABCDEF";
+  for (unsigned int i = 0; i < n && pos + 3 < sizeof hex; i++) {
+    if (i > 0) hex[pos++] = ':';
+    hex[pos++] = H[(dig[i] >> 4) & 0xf];
+    hex[pos++] = H[dig[i] & 0xf];
+  }
+  x509_json_escape(b, hex, pos);
+}
+
+static void x509_append_name(X509Buf *b, X509_NAME *name) {
+  if (!name) {
+    x509_buf_put(b, "\"\"", 2);
+    return;
+  }
+  BIO *bio = BIO_new(BIO_s_mem());
+  X509_NAME_print_ex(bio, name, 0, XN_FLAG_SEP_MULTILINE);
+  char *ptr = NULL;
+  long len = BIO_get_mem_data(bio, &ptr);
+  x509_json_escape(b, ptr ? ptr : "", len > 0 ? (size_t)len : 0);
+  BIO_free(bio);
+}
+
+static void x509_append_time(X509Buf *b, const ASN1_TIME *t) {
+  if (!t) {
+    x509_buf_put(b, "\"\"", 2);
+    return;
+  }
+  BIO *bio = BIO_new(BIO_s_mem());
+  ASN1_TIME_print(bio, t);
+  char *ptr = NULL;
+  long len = BIO_get_mem_data(bio, &ptr);
+  x509_json_escape(b, ptr ? ptr : "", len > 0 ? (size_t)len : 0);
+  BIO_free(bio);
+}
+
+TsString *ts_x509_info(TsArray *cert_bytes) {
+  X509 *x = x509_from_bytes(cert_bytes);
+  if (!x) {
+    ERR_clear_error();
+    tsi_throw_named("Error", "Invalid X.509 certificate");
+  }
+  X509Buf b = {0};
+  x509_buf_put(&b, "{\"subject\":", 11);
+  x509_append_name(&b, X509_get_subject_name(x));
+  x509_buf_put(&b, ",\"issuer\":", 10);
+  x509_append_name(&b, X509_get_issuer_name(x));
+  x509_buf_put(&b, ",\"validFrom\":", 13);
+  x509_append_time(&b, X509_get0_notBefore(x));
+  x509_buf_put(&b, ",\"validTo\":", 11);
+  x509_append_time(&b, X509_get0_notAfter(x));
+  x509_buf_put(&b, ",\"fingerprint\":", 15);
+  x509_append_fp(&b, x, EVP_sha1());
+  x509_buf_put(&b, ",\"fingerprint256\":", 18);
+  x509_append_fp(&b, x, EVP_sha256());
+  x509_buf_put(&b, ",\"fingerprint512\":", 18);
+  x509_append_fp(&b, x, EVP_sha512());
+
+  x509_buf_put(&b, ",\"serialNumber\":", 16);
+  const ASN1_INTEGER *ser = X509_get0_serialNumber(x);
+  BIGNUM *ser_bn = ser ? ASN1_INTEGER_to_BN(ser, NULL) : NULL;
+  char *ser_hex = ser_bn ? BN_bn2hex(ser_bn) : NULL;
+  if (ser_hex) {
+    x509_json_escape(&b, ser_hex, strlen(ser_hex));
+    OPENSSL_free(ser_hex);
+  } else {
+    x509_buf_put(&b, "\"\"", 2);
+  }
+  if (ser_bn) BN_free(ser_bn);
+
+  x509_buf_put(&b, ",\"ca\":", 6);
+  int is_ca = X509_check_ca(x) > 0;
+  x509_buf_put(&b, is_ca ? "true" : "false", is_ca ? 4 : 5);
+
+  x509_buf_put(&b, ",\"signatureAlgorithmOid\":", 25);
+  const X509_ALGOR *sig_alg = X509_get0_tbs_sigalg(x);
+  char oid_buf[128] = {0};
+  if (sig_alg && sig_alg->algorithm) {
+    OBJ_obj2txt(oid_buf, sizeof oid_buf, sig_alg->algorithm, 1);
+  }
+  x509_json_escape(&b, oid_buf, strlen(oid_buf));
+
+  x509_buf_put(&b, ",\"signatureAlgorithm\":", 22);
+  const char *alg_name = NULL;
+  if (sig_alg && sig_alg->algorithm) {
+    int nid = OBJ_obj2nid(sig_alg->algorithm);
+    if (nid != NID_undef) alg_name = OBJ_nid2ln(nid);
+  }
+  if (alg_name) x509_json_escape(&b, alg_name, strlen(alg_name));
+  else x509_buf_put(&b, "null", 4);
+
+  x509_buf_put(&b, ",\"subjectAltName\":", 18);
+  GENERAL_NAMES *sans = X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL);
+  if (sans && sk_GENERAL_NAME_num(sans) > 0) {
+    X509Buf sb = {0};
+    for (size_t i = 0; i < sk_GENERAL_NAME_num(sans); i++) {
+      GENERAL_NAME *gn = sk_GENERAL_NAME_value(sans, i);
+      if (sb.len > 0) x509_buf_put(&sb, ", ", 2);
+      if (gn->type == GEN_DNS) {
+        x509_buf_put(&sb, "DNS:", 4);
+        x509_buf_put(&sb, (const char *)ASN1_STRING_get0_data(gn->d.dNSName),
+                    (size_t)ASN1_STRING_length(gn->d.dNSName));
+      } else if (gn->type == GEN_EMAIL) {
+        x509_buf_put(&sb, "email:", 6);
+        x509_buf_put(&sb, (const char *)ASN1_STRING_get0_data(gn->d.rfc822Name),
+                    (size_t)ASN1_STRING_length(gn->d.rfc822Name));
+      } else if (gn->type == GEN_URI) {
+        x509_buf_put(&sb, "URI:", 4);
+        x509_buf_put(&sb, (const char *)ASN1_STRING_get0_data(gn->d.uniformResourceIdentifier),
+                    (size_t)ASN1_STRING_length(gn->d.uniformResourceIdentifier));
+      } else if (gn->type == GEN_IPADD) {
+        const uint8_t *ip = ASN1_STRING_get0_data(gn->d.iPAddress);
+        int iplen = ASN1_STRING_length(gn->d.iPAddress);
+        char ipstr[64] = {0};
+        if (iplen == 4) {
+          snprintf(ipstr, sizeof ipstr, "IP Address:%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+          x509_buf_put(&sb, ipstr, strlen(ipstr));
+        }
+      }
+    }
+    x509_json_escape(&b, sb.data ? sb.data : "", sb.len);
+    free(sb.data);
+  } else {
+    x509_buf_put(&b, "null", 4);
+  }
+  if (sans) GENERAL_NAMES_free(sans);
+
+  x509_buf_put(&b, ",\"rawB64\":", 10);
+  uint8_t *der = NULL;
+  int der_len = i2d_X509(x, &der);
+  if (der_len > 0 && der) {
+    size_t b64_cap = (((size_t)der_len + 2) / 3) * 4 + 1;
+    uint8_t *b64 = malloc(b64_cap);
+    size_t b64_len = EVP_EncodeBlock(b64, der, (size_t)der_len);
+    x509_json_escape(&b, (const char *)b64, b64_len);
+    free(b64);
+    OPENSSL_free(der);
+  } else {
+    x509_buf_put(&b, "\"\"", 2);
+  }
+
+  x509_buf_put(&b, ",\"publicKeyPem\":", 16);
+  EVP_PKEY *pk = X509_get_pubkey(x);
+  if (pk) {
+    BIO *pbio = BIO_new(BIO_s_mem());
+    PEM_write_bio_PUBKEY(pbio, pk);
+    char *pptr = NULL;
+    long plen = BIO_get_mem_data(pbio, &pptr);
+    x509_json_escape(&b, pptr ? pptr : "", plen > 0 ? (size_t)plen : 0);
+    BIO_free(pbio);
+    EVP_PKEY_free(pk);
+  } else {
+    x509_buf_put(&b, "\"\"", 2);
+  }
+
+  x509_buf_put(&b, ",\"pem\":", 7);
+  BIO *cbio = BIO_new(BIO_s_mem());
+  PEM_write_bio_X509(cbio, x);
+  char *cptr = NULL;
+  long clen = BIO_get_mem_data(cbio, &cptr);
+  x509_json_escape(&b, cptr ? cptr : "", clen > 0 ? (size_t)clen : 0);
+  BIO_free(cbio);
+
+  x509_buf_put(&b, "}", 1);
+  X509_free(x);
+  TsString *out = ts_str_new_lit(b.data ? b.data : "{}");
+  free(b.data);
+  return out;
+}
+
+int32_t ts_x509_verify(TsArray *cert_bytes, TsCryptoKey *pub_key) {
+  if (!pub_key || !pub_key->pkey) return 0;
+  X509 *x = x509_from_bytes(cert_bytes);
+  if (!x) return 0;
+  int ok = X509_verify(x, pub_key->pkey) == 1;
+  X509_free(x);
+  ERR_clear_error();
+  return ok ? 1 : 0;
+}
+
+int32_t ts_x509_check_private_key(TsArray *cert_bytes, TsCryptoKey *priv_key) {
+  if (!priv_key || !priv_key->pkey) return 0;
+  X509 *x = x509_from_bytes(cert_bytes);
+  if (!x) return 0;
+  int ok = X509_check_private_key(x, priv_key->pkey) == 1;
+  X509_free(x);
+  ERR_clear_error();
+  return ok ? 1 : 0;
 }

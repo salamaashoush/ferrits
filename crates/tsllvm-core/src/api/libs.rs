@@ -99,6 +99,7 @@ pub static NODE_OVERLAYS: &[(&str, &str)] = &[
     ("readline/promises", "lib/node/readline/promises.ts"),
     ("readline", "lib/node/readline.ts"),
     ("console", "lib/node/console.ts"),
+    ("worker_threads", "lib/node/worker_threads.ts"),
 ];
 
 pub fn node_overlay(module: &str) -> Option<&'static str> {
