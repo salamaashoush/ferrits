@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **6345** built
-- **1046** declared and refused by name
-- **776** refused, and not in the API table at all
-- **155** on a type that does not exist here
-- **165** on a module this compiler does not implement
-- **651** known to the checker, no probe could call them
+- **6678** built
+- **1021** declared and refused by name
+- **569** refused, and not in the API table at all
+- **153** on a type that does not exist here
+- **153** on a module this compiler does not implement
+- **564** known to the checker, no probe could call them
 - 9138 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 2409 of 2738 built members compile, 329 refused by name
+### `wasm32-wasip1`: 2742 of 3071 built members compile, 329 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -52,7 +52,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 2695 of 2738 built members compile, 43 refused by name
+### `wasm32-wasip2`: 3028 of 3071 built members compile, 43 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -64,7 +64,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 2695 of 2738 built members compile, 43 refused by name
+### `wasm32-wasip3`: 3028 of 3071 built members compile, 43 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -76,7 +76,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 2431 of 2738 built members compile, 307 refused by name
+### `wasm32-wasip1-threads`: 2764 of 3071 built members compile, 307 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -304,61 +304,40 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WeakMap.prototype.getOrInsertComputed` built
 
 
-### ES2027: 254 of 269 built
+### ES2027: 266 of 269 built
 
 **Atomics.pause**, 1 of 1.
 - `pause` built
 
-**Explicit Resource Management**, 20 of 22.
-1 declared, 1 unclear, 20 built.
+**Explicit Resource Management**, 21 of 22.
+1 declared, 21 built.
 - `await using` declared: `await using` is declared and not built: its disposal is awaited, so a scope holding one suspends where it exits and every path out of it becomes a state the coroutine has to carry. `using` is built; a resource that closes asynchronously wants an explicit `await` for now
-- `AsyncDisposableStack.prototype.defer` unclear: expected `() => Promise<void> | undefined`, found `{ @@asyncDispose: () => Promise<void> }`
 
 **Joint Iteration**, 2 of 2.
 - `zip` built
 - `zipKeyed` built
 
-**Temporal**, 231 of 244.
-231 built, 5 unclear, 8 undeclared.
+**Temporal**, 242 of 244.
+2 unclear, 242 built.
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `Temporal.Duration.prototype.Symbol(Symbol.toStringTag)` undeclared: `Duration` has no property `@@toStringTag`
-- `Temporal.Instant.prototype.Symbol(Symbol.toStringTag)` undeclared: `Instant` has no property `@@toStringTag`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `Temporal.PlainDate.prototype.Symbol(Symbol.toStringTag)` undeclared: `PlainDate` has no property `@@toStringTag`
-- `Temporal.PlainDate.prototype.toZonedDateTime` unclear: `PlainDate.toZonedDateTime` expects 1 argument(s), got 2
-- `Temporal.PlainDateTime.prototype.Symbol(Symbol.toStringTag)` undeclared: `PlainDateTime` has no property `@@toStringTag`
-- `Temporal.PlainMonthDay.prototype.Symbol(Symbol.toStringTag)` undeclared: `PlainMonthDay` has no property `@@toStringTag`
-- `Temporal.PlainTime.prototype.Symbol(Symbol.toStringTag)` undeclared: `PlainTime` has no property `@@toStringTag`
-- `Temporal.PlainYearMonth.prototype.Symbol(Symbol.toStringTag)` undeclared: `PlainYearMonth` has no property `@@toStringTag`
-- `compare` unclear: expected `ZonedDateTime`, found `string`
-- `Temporal.ZonedDateTime.prototype.Symbol(Symbol.toStringTag)` undeclared: `ZonedDateTime` has no property `@@toStringTag`
-- `Temporal.ZonedDateTime.prototype.getTimeZoneTransition` unclear: `ZonedDateTime.getTimeZoneTransition` expects 1 argument(s), got 2
 
 
-### standard library through ES2025: 452 of 608 built
+### standard library through ES2025: 482 of 608 built
 
-****, 452 of 608.
-11 no-type, 17 undeclared, 452 built, 55 declared, 73 unclear.
+****, 482 of 608.
+17 undeclared, 36 declared, 482 built, 66 unclear, 7 no-type.
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
-- `Array.prototype.toLocaleString` declared: `Array.prototype.toLocaleString` is declared and not built: it calls `toLocaleString` on each element, and which surface that is depends on the element type; `join` is the same walk without that claim, and `map(x => x.toLocaleString(l))` is the one with it
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `waitAsync` declared: `Atomics.waitAsync` is declared and not built yet
 - `BigInt.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `BigInt.prototype.toLocaleString` declared: `BigInt.prototype.toLocaleString` is declared and not built: it groups the digits of a value a double cannot hold, and the formatter here takes one; `Number.prototype.toLocaleString` is the built half and is exact below 2^53
-- `BYTES_PER_ELEMENT` no-type: `BigInt64Array` is not defined
-- `BYTES_PER_ELEMENT` no-type: `BigUint64Array` is not defined
-- `Boolean.prototype.toString` no-type: `boolean` has no method `__tsllvm_ledger_probe__`
-- `Boolean.prototype.valueOf` no-type: `boolean` has no method `__tsllvm_ledger_probe__`
 - `BYTES_PER_ELEMENT` no-type: `DataView` is a type here rather than a value: there is no `DataView` to call or read, only values that are one
 - `DataView.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Date.prototype.Symbol(Symbol.toPrimitive)` unclear: array index must be a number, found `symbol`
-- `Date.prototype.getYear` declared: `Date.prototype.getYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
-- `Date.prototype.setYear` declared: `Date.prototype.setYear` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
-- `Date.prototype.toGMTString` declared: `Date.prototype.toGMTString` is declared and not built: it is an Annex B member kept so the web does not break: `getYear` answers the year less 1900, `setYear` is its other half, and `toGMTString` is the name `toUTCString` had before it
 - `appendStackTrace` declared: `Error.appendStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 - `captureStackTrace` declared: `Error.captureStackTrace` is declared and not built yet
 - `prepareStackTrace` declared: `Error.prepareStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
@@ -401,7 +380,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Iterator.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `groupBy` unclear: `Map.groupBy` needs an iterable, got `number`
 - `Map.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `Map.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
@@ -411,7 +389,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `freeze` declared: `Object.freeze` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, and a write is a store the emitter has already chosen rather than a check it could make
 - `getOwnPropertySymbols` declared: `Object.getOwnPropertySymbols` is declared and not built: every property key here is a string and `Symbol` is not a type, so there are no symbol keys for it to answer with
 - `getPrototypeOf` declared: `Object.getPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
-- `groupBy` unclear: `Object.groupBy` needs an iterable, got `{ a: number }`
 - `isExtensible` declared: `Object.isExtensible` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `isFrozen` declared: `Object.isFrozen` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, and a write is a store the emitter has already chosen rather than a check it could make
 - `isSealed` declared: `Object.isSealed` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
@@ -424,17 +401,13 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Object.prototype.__lookupSetter__` declared: `Object.prototype.__lookupSetter__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
 - `Object.prototype.__proto__` declared: `Object.prototype.__proto__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
 - `Object.prototype.isPrototypeOf` declared: `Object.prototype.isPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
-- `Object.prototype.toLocaleString` declared: `Object.prototype.toLocaleString` is declared and not built: on a plain object it is `toString` under another name, which answers `[object Object]` and tells a reader nothing; the members that mean something are `Number.prototype.toLocaleString` and the `Intl` surfaces
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `withResolvers` unclear: `Promise.withResolvers` needs its value type written out, as in `Promise.withResolvers<number>()`: there is no argument to infer it from
 - `Promise.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Promise.prototype.finally` unclear: `finally`'s callback takes no arguments
 - `revocable` declared: `Proxy.revocable` is declared and not built yet
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `apply` unclear: `Reflect.apply` needs a function, got `{ a: number }`
 - `construct` unclear: `Reflect.construct` with a separate `newTarget` prototype is not built
 - `defineProperty` declared: `Object.defineProperty` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
-- `deleteProperty` unclear: `Reflect.deleteProperty` takes 2 argument(s)
 - `getPrototypeOf` declared: `Reflect.getPrototypeOf` is declared and not built: an object here has no prototype to read
 - `isExtensible` declared: `Reflect.isExtensible` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `preventExtensions` declared: `Reflect.preventExtensions` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
@@ -472,22 +445,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Set.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `SharedArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `raw` unclear: `String.raw` expects an object with `raw`, found `string`
 - `String.prototype.Symbol(Symbol.iterator)` unclear: a string index is a number, found `symbol`
-- `String.prototype.anchor` declared: `String.prototype.anchor` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.big` declared: `String.prototype.big` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.blink` declared: `String.prototype.blink` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.bold` declared: `String.prototype.bold` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.fixed` declared: `String.prototype.fixed` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.fontcolor` declared: `String.prototype.fontcolor` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.fontsize` declared: `String.prototype.fontsize` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.italics` declared: `String.prototype.italics` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.link` declared: `String.prototype.link` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.small` declared: `String.prototype.small` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.strike` declared: `String.prototype.strike` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.sub` declared: `String.prototype.sub` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `String.prototype.sup` declared: `String.prototype.sup` is declared and not built: it is an Annex B method that wraps the receiver in an HTML tag, which is in the specification so the web does not break and has nothing to do with strings; write the markup where the markup is
-- `keyFor` unclear: expected `symbol`, found `string`
 - `Symbol.prototype.Symbol(Symbol.toPrimitive)` unclear: array index must be a number, found `symbol`
 - `Symbol.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `WeakMap.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
@@ -771,9 +729,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `createObjectURL` unclear: expected `Blob`, found `string`
 - `URL.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `URLPattern`: 11 of 12 built
+### `URLPattern`: 12 of 12 built
 
-- `URLPattern.prototype.Symbol(Symbol.toStringTag)` undeclared: `URLPattern` has no property `@@toStringTag`
 
 ### `URLSearchParams`: 13 of 15 built
 
@@ -879,193 +836,37 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `clearImmediate` unclear: expected `Immediate`, found `(number) => number`
 
-### `node:assert`: 14 of 41 built
+### `node:assert`: 37 of 41 built
 
 - `(the module itself, called)` unclear: `typeof import("node:assert")` is not callable
-- `Assert` undeclared: `Assert` is not a class
-- `AssertionError` undeclared: `AssertionError` is not a class
-- `doesNotMatch` unclear: `assert.doesNotMatch` takes a regular expression; this is a `string`
 - `doesNotReject` unclear: `assert.doesNotReject` has to be awaited inside an `async` function here
-- `match` unclear: `assert.match` takes a regular expression; this is a `string`
 - `rejects` unclear: `assert.rejects` has to be awaited inside an `async` function here
 - `strict` declared: `assert.strict` is declared and not built: `assert.strict` is a namespace here rather than a value: write `assert.strict.equal(a, b)`, which is the same surface
-- `node:assert.Assert.prototype.deepEqual` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.deepStrictEqual` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.doesNotMatch` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.doesNotReject` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.doesNotThrow` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.equal` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.fail` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.ifError` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.match` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.notDeepEqual` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.notDeepStrictEqual` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.notEqual` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.notStrictEqual` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.ok` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.partialDeepStrictEqual` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.rejects` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.strictEqual` unclear: no receiver could be written for this surface
-- `node:assert.Assert.prototype.throws` unclear: no receiver could be written for this surface
-- `node:assert.AssertionError.prototype.toString` no-type: `AssertionError` is not a class
 
-### `node:assert/strict`: 14 of 22 built
+### `node:assert/strict`: 18 of 22 built
 
 - `(the module itself, called)` unclear: `typeof import("node:assert.strict")` is not callable
-- `Assert` undeclared: `Assert` is not a class
-- `AssertionError` undeclared: `AssertionError` is not a class
-- `doesNotMatch` unclear: `assert.doesNotMatch` takes a regular expression; this is a `string`
 - `doesNotReject` unclear: `assert.doesNotReject` has to be awaited inside an `async` function here
-- `match` unclear: `assert.match` takes a regular expression; this is a `string`
 - `rejects` unclear: `assert.rejects` has to be awaited inside an `async` function here
 - `strict` undeclared: `assert.strict.strict` is not supported
 
-### `node:async_hooks`: 2 of 82 built
+### `node:async_hooks`: 76 of 82 built
 
 - `AsyncLocalStorage` undeclared: `async_hooks.AsyncLocalStorage` is not supported
-- `createHook` declared: `async_hooks.createHook` is declared and not built yet
-- `executionAsyncId` declared: `async_hooks.executionAsyncId` is declared and not built yet
-- `executionAsyncResource` declared: `async_hooks.executionAsyncResource` is declared and not built yet
-- `triggerAsyncId` declared: `async_hooks.triggerAsyncId` is declared and not built yet
 - `node:async_hooks.AsyncResource.bind` undeclared: `AsyncResource.bind` is not supported
 - `node:async_hooks.AsyncResource.prototype.asyncId` declared: `AsyncResource.prototype.asyncId` is declared and not built yet
 - `node:async_hooks.AsyncResource.prototype.bind` declared: `AsyncResource.prototype.bind` is declared and not built yet
 - `node:async_hooks.AsyncResource.prototype.emitDestroy` declared: `AsyncResource.prototype.emitDestroy` is declared and not built yet
 - `node:async_hooks.AsyncResource.prototype.triggerAsyncId` declared: `AsyncResource.prototype.triggerAsyncId` is declared and not built yet
-- `node:async_hooks.asyncWrapProviders.ARGON2REQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.BLOBREADER` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.CHECKPRIMEREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.CIPHERREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.DERIVEBITSREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.DIRHANDLE` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.DNSCHANNEL` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.DTLS_ENDPOINT` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.DTLS_SESSION` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.ELDHISTOGRAM` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.FILEHANDLE` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.FILEHANDLECLOSEREQ` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.FSEVENTWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.FSREQCALLBACK` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.FSREQPROMISE` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.GETADDRINFOREQWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.GETNAMEINFOREQWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.HASHREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.HEAPSNAPSHOT` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.HTTP2PING` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.HTTP2SESSION` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.HTTP2SETTINGS` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.HTTP2STREAM` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.HTTPCLIENTREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.HTTPINCOMINGMESSAGE` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.JSSTREAM` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.JSUDPWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.KEYEXPORTREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.KEYGENREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.KEYPAIRGENREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.LOCKS` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.MESSAGEPORT` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.NONE` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.PBKDF2REQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.PIPECONNECTWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.PIPESERVERWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.PIPEWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.PROCESSWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.PROMISE` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.QUERYWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.QUIC_ENDPOINT` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.QUIC_LOGSTREAM` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.QUIC_SESSION` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.QUIC_STREAM` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.QUIC_UDP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.RANDOMBYTESREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.RANDOMPRIMEREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.SCRYPTREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.SHUTDOWNWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.SIGINTWATCHDOG` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.SIGNALWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.SIGNREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.STATWATCHER` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.STREAMPIPE` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.TCPCONNECTWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.TCPSERVERWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.TCPWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.TLSWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.TTYWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.UDPSENDWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.UDPWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.VERIFYREQUEST` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.WORKER` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.WORKERCPUPROFILE` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.WORKERCPUUSAGE` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.WORKERHEAPPROFILE` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.WORKERHEAPSNAPSHOT` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.WORKERHEAPSTATISTICS` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.WRITEWRAP` undeclared: `async_hooks.asyncWrapProviders` is not supported
-- `node:async_hooks.asyncWrapProviders.ZLIB` undeclared: `async_hooks.asyncWrapProviders` is not supported
 
-### `node:buffer`: 61 of 122 built
+### `node:buffer`: 116 of 122 built
 
 - `Blob` unclear: `new Blob` needs its parts
 - `File` unclear: `new File` needs its parts
-- `INSPECT_MAX_BYTES` undeclared: `buffer.INSPECT_MAX_BYTES` is not supported
-- `atob` undeclared: `buffer.atob` is not supported
-- `btoa` undeclared: `buffer.btoa` is not supported
 - `resolveObjectURL` undeclared: `buffer.resolveObjectURL` is not supported
-- `transcode` undeclared: `buffer.transcode` is not supported
 - `node:buffer.Buffer.Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `node:buffer.Buffer.compare` unclear: `Buffer.compare` takes 2 argument(s)
 - `node:buffer.Buffer.copyBytesFrom` undeclared: `Buffer.copyBytesFrom` is not supported
-- `node:buffer.Buffer.of` undeclared: `Buffer.of` is not supported
-- `node:buffer.Buffer.poolSize` undeclared: `number` has no property `poolSize`
-- `node:buffer.Buffer.prototype.asciiSlice` undeclared: `Buffer` has no method `asciiSlice`
-- `node:buffer.Buffer.prototype.asciiWrite` undeclared: `Buffer` has no method `asciiWrite`
-- `node:buffer.Buffer.prototype.base64Slice` undeclared: `Buffer` has no method `base64Slice`
-- `node:buffer.Buffer.prototype.base64Write` undeclared: `Buffer` has no method `base64Write`
-- `node:buffer.Buffer.prototype.base64urlSlice` undeclared: `Buffer` has no method `base64urlSlice`
-- `node:buffer.Buffer.prototype.base64urlWrite` undeclared: `Buffer` has no method `base64urlWrite`
-- `node:buffer.Buffer.prototype.compare` unclear: `compare` takes 1..1 argument(s), got 2
-- `node:buffer.Buffer.prototype.copy` unclear: `copy` takes 1..4 argument(s), got 5
-- `node:buffer.Buffer.prototype.equals` unclear: `equals` takes 1..1 argument(s), got 2
-- `node:buffer.Buffer.prototype.hexSlice` undeclared: `Buffer` has no method `hexSlice`
-- `node:buffer.Buffer.prototype.hexWrite` undeclared: `Buffer` has no method `hexWrite`
 - `node:buffer.Buffer.prototype.inspect` undeclared: `Buffer` has no method `inspect`
-- `node:buffer.Buffer.prototype.latin1Slice` undeclared: `Buffer` has no method `latin1Slice`
-- `node:buffer.Buffer.prototype.latin1Write` undeclared: `Buffer` has no method `latin1Write`
-- `node:buffer.Buffer.prototype.offset` undeclared: `Buffer` has no property `offset`
-- `node:buffer.Buffer.prototype.parent` undeclared: `Buffer` has no property `parent`
-- `node:buffer.Buffer.prototype.readBigUint64BE` undeclared: `Buffer` has no method `readBigUint64BE`
-- `node:buffer.Buffer.prototype.readBigUint64LE` undeclared: `Buffer` has no method `readBigUint64LE`
-- `node:buffer.Buffer.prototype.readIntBE` undeclared: `Buffer` has no method `readIntBE`
-- `node:buffer.Buffer.prototype.readIntLE` undeclared: `Buffer` has no method `readIntLE`
-- `node:buffer.Buffer.prototype.readUIntBE` undeclared: `Buffer` has no method `readUIntBE`
-- `node:buffer.Buffer.prototype.readUIntLE` undeclared: `Buffer` has no method `readUIntLE`
-- `node:buffer.Buffer.prototype.readUint16BE` undeclared: `Buffer` has no method `readUint16BE`
-- `node:buffer.Buffer.prototype.readUint16LE` undeclared: `Buffer` has no method `readUint16LE`
-- `node:buffer.Buffer.prototype.readUint32BE` undeclared: `Buffer` has no method `readUint32BE`
-- `node:buffer.Buffer.prototype.readUint32LE` undeclared: `Buffer` has no method `readUint32LE`
-- `node:buffer.Buffer.prototype.readUint8` undeclared: `Buffer` has no method `readUint8`
-- `node:buffer.Buffer.prototype.readUintBE` undeclared: `Buffer` has no method `readUintBE`
-- `node:buffer.Buffer.prototype.readUintLE` undeclared: `Buffer` has no method `readUintLE`
-- `node:buffer.Buffer.prototype.toLocaleString` undeclared: `Buffer` has no method `toLocaleString`
-- `node:buffer.Buffer.prototype.ucs2Slice` undeclared: `Buffer` has no method `ucs2Slice`
-- `node:buffer.Buffer.prototype.ucs2Write` undeclared: `Buffer` has no method `ucs2Write`
-- `node:buffer.Buffer.prototype.utf8Slice` undeclared: `Buffer` has no method `utf8Slice`
-- `node:buffer.Buffer.prototype.utf8Write` undeclared: `Buffer` has no method `utf8Write`
-- `node:buffer.Buffer.prototype.writeBigUint64BE` undeclared: `Buffer` has no method `writeBigUint64BE`
-- `node:buffer.Buffer.prototype.writeBigUint64LE` undeclared: `Buffer` has no method `writeBigUint64LE`
-- `node:buffer.Buffer.prototype.writeIntBE` undeclared: `Buffer` has no method `writeIntBE`
-- `node:buffer.Buffer.prototype.writeIntLE` undeclared: `Buffer` has no method `writeIntLE`
-- `node:buffer.Buffer.prototype.writeUIntBE` undeclared: `Buffer` has no method `writeUIntBE`
-- `node:buffer.Buffer.prototype.writeUIntLE` undeclared: `Buffer` has no method `writeUIntLE`
-- `node:buffer.Buffer.prototype.writeUint16BE` undeclared: `Buffer` has no method `writeUint16BE`
-- `node:buffer.Buffer.prototype.writeUint16LE` undeclared: `Buffer` has no method `writeUint16LE`
-- `node:buffer.Buffer.prototype.writeUint32BE` undeclared: `Buffer` has no method `writeUint32BE`
-- `node:buffer.Buffer.prototype.writeUint32LE` undeclared: `Buffer` has no method `writeUint32LE`
-- `node:buffer.Buffer.prototype.writeUint8` undeclared: `Buffer` has no method `writeUint8`
-- `node:buffer.Buffer.prototype.writeUintBE` undeclared: `Buffer` has no method `writeUintBE`
-- `node:buffer.Buffer.prototype.writeUintLE` undeclared: `Buffer` has no method `writeUintLE`
-- `node:buffer.constants.MAX_LENGTH` undeclared: `buffer.constants` is not supported
-- `node:buffer.constants.MAX_STRING_LENGTH` undeclared: `buffer.constants` is not supported
 
 ### `node:child_process`: 10 of 13 built
 
@@ -1077,9 +878,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 19 members, one reason: `node:cluster` is not one of the node modules this compiler implements
 
-### `node:console`: 18 of 46 built
+### `node:console`: 37 of 46 built
 
-- `Console` unclear: `new Console` takes a stream to write to and optionally one for errors
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `context` undeclared: `console.context` is not supported
 - `createTask` undeclared: `console.createTask` is not supported
@@ -1088,25 +888,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `timeStamp` undeclared: `console.timeStamp` is not supported
 - `trace` declared: `console.trace` is declared and not built yet
 - `node:console.Console.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.assert` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.clear` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.count` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.countReset` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.debug` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.dir` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.dirxml` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.error` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.group` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.groupCollapsed` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.groupEnd` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.info` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.log` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.table` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.time` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.timeEnd` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.timeLog` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.trace` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.warn` unclear: no receiver could be written for this surface
+- `node:console.Console.prototype.trace` declared: `Console.prototype.trace` is declared and not built yet
 
 ### `node:crypto`: 23 of 212 built
 
@@ -1304,20 +1086,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `node:dgram.Socket.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 
-### `node:diagnostics_channel`: 10 of 22 built
+### `node:diagnostics_channel`: 21 of 22 built
 
-- `BoundedChannel` undeclared: `BoundedChannel` is not exported by node:diagnostics_channel
-- `boundedChannel` undeclared: `boundedChannel` is not exported by node:diagnostics_channel
-- `node:diagnostics_channel.BoundedChannel.prototype.hasSubscribers` unclear: no receiver could be written for this surface
-- `node:diagnostics_channel.BoundedChannel.prototype.run` unclear: no receiver could be written for this surface
-- `node:diagnostics_channel.BoundedChannel.prototype.subscribe` unclear: no receiver could be written for this surface
-- `node:diagnostics_channel.BoundedChannel.prototype.unsubscribe` unclear: no receiver could be written for this surface
-- `node:diagnostics_channel.BoundedChannel.prototype.withScope` unclear: no receiver could be written for this surface
 - `node:diagnostics_channel.Channel.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
-- `node:diagnostics_channel.Channel.prototype.bindStore` undeclared: `Channel$unknown` has no method `bindStore`
-- `node:diagnostics_channel.Channel.prototype.runStores` undeclared: `Channel$unknown` has no method `runStores`
-- `node:diagnostics_channel.Channel.prototype.unbindStore` undeclared: `Channel$unknown` has no method `unbindStore`
-- `node:diagnostics_channel.Channel.prototype.withStoreScope` undeclared: `Channel$unknown` has no method `withStoreScope`
 
 ### `node:dns`: 63 of 65 built
 
@@ -1332,19 +1103,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 12 members, one reason: `node:domain` is not one of the node modules this compiler implements
 
-### `node:events`: 22 of 33 built
+### `node:events`: 31 of 33 built
 
 - `(the module itself, called)` unclear: a constructor must be invoked with `new`
-- `EventEmitterAsyncResource` undeclared: `EventEmitterAsyncResource` is not exported by node:events
-- `addAbortListener` unclear: expected `AbortSignal`, found `string`
-- `getEventListeners` unclear: expected `EventEmitter$Record_string__any___`, found `string`
-- `getMaxListeners` unclear: expected `EventEmitter$Record_string__any___`, found `(number) => number`
-- `init` undeclared: `init` is not exported by node:events
-- `kMaxEventTargetListeners` undeclared: `kMaxEventTargetListeners` is not exported by node:events
-- `kMaxEventTargetListenersWarned` undeclared: `kMaxEventTargetListenersWarned` is not exported by node:events
-- `listenerCount` unclear: expected `EventEmitter$Record_string__any___`, found `string`
-- `on` unclear: expected `EventEmitter$Record_string__any___`, found `string`
-- `once` unclear: expected `EventEmitter$Record_string__any___`, found `string`
+- `EventEmitterAsyncResource` unclear: `EventEmitterAsyncResource` is not a function
 
 ### `node:ffi`: 3 of 65 built
 
@@ -1613,63 +1375,17 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:os`: 146 of 146 built
 
 
-### `node:path`: 13 of 28 built
+### `node:path`: 28 of 28 built
 
-- `format` unclear: `path.format` takes an object with any of `dir`, `root`, `base`, `name` and `ext`, and this is a `string`
-- `node:path.win32.basename` undeclared: `path.win32` is not supported
-- `node:path.win32.delimiter` undeclared: `path.win32` is not supported
-- `node:path.win32.dirname` undeclared: `path.win32` is not supported
-- `node:path.win32.extname` undeclared: `path.win32` is not supported
-- `node:path.win32.format` undeclared: `path.win32` is not supported
-- `node:path.win32.isAbsolute` undeclared: `path.win32` is not supported
-- `node:path.win32.join` undeclared: `path.win32` is not supported
-- `node:path.win32.matchesGlob` undeclared: `path.win32` is not supported
-- `node:path.win32.normalize` undeclared: `path.win32` is not supported
-- `node:path.win32.parse` undeclared: `path.win32` is not supported
-- `node:path.win32.relative` undeclared: `path.win32` is not supported
-- `node:path.win32.resolve` undeclared: `path.win32` is not supported
-- `node:path.win32.sep` undeclared: `path.win32` is not supported
-- `node:path.win32.toNamespacedPath` undeclared: `path.win32` is not supported
 
-### `node:perf_hooks`: 3 of 40 built
+### `node:perf_hooks`: 34 of 40 built
 
-- `Performance` undeclared: `Performance` is not a class
-- `PerformanceEntry` undeclared: `PerformanceEntry` is not a class
-- `PerformanceMark` undeclared: `PerformanceMark` is not a class
-- `PerformanceMeasure` undeclared: `PerformanceMeasure` is not a class
-- `PerformanceObserver` undeclared: `PerformanceObserver` is not a class
-- `PerformanceObserverEntryList` undeclared: `PerformanceObserverEntryList` is not a class
-- `PerformanceResourceTiming` undeclared: `PerformanceResourceTiming` is not a class
-- `createSlidingWindowHistogram` unclear: expected `SlidingWindowHistogramOptions`, found `string`
-- `eventLoopUtilization` undeclared: `perf_hooks.eventLoopUtilization` is not supported
+- `PerformanceEntry` unclear: `new PerformanceEntry$2` expects 4..5 argument(s), got 0
+- `PerformanceMeasure` unclear: `new PerformanceMeasure` expects 3..4 argument(s), got 0
+- `PerformanceObserver` unclear: `new PerformanceObserver` expects 1..1 argument(s), got 0
+- `PerformanceObserverEntryList` unclear: `new PerformanceObserverEntryList` expects 1..1 argument(s), got 0
+- `createSlidingWindowHistogram` unclear: missing property `chunks`
 - `importHistogram` undeclared: `perf_hooks.importHistogram` is not supported
-- `timerify` undeclared: `perf_hooks.timerify` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_DNS` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_GC` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_HTTP` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_HTTP2` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_NET` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_ENTRY_TYPE_QUIC` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_ALL_AVAILABLE_GARBAGE` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_CONSTRUCT_RETAINED` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_FORCED` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_NO` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_INCREMENTAL` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_MAJOR` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_MINOR` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_GC_WEAKCB` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_ENVIRONMENT` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_LOOP_EXIT` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_LOOP_START` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_NODE_START` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP` undeclared: `perf_hooks.constants` is not supported
-- `node:perf_hooks.constants.NODE_PERFORMANCE_MILESTONE_V8_START` undeclared: `perf_hooks.constants` is not supported
 
 ### `node:process`: 78 of 244 built
 
@@ -1840,9 +1556,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:process.release.headersUrl` undeclared: `string` has no property `headersUrl`
 - `node:process.release.sourceUrl` undeclared: `string` has no property `sourceUrl`
 
-### `node:punycode`: 0 of 7 built
+### `node:punycode`: 7 of 7 built
 
-7 members, one reason: `node:punycode` is not one of the node modules this compiler implements
 
 ### `node:querystring`: 7 of 7 built
 
@@ -2012,27 +1727,19 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WritableStreamDefaultController` declared: `WritableStreamDefaultController` is declared but not implemented yet
 - `WritableStreamDefaultWriter` unclear: `new WritableStreamDefaultWriter` needs a `WritableStream` to lock
 
-### `node:string_decoder`: 3 of 7 built
+### `node:string_decoder`: 7 of 7 built
 
-- `node:string_decoder.StringDecoder.prototype.lastChar` undeclared: `StringDecoder` has no property `lastChar`
-- `node:string_decoder.StringDecoder.prototype.lastNeed` undeclared: `StringDecoder` has no property `lastNeed`
-- `node:string_decoder.StringDecoder.prototype.lastTotal` undeclared: `StringDecoder` has no property `lastTotal`
-- `node:string_decoder.StringDecoder.prototype.text` undeclared: `StringDecoder` has no method `text`
 
 ### `node:test`: 16 of 18 built
 
 - `(the module itself, called)` unclear: `typeof import(File(1))` is not callable
 - `expectFailure` unclear: expected `TestContext`, found `string`
 
-### `node:test/reporters`: 0 of 5 built
+### `node:test/reporters`: 5 of 5 built
 
-5 members, one reason: `node:test/reporters` is not one of the node modules this compiler implements
 
-### `node:timers`: 4 of 7 built
+### `node:timers`: 7 of 7 built
 
-- `clearImmediate` unclear: expected `Immediate`, found `(number) => number`
-- `clearInterval` unclear: expected `Timeout`, found `(number) => number`
-- `clearTimeout` unclear: expected `Timeout`, found `(number) => number`
 
 ### `node:timers/promises`: 4 of 4 built
 
@@ -2052,56 +1759,26 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 2 members, one reason: `node:trace_events` is not one of the node modules this compiler implements
 
-### `node:tty`: 1 of 12 built
+### `node:tty`: 3 of 12 built
 
-- `ReadStream` undeclared: `ReadStream` is not a class
-- `WriteStream` undeclared: `WriteStream` is not a class
-- `node:tty.ReadStream.prototype.setRawMode` unclear: no receiver could be written for this surface
-- `node:tty.WriteStream.prototype.clearLine` unclear: no receiver could be written for this surface
-- `node:tty.WriteStream.prototype.clearScreenDown` unclear: no receiver could be written for this surface
-- `node:tty.WriteStream.prototype.cursorTo` unclear: no receiver could be written for this surface
-- `node:tty.WriteStream.prototype.getColorDepth` unclear: no receiver could be written for this surface
-- `node:tty.WriteStream.prototype.getWindowSize` unclear: no receiver could be written for this surface
-- `node:tty.WriteStream.prototype.hasColors` unclear: no receiver could be written for this surface
-- `node:tty.WriteStream.prototype.isTTY` unclear: no receiver could be written for this surface
-- `node:tty.WriteStream.prototype.moveCursor` unclear: no receiver could be written for this surface
+- `node:tty.ReadStream.prototype.setRawMode` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
+- `node:tty.WriteStream.prototype.clearLine` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
+- `node:tty.WriteStream.prototype.clearScreenDown` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
+- `node:tty.WriteStream.prototype.cursorTo` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
+- `node:tty.WriteStream.prototype.getColorDepth` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
+- `node:tty.WriteStream.prototype.getWindowSize` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
+- `node:tty.WriteStream.prototype.hasColors` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
+- `node:tty.WriteStream.prototype.isTTY` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
+- `node:tty.WriteStream.prototype.moveCursor` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
 
 ### `node:url`: 19 of 19 built
 
 
-### `node:util`: 61 of 93 built
+### `node:util`: 89 of 93 built
 
-- `MIMEParams` undeclared: `MIMEParams` is not a class
-- `MIMEType` undeclared: `MIMEType` is not a class
-- `convertProcessSignalToExitCode` undeclared: `util.convertProcessSignalToExitCode` is not supported
-- `debounce` declared: `util.debounce` is declared and not built yet
-- `debug` undeclared: `util.debug` is not supported
-- `deprecate` unclear: `deprecate` expects 2..3 argument(s), got 4
-- `diff` undeclared: `util.diff` is not supported
-- `formatWithOptions` declared: `util.formatWithOptions` is declared and not built yet
+- `debug` unclear: expected `((((string, any[]) => void) & DebugLogger) => void) | undefined`, found `string`
 - `getCallSites` declared: `util.getCallSites` is declared and not built yet
 - `inherits` declared: `util.inherits` is declared and not built yet
-- `isArray` undeclared: `util.isArray` is not supported
-- `markPromiseAsHandled` unclear: `util.markPromiseAsHandled` expects a `Promise`, found `string`
-- `setTraceSigInt` undeclared: `util.setTraceSigInt` is not supported
-- `throttle` declared: `util.throttle` is declared and not built yet
-- `node:util.MIMEParams.prototype.Symbol(Symbol.iterator)` unclear: no receiver could be written for this surface
-- `node:util.MIMEParams.prototype.delete` unclear: no receiver could be written for this surface
-- `node:util.MIMEParams.prototype.entries` unclear: no receiver could be written for this surface
-- `node:util.MIMEParams.prototype.get` unclear: no receiver could be written for this surface
-- `node:util.MIMEParams.prototype.has` unclear: no receiver could be written for this surface
-- `node:util.MIMEParams.prototype.keys` unclear: no receiver could be written for this surface
-- `node:util.MIMEParams.prototype.set` unclear: no receiver could be written for this surface
-- `node:util.MIMEParams.prototype.toJSON` unclear: no receiver could be written for this surface
-- `node:util.MIMEParams.prototype.toString` unclear: no receiver could be written for this surface
-- `node:util.MIMEParams.prototype.values` unclear: no receiver could be written for this surface
-- `node:util.MIMEType.parse` undeclared: `MIMEType` is not exported by `node:util`
-- `node:util.MIMEType.prototype.essence` no-type: `MIMEType` is not exported by `node:util`
-- `node:util.MIMEType.prototype.params` no-type: `MIMEType` is not exported by `node:util`
-- `node:util.MIMEType.prototype.subtype` no-type: `MIMEType` is not exported by `node:util`
-- `node:util.MIMEType.prototype.toJSON` no-type: `MIMEType` is not exported by `node:util`
-- `node:util.MIMEType.prototype.toString` no-type: `MIMEType` is not exported by `node:util`
-- `node:util.MIMEType.prototype.type` no-type: `MIMEType` is not exported by `node:util`
 - `node:util.types.isBigIntObject` undeclared: `util.types.isBigIntObject` is not supported
 
 ### `node:v8`: 0 of 51 built
