@@ -3,6 +3,27 @@
 // `monitorEventLoopDelay` table.
 
 export * from "tsllvm:internal/perf_hooks";
+import {
+  PerformanceEntry,
+  PerformanceMark,
+  PerformanceMeasure,
+  PerformanceObserver,
+  PerformanceObserverEntryList,
+  PerformanceResourceTiming,
+  _notifyPerformanceObservers as notifyObservers,
+} from "../global/web_parity.ts";
+export {
+  PerformanceEntry,
+  PerformanceMark,
+  PerformanceMeasure,
+  PerformanceObserver,
+  PerformanceObserverEntryList,
+  PerformanceResourceTiming,
+};
+export type {
+  PerformanceObserverCallback,
+  PerformanceObserverInit,
+} from "../global/web_parity.ts";
 
 export interface CreateHistogramOptions {
   lowest?: number | bigint;
@@ -262,169 +283,6 @@ export function createSlidingWindowHistogram(
   options: SlidingWindowHistogramOptions,
 ): SlidingWindowHistogram {
   return new SlidingWindowHistogram(options);
-}
-
-export class PerformanceEntry {
-  readonly name: string;
-  readonly entryType: string;
-  readonly startTime: number;
-  readonly duration: number;
-  readonly detail: unknown;
-
-  constructor(name: string, entryType: string, startTime: number, duration: number, detail?: unknown) {
-    this.name = name;
-    this.entryType = entryType;
-    this.startTime = startTime;
-    this.duration = duration;
-    this.detail = detail;
-  }
-
-  toJSON(): Record<string, unknown> {
-    return {
-      name: this.name,
-      entryType: this.entryType,
-      startTime: this.startTime,
-      duration: this.duration,
-    };
-  }
-}
-
-export class PerformanceMark extends PerformanceEntry {
-  constructor(name: string, options?: { startTime?: number; detail?: unknown }) {
-    super(name, "mark", options?.startTime ?? performance.now(), 0, options?.detail);
-  }
-}
-
-export class PerformanceMeasure extends PerformanceEntry {
-  constructor(name: string, startTime: number, duration: number, detail?: unknown) {
-    super(name, "measure", startTime, duration, detail);
-  }
-}
-
-export class PerformanceResourceTiming extends PerformanceEntry {
-  readonly initiatorType: string = "";
-  readonly nextHopProtocol: string = "";
-  readonly workerStart: number = 0;
-  readonly redirectStart: number = 0;
-  readonly redirectEnd: number = 0;
-  readonly fetchStart: number = 0;
-  readonly domainLookupStart: number = 0;
-  readonly domainLookupEnd: number = 0;
-  readonly connectStart: number = 0;
-  readonly connectEnd: number = 0;
-  readonly secureConnectionStart: number = 0;
-  readonly requestStart: number = 0;
-  readonly responseStart: number = 0;
-  readonly responseEnd: number = 0;
-  readonly transferSize: number = 0;
-  readonly encodedBodySize: number = 0;
-  readonly decodedBodySize: number = 0;
-
-  constructor(name: string, startTime = 0, duration = 0) {
-    super(name, "resource", startTime, duration);
-  }
-}
-
-export class PerformanceObserverEntryList {
-  private readonly _entries: PerformanceEntry[];
-
-  constructor(entries: PerformanceEntry[]) {
-    this._entries = entries;
-  }
-
-  getEntries(): PerformanceEntry[] {
-    return this._entries.slice();
-  }
-
-  getEntriesByName(name: string, type?: string): PerformanceEntry[] {
-    return this._entries.filter((e) => e.name === name && (type === undefined || e.entryType === type));
-  }
-
-  getEntriesByType(type: string): PerformanceEntry[] {
-    return this._entries.filter((e) => e.entryType === type);
-  }
-}
-
-export interface PerformanceObserverInit {
-  entryTypes?: string[];
-  type?: string;
-  buffered?: boolean;
-}
-
-export type PerformanceObserverCallback = (
-  list: PerformanceObserverEntryList,
-  observer: PerformanceObserver,
-) => void;
-
-const activeObservers = new Set<PerformanceObserver>();
-
-function notifyObservers(entry: PerformanceEntry): void {
-  for (const obs of activeObservers) {
-    obs._enqueue(entry);
-  }
-}
-
-export class PerformanceObserver {
-  private readonly _cb: PerformanceObserverCallback;
-  private _types: Set<string> = new Set<string>();
-  private _queue: PerformanceEntry[] = [];
-  private _scheduled = false;
-
-  static readonly supportedEntryTypes: readonly string[] = [
-    "dns",
-    "function",
-    "gc",
-    "http",
-    "http2",
-    "mark",
-    "measure",
-    "net",
-    "node",
-    "resource",
-  ];
-
-  constructor(callback: PerformanceObserverCallback) {
-    this._cb = callback;
-  }
-
-  observe(options: PerformanceObserverInit): void {
-    if (options.entryTypes) {
-      for (let i = 0; i < options.entryTypes.length; i++) {
-        this._types.add(options.entryTypes[i]!);
-      }
-    }
-    if (options.type) {
-      this._types.add(options.type);
-    }
-    activeObservers.add(this);
-  }
-
-  disconnect(): void {
-    activeObservers.delete(this);
-    this._types.clear();
-    this._queue = [];
-  }
-
-  takeRecords(): PerformanceEntry[] {
-    const out = this._queue;
-    this._queue = [];
-    return out;
-  }
-
-  _enqueue(entry: PerformanceEntry): void {
-    if (!this._types.has(entry.entryType)) return;
-    this._queue.push(entry);
-    if (!this._scheduled) {
-      this._scheduled = true;
-      queueMicrotask(() => {
-        this._scheduled = false;
-        if (this._queue.length === 0) return;
-        const batch = this._queue;
-        this._queue = [];
-        this._cb(new PerformanceObserverEntryList(batch), this);
-      });
-    }
-  }
 }
 
 export class Performance {

@@ -12,6 +12,10 @@ use super::*;
 members! {
     "process" {
         opt0 exit(Num) -> Never = Lower::Rt("ts_exit", &[AtOr(0, Lit::F64(0.0)), Have(0)]);
+        opt0 reallyExit(Num) -> Never = Lower::Rt("ts_exit", &[AtOr(0, Lit::F64(0.0)), Have(0)]);
+        fn openStdin() -> Stdio = Lower::Rt("ts_stdio", &[Const(F(0.0))]);
+        prop noProcessWarnings() -> Bool = Lower::Const(B(false));
+        prop sourceMapsEnabled() -> Bool = Lower::Const(B(false));
         fn cwd() -> Str = Lower::Rt("ts_cwd", &[]);
         fn chdir(Str) -> Void = Lower::Rt("ts_chdir", &[At(0)]);
         // `SIGABRT` rather than a non-zero exit, so that what a core dump names
@@ -266,6 +270,23 @@ members! {
         set excludeNetwork(Bool) -> Void = Lower::Rt("ts_report_set_exclude_network", &[At(0)]);
         prop excludeEnv() -> Bool = Lower::Rt("ts_report_exclude_env", &[]);
         set excludeEnv(Bool) -> Void = Lower::Rt("ts_report_set_exclude_env", &[At(0)]);
+    }
+
+    "process.features" {
+        prop inspector() -> Bool = Lower::Const(B(false));
+        prop debug() -> Bool = Lower::Const(B(false));
+        prop uv() -> Bool = Lower::Const(B(false));
+        prop ipv6() -> Bool = Lower::Const(B(true));
+        prop tls_alpn() -> Bool = Lower::Const(B(true));
+        prop tls_sni() -> Bool = Lower::Const(B(true));
+        prop tls_ocsp() -> Bool = Lower::Const(B(false));
+        prop tls() -> Bool = Lower::Const(B(true));
+        prop openssl_is_boringssl() -> Bool = Lower::Const(B(true));
+        prop cached_builtins() -> Bool = Lower::Const(B(false));
+        prop require_module() -> Bool = Lower::Const(B(true));
+        prop dtls() -> Bool = Lower::Const(B(false));
+        prop quic() -> Bool = Lower::Const(B(true));
+        prop typescript() -> Bool = Lower::Const(B(true));
     }
 }
 

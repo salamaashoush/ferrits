@@ -98,6 +98,14 @@ fn containing_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(crate::api::record::ty(r, if word { "WordSegment" } else { "Segment" })?.opt())
 }
 
+fn locale_text_info_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    crate::api::record::ty(r, "LocaleTextInfo")
+}
+
+fn locale_week_info_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    crate::api::record::ty(r, "LocaleWeekInfo")
+}
+
 /// The element a walk over one yields, which is the same record without the
 /// absence: iterating cannot run off the end.
 pub fn segment_record(r: &mut dyn Ret, word: bool) -> Result<Ty, String> {
@@ -281,6 +289,8 @@ members! {
             Lower::Rt("ts_intl_locale_part", &[Recv, Const(Lit::F64(1.0))]);
         prop region() -> (Opt<Str>) =
             Lower::Rt("ts_intl_locale_part", &[Recv, Const(Lit::F64(2.0))]);
+        prop variants() -> (Opt<Str>) =
+            Lower::Rt("ts_intl_locale_part", &[Recv, Const(Lit::F64(3.0))]);
         // The keywords, under BCP-47's name for the value rather than ICU's:
         // `calendar=gregorian` is `gregory` and `collation=phonebook` is
         // `phonebk`.
@@ -304,18 +314,16 @@ members! {
         // Every subtag CLDR can infer filled in, and the reverse.
         fn maximize() -> Locale = Lower::Rt("ts_intl_locale_grow", &[Recv, Const(Lit::F64(0.0))]);
         fn minimize() -> Locale = Lower::Rt("ts_intl_locale_grow", &[Recv, Const(Lit::F64(1.0))]);
-        // The seven that answer about what the locale *has* rather than what
-        // it says. Each is a different enumeration and three of them are not
-        // keyword lists at all: the zones are the region's, the text info is
-        // the script's direction and the week info is three numbers out of the
-        // supplemental data. Declared so the gap is a sentence naming it.
-        fn getCalendars() -> [Str] = Lower::Todo;
-        fn getCollations() -> [Str] = Lower::Todo;
-        fn getHourCycles() -> [Str] = Lower::Todo;
-        fn getNumberingSystems() -> [Str] = Lower::Todo;
-        fn getTimeZones() -> _ = Lower::Todo;
-        fn getTextInfo() -> _ = Lower::Todo;
-        fn getWeekInfo() -> _ = Lower::Todo;
+        // The seven `Intl.Locale` info methods backed by ICU4C / CLDR.
+        fn getCalendars() -> [Str] = Lower::Rt("ts_intl_locale_calendars", &[Recv]);
+        fn getCollations() -> [Str] = Lower::Rt("ts_intl_locale_collations", &[Recv]);
+        fn getHourCycles() -> [Str] = Lower::Rt("ts_intl_locale_hour_cycles", &[Recv]);
+        fn getNumberingSystems() -> [Str] = Lower::Rt("ts_intl_locale_numbering_systems", &[Recv]);
+        fn getTimeZones() -> (Opt<[Str]>) = Lower::Rt("ts_intl_locale_time_zones", &[Recv]);
+        fn getTextInfo() -> _ from locale_text_info_ty =
+            Lower::Rt("ts_intl_locale_text_info", &[Recv, Ops]);
+        fn getWeekInfo() -> _ from locale_week_info_ty =
+            Lower::Rt("ts_intl_locale_week_info", &[Recv, Ops]);
     }
 
     "Intl.RelativeTimeFormat" {

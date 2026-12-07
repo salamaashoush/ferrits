@@ -811,3 +811,21 @@ int64_t ts_buf_write_var(TsArray *a, double value, double offset, double byte_le
   }
   return off + len;
 }
+
+TsArray *ts_buf_copy_bytes_from(TsArray *view, double offset, double length) {
+  int64_t total = view ? view->len : 0;
+  int64_t elem = (view && view->elem_size > 0) ? view->elem_size : 1;
+  int64_t off = (int64_t)offset;
+  if (off < 0) off = 0;
+  if (off >= total) return ts_array_new(1, 0, NULL);
+  int64_t avail = total - off;
+  int64_t count = (length < 0.0) ? avail : (int64_t)length;
+  if (count < 0) count = 0;
+  if (count > avail) count = avail;
+  int64_t nbytes = count * elem;
+  TsArray *out = ts_array_new(1, nbytes, NULL);
+  if (nbytes > 0 && view && view->data) {
+    memcpy(out->data, view->data + off * elem, (size_t)nbytes);
+  }
+  return out;
+}

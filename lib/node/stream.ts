@@ -1078,6 +1078,27 @@ export class Readable<T = any> extends Stream {
     return readableToWeb(streamReadable);
   }
 
+  static fromWeb(readableStream: ReadableStream<Uint8Array>, options?: ReadableOptions<Uint8Array>): Readable<Uint8Array> {
+    const reader = readableStream.getReader();
+    return new Readable<Uint8Array>({
+      ...options,
+      read(): void {
+        reader.read().then(
+          (res) => {
+            if (res.done) this.push(null);
+            else this.push(Buffer.from(res.value));
+          },
+          (err) => {
+            this.destroy(err as Error);
+          },
+        );
+      },
+      destroy(err: Error | null, cb: Callback): void {
+        reader.cancel().then(() => cb(err), () => cb(err));
+      },
+    });
+  }
+
   static _fromList(n: number, state: ReadableState): any {
     return fromList(n, state);
   }
@@ -1409,6 +1430,145 @@ export class Readable<T = any> extends Stream {
       throw invalidArgType("options", "Object", options);
     }
     return new ReadableIterator<T>(this, options);
+  }
+
+  async toArray(): Promise<T[]> {
+    const out: T[] = [];
+    for await (const chunk of this) {
+      out.push(chunk);
+    }
+    return out;
+  }
+
+  async forEach(fn: (chunk: T) => void | Promise<void>): Promise<void> {
+    if (typeof fn !== "function") throw invalidArgType("fn", "Function", fn);
+    for await (const chunk of this) {
+      await fn(chunk);
+    }
+  }
+
+  async some(fn: (chunk: T) => boolean | Promise<boolean>): Promise<boolean> {
+    if (typeof fn !== "function") throw invalidArgType("fn", "Function", fn);
+    for await (const chunk of this) {
+      if (await fn(chunk)) return true;
+    }
+    return false;
+  }
+
+  async every(fn: (chunk: T) => boolean | Promise<boolean>): Promise<boolean> {
+    if (typeof fn !== "function") throw invalidArgType("fn", "Function", fn);
+    for await (const chunk of this) {
+      if (!(await fn(chunk))) return false;
+    }
+    return true;
+  }
+
+  async find(fn: (chunk: T) => boolean | Promise<boolean>): Promise<T | undefined> {
+    if (typeof fn !== "function") throw invalidArgType("fn", "Function", fn);
+    for await (const chunk of this) {
+      if (await fn(chunk)) return chunk;
+    }
+    return undefined;
+  }
+
+  async reduce<U>(fn: (acc: U, chunk: T) => U | Promise<U>, initial?: U): Promise<U> {
+    if (typeof fn !== "function") throw invalidArgType("fn", "Function", fn);
+    let hasAcc = arguments.length >= 2;
+    let acc = initial as U;
+    for await (const chunk of this) {
+      if (!hasAcc) {
+        acc = chunk as unknown as U;
+        hasAcc = true;
+      } else {
+        acc = await fn(acc, chunk);
+      }
+    }
+    if (!hasAcc) {
+      throw new TypeError("Reduce of empty stream with no initial value");
+    }
+    return acc;
+  }
+
+  map<U>(fn: (chunk: T) => U | Promise<U>): Readable<U> {
+    if (typeof fn !== "function") throw invalidArgType("fn", "Function", fn);
+    const self = this;
+    async function* gen(): AsyncGenerator<U> {
+      for await (const chunk of self) {
+        yield await fn(chunk);
+      }
+    }
+    return Readable.from(gen(), { objectMode: true });
+  }
+
+  filter(fn: (chunk: T) => boolean | Promise<boolean>): Readable<T> {
+    if (typeof fn !== "function") throw invalidArgType("fn", "Function", fn);
+    const self = this;
+    async function* gen(): AsyncGenerator<T> {
+      for await (const chunk of self) {
+        if (await fn(chunk)) yield chunk;
+      }
+    }
+    return Readable.from(gen(), { objectMode: true });
+  }
+
+  flatMap<U>(fn: (chunk: T) => U[] | Iterable<U> | AsyncIterable<U> | Promise<U[] | Iterable<U> | AsyncIterable<U>>): Readable<U> {
+    if (typeof fn !== "function") throw invalidArgType("fn", "Function", fn);
+    const self = this;
+    async function* gen(): AsyncGenerator<U> {
+      for await (const chunk of self) {
+        const raw = fn(chunk);
+        const mapped = raw instanceof Promise ? await raw : raw;
+        if (Array.isArray(mapped)) {
+          for (let i = 0; i < mapped.length; i++) {
+            yield mapped[i]!;
+          }
+        } else if (mapped !== null && typeof mapped === "object") {
+          for await (const item of mapped as AsyncIterable<U>) {
+            yield item;
+          }
+        }
+      }
+    }
+    return Readable.from(gen(), { objectMode: true });
+  }
+
+  take(limit: number): Readable<T> {
+    if (typeof limit !== "number" || Number.isNaN(limit) || limit < 0) {
+      throw outOfRange("limit", ">= 0", limit);
+    }
+    const self = this;
+    async function* gen(): AsyncGenerator<T> {
+      let remaining = limit;
+      if (remaining <= 0) return;
+      for await (const chunk of self) {
+        yield chunk;
+        remaining--;
+        if (remaining <= 0) break;
+      }
+    }
+    return Readable.from(gen(), { objectMode: true });
+  }
+
+  drop(limit: number): Readable<T> {
+    if (typeof limit !== "number" || Number.isNaN(limit) || limit < 0) {
+      throw outOfRange("limit", ">= 0", limit);
+    }
+    const self = this;
+    async function* gen(): AsyncGenerator<T> {
+      let skip = limit;
+      for await (const chunk of self) {
+        if (skip > 0) {
+          skip--;
+          continue;
+        }
+        yield chunk;
+      }
+    }
+    return Readable.from(gen(), { objectMode: true });
+  }
+
+  compose(stream: any): Duplex {
+    return compose(this, stream);
   }
 
   override get readable(): boolean {
@@ -2691,6 +2851,26 @@ export class Writable<T = any> extends Stream {
     return writableToWeb(streamWritable);
   }
 
+  static fromWeb(writableStream: WritableStream<Uint8Array>, options?: WritableOptions<Uint8Array>): Writable<Uint8Array> {
+    const writer = writableStream.getWriter();
+    return new Writable<Uint8Array>({
+      ...options,
+      write(chunk: any, _encoding: BufferEncoding, cb: Callback): void {
+        const bytes: Uint8Array = chunk instanceof Uint8Array
+          ? new Uint8Array(chunk.buffer as ArrayBuffer, chunk.byteOffset, chunk.byteLength)
+          : new TextEncoder().encode(String(chunk));
+        writer.write(bytes).then(() => cb(null), (err) => cb(err as Error));
+      },
+      final(cb: Callback): void {
+        writer.close().then(() => cb(null), (err) => cb(err as Error));
+      },
+      destroy(err: Error | null, cb: Callback): void {
+        if (err) writer.abort().then(() => cb(err), () => cb(err));
+        else cb(null);
+      },
+    });
+  }
+
   constructor(options?: WritableOptions<T>) {
     super(options);
     this._writableState = new WritableState<T>(options, this, this, false);
@@ -3308,6 +3488,35 @@ export class Duplex<R = any, W = any> extends Readable<R> {
 
   static from(body: any): Duplex {
     return duplexify(body);
+  }
+
+  static fromWeb(pair: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> }, options?: DuplexOptions): Duplex {
+    const r = Readable.fromWeb(pair.readable);
+    const w = Writable.fromWeb(pair.writable);
+    const d = new Duplex({
+      ...options,
+      read(): void {
+        r.resume();
+      },
+      write(chunk: any, enc: BufferEncoding, cb: Callback): void {
+        w.write(chunk, enc, cb);
+      },
+      final(cb: Callback): void {
+        w.end(() => cb(null));
+      },
+      destroy(err: Error | null, cb: Callback): void {
+        r.destroy(err);
+        w.destroy(err);
+        cb(err);
+      },
+    });
+    r.on("data", (chunk: any) => {
+      if (!d.push(chunk)) r.pause();
+    });
+    r.on("end", () => d.push(null));
+    r.on("error", (err: Error) => d.destroy(err));
+    w.on("error", (err: Error) => d.destroy(err));
+    return d;
   }
 
   override get allowHalfOpen(): boolean {
@@ -4039,6 +4248,51 @@ export const promises = {
   pipeline: pipelinePromise,
   finished: finishedPromise,
 };
+
+export function destroy(stream: Stream, err?: Error | null): void {
+  destroyer(stream, err);
+}
+
+export function compose(...streams: any[]): Duplex {
+  if (streams.length === 0) {
+    throw new NodeError("ERR_MISSING_ARGS", "The \"streams\" argument must be specified");
+  }
+  if (streams.length === 1) {
+    return duplexify(streams[0]);
+  }
+  const head = streams[0] as Stream;
+  const tail = streams[streams.length - 1] as Stream;
+  for (let i = 0; i < streams.length - 1; i++) {
+    (streams[i] as Stream).pipe(streams[i + 1] as Stream);
+  }
+  const out = new Duplex({
+    objectMode: true,
+    read(): void {
+      if (tail instanceof Readable) tail.resume();
+    },
+    write(chunk: any, enc: BufferEncoding, cb: Callback): void {
+      if (head instanceof Writable || head instanceof Duplex) {
+        head.write(chunk, enc, cb);
+      } else {
+        cb(null);
+      }
+    },
+    final(cb: Callback): void {
+      if (head instanceof Writable || head instanceof Duplex) {
+        head.end(() => cb(null));
+      } else {
+        cb(null);
+      }
+    },
+  });
+  tail.on("data", (chunk: any) => {
+    if (!out.push(chunk) && tail instanceof Readable) tail.pause();
+  });
+  tail.on("end", () => out.push(null));
+  tail.on("error", (err: Error) => out.destroy(err));
+  head.on("error", (err: Error) => out.destroy(err));
+  return out;
+}
 
 export function _isUint8Array(value: unknown): value is Uint8Array {
   return value instanceof Uint8Array;

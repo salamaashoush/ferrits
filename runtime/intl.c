@@ -115,6 +115,15 @@ typedef struct {
   int32_t present;
 } TsRecIntlRelativePart;
 
+typedef struct {
+  TsString *direction;
+} TsRecLocaleTextInfo;
+
+typedef struct {
+  double firstDay;
+  TsArray *weekend;
+} TsRecLocaleWeekInfo;
+
 // Which bits of that word are which, in layout order.
 #define TSI_REL_HAS_TYPE 1
 #define TSI_REL_HAS_UNIT 2
@@ -5145,7 +5154,16 @@ TsString *ts_intl_locale_part(TsLocale *l, double which) {
   switch ((int)which) {
     case 0: n = uloc_getLanguage(l->id, out, sizeof out, &err); break;
     case 1: n = uloc_getScript(l->id, out, sizeof out, &err); break;
-    default: n = uloc_getCountry(l->id, out, sizeof out, &err); break;
+    case 2: n = uloc_getCountry(l->id, out, sizeof out, &err); break;
+    default: {
+      n = uloc_getVariant(l->id, out, sizeof out, &err);
+      if (U_FAILURE(err) || n <= 0) return NULL;
+      for (int32_t i = 0; i < n; i++) {
+        if (out[i] == '_') out[i] = '-';
+        else if (out[i] >= 'A' && out[i] <= 'Z') out[i] = (char)(out[i] - 'A' + 'a');
+      }
+      return ts_str_new_lit(out);
+    }
   }
   if (U_FAILURE(err)) return NULL;
   // The root locale is the empty identifier and its language is `und`, which
@@ -5199,4 +5217,203 @@ TsLocale *ts_intl_locale_grow(TsLocale *l, double smaller) {
   }
   if (U_FAILURE(err)) return tsi_locale_hold(l->id);
   return tsi_locale_hold(out);
+}
+
+static int tsi_str_array_contains(TsArray *a, const char *s) {
+  TsString **at = (TsString **)(void *)a->data;
+  for (int64_t i = 0; i < a->len; i++) {
+    if (strcmp(tsi_cstr(at[i]), s) == 0) return 1;
+  }
+  return 0;
+}
+
+static void tsi_push_unique_name(TsArray *out, const char *s) {
+  if (!s || !*s || tsi_str_array_contains(out, s)) return;
+  tsi_push_name(out, s);
+}
+
+TsArray *ts_intl_locale_calendars(TsLocale *l) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  char val[ULOC_KEYWORDS_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t n = uloc_getKeywordValue(l->id, "calendar", val, sizeof val, &err);
+  if (U_SUCCESS(err) && n > 0) {
+    const char *bcp = uloc_toUnicodeLocaleType("calendar", val);
+    tsi_push_name(out, bcp ? bcp : val);
+    return out;
+  }
+  err = U_ZERO_ERROR;
+  UEnumeration *en = ucal_getKeywordValuesForLocale("calendar", l->id, true, &err);
+  if (U_SUCCESS(err) && en) {
+    const char *one;
+    while ((one = uenum_next(en, NULL, &err)) != NULL && U_SUCCESS(err)) {
+      const char *bcp = uloc_toUnicodeLocaleType("calendar", one);
+      tsi_push_unique_name(out, bcp ? bcp : one);
+    }
+    uenum_close(en);
+  }
+  if (out->len == 0) tsi_push_name(out, "gregory");
+  return out;
+}
+
+TsArray *ts_intl_locale_collations(TsLocale *l) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  char val[ULOC_KEYWORDS_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t n = uloc_getKeywordValue(l->id, "collation", val, sizeof val, &err);
+  if (U_SUCCESS(err) && n > 0) {
+    const char *bcp = uloc_toUnicodeLocaleType("collation", val);
+    tsi_push_name(out, bcp ? bcp : val);
+    return out;
+  }
+  err = U_ZERO_ERROR;
+  UEnumeration *en = ucol_getKeywordValuesForLocale("collation", l->id, true, &err);
+  if (U_SUCCESS(err) && en) {
+    const char *one;
+    while ((one = uenum_next(en, NULL, &err)) != NULL && U_SUCCESS(err)) {
+      if (strcmp(one, "standard") == 0 || strcmp(one, "search") == 0) continue;
+      const char *bcp = uloc_toUnicodeLocaleType("collation", one);
+      tsi_push_unique_name(out, bcp ? bcp : one);
+    }
+    uenum_close(en);
+  }
+  if (out->len > 1) {
+    qsort(out->data, (size_t)out->len, sizeof(void *), tsi_str_before);
+  }
+  return out;
+}
+
+TsArray *ts_intl_locale_hour_cycles(TsLocale *l) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  char val[ULOC_KEYWORDS_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t n = uloc_getKeywordValue(l->id, "hours", val, sizeof val, &err);
+  if (U_SUCCESS(err) && n > 0) {
+    const char *bcp = uloc_toUnicodeLocaleType("hours", val);
+    tsi_push_name(out, bcp ? bcp : val);
+    return out;
+  }
+  err = U_ZERO_ERROR;
+  UDateTimePatternGenerator *dtpg = udatpg_open(l->id, &err);
+  const char *hc = "h23";
+  if (U_SUCCESS(err) && dtpg) {
+    UDateFormatHourCycle cycle = udatpg_getDefaultHourCycle(dtpg, &err);
+    if (U_SUCCESS(err)) {
+      switch (cycle) {
+        case UDAT_HOUR_CYCLE_11: hc = "h11"; break;
+        case UDAT_HOUR_CYCLE_12: hc = "h12"; break;
+        case UDAT_HOUR_CYCLE_23: hc = "h23"; break;
+        case UDAT_HOUR_CYCLE_24: hc = "h24"; break;
+        default: hc = "h23"; break;
+      }
+    }
+    udatpg_close(dtpg);
+  }
+  tsi_push_name(out, hc);
+  return out;
+}
+
+TsArray *ts_intl_locale_numbering_systems(TsLocale *l) {
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  char val[ULOC_KEYWORDS_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t n = uloc_getKeywordValue(l->id, "numbers", val, sizeof val, &err);
+  if (U_SUCCESS(err) && n > 0) {
+    const char *bcp = uloc_toUnicodeLocaleType("numbers", val);
+    tsi_push_name(out, bcp ? bcp : val);
+    return out;
+  }
+  err = U_ZERO_ERROR;
+  UNumberingSystem *ns = unumsys_open(l->id, &err);
+  const char *name = "latn";
+  if (U_SUCCESS(err) && ns) {
+    const char *got = unumsys_getName(ns);
+    if (got && *got) name = got;
+  }
+  tsi_push_name(out, name);
+  if (ns) unumsys_close(ns);
+  return out;
+}
+
+TsArray *ts_intl_locale_time_zones(TsLocale *l) {
+  char region[ULOC_COUNTRY_CAPACITY];
+  UErrorCode err = U_ZERO_ERROR;
+  int32_t rn = uloc_getCountry(l->id, region, sizeof region, &err);
+  if (U_FAILURE(err) || rn <= 0) return NULL;
+  TsArray *out = ts_array_new(TS_PTR, 0, &ts_elem_str);
+  err = U_ZERO_ERROR;
+  UEnumeration *en = ucal_openTimeZoneIDEnumeration(UCAL_ZONE_TYPE_CANONICAL, region, NULL, &err);
+  if (U_SUCCESS(err) && en) {
+    const char *one;
+    while ((one = uenum_next(en, NULL, &err)) != NULL && U_SUCCESS(err)) {
+      tsi_push_name(out, one);
+    }
+    uenum_close(en);
+  }
+  if (out->len > 1) {
+    qsort(out->data, (size_t)out->len, sizeof(void *), tsi_str_before);
+  }
+  int64_t kept = 0;
+  TsString **at = (TsString **)(void *)out->data;
+  for (int64_t i = 0; i < out->len; i++) {
+    if (kept > 0 && strcmp(tsi_cstr(at[kept - 1]), tsi_cstr(at[i])) == 0) {
+      ts_str_drop(at[i]);
+      continue;
+    }
+    at[kept++] = at[i];
+  }
+  out->len = kept;
+  return out;
+}
+
+TsRecLocaleTextInfo *ts_intl_locale_text_info(TsLocale *l, const TsElemOps *ops) {
+  (void)ops;
+  UBool rtl = uloc_isRightToLeft(l->id);
+  TsRecLocaleTextInfo *r = ts_alloc((int64_t)sizeof *r);
+  r->direction = ts_str_new_lit(rtl ? "rtl" : "ltr");
+  return r;
+}
+
+TsRecLocaleWeekInfo *ts_intl_locale_week_info(TsLocale *l, const TsElemOps *ops) {
+  (void)ops;
+  UErrorCode err = U_ZERO_ERROR;
+  UCalendar *cal = ucal_open(NULL, 0, l->id, UCAL_DEFAULT, &err);
+  int first_day = 1;
+  TsArray *wk = ts_array_new(8, 0, NULL);
+  if (U_SUCCESS(err) && cal) {
+    int32_t fd = ucal_getAttribute(cal, UCAL_FIRST_DAY_OF_WEEK);
+    first_day = (fd == UCAL_SUNDAY) ? 7 : (fd >= UCAL_MONDAY && fd <= UCAL_SATURDAY ? fd - 1 : 1);
+    for (int iso = 1; iso <= 7; iso++) {
+      UCalendarDaysOfWeek d = (iso == 7) ? UCAL_SUNDAY : (UCalendarDaysOfWeek)(iso + 1);
+      UErrorCode derr = U_ZERO_ERROR;
+      UCalendarWeekdayType wt = ucal_getDayOfWeekType(cal, d, &derr);
+      if (U_FAILURE(derr)) continue;
+      int is_wk = (wt == UCAL_WEEKEND || wt == UCAL_WEEKEND_ONSET);
+      if (!is_wk && wt == UCAL_WEEKEND_CEASE) {
+        UErrorCode terr = U_ZERO_ERROR;
+        if (ucal_getWeekendTransition(cal, d, &terr) > 0 && U_SUCCESS(terr)) is_wk = 1;
+      }
+      if (is_wk) {
+        double v = (double)iso;
+        memcpy(ts_array_push_slot(wk), &v, sizeof v);
+      }
+    }
+    ucal_close(cal);
+  }
+  char fw[ULOC_KEYWORDS_CAPACITY];
+  err = U_ZERO_ERROR;
+  int32_t fwn = uloc_getKeywordValue(l->id, "fw", fw, sizeof fw, &err);
+  if (U_SUCCESS(err) && fwn > 0) {
+    if (strcmp(fw, "mon") == 0) first_day = 1;
+    else if (strcmp(fw, "tue") == 0) first_day = 2;
+    else if (strcmp(fw, "wed") == 0) first_day = 3;
+    else if (strcmp(fw, "thu") == 0) first_day = 4;
+    else if (strcmp(fw, "fri") == 0) first_day = 5;
+    else if (strcmp(fw, "sat") == 0) first_day = 6;
+    else if (strcmp(fw, "sun") == 0) first_day = 7;
+  }
+  TsRecLocaleWeekInfo *r = ts_alloc((int64_t)sizeof *r);
+  r->firstDay = (double)first_day;
+  r->weekend = wk;
+  return r;
 }

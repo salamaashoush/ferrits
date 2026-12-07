@@ -93,6 +93,8 @@ members! {
         // Only after `final`: the tag authenticates the whole message, and
         // there is no whole message before then.
         fn getAuthTag() -> Buffer = Lower::Rt("ts_cipher_get_tag", &[Recv]);
+        opt0 setAutoPadding(Bool) -> Self =
+            Lower::Rt("ts_cipher_set_auto_padding", &[Recv, AtOr(0, B(true))]);
     }
 
     "Decipher.prototype" {
@@ -101,6 +103,8 @@ members! {
         fn setAAD(Bytes) -> Void = Lower::Rt("ts_cipher_set_aad", &[Recv, At(0)]);
         // Before `final`, which is what verifies it.
         fn setAuthTag(Bytes) -> Void = Lower::Rt("ts_cipher_set_tag", &[Recv, At(0)]);
+        opt0 setAutoPadding(Bool) -> Self =
+            Lower::Rt("ts_cipher_set_auto_padding", &[Recv, AtOr(0, B(true))]);
     }
 
     // The two streaming surfaces. They share every helper, because they are

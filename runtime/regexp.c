@@ -151,7 +151,7 @@ struct TsRegExp {
   // backreference, a count over a group, or the `u` and `v` flags. Null for
   // every pattern the tree or an emitted matcher answers.
   uint8_t *bc;
-  uint8_t unicode, unicode_sets;
+  uint8_t unicode, unicode_sets, has_indices;
   // The same pattern on libregexp, compiled the first time a subject holds a
   // character above the BMP: without `u` that is two UTF-16 units, which the
   // tree, stepping over code points, cannot see.
@@ -1349,8 +1349,9 @@ static TsString *escaped_source(TsString *source) {
 // were written in. `new RegExp("a", "mig").flags` is "gim" in node, so keeping
 // the string the caller passed would answer differently for the same pattern.
 static TsString *canon_flags(TsRegExp *r) {
-  char buf[8];
+  char buf[9];
   int n = 0;
+  if (r->has_indices) buf[n++] = 'd';
   if (r->global) buf[n++] = 'g';
   if (r->ignore_case) buf[n++] = 'i';
   if (r->multiline) buf[n++] = 'm';
@@ -1386,6 +1387,7 @@ TsRegExp *ts_regexp_new_compiled(TsString *source, TsString *flags, void *fn, in
   int64_t fn_len = ts_str_bytes(flags);
   for (int64_t k = 0; k < fn_len; k++) {
     switch (fd[k]) {
+      case 'd': r->has_indices = 1; break;
       case 'g': r->global = 1; break;
       case 'i': r->ignore_case = 1; break;
       case 'm': r->multiline = 1; break;
@@ -1432,6 +1434,7 @@ static TsRegExp *lre_try(TsString *source, TsString *flags) {
   r->dot_all = (f & LRE_FLAG_DOTALL) != 0;
   r->unicode = (f & LRE_FLAG_UNICODE) != 0;
   r->unicode_sets = (f & LRE_FLAG_UNICODE_SETS) != 0;
+  r->has_indices = (f & LRE_FLAG_INDICES) != 0;
   r->sticky = (f & LRE_FLAG_STICKY) != 0;
   r->groups = (uint32_t)(lre_get_capture_count(bc) - 1);
   if (r->groups > 64) {
@@ -1522,6 +1525,7 @@ TsRegExp *tsi_regexp_try(TsString *source, TsString *flags) {
       break;
     }
     switch (fd[k]) {
+      case 'd': r->has_indices = 1; break;
       case 'g': r->global = 1; break;
       case 'i': r->ignore_case = 1; break;
       case 'm': r->multiline = 1; break;
@@ -1529,7 +1533,6 @@ TsRegExp *tsi_regexp_try(TsString *source, TsString *flags) {
       case 'y': r->sticky = 1; break;
       case 'u':
       case 'v': r->unicode = 1; break;
-      case 'd': g_regexp_err = "that regular expression flag is not supported yet"; break;
       default: g_regexp_err = BAD_FLAG; break;
     }
   }
@@ -1887,7 +1890,7 @@ int32_t ts_regexp_dot_all(TsRegExp *r) { return r->dot_all; }
 int32_t ts_regexp_sticky(TsRegExp *r) { return r->sticky; }
 int32_t ts_regexp_unicode(TsRegExp *r) { return r->unicode; }
 int32_t ts_regexp_unicode_sets(TsRegExp *r) { return r->unicode_sets; }
-int32_t ts_regexp_has_indices(TsRegExp *r) { (void)r; return 0; }
+int32_t ts_regexp_has_indices(TsRegExp *r) { return r->has_indices; }
 
 // `RegExp.escape`, which answers a pattern matching the argument literally.
 //

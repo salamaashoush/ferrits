@@ -36,4 +36,5 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_buf_write_big", "i64", &["ptr", "double", "ptr", "i64", "i32"], Flag::NONE),
     rt("ts_buf_read_var", "double", &["ptr", "double", "double", "i32", "i32"], Flag::NONE),
     rt("ts_buf_write_var", "i64", &["ptr", "double", "double", "double", "i32", "i32"], Flag::NONE),
+    rt("ts_buf_copy_bytes_from", "ptr", &["ptr", "double", "double"], Flag::NONE),
 ];

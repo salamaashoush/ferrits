@@ -187,6 +187,10 @@ records! {
     // may carry.
     IntlRelativePart { type: Str, value: Str, unit: (Opt<Str>) }
 
+    // What `Intl.Locale.prototype.getTextInfo()` and `getWeekInfo()` answer.
+    LocaleTextInfo { direction: Str }
+    LocaleWeekInfo { firstDay: Num, weekend: [Num] }
+
     // What `setFromBase64` and `setFromHex` answer: how much of the input was
     // consumed and how many bytes reached the receiver. The two orders agree
     // here, node enumerating it as `read, written` and the layout sorting to

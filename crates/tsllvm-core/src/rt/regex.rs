@@ -39,6 +39,7 @@ pub static MEMBERS: &[Rt] = &[
     rt("ts_match_index", "double", &["ptr"], Flag::NOUNWIND),
     rt("ts_match_input", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_match_groups", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_match_indices", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_match_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_re_match_all", "ptr", &["ptr", "ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_re_match_dyn", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),

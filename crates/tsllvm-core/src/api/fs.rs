@@ -357,6 +357,24 @@ members! {
         prop COPYFILE_EXCL() -> Num = Lower::Const(I(1));
         prop COPYFILE_FICLONE() -> Num = Lower::Const(I(2));
         prop COPYFILE_FICLONE_FORCE() -> Num = Lower::Const(I(4));
+        prop UV_FS_COPYFILE_EXCL() -> Num = Lower::Const(I(1));
+        prop UV_FS_COPYFILE_FICLONE() -> Num = Lower::Const(I(2));
+        prop UV_FS_COPYFILE_FICLONE_FORCE() -> Num = Lower::Const(I(4));
+        prop UV_FS_SYMLINK_DIR() -> Num = Lower::Const(I(1));
+        prop UV_FS_SYMLINK_JUNCTION() -> Num = Lower::Const(I(2));
+        prop UV_DIRENT_UNKNOWN() -> Num = Lower::Const(I(0));
+        prop UV_DIRENT_FILE() -> Num = Lower::Const(I(1));
+        prop UV_DIRENT_DIR() -> Num = Lower::Const(I(2));
+        prop UV_DIRENT_LINK() -> Num = Lower::Const(I(3));
+        prop UV_DIRENT_FIFO() -> Num = Lower::Const(I(4));
+        prop UV_DIRENT_SOCKET() -> Num = Lower::Const(I(5));
+        prop UV_DIRENT_CHAR() -> Num = Lower::Const(I(6));
+        prop UV_DIRENT_BLOCK() -> Num = Lower::Const(I(7));
+        prop UV_FS_O_FILEMAP() -> Num = Lower::Const(I(0));
+        prop UV_FS_O_TEMPORARY() -> Num = Lower::Const(I(0));
+        prop UV_FS_O_SHORT_LIVED() -> Num = Lower::Const(I(0));
+        prop UV_FS_O_SEQUENTIAL() -> Num = Lower::Const(I(0));
+        prop UV_FS_O_RANDOM() -> Num = Lower::Const(I(0));
     }
 }
 

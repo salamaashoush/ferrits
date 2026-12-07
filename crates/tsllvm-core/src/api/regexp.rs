@@ -66,6 +66,9 @@ members! {
         // The named groups, or `undefined` where the pattern declared none,
         // which is what node answers rather than an empty object.
         prop groups() -> Groups = Lower::Rt("ts_match_groups", &[Arg::Recv]);
+        // ES2022 match indices (`d` flag): array of `[start, end]` pairs (or
+        // `undefined` for unmatched optional groups), or `undefined` if `d` is unset.
+        prop indices() -> (Opt<[(Opt<[Num]>)]>) = Lower::Rt("ts_match_indices", &[Arg::Recv]);
     }
 
     "RegExp.prototype" {

@@ -125,11 +125,18 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("WebSocket.prototype", "new WebSocket(\"ws://127.0.0.1:1/\")");
     m.insert("EventSource.prototype", "new EventSource(\"http://127.0.0.1:1/\")");
     m.insert("DOMException.prototype", "new DOMException(\"m\")");
+    m.insert("QuotaExceededError.prototype", "new QuotaExceededError(\"q\")");
     m.insert("Performance.prototype", "performance");
+    m.insert("PerformanceEntry.prototype", "new PerformanceEntry(\"m\", \"mark\", 0, 1)");
+    m.insert("PerformanceMark.prototype", "new PerformanceMark(\"m\")");
+    m.insert("PerformanceMeasure.prototype", "new PerformanceMeasure(\"m\", 0, 1)");
+    m.insert("PerformanceObserver.prototype", "new PerformanceObserver(() => {})");
+    m.insert("PerformanceObserverEntryList.prototype", "new PerformanceObserverEntryList([])");
+    m.insert("PerformanceResourceTiming.prototype", "new PerformanceResourceTiming(\"r\")");
     m.insert("Crypto.prototype", "crypto");
     m.insert("SubtleCrypto.prototype", "crypto.subtle");
     m.insert("Navigator.prototype", "navigator");
-    m.insert("Storage.prototype", "localStorage");
+    m.insert("Storage.prototype", "(localStorage)");
     // ---- node's classes, reached through the module's own constructors
     m.insert("node:buffer.Buffer.prototype", "Buffer.alloc(4)");
     m.insert("Buffer.prototype", "Buffer.alloc(4)");
@@ -152,9 +159,10 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:diagnostics_channel.BoundedChannel.prototype", "diagnostics_channel.boundedChannel(\"x\")");
     m.insert("node:assert.Assert.prototype", "new assert.Assert()");
     m.insert("node:assert.AssertionError.prototype", "new assert.AssertionError({ message: \"e\" })");
-    m.insert("node:tty.ReadStream.prototype", "process.stdin");
-    m.insert("node:tty.WriteStream.prototype", "process.stdout");
+    m.insert("node:tty.ReadStream.prototype", "new tty.ReadStream(0)");
+    m.insert("node:tty.WriteStream.prototype", "new tty.WriteStream(1)");
     m.insert("node:console.Console.prototype", "new console_.Console(process.stdout)");
+    m.insert("node:module.SourceMap.prototype", "new module_.SourceMap({ file: \"a.js\", version: 3, sources: [], names: [], mappings: \"\" })");
     m.insert("node:dns.Resolver.prototype", "new dns.Resolver()");
     m.insert("node:dns/promises.Resolver.prototype", "new dns_promises.Resolver()");
     m.insert("node:dgram.Socket.prototype", "dgram.createSocket(\"udp4\")");
@@ -167,20 +175,22 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:tls.Server.prototype", "tls.createServer({})");
     m.insert("node:tls.TLSSocket.prototype", "tls.connect(1, \"127.0.0.1\")");
     m.insert("node:stream.Readable.prototype", "new Readable()");
+    m.insert("node:stream.Readable.ReadableState.prototype", "new Readable()._readableState");
     m.insert("node:stream.Writable.prototype", "new Writable()");
+    m.insert("node:stream.Writable.WritableState.prototype", "new Writable()._writableState");
     m.insert("node:stream.Duplex.prototype", "new Duplex()");
     m.insert("node:stream.Transform.prototype", "new Transform()");
     m.insert("node:stream.PassThrough.prototype", "new PassThrough()");
     m.insert("node:stream.Stream.prototype", "new Stream()");
-    m.insert("node:crypto.Hash.prototype", "crypto.createHash(\"sha256\")");
-    m.insert("node:crypto.Hmac.prototype", "crypto.createHmac(\"sha256\", \"k\")");
-    m.insert("node:crypto.Cipheriv.prototype", "crypto.createCipheriv(\"aes-128-cbc\", new Uint8Array(16), new Uint8Array(16))");
-    m.insert("node:crypto.Decipheriv.prototype", "crypto.createDecipheriv(\"aes-128-cbc\", new Uint8Array(16), new Uint8Array(16))");
-    m.insert("node:crypto.KeyObject.prototype", "crypto.createSecretKey(new Uint8Array(16))");
-    m.insert("node:crypto.Sign.prototype", "crypto.createSign(\"SHA256\")");
-    m.insert("node:crypto.Verify.prototype", "crypto.createVerify(\"SHA256\")");
-    m.insert("node:crypto.ECDH.prototype", "crypto.createECDH(\"prime256v1\")");
-    m.insert("node:crypto.DiffieHellman.prototype", "crypto.createDiffieHellman(512)");
+    m.insert("node:crypto.Hash.prototype", "crypto_.createHash(\"sha256\")");
+    m.insert("node:crypto.Hmac.prototype", "crypto_.createHmac(\"sha256\", \"k\")");
+    m.insert("node:crypto.Cipheriv.prototype", "crypto_.createCipheriv(\"aes-128-cbc\", new Uint8Array(16), new Uint8Array(16))");
+    m.insert("node:crypto.Decipheriv.prototype", "crypto_.createDecipheriv(\"aes-128-cbc\", new Uint8Array(16), new Uint8Array(16))");
+    m.insert("node:crypto.KeyObject.prototype", "crypto_.createSecretKey(new Uint8Array(16))");
+    m.insert("node:crypto.Sign.prototype", "crypto_.createSign(\"SHA256\")");
+    m.insert("node:crypto.Verify.prototype", "crypto_.createVerify(\"SHA256\")");
+    m.insert("node:crypto.ECDH.prototype", "crypto_.createECDH(\"prime256v1\")");
+    m.insert("node:crypto.DiffieHellman.prototype", "crypto_.createDiffieHellman(512)");
     for (c, f) in [
         ("Gzip", "createGzip"),
         ("Gunzip", "createGunzip"),
@@ -197,7 +207,9 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
         m.insert(leak(format!("node:zlib.{c}.prototype")), leak(format!("zlib.{f}()")));
     }
     m.insert("node:readline.Interface.prototype", "readline.createInterface({ input: process.stdin })");
-    m.insert("node:readline/promises.Interface.prototype", "readlinep.createInterface({ input: process.stdin })");
+    m.insert("node:readline.promises.Readline.prototype", "new readline.promises.Readline(process.stdout)");
+    m.insert("node:readline/promises.Interface.prototype", "readline_promises.createInterface({ input: process.stdin })");
+    m.insert("node:readline/promises.Readline.prototype", "new readline_promises.Readline(process.stdout)");
     m.insert("node:worker_threads.Worker.prototype", "new Worker(\"./w.ts\")");
     m.insert("node:child_process.ChildProcess.prototype", "child_process.spawn(\"true\")");
     m.insert("node:sqlite.DatabaseSync.prototype", "new DatabaseSync(\":memory:\")");
@@ -461,10 +473,80 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:timers", "clearInterval") => return Some(vec!["setInterval(() => {}, 1)"]),
         ("node:timers", "clearImmediate") => return Some(vec!["setImmediate(() => {})"]),
         ("node:buffer.Buffer", "compare") => return Some(vec!["Buffer.alloc(1)", "Buffer.alloc(1)"]),
+        ("node:buffer.Buffer", "copyBytesFrom") => return Some(vec!["new Uint8Array(4)"]),
         ("node:buffer.Buffer.prototype", "compare") | ("node:buffer.Buffer.prototype", "equals") | ("node:buffer.Buffer.prototype", "copy") => return Some(vec!["Buffer.alloc(1)"]),
         ("node:buffer", "transcode") => return Some(vec!["Buffer.from(\"a\")", "\"utf8\"", "\"latin1\""]),
+        ("node:crypto", "createCipheriv") | ("node:crypto", "createDecipheriv") => return Some(vec!["\"aes-128-cbc\"", "new Uint8Array(16)", "new Uint8Array(16)"]),
+        ("node:crypto", "generateKeyPairSync") => return Some(vec!["\"ed25519\""]),
+        ("node:crypto", "pbkdf2Sync") => return Some(vec!["\"pw\"", "new Uint8Array(8)", "1", "16", "\"sha256\""]),
+        ("node:crypto", "pbkdf2") => return Some(vec!["\"pw\"", "\"salt\"", "1", "16", "\"sha256\"", "() => {}"]),
+        ("node:crypto", "hkdfSync") => return Some(vec!["\"sha256\"", "\"k\"", "\"s\"", "\"i\"", "16"]),
+        ("node:crypto", "hkdf") => return Some(vec!["\"sha256\"", "\"k\"", "\"s\"", "\"i\"", "16", "() => {}"]),
+        ("node:crypto", "randomFillSync") => return Some(vec!["new Uint8Array(4)"]),
+        ("node:crypto", "randomFill") => return Some(vec!["new Uint8Array(4)", "() => {}"]),
+        ("node:crypto", "generateKeySync") => return Some(vec!["\"aes\"", "({ length: 128 })"]),
+        ("node:crypto", "generateKey") => return Some(vec!["\"aes\"", "({ length: 128 })", "() => {}"]),
+        ("node:crypto", "getCipherInfo") => return Some(vec!["\"aes-256-gcm\""]),
+        ("node:crypto.Cipheriv.prototype", "update") | ("node:crypto.Cipheriv.prototype", "setAAD")
+        | ("node:crypto.Decipheriv.prototype", "update") | ("node:crypto.Decipheriv.prototype", "setAAD")
+        | ("node:crypto.Decipheriv.prototype", "setAuthTag") => return Some(vec!["new Uint8Array(16)"]),
+        ("node:crypto.Cipheriv.prototype", "setAutoPadding") | ("node:crypto.Decipheriv.prototype", "setAutoPadding") => return Some(vec!["false"]),
+        ("node:crypto.KeyObject.prototype", "equals") => return Some(vec!["crypto_.createSecretKey(new Uint8Array(16))"]),
+        ("node:fs", "exists") => return Some(vec!["\"a.txt\"", "() => {}"]),
+        ("node:fs", "chmod") | ("node:fs", "lchmod") => return Some(vec!["\"a.txt\"", "0o644", "() => {}"]),
+        ("node:fs", "chown") | ("node:fs", "lchown") => return Some(vec!["\"a.txt\"", "0", "0", "() => {}"]),
+        ("node:fs", "fchmod") => return Some(vec!["0", "0o644", "() => {}"]),
+        ("node:fs", "fchmodSync") => return Some(vec!["0", "0o644"]),
+        ("node:fs", "fchown") => return Some(vec!["0", "0", "0", "() => {}"]),
+        ("node:fs", "fchownSync") => return Some(vec!["0", "0", "0"]),
+        ("node:fs", "fstat") => return Some(vec!["0", "() => {}"]),
+        ("node:fs", "ftruncate") => return Some(vec!["0", "0", "() => {}"]),
+        ("node:fs", "futimes") => return Some(vec!["0", "0", "0", "() => {}"]),
+        ("node:fs", "lutimes") | ("node:fs", "utimes") => return Some(vec!["\"a.txt\"", "0", "0", "() => {}"]),
+        ("node:fs", "truncate") => return Some(vec!["\"a.txt\"", "0", "() => {}"]),
+        ("node:fs", "opendir") | ("node:fs", "statfs") => return Some(vec!["\".\"", "() => {}"]),
+        ("node:fs", "read") | ("node:fs", "write") => return Some(vec!["0", "Buffer.alloc(4)", "0", "4", "0", "() => {}"]),
+        ("node:fs", "readSync") | ("node:fs", "writeSync") => return Some(vec!["0", "Buffer.alloc(4)", "0", "4", "0"]),
+        ("node:fs", "readv") | ("node:fs", "writev") => return Some(vec!["0", "[Buffer.alloc(4)]", "() => {}"]),
+        ("node:fs", "readvSync") | ("node:fs", "writevSync") => return Some(vec!["0", "[Buffer.alloc(4)]"]),
+        ("node:readline", "cursorTo") => return Some(vec!["process.stdout", "0", "0"]),
+        ("node:readline", "moveCursor") => return Some(vec!["process.stdout", "1", "0"]),
+        ("node:readline", "clearLine") => return Some(vec!["process.stdout", "0"]),
+        ("node:readline", "clearScreenDown") => return Some(vec!["process.stdout"]),
+        ("node:readline.promises.Readline.prototype", "clearLine") | ("node:readline/promises.Readline.prototype", "clearLine") => return Some(vec!["0"]),
+        ("node:readline.promises.Readline.prototype", "cursorTo") | ("node:readline/promises.Readline.prototype", "cursorTo") => return Some(vec!["0", "0"]),
+        ("node:readline.promises.Readline.prototype", "moveCursor") | ("node:readline/promises.Readline.prototype", "moveCursor") => return Some(vec!["1", "0"]),
+        ("node:stream", "setDefaultHighWaterMark") => return Some(vec!["false", "16384"]),
+        ("node:stream", "addAbortSignal") => return Some(vec!["new AbortController().signal", "new stream.Readable()"]),
+        ("node:stream", "finished") => return Some(vec!["new stream.Readable()", "() => {}"]),
+        ("node:stream", "isDestroyed") | ("node:stream", "isDisturbed") | ("node:stream", "isErrored")
+        | ("node:stream", "isReadable") | ("node:stream", "isWritable") | ("node:stream", "destroy") => return Some(vec!["new stream.Readable()"]),
+        ("node:stream", "compose") => return Some(vec!["new stream.Readable()", "new stream.PassThrough()"]),
+        ("node:stream/promises", "finished") => return Some(vec!["new stream.Readable()"]),
+        ("node:stream.Readable", "from") => return Some(vec!["[1, 2]"]),
+        ("node:stream.Readable", "toWeb") | ("node:stream.Readable", "wrap") => return Some(vec!["new stream.Readable()"]),
+        ("node:stream.Readable", "fromWeb") => return Some(vec!["new ReadableStream<Uint8Array>({ pull(c) { c.close(); } })"]),
+        ("node:stream.Writable", "toWeb") => return Some(vec!["new stream.Writable()"]),
+        ("node:stream.Writable", "fromWeb") => return Some(vec!["new WritableStream<Uint8Array>({ write() {} })"]),
+        ("node:stream.Duplex", "toWeb") => return Some(vec!["new stream.Duplex()"]),
+        ("node:stream.Duplex", "fromWeb") => return Some(vec!["({ readable: new ReadableStream<Uint8Array>({ pull(c) { c.close(); } }), writable: new WritableStream<Uint8Array>({ write() {} }) })"]),
+        ("node:stream.Readable.prototype", "pipe") | ("node:stream.Writable.prototype", "pipe") | ("node:stream.Stream.prototype", "pipe") => return Some(vec!["new stream.Writable()"]),
+        ("node:stream.Readable.prototype", "setEncoding") | ("node:stream.Writable.prototype", "setDefaultEncoding") | ("node:stream.Duplex.prototype", "setDefaultEncoding") => return Some(vec!["\"utf8\""]),
+        ("node:stream.Readable.prototype", "wrap") => return Some(vec!["new stream.Readable()"]),
+        ("node:stream.Readable.prototype", "map") | ("node:stream.Readable.prototype", "forEach") => return Some(vec!["(x: unknown) => x"]),
+        ("node:stream.Readable.prototype", "filter") | ("node:stream.Readable.prototype", "some") | ("node:stream.Readable.prototype", "every") | ("node:stream.Readable.prototype", "find") => return Some(vec!["(_x: unknown) => true"]),
+        ("node:stream.Readable.prototype", "flatMap") => return Some(vec!["(x: unknown) => [x]"]),
+        ("node:stream.Readable.prototype", "reduce") => return Some(vec!["(a: number, _b: unknown) => a", "0"]),
+        ("node:stream.Readable.prototype", "take") | ("node:stream.Readable.prototype", "drop") => return Some(vec!["1"]),
+        ("node:stream.Readable.prototype", "compose") => return Some(vec!["new stream.PassThrough()"]),
+        ("ByteLengthQueuingStrategy.prototype", "size") => return Some(vec!["new Uint8Array(4)"]),
+        ("PerformanceObserver.prototype", "observe") => return Some(vec!["({ entryTypes: [\"mark\"] })"]),
         ("node:perf_hooks", "createSlidingWindowHistogram") => return Some(vec!["({ windowMs: 1000 })"]),
         ("node:perf_hooks", "timerify") => return Some(vec!["() => 1"]),
+        ("node:console", "createTask") => return Some(vec!["\"t\""]),
+        ("node:module", "wrap") => return Some(vec!["\"return 1;\""]),
+        ("node:module", "findPackageJSON") => return Some(vec!["\".\""]),
+        ("node:module", "findSourceMap") => return Some(vec!["\"a.js\""]),
         ("node:test/reporters", "tap")
         | ("node:test/reporters", "spec")
         | ("node:test/reporters", "dot")
@@ -618,9 +700,14 @@ pub fn imports_for(surface: &str) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(module) = module_of(surface) {
         lines.push(format!("import * as {} from \"{module}\";", binding_of(module)));
-        if let Some(class) = class_of(surface) {
+        if let Some(class) = class_of(surface)
+            && !matches!(class, "Cipheriv" | "Decipheriv" | "KeyObject" | "Hash" | "Hmac")
+        {
             lines.push(format!("import {{ {class} }} from \"{module}\";"));
         }
+    }
+    if surface == "node:stream/promises" {
+        lines.push("import * as stream from \"node:stream\";".to_string());
     }
     // The two surfaces whose receiver or argument is a `.wasm` module, which
     // `files` writes beside the probe.
@@ -647,7 +734,13 @@ pub fn target_of(surface: &str, name: &str, receivers: &BTreeMap<&str, &str>) ->
         return Some(format!("{recv}.{name}"));
     }
     if surface.ends_with(".prototype") {
-        return receivers.get(surface).map(|r| if bare(r) { format!("{r}.{name}") } else { format!("({r}).{name}") });
+        return receivers.get(surface).map(|r| {
+            if bare(r) || r.starts_with("new ") {
+                format!("{r}.{name}")
+            } else {
+                format!("({r}).{name}")
+            }
+        });
     }
     if let Some(module) = module_of(surface) {
         let rest: Vec<&str> = surface.split('.').skip(1).collect();
@@ -664,6 +757,9 @@ pub fn target_of(surface: &str, name: &str, receivers: &BTreeMap<&str, &str>) ->
         path.extend(rest.iter().map(|s| (*s).to_string()));
         path.push(name.to_string());
         return Some(path.join("."));
+    }
+    if surface == "Promise" && name == "withResolvers" {
+        return Some("Promise.withResolvers<number>".to_string());
     }
     // A language static, a namespace or a global object: `Math.max`,
     // `Temporal.Now.instant`, `process.argv`, `URL.canParse`.

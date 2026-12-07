@@ -5,11 +5,19 @@
 
 import * as fd from "tsllvm:internal/fd";
 import * as fsBinding from "tsllvm:internal/fs";
+import type { Stats } from "tsllvm:internal/fs";
 import * as fspBinding from "tsllvm:internal/fs/promises";
 import { invalidArgType } from "./internal/errors.ts";
 
 export * from "tsllvm:internal/fs";
-export { ReadStream, WriteStream, createReadStream, createWriteStream } from "./internal/fs/streams.ts";
+export {
+  ReadStream,
+  WriteStream,
+  ReadStream as FileReadStream,
+  WriteStream as FileWriteStream,
+  createReadStream,
+  createWriteStream,
+} from "./internal/fs/streams.ts";
 
 type NoParamCallback = (err: NodeJS.ErrnoException | null) => void;
 type CountCallback<B> = (err: NodeJS.ErrnoException | null, count: number, buffer: B) => void;
@@ -202,4 +210,153 @@ export async function openAsBlob(path: string, options?: OpenAsBlobOptions): Pro
 export function openAsBlobSync(path: string, options?: OpenAsBlobOptions): Blob {
   const bytes = fsBinding.readFileSync(path);
   return options?.type !== undefined ? new Blob([bytes], { type: options.type }) : new Blob([bytes]);
+}
+
+export function exists(path: string, callback: (exists: boolean) => void): void {
+  const ok = fsBinding.existsSync(path);
+  queueMicrotask(() => callback(ok));
+}
+
+export function fstat(
+  descriptor: number,
+  callback: (err: NodeJS.ErrnoException | null, stats: Stats) => void,
+): void {
+  try {
+    const st = fsBinding.fstatSync(descriptor);
+    queueMicrotask(() => callback(null, st));
+  } catch (err) {
+    queueMicrotask(() => callback(fail(err), undefined as unknown as Stats));
+  }
+}
+
+export function ftruncate(
+  descriptor: number,
+  lenOrCb: number | NoParamCallback,
+  callback?: NoParamCallback,
+): void {
+  const len = typeof lenOrCb === "number" ? lenOrCb : 0;
+  const done = typeof lenOrCb === "function" ? lenOrCb : callback;
+  if (typeof done !== "function") throw invalidArgType("cb", "function", done);
+  try {
+    fsBinding.ftruncateSync(descriptor, len);
+    queueMicrotask(() => done(null));
+  } catch (err) {
+    queueMicrotask(() => done(fail(err)));
+  }
+}
+
+export function fchmod(descriptor: number, mode: number | string, callback: NoParamCallback): void {
+  try {
+    fsBinding.fchmodSync(descriptor, fileMode(mode, 0o666));
+    queueMicrotask(() => callback(null));
+  } catch (err) {
+    queueMicrotask(() => callback(fail(err)));
+  }
+}
+
+export function fchown(descriptor: number, uid: number, gid: number, callback: NoParamCallback): void {
+  try {
+    fsBinding.fchownSync(descriptor, uid, gid);
+    queueMicrotask(() => callback(null));
+  } catch (err) {
+    queueMicrotask(() => callback(fail(err)));
+  }
+}
+
+export function futimes(
+  descriptor: number,
+  atime: number | Date,
+  mtime: number | Date,
+  callback: NoParamCallback,
+): void {
+  try {
+    const a = atime instanceof Date ? atime.getTime() / 1000 : atime;
+    const m = mtime instanceof Date ? mtime.getTime() / 1000 : mtime;
+    fsBinding.futimesSync(descriptor, a, m);
+    queueMicrotask(() => callback(null));
+  } catch (err) {
+    queueMicrotask(() => callback(fail(err)));
+  }
+}
+
+export function lchmodSync(path: string, mode: number | string): void {
+  fsBinding.chmodSync(path, fileMode(mode, 0o666));
+}
+
+export function lchmod(path: string, mode: number | string, callback: NoParamCallback): void {
+  try {
+    lchmodSync(path, mode);
+    queueMicrotask(() => callback(null));
+  } catch (err) {
+    queueMicrotask(() => callback(fail(err)));
+  }
+}
+
+export function mkdtempDisposableSync(prefix: string): { path: string; remove(): void; [Symbol.dispose](): void } {
+  const dir = fsBinding.mkdtempSync(prefix);
+  let removed = false;
+  const remove = (): void => {
+    if (removed) return;
+    removed = true;
+    fsBinding.rmSync(dir, { recursive: true, force: true });
+  };
+  return {
+    path: dir,
+    remove,
+    [Symbol.dispose](): void {
+      remove();
+    },
+  };
+}
+
+export function opendir(
+  path: string,
+  callback: (err: NodeJS.ErrnoException | null, dir: ReturnType<typeof fsBinding.opendirSync>) => void,
+): void {
+  try {
+    const dir = fsBinding.opendirSync(path);
+    queueMicrotask(() => callback(null, dir));
+  } catch (err) {
+    queueMicrotask(() => callback(fail(err), undefined as unknown as ReturnType<typeof fsBinding.opendirSync>));
+  }
+}
+
+export interface StatFs {
+  type: number;
+  bsize: number;
+  blocks: number;
+  bfree: number;
+  bavail: number;
+  files: number;
+  ffree: number;
+}
+
+export function statfs(
+  path: string,
+  callback: (err: NodeJS.ErrnoException | null, stats: StatFs) => void,
+): void {
+  try {
+    const st = fsBinding.statfsSync(path);
+    queueMicrotask(() => callback(null, st));
+  } catch (err) {
+    queueMicrotask(() => callback(fail(err), undefined as unknown as StatFs));
+  }
+}
+
+export function readv<B extends Uint8Array>(
+  descriptor: number,
+  buffers: readonly B[],
+  at: number | null | ((err: NodeJS.ErrnoException | null, bytesRead: number, buffers: B[]) => void),
+  callback?: (err: NodeJS.ErrnoException | null, bytesRead: number, buffers: B[]) => void,
+): void {
+  const done = typeof at === "function" ? at : callback;
+  if (typeof done !== "function") throw invalidArgType("cb", "function", done);
+  const pos = typeof at === "number" ? at : null;
+  const held = buffers as B[];
+  try {
+    const n = pos === null ? fsBinding.readvSync(descriptor, held) : fsBinding.readvSync(descriptor, held, pos);
+    queueMicrotask(() => done(null, n, held));
+  } catch (err) {
+    queueMicrotask(() => done(fail(err), 0, held));
+  }
 }

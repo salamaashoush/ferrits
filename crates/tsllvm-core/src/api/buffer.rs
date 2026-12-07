@@ -117,6 +117,10 @@ members! {
         opt1 byteLength(Str, BufEnc) -> Num =
             Lower::Rt("ts_buf_byte_length", &[At(0), AtOr(1, S("utf8"))]);
         fn compare(Buffer, Buffer) -> Num = Lower::Rt("ts_buf_compare", &[At(0), At(1)]);
+        opt1 copyBytesFrom(_, Num, Num) -> Buffer from copy_bytes_from_ty = Lower::Rt(
+            "ts_buf_copy_bytes_from",
+            &[At(0), AtOr(1, F(0.0)), AtOr(2, F(-1.0))],
+        );
     }
 
     "Buffer.prototype" {
@@ -141,6 +145,7 @@ members! {
             Lower::Rt("ts_buf_copy", &[Recv, At(0), AtOr(1, I(0)), AtOr(2, I(0)), AtOrLen(3)]);
         // `{ type: "Buffer", data: number[] }` in node's enumeration order.
         opt0 toJSON() -> _ from buf_json_ty = Lower::Rt("ts_buf_to_json", &[Recv, Ops]);
+        opt0 inspect() -> Str = Lower::Rt("ts_buf_inspect", &[Recv]);
 
         // One byte has no byte order, which is why these four take no suffix.
         opt1 readUInt8(Num) -> Num =
@@ -333,4 +338,12 @@ pub fn enc_ty() -> Ty {
 
 fn buf_json_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     record::ty(r, "BufferJson")
+}
+
+fn copy_bytes_from_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    match r.args().first().map(Ty::inner) {
+        Some(Ty::TypedArray(_)) => Ok(Ty::TypedArray(crate::ty::Prim::U8B)),
+        Some(other) => Err(format!("`Buffer.copyBytesFrom` takes a TypedArray view, found `{other}`")),
+        None => Err("`Buffer.copyBytesFrom` needs a TypedArray view".into()),
+    }
 }

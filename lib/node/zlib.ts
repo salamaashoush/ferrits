@@ -109,13 +109,13 @@ const Z_MIN_LEVEL_ = -1;
 const Z_MAX_LEVEL_ = 9;
 const kMaxLength = 9007199254740991;
 
-const DEFLATE = 1;
-const INFLATE = 2;
-const GZIP = 3;
-const GUNZIP = 4;
-const DEFLATERAW = 5;
-const INFLATERAW = 6;
-const UNZIP = 7;
+export const DEFLATE = 1;
+export const INFLATE = 2;
+export const GZIP = 3;
+export const GUNZIP = 4;
+export const DEFLATERAW = 5;
+export const INFLATERAW = 6;
+export const UNZIP = 7;
 
 export const constants = {
   Z_NO_FLUSH: 0,
@@ -316,6 +316,18 @@ export const Z_RLE = 3;
 export const Z_FIXED = 4;
 export const Z_DEFAULT_STRATEGY = 0;
 export const ZLIB_VERNUM = 4897;
+export const Z_MIN_WINDOWBITS = 8;
+export const Z_MAX_WINDOWBITS = 15;
+export const Z_DEFAULT_WINDOWBITS = 15;
+export const Z_MIN_CHUNK = 64;
+export const Z_MAX_CHUNK = Infinity;
+export const Z_DEFAULT_CHUNK = 16384;
+export const Z_MIN_MEMLEVEL = 1;
+export const Z_MAX_MEMLEVEL = 9;
+export const Z_DEFAULT_MEMLEVEL = 8;
+export const Z_MIN_LEVEL = -1;
+export const Z_MAX_LEVEL = 9;
+export const Z_DEFAULT_LEVEL = -1;
 
 export const codes = {
   Z_OK: 0,

@@ -51,6 +51,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_cipher_set_aad", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_cipher_set_tag", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_cipher_get_tag", "ptr", &["ptr"], Flag::NONE),
+    rt("ts_cipher_set_auto_padding", "ptr", &["ptr", "i32"], Flag::NOUNWIND),
     rt("ts_cipher_dup", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_cipher_drop", "void", &["ptr"], Flag::NOUNWIND),
 ];

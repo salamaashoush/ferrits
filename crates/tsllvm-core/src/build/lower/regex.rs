@@ -204,7 +204,9 @@ impl<'a> Builder<'a> {
                     (rv, Ty::Bool, Repr::Int)
                 }
                 "exec" => {
-                    let n = self.a.regexes[i as usize].groups;
+                    let re = &self.a.regexes[i as usize];
+                    let n = re.groups;
+                    let ngroups_arg = i64::from(n) | if re.flags.has_indices { 1 << 30 } else { 0 };
                     self.runtime_array(&Ty::Str.opt(), "exec", span)?;
                     let names = self.names_operand(i);
                     let rv = self.rt_call(
@@ -213,7 +215,7 @@ impl<'a> Builder<'a> {
                             subject,
                             fnref,
                             null_rx(),
-                            Operand::Const(Const::Int(i64::from(n))),
+                            Operand::Const(Const::Int(ngroups_arg)),
                             names,
                         ],
                         ty.clone(),
@@ -272,13 +274,14 @@ impl<'a> Builder<'a> {
             "matchAll" => {
                 self.runtime_array(&Ty::MatchResult, "matchAll", span)?;
                 let names = self.names_operand(i);
+                let ngroups_arg = i64::from(re.groups) | if re.flags.has_indices { 1 << 30 } else { 0 };
                 let rv = self.rt_call(
                     "ts_re_match_iter",
                     vec![
                         recv.clone(),
                         fnref,
                         rx,
-                        Operand::Const(Const::Int(i64::from(re.groups))),
+                        Operand::Const(Const::Int(ngroups_arg)),
                         names,
                     ],
                     ty.clone(),
@@ -293,13 +296,14 @@ impl<'a> Builder<'a> {
                 } else {
                     {
                         let names = self.names_operand(i);
+                        let ngroups_arg = i64::from(re.groups) | if re.flags.has_indices { 1 << 30 } else { 0 };
                         self.rt_call(
                             "ts_re_exec",
                             vec![
                                 recv.clone(),
                                 fnref,
                                 rx,
-                                Operand::Const(Const::Int(i64::from(re.groups))),
+                                Operand::Const(Const::Int(ngroups_arg)),
                                 names,
                             ],
                             ty.clone(),

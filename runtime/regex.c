@@ -352,12 +352,16 @@ typedef struct {
   // `.groups` is read, and the names it parsed went with it.
   char *names;
   size_t names_len;
+  // ES2022 `d` flag: UTF-16 start/end index pairs per capture group (or -1/-1
+  // when unmatched), or NULL when `d` is unset.
+  int64_t *indices;
+  size_t indices_len;
 } TsMatch;
 
 extern const TsElemOps ts_elem_match;
 
 static TsArray *build_match(TsString *s, const int64_t *caps, int32_t ngroups,
-                            const char *names) {
+                            const char *names, int32_t has_indices) {
   TsMatch *m = tsi_bump_k(sizeof(TsMatch), TS_K_ARRAY_HDR);
   m->a.rc = 1;
   m->a.kind = (int32_t)(TS_OBJ_ARRAY | TS_ARRAY_MATCH);
@@ -369,10 +373,26 @@ static TsArray *build_match(TsString *s, const int64_t *caps, int32_t ngroups,
   m->a.owner = NULL;
   m->names = NULL;
   m->names_len = 0;
+  m->indices = NULL;
+  m->indices_len = 0;
+  if (has_indices) {
+    size_t want = (size_t)(ngroups + 1) * 2 * sizeof(int64_t);
+    m->indices = tsi_xalloc_k(want, TS_K_MISC);
+    m->indices_len = want;
+  }
   for (int32_t g = 0; g <= ngroups; g++) {
     int64_t x = caps[2 * g], y = caps[2 * g + 1];
     TsString *piece = x < 0 ? NULL : tsi_str_sub(s, x, y);
     ts_store_ptr(m->a.data + g * TS_PTR, piece);
+    if (m->indices) {
+      if (x < 0) {
+        m->indices[2 * g] = -1;
+        m->indices[2 * g + 1] = -1;
+      } else {
+        m->indices[2 * g] = tsi_str_u16_at(s, x);
+        m->indices[2 * g + 1] = tsi_str_u16_at(s, y);
+      }
+    }
   }
   m->index = tsi_str_u16_at(s, caps[0]);
   ts_str_dup(s);
@@ -424,12 +444,35 @@ void *ts_match_groups(TsArray *a) {
   return g;
 }
 
+TsArray *ts_match_indices(TsArray *a) {
+  if (!ts_match_carries(a)) return NULL;
+  TsMatch *m = (TsMatch *)(void *)a;
+  if (!m->indices) return NULL;
+  int64_t n = a->len;
+  TsArray *out = ts_array_new(TS_PTR, n, &ts_elem_array);
+  for (int64_t g = 0; g < n; g++) {
+    int64_t start = m->indices[2 * g];
+    int64_t end = m->indices[2 * g + 1];
+    if (start < 0) {
+      ts_store_ptr(out->data + g * TS_PTR, NULL);
+    } else {
+      TsArray *pair = ts_array_new(8, 2, NULL);
+      double *pd = (double *)(void *)pair->data;
+      pd[0] = (double)start;
+      pd[1] = (double)end;
+      ts_store_ptr(out->data + g * TS_PTR, pair);
+    }
+  }
+  return out;
+}
+
 TsArray *ts_re_exec(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups,
                     TsString *namestr) {
   const char *names = namestr ? ts_str_flatten(namestr) : NULL;
   if (!s) return (TsArray *)(void *)tsi_null;
   const char *d = ts_str_flatten(s);
-  ngroups = re_groups(rx, ngroups);
+  int32_t has_indices = rx ? ts_regexp_has_indices(rx) : ((ngroups & (1 << 30)) != 0);
+  ngroups = re_groups(rx, ngroups & 0x3FFFFFFF);
   if (rx) names = tsi_regexp_names(rx);
   int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
   // A global pattern carries on from where it left off and moves the cursor,
@@ -441,7 +484,7 @@ TsArray *ts_re_exec(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups,
   }
   if (rx) tsi_regexp_advance(rx, s, caps[0], caps[1]);
 
-  return build_match(s, caps, ngroups, names);
+  return build_match(s, caps, ngroups, names, has_indices);
 }
 
 // Every match, as an iterator over the results. `matchAll` is the one operation
@@ -454,14 +497,15 @@ TsIter *ts_re_match_iter(TsString *s, void *fn, TsRegExp *rx, int32_t ngroups,
   if (s) {
     const char *d = ts_str_flatten(s);
     int64_t len = s->len;
-    ngroups = re_groups(rx, ngroups);
+    int32_t has_indices = rx ? ts_regexp_has_indices(rx) : ((ngroups & (1 << 30)) != 0);
+    ngroups = re_groups(rx, ngroups & 0x3FFFFFFF);
     if (rx) names = tsi_regexp_names(rx);
     int64_t caps[2 + 2 * TS_RE_MAX_CAPS];
     int64_t at = 0;
     while (at <= len) {
       int64_t start = re_run(fn, rx, s, d, at, caps);
       if (start < 0) break;
-      TsArray *one = build_match(s, caps, ngroups, names);
+      TsArray *one = build_match(s, caps, ngroups, names, has_indices);
       ts_store_ptr(ts_array_push_slot(out), one);
       at = after(d, len, start, caps[1]);
     }
@@ -534,6 +578,10 @@ void tsi_match_free_blocks(TsArray *a) {
   if (m->names) {
     tsi_stat_release(m->names_len);
     free(m->names);
+  }
+  if (m->indices) {
+    tsi_stat_release(m->indices_len);
+    free(m->indices);
   }
   tsi_bump_free(m, sizeof(TsMatch));
 }

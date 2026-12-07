@@ -32,6 +32,8 @@ pub struct Flags {
     pub unicode: bool,
     /// `v`: `u` with set operations in a class.
     pub unicode_sets: bool,
+    /// `d`: produce match indices for substrings and capture groups.
+    pub has_indices: bool,
 }
 
 impl Flags {
@@ -49,6 +51,9 @@ impl Flags {
         // Alphabetical, which is the order the specification lists them in and
         // what a program reads back whatever order it wrote them.
         let mut out = String::new();
+        if self.has_indices {
+            out.push('d');
+        }
         if self.global {
             out.push('g');
         }
@@ -202,7 +207,7 @@ pub fn accessor(prop: &str) -> Option<Accessor> {
         "sticky" => Accessor::Flag(|f| f.sticky),
         "unicode" => Accessor::Flag(|f| f.unicode),
         "unicodeSets" => Accessor::Flag(|f| f.unicode_sets),
-        "hasIndices" => Accessor::Flag(|_| false),
+        "hasIndices" => Accessor::Flag(|f| f.has_indices),
         "lastIndex" => Accessor::Zero,
         _ => return None,
     })
@@ -231,7 +236,7 @@ fn parse_any(source: &str, flags: &str) -> Result<Regex, String> {
             'y' => f.sticky = true,
             'u' => f.unicode = true,
             'v' => f.unicode_sets = true,
-            'd' => return Err("the `d` flag is not supported yet".to_string()),
+            'd' => f.has_indices = true,
             other => return Err(format!("`{other}` is not a regular expression flag")),
         }
     }

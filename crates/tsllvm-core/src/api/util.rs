@@ -98,6 +98,7 @@ members! {
         fn isAsyncFunction(_) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
         fn isBigInt64Array(_) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
         fn isBigUint64Array(_) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
+        fn isBigIntObject(_) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
         fn isBooleanObject(_) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
         fn isBoxedPrimitive(_) -> Bool = Lower::Custom(crate::build::lower::util::type_is);
         fn isCryptoKey(_) -> Bool = Lower::Custom(crate::build::lower::util::type_is);

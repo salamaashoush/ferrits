@@ -694,3 +694,9 @@ TsArray *ts_cipher_get_tag(TsCipher *c) {
   memcpy(out->data, c->tag, (size_t)c->tag_len);
   return out;
 }
+
+TsCipher *ts_cipher_set_auto_padding(TsCipher *c, int32_t enabled) {
+  EVP_CIPHER_CTX_set_padding(c->ctx, enabled ? 1 : 0);
+  ts_cipher_dup(c);
+  return c;
+}

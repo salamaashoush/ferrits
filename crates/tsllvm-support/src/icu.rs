@@ -1008,7 +1008,9 @@ impl Surfaces {
             number: has("@ts_intl_number") || has("@ts_elem_number_format"),
             list: has("@ts_intl_list") || has("@ts_elem_list_format"),
             plural: has("@ts_intl_plural") || has("@ts_elem_plural_rules"),
-            collator: has("@ts_intl_collator") || has("@ts_elem_collator"),
+            collator: has("@ts_intl_collator")
+                || has("@ts_elem_collator")
+                || has("@ts_intl_locale_collations"),
             relative: has("@ts_intl_reltime") || has("@ts_elem_relative_format"),
             display: has("@ts_intl_display") || has("@ts_elem_display_names"),
             datetime: has("@ts_intl_datetime") || has("@ts_elem_date_time_format"),
@@ -1022,7 +1024,7 @@ impl Surfaces {
                 || has("_supported_many")
                 || has("@ts_intl_supported_values"),
             normalize: has("@ts_str_normalize"),
-            zone: has("@ts_intl_zone"),
+            zone: has("@ts_intl_zone") || has("@ts_intl_locale_time_zones"),
             shaping: has("@ts_canvas_"),
         }
     }
