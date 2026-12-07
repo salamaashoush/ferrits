@@ -1994,39 +1994,55 @@ impl<'a> Builder<'a> {
             Some((_, words)) => {
                 let names = self.layout_names(shape);
                 let log = self.log_registers(words);
-                let listed = Ty::Array(Arc::new(Ty::Str));
-                let keys = self.rt_call("ts_record_keys", vec![record.clone()], listed.clone(), Repr::F64);
-                let keys = self.into_temp(keys, listed, Repr::F64);
-                let base = keys.local().expect("`into_temp` answers a local");
+                let order_ty = Ty::Array(Arc::new(Ty::Num)).opt();
+                let ord = self.rt_call("ts_record_order_open", vec![record.clone()], order_ty.clone(), Repr::F64);
+                let ord = self.into_temp(ord, order_ty, Repr::F64);
                 let other = keeps.then(|| {
                     let other = self.temp(Ty::Bool, Repr::Int);
                     self.emit(StmtKind::Assign(Place::Local(other), RValue::Use(Operand::Const(Const::Bool(false)))));
                     other
                 });
-                self.each_index(&keys, |b, index| {
-                    let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
-                    let found = b.rt_call("ts_json_name_index", vec![names.clone(), key], Ty::Num, Repr::Int);
-                    let found = b.into_temp(found, Ty::Num, Repr::Int);
-                    let entry = b.into_temp(RValue::Binary(BinOp::Add, found, Operand::Const(Const::Int(1))), Ty::Num, Repr::Int);
-                    let ours = b.into_temp(RValue::Binary(BinOp::Ne, entry.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
-                    let (add, next) = (b.fresh(), b.fresh());
-                    let theirs = match other {
-                        Some(_) => b.fresh(),
-                        None => next,
-                    };
-                    b.terminate(Term::If { cond: ours, then: add, else_: theirs });
-                    b.start(add);
-                    b.log_append(&log, entry);
-                    b.terminate(Term::Goto(next));
-                    if let Some(other) = other {
-                        b.start(theirs);
-                        b.emit(StmtKind::Assign(Place::Local(other), RValue::Use(Operand::Const(Const::Bool(true)))));
-                        b.terminate(Term::Goto(next));
-                    }
-                    b.start(next);
-                    Ok(())
-                })?;
-                others = other.map(|other| (keys, other));
+                let at = self.temp(Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(Operand::Const(Const::Int(0)))));
+                let (head, body_b, done_b) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::Goto(head));
+                self.start(head);
+                let pos = self.rt_call(
+                    "ts_record_step_next",
+                    vec![record.clone(), ord.clone(), Operand::Copy(Place::Local(at))],
+                    Ty::Num,
+                    Repr::Int,
+                );
+                let pos = self.into_temp(pos, Ty::Num, Repr::Int);
+                let more = self.into_temp(RValue::Binary(BinOp::Ge, pos.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                self.terminate(Term::If { cond: more, then: body_b, else_: done_b });
+                self.start(body_b);
+                let next_at = self.into_temp(RValue::Binary(BinOp::Add, pos.clone(), Operand::Const(Const::Int(1))), Ty::Num, Repr::Int);
+                self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(next_at)));
+                let key = self.rt_call("ts_record_step_key", vec![record.clone(), ord.clone(), pos], Ty::Str, Repr::F64);
+                let key = self.into_temp(key, Ty::Str, Repr::F64);
+                let found = self.rt_call("ts_json_name_index", vec![names, key], Ty::Num, Repr::Int);
+                let found = self.into_temp(found, Ty::Num, Repr::Int);
+                let entry = self.into_temp(RValue::Binary(BinOp::Add, found, Operand::Const(Const::Int(1))), Ty::Num, Repr::Int);
+                let ours = self.into_temp(RValue::Binary(BinOp::Ne, entry.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                let (add, next) = (self.fresh(), self.fresh());
+                let theirs = match other {
+                    Some(_) => self.fresh(),
+                    None => next,
+                };
+                self.terminate(Term::If { cond: ours, then: add, else_: theirs });
+                self.start(add);
+                self.log_append(&log, entry);
+                self.terminate(Term::Goto(next));
+                if let Some(other) = other {
+                    self.start(theirs);
+                    self.emit(StmtKind::Assign(Place::Local(other), RValue::Use(Operand::Const(Const::Bool(true)))));
+                    self.terminate(Term::Goto(next));
+                }
+                self.start(next);
+                self.terminate(Term::Goto(head));
+                self.start(done_b);
+                others = other.map(|other| (ord, other));
                 Some(log)
             }
             None => None,
@@ -2039,7 +2055,7 @@ impl<'a> Builder<'a> {
         // The record of every name the value has, where one of them is not
         // the layout's: a declared one to say where it stands, and any other
         // with the value the source holds under it.
-        let Some((keys, other)) = others else { return Ok(built) };
+        let Some((ord, other)) = others else { return Ok(built) };
         let (carry, done) = (self.fresh(), self.fresh());
         self.terminate(Term::If { cond: Operand::Copy(Place::Local(other)), then: carry, else_: done });
         self.start(carry);
@@ -2048,25 +2064,41 @@ impl<'a> Builder<'a> {
         let rest = self.dict_new(&Ty::Unknown, kept.clone());
         let rest = self.into_temp(rest, kept.clone(), Repr::F64);
         let names = self.layout_names(shape);
-        let base = keys.local().expect("`into_temp` answers a local");
-        self.each_index(&keys, |b, index| {
-            let key = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), Ty::Str, Repr::F64);
-            let found = b.rt_call("ts_json_name_index", vec![names.clone(), key.clone()], Ty::Num, Repr::Int);
-            let found = b.into_temp(found, Ty::Num, Repr::Int);
-            let ours = b.into_temp(RValue::Binary(BinOp::Ge, found, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
-            let (mark, hold, next) = (b.fresh(), b.fresh(), b.fresh());
-            b.terminate(Term::If { cond: ours, then: mark, else_: hold });
-            b.start(mark);
-            b.rest_mark(&rest, key.clone());
-            b.terminate(Term::Goto(next));
-            b.start(hold);
-            let value = b.record_value(record.clone(), key.clone());
-            let value = b.into_temp(value, Ty::Unknown, Repr::F64);
-            b.dict_set(rest.clone(), key, value);
-            b.terminate(Term::Goto(next));
-            b.start(next);
-            Ok(())
-        })?;
+        let at = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(Operand::Const(Const::Int(0)))));
+        let (rhead, rbody, rdone) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(rhead));
+        self.start(rhead);
+        let pos = self.rt_call(
+            "ts_record_step_next",
+            vec![record.clone(), ord.clone(), Operand::Copy(Place::Local(at))],
+            Ty::Num,
+            Repr::Int,
+        );
+        let pos = self.into_temp(pos, Ty::Num, Repr::Int);
+        let more = self.into_temp(RValue::Binary(BinOp::Ge, pos.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: more, then: rbody, else_: rdone });
+        self.start(rbody);
+        let next_at = self.into_temp(RValue::Binary(BinOp::Add, pos.clone(), Operand::Const(Const::Int(1))), Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(next_at)));
+        let key = self.rt_call("ts_record_step_key", vec![record.clone(), ord.clone(), pos.clone()], Ty::Str, Repr::F64);
+        let key = self.into_temp(key, Ty::Str, Repr::F64);
+        let found = self.rt_call("ts_json_name_index", vec![names, key.clone()], Ty::Num, Repr::Int);
+        let found = self.into_temp(found, Ty::Num, Repr::Int);
+        let ours = self.into_temp(RValue::Binary(BinOp::Ge, found, Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+        let (mark, hold, next) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: ours, then: mark, else_: hold });
+        self.start(mark);
+        self.rest_mark(&rest, key.clone());
+        self.terminate(Term::Goto(next));
+        self.start(hold);
+        let value = self.rt_call("ts_record_step_val", vec![record.clone(), ord, pos], Ty::Unknown, Repr::F64);
+        let value = self.into_temp(value, Ty::Unknown, Repr::F64);
+        self.dict_set(rest.clone(), key, value);
+        self.terminate(Term::Goto(next));
+        self.start(next);
+        self.terminate(Term::Goto(rhead));
+        self.start(rdone);
         let (rv, ty, repr) = self.convert(RValue::Use(rest), kept, Repr::F64, &held, Repr::F64);
         let rest = self.materialise(rv, ty, repr);
         self.set_rest(&built, shape, rest);

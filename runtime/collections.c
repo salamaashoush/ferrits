@@ -56,6 +56,68 @@ static inline int elem_needs_rc(const TsElemOps *ops, void *v) {
   return elem_needs_rc_any(ops->any, v);
 }
 
+// Inline fast-path dup/drop for `TSI_ANY_UNKNOWN` container elements: skips
+// indirect calls to `ts.dup.Unknown` / `ts.drop.Unknown` for primitives,
+// persistent strings, and non-last plain descriptor objects (`TS_OBJ_PLAIN`).
+static inline void elem_dup_unknown_fast(void *v, void (*vdup)(void *)) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  vdup(v);
+#else
+  if (!v || v == tsi_null || !tsi_num_is_cell(v)) return;
+  const uintptr_t w = (uintptr_t)v;
+  const uint32_t tag = (uint32_t)(w & 7u);
+  if (tag) {
+    if (tag == tsi_unknown_tag[TSI_UNK_BOOL]) return;
+    if (tag == tsi_unknown_tag[TSI_UNK_STR]) {
+      TsString *s = (TsString *)(w & ~(uintptr_t)7u);
+      if (s && tsi_rc_read(&s->rc) != TS_RC_PERSISTENT) ts_str_dup(s);
+      return;
+    }
+    if (tag == tsi_unknown_tag[TSI_UNK_DESC]) {
+      void *bare = (void *)(w & ~(uintptr_t)7u);
+      TsHeader *h = ts_header(bare);
+      int32_t rc = tsi_rc_read(&h->rc);
+      if (rc == TS_RC_PERSISTENT) return;
+      if (__builtin_expect(rc > 0, 1)) {
+        h->rc = rc + 1;
+        return;
+      }
+    }
+  }
+  vdup(v);
+#endif
+}
+
+static inline void elem_drop_unknown_fast(void *v, void (*vdrop)(void *)) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  vdrop(v);
+#else
+  if (!v || v == tsi_null || !tsi_num_is_cell(v)) return;
+  const uintptr_t w = (uintptr_t)v;
+  const uint32_t tag = (uint32_t)(w & 7u);
+  if (tag) {
+    if (tag == tsi_unknown_tag[TSI_UNK_BOOL]) return;
+    if (tag == tsi_unknown_tag[TSI_UNK_STR]) {
+      TsString *s = (TsString *)(w & ~(uintptr_t)7u);
+      if (s && tsi_rc_read(&s->rc) != TS_RC_PERSISTENT) ts_str_drop(s);
+      return;
+    }
+    if (tag == tsi_unknown_tag[TSI_UNK_DESC]) {
+      void *bare = (void *)(w & ~(uintptr_t)7u);
+      TsHeader *h = ts_header(bare);
+      int32_t rc = tsi_rc_read(&h->rc);
+      if (rc == TS_RC_PERSISTENT) return;
+      if (__builtin_expect(rc > 1 && (h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN
+                           && ((uint32_t)h->kind & (TS_TRACED | TS_BUFFERED)) != TS_TRACED, 1)) {
+        h->rc = rc - 1;
+        return;
+      }
+    }
+  }
+  vdrop(v);
+#endif
+}
+
 // Heap-allocated small arrays carry a 48-byte (6-word) inline buffer directly
 // behind the 56-byte `TsArray` header (104 bytes total, fitting a single bump
 // size class). `struct TsArray` itself stays 56 bytes for embedded/stack uses.
@@ -232,6 +294,16 @@ void ts_array_dup(TsArray *a) {
   tsi_rc_dup_read(&a->rc, n);
 }
 
+// Whether a resolved cycle child can actually lie on a collectable cycle:
+// persistent (`rc == 0`) or shared (`rc < 0`) objects are never collected here,
+// and plain objects without `TS_TRACED` have out-degree zero in the cycle graph.
+static inline int child_is_live_traced(TsCounted *c) {
+  if (!c || tsi_rc_read(&c->rc) <= 0) return 0;
+  const uint32_t kind = (uint32_t)c->kind;
+  if (kind & TS_TRACED) return 1;
+  return (kind & TS_KIND_MASK) != TS_OBJ_PLAIN && tsi_traceable(c);
+}
+
 // Whether a small traced array currently holds any child the cycle collector
 // would follow. An array with none has out-degree zero in the cycle graph and
 // cannot lie on a cycle.
@@ -242,7 +314,7 @@ static inline int array_has_traced_child(const TsArray *a) {
   const char *at = a->data;
   const int64_t w = a->elem_size;
   for (int64_t i = 0, n = a->len; i < n; i++, at += w) {
-    if (tsi_child_of(ts_load_ptr(at), child)) return 1;
+    if (child_is_live_traced(tsi_child_of(ts_load_ptr(at), child))) return 1;
   }
   return 0;
 }
@@ -463,8 +535,7 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
     } else if (ops->any == TSI_ANY_UNKNOWN) {
       void (*drop)(void *) = ops->drop;
       for (int64_t i = 0; i < n; i++, at += w) {
-        void *v = ts_load_ptr(at);
-        if (elem_needs_rc_any(TSI_ANY_UNKNOWN, v)) drop(v);
+        elem_drop_unknown_fast(ts_load_ptr(at), drop);
       }
     } else {
       void (*drop)(void *) = ops->drop;
@@ -2309,7 +2380,8 @@ static uint64_t *map_replace(TsMap *m, MapEntry *e) {
   if (vops && vops->drop) {
     void *v = ts_load_ptr((const char *)&e->val);
     e->val = 0;
-    if (elem_needs_rc(vops, v)) vops->drop(v);
+    if (vops->any == TSI_ANY_UNKNOWN) elem_drop_unknown_fast(v, vops->drop);
+    else if (elem_needs_rc(vops, v)) vops->drop(v);
   }
   return &e->val;
 }
@@ -2451,7 +2523,8 @@ static inline void map_value_dup(TsMap *m, uint64_t bits) {
   if (vops && vops->dup) {
     void *value;
     memcpy(&value, &bits, sizeof value);
-    if (elem_needs_rc(vops, value)) vops->dup(value);
+    if (vops->any == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(value, vops->dup);
+    else if (elem_needs_rc(vops, value)) vops->dup(value);
   }
 }
 
@@ -2485,6 +2558,29 @@ __attribute__((noinline)) static void map_set_str_slow(TsMap *m, TsString *key, 
   MapEntry *found = m->index == map_no_index ? NULL : map_find_str(m, h, key);
   uint64_t *slot = found ? map_replace(m, found) : map_add(m, h, 0, key);
   *slot = bits;
+}
+
+int32_t ts_map_is_empty(const TsMap *m) {
+  return !m || m->used == 0;
+}
+
+void ts_map_set_str_hint(TsMap *m, TsString *key, uint64_t bits, int32_t fresh) {
+  if (__builtin_expect(fresh && m->index == map_no_index && m->poisoned == 0 && m->used < TS_MAP_INLINE, 1)) {
+    map_want_kind(m, TS_MAP_KEY_STR);
+    map_value_dup(m, bits);
+    map_str_dup_fast(key);
+    MapEntry *e = &m->entries[m->used++];
+    e->kn = 0;
+    e->ks = key;
+    e->val = bits;
+    e->hash = (uint32_t)__atomic_load_n(&key->hash, __ATOMIC_RELAXED);
+    e->live = MAP_LIVE;
+    e->enumerable = 1;
+    e->kept = 0;
+    m->len++;
+    return;
+  }
+  ts_map_set_str(m, key, bits);
 }
 
 void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
@@ -2588,10 +2684,10 @@ static inline int map_has_traced_child(const TsMap *m) {
   for (int64_t i = 0; i < m->used; i++) {
     const MapEntry *e = &m->entries[i];
     if (!e->live) continue;
-    if (check_k && tsi_child_of(e->ks, kchild)) return 1;
+    if (check_k && child_is_live_traced(tsi_child_of(e->ks, kchild))) return 1;
     if (check_v) {
       const TsElemOps *vops = entry_vops(m, e);
-      if (vops && vops->child && tsi_child_of(ts_load_ptr((const char *)&e->val), vops->child))
+      if (vops && vops->child && child_is_live_traced(tsi_child_of(ts_load_ptr((const char *)&e->val), vops->child)))
         return 1;
     }
   }
@@ -2646,6 +2742,12 @@ void ts_map_drop(TsMap *m) {
         } else {
           map_drop_kept(e);
         }
+      }
+    } else if (vops->any == TSI_ANY_UNKNOWN && m->len == used) {
+      for (int64_t i = 0; i < used; i++) {
+        MapEntry *e = &entries[i];
+        map_str_drop_fast(e->ks);
+        elem_drop_unknown_fast(ts_load_ptr((const char *)&e->val), vdrop);
       }
     } else {
       const int32_t vany = vops->any;
@@ -3142,6 +3244,49 @@ TsString *ts_record_walk_key(TsMap *m, TsArray *order, TsArray *names, int64_t i
   return now->ks;
 }
 
+// Zero-allocation read-only record walk for `each_open_key` and `record_shape`.
+// `order` is NULL whenever keys are already in entry order (no out-of-order
+// integer-index keys), avoiding a `ts_record_keys` `TsArray` allocation.
+TsArray *ts_record_order_open(TsMap *m) {
+  return m ? tsi_record_order(m) : NULL;
+}
+
+int64_t ts_record_step_next(TsMap *m, TsArray *order, int64_t pos) {
+  if (!m) return -1;
+  int64_t len = order ? order->len : m->used;
+  const MapEntry *entries = m->entries;
+  for (; pos < len; pos++) {
+    const MapEntry *e = &entries[tsi_record_position(order, pos)];
+    if (e->live && e->enumerable) return pos;
+  }
+  return -1;
+}
+
+TsString *ts_record_step_key(TsMap *m, TsArray *order, int64_t pos) {
+  TsString *ks = m->entries[tsi_record_position(order, pos)].ks;
+  map_str_dup_fast(ks);
+  return ks;
+}
+
+void *ts_record_step_val(TsMap *m, TsArray *order, int64_t pos) {
+  const MapEntry *e = &m->entries[tsi_record_position(order, pos)];
+  if (e->live == MAP_POISONED) {
+    void *cell = ts_load_ptr((const char *)&e->val);
+    if (tsi_unknown_ops && tsi_unknown_ops->dup && elem_needs_rc_any(TSI_ANY_UNKNOWN, cell))
+      tsi_unknown_ops->dup(cell);
+    return cell;
+  }
+  if (m->vops && m->vops->any == TSI_ANY_UNKNOWN) {
+    void *v = ts_load_ptr((const char *)&e->val);
+    if (m->vops->dup && elem_needs_rc_any(TSI_ANY_UNKNOWN, v)) m->vops->dup(v);
+    return v;
+  }
+  uint64_t u = ts_map_slot_unknown(m, &e->val);
+  void *v;
+  memcpy(&v, &u, sizeof v);
+  return v;
+}
+
 int64_t ts_map_walk_next(TsMap *m, int64_t pos) {
   const MapEntry *e = m->entries;
   for (int64_t used = m->used; pos < used; pos++)
@@ -3570,6 +3715,26 @@ static int unknown_into_slot(const TsElemOps *ops, void *value, uint64_t *stored
 // `list[i] = value` through a name that says the array holds `unknown`s,
 // where the array may be one of another element type: the slot takes the
 // value as what it holds, and a value it cannot hold stops the program.
+void ts_array_store_num(TsArray *a, int64_t index, double v) {
+  if (index < 0 || index > a->len) {
+    tsi_throw_named("RangeError", "an array written past its end through a name that takes any");
+  }
+  const TsElemOps *ops = a->eops;
+  if (__builtin_expect((!ops || ops->any == TSI_ANY_F64) && a->elem_size == (int64_t)sizeof(double), 1)) {
+    if (index == a->len) {
+      memcpy(ts_array_push_slot(a), &v, sizeof v);
+    } else {
+      memcpy(a->data + index * (int64_t)sizeof(double), &v, sizeof v);
+    }
+    return;
+  }
+  void *boxed = tsi_num_put(v, tsi_unknown_tag[TSI_UNK_NUM]);
+  ts_array_store_unknown(a, index, boxed);
+  if (tsi_num_is_cell(boxed) && tsi_unknown_ops && tsi_unknown_ops->drop) {
+    tsi_unknown_ops->drop(boxed);
+  }
+}
+
 void ts_array_store_unknown(TsArray *a, int64_t index, void *value) {
   uint64_t stored = 0;
   if (index < 0 || index > a->len) tsi_throw_named("RangeError", "an array written past its end through a name that takes any");
@@ -4173,7 +4338,8 @@ void ts_map_extend(TsMap *into, TsMap *from) {
           if (vdup) {
             void *v;
             memcpy(&v, &val, sizeof v);
-            if (elem_needs_rc_any(vany, v)) vdup(v);
+            if (vany == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, vdup);
+            else if (elem_needs_rc_any(vany, v)) vdup(v);
           }
           MapEntry *d = &dst[w++];
           d->kn = 0;

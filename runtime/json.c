@@ -2438,8 +2438,14 @@ int32_t ts_json_name_index(TsString *names, TsString *key) {
   const unsigned char *table = (const unsigned char *)tsi_bytes(names);
   const unsigned char *stop = table + names->len;
   const unsigned char *at = table;
-  for (int32_t i = 0; at < stop; i++, at += 2 + json_name_len(at)) {
-    if (json_name_len(at) == key->len && memcmp(at + 2, tsi_bytes(key), (size_t)key->len) == 0) return i;
+  const int64_t klen = key->len;
+  const char *kbytes = tsi_bytes(key);
+  const unsigned char k0 = klen > 0 ? (unsigned char)kbytes[0] : 0;
+  for (int32_t i = 0; at < stop; i++) {
+    const int64_t n = json_name_len(at);
+    if (n == klen && (n == 0 || (at[2] == k0 && (n == 1 || memcmp(at + 3, kbytes + 1, (size_t)(n - 1)) == 0))))
+      return i;
+    at += 2 + n;
   }
   return -1;
 }
@@ -2465,20 +2471,17 @@ int32_t ts_spread_source(void *value, TsString *names) {
   // No table is a layout that keeps what its type does not declare, which
   // has a place for every key.
   if (!names) return 1;
-  TsArray *keys = ts_record_keys((TsMap *)((uintptr_t)value & ~(uintptr_t)7));
-  for (int64_t i = 0; i < keys->len; i++) {
-    TsString *key;
-    memcpy(&key, keys->data + i * keys->elem_size, sizeof key);
+  TsMap *m = (TsMap *)((uintptr_t)value & ~(uintptr_t)7);
+  for (int64_t pos = ts_map_walk_next(m, 0); pos >= 0; pos = ts_map_walk_next(m, pos + 1)) {
+    TsString *key = *ts_map_walk_ks(m, pos);
     if (ts_json_name_index(names, key) >= 0) continue;
     char message[192];
     snprintf(message, sizeof message,
              "the value spread here has a property '%.*s' that the object it is "
              "spread into does not declare, and has no slot for",
              (int)(key->len > 64 ? 64 : key->len), (const char *)tsi_bytes(key));
-    ts_array_drop(keys);
     tsi_throw_named("TypeError", message);
   }
-  ts_array_drop(keys);
   return 1;
 }
 

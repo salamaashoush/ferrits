@@ -602,6 +602,8 @@ pub struct Builder<'a> {
     class_setters: HashMap<String, String>,
     class_rest_openers: HashMap<String, String>,
     unknown_setter: Option<String>,
+    unknown_idx_setter: Option<String>,
+    unknown_idx_num_setter: Option<String>,
     described_inspector: Option<String>,
     /// The function that prints an instance of each class, by whether the
     /// class is the value's own or one it may derive from and the walk's

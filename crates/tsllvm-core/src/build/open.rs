@@ -1241,6 +1241,37 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Fast numeric-index write `any[idx] = value` avoiding `number -> string -> ts_index_key`
+    /// round-trips on `Array` and `TypedArray` receivers.
+    pub(in crate::build) fn unknown_member_write_idx(
+        &mut self,
+        target: &Operand,
+        index: Operand,
+        value: Operand,
+        _span: Span,
+    ) -> R<()> {
+        let setter = self.unknown_idx_setter()?;
+        let call = self.user_call(setter, vec![target.clone(), index, value], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        Ok(())
+    }
+
+    /// Unboxed numeric variant of `unknown_member_write_idx`: writes `f64`
+    /// directly into `number[]` and `TypedArray` receivers without heap-boxing
+    /// non-dyadic doubles to `unknown`.
+    pub(in crate::build) fn unknown_member_write_idx_num(
+        &mut self,
+        target: &Operand,
+        index: Operand,
+        value: Operand,
+        _span: Span,
+    ) -> R<()> {
+        let setter = self.unknown_idx_num_setter()?;
+        let call = self.user_call(setter, vec![target.clone(), index, value], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        Ok(())
+    }
+
     fn shape_declared_setter(&mut self, shape: u32) -> R<String> {
         if let Some(name) = self.shape_declared_setters.get(&shape) {
             return Ok(name.clone());
@@ -1314,6 +1345,249 @@ impl<'a> Builder<'a> {
             let key_op = Operand::Copy(Place::Local(key));
             let val_op = Operand::Copy(Place::Local(value));
             self.class_declared_set(&obj_op, class, &key_op, &val_op)?;
+            self.terminate(Term::Return(None));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    fn unknown_idx_num_setter(&mut self) -> R<String> {
+        if let Some(name) = &self.unknown_idx_num_setter {
+            return Ok(name.clone());
+        }
+        let str_setter = self.unknown_setter()?;
+        let name = "ts.unknown.set_idx_num".to_string();
+        self.unknown_idx_num_setter = Some(name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body.small = true;
+        let target = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let index = self.body.new_local(Ty::Num, Repr::Int, None);
+        let value = self.body.new_local(Ty::Num, Repr::F64, None);
+        self.body.params.extend([target, index, value]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let whole = Operand::Copy(Place::Local(target));
+            let idx = Operand::Copy(Place::Local(index));
+            let num = Operand::Copy(Place::Local(value));
+            let missing = self.is_nullish(whole.clone(), &Ty::Unknown);
+            let (gone, ok) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: missing, then: gone, else_: ok });
+            self.start(gone);
+            let is_undef = self.is_undefined(whole.clone(), &Ty::Unknown);
+            let is_null = self.into_temp(RValue::Unary(UnOp::Not, is_undef), Ty::Bool, Repr::Int);
+            let key_str = self.rt_call("ts_int_to_str", vec![idx.clone()], Ty::Str, Repr::F64);
+            let key_str = self.into_temp(key_str, Ty::Str, Repr::F64);
+            let throw = self.rt_call("ts_null_write", vec![is_null, key_str], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(throw));
+            self.terminate(Term::Unreachable);
+            self.start(ok);
+            let fallback = self.fresh();
+            let done = self.fresh();
+            let got_tag = self.into_temp(RValue::SumTag(whole.clone()), Ty::Num, Repr::Int);
+            if let Some((slot, arr_tag)) = self.a.slot_of(&Ty::Unknown, &Ty::Array(Arc::new(Ty::Unknown))) {
+                let is_arr = self.into_temp(
+                    RValue::Binary(BinOp::Eq, got_tag.clone(), Operand::Const(Const::Int(i64::from(arr_tag)))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (arr_arm, next_chk) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is_arr, then: arr_arm, else_: next_chk });
+                self.start(arr_arm);
+                let held = self.into_temp(
+                    RValue::SumGet { value: whole.clone(), ty: Ty::Array(Arc::new(Ty::Unknown)), slot },
+                    Ty::Array(Arc::new(Ty::Unknown)),
+                    Repr::F64,
+                );
+                let call = self.rt_call("ts_array_store_num", vec![held, idx.clone(), num.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Goto(done));
+                self.start(next_chk);
+            }
+            if let Some((_, desc_tag)) = self.a.slot_of(&Ty::Unknown, &Ty::Described) {
+                let is_desc = self.into_temp(
+                    RValue::Binary(BinOp::Eq, got_tag, Operand::Const(Const::Int(i64::from(desc_tag)))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let desc_arm = self.fresh();
+                self.terminate(Term::If { cond: is_desc, then: desc_arm, else_: fallback });
+                self.start(desc_arm);
+                self.desc_switch(
+                    &whole,
+                    None,
+                    done,
+                    |_, t| matches!(t, Ty::TypedArray(p) if !p.is_big()),
+                    |b, object, holder| {
+                        let Ty::TypedArray(prim) = *holder else { return Ok(()) };
+                        let Some(base) = object.local() else { return Ok(()) };
+                        let len = b.into_temp(RValue::Len(object), Ty::Num, Repr::Int);
+                        let high = b.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
+                        let (store, skip) = (b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond: high, then: store, else_: skip });
+                        b.start(store);
+                        let elem = b.to_elem(prim, num.clone());
+                        b.emit(StmtKind::Assign(Place::Index { base, index: Box::new(idx.clone()) }, RValue::Use(elem)));
+                        b.terminate(Term::Goto(skip));
+                        b.start(skip);
+                        Ok(())
+                    },
+                )?;
+                self.terminate(Term::Goto(fallback));
+            } else {
+                self.terminate(Term::Goto(fallback));
+            }
+            self.start(fallback);
+            let key_str = self.rt_call("ts_int_to_str", vec![idx], Ty::Str, Repr::F64);
+            let key_str = self.into_temp(key_str, Ty::Str, Repr::F64);
+            let (bv, bt, br) = self.convert(RValue::Use(num), Ty::Num, Repr::F64, &Ty::Unknown, Repr::F64);
+            let boxed = self.materialise(bv, bt, br);
+            let call = self.user_call(str_setter, vec![whole, key_str, boxed], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Goto(done));
+            self.start(done);
+            self.terminate(Term::Return(None));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    fn unknown_idx_setter(&mut self) -> R<String> {
+        if let Some(name) = &self.unknown_idx_setter {
+            return Ok(name.clone());
+        }
+        let str_setter = self.unknown_setter()?;
+        let name = "ts.unknown.set_idx".to_string();
+        self.unknown_idx_setter = Some(name.clone());
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body.small = true;
+        let target = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let index = self.body.new_local(Ty::Num, Repr::Int, None);
+        let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.extend([target, index, value]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let span = self.span;
+            let whole = Operand::Copy(Place::Local(target));
+            let idx = Operand::Copy(Place::Local(index));
+            let value = Operand::Copy(Place::Local(value));
+            let num_tag = self.a.tagged_slots(&Ty::Unknown)
+                .and_then(|slots| slots.into_iter().find(|(_, s, _)| *s == crate::ty::SumSlot::Box).map(|(_, _, t)| t));
+            let missing = self.is_nullish(whole.clone(), &Ty::Unknown);
+            let (gone, ok) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: missing, then: gone, else_: ok });
+            self.start(gone);
+            let is_undef = self.is_undefined(whole.clone(), &Ty::Unknown);
+            let is_null = self.into_temp(RValue::Unary(UnOp::Not, is_undef), Ty::Bool, Repr::Int);
+            let key_str = self.rt_call("ts_int_to_str", vec![idx.clone()], Ty::Str, Repr::F64);
+            let key_str = self.into_temp(key_str, Ty::Str, Repr::F64);
+            let throw = self.rt_call("ts_null_write", vec![is_null, key_str], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(throw));
+            self.terminate(Term::Unreachable);
+            self.start(ok);
+            let fallback = self.fresh();
+            let done = self.fresh();
+            let got_tag = self.into_temp(RValue::SumTag(whole.clone()), Ty::Num, Repr::Int);
+            let mut next_chk = self.fresh();
+            if let Some((slot, arr_tag)) = self.a.slot_of(&Ty::Unknown, &Ty::Array(Arc::new(Ty::Unknown))) {
+                let is_arr = self.into_temp(
+                    RValue::Binary(BinOp::Eq, got_tag.clone(), Operand::Const(Const::Int(i64::from(arr_tag)))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let arr_arm = self.fresh();
+                self.terminate(Term::If { cond: is_arr, then: arr_arm, else_: next_chk });
+                self.start(arr_arm);
+                let held = self.into_temp(
+                    RValue::SumGet { value: whole.clone(), ty: Ty::Array(Arc::new(Ty::Unknown)), slot },
+                    Ty::Array(Arc::new(Ty::Unknown)),
+                    Repr::F64,
+                );
+                let call = self.rt_call("ts_array_store_unknown", vec![held, idx.clone(), value.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Goto(done));
+                self.start(next_chk);
+                next_chk = self.fresh();
+            }
+            if let Some((_, desc_tag)) = self.a.slot_of(&Ty::Unknown, &Ty::Described) {
+                let is_desc = self.into_temp(
+                    RValue::Binary(BinOp::Eq, got_tag, Operand::Const(Const::Int(i64::from(desc_tag)))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let desc_arm = self.fresh();
+                self.terminate(Term::If { cond: is_desc, then: desc_arm, else_: fallback });
+                self.start(desc_arm);
+                self.desc_switch(
+                    &whole,
+                    None,
+                    done,
+                    |_, t| matches!(t, Ty::TypedArray(p) if !p.is_big()),
+                    |b, object, holder| {
+                        let Ty::TypedArray(prim) = *holder else { return Ok(()) };
+                        let Some(base) = object.local() else { return Ok(()) };
+                        let len = b.into_temp(RValue::Len(object), Ty::Num, Repr::Int);
+                        let high = b.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
+                        let (store, skip) = (b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond: high, then: store, else_: skip });
+                        b.start(store);
+                        let num = if let Some(nt) = num_tag {
+                            let n_out = b.temp(Ty::Num, Repr::F64);
+                            let vtag = b.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+                            let is_num = b.into_temp(
+                                RValue::Binary(BinOp::Eq, vtag, Operand::Const(Const::Int(i64::from(nt)))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            let (fast_n, slow_n, join_n) = (b.fresh(), b.fresh(), b.fresh());
+                            b.terminate(Term::If { cond: is_num, then: fast_n, else_: slow_n });
+                            b.start(fast_n);
+                            b.emit(StmtKind::Assign(
+                                Place::Local(n_out),
+                                RValue::SumGet { value: value.clone(), ty: Ty::Num, slot: crate::ty::SumSlot::Box },
+                            ));
+                            b.terminate(Term::Goto(join_n));
+                            b.start(slow_n);
+                            let (nrv, nt_ty, nr) = b.to_number_op(value.clone(), &Ty::Unknown, Repr::F64, Repr::F64, span)?;
+                            let nv = b.materialise(nrv, nt_ty, nr);
+                            b.emit(StmtKind::Assign(Place::Local(n_out), RValue::Use(nv)));
+                            b.terminate(Term::Goto(join_n));
+                            b.start(join_n);
+                            Operand::Copy(Place::Local(n_out))
+                        } else {
+                            let (nrv, nt_ty, nr) = b.to_number_op(value.clone(), &Ty::Unknown, Repr::F64, Repr::F64, span)?;
+                            b.materialise(nrv, nt_ty, nr)
+                        };
+                        let elem = b.to_elem(prim, num);
+                        b.emit(StmtKind::Assign(Place::Index { base, index: Box::new(idx.clone()) }, RValue::Use(elem)));
+                        b.terminate(Term::Goto(skip));
+                        b.start(skip);
+                        Ok(())
+                    },
+                )?;
+                self.terminate(Term::Goto(fallback));
+            } else {
+                let _ = next_chk;
+                self.terminate(Term::Goto(fallback));
+            }
+            self.start(fallback);
+            let key_str = self.rt_call("ts_int_to_str", vec![idx], Ty::Str, Repr::F64);
+            let key_str = self.into_temp(key_str, Ty::Str, Repr::F64);
+            let call = self.user_call(str_setter, vec![whole, key_str, value], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Goto(done));
+            self.start(done);
             self.terminate(Term::Return(None));
             Ok(())
         })();

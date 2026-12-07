@@ -8165,6 +8165,20 @@ impl<'a> Emitter<'a> {
             return;
         }
         if let Some(sym) = self.tagged_retain(ty) {
+            if matches!(ty.inner(), Ty::Unknown) && !self.rc_check && !self.compact_rc && self.num_inline() {
+                let n = self.tmp;
+                let (call, done) = (format!("urc{n}"), format!("urd{n}"));
+                let z = self.t();
+                self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
+                let ptr_like = self.t();
+                self.line_fmt(format_args!("{ptr_like} = icmp sgt i64 {z}, 0"));
+                self.line_fmt(format_args!("br i1 {ptr_like}, label %{call}, label %{done}"));
+                let _ = writeln!(self.body, "{call}:");
+                self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
+                self.line_fmt(format_args!("br label %{done}"));
+                let _ = writeln!(self.body, "{done}:");
+                return;
+            }
             self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
             return;
         }
@@ -8474,6 +8488,20 @@ impl<'a> Emitter<'a> {
             }
             self.line_fmt(format_args!("br label %{done}"));
             let _ = writeln!(self.body, "{slow}:");
+            self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
+            self.line_fmt(format_args!("br label %{done}"));
+            let _ = writeln!(self.body, "{done}:");
+            return;
+        }
+        if matches!(owner, FieldOwner::Unknown) && !self.rc_check && !self.compact_rc && self.num_inline() {
+            let n = self.tmp;
+            let (call, done) = (format!("udc{n}"), format!("udd{n}"));
+            let z = self.t();
+            self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
+            let ptr_like = self.t();
+            self.line_fmt(format_args!("{ptr_like} = icmp sgt i64 {z}, 0"));
+            self.line_fmt(format_args!("br i1 {ptr_like}, label %{call}, label %{done}"));
+            let _ = writeln!(self.body, "{call}:");
             self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
             self.line_fmt(format_args!("br label %{done}"));
             let _ = writeln!(self.body, "{done}:");

@@ -925,6 +925,12 @@ int32_t ts_sum_eq(void *a, void *b, int64_t sa, int64_t sb, int32_t mode) {
 // returns -1 (`a < b`), 0 (`a == b`), 1 (`a > b`), or 2 (unordered: NaN / undefined).
 int32_t ts_unknown_cmp(void *a, void *b);
 int32_t ts_unknown_cmp(void *a, void *b) {
+#if TSI_NUM_INLINE
+  if (__builtin_expect(((uintptr_t)a & (uintptr_t)b & TSI_NUM_MARK) != 0, 1)) {
+    double da = tsi_num_get(a), db = tsi_num_get(b);
+    return da < db ? -1 : (da > db ? 1 : (da == db ? 0 : 2));
+  }
+#endif
   if (!a || !b) return 2;
   int sa = tsi_unknown_slot[(uintptr_t)a & 7];
   int sb = tsi_unknown_slot[(uintptr_t)b & 7];

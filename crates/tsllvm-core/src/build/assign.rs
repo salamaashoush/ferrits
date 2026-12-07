@@ -1460,11 +1460,148 @@ impl<'a> Builder<'a> {
             let recv = self.materialise(orv, ot, or_);
             let (krv, kt, kr) = self.expr(&m.expression)?;
             let key_raw = self.materialise(krv, kt.clone(), kr);
-            let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
             if a.operator == AssignmentOperator::Assign {
-                let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Unknown, Repr::F64)?;
+                let (vrv, vt, vr) = self.expr(&a.right)?;
+                let rhs_num = vt.is_num();
+                if rhs_num && (kt.is_num() || matches!(kt.inner(), Ty::Unknown | Ty::Any)) {
+                    let num_val = self.materialise(vrv, vt.clone(), vr);
+                    let num_f = if vr == Repr::Int { self.to_f64(num_val.clone()) } else { num_val.clone() };
+                    let (fast_i, slow_i, done_i) = (self.fresh(), self.fresh(), self.fresh());
+                    let idx_local = self.temp(Ty::Num, Repr::Int);
+                    if kt.is_num() {
+                        if kr == Repr::Int {
+                            let nonneg = self.into_temp(
+                                RValue::Binary(BinOp::Ge, key_raw.clone(), Operand::Const(Const::Int(0))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            self.emit(StmtKind::Assign(Place::Local(idx_local), RValue::Use(key_raw.clone())));
+                            self.terminate(Term::If { cond: nonneg, then: fast_i, else_: slow_i });
+                        } else {
+                            let idx = self.rt_call("ts_array_num_index", vec![key_raw.clone()], Ty::Num, Repr::Int);
+                            self.emit(StmtKind::Assign(Place::Local(idx_local), idx));
+                            let nonneg = self.into_temp(
+                                RValue::Binary(BinOp::Ge, Operand::Copy(Place::Local(idx_local)), Operand::Const(Const::Int(0))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            self.terminate(Term::If { cond: nonneg, then: fast_i, else_: slow_i });
+                        }
+                    } else if let Some(num_tag) = self.a.tagged_slots(&Ty::Unknown).and_then(|slots| {
+                        slots.into_iter().find(|(_, s, _)| *s == crate::ty::SumSlot::Box).map(|(_, _, t)| t)
+                    }) {
+                        let chk_idx = self.fresh();
+                        let ktag = self.into_temp(RValue::SumTag(key_raw.clone()), Ty::Num, Repr::Int);
+                        let is_num = self.into_temp(
+                            RValue::Binary(BinOp::Eq, ktag, Operand::Const(Const::Int(i64::from(num_tag)))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        self.terminate(Term::If { cond: is_num, then: chk_idx, else_: slow_i });
+                        self.start(chk_idx);
+                        let kf = self.into_temp(
+                            RValue::SumGet { value: key_raw.clone(), ty: Ty::Num, slot: crate::ty::SumSlot::Box },
+                            Ty::Num,
+                            Repr::F64,
+                        );
+                        let idx = self.rt_call("ts_array_num_index", vec![kf], Ty::Num, Repr::Int);
+                        self.emit(StmtKind::Assign(Place::Local(idx_local), idx));
+                        let nonneg = self.into_temp(
+                            RValue::Binary(BinOp::Ge, Operand::Copy(Place::Local(idx_local)), Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        self.terminate(Term::If { cond: nonneg, then: fast_i, else_: slow_i });
+                    } else {
+                        self.terminate(Term::Goto(slow_i));
+                    }
+                    self.start(fast_i);
+                    self.unknown_member_write_idx_num(&recv, Operand::Copy(Place::Local(idx_local)), num_f.clone(), a.span)?;
+                    self.terminate(Term::Goto(done_i));
+                    self.start(slow_i);
+                    let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+                    let (bv, bt, br) = self.convert(RValue::Use(num_f), Ty::Num, Repr::F64, &Ty::Unknown, Repr::F64);
+                    let boxed = self.materialise(bv, bt, br);
+                    self.unknown_member_write(&recv, key, boxed, a.span)?;
+                    self.terminate(Term::Goto(done_i));
+                    self.start(done_i);
+                    if discard {
+                        return Ok(discarded());
+                    }
+                    let ty = self.node_ty(a.node_id());
+                    let repr = self.node_repr(a.node_id());
+                    return Ok(self.convert(RValue::Use(num_val), vt, vr, &ty, repr));
+                }
+                let (vrv, vt, vr) = self.convert(vrv, vt, vr, &Ty::Unknown, Repr::F64);
                 let val = self.materialise(vrv, vt, vr);
-                self.unknown_member_write(&recv, key, val.clone(), a.span)?;
+                if kt.is_num() {
+                    let (fast_i, slow_i, done_i) = (self.fresh(), self.fresh(), self.fresh());
+                    let idx_local = self.temp(Ty::Num, Repr::Int);
+                    if kr == Repr::Int {
+                        let nonneg = self.into_temp(
+                            RValue::Binary(BinOp::Ge, key_raw.clone(), Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Assign(Place::Local(idx_local), RValue::Use(key_raw.clone())));
+                        self.terminate(Term::If { cond: nonneg, then: fast_i, else_: slow_i });
+                    } else {
+                        let idx = self.rt_call("ts_array_num_index", vec![key_raw.clone()], Ty::Num, Repr::Int);
+                        self.emit(StmtKind::Assign(Place::Local(idx_local), idx));
+                        let nonneg = self.into_temp(
+                            RValue::Binary(BinOp::Ge, Operand::Copy(Place::Local(idx_local)), Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        self.terminate(Term::If { cond: nonneg, then: fast_i, else_: slow_i });
+                    }
+                    self.start(fast_i);
+                    self.unknown_member_write_idx(&recv, Operand::Copy(Place::Local(idx_local)), val.clone(), a.span)?;
+                    self.terminate(Term::Goto(done_i));
+                    self.start(slow_i);
+                    let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+                    self.unknown_member_write(&recv, key, val.clone(), a.span)?;
+                    self.terminate(Term::Goto(done_i));
+                    self.start(done_i);
+                } else if matches!(kt.inner(), Ty::Unknown | Ty::Any)
+                    && let Some(num_tag) = self.a.tagged_slots(&Ty::Unknown).and_then(|slots| {
+                        slots.into_iter().find(|(_, s, _)| *s == crate::ty::SumSlot::Box).map(|(_, _, t)| t)
+                    })
+                {
+                    let (chk_idx, fast_i, slow_i, done_i) = (self.fresh(), self.fresh(), self.fresh(), self.fresh());
+                    let ktag = self.into_temp(RValue::SumTag(key_raw.clone()), Ty::Num, Repr::Int);
+                    let is_num = self.into_temp(
+                        RValue::Binary(BinOp::Eq, ktag, Operand::Const(Const::Int(i64::from(num_tag)))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    self.terminate(Term::If { cond: is_num, then: chk_idx, else_: slow_i });
+                    self.start(chk_idx);
+                    let kf = self.into_temp(
+                        RValue::SumGet { value: key_raw.clone(), ty: Ty::Num, slot: crate::ty::SumSlot::Box },
+                        Ty::Num,
+                        Repr::F64,
+                    );
+                    let idx = self.rt_call("ts_array_num_index", vec![kf], Ty::Num, Repr::Int);
+                    let idx = self.into_temp(idx, Ty::Num, Repr::Int);
+                    let nonneg = self.into_temp(
+                        RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    self.terminate(Term::If { cond: nonneg, then: fast_i, else_: slow_i });
+                    self.start(fast_i);
+                    self.unknown_member_write_idx(&recv, idx, val.clone(), a.span)?;
+                    self.terminate(Term::Goto(done_i));
+                    self.start(slow_i);
+                    let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+                    self.unknown_member_write(&recv, key, val.clone(), a.span)?;
+                    self.terminate(Term::Goto(done_i));
+                    self.start(done_i);
+                } else {
+                    let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+                    self.unknown_member_write(&recv, key, val.clone(), a.span)?;
+                }
                 if discard {
                     return Ok(discarded());
                 }
@@ -1472,6 +1609,7 @@ impl<'a> Builder<'a> {
                 let repr = self.node_repr(a.node_id());
                 return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
             }
+            let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
             let recv_r = recv.clone();
             let key_r = key.clone();
             let span = a.span;

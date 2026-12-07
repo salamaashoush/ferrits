@@ -57,6 +57,24 @@ impl<'a> Builder<'a> {
         self.map_store(recv, MapKey::Str(key), Some(value));
     }
 
+    pub(in crate::build) fn dict_set_hint(
+        &mut self,
+        recv: Operand,
+        key: Operand,
+        value: Operand,
+        fresh: Operand,
+    ) {
+        let bits = {
+            let rv = RValue::ToBits(value.clone());
+            match value.local() {
+                Some(from) => self.borrow_temp(rv, Ty::Num, Repr::Int, from),
+                None => self.into_temp(rv, Ty::Num, Repr::Int),
+            }
+        };
+        let call = self.rt_call("ts_map_set_str_hint", vec![recv, key, bits, fresh], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+    }
+
     /// One spread source's properties into the record `d` holding `vty`s,
     /// as `{ ...source }` copies them.
     fn spread_into_record(&mut self, d: &Operand, vty: &Ty, src: Operand, st: &Ty, sr: Repr, span: Span) -> R<()> {

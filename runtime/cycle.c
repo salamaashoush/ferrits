@@ -488,7 +488,7 @@ static void free_block(TsCounted *h) {
 // lets go of all of them as it ends. One found among the last few entries
 // comes back out and its block is freed now, rather than waiting for a
 // collection that had nothing to do but free a request's worth of them.
-#define TS_RECLAIM_WINDOW 16
+#define TS_RECLAIM_WINDOW 4
 // Reached only for a block the collector is holding, which a drop tests for
 // in line first, so it stays out of the drop's own code.
 void tsi_cycle_free(TsCounted *h) {

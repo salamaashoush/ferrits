@@ -631,7 +631,7 @@ impl<'a> Builder<'a> {
 
     /// Build a block-bodied `forEach` arrow callback directly inside the fused
     /// loop so no closure or environment is allocated per call.
-    fn inline_foreach_body(
+    pub(in crate::build) fn inline_foreach_body(
         &mut self,
         cb: &'a Expression<'a>,
         args: &[(Operand, Ty, Repr)],
@@ -640,6 +640,7 @@ impl<'a> Builder<'a> {
             unreachable!("inlinable_foreach_callback requires an arrow function");
         };
         let mut bound = Vec::with_capacity(f.params.items.len());
+        let mut prev_vars = Vec::with_capacity(f.params.items.len());
         for (p, (val, ty, repr)) in f.params.items.iter().zip(args) {
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { unreachable!() };
             let Some(sym) = self.sym_of(id) else { unreachable!() };
@@ -650,17 +651,58 @@ impl<'a> Builder<'a> {
             let (rv, _, _) =
                 self.convert(RValue::Use(val.clone()), ty.clone(), *repr, &pty, prepr);
             self.emit(StmtKind::Assign(Place::Local(l), rv));
-            self.vars.insert(sym, l);
+            prev_vars.push((sym, self.vars.insert(sym, l)));
             bound.push(l);
         }
-        if let ArrowFunctionBody::FunctionBody(fb) = &f.body
-            && !matches!(
-                fb.statements.as_slice(),
-                [Statement::ReturnStatement(r)] if r.argument.is_none()
-            )
-        {
-            self.scoped(&fb.statements)?;
+        let eval_discard = |this: &mut Self, expr: &'a Expression<'a>| -> R<()> {
+            this.discard = matches!(
+                expr,
+                Expression::AssignmentExpression(_) | Expression::YieldExpression(_)
+            );
+            if let Expression::CallExpression(c) = expr.without_parentheses() {
+                this.discarded_calls.insert(c.node_id());
+            }
+            let (rv, ty, repr) = this.expr(expr)?;
+            this.discard = false;
+            if ty == Ty::Void && matches!(rv, RValue::Use(Operand::Const(Const::Undef))) {
+                return Ok(());
+            }
+            if crate::mir::rc_managed(&ty) {
+                let o = this.into_temp(rv, ty, repr);
+                this.emit(StmtKind::Eval(RValue::Use(o)));
+            } else {
+                this.emit(StmtKind::Eval(rv));
+            }
+            Ok(())
+        };
+        let body_res = match &f.body {
+            ArrowFunctionBody::FunctionBody(fb) => {
+                if let [Statement::ReturnStatement(r)] = fb.statements.as_slice() {
+                    if let Some(arg) = &r.argument {
+                        eval_discard(self, arg)
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    self.scoped(&fb.statements)
+                }
+            }
+            other => {
+                if let Some(expr) = other.as_expression() {
+                    eval_discard(self, expr)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        for (sym, prev) in prev_vars {
+            if let Some(old) = prev {
+                self.vars.insert(sym, old);
+            } else {
+                self.vars.remove(&sym);
+            }
         }
+        body_res?;
         for l in bound {
             self.emit(StmtKind::StorageDead(l));
         }
@@ -669,11 +711,29 @@ impl<'a> Builder<'a> {
 
     /// Whether `cb` is a `TypedArray.prototype.forEach` arrow callback that can
     /// be inlined directly into a zero-allocation indexed loop.
-    fn inlinable_foreach_callback(&self, cb: &'a Expression<'a>, prim: crate::ty::Prim) -> bool {
+    pub(in crate::build) fn inlinable_foreach_callback(&self, cb: &'a Expression<'a>, prim: crate::ty::Prim) -> bool {
+        let et = prim.elem_ty();
+        let recv_ty = Ty::TypedArray(prim);
+        self.inlinable_foreach_callback_for(cb, &et, &recv_ty)
+    }
+
+    /// Whether `cb` is an `Array.prototype.forEach` / `TypedArray.prototype.forEach`
+    /// arrow callback that can be inlined directly into a zero-allocation loop.
+    pub(in crate::build) fn inlinable_foreach_callback_for(
+        &self,
+        cb: &'a Expression<'a>,
+        elem_ty: &Ty,
+        recv_ty: &Ty,
+    ) -> bool {
         let Expression::ArrowFunctionExpression(f) = cb.without_parentheses() else {
             return false;
         };
         if f.r#async || f.params.rest.is_some() || f.params.items.len() > 3 {
+            return false;
+        }
+        if let ArrowFunctionBody::FunctionBody(fb) = &f.body
+            && fb.statements.len() > 6
+        {
             return false;
         }
         for (idx, p) in f.params.items.iter().enumerate() {
@@ -692,14 +752,13 @@ impl<'a> Builder<'a> {
             let pty = self.var_ty(sym);
             let ok_ty = match idx {
                 0 => {
-                    let et = prim.elem_ty();
-                    pty == et
-                        || (et.is_num() && pty.is_num())
+                    pty == *elem_ty
+                        || (elem_ty.is_num() && pty.is_num())
                         || matches!(pty.inner(), Ty::Unknown | Ty::Any)
                 }
                 1 => pty.is_num() || matches!(pty.inner(), Ty::Unknown | Ty::Any),
                 2 => {
-                    matches!(pty.inner(), Ty::TypedArray(p2) if *p2 == prim)
+                    pty == *recv_ty
                         || matches!(pty.inner(), Ty::Unknown | Ty::Any)
                 }
                 _ => false,

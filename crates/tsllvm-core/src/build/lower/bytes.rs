@@ -26,6 +26,51 @@ impl<'a> Builder<'a> {
         };
         let elem_repr = prim.repr();
 
+        // Inline arrow `forEach` directly into a zero-allocation indexed loop
+        // (covers both statically typed TypedArrays and polymorphic `described_call`
+        // dispatch arms such as `unknown.forEach((v, i) => ...)`).
+        if prop == "forEach"
+            && !prim.is_big()
+            && c.arguments.len() == 1
+            && let Some(cb) = c.arguments[0].as_expression()
+            && self.inlinable_foreach_callback(cb, prim)
+        {
+            let elem_ty = prim.elem_ty();
+            let recv_ty = Ty::TypedArray(prim);
+            let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+            let idx = self.temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+            let (head, body_b, done_b) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::Goto(head));
+            self.start(head);
+            let cond = self.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond, then: body_b, else_: done_b });
+            self.start(body_b);
+            let item = self.into_temp(
+                RValue::Load(Place::Index { base, index: Box::new(Operand::Copy(Place::Local(idx))) }),
+                elem_ty.clone(),
+                elem_repr,
+            );
+            let feed = [
+                (item, elem_ty, elem_repr),
+                (Operand::Copy(Place::Local(idx)), Ty::Num, Repr::Int),
+                (recv, recv_ty, Repr::F64),
+            ];
+            self.inline_foreach_body(cb, &feed)?;
+            let next = self.into_temp(
+                RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(1))),
+                Ty::Num,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(next)));
+            self.terminate(Term::Goto(head));
+            self.start(done_b);
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+        }
         // The callback-taking methods are the array loop with a different
         // element width, which `array_iter` reads off the receiver, so there
         // is one traversal here rather than a second copy of it.

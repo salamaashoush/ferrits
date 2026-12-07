@@ -77,6 +77,8 @@ impl<'a> Builder<'a> {
             class_setters: HashMap::default(),
             class_rest_openers: HashMap::default(),
             unknown_setter: None,
+            unknown_idx_setter: None,
+            unknown_idx_num_setter: None,
             json_reviver: None,
             json_reviver_ctx: None,
             described_inspector: None,
@@ -868,11 +870,13 @@ impl<'a> Builder<'a> {
             Repr::F64,
             base,
         );
-        let listed = Ty::Array(Arc::new(Ty::Str));
-        let keys = self.temp(listed.clone().opt(), Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(keys), RValue::Use(Operand::Const(Const::Undef))));
+        let order_ty = Ty::Array(Arc::new(Ty::Num)).opt();
+        let order = self.temp(order_ty.clone(), Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(order), RValue::Use(Operand::Const(Const::Undef))));
         let at = self.temp(Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(Operand::Const(Const::Int(0)))));
+        let cur = self.temp(Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(cur), RValue::Use(Operand::Const(Const::Int(0)))));
         let entry = self.temp(Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(Place::Local(entry), RValue::Use(Operand::Const(Const::Int(0)))));
         let has = self.into_temp(RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
@@ -884,31 +888,36 @@ impl<'a> Builder<'a> {
         self.start(init);
         let (record, _, _) = self.convert(RValue::Use(rest.clone()), held.clone(), Repr::F64, &record_ty, Repr::F64);
         let record = self.borrow_temp(record, record_ty.clone(), Repr::F64, base);
-        let snapshot = self.rt_call("ts_record_keys", vec![record], listed.clone(), Repr::F64);
-        let snapshot = self.into_temp(snapshot, listed.clone(), Repr::F64);
-        let (snapshot, _, _) = self.convert(RValue::Use(snapshot), listed.clone(), Repr::F64, &listed.clone().opt(), Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(keys), snapshot));
+        let opened = self.rt_call("ts_record_order_open", vec![record], order_ty, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(order), opened));
         self.terminate(Term::Goto(head));
 
         self.start(head);
         self.terminate(Term::If { cond: has, then: from_record, else_: from_list });
 
         self.start(from_record);
-        let (walked, _, _) =
-            self.convert(RValue::Use(Operand::Copy(Place::Local(keys))), listed.clone().opt(), Repr::F64, &listed, Repr::F64);
-        let walked = self.borrow_temp(walked, listed, Repr::F64, keys);
-        let walked_base = walked.local().expect("`borrow_temp` answers a local");
-        let length = self.into_temp(RValue::Len(walked), Ty::Num, Repr::Int);
-        let more = self.into_temp(RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(at)), length), Ty::Bool, Repr::Int);
+        let (record, _, _) = self.convert(RValue::Use(rest.clone()), held.clone(), Repr::F64, &record_ty, Repr::F64);
+        let record = self.borrow_temp(record, record_ty.clone(), Repr::F64, base);
+        let pos = self.rt_call(
+            "ts_record_step_next",
+            vec![record.clone(), Operand::Copy(Place::Local(order)), Operand::Copy(Place::Local(at))],
+            Ty::Num,
+            Repr::Int,
+        );
+        let pos = self.into_temp(pos, Ty::Num, Repr::Int);
+        let more = self.into_temp(RValue::Binary(BinOp::Ge, pos.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
         self.terminate(Term::If { cond: more, then: named, else_: done });
         self.start(named);
-        let key = self.into_temp(
-            RValue::Load(Place::Index { base: walked_base, index: Box::new(Operand::Copy(Place::Local(at))) }),
+        self.emit(StmtKind::Assign(Place::Local(cur), RValue::Use(pos.clone())));
+        let next = self.into_temp(RValue::Binary(BinOp::Add, pos.clone(), Operand::Const(Const::Int(1))), Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(next)));
+        let key = self.rt_call(
+            "ts_record_step_key",
+            vec![record, Operand::Copy(Place::Local(order)), pos],
             Ty::Str,
             Repr::F64,
         );
-        let next = self.into_temp(RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(at)), Operand::Const(Const::Int(1))), Ty::Num, Repr::Int);
-        self.emit(StmtKind::Assign(Place::Local(at), RValue::Use(next)));
+        let key = self.into_temp(key, Ty::Str, Repr::F64);
         let found = self.rt_call("ts_json_name_index", vec![table, key.clone()], Ty::Num, Repr::Int);
         let found = self.into_temp(found, Ty::Num, Repr::Int);
         self.emit(StmtKind::Assign(Place::Local(entry), RValue::Binary(BinOp::Add, found, Operand::Const(Const::Int(1)))));
@@ -921,19 +930,13 @@ impl<'a> Builder<'a> {
         self.start(other);
         let (record, _, _) = self.convert(RValue::Use(rest), held, Repr::F64, &record_ty, Repr::F64);
         let record = self.borrow_temp(record, record_ty, Repr::F64, base);
-        let out = self.temp(Ty::Unknown, Repr::F64);
-        let (rv_u, _, _) = self.convert(
-            RValue::Use(Operand::Const(Const::Undef)),
-            Ty::Undef,
-            Repr::F64,
-            &Ty::Unknown,
+        let val = self.rt_call(
+            "ts_record_step_val",
+            vec![record, Operand::Copy(Place::Local(order)), Operand::Copy(Place::Local(cur))],
+            Ty::Unknown,
             Repr::F64,
         );
-        self.emit(StmtKind::Assign(Place::Local(out), rv_u));
-        let got_join = self.fresh();
-        self.rest_dict_read_into(record, key.clone(), out, got_join);
-        self.start(got_join);
-        let value = Operand::Copy(Place::Local(out));
+        let value = self.into_temp(val, Ty::Unknown, Repr::F64);
         visit(self, Entry::Other { key, value })?;
         self.terminate(Term::Goto(head));
 

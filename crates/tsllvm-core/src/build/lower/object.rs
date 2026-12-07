@@ -2579,6 +2579,8 @@ impl<'a> Builder<'a> {
         };
         let shape = self.a.shapes[si as usize].clone();
         let owner = FieldOwner::Shape(si);
+        let fresh = self.rt_call("ts_map_is_empty", vec![target.clone()], Ty::Bool, Repr::Int);
+        let fresh = self.into_temp(fresh, Ty::Bool, Repr::Int);
         self.each_key_order(base, si, |b, entry| {
             let keys = match entry {
                 Entry::Declared(keys, _) => keys,
@@ -2588,7 +2590,7 @@ impl<'a> Builder<'a> {
                     } else {
                         b.narrowed_slot(RValue::Use(value), value_ty, Repr::F64)?
                     };
-                    b.dict_set(target.clone(), key, held);
+                    b.dict_set_hint(target.clone(), key, held, fresh.clone());
                     return Ok(());
                 }
             };
@@ -2604,7 +2606,7 @@ impl<'a> Builder<'a> {
                 let (rv, t, r) = b.convert(load, f.ty.clone(), f.repr, value_ty, Repr::F64);
                 let value = b.materialise(rv, t, r);
                 let key = Operand::Const(Const::Str(b.intern(name)));
-                b.dict_set(target.clone(), key, value);
+                b.dict_set_hint(target.clone(), key, value, fresh.clone());
                 if let Some(join) = join {
                     b.terminate(Term::Goto(join));
                     b.start(join);

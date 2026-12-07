@@ -67,6 +67,59 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, ty, repr));
         }
+        if prop == "forEach"
+            && c.arguments.len() == 1
+            && let Some(base) = recv.local()
+            && let recv_ty = self.body.locals[base as usize].ty.clone()
+            && matches!(recv_ty.inner(), Ty::Array(_))
+            && let Some(cb) = c.arguments[0].as_expression()
+            && self.inlinable_foreach_callback_for(cb, elem, &recv_ty)
+        {
+            let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+            let idx = self.temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+            let (head, check_b, body_b, step_b, done_b) =
+                (self.fresh(), self.fresh(), self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::Goto(head));
+            self.start(head);
+            let cond = self.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond, then: check_b, else_: done_b });
+            self.start(check_b);
+            let cur_len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+            let in_bounds = self.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), cur_len),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond: in_bounds, then: body_b, else_: step_b });
+            self.start(body_b);
+            let item = self.into_temp(
+                RValue::Load(Place::Index { base, index: Box::new(Operand::Copy(Place::Local(idx))) }),
+                elem.clone(),
+                elem_repr,
+            );
+            let feed = [
+                (item, elem.clone(), elem_repr),
+                (Operand::Copy(Place::Local(idx)), Ty::Num, Repr::Int),
+                (recv, recv_ty, Repr::F64),
+            ];
+            self.inline_foreach_body(cb, &feed)?;
+            self.terminate(Term::Goto(step_b));
+            self.start(step_b);
+            let next = self.into_temp(
+                RValue::Binary(BinOp::Add, Operand::Copy(Place::Local(idx)), Operand::Const(Const::Int(1))),
+                Ty::Num,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(next)));
+            self.terminate(Term::Goto(head));
+            self.start(done_b);
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+        }
         if matches!(
             prop,
             "map"

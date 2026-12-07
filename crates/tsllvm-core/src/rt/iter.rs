@@ -49,6 +49,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_iter_close", "void", &["ptr"], Flag::LOOP),
     rt("ts_array_unknown_next", "i64", &["ptr", "i64", "ptr"], Flag::UNKNOWN),
     rt("ts_array_unknown_at", "ptr", &["ptr", "i64"], Flag::UNKNOWN).own(Own::SLOT0),
+    rt("ts_array_store_num", "void", &["ptr", "i64", "double"], Flag::UNKNOWN),
     rt("ts_array_store_unknown", "void", &["ptr", "i64", "ptr"], Flag::NONE).own(Own::DEFAULT.keeps(Keeps::Into(&[2]))),
     rt("ts_array_push_unknown", "void", &["ptr", "ptr"], Flag::NONE).own(Own::DEFAULT.keeps(Keeps::Into(&[1]))),
     rt("ts_array_require_unknown_slots", "void", &["ptr"], Flag::NONE),

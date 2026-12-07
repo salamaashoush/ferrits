@@ -5915,6 +5915,63 @@ impl<'a> Builder<'a> {
                 || !numeric_or_coercible(&lt)
                 || !numeric_or_coercible(&rt)
             {
+                // Fast-path `unknown <op> number` / `number <op> unknown`: check the
+                // `SumSlot::Box` tag inline so numeric comparisons avoid boxing the
+                // known number and calling `ts_unknown_cmp`.
+                let l_is_unk = matches!(lt.inner(), Ty::Unknown | Ty::Any);
+                let r_is_unk = matches!(rt.inner(), Ty::Unknown | Ty::Any);
+                let l_is_num = lt.is_num();
+                let r_is_num = rt.is_num();
+                if (l_is_unk && r_is_num) || (l_is_num && r_is_unk) {
+                    let unk = if l_is_unk { l.clone() } else { r.clone() };
+                    let num = if l_is_num { l.clone() } else { r.clone() };
+                    let num_repr = if l_is_num { lr } else { rr };
+                    let num_f = if num_repr == Repr::Int { self.to_f64(num) } else { num };
+                    let num_tag = self.a.tagged_slots(&Ty::Unknown)
+                        .and_then(|slots| slots.into_iter().find(|(_, s, _)| *s == crate::ty::SumSlot::Box).map(|(_, _, t)| t));
+                    if let Some(tag) = num_tag {
+                        let out = self.temp(Ty::Bool, Repr::Int);
+                        let got_tag = self.into_temp(RValue::SumTag(unk.clone()), Ty::Num, Repr::Int);
+                        let is_num = self.into_temp(
+                            RValue::Binary(BinOp::Eq, got_tag, Operand::Const(Const::Int(i64::from(tag)))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (fast, slow, done) = (self.fresh(), self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: is_num, then: fast, else_: slow });
+                        self.start(fast);
+                        let unboxed = self.into_temp(
+                            RValue::SumGet { value: unk, ty: Ty::Num, slot: crate::ty::SumSlot::Box },
+                            Ty::Num,
+                            Repr::F64,
+                        );
+                        let (a, b) = if l_is_unk { (unboxed, num_f) } else { (num_f, unboxed) };
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Binary(op, a, b)));
+                        self.terminate(Term::Goto(done));
+                        self.start(slow);
+                        let (lrv, ltt, lrr) = self.convert(RValue::Use(l), lt, lr, &Ty::Unknown, Repr::F64);
+                        let l = self.materialise(lrv, ltt, lrr);
+                        let (rrv, rtt, rrr) = self.convert(RValue::Use(r), rt, rr, &Ty::Unknown, Repr::F64);
+                        let r = self.materialise(rrv, rtt, rrr);
+                        let c = self.rt_call("ts_unknown_cmp", vec![l, r], Ty::Num, Repr::Int);
+                        let c = self.into_temp(c, Ty::Num, Repr::Int);
+                        let slow_rv = match op {
+                            BinOp::Lt => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(-1))),
+                            BinOp::Le => RValue::Binary(BinOp::Le, c, Operand::Const(Const::Int(0))),
+                            BinOp::Gt => RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(1))),
+                            BinOp::Ge => {
+                                let eq0 = self.into_temp(RValue::Binary(BinOp::Eq, c.clone(), Operand::Const(Const::Int(0))), Ty::Bool, Repr::Int);
+                                let eq1 = self.into_temp(RValue::Binary(BinOp::Eq, c, Operand::Const(Const::Int(1))), Ty::Bool, Repr::Int);
+                                RValue::Binary(BinOp::BitOr, eq0, eq1)
+                            }
+                            _ => unreachable!(),
+                        };
+                        self.emit(StmtKind::Assign(Place::Local(out), slow_rv));
+                        self.terminate(Term::Goto(done));
+                        self.start(done);
+                        return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
+                    }
+                }
                 let (lrv, ltt, lrr) = self.convert(RValue::Use(l), lt, lr, &Ty::Unknown, Repr::F64);
                 let l = self.materialise(lrv, ltt, lrr);
                 let (rrv, rtt, rrr) = self.convert(RValue::Use(r), rt, rr, &Ty::Unknown, Repr::F64);
