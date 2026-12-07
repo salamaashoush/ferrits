@@ -134,11 +134,28 @@ export class IncomingMessage extends Readable<Buffer> {
   _skipPendingData = false;
   // The request a client's response answers.
   req: unknown = null;
+  #abortController: AbortController | null = null;
 
   constructor(socket: Socket | null, streamOpts?: ReadableOptions) {
     super(streamOpts ?? (socket ? { highWaterMark: socket.readableHighWaterMark } : undefined));
     this._readableState.readingMore = true;
     this.#socket = socket;
+  }
+
+  get signal(): AbortSignal {
+    if (!this.#abortController) {
+      this.#abortController = new AbortController();
+      if (this.aborted || (this.destroyed && !this.complete)) {
+        this.#abortController.abort();
+      } else {
+        this.once("close", () => {
+          if (!this.complete && this.#abortController && !this.#abortController.signal.aborted) {
+            this.#abortController.abort();
+          }
+        });
+      }
+    }
+    return this.#abortController.signal;
   }
 
   get rawHeaders(): string[] {

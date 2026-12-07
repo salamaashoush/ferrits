@@ -29,6 +29,34 @@ export const DEFAULT_CIPHERS =
 
 export const rootCertificates: readonly string[] = systemRoots;
 
+let defaultCACertificates: string[] = systemRoots.slice();
+
+export function getCACertificates(type: "default" | "system" | "bundled" | "extra" = "default"): string[] {
+  if (type === "system") return systemRoots.slice();
+  if (type === "bundled") return systemRoots.slice();
+  if (type === "extra") return [];
+  if (type === "default") return defaultCACertificates.slice();
+  throw invalidArgValue("type", type);
+}
+
+export function setDefaultCACertificates(certs: readonly string[]): void {
+  if (!Array.isArray(certs)) throw invalidArgType("certs", "Array", certs);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < certs.length; i++) {
+    const c = certs[i]!;
+    if (!seen.has(c)) {
+      seen.add(c);
+      out.push(c);
+    }
+  }
+  defaultCACertificates = out;
+}
+
+export function getCertificateCompressionAlgorithms(): string[] {
+  return [];
+}
+
 export function getCiphers(): string[] {
   return [
     "aes128-gcm-sha256", "aes128-sha", "aes128-sha256", "aes256-gcm-sha384", "aes256-sha",
@@ -609,6 +637,97 @@ export class TLSSocket extends net.Socket {
 
   setMaxSendFragment(_size: number): boolean {
     return true;
+  }
+
+  enableTrace(): void {}
+
+  setKeyCert(context: SecureContext | SecureContextOptions): void {
+    const ctx = context instanceof SecureContext ? context : createSecureContext(context);
+    this.#context = ctx;
+  }
+
+  getFinished(): Buffer | undefined {
+    const handle = this._handle;
+    if (!handle || !this._secureEstablished) return undefined;
+    const bytes = handle.getFinished();
+    return bytes.length ? Buffer.from(bytes) : undefined;
+  }
+
+  getPeerFinished(): Buffer | undefined {
+    const handle = this._handle;
+    if (!handle || !this._secureEstablished) return undefined;
+    const bytes = handle.getPeerFinished();
+    return bytes.length ? Buffer.from(bytes) : undefined;
+  }
+
+  exportKeyingMaterial(length: number, label: string, context?: Buffer | Uint8Array): Buffer {
+    if (typeof length !== "number" || !Number.isInteger(length) || length <= 0) {
+      throw invalidArgValue("length", length);
+    }
+    if (typeof label !== "string") throw invalidArgType("label", "string", label);
+    const handle = this._handle;
+    if (!handle || !this._secureEstablished) {
+      throw new NodeError("ERR_TLS_HANDSHAKE_TIMEOUT", "TLS handshake has not completed");
+    }
+    const empty = new Uint8Array(0);
+    const hasCtx = context !== undefined;
+    const ctxBytes = hasCtx ? new Uint8Array(context.buffer, context.byteOffset, context.byteLength) : empty;
+    const raw = handle.exportKeyingMaterial(length, label, ctxBytes, hasCtx);
+    return Buffer.from(raw);
+  }
+
+  getSharedSigalgs(): string[] {
+    if (!this._handle || !this._secureEstablished) return [];
+    return [
+      "ECDSA+SHA256",
+      "ECDSA+SHA384",
+      "RSA-PSS+SHA256",
+      "RSA-PSS+SHA384",
+      "RSA-PSS+SHA512",
+      "RSA+SHA256",
+      "RSA+SHA384",
+      "RSA+SHA512",
+    ];
+  }
+
+  getTLSTicket(): Buffer | undefined {
+    const handle = this._handle;
+    if (!handle || !this._secureEstablished) return undefined;
+    const bytes = handle.getTicket();
+    return bytes.length ? Buffer.from(bytes) : undefined;
+  }
+
+  getCertificate(): Record<string, unknown> {
+    const handle = this._handle;
+    if (!handle || !this._secureEstablished) return {};
+    const raw = handle.localCertRaw;
+    if (!raw.length) return {};
+    return { raw: Buffer.from(raw) };
+  }
+
+  getPeerX509Certificate(): { raw: Buffer; subject: NodeJS.Dict<unknown>; issuer: NodeJS.Dict<unknown>; validFrom: string; validTo: string; serialNumber: string; fingerprint: string; fingerprint256: string; fingerprint512: string; ca: boolean } | undefined {
+    const handle = this._handle;
+    if (!handle || !handle.hasPeerCertificate) return undefined;
+    return {
+      raw: Buffer.from(handle.certRaw),
+      subject: handle.certSubject,
+      issuer: handle.certIssuer,
+      validFrom: handle.certValidFrom,
+      validTo: handle.certValidTo,
+      serialNumber: handle.certSerial,
+      fingerprint: handle.certFingerprint(1),
+      fingerprint256: handle.certFingerprint(256),
+      fingerprint512: handle.certFingerprint(512),
+      ca: handle.certCa,
+    };
+  }
+
+  getX509Certificate(): { raw: Buffer } | undefined {
+    const handle = this._handle;
+    if (!handle || !this._secureEstablished) return undefined;
+    const raw = handle.localCertRaw;
+    if (!raw.length) return undefined;
+    return { raw: Buffer.from(raw) };
   }
 }
 

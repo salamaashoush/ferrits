@@ -1348,3 +1348,78 @@ TsArray *ts_tls_get_session(TsWatch *w) {
   SSL_SESSION_free(sess);
   return out;
 }
+
+TsArray *ts_tls_get_finished(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  if (!t || !t->ssl) return ts_array_new(1, 0, NULL);
+  unsigned char buf[128];
+  size_t n = SSL_get_finished(t->ssl, buf, sizeof buf);
+  if (n == 0) return ts_array_new(1, 0, NULL);
+  if (n > sizeof buf) n = sizeof buf;
+  TsArray *out = ts_array_new(1, (int64_t)n, NULL);
+  memcpy(out->data, buf, n);
+  return out;
+}
+
+TsArray *ts_tls_get_peer_finished(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  if (!t || !t->ssl) return ts_array_new(1, 0, NULL);
+  unsigned char buf[128];
+  size_t n = SSL_get_peer_finished(t->ssl, buf, sizeof buf);
+  if (n == 0) return ts_array_new(1, 0, NULL);
+  if (n > sizeof buf) n = sizeof buf;
+  TsArray *out = ts_array_new(1, (int64_t)n, NULL);
+  memcpy(out->data, buf, n);
+  return out;
+}
+
+TsArray *ts_tls_export_keying_material(TsWatch *w, double length, TsString *label,
+                                       TsArray *context, int32_t has_context) {
+  TsTls *t = tls_of(w);
+  int64_t len = (int64_t)length;
+  if (!t || !t->ssl || len <= 0) return ts_array_new(1, 0, NULL);
+  TsArray *out = ts_array_new(1, len, NULL);
+  const char *lbl = label ? ts_str_flatten(label) : "";
+  size_t lbl_len = label ? (size_t)label->len : 0;
+  const uint8_t *ctx_p = (has_context && context && context->len > 0)
+                             ? (const uint8_t *)context->data
+                             : NULL;
+  size_t ctx_n = (has_context && context && context->len > 0)
+                     ? (size_t)context->len
+                     : 0;
+  int ok = SSL_export_keying_material(t->ssl, (uint8_t *)out->data, (size_t)len,
+                                      lbl, lbl_len, ctx_p, ctx_n, has_context ? 1 : 0);
+  if (!ok) {
+    ERR_clear_error();
+    ts_array_drop(out);
+    return ts_array_new(1, 0, NULL);
+  }
+  return out;
+}
+
+TsArray *ts_tls_get_ticket(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  if (!t || !t->ssl) return ts_array_new(1, 0, NULL);
+  SSL_SESSION *sess = t->session ? (SSL_SESSION_up_ref(t->session), t->session) : SSL_get1_session(t->ssl);
+  if (!sess) return ts_array_new(1, 0, NULL);
+  const uint8_t *ticket = NULL;
+  size_t len = 0;
+  SSL_SESSION_get0_ticket(sess, &ticket, &len);
+  TsArray *out = ts_array_new(1, (int64_t)len, NULL);
+  if (len && ticket) memcpy(out->data, ticket, len);
+  SSL_SESSION_free(sess);
+  return out;
+}
+
+TsArray *ts_tls_local_cert_raw(TsWatch *w) {
+  TsTls *t = tls_of(w);
+  if (!t || !t->ssl) return ts_array_new(1, 0, NULL);
+  X509 *cert = SSL_get_certificate(t->ssl);
+  if (!cert) return ts_array_new(1, 0, NULL);
+  int len = i2d_X509(cert, NULL);
+  if (len <= 0) return ts_array_new(1, 0, NULL);
+  TsArray *out = ts_array_new(1, (int64_t)len, NULL);
+  unsigned char *p = (unsigned char *)out->data;
+  i2d_X509(cert, &p);
+  return out;
+}

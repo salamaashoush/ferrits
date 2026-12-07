@@ -67,4 +67,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     // connection with no ticket has no session.
     rt("ts_tls_root_certificates", "ptr", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_tls_get_session", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_get_finished", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_get_peer_finished", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_export_keying_material", "ptr", &["ptr", "double", "ptr", "ptr", "i32"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_get_ticket", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_tls_local_cert_raw", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
 ];

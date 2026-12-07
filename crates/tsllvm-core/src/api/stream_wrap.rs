@@ -48,6 +48,12 @@ members! {
         prop tlsCipher() -> Str = Lower::Rt("ts_tls_cipher", &[Recv]);
         prop tlsCipherStandard() -> Str = Lower::Rt("ts_tls_cipher_standard", &[Recv]);
         fn getSession() -> Buffer = Lower::Rt("ts_tls_get_session", &[Recv]);
+        fn getFinished() -> Buffer = Lower::Rt("ts_tls_get_finished", &[Recv]);
+        fn getPeerFinished() -> Buffer = Lower::Rt("ts_tls_get_peer_finished", &[Recv]);
+        fn exportKeyingMaterial(Num, Str, Bytes, Bool) -> Buffer =
+            Lower::Rt("ts_tls_export_keying_material", &[Recv, At(0), At(1), At(2), At(3)]);
+        fn getTicket() -> Buffer = Lower::Rt("ts_tls_get_ticket", &[Recv]);
+        prop localCertRaw() -> Buffer = Lower::Rt("ts_tls_local_cert_raw", &[Recv]);
         // The peer's certificate a field at a time, which `TLSSocket`'s
         // `getPeerCertificate` puts together.
         prop certSubject() -> (Record<Unknown>) = Lower::Rt("ts_tls_cert_subject", &[Recv]);

@@ -79,6 +79,7 @@ pub static NODE_OVERLAYS: &[(&str, &str)] = &[
     ("timers", "lib/node/timers.ts"),
     ("util", "lib/node/util.ts"),
     ("os", "lib/node/os.ts"),
+    ("dns", "lib/node/dns.ts"),
     ("dns/promises", "lib/node/dns/promises.ts"),
     ("module", "lib/node/module.ts"),
     ("perf_hooks", "lib/node/perf_hooks.ts"),
