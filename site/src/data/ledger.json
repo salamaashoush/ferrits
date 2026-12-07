@@ -35,12 +35,12 @@
   ],
   "counts": {
     "all": {
-      "built": 6220,
+      "built": 6345,
       "declared": 1046,
-      "undeclared": 781,
+      "undeclared": 776,
       "no-type": 155,
       "no-module": 165,
-      "unclear": 771,
+      "unclear": 651,
       "total": 9138
     },
     "realms": {
@@ -63,12 +63,12 @@
         "total": 584
       },
       "node": {
-        "built": 1624,
+        "built": 1749,
         "declared": 63,
-        "undeclared": 689,
+        "undeclared": 684,
         "no-type": 49,
         "no-module": 165,
-        "unclear": 545,
+        "unclear": 425,
         "total": 3135
       },
       "tsllvm": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 2366,
-        "refused": 247,
+        "built": 2409,
+        "refused": 329,
         "failed": 0,
-        "probed": 2613
+        "probed": 2738
       },
       "wasm32-wasip2": {
-        "built": 2570,
+        "built": 2695,
         "refused": 43,
         "failed": 0,
-        "probed": 2613
+        "probed": 2738
       },
       "wasm32-wasip3": {
-        "built": 2570,
+        "built": 2695,
         "refused": 43,
         "failed": 0,
-        "probed": 2613
+        "probed": 2738
       },
       "wasm32-wasip1-threads": {
-        "built": 2388,
-        "refused": 225,
+        "built": 2431,
+        "refused": 307,
         "failed": 0,
-        "probed": 2613
+        "probed": 2738
       }
     }
   },
@@ -27231,12 +27231,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolve",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27244,12 +27249,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolve4",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27257,12 +27267,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolve6",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27270,12 +27285,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolveAny",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27283,12 +27303,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolveCaa",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27296,12 +27321,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolveCname",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27309,12 +27339,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolveMx",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27322,12 +27357,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolveNaptr",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27335,12 +27375,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolveNs",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27348,12 +27393,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolvePtr",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27361,12 +27411,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolveSoa",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27374,12 +27429,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolveSrv",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27387,12 +27447,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolveTlsa",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27400,12 +27465,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "resolveTxt",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27413,12 +27483,17 @@
       "surface": "node:dns.Resolver.prototype",
       "name": "reverse",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28249,12 +28324,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolve",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28262,12 +28342,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolve4",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28275,12 +28360,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolve6",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28288,12 +28378,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolveAny",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28301,12 +28396,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolveCaa",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28314,12 +28414,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolveCname",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28327,12 +28432,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolveMx",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28340,12 +28450,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolveNaptr",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28353,12 +28468,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolveNs",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28366,12 +28486,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolvePtr",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28379,12 +28504,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolveSoa",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28392,12 +28522,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolveSrv",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28405,12 +28540,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolveTlsa",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28418,12 +28558,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "resolveTxt",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -28431,12 +28576,17 @@
       "surface": "node:dns/promises.Resolver.prototype",
       "name": "reverse",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33916,12 +34066,17 @@
       "surface": "node:http",
       "name": "setGlobalProxyFromEnv",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`setGlobalProxyFromEnv` is not exported by node:http",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34381,7 +34536,7 @@
       "name": "addTrailers",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "reason": "`OutgoingMessage.addTrailers` expects 1 argument(s), got 3",
       "engines": [
         "node"
       ],
@@ -34393,12 +34548,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "appendHeader",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`'s parser: WASI preview 1 has no socket for a message to arrive on; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http`'s parser: WASI preview 1 has no socket for a message to arrive on; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34406,12 +34566,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "closed",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34419,12 +34584,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "connection",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34432,12 +34602,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "cork",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34445,12 +34620,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "destroy",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34458,12 +34638,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "end",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34471,12 +34656,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "errored",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34484,12 +34674,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "flushHeaders",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34497,12 +34692,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "getHeader",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34510,12 +34710,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "getHeaderNames",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34523,12 +34728,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "getHeaders",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34536,12 +34746,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "getRawHeaderNames",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34549,12 +34764,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "hasHeader",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34562,12 +34782,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "headersSent",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34576,7 +34801,7 @@
       "name": "pipe",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "reason": "`OutgoingMessage.pipe` expects 1 argument(s), got 3",
       "engines": [
         "node"
       ],
@@ -34588,12 +34813,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "removeHeader",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34601,12 +34831,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "setHeader",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`'s parser: WASI preview 1 has no socket for a message to arrive on; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http`'s parser: WASI preview 1 has no socket for a message to arrive on; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34615,7 +34850,7 @@
       "name": "setHeaders",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "reason": "`OutgoingMessage.setHeaders` expects 1 argument(s), got 3",
       "engines": [
         "node"
       ],
@@ -34627,12 +34862,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "setTimeout",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34640,12 +34880,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "socket",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34653,12 +34898,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "uncork",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34666,12 +34916,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "writableCorked",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34679,12 +34934,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "writableEnded",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34692,12 +34952,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "writableFinished",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34705,12 +34970,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "writableHighWaterMark",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34718,12 +34988,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "writableLength",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34731,12 +35006,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "writableNeedDrain",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34744,12 +35024,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "writableObjectMode",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -34757,12 +35042,17 @@
       "surface": "node:http.OutgoingMessage.prototype",
       "name": "write",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -35996,12 +36286,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "aborted",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36009,12 +36304,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "authority",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36022,12 +36322,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "complete",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36035,12 +36340,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "connection",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36048,12 +36358,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "headers",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36061,12 +36376,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "httpVersion",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36074,12 +36394,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "httpVersionMajor",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36087,12 +36412,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "httpVersionMinor",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36100,12 +36430,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "method",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36113,12 +36448,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "rawHeaders",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36126,12 +36466,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "rawTrailers",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36139,12 +36484,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "scheme",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36152,12 +36502,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "setTimeout",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36165,12 +36520,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "socket",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36178,12 +36538,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "stream",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36191,12 +36556,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "trailers",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36204,12 +36574,17 @@
       "surface": "node:http2.Http2ServerRequest.prototype",
       "name": "url",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36217,12 +36592,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "addTrailers",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36230,12 +36610,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "appendHeader",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36243,12 +36628,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "connection",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36256,8 +36646,8 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "cork",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "undeclared",
+      "reason": "`Http2ServerResponse` has no method `cork`",
       "engines": [
         "node"
       ],
@@ -36269,8 +36659,8 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "createPushResponse",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "undeclared",
+      "reason": "`Http2ServerResponse` has no method `createPushResponse`",
       "engines": [
         "node"
       ],
@@ -36282,12 +36672,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "destroy",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36295,12 +36690,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "end",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36308,12 +36708,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "finished",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36321,8 +36726,8 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "flushHeaders",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "undeclared",
+      "reason": "`Http2ServerResponse` has no method `flushHeaders`",
       "engines": [
         "node"
       ],
@@ -36334,12 +36739,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "getHeader",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36347,12 +36757,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "getHeaderNames",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36360,12 +36775,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "getHeaders",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36373,12 +36793,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "hasHeader",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36386,12 +36811,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "headersSent",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36399,12 +36829,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "removeHeader",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36412,12 +36847,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "sendDate",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36425,12 +36865,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "setHeader",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36438,12 +36883,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "setTimeout",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36451,8 +36901,8 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "setTrailer",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "undeclared",
+      "reason": "`Http2ServerResponse` has no method `setTrailer`",
       "engines": [
         "node"
       ],
@@ -36464,12 +36914,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "socket",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36477,12 +36932,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "statusCode",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36490,12 +36950,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "statusMessage",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36503,12 +36968,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "stream",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36516,8 +36986,8 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "uncork",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "undeclared",
+      "reason": "`Http2ServerResponse` has no method `uncork`",
       "engines": [
         "node"
       ],
@@ -36529,12 +36999,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writableCorked",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36542,12 +37017,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writableEnded",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36555,12 +37035,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writableFinished",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36568,12 +37053,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writableHighWaterMark",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36581,12 +37071,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writableLength",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36594,12 +37089,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writableNeedDrain",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36607,8 +37107,8 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writableObjectMode",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "undeclared",
+      "reason": "`Http2ServerResponse` has no property `writableObjectMode`",
       "engines": [
         "node"
       ],
@@ -36620,12 +37120,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "write",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36633,12 +37138,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writeContinue",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36646,12 +37156,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writeEarlyHints",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36659,12 +37174,17 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writeHead",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http2`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -36672,8 +37192,8 @@
       "surface": "node:http2.Http2ServerResponse.prototype",
       "name": "writeInformation",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "undeclared",
+      "reason": "`Http2ServerResponse` has no method `writeInformation`",
       "engines": [
         "node"
       ],
@@ -42389,12 +42909,17 @@
       "surface": "node:net",
       "name": "BoundSocket",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`BoundSocket` is not exported by node:net",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -42654,12 +43179,17 @@
       "surface": "node:net.BoundSocket.prototype",
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -42667,12 +43197,17 @@
       "surface": "node:net.BoundSocket.prototype",
       "name": "address",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -42680,12 +43215,17 @@
       "surface": "node:net.BoundSocket.prototype",
       "name": "close",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -42693,12 +43233,17 @@
       "surface": "node:net.BoundSocket.prototype",
       "name": "fd",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:net`'s socket handle: WASI preview 1 has no `connect` and no `listen`; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -42706,12 +43251,17 @@
       "surface": "node:net.BoundSocket.prototype",
       "name": "isPipe",
       "kind": "accessor",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57277,12 +57827,17 @@
       "surface": "node:url",
       "name": "URLPattern",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`URLPattern` is not a class",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57308,12 +57863,17 @@
       "surface": "node:url",
       "name": "Url",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`Url` is not a class",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57321,12 +57881,17 @@
       "surface": "node:url",
       "name": "domainToASCII",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`url.domainToASCII` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57334,12 +57899,17 @@
       "surface": "node:url",
       "name": "domainToUnicode",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`url.domainToUnicode` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57365,12 +57935,17 @@
       "surface": "node:url",
       "name": "fileURLToPathBuffer",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`url.fileURLToPathBuffer` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57378,12 +57953,17 @@
       "surface": "node:url",
       "name": "format",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`url.format` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57391,12 +57971,17 @@
       "surface": "node:url",
       "name": "parse",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`url.parse` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57422,12 +58007,17 @@
       "surface": "node:url",
       "name": "resolve",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`url.resolve` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57435,12 +58025,17 @@
       "surface": "node:url",
       "name": "resolveObject",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`url.resolveObject` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57448,12 +58043,17 @@
       "surface": "node:url",
       "name": "urlToHttpOptions",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`url.urlToHttpOptions` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57461,12 +58061,17 @@
       "surface": "node:url.Url.prototype",
       "name": "format",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57474,12 +58079,17 @@
       "surface": "node:url.Url.prototype",
       "name": "parse",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57487,12 +58097,17 @@
       "surface": "node:url.Url.prototype",
       "name": "parseHost",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57500,12 +58115,17 @@
       "surface": "node:url.Url.prototype",
       "name": "resolve",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57513,12 +58133,17 @@
       "surface": "node:url.Url.prototype",
       "name": "resolveObject",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "no receiver could be written for this surface",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",

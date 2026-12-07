@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **6220** built
+- **6345** built
 - **1046** declared and refused by name
-- **781** refused, and not in the API table at all
+- **776** refused, and not in the API table at all
 - **155** on a type that does not exist here
 - **165** on a module this compiler does not implement
-- **771** known to the checker, no probe could call them
+- **651** known to the checker, no probe could call them
 - 9138 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,19 +31,19 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 2366 of 2613 built members compile, 247 refused by name
+### `wasm32-wasip1`: 2409 of 2738 built members compile, 329 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
-- `node:dns`, 19: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:dns/promises`, 17: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:dns`, 33: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:dns/promises`, 31: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
-- `node:http`, 38: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:http2`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http`, 42: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http2`, 49: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:https`, 12: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:net`, 36: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:net`, 40: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:tls`, 33: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
@@ -52,7 +52,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 2570 of 2613 built members compile, 43 refused by name
+### `wasm32-wasip2`: 2695 of 2738 built members compile, 43 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -64,7 +64,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 2570 of 2613 built members compile, 43 refused by name
+### `wasm32-wasip3`: 2695 of 2738 built members compile, 43 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -76,19 +76,19 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 2388 of 2613 built members compile, 225 refused by name
+### `wasm32-wasip1-threads`: 2431 of 2738 built members compile, 307 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
-- `node:dns`, 19: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:dns/promises`, 17: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:dns`, 33: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:dns/promises`, 31: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
-- `node:http`, 38: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:http2`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http`, 42: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http2`, 49: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:https`, 12: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:net`, 36: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:net`, 40: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:tls`, 33: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
@@ -1319,44 +1319,14 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:diagnostics_channel.Channel.prototype.unbindStore` undeclared: `Channel$unknown` has no method `unbindStore`
 - `node:diagnostics_channel.Channel.prototype.withStoreScope` undeclared: `Channel$unknown` has no method `withStoreScope`
 
-### `node:dns`: 48 of 65 built
+### `node:dns`: 63 of 65 built
 
 - `lookup` unclear: `lookup` needs its callback, which is its last argument
 - `lookupService` unclear: expected `number`, found `() => void`
-- `node:dns.Resolver.prototype.resolve` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolve4` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolve6` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolveAny` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolveCaa` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolveCname` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolveMx` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolveNaptr` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolveNs` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolvePtr` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolveSoa` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolveSrv` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolveTlsa` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.resolveTxt` unclear: no receiver could be written for this surface
-- `node:dns.Resolver.prototype.reverse` unclear: no receiver could be written for this surface
 
-### `node:dns/promises`: 45 of 61 built
+### `node:dns/promises`: 60 of 61 built
 
 - `lookupService` unclear: `dns/promises.lookupService` needs 2 arguments
-- `node:dns/promises.Resolver.prototype.resolve` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolve4` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolve6` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolveAny` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolveCaa` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolveCname` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolveMx` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolveNaptr` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolveNs` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolvePtr` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolveSoa` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolveSrv` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolveTlsa` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.resolveTxt` unclear: no receiver could be written for this surface
-- `node:dns/promises.Resolver.prototype.reverse` unclear: no receiver could be written for this surface
 
 ### `node:domain`: 0 of 12 built
 
@@ -1501,14 +1471,13 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:fs/promises`: 32 of 32 built
 
 
-### `node:http`: 42 of 150 built
+### `node:http`: 70 of 150 built
 
 - `CloseEvent` undeclared: `http.CloseEvent` is not supported
 - `IncomingMessage` unclear: this constructor expects at least 1 argument(s), got 0
 - `MessageEvent` undeclared: `http.MessageEvent` is not supported
 - `ServerResponse` unclear: this constructor expects at least 1 argument(s), got 0
 - `WebSocket` undeclared: `http.WebSocket` is not supported
-- `setGlobalProxyFromEnv` undeclared: `setGlobalProxyFromEnv` is not exported by node:http
 - `node:http.Agent.prototype.addRequest` unclear: `Agent.addRequest` expects 2 argument(s), got 3
 - `node:http.Agent.prototype.createConnection` unclear: `Agent.createConnection` expects 1..2 argument(s), got 3
 - `node:http.Agent.prototype.createSocket` unclear: expected `ClientRequest`, found `string`
@@ -1516,36 +1485,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:http.Agent.prototype.removeSocket` unclear: `Agent.removeSocket` expects 2 argument(s), got 3
 - `node:http.Agent.prototype.reuseSocket` unclear: `Agent.reuseSocket` expects 2 argument(s), got 3
 - `node:http.ClientRequest.prototype.onSocket` unclear: `ClientRequest.onSocket` expects 1..2 argument(s), got 3
-- `node:http.OutgoingMessage.prototype.addTrailers` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.appendHeader` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.closed` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.connection` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.cork` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.destroy` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.end` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.errored` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.flushHeaders` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.getHeader` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.getHeaderNames` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.getHeaders` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.getRawHeaderNames` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.hasHeader` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.headersSent` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.pipe` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.removeHeader` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.setHeader` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.setHeaders` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.setTimeout` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.socket` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.uncork` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.writableCorked` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.writableEnded` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.writableFinished` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.writableHighWaterMark` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.writableLength` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.writableNeedDrain` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.writableObjectMode` unclear: no receiver could be written for this surface
-- `node:http.OutgoingMessage.prototype.write` unclear: no receiver could be written for this surface
+- `node:http.OutgoingMessage.prototype.addTrailers` unclear: `OutgoingMessage.addTrailers` expects 1 argument(s), got 3
+- `node:http.OutgoingMessage.prototype.pipe` unclear: `OutgoingMessage.pipe` expects 1 argument(s), got 3
+- `node:http.OutgoingMessage.prototype.setHeaders` unclear: `OutgoingMessage.setHeaders` expects 1 argument(s), got 3
 - `node:http.STATUS_CODES.100` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.101` unclear: no probe could be written for this name
 - `node:http.STATUS_CODES.102` unclear: no probe could be written for this name
@@ -1612,64 +1554,18 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:http.ServerResponse.prototype.assignSocket` unclear: `ServerResponse.assignSocket` expects 1 argument(s), got 3
 - `node:http.ServerResponse.prototype.detachSocket` unclear: `ServerResponse.detachSocket` expects 1 argument(s), got 3
 
-### `node:http2`: 260 of 316 built
+### `node:http2`: 306 of 316 built
 
 - `Http2ServerRequest` unclear: `new Http2ServerRequest` expects 3..3 argument(s), got 0
 - `Http2ServerResponse` unclear: `new Http2ServerResponse` expects 2..2 argument(s), got 0
 - `performServerHandshake` unclear: expected `Socket$2`, found `string`
-- `node:http2.Http2ServerRequest.prototype.aborted` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.authority` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.complete` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.connection` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.headers` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.httpVersion` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.httpVersionMajor` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.httpVersionMinor` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.method` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.rawHeaders` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.rawTrailers` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.scheme` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.setTimeout` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.socket` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.stream` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.trailers` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerRequest.prototype.url` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.addTrailers` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.appendHeader` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.connection` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.cork` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.createPushResponse` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.destroy` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.end` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.finished` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.flushHeaders` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.getHeader` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.getHeaderNames` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.getHeaders` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.hasHeader` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.headersSent` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.removeHeader` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.sendDate` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.setHeader` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.setTimeout` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.setTrailer` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.socket` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.statusCode` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.statusMessage` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.stream` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.uncork` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writableCorked` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writableEnded` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writableFinished` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writableHighWaterMark` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writableLength` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writableNeedDrain` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writableObjectMode` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.write` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writeContinue` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writeEarlyHints` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writeHead` unclear: no receiver could be written for this surface
-- `node:http2.Http2ServerResponse.prototype.writeInformation` unclear: no receiver could be written for this surface
+- `node:http2.Http2ServerResponse.prototype.cork` undeclared: `Http2ServerResponse` has no method `cork`
+- `node:http2.Http2ServerResponse.prototype.createPushResponse` undeclared: `Http2ServerResponse` has no method `createPushResponse`
+- `node:http2.Http2ServerResponse.prototype.flushHeaders` undeclared: `Http2ServerResponse` has no method `flushHeaders`
+- `node:http2.Http2ServerResponse.prototype.setTrailer` undeclared: `Http2ServerResponse` has no method `setTrailer`
+- `node:http2.Http2ServerResponse.prototype.uncork` undeclared: `Http2ServerResponse` has no method `uncork`
+- `node:http2.Http2ServerResponse.prototype.writableObjectMode` undeclared: `Http2ServerResponse` has no property `writableObjectMode`
+- `node:http2.Http2ServerResponse.prototype.writeInformation` undeclared: `Http2ServerResponse` has no method `writeInformation`
 
 ### `node:https`: 12 of 14 built
 
@@ -1711,14 +1607,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:module.SourceMap.prototype.lineLengths` unclear: no receiver could be written for this surface
 - `node:module.SourceMap.prototype.payload` unclear: no receiver could be written for this surface
 
-### `node:net`: 49 of 55 built
+### `node:net`: 55 of 55 built
 
-- `BoundSocket` undeclared: `BoundSocket` is not exported by node:net
-- `node:net.BoundSocket.prototype.Symbol(Symbol.dispose)` unclear: no receiver could be written for this surface
-- `node:net.BoundSocket.prototype.address` unclear: no receiver could be written for this surface
-- `node:net.BoundSocket.prototype.close` unclear: no receiver could be written for this surface
-- `node:net.BoundSocket.prototype.fd` unclear: no receiver could be written for this surface
-- `node:net.BoundSocket.prototype.isPipe` unclear: no receiver could be written for this surface
 
 ### `node:os`: 146 of 146 built
 
@@ -2176,23 +2066,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:tty.WriteStream.prototype.isTTY` unclear: no receiver could be written for this surface
 - `node:tty.WriteStream.prototype.moveCursor` unclear: no receiver could be written for this surface
 
-### `node:url`: 4 of 19 built
+### `node:url`: 19 of 19 built
 
-- `URLPattern` undeclared: `URLPattern` is not a class
-- `Url` undeclared: `Url` is not a class
-- `domainToASCII` undeclared: `url.domainToASCII` is not supported
-- `domainToUnicode` undeclared: `url.domainToUnicode` is not supported
-- `fileURLToPathBuffer` undeclared: `url.fileURLToPathBuffer` is not supported
-- `format` undeclared: `url.format` is not supported
-- `parse` undeclared: `url.parse` is not supported
-- `resolve` undeclared: `url.resolve` is not supported
-- `resolveObject` undeclared: `url.resolveObject` is not supported
-- `urlToHttpOptions` undeclared: `url.urlToHttpOptions` is not supported
-- `node:url.Url.prototype.format` unclear: no receiver could be written for this surface
-- `node:url.Url.prototype.parse` unclear: no receiver could be written for this surface
-- `node:url.Url.prototype.parseHost` unclear: no receiver could be written for this surface
-- `node:url.Url.prototype.resolve` unclear: no receiver could be written for this surface
-- `node:url.Url.prototype.resolveObject` unclear: no receiver could be written for this surface
 
 ### `node:util`: 61 of 93 built
 
