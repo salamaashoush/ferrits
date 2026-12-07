@@ -108,10 +108,29 @@ members! {
         // where the safer one lives, that name being ours to decide.
         opt0 bind(Num, Str) -> (Promise<Void>) =
             Lower::Rt("ts_udp_bind_to", &[Recv, AtOr(1, S("")), AtOr(0, F(0.0)), Const(B(false))]);
-        fn send(Bytes, Num, Str) -> Bool =
-            Lower::Rt("ts_udp_send_to", &[Recv, At(0), At(1), At(2)]);
+        opt0 bindSync(Num, Str) -> Void =
+            Lower::Rt("ts_udp_bind_sync", &[Recv, AtOr(1, S("")), AtOr(0, F(0.0))]);
+        opt1 connect(Num, Str) -> (Promise<Void>) =
+            Lower::Rt("ts_udp_connect", &[Recv, At(0), AtOr(1, S(""))]);
+        opt1 connectSync(Num, Str) -> Void =
+            Lower::Rt("ts_udp_connect_sync", &[Recv, At(0), AtOr(1, S(""))]);
+        fn disconnect() -> Void = Lower::Rt("ts_udp_disconnect", &[Recv]);
+        opt1 send(Bytes, Num, Str) -> Bool =
+            Lower::Rt("ts_udp_send_to", &[Recv, At(0), AtOr(1, F(0.0)), AtOr(2, S(""))]);
+        opt1 sendto(Bytes, Num, Str) -> Bool =
+            Lower::Rt("ts_udp_send_to", &[Recv, At(0), AtOr(1, F(0.0)), AtOr(2, S(""))]);
         fn close() -> (Promise<Void>) = Lower::Rt("ts_udp_close", &[Recv]);
         fn address() -> _ from udp_address = Lower::Rt("ts_udp_address_info", &[Recv, Ops]);
+        fn remoteAddress() -> _ from udp_address = Lower::Rt("ts_udp_remote_address_info", &[Recv, Ops]);
+
+        fn getRecvBufferSize() -> Num = Lower::Rt("ts_udp_get_recv_buf", &[Recv]);
+        fn setRecvBufferSize(Num) -> Void = Lower::Rt("ts_udp_set_recv_buf", &[Recv, At(0)]);
+        fn getSendBufferSize() -> Num = Lower::Rt("ts_udp_get_send_buf", &[Recv]);
+        fn setSendBufferSize(Num) -> Void = Lower::Rt("ts_udp_set_send_buf", &[Recv, At(0)]);
+        fn getSendQueueSize() -> Num = Lower::Rt("ts_udp_get_send_queue_size", &[Recv]);
+        fn getSendQueueCount() -> Num = Lower::Rt("ts_udp_get_send_queue_count", &[Recv]);
+        fn ref() -> Self = Lower::Rt("ts_udp_ref", &[Recv]);
+        fn unref() -> Self = Lower::Rt("ts_udp_unref", &[Recv]);
 
         fn setBroadcast(Bool) -> Void =
             Lower::Rt("ts_udp_set_broadcast", &[Recv, At(0)]);
@@ -120,9 +139,15 @@ members! {
             Lower::Rt("ts_udp_set_multicast_ttl", &[Recv, At(0)]);
         fn setMulticastLoopback(Bool) -> Void =
             Lower::Rt("ts_udp_set_multicast_loopback", &[Recv, At(0)]);
+        fn setMulticastInterface(Str) -> Void =
+            Lower::Rt("ts_udp_set_multicast_interface", &[Recv, At(0)]);
         opt1 addMembership(Str, Str) -> Bool =
             Lower::Rt("ts_udp_add_membership", &[Recv, At(0), AtOr(1, S(""))]);
         opt1 dropMembership(Str, Str) -> Bool =
             Lower::Rt("ts_udp_drop_membership", &[Recv, At(0), AtOr(1, S(""))]);
+        opt2 addSourceSpecificMembership(Str, Str, Str) -> Void =
+            Lower::Rt("ts_udp_add_ssm", &[Recv, At(0), At(1), AtOr(2, S(""))]);
+        opt2 dropSourceSpecificMembership(Str, Str, Str) -> Void =
+            Lower::Rt("ts_udp_drop_ssm", &[Recv, At(0), At(1), AtOr(2, S(""))]);
     }
 }

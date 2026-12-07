@@ -1657,3 +1657,299 @@ export function connect(arg0: number | string | NetConnectOpts, arg1?: string | 
 }
 
 export const createConnection: typeof connect = connect;
+
+interface BlockRule {
+  kind: "address" | "range" | "subnet";
+  family: IPVersion;
+  start: number[];
+  end: number[];
+  text: string;
+}
+
+function parseIpv4Word(addr: string): number | null {
+  const parts = addr.split(".");
+  if (parts.length !== 4) return null;
+  let out = 0;
+  for (let i = 0; i < 4; i++) {
+    const p = parts[i]!;
+    if (p.length === 0 || (p.length > 1 && p[0] === "0")) return null;
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    out = ((out * 256) + n) >>> 0;
+  }
+  return out;
+}
+
+function parseIpv6Words(addr: string): number[] | null {
+  const zone = addr.indexOf("%");
+  const clean = zone >= 0 ? addr.slice(0, zone) : addr;
+  const halves = clean.split("::");
+  if (halves.length > 2) return null;
+  const parseSide = (s: string): number[] | null => {
+    if (s === "") return [];
+    const groups = s.split(":");
+    const vals: number[] = [];
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i]!;
+      if (g.includes(".")) {
+        if (i !== groups.length - 1) return null;
+        const v4 = parseIpv4Word(g);
+        if (v4 === null) return null;
+        vals.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (g.length === 0 || g.length > 4) return null;
+        const n = parseInt(g, 16);
+        if (!Number.isInteger(n) || n < 0 || n > 0xffff) return null;
+        vals.push(n);
+      }
+    }
+    return vals;
+  };
+  const left = parseSide(halves[0]!);
+  if (left === null) return null;
+  let groups16: number[];
+  if (halves.length === 1) {
+    if (left.length !== 8) return null;
+    groups16 = left;
+  } else {
+    const right = parseSide(halves[1]!);
+    if (right === null) return null;
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups16 = [...left];
+    for (let i = 0; i < missing; i++) groups16.push(0);
+    groups16.push(...right);
+  }
+  return [
+    (((groups16[0]! << 16) | groups16[1]!) >>> 0),
+    (((groups16[2]! << 16) | groups16[3]!) >>> 0),
+    (((groups16[4]! << 16) | groups16[5]!) >>> 0),
+    (((groups16[6]! << 16) | groups16[7]!) >>> 0),
+  ];
+}
+
+function parseBlockAddr(
+  input: string | SocketAddress,
+  familyHint?: IPVersion,
+): { family: IPVersion; canonical: string; words: number[] } {
+  let addr: string;
+  let family: IPVersion;
+  if (input instanceof SocketAddress) {
+    addr = input.address;
+    family = input.family;
+  } else {
+    if (typeof input !== "string") throw invalidArgType("address", "string", input);
+    const f = familyHint === undefined ? "ipv4" : String(familyHint).toLowerCase();
+    if (f !== "ipv4" && f !== "ipv6") throw invalidArgValue("type", familyHint);
+    family = f;
+    addr = input;
+  }
+  const canon = canonical(addr, family === "ipv6" ? 6 : 4);
+  if (canon === "") throw new NodeError("ERR_INVALID_IP_ADDRESS", `Invalid IP address: ${addr}`);
+  if (family === "ipv4") {
+    const v4 = parseIpv4Word(canon);
+    if (v4 === null) throw new NodeError("ERR_INVALID_IP_ADDRESS", `Invalid IP address: ${addr}`);
+    return { family: "ipv4", canonical: canon, words: [0, 0, 0x0000ffff, v4] };
+  }
+  const v6 = parseIpv6Words(canon);
+  if (v6 === null) throw new NodeError("ERR_INVALID_IP_ADDRESS", `Invalid IP address: ${addr}`);
+  return { family: "ipv6", canonical: canon, words: v6 };
+}
+
+function cmp128(a: number[], b: number[]): number {
+  for (let i = 0; i < 4; i++) {
+    if (a[i]! < b[i]!) return -1;
+    if (a[i]! > b[i]!) return 1;
+  }
+  return 0;
+}
+
+function subnetBounds(words: number[], prefixBits: number): [number[], number[]] {
+  const start: number[] = [0, 0, 0, 0];
+  const end: number[] = [0, 0, 0, 0];
+  let rem = prefixBits;
+  for (let i = 0; i < 4; i++) {
+    const w = words[i]!;
+    if (rem >= 32) {
+      start[i] = w;
+      end[i] = w;
+      rem -= 32;
+    } else if (rem <= 0) {
+      start[i] = 0;
+      end[i] = 0xffffffff;
+    } else {
+      const mask = (0xffffffff << (32 - rem)) >>> 0;
+      const inv = (~mask) >>> 0;
+      start[i] = (w & mask) >>> 0;
+      end[i] = (start[i]! | inv) >>> 0;
+      rem = 0;
+    }
+  }
+  return [start, end];
+}
+
+export class BlockList {
+  #rules: BlockRule[] = [];
+
+  static readonly PRIVATE_RANGES: readonly string[] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "::1/128",
+    "169.254.0.0/16",
+    "fe80::/10",
+    "fc00::/7",
+  ];
+
+  static isBlockList(value: unknown): value is BlockList {
+    return value instanceof BlockList;
+  }
+
+  get rules(): string[] {
+    return this.#rules.map((r) => r.text);
+  }
+
+  get size(): number {
+    return this.#rules.length;
+  }
+
+  addAddress(address: string | SocketAddress, type: IPVersion = "ipv4"): void {
+    const parsed = parseBlockAddr(address, type);
+    const label = parsed.family === "ipv6" ? "IPv6" : "IPv4";
+    const text = `Address: ${label} ${parsed.canonical}`;
+    if (this.#rules.some((r) => r.text === text)) return;
+    this.#rules.push({ kind: "address", family: parsed.family, start: parsed.words, end: parsed.words, text });
+  }
+
+  addAddresses(addresses: Iterable<string | SocketAddress>, type: IPVersion = "ipv4"): void {
+    for (const addr of addresses) this.addAddress(addr, type);
+  }
+
+  addRange(start: string | SocketAddress, end: string | SocketAddress, type: IPVersion = "ipv4"): void {
+    const s = parseBlockAddr(start, type);
+    const e = parseBlockAddr(end, type);
+    if (s.family !== e.family) {
+      throw new NodeError("ERR_INVALID_ARG_VALUE", "start and end addresses must have the same family");
+    }
+    if (cmp128(s.words, e.words) > 0) {
+      throw new NodeError("ERR_INVALID_ARG_VALUE", "start must be less than or equal to end");
+    }
+    const label = s.family === "ipv6" ? "IPv6" : "IPv4";
+    const text = `Range: ${label} ${s.canonical}-${e.canonical}`;
+    if (this.#rules.some((r) => r.text === text)) return;
+    this.#rules.push({ kind: "range", family: s.family, start: s.words, end: e.words, text });
+  }
+
+  addSubnet(net: string | SocketAddress, prefix: number, type: IPVersion = "ipv4"): void {
+    const parsed = parseBlockAddr(net, type);
+    const maxPrefix = parsed.family === "ipv6" ? 128 : 32;
+    if (typeof prefix !== "number") throw invalidArgType("prefix", "number", prefix);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > maxPrefix) {
+      throw outOfRange("prefix", `>= 0 && <= ${maxPrefix}`, prefix);
+    }
+    const bits = parsed.family === "ipv6" ? prefix : 96 + prefix;
+    const [start, end] = subnetBounds(parsed.words, bits);
+    const label = parsed.family === "ipv6" ? "IPv6" : "IPv4";
+    const text = `Subnet: ${label} ${parsed.canonical}/${prefix}`;
+    if (this.#rules.some((r) => r.text === text)) return;
+    this.#rules.push({ kind: "subnet", family: parsed.family, start, end, text });
+  }
+
+  addCIDR(cidr: string): void {
+    if (typeof cidr !== "string") throw invalidArgType("cidr", "string", cidr);
+    const slash = cidr.lastIndexOf("/");
+    if (slash <= 0 || slash === cidr.length - 1) throw invalidArgValue("cidr", cidr);
+    const addr = cidr.slice(0, slash);
+    const prefix = Number(cidr.slice(slash + 1));
+    const fam: IPVersion = addr.includes(":") ? "ipv6" : "ipv4";
+    this.addSubnet(addr, prefix, fam);
+  }
+
+  addCIDRs(cidrs: Iterable<string>): void {
+    for (const c of cidrs) this.addCIDR(c);
+  }
+
+  removeAddress(address: string | SocketAddress, type: IPVersion = "ipv4"): boolean {
+    const parsed = parseBlockAddr(address, type);
+    const label = parsed.family === "ipv6" ? "IPv6" : "IPv4";
+    const text = `Address: ${label} ${parsed.canonical}`;
+    return this.#removeByText(text);
+  }
+
+  removeRange(start: string | SocketAddress, end: string | SocketAddress, type: IPVersion = "ipv4"): boolean {
+    const s = parseBlockAddr(start, type);
+    const e = parseBlockAddr(end, type);
+    const label = s.family === "ipv6" ? "IPv6" : "IPv4";
+    const text = `Range: ${label} ${s.canonical}-${e.canonical}`;
+    return this.#removeByText(text);
+  }
+
+  removeSubnet(net: string | SocketAddress, prefix: number, type: IPVersion = "ipv4"): boolean {
+    const parsed = parseBlockAddr(net, type);
+    const label = parsed.family === "ipv6" ? "IPv6" : "IPv4";
+    const text = `Subnet: ${label} ${parsed.canonical}/${prefix}`;
+    return this.#removeByText(text);
+  }
+
+  removeCIDR(cidr: string): boolean {
+    if (typeof cidr !== "string") throw invalidArgType("cidr", "string", cidr);
+    const slash = cidr.lastIndexOf("/");
+    if (slash <= 0 || slash === cidr.length - 1) throw invalidArgValue("cidr", cidr);
+    const addr = cidr.slice(0, slash);
+    const prefix = Number(cidr.slice(slash + 1));
+    const fam: IPVersion = addr.includes(":") ? "ipv6" : "ipv4";
+    return this.removeSubnet(addr, prefix, fam);
+  }
+
+  #removeByText(text: string): boolean {
+    const idx = this.#rules.findIndex((r) => r.text === text);
+    if (idx < 0) return false;
+    this.#rules.splice(idx, 1);
+    return true;
+  }
+
+  check(address: string | SocketAddress, type: IPVersion = "ipv4"): boolean {
+    const parsed = parseBlockAddr(address, type);
+    for (let i = 0; i < this.#rules.length; i++) {
+      const r = this.#rules[i]!;
+      if (cmp128(parsed.words, r.start) >= 0 && cmp128(parsed.words, r.end) <= 0) return true;
+    }
+    return false;
+  }
+
+  clear(): void {
+    this.#rules.length = 0;
+  }
+
+  toJSON(): string[] {
+    return this.rules;
+  }
+
+  fromJSON(data: string | readonly string[]): void {
+    const list: unknown = typeof data === "string" ? JSON.parse(data) : data;
+    if (!Array.isArray(list)) throw invalidArgType("data", "Array", data);
+    for (const item of list) {
+      if (typeof item !== "string") throw invalidArgType("rule", "string", item);
+      if (item.startsWith("Address: ")) {
+        const rest = item.slice(9).trim();
+        const sp = rest.indexOf(" ");
+        const fam: IPVersion = rest.slice(0, sp).toLowerCase() === "ipv6" ? "ipv6" : "ipv4";
+        this.addAddress(rest.slice(sp + 1).trim(), fam);
+      } else if (item.startsWith("Range: ")) {
+        const rest = item.slice(7).trim();
+        const sp = rest.indexOf(" ");
+        const fam: IPVersion = rest.slice(0, sp).toLowerCase() === "ipv6" ? "ipv6" : "ipv4";
+        const [a, b] = rest.slice(sp + 1).trim().split("-");
+        if (a && b) this.addRange(a, b, fam);
+      } else if (item.startsWith("Subnet: ")) {
+        const rest = item.slice(8).trim();
+        const sp = rest.indexOf(" ");
+        const fam: IPVersion = rest.slice(0, sp).toLowerCase() === "ipv6" ? "ipv6" : "ipv4";
+        const body = rest.slice(sp + 1).trim();
+        const sl = body.lastIndexOf("/");
+        if (sl > 0) this.addSubnet(body.slice(0, sl), Number(body.slice(sl + 1)), fam);
+      }
+    }
+  }
+}

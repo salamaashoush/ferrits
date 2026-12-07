@@ -44,6 +44,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdlib.h>
@@ -73,6 +74,7 @@ typedef struct UdpOp {
 typedef struct UdpEvents {
   TsListener *on_message;
   TsListener *on_listening;
+  TsListener *on_connect;
   TsListener *on_close;
   TsListener *on_error;
   int32_t closed;
@@ -88,8 +90,12 @@ struct TsUdp {
   // The sender of the last datagram that arrived, which is what a program
   // reads instead of being handed an object per packet.
   int32_t sender_port;
+  int32_t remote_port;
+  int32_t connected;
+  int32_t unrefed;
   char local[INET6_ADDRSTRLEN];
   char sender[INET6_ADDRSTRLEN];
+  char remote[INET6_ADDRSTRLEN];
   UdpOp rd;
   UdpOp wr;
   // NULL until the program registers its first listener. A side allocation
@@ -171,6 +177,11 @@ static TsUdp *udp_new(int fd, int family) {
 // one of its own: the program holds the receiver, and an event handler runs
 // under the reference `deliver` took for the batch. Nothing may touch `u`
 // after this returns.
+static int udp_watch(TsUdp *u, int was, int want) {
+  return u->unrefed ? tsi_loop_watch_weak(u->fd, was, want, u)
+                    : tsi_loop_watch(u->fd, was, want, u);
+}
+
 static int udp_sync(TsUdp *u) {
   int want = 0;
   if (u->fd >= 0) {
@@ -181,7 +192,7 @@ static int udp_sync(TsUdp *u) {
   if (want == was) return 1;
   static const TsPollTagOps udp_poll_ops = { ts_udp_dup, ts_udp_drop, tsi_udp_event };
   if (!was && want) tsi_loop_register_tag(TS_OBJ_UDP, &udp_poll_ops);
-  if (!tsi_loop_watch(u->fd, was, want, u)) return 0;
+  if (!udp_watch(u, was, want)) return 0;
   u->interest = (int32_t)want;
   // The poller holds a reference for as long as it holds the descriptor, which
   // is what keeps a socket the program has forgotten alive until whatever it
@@ -199,7 +210,7 @@ static void udp_shut(TsUdp *u) {
   if (u->fd < 0) return;
   int had = u->interest;
   if (had) {
-    tsi_loop_watch(u->fd, had, 0, u);
+    udp_watch(u, had, 0);
     u->interest = 0;
   }
   close(u->fd);
@@ -729,6 +740,7 @@ static void udp_events_free(TsUdp *u) {
   u->ev = NULL;
   tsi_listeners_free(&e->on_message);
   tsi_listeners_free(&e->on_listening);
+  tsi_listeners_free(&e->on_connect);
   tsi_listeners_free(&e->on_close);
   tsi_listeners_free(&e->on_error);
   free(e);
@@ -750,7 +762,7 @@ static void udp_events_sync(TsUdp *u) {
   if (want == u->interest) return;
   static const TsPollTagOps udp_ev_poll_ops = { ts_udp_dup, ts_udp_drop, tsi_udp_event };
   if (!u->interest && want) tsi_loop_register_tag(TS_OBJ_UDP, &udp_ev_poll_ops);
-  if (!tsi_loop_watch(u->fd, u->interest, want, u)) return;
+  if (!udp_watch(u, u->interest, want)) return;
   int was = u->interest;
   u->interest = (int32_t)want;
   if (!was) ts_udp_dup(u);
@@ -843,6 +855,7 @@ void tsi_udp_events_event(void *tag, int32_t what, int32_t err) {
 
 TS_UDP_ON(ts_udp_on_message, on_message)
 TS_UDP_ON(ts_udp_on_listening, on_listening)
+TS_UDP_ON(ts_udp_on_connect, on_connect)
 TS_UDP_ON(ts_udp_on_close, on_close)
 TS_UDP_ON(ts_udp_on_error, on_error)
 
@@ -938,24 +951,30 @@ TsPromise *ts_udp_bind_to(TsUdp *u, TsString *host, double port, int32_t reuse) 
   return p;
 }
 
-// `socket.send(msg, port, address)`. Node's answers nothing and reports a
-// failure through the callback or the `error` event; this answers whether the
-// datagram left, which the callback would have been told.
+// `socket.send(msg[, port[, address]])`. On a connected socket, `port` and
+// `address` may be omitted and `send()` delivers to the connected peer.
 int32_t ts_udp_send_to(TsUdp *u, TsArray *msg, double port, TsString *host) {
   if (u->fd < 0) return 0;
-  TsSockAddr to;
-  socklen_t len = 0;
-  if (!tsi_addr_parse(host, (int32_t)port, &to, &len)) {
-    if (u->ev && tsi_listening(u->ev->on_error)) {
-      tsi_emit_error(&u->ev->on_error, tsi_error_new("send needs a numeric address"));
-    }
-    return 0;
-  }
+  const int omit_dest = (!host || host->len == 0) && port == 0;
   ssize_t n;
-  do {
-    n = sendto(u->fd, msg->data, (size_t)msg->len, TS_SEND_FLAGS,
-               &to.sa, len);
-  } while (n < 0 && errno == EINTR);
+  if (omit_dest && u->connected) {
+    do {
+      n = send(u->fd, msg->data, (size_t)msg->len, TS_SEND_FLAGS);
+    } while (n < 0 && errno == EINTR);
+  } else {
+    TsSockAddr to;
+    socklen_t len = 0;
+    if (!tsi_addr_parse(host, (int32_t)port, &to, &len)) {
+      if (u->ev && tsi_listening(u->ev->on_error)) {
+        tsi_emit_error(&u->ev->on_error, tsi_error_new("send needs a numeric address"));
+      }
+      return 0;
+    }
+    do {
+      n = sendto(u->fd, msg->data, (size_t)msg->len, TS_SEND_FLAGS,
+                 &to.sa, len);
+    } while (n < 0 && errno == EINTR);
+  }
   if (n < 0) {
     if (u->ev && tsi_listening(u->ev->on_error)) {
       tsi_emit_error(&u->ev->on_error, tsi_error_new("send failed"));
@@ -972,4 +991,290 @@ void *ts_udp_address_info(TsUdp *u, const TsElemOps *ops) {
   r->family = udp_family_of(u->local);
   r->port = (double)u->local_port;
   return r;
+}
+
+static int udp_connect_impl(TsUdp *u, double port, TsString *host, char *err_out, size_t err_cap) {
+  if (u->fd < 0) {
+    snprintf(err_out, err_cap, "socket closed");
+    return 0;
+  }
+  if (u->connected) {
+    snprintf(err_out, err_cap, "Socket is already connected");
+    return 0;
+  }
+  if (!(port > 0 && port <= 65535)) {
+    snprintf(err_out, err_cap, "Port should be > 0 and < 65536");
+    return 0;
+  }
+  TsSockAddr ss;
+  socklen_t len = 0;
+  memset(&ss, 0, sizeof ss);
+  const char *h = (host && host->len > 0) ? tsi_cstr(host)
+                                          : (u->family == AF_INET6 ? "::1" : "127.0.0.1");
+  TsString *eff = (host && host->len > 0) ? host : ts_str_new_lit(h);
+  int parsed = tsi_addr_parse(eff, (int32_t)port, &ss, &len);
+  if (eff != host) ts_str_drop(eff);
+  if (!parsed) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = u->family;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+    char pbuf[16];
+    snprintf(pbuf, sizeof pbuf, "%d", (int)port);
+    if (getaddrinfo(h, pbuf, &hints, &res) != 0 || !res) {
+      if (res) freeaddrinfo(res);
+      snprintf(err_out, err_cap, "connect failed to resolve host");
+      return 0;
+    }
+    memcpy(&ss, res->ai_addr, res->ai_addrlen);
+    len = res->ai_addrlen;
+    freeaddrinfo(res);
+  }
+  if (connect(u->fd, &ss.sa, len) != 0) {
+    snprintf(err_out, err_cap, "connect failed: %s", strerror(errno));
+    return 0;
+  }
+  u->connected = 1;
+  tsi_addr_text(&ss, u->remote, sizeof u->remote, &u->remote_port);
+  fill_local(u);
+  udp_events_sync(u);
+  if (u->ev && tsi_listening(u->ev->on_connect)) {
+    tsi_emit0(&u->ev->on_connect);
+  }
+  return 1;
+}
+
+TsPromise *ts_udp_connect(TsUdp *u, double port, TsString *host) {
+  TsPromise *p = tsi_promise_for_void();
+  char err[128];
+  if (!udp_connect_impl(u, port, host, err, sizeof err)) {
+    tsi_promise_settle_error(p, err);
+    return p;
+  }
+  tsi_promise_settle_void(p);
+  return p;
+}
+
+void ts_udp_connect_sync(TsUdp *u, double port, TsString *host) {
+  char err[128];
+  if (!udp_connect_impl(u, port, host, err, sizeof err)) {
+    tsi_throw_message(err);
+  }
+}
+
+void ts_udp_bind_sync(TsUdp *u, TsString *host, double port) {
+  if (u->fd < 0) tsi_throw_message("socket closed");
+  if (!(port >= 0 && port <= 65535)) tsi_throw_message("a port must be between 0 and 65535");
+  TsSockAddr ss;
+  socklen_t len = 0;
+  memset(&ss, 0, sizeof ss);
+  const char *h = host ? tsi_cstr(host) : "";
+  if (h && h[0] && tsi_addr_parse(host, (int32_t)port, &ss, &len)) {
+    // Parsed directly.
+  } else if (u->family == AF_INET6) {
+    struct sockaddr_in6 *a = &ss.in6;
+    a->sin6_family = AF_INET6;
+    a->sin6_addr = in6addr_any;
+    a->sin6_port = htons((uint16_t)port);
+    len = sizeof *a;
+  } else {
+    struct sockaddr_in *a = &ss.in;
+    a->sin_family = AF_INET;
+    a->sin_addr.s_addr = htonl(INADDR_ANY);
+    a->sin_port = htons((uint16_t)port);
+    len = sizeof *a;
+  }
+  if (bind(u->fd, &ss.sa, len) != 0) {
+    tsi_throw_message("bind failed");
+  }
+  fill_local(u);
+  udp_events_sync(u);
+  if (u->ev && tsi_listening(u->ev->on_listening)) {
+    tsi_emit0(&u->ev->on_listening);
+  }
+}
+
+void ts_udp_disconnect(TsUdp *u) {
+  if (u->fd < 0 || !u->connected) {
+    tsi_throw_message("Not connected");
+  }
+  struct sockaddr sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_family = AF_UNSPEC;
+  (void)connect(u->fd, &sa, sizeof sa);
+  u->connected = 0;
+  u->remote[0] = '\0';
+  u->remote_port = 0;
+}
+
+void *ts_udp_remote_address_info(TsUdp *u, const TsElemOps *ops) {
+  (void)ops;
+  if (u->fd < 0 || !u->connected) {
+    tsi_throw_message("Not connected");
+  }
+  TsRecAddressInfo *r = ts_alloc((int64_t)sizeof(TsRecAddressInfo));
+  r->address = ts_str_new_lit(u->remote);
+  r->family = udp_family_of(u->remote);
+  r->port = (double)u->remote_port;
+  return r;
+}
+
+double ts_udp_get_recv_buf(TsUdp *u) {
+  if (u->fd < 0) tsi_throw_message("socket closed");
+  int val = 0;
+  socklen_t len = sizeof val;
+  if (getsockopt(u->fd, SOL_SOCKET, SO_RCVBUF, &val, &len) != 0) {
+    tsi_throw_message("getsockopt SO_RCVBUF failed");
+  }
+  return (double)val;
+}
+
+void ts_udp_set_recv_buf(TsUdp *u, double size) {
+  if (u->fd < 0) tsi_throw_message("socket closed");
+  if (!(size >= 1 && size <= 2147483647.0)) {
+    tsi_throw_named("RangeError", "Invalid buffer size");
+  }
+  int val = (int)size;
+  if (setsockopt(u->fd, SOL_SOCKET, SO_RCVBUF, &val, sizeof val) != 0) {
+    tsi_throw_message("setsockopt SO_RCVBUF failed");
+  }
+}
+
+double ts_udp_get_send_buf(TsUdp *u) {
+  if (u->fd < 0) tsi_throw_message("socket closed");
+  int val = 0;
+  socklen_t len = sizeof val;
+  if (getsockopt(u->fd, SOL_SOCKET, SO_SNDBUF, &val, &len) != 0) {
+    tsi_throw_message("getsockopt SO_SNDBUF failed");
+  }
+  return (double)val;
+}
+
+void ts_udp_set_send_buf(TsUdp *u, double size) {
+  if (u->fd < 0) tsi_throw_message("socket closed");
+  if (!(size >= 1 && size <= 2147483647.0)) {
+    tsi_throw_named("RangeError", "Invalid buffer size");
+  }
+  int val = (int)size;
+  if (setsockopt(u->fd, SOL_SOCKET, SO_SNDBUF, &val, sizeof val) != 0) {
+    tsi_throw_message("setsockopt SO_SNDBUF failed");
+  }
+}
+
+double ts_udp_get_send_queue_size(TsUdp *u) {
+  if (u->wr.kind == OP_SEND && u->wr.buf) return (double)u->wr.buf->len;
+  return 0.0;
+}
+
+double ts_udp_get_send_queue_count(TsUdp *u) {
+  return u->wr.kind == OP_SEND ? 1.0 : 0.0;
+}
+
+void *ts_udp_ref(TsUdp *u) {
+  if (u->unrefed) {
+    if (u->fd >= 0 && u->interest) {
+      tsi_loop_watch_weak(u->fd, u->interest, 0, u);
+      tsi_loop_watch(u->fd, 0, u->interest, u);
+    }
+    u->unrefed = 0;
+  }
+  ts_udp_dup(u);
+  return u;
+}
+
+void *ts_udp_unref(TsUdp *u) {
+  if (!u->unrefed) {
+    if (u->fd >= 0 && u->interest) {
+      tsi_loop_watch(u->fd, u->interest, 0, u);
+      tsi_loop_watch_weak(u->fd, 0, u->interest, u);
+    }
+    u->unrefed = 1;
+  }
+  ts_udp_dup(u);
+  return u;
+}
+
+void ts_udp_set_multicast_interface(TsUdp *u, TsString *iface) {
+  if (u->fd < 0) tsi_throw_message("socket closed");
+  const char *s = iface ? tsi_cstr(iface) : "";
+  if (u->family == AF_INET6) {
+    unsigned int idx = 0;
+    if (s && s[0]) {
+      const char *pct = strchr(s, '%');
+      idx = if_nametoindex(pct ? pct + 1 : s);
+    }
+    if (setsockopt(u->fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &idx, sizeof idx) != 0) {
+      tsi_throw_message("setsockopt IPV6_MULTICAST_IF failed");
+    }
+    return;
+  }
+  struct in_addr addr;
+  memset(&addr, 0, sizeof addr);
+  if (s && s[0]) {
+    TsSockAddr parsed;
+    socklen_t plen = 0;
+    if (!tsi_addr_parse(iface, 0, &parsed, &plen) || parsed.sa.sa_family != AF_INET) {
+      tsi_throw_message("Invalid IPv4 multicast interface");
+    }
+    addr = parsed.in.sin_addr;
+  } else {
+    addr.s_addr = htonl(INADDR_ANY);
+  }
+  if (setsockopt(u->fd, IPPROTO_IP, IP_MULTICAST_IF, &addr, sizeof addr) != 0) {
+    tsi_throw_message("setsockopt IP_MULTICAST_IF failed");
+  }
+}
+
+static void udp_ssm(TsUdp *u, TsString *source, TsString *group, TsString *iface, int join) {
+  if (u->fd < 0) tsi_throw_message("socket closed");
+  TsSockAddr src, grp, ifa;
+  socklen_t slen = 0, glen = 0, ilen = 0;
+  if (!tsi_addr_parse(source, 0, &src, &slen) || !tsi_addr_parse(group, 0, &grp, &glen)) {
+    tsi_throw_message("Invalid source or group address");
+  }
+  if (grp.sa.sa_family == AF_INET && src.sa.sa_family == AF_INET) {
+#ifdef IP_ADD_SOURCE_MEMBERSHIP
+    struct ip_mreq_source m;
+    memset(&m, 0, sizeof m);
+    m.imr_multiaddr = grp.in.sin_addr;
+    m.imr_sourceaddr = src.in.sin_addr;
+    if (iface && iface->len > 0 && tsi_addr_parse(iface, 0, &ifa, &ilen) && ifa.sa.sa_family == AF_INET) {
+      m.imr_interface = ifa.in.sin_addr;
+    } else {
+      m.imr_interface.s_addr = htonl(INADDR_ANY);
+    }
+    int opt = join ? IP_ADD_SOURCE_MEMBERSHIP : IP_DROP_SOURCE_MEMBERSHIP;
+    if (setsockopt(u->fd, IPPROTO_IP, opt, &m, sizeof m) != 0) {
+      tsi_throw_message(join ? "addSourceSpecificMembership failed" : "dropSourceSpecificMembership failed");
+    }
+    return;
+#endif
+  }
+#ifdef MCAST_JOIN_SOURCE_GROUP
+  struct group_source_req gsr;
+  memset(&gsr, 0, sizeof gsr);
+  if (iface && iface->len > 0) {
+    const char *s = tsi_cstr(iface);
+    const char *pct = strchr(s, '%');
+    gsr.gsr_interface = if_nametoindex(pct ? pct + 1 : s);
+  }
+  memcpy(&gsr.gsr_group, &grp, glen);
+  memcpy(&gsr.gsr_source, &src, slen);
+  int level = grp.sa.sa_family == AF_INET6 ? IPPROTO_IPV6 : IPPROTO_IP;
+  int opt = join ? MCAST_JOIN_SOURCE_GROUP : MCAST_LEAVE_SOURCE_GROUP;
+  if (setsockopt(u->fd, level, opt, &gsr, sizeof gsr) != 0) {
+    tsi_throw_message(join ? "addSourceSpecificMembership failed" : "dropSourceSpecificMembership failed");
+  }
+#else
+  tsi_throw_message("Source-specific multicast is not supported on this platform");
+#endif
+}
+
+void ts_udp_add_ssm(TsUdp *u, TsString *source, TsString *group, TsString *iface) {
+  udp_ssm(u, source, group, iface, 1);
+}
+
+void ts_udp_drop_ssm(TsUdp *u, TsString *source, TsString *group, TsString *iface) {
+  udp_ssm(u, source, group, iface, 0);
 }

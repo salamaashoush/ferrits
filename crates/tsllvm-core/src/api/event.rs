@@ -236,6 +236,7 @@ events! {
     args "dgram.Socket.prototype" {
         message(Buffer, (Rec<RemoteInfo>)) = "ts_udp_on_message";
         listening() = "ts_udp_on_listening";
+        connect() = "ts_udp_on_connect";
         close() = "ts_udp_on_close";
         error(Error) = "ts_udp_on_error";
     }
