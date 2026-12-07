@@ -1375,6 +1375,13 @@ static bool webm_vorbis(const Webm *w, Pcm *out) {
   return true;
 }
 
+static int64_t mka_neg_frames(const Webm *w, int32_t rate) {
+  if (!w->track.delay_ns) return 0;
+  const int64_t scale = w->timestamp_scale ? (int64_t)w->timestamp_scale : 1000000;
+  const int64_t ticks = ((int64_t)w->track.delay_ns + scale / 2) / scale;
+  return ns_samples(ticks * scale, (double)rate);
+}
+
 static bool webm_opus(const Webm *w, Pcm *out) {
   int32_t channels = 0, pre_skip = 0;
   OpusMSDecoder *dec = opus_open(w->track.private_data, (size_t)w->track.private_len, &channels, &pre_skip);
@@ -1387,7 +1394,10 @@ static bool webm_opus(const Webm *w, Pcm *out) {
   free(frame);
   opus_multistream_decoder_destroy(dec);
   if (!ok) return false;
-  pcm_trim(out, pre_skip, w->discard_ns > 0 ? ns_samples(w->discard_ns, 48000) : 0);
+  int64_t front = pre_skip;
+  const int64_t neg = mka_neg_frames(w, 48000);
+  if (neg > front) front = neg;
+  pcm_trim(out, front, w->discard_ns > 0 ? ns_samples(w->discard_ns, 48000) : 0);
   return true;
 }
 
@@ -1641,13 +1651,18 @@ static bool mka_pcm(const Webm *w, PcmFormat f, int32_t channels, int32_t rate, 
   bool ok = true;
   for (int32_t i = 0; ok && i < w->count; i++) {
     const size_t len = w->frames[i].len;
-    if (len < stride) break;
+    if (len < stride) continue;
     int64_t front, end;
     padding_of(w->frames[i].discard_ns, rate, i == 0, &front, &end);
     const int64_t frames = (int64_t)(len / stride);
     ok = pcm_append(out, f, w->base + w->frames[i].at, frames, stride) && buffers_push(&buffers, frames, front, end);
   }
-  if (ok) discard_all(out, &buffers, codec_delay(w, rate));
+  if (ok) {
+    const int64_t delay = codec_delay(w, rate);
+    discard_all(out, &buffers, delay);
+    const int64_t neg = mka_neg_frames(w, rate);
+    if (neg > delay) pcm_trim(out, neg - delay, 0);
+  }
   free(buffers.items);
   return ok;
 }
@@ -1856,6 +1871,8 @@ static bool mka_aac(const Webm *w, Pcm *out) {
     if (!duration) duration = frame_size * 1000000000 / ((int64_t)out->rate * scale);
     const int64_t duration_us = w->duration > 0 ? (int64_t)(w->duration * (double)scale * 1000 / 1000000) : -1;
     if (ended) aac_trim_final(out, last, mp4_rescale(duration, scale, 1000), duration_us);
+    const int64_t neg = mka_neg_frames(w, (int32_t)out->rate);
+    if (neg > 0) pcm_trim(out, neg, 0);
   }
   free(buffers.items);
   return ok && out->frames > 0;

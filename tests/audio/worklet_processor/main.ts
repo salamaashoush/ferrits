@@ -71,7 +71,7 @@ boom.onprocessorerror = (e: ErrorEvent) => {
 boom.connect(ctx.destination);
 const broken = new AudioWorkletNode(ctx, "broken");
 broken.onprocessorerror = (e: ErrorEvent) => {
-  errors.push(`broken ${e.message} ${JSON.stringify(e.filename)} ${e.lineno} ${e.colno} ${e.error}`);
+  errors.push(`broken ${e.type} ${e.message} ${e.error}`);
 };
 
 source.start();

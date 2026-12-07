@@ -913,7 +913,7 @@ export class VideoEncoder extends EventTarget {
     const parsed = r.parsed!;
     this._codec = null;
     if (parsed.hw === "prefer-hardware" || !hasSoftwareEncoder(parsed)) {
-      this._handleError(domException("OperationError", "Encoder creation error."));
+      this._queueHandleError(domException("OperationError", "Encoder creation error."));
       return;
     }
     this._lastDecoder = null;

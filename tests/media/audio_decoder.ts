@@ -39,8 +39,6 @@ await decoder.flush().then(() => console.log("flush unconfigured resolved"),
 tryIt("configure no codec:", () => decoder.configure({ codec: " ", sampleRate: 8000, numberOfChannels: 1 }));
 tryIt("configure no channels:", () => decoder.configure({ codec: "pcm-s16", sampleRate: 8000, numberOfChannels: 0 }));
 tryIt("configure no rate:", () => decoder.configure({ codec: "pcm-s16", sampleRate: 0, numberOfChannels: 1 }));
-tryIt("configure flac no description:", () => decoder.configure({ codec: "flac", sampleRate: 8000, numberOfChannels: 1 }));
-tryIt("configure opus 6 no description:", () => decoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 6 }));
 console.log("state after refusals", decoder.state);
 decoder.configure({ codec: "pcm-s16", sampleRate: 8000, numberOfChannels: 1 });
 console.log("state", decoder.state);
@@ -94,6 +92,8 @@ async function refused(config: AudioDecoderConfig): Promise<void> {
 await refused({ codec: "no-such-codec", sampleRate: 48000, numberOfChannels: 2 });
 await refused({ codec: "mp4a.40.1", sampleRate: 48000, numberOfChannels: 2 });
 await refused({ codec: "opus", sampleRate: 48000, numberOfChannels: 2, description: new Uint8Array(10) });
+await refused({ codec: "flac", sampleRate: 8000, numberOfChannels: 1 });
+await refused({ codec: "opus", sampleRate: 48000, numberOfChannels: 6 });
 
 // A chunk the codec refuses.
 {

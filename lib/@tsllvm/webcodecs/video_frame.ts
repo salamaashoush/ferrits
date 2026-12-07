@@ -753,7 +753,8 @@ function parseCopy(f: Frame, options: VideoFrameCopyToOptions, prefix: string): 
     throw domException("NotSupportedError", `${prefix}This pixel conversion to this color space is not supported.`);
   }
   if (format !== f.format && !isRGB(format)) {
-    throw domException("NotSupportedError", `${prefix}This pixel format conversion is not supported.`);
+    throw domException("NotSupportedError",
+      `${prefix}copyTo() doesn't support explicit copy to non-RGB formats. Remove format parameter to use VideoFrame's pixel format.`);
   }
   let rect = f.visible;
   if (options.rect !== undefined) rect = toRect(options.rect, "rect", f.codedWidth, f.codedHeight, prefix);

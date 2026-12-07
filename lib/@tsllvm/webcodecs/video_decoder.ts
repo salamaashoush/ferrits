@@ -243,7 +243,7 @@ export class VideoDecoder extends DecoderTemplate<VideoDecoderConfig, EncodedVid
 
   _openError(): DOMException {
     return domException("OperationError",
-      "Unsupported configuration. Check isConfigSupported() prior to calling configure().");
+      "Unsupported configuration. Check isConfigSupported() and separately verify the description (if required) prior to calling configure().");
   }
 
   // `MakeInput`'s conversion of an AVC-format H.264 chunk into Annex B,

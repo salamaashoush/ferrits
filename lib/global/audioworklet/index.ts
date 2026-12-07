@@ -200,9 +200,9 @@ function construct(processor: AudioValue, name: string, port: MessagePort, carri
   try {
     instance = definition.make(options);
   } catch (e) {
-    void e;
     constructing = null;
-    raw.workletFailed(processor, `${name} invoking user-supplied constructor failed`);
+    const text = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    raw.workletFailed(processor, `Uncaught ${text}`);
     return;
   }
   constructing = null;

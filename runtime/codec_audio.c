@@ -114,18 +114,22 @@ static void helper_reset(AudioDecoder *d) {
 // Answers the frames to drop off the front, or -1 where the whole output
 // goes; the timestamp the output takes is written to `*timestamp`.
 static int64_t helper_process(AudioDecoder *d, int64_t chunk_us, int64_t frames, int64_t *timestamp) {
+  if (frames <= 0) return -1;
   if (!d->based) {
     d->based = true;
-    d->base_us = chunk_us > 0 ? chunk_us : 0;
+    d->base_us = chunk_us;
     d->counted = 0;
   }
-  if (frames <= 0) return -1;
   int64_t front = 0;
   if (d->discard > 0) {
     front = d->discard < frames ? d->discard : frames;
     d->discard -= front;
-    if (front == frames) return -1;
+    if (front == frames) {
+      if (d->base_us < 0) d->counted += front;
+      return -1;
+    }
   }
+  if (front > 0 && d->base_us < 0) d->counted += front;
   const double us_per_frame = 1e6 / (double)d->rate;
   *timestamp = d->base_us + (int64_t)(us_per_frame * (double)d->counted);
   d->counted += frames - front;
@@ -161,6 +165,22 @@ static bool emit(AudioDecoder *d, int64_t chunk_us, int32_t format, int32_t chan
   else d->head = o;
   d->tail = o;
   return true;
+}
+
+static bool emit_f32p_deinterleaved(AudioDecoder *d, int64_t chunk_us, int32_t channels, int64_t frames,
+                                    const float *interleaved) {
+  if (channels < 1 || channels > MAX_CHANNELS) return false;
+  float *planar = malloc((size_t)frames * (size_t)channels * sizeof(float));
+  if (!planar) return false;
+  const float *planes[MAX_CHANNELS];
+  for (int32_t c = 0; c < channels; c++) {
+    float *dst = planar + (size_t)c * (size_t)frames;
+    for (int64_t i = 0; i < frames; i++) dst[i] = interleaved[(size_t)i * (size_t)channels + (size_t)c];
+    planes[c] = dst;
+  }
+  const bool ok = emit(d, chunk_us, FMT_F32P, channels, frames, NULL, planes);
+  free(planar);
+  return ok;
 }
 
 // ---- Opus -------------------------------------------------------------------------------------
@@ -255,7 +275,7 @@ static bool chunk_mp3(AudioDecoder *d, const uint8_t *p, size_t len, int64_t chu
     return true;
   }
   if (info.channels != d->channels) return false;
-  return emit(d, chunk_us, FMT_F32, info.channels, got, d->scratch, NULL);
+  return emit_f32p_deinterleaved(d, chunk_us, info.channels, got, d->scratch);
 }
 
 // ---- FLAC -------------------------------------------------------------------------------------
@@ -482,6 +502,14 @@ static bool chunk_pcm(AudioDecoder *d, const uint8_t *p, size_t len, int64_t chu
     for (int64_t i = 0; i < samples; i++) out[i] = d->codec == CODEC_ULAW ? tsi_ulaw_to_s16(p[i]) : tsi_alaw_to_s16(p[i]);
     const bool ok = emit(d, chunk_us, format, channels, frames, out, NULL);
     free(out);
+    return ok;
+  }
+  if (d->codec == CODEC_PCM_F32) {
+    float *src = malloc((size_t)samples * sizeof(float));
+    if (!src) return false;
+    memcpy(src, p, (size_t)samples * sizeof(float));
+    const bool ok = emit_f32p_deinterleaved(d, chunk_us, channels, frames, src);
+    free(src);
     return ok;
   }
   return emit(d, chunk_us, format, channels, frames, p, NULL);

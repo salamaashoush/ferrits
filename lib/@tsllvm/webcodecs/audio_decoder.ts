@@ -78,11 +78,8 @@ function invalid(config: AudioDecoderConfig): string | null {
   if (config.codec.trim().length === 0) return "Invalid codec; codec is required.";
   const codec = codecOf(config.codec);
   if (codec >= PCM_U8) return null;
-  if ((config.codec === "flac" || config.codec === "vorbis") && config.description === undefined) {
+  if (config.codec === "vorbis" && config.description === undefined) {
     return "Invalid config; description is required.";
-  }
-  if (config.codec === "opus" && config.numberOfChannels > 2 && config.description === undefined) {
-    return "Invalid config; description is required for multi-channel Opus.";
   }
   if (config.description !== undefined && bytesOf(config.description) === null) {
     return "Invalid config; description is detached.";
@@ -142,6 +139,12 @@ export class AudioDecoder extends DecoderTemplate<AudioDecoderConfig, EncodedAud
 
   _refusal(config: AudioDecoderConfig): string | null {
     if (codecOf(config.codec) === UNKNOWN) return "Unknown or ambiguous codec name.";
+    if (config.codec === "flac" && config.description === undefined) {
+      return "Invalid config; description is required.";
+    }
+    if (config.codec === "opus" && config.numberOfChannels > 2 && config.description === undefined) {
+      return "Invalid config; description is required for multi-channel Opus.";
+    }
     if (config.codec === "opus" && config.description !== undefined &&
         (bytesOf(config.description)?.byteLength ?? 0) < 19) {
       return "Invalid config; description is too short.";

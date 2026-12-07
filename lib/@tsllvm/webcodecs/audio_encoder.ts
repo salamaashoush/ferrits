@@ -138,6 +138,9 @@ function parse(config: AudioEncoderConfig, method: string): Parsed {
     throw new TypeError(`${at}Bitrate is too large; expected at most 2147483647, received ${bitrate}`);
   }
   if (codec !== OPUS) return parsed;
+  if (bitrate !== undefined && bitrate < MIN_BITRATE) {
+    throw new TypeError(`${at}Opus bitrate is too low; expected at least ${MIN_BITRATE}, received ${bitrate}.`);
+  }
   const complexity = opus.complexity ?? DEFAULT_COMPLEXITY;
   if (complexity > 10) {
     throw new TypeError(`${at}The Opus complexity provided (${complexity}) is greater than the maximum bound (10).`);
@@ -180,9 +183,6 @@ function unsupported(p: Parsed): string | null {
   if (p.codec === OTHER) return "Unsupported codec type.";
   if (config.numberOfChannels > 2) {
     return `Too many channels for Opus encoder; expected at most 2, received ${config.numberOfChannels}.`;
-  }
-  if (config.bitrate !== undefined && config.bitrate < MIN_BITRATE) {
-    return `Opus bitrate is too low; expected at least ${MIN_BITRATE}, received ${config.bitrate}.`;
   }
   return null;
 }

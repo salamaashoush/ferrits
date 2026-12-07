@@ -58,6 +58,7 @@ tryIt("encode unconfigured:", () => encoder.encode(data(48000, 1, 480, 0)));
 await encoder.flush().then(() => console.log("flush resolved"), (e: DOMException) => console.log("flush rejected", e.name, e.message));
 tryIt("configure no codec:", () => encoder.configure({ codec: "", sampleRate: 48000, numberOfChannels: 1 }));
 tryIt("configure complexity:", () => encoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1, opus: { complexity: 12 } }));
+tryIt("configure low bitrate:", () => encoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1, bitrate: 1000 }));
 console.log("state", encoder.state);
 encoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1 });
 const closed = data(48000, 1, 480, 0);
@@ -96,7 +97,6 @@ async function refused(config: AudioEncoderConfig): Promise<void> {
 await refused({ codec: "opus", sampleRate: 48000, numberOfChannels: 4 });
 await refused({ codec: "vorbis", sampleRate: 48000, numberOfChannels: 2 });
 await refused({ codec: "nothing", sampleRate: 48000, numberOfChannels: 2 });
-await refused({ codec: "opus", sampleRate: 48000, numberOfChannels: 1, bitrate: 1000 });
 
 const closing = new AudioEncoder({ output: () => {}, error: () => {} });
 closing.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 1 });
