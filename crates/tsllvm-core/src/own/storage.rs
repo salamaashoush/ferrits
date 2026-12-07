@@ -641,7 +641,15 @@ impl<'x> Walk<'x> {
                         self.leave(v);
                     }
                 }
-                if sig.ret.is_pointer_param() { vec![at] } else { Vec::new() }
+                if sig.ret.is_pointer_param() {
+                    let made = match at {
+                        Node::Site(b, i) => Node::Made(b, i),
+                        other => other.inside(),
+                    };
+                    vec![made]
+                } else {
+                    Vec::new()
+                }
             }
             Callee::Intrinsic(..) => Vec::new(),
             // Calling a closure keeps neither it nor what it captured: what
@@ -4193,13 +4201,14 @@ fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &LayoutView<'_>
             Constant::No => false,
         };
         for (n, l, fields, string_keyed) in &f.sites {
-            // A frame object handed to a variant that is not pure may come
-            // back holding what that variant made outside the region.
-            let handed_away = f.frames.contains(n)
-                && f.handed.iter().any(|(callee, args, _)| {
-                    !pure.get(callee).copied().unwrap_or(false)
-                        && args.iter().flatten().any(|v| v.iter().any(|h| h == n || *h == n.inside()))
-                });
+            // A frame or region object handed to a variant that is not pure may
+            // come back holding what that variant made outside the region (for
+            // example a heap-allocated handle or array stored by a `.region`
+            // constructor), so it must keep its finaliser.
+            let handed_away = f.handed.iter().any(|(callee, args, _)| {
+                !pure.get(callee).copied().unwrap_or(false)
+                    && args.iter().flatten().any(|v| v.iter().any(|h| h == n || *h == n.inside()))
+            });
             if handed_away {
                 continue;
             }

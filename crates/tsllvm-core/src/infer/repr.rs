@@ -2330,19 +2330,26 @@ impl<'a> Infer<'a> {
             Expression::ChainExpression(ch) => {
                 match &ch.expression {
                     ChainElement::CallExpression(c) => {
-                        self.rp_call(c);
+                        let r = self.rp_call(c);
+                        self.set_repr(c.node_id(), r);
                     }
                     ChainElement::TSNonNullExpression(t) => {
-                        self.rp_expr(&t.expression);
+                        let r = self.rp_expr(&t.expression);
+                        self.set_repr(t.node_id(), r);
                     }
                     ChainElement::StaticMemberExpression(m) => {
                         self.rp_expr(&m.object);
+                        self.set_repr(m.node_id(), Repr::F64);
                     }
                     ChainElement::ComputedMemberExpression(m) => {
                         self.rp_expr(&m.object);
                         self.rp_expr(&m.expression);
+                        self.set_repr(m.node_id(), Repr::F64);
                     }
-                    ChainElement::PrivateFieldExpression(_) => {}
+                    ChainElement::PrivateFieldExpression(p) => {
+                        self.rp_expr(&p.object);
+                        self.set_repr(p.node_id(), Repr::F64);
+                    }
                 }
                 Repr::F64
             }

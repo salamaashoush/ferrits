@@ -1,6 +1,8 @@
 {
   "dependencies": {},
   "devDependencies": {
+    "@tsllvm/box2d": "file:packages/box2d",
+    "@tsllvm/box3d": "file:packages/box3d",
     "@tsllvm/math": "file:lib/@tsllvm/math",
     "@tsllvm/raylib": "file:packages/raylib",
     "@types/node": "^26.4.0",

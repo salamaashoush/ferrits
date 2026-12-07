@@ -2043,6 +2043,15 @@ impl<'a> Infer<'a> {
                 self.call_ifaces[file].insert(name.to_string(), f);
                 continue;
             }
+            // `NativeHandle` in `tsllvm:native` (`lib/native.d.ts`) is the
+            // opaque Perceus-counted external handle type (`Ty::NativeHandle`),
+            // not a JS object layout.
+            if name == "NativeHandle"
+                && self.graph.units[file].path == crate::runtime_dir().join("lib/native.d.ts")
+            {
+                self.iface_alias[file].insert(name.to_string(), Ty::NativeHandle);
+                continue;
+            }
             if d.extends.is_empty()
                 && !merged.contains(name)
                 && let Some(v) = self.index_value(&d.body.body)
@@ -15768,6 +15777,7 @@ impl<'a> Infer<'a> {
             // function taking what `subtle.digest` answers could not
             // declare its parameter.
             "ArrayBuffer" => return Some(Ty::ArrayBuffer),
+            "NativeHandle" => return Some(Ty::NativeHandle),
             // The same bytes, shared. Spellable because a program that
             // hands one to a worker names it in a parameter or a field,
             // which is the shape every parallel program has.

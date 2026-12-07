@@ -1,0 +1,35 @@
+# Declarative native package manifest for `@tsllvm/box3d` (Box3D v0.1.0).
+
+[[native]]
+name = "box3d-shim"
+links = "box3d"
+sources = ["c/shim.c"]
+bindings = ["src/raw.d.ts"]
+includes = ["c", "vendor/include"]
+abi-headers = ["c/box3d_abi.h"]
+c-std = "gnu17"
+unwind = true
+
+[[native.override]]
+when.os = ["linux"]
+libs = ["m", "pthread"]
+
+[[native.override]]
+when.os = ["macos"]
+libs = ["m"]
+
+[[native]]
+name = "box3d-vendor"
+sources = ["vendor/src/*.c"]
+includes = ["vendor/include", "vendor/src"]
+c-std = "gnu17"
+cflags = ["-w"]
+
+[[native.override]]
+when.os = ["linux"]
+defines = { _GNU_SOURCE = true }
+libs = ["m", "pthread"]
+
+[[native.override]]
+when.os = ["macos"]
+libs = ["m"]

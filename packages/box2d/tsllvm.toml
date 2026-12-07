@@ -1,0 +1,35 @@
+# Declarative native package manifest for `@tsllvm/box2d` (Box2D v3.3.0).
+
+[[native]]
+name = "box2d-shim"
+links = "box2d"
+sources = ["c/shim.c"]
+bindings = ["src/raw.d.ts"]
+includes = ["c", "vendor/include"]
+abi-headers = ["c/box2d_abi.h"]
+c-std = "gnu17"
+unwind = true
+
+[[native.override]]
+when.os = ["linux"]
+libs = ["m", "pthread"]
+
+[[native.override]]
+when.os = ["macos"]
+libs = ["m"]
+
+[[native]]
+name = "box2d-vendor"
+sources = ["vendor/src/*.c"]
+includes = ["vendor/include", "vendor/src"]
+c-std = "gnu17"
+cflags = ["-w"]
+
+[[native.override]]
+when.os = ["linux"]
+defines = { _GNU_SOURCE = true }
+libs = ["m", "pthread"]
+
+[[native.override]]
+when.os = ["macos"]
+libs = ["m"]
