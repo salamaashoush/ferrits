@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **6678** built
-- **1021** declared and refused by name
-- **569** refused, and not in the API table at all
-- **153** on a type that does not exist here
+- **7057** built
+- **1011** declared and refused by name
+- **393** refused, and not in the API table at all
+- **128** on a type that does not exist here
 - **153** on a module this compiler does not implement
-- **564** known to the checker, no probe could call them
+- **396** known to the checker, no probe could call them
 - 9138 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 2742 of 3071 built members compile, 329 refused by name
+### `wasm32-wasip1`: 3120 of 3449 built members compile, 329 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -52,7 +52,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 3028 of 3071 built members compile, 43 refused by name
+### `wasm32-wasip2`: 3406 of 3449 built members compile, 43 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -64,7 +64,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 3028 of 3071 built members compile, 43 refused by name
+### `wasm32-wasip3`: 3406 of 3449 built members compile, 43 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -76,7 +76,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 2764 of 3071 built members compile, 307 refused by name
+### `wasm32-wasip1-threads`: 3142 of 3449 built members compile, 307 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -228,7 +228,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `1_000_000` built
 
 
-### ES2022: 5 of 6 built
+### ES2022: 6 of 6 built
 
 **class fields**, 3 of 3.
 - `#x in obj` built
@@ -238,8 +238,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 **error cause**, 1 of 1.
 - `new Error with a cause` built
 
-**regexp**, 0 of 1.
-- `match indices flag d` undeclared: this pattern is not supported: the `d` flag is not supported yet
+**regexp**, 1 of 1.
+- `match indices flag d` built
 
 **top-level await**, 1 of 1.
 - `await at the top level of a module` built
@@ -323,10 +323,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 
 
-### standard library through ES2025: 482 of 608 built
+### standard library through ES2025: 500 of 608 built
 
-****, 482 of 608.
-17 undeclared, 36 declared, 482 built, 66 unclear, 7 no-type.
+****, 500 of 608.
+16 undeclared, 29 declared, 500 built, 56 unclear, 7 no-type.
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
@@ -349,32 +349,15 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Function.prototype.toString` declared: `Function.prototype.toString` is declared and not built: it answers the function's own source text, which this compiler does not keep: a body is compiled and the text it came from is not carried into the binary
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `Intl.Collator.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.Collator.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 - `Intl.DateTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.DateTimeFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 - `Intl.DisplayNames.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.DisplayNames.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 - `Intl.DurationFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.DurationFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 - `Intl.ListFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.ListFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 - `Intl.Locale.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.Locale.prototype.getCalendars` declared: `Intl.Locale.prototype.getCalendars` is declared and not built yet
-- `Intl.Locale.prototype.getCollations` declared: `Intl.Locale.prototype.getCollations` is declared and not built yet
-- `Intl.Locale.prototype.getHourCycles` declared: `Intl.Locale.prototype.getHourCycles` is declared and not built yet
-- `Intl.Locale.prototype.getNumberingSystems` declared: `Intl.Locale.prototype.getNumberingSystems` is declared and not built yet
-- `Intl.Locale.prototype.getTextInfo` declared: `Intl.Locale.prototype.getTextInfo` is declared and not built yet
-- `Intl.Locale.prototype.getTimeZones` declared: `Intl.Locale.prototype.getTimeZones` is declared and not built yet
-- `Intl.Locale.prototype.getWeekInfo` declared: `Intl.Locale.prototype.getWeekInfo` is declared and not built yet
-- `Intl.Locale.prototype.variants` undeclared: `Intl.Locale` has no property `variants`
 - `Intl.NumberFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.NumberFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 - `Intl.PluralRules.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.PluralRules.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 - `Intl.RelativeTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.RelativeTimeFormat.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 - `Intl.Segmenter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.Segmenter.prototype.resolvedOptions` unclear: `resolvedOptions` answers the options that were written at the construction, so the formatter has to be one this compiler can see: `new Intl.NumberFormat(...).resolvedOptions()`, or a `const` bound to the constructor. One arriving as a parameter or out of an array carries no options to report
 - `Iterator.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `Iterator.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `Iterator.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
@@ -402,7 +385,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Object.prototype.__proto__` declared: `Object.prototype.__proto__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
 - `Object.prototype.isPrototypeOf` declared: `Object.prototype.isPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `withResolvers` unclear: `Promise.withResolvers` needs its value type written out, as in `Promise.withResolvers<number>()`: there is no argument to infer it from
 - `Promise.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `revocable` declared: `Proxy.revocable` is declared and not built yet
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
@@ -473,9 +455,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `BroadcastChannel`: 6 of 6 built
 
 
-### `ByteLengthQueuingStrategy`: 0 of 3 built
+### `ByteLengthQueuingStrategy`: 3 of 3 built
 
-3 members, one reason: `ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry
 
 ### `CloseEvent`: 0 of 4 built
 
@@ -485,9 +466,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `CompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `CountQueuingStrategy`: 0 of 3 built
+### `CountQueuingStrategy`: 3 of 3 built
 
-3 members, one reason: `CountQueuingStrategy` is not built yet; write the strategy out as `{ highWaterMark: n }`, which is what a chunk counting as one already means here
 
 ### `Crypto`: 0 of 4 built
 
@@ -604,37 +584,27 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 18 members, one reason: `performance.__tsllvm_ledger_probe__` is not supported
 
-### `PerformanceEntry`: 0 of 4 built
+### `PerformanceEntry`: 4 of 4 built
 
-4 members, one reason: no receiver could be written for this surface
 
-### `PerformanceMark`: 0 of 3 built
+### `PerformanceMark`: 3 of 3 built
 
-3 members, one reason: no receiver could be written for this surface
 
-### `PerformanceMeasure`: 0 of 3 built
+### `PerformanceMeasure`: 3 of 3 built
 
-3 members, one reason: no receiver could be written for this surface
 
-### `PerformanceObserver`: 0 of 5 built
+### `PerformanceObserver`: 5 of 5 built
 
-- `supportedEntryTypes` no-type: `PerformanceObserver` is not defined
-- `PerformanceObserver.prototype.Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `PerformanceObserver.prototype.disconnect` unclear: no receiver could be written for this surface
-- `PerformanceObserver.prototype.observe` unclear: no receiver could be written for this surface
-- `PerformanceObserver.prototype.takeRecords` unclear: no receiver could be written for this surface
 
-### `PerformanceObserverEntryList`: 0 of 4 built
+### `PerformanceObserverEntryList`: 4 of 4 built
 
-4 members, one reason: no receiver could be written for this surface
 
-### `PerformanceResourceTiming`: 0 of 28 built
+### `PerformanceResourceTiming`: 27 of 28 built
 
-28 members, one reason: no receiver could be written for this surface
+- `PerformanceResourceTiming.prototype.contentEncoding` undeclared: `PerformanceResourceTiming` has no property `contentEncoding`
 
-### `QuotaExceededError`: 0 of 3 built
+### `QuotaExceededError`: 3 of 3 built
 
-3 members, one reason: no receiver could be written for this surface
 
 ### `ReadableByteStreamController`: 0 of 6 built
 
@@ -675,9 +645,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Response.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Response.prototype.textStream` undeclared: `Response` has no method `textStream`
 
-### `Storage`: 0 of 5 built
+### `Storage`: 5 of 5 built
 
-5 members, one reason: `localStorage` is not defined
 
 ### `SubtleCrypto`: 0 of 19 built
 
@@ -801,33 +770,21 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `globals`: 41 of 66 built
+### `globals`: 53 of 66 built
 
-- `ByteLengthQueuingStrategy` unclear: `ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry
 - `CloseEvent` declared: `CloseEvent` is declared but not implemented yet
-- `CountQueuingStrategy` unclear: `CountQueuingStrategy` is not built yet; write the strategy out as `{ highWaterMark: n }`, which is what a chunk counting as one already means here
 - `CryptoKey` declared: `CryptoKey` is declared but not implemented yet
 - `MessageEvent` declared: `MessageEvent` is declared but not implemented yet
-- `PerformanceEntry` declared: `PerformanceEntry` is declared but not implemented yet
-- `PerformanceMark` no-type: unknown class `PerformanceMark`
-- `PerformanceMeasure` no-type: unknown class `PerformanceMeasure`
-- `PerformanceObserver` no-type: unknown class `PerformanceObserver`
-- `PerformanceObserverEntryList` no-type: unknown class `PerformanceObserverEntryList`
-- `PerformanceResourceTiming` no-type: unknown class `PerformanceResourceTiming`
-- `QuotaExceededError` no-type: unknown class `QuotaExceededError`
 - `ReadableByteStreamController` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamBYOBReader` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamBYOBRequest` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamDefaultController` declared: `ReadableStreamDefaultController` is declared but not implemented yet
-- `Storage` no-type: `localStorage` is not defined
 - `TransformStreamDefaultController` declared: `TransformStreamDefaultController` is declared but not implemented yet
 - `WebAssembly` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `WritableStreamDefaultController` declared: `WritableStreamDefaultController` is declared but not implemented yet
 - `clearInterval` unclear: expected `Timeout | undefined`, found `(number) => number`
 - `clearTimeout` unclear: expected `Timeout | undefined`, found `(number) => number`
 - `fetch` unclear: `fetch` takes a URL, a string or a `Request`, and this is a `() => void`
-- `localStorage` no-type: `localStorage` is not defined
-- `sessionStorage` no-type: `sessionStorage` is not defined
 
 
 ## Node
@@ -859,14 +816,12 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:async_hooks.AsyncResource.prototype.emitDestroy` declared: `AsyncResource.prototype.emitDestroy` is declared and not built yet
 - `node:async_hooks.AsyncResource.prototype.triggerAsyncId` declared: `AsyncResource.prototype.triggerAsyncId` is declared and not built yet
 
-### `node:buffer`: 116 of 122 built
+### `node:buffer`: 118 of 122 built
 
 - `Blob` unclear: `new Blob` needs its parts
 - `File` unclear: `new File` needs its parts
 - `resolveObjectURL` undeclared: `buffer.resolveObjectURL` is not supported
 - `node:buffer.Buffer.Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `node:buffer.Buffer.copyBytesFrom` undeclared: `Buffer.copyBytesFrom` is not supported
-- `node:buffer.Buffer.prototype.inspect` undeclared: `Buffer` has no method `inspect`
 
 ### `node:child_process`: 10 of 13 built
 
@@ -878,19 +833,14 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 19 members, one reason: `node:cluster` is not one of the node modules this compiler implements
 
-### `node:console`: 37 of 46 built
+### `node:console`: 42 of 46 built
 
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `context` undeclared: `console.context` is not supported
-- `createTask` undeclared: `console.createTask` is not supported
-- `profile` undeclared: `console.profile` is not supported
-- `profileEnd` undeclared: `console.profileEnd` is not supported
-- `timeStamp` undeclared: `console.timeStamp` is not supported
 - `trace` declared: `console.trace` is declared and not built yet
 - `node:console.Console.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
 - `node:console.Console.prototype.trace` declared: `Console.prototype.trace` is declared and not built yet
 
-### `node:crypto`: 23 of 212 built
+### `node:crypto`: 114 of 212 built
 
 - `Certificate` undeclared: `Certificate` is not a class
 - `DiffieHellman` undeclared: `crypto.createDiffieHellman` is not supported
@@ -903,8 +853,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `argon2Sync` undeclared: `crypto.argon2Sync` is not supported
 - `checkPrime` undeclared: `crypto.checkPrime` is not supported
 - `checkPrimeSync` undeclared: `crypto.checkPrimeSync` is not supported
-- `createCipheriv` unclear: expected `Uint8Array`, found `(Error | null) => void`
-- `createDecipheriv` unclear: expected `Uint8Array`, found `(Error | null) => void`
 - `createDiffieHellman` undeclared: `crypto.createDiffieHellman` is not supported
 - `createDiffieHellmanGroup` undeclared: `crypto.createDiffieHellmanGroup` is not supported
 - `createECDH` undeclared: `crypto.createECDH` is not supported
@@ -914,35 +862,15 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `decapsulate` undeclared: `crypto.decapsulate` is not supported
 - `diffieHellman` undeclared: `crypto.diffieHellman` is not supported
 - `encapsulate` undeclared: `crypto.encapsulate` is not supported
-- `fips` undeclared: `crypto.fips` is not supported
-- `generateKey` undeclared: `crypto.generateKey` is not supported
 - `generateKeyPair` undeclared: `crypto.generateKeyPair` is not supported
-- `generateKeyPairSync` unclear: `generateKeyPairSync` builds `rsa`, `ec`, `ed25519` and `x25519`, not `sha256`: BoringSSL is what is linked here and a key type it lacks is a gap rather than something to approximate
-- `generateKeySync` undeclared: `crypto.generateKeySync` is not supported
 - `generatePrime` undeclared: `crypto.generatePrime` is not supported
 - `generatePrimeSync` undeclared: `crypto.generatePrimeSync` is not supported
-- `getCipherInfo` undeclared: `crypto.getCipherInfo` is not supported
-- `getCiphers` undeclared: `crypto.getCiphers` is not supported
-- `getCurves` undeclared: `crypto.getCurves` is not supported
 - `getDiffieHellman` undeclared: `crypto.getDiffieHellman` is not supported
-- `getFips` undeclared: `crypto.getFips` is not supported
-- `getHashes` undeclared: `crypto.getHashes` is not supported
-- `getMacs` undeclared: `crypto.getMacs` is not supported
-- `hkdf` undeclared: `crypto.hkdf` is not supported
-- `hkdfSync` undeclared: `crypto.hkdfSync` is not supported
 - `parsePKCS12` declared: `crypto.parsePKCS12` is declared and not built yet
-- `pbkdf2` undeclared: `crypto.pbkdf2` is not supported
-- `pbkdf2Sync` unclear: `pbkdf2Sync` takes 5..5 argument(s)
 - `privateDecrypt` undeclared: `crypto.privateDecrypt` is not supported
 - `privateEncrypt` undeclared: `crypto.privateEncrypt` is not supported
-- `prng` undeclared: `crypto.prng` is not supported
-- `pseudoRandomBytes` undeclared: `crypto.pseudoRandomBytes` is not supported
 - `publicDecrypt` undeclared: `crypto.publicDecrypt` is not supported
 - `publicEncrypt` undeclared: `crypto.publicEncrypt` is not supported
-- `randomFill` undeclared: `crypto.randomFill` is not supported
-- `randomFillSync` undeclared: `crypto.randomFillSync` is not supported
-- `randomUUIDv7` undeclared: `crypto.randomUUIDv7` is not supported
-- `rng` undeclared: `crypto.rng` is not supported
 - `scrypt` undeclared: `crypto.scrypt` is not supported
 - `scryptSync` undeclared: `crypto.scryptSync` is not supported
 - `secureHeapUsed` undeclared: `crypto.secureHeapUsed` is not supported
@@ -950,23 +878,12 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `setFips` undeclared: `crypto.setFips` is not supported
 - `sign` undeclared: `crypto.sign` is not supported
 - `verify` undeclared: `crypto.verify` is not supported
-- `webcrypto` undeclared: `crypto.webcrypto` is not supported
 - `node:crypto.Certificate.exportChallenge` undeclared: `Certificate` is not exported by `node:crypto`
 - `node:crypto.Certificate.exportPublicKey` undeclared: `Certificate` is not exported by `node:crypto`
 - `node:crypto.Certificate.verifySpkac` undeclared: `Certificate` is not exported by `node:crypto`
 - `node:crypto.Certificate.prototype.exportChallenge` unclear: no receiver could be written for this surface
 - `node:crypto.Certificate.prototype.exportPublicKey` unclear: no receiver could be written for this surface
 - `node:crypto.Certificate.prototype.verifySpkac` unclear: no receiver could be written for this surface
-- `node:crypto.Cipheriv.prototype.final` no-type: `Cipheriv` is not exported by `node:crypto`
-- `node:crypto.Cipheriv.prototype.getAuthTag` no-type: `Cipheriv` is not exported by `node:crypto`
-- `node:crypto.Cipheriv.prototype.setAAD` no-type: `Cipheriv` is not exported by `node:crypto`
-- `node:crypto.Cipheriv.prototype.setAutoPadding` no-type: `Cipheriv` is not exported by `node:crypto`
-- `node:crypto.Cipheriv.prototype.update` no-type: `Cipheriv` is not exported by `node:crypto`
-- `node:crypto.Decipheriv.prototype.final` no-type: `Decipheriv` is not exported by `node:crypto`
-- `node:crypto.Decipheriv.prototype.setAAD` no-type: `Decipheriv` is not exported by `node:crypto`
-- `node:crypto.Decipheriv.prototype.setAuthTag` no-type: `Decipheriv` is not exported by `node:crypto`
-- `node:crypto.Decipheriv.prototype.setAutoPadding` no-type: `Decipheriv` is not exported by `node:crypto`
-- `node:crypto.Decipheriv.prototype.update` no-type: `Decipheriv` is not exported by `node:crypto`
 - `node:crypto.DiffieHellman.prototype.computeSecret` no-type: `DiffieHellman` is not exported by `node:crypto`
 - `node:crypto.DiffieHellman.prototype.generateKeys` no-type: `DiffieHellman` is not exported by `node:crypto`
 - `node:crypto.DiffieHellman.prototype.getGenerator` no-type: `DiffieHellman` is not exported by `node:crypto`
@@ -990,7 +907,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:crypto.ECDH.prototype.setPublicKey` no-type: `ECDH` is not exported by `node:crypto`
 - `node:crypto.KeyObject.from` undeclared: `KeyObject.from` is not supported
 - `node:crypto.KeyObject.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `node:crypto.KeyObject.prototype.equals` unclear: expected `KeyObject`, found `(number) => number`
 - `node:crypto.KeyObject.prototype.toCryptoKey` undeclared: `KeyObject` has no method `toCryptoKey`
 - `node:crypto.Sign.prototype.sign` no-type: `Sign` is not exported by `node:crypto`
 - `node:crypto.Sign.prototype.update` no-type: `Sign` is not exported by `node:crypto`
@@ -1024,63 +940,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:crypto.X509Certificate.prototype.validTo` unclear: no receiver could be written for this surface
 - `node:crypto.X509Certificate.prototype.validToDate` unclear: no receiver could be written for this surface
 - `node:crypto.X509Certificate.prototype.verify` unclear: no receiver could be written for this surface
-- `node:crypto.constants.DH_CHECK_P_NOT_PRIME` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.DH_CHECK_P_NOT_SAFE_PRIME` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.DH_NOT_SUITABLE_GENERATOR` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.DH_UNABLE_TO_CHECK_GENERATOR` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_ALL` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_CIPHERS` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_DH` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_DIGESTS` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_DSA` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_EC` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_NONE` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_PKEY_ASN1_METHS` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_PKEY_METHS` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_RAND` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.ENGINE_METHOD_RSA` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.OPENSSL_VERSION_NUMBER` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.POINT_CONVERSION_COMPRESSED` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.POINT_CONVERSION_HYBRID` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.POINT_CONVERSION_UNCOMPRESSED` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.RSA_NO_PADDING` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.RSA_PKCS1_OAEP_PADDING` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.RSA_PKCS1_PADDING` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.RSA_PKCS1_PSS_PADDING` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.RSA_PSS_SALTLEN_AUTO` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.RSA_PSS_SALTLEN_DIGEST` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.RSA_PSS_SALTLEN_MAX_SIGN` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.RSA_SSLV23_PADDING` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.RSA_X931_PADDING` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_ALL` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_ALLOW_NO_DHE_KEX` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_CIPHER_SERVER_PREFERENCE` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_CISCO_ANYCONNECT` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_COOKIE_EXCHANGE` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_CRYPTOPRO_TLSEXT_BUG` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_COMPRESSION` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_ENCRYPT_THEN_MAC` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_QUERY_MTU` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_RENEGOTIATION` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_SSLv2` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_SSLv3` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_TICKET` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_TLSv1` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_TLSv1_1` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_TLSv1_2` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_NO_TLSv1_3` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_PRIORITIZE_CHACHA` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.SSL_OP_TLS_ROLLBACK_BUG` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.TLS1_1_VERSION` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.TLS1_2_VERSION` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.TLS1_3_VERSION` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.TLS1_VERSION` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.defaultCipherList` undeclared: `crypto.constants` is not supported
-- `node:crypto.constants.defaultCoreCipherList` undeclared: `crypto.constants` is not supported
 
 ### `node:dgram`: 29 of 30 built
 
@@ -1173,62 +1032,16 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:ffi.types.UINT_8` undeclared: `ffi.types` is not supported
 - `node:ffi.types.VOID` undeclared: `ffi.types` is not supported
 
-### `node:fs`: 133 of 187 built
+### `node:fs`: 179 of 187 built
 
-- `FileReadStream` undeclared: `fs.FileReadStream` is not supported
-- `FileWriteStream` undeclared: `fs.FileWriteStream` is not supported
+- `FileReadStream` unclear: `FileReadStream` is not a function
 - `ReadStream` unclear: `ReadStream` is not a function
 - `Utf8Stream` undeclared: `fs.Utf8Stream` is not supported
-- `chmod` unclear: expected `string`, found `number`
-- `chown` unclear: expected `string`, found `number`
-- `exists` undeclared: `fs.exists` is not supported
-- `fchmod` undeclared: `fs.fchmod` is not supported
-- `fchmodSync` unclear: `fchmodSync` takes 2..2 argument(s)
-- `fchown` undeclared: `fs.fchown` is not supported
-- `fchownSync` unclear: expected `number`, found `string`
-- `fstat` undeclared: `fs.fstat` is not supported
-- `ftruncate` undeclared: `fs.ftruncate` is not supported
-- `futimes` undeclared: `fs.futimes` is not supported
 - `glob` unclear: `glob` needs its callback, which is its last argument
-- `lchmod` undeclared: `fs.lchmod` is not supported
-- `lchmodSync` undeclared: `fs.lchmodSync` is not supported
-- `lchown` unclear: expected `string`, found `number`
-- `lutimes` unclear: expected `string`, found `number`
-- `mkdtempDisposableSync` undeclared: `fs.mkdtempDisposableSync` is not supported
-- `opendir` undeclared: `fs.opendir` is not supported
-- `read` unclear: `B` is `string` here, and `read` declares it extends `Uint8Array`
-- `readSync` unclear: expected `number`, found `string`
-- `readv` undeclared: `fs.readv` is not supported
-- `readvSync` unclear: expected `Uint8Array[]`, found `number`
-- `statfs` undeclared: `fs.statfs` is not supported
-- `truncate` unclear: expected `string`, found `number`
-- `utimes` unclear: expected `string`, found `number`
-- `write` unclear: `B` is `string` here, and `write` declares it extends `Uint8Array`
-- `writeSync` unclear: expected `number`, found `string`
-- `writev` unclear: `writev` expects 3..4 argument(s), got 5
-- `writevSync` unclear: expected `Uint8Array[]`, found `number`
 - `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:fs.Dir.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
 - `node:fs.Dir.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
 - `node:fs.Dir.prototype.entries` undeclared: `Dir` has no method `entries`
-- `node:fs.constants.UV_DIRENT_BLOCK` undeclared: `fs.constants.UV_DIRENT_BLOCK` is not supported
-- `node:fs.constants.UV_DIRENT_CHAR` undeclared: `fs.constants.UV_DIRENT_CHAR` is not supported
-- `node:fs.constants.UV_DIRENT_DIR` undeclared: `fs.constants.UV_DIRENT_DIR` is not supported
-- `node:fs.constants.UV_DIRENT_FIFO` undeclared: `fs.constants.UV_DIRENT_FIFO` is not supported
-- `node:fs.constants.UV_DIRENT_FILE` undeclared: `fs.constants.UV_DIRENT_FILE` is not supported
-- `node:fs.constants.UV_DIRENT_LINK` undeclared: `fs.constants.UV_DIRENT_LINK` is not supported
-- `node:fs.constants.UV_DIRENT_SOCKET` undeclared: `fs.constants.UV_DIRENT_SOCKET` is not supported
-- `node:fs.constants.UV_DIRENT_UNKNOWN` undeclared: `fs.constants.UV_DIRENT_UNKNOWN` is not supported
-- `node:fs.constants.UV_FS_COPYFILE_EXCL` undeclared: `fs.constants.UV_FS_COPYFILE_EXCL` is not supported
-- `node:fs.constants.UV_FS_COPYFILE_FICLONE` undeclared: `fs.constants.UV_FS_COPYFILE_FICLONE` is not supported
-- `node:fs.constants.UV_FS_COPYFILE_FICLONE_FORCE` undeclared: `fs.constants.UV_FS_COPYFILE_FICLONE_FORCE` is not supported
-- `node:fs.constants.UV_FS_O_FILEMAP` undeclared: `fs.constants.UV_FS_O_FILEMAP` is not supported
-- `node:fs.constants.UV_FS_O_RANDOM` undeclared: `fs.constants.UV_FS_O_RANDOM` is not supported
-- `node:fs.constants.UV_FS_O_SEQUENTIAL` undeclared: `fs.constants.UV_FS_O_SEQUENTIAL` is not supported
-- `node:fs.constants.UV_FS_O_SHORT_LIVED` undeclared: `fs.constants.UV_FS_O_SHORT_LIVED` is not supported
-- `node:fs.constants.UV_FS_O_TEMPORARY` undeclared: `fs.constants.UV_FS_O_TEMPORARY` is not supported
-- `node:fs.constants.UV_FS_SYMLINK_DIR` undeclared: `fs.constants.UV_FS_SYMLINK_DIR` is not supported
-- `node:fs.constants.UV_FS_SYMLINK_JUNCTION` undeclared: `fs.constants.UV_FS_SYMLINK_JUNCTION` is not supported
 
 ### `node:fs/promises`: 32 of 32 built
 
@@ -1342,32 +1155,21 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 7 members, one reason: `node:inspector/promises` is not one of the node modules this compiler implements
 
-### `node:module`: 9 of 33 built
+### `node:module`: 20 of 33 built
 
 - `(the module itself, called)` unclear: `typeof import("node:module")` is not callable
 - `Module` undeclared: `Module` is not a class
-- `SourceMap` undeclared: `SourceMap` is not a class
 - `createRequire` declared: `module.createRequire` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
-- `findPackageJSON` declared: `module.findPackageJSON` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
-- `findSourceMap` undeclared: `module.findSourceMap` is not supported
 - `getSourceMapsSupport` declared: `module.getSourceMapsSupport` is declared and not built: a compiled program has no JavaScript frames for a source map to name
-- `globalPaths` undeclared: `module.globalPaths` is not supported
 - `register` declared: `module.register` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
 - `registerHooks` undeclared: `module.registerHooks` is not supported
 - `runMain` undeclared: `module.runMain` is not supported
 - `setSourceMapsSupport` declared: `module.setSourceMapsSupport` is declared and not built: a compiled program has no JavaScript frames for a source map to name
 - `stripTypeScriptTypes` declared: `module.stripTypeScriptTypes` is declared and not built: types are erased by the checker here rather than by a transform, so there is no JavaScript text to answer with
-- `syncBuiltinESMExports` declared: `module.syncBuiltinESMExports` is declared and not built: this loads or resolves code by a name computed at run time, and every import here is resolved while compiling
-- `wrap` undeclared: `module.wrap` is not supported
-- `wrapper` undeclared: `module.wrapper` is not supported
 - `node:module.Module.prototype.isPreloading` unclear: no receiver could be written for this surface
 - `node:module.Module.prototype.load` unclear: no receiver could be written for this surface
 - `node:module.Module.prototype.parent` unclear: no receiver could be written for this surface
 - `node:module.Module.prototype.require` unclear: no receiver could be written for this surface
-- `node:module.SourceMap.prototype.findEntry` unclear: no receiver could be written for this surface
-- `node:module.SourceMap.prototype.findOrigin` unclear: no receiver could be written for this surface
-- `node:module.SourceMap.prototype.lineLengths` unclear: no receiver could be written for this surface
-- `node:module.SourceMap.prototype.payload` unclear: no receiver could be written for this surface
 
 ### `node:net`: 55 of 55 built
 
@@ -1387,7 +1189,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `createSlidingWindowHistogram` unclear: missing property `chunks`
 - `importHistogram` undeclared: `perf_hooks.importHistogram` is not supported
 
-### `node:process`: 78 of 244 built
+### `node:process`: 96 of 244 built
 
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `addUncaughtExceptionCaptureCallback` undeclared: `process.addUncaughtExceptionCaptureCallback` is not supported
@@ -1399,13 +1201,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `execve` undeclared: `process.execve` is not supported
 - `finalization` undeclared: `process.finalization` is not supported
 - `moduleLoadList` undeclared: `process.moduleLoadList` is not supported
-- `noProcessWarnings` undeclared: `process.noProcessWarnings` is not supported
-- `openStdin` undeclared: `process.openStdin` is not supported
-- `reallyExit` undeclared: `process.reallyExit` is not supported
 - `ref` undeclared: `process.ref` is not supported
 - `setSourceMapsEnabled` declared: `process.setSourceMapsEnabled` is declared and not built: a compiled program has no JavaScript frames for a source map to name
 - `setUncaughtExceptionCaptureCallback` unclear: expected `((Error) => void) | null`, found `number`
-- `sourceMapsEnabled` undeclared: `process.sourceMapsEnabled` is not supported
 - `unref` undeclared: `process.unref` is not supported
 - `node:process.config.target_defaults.cflags` undeclared: `string` has no property `target_defaults`
 - `node:process.config.target_defaults.conditions` undeclared: `string` has no property `target_defaults`
@@ -1539,20 +1337,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:process.config.variables.v8_use_perfetto` undeclared: `string` has no property `variables`
 - `node:process.config.variables.v8_use_siphash` undeclared: `string` has no property `variables`
 - `node:process.config.variables.want_separate_host_toolset` undeclared: `string` has no property `variables`
-- `node:process.features.cached_builtins` undeclared: `process.features` is not supported
-- `node:process.features.debug` undeclared: `process.features` is not supported
-- `node:process.features.dtls` undeclared: `process.features` is not supported
-- `node:process.features.inspector` undeclared: `process.features` is not supported
-- `node:process.features.ipv6` undeclared: `process.features` is not supported
-- `node:process.features.openssl_is_boringssl` undeclared: `process.features` is not supported
-- `node:process.features.quic` undeclared: `process.features` is not supported
-- `node:process.features.require_module` undeclared: `process.features` is not supported
-- `node:process.features.tls` undeclared: `process.features` is not supported
-- `node:process.features.tls_alpn` undeclared: `process.features` is not supported
-- `node:process.features.tls_ocsp` undeclared: `process.features` is not supported
-- `node:process.features.tls_sni` undeclared: `process.features` is not supported
-- `node:process.features.typescript` undeclared: `process.features` is not supported
-- `node:process.features.uv` undeclared: `process.features` is not supported
 - `node:process.release.headersUrl` undeclared: `string` has no property `headersUrl`
 - `node:process.release.sourceUrl` undeclared: `string` has no property `sourceUrl`
 
@@ -1562,24 +1346,20 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:querystring`: 7 of 7 built
 
 
-### `node:readline`: 2 of 18 built
+### `node:readline`: 6 of 18 built
 
-- `clearLine` unclear: expected `WriteStream`, found `{ input: WriteStream }`
-- `clearScreenDown` unclear: expected `WriteStream`, found `{ input: WriteStream }`
 - `createInterface` unclear: `createInterface` takes its options written out at the call, as `{ input: process.stdin, output: process.stdout }`
-- `cursorTo` unclear: expected `WriteStream`, found `{ input: WriteStream }`
 - `emitKeypressEvents` declared: `readline.emitKeypressEvents` is declared and not built yet
-- `moveCursor` unclear: `moveCursor` takes 3..3 argument(s)
 - `node:readline.promises.Interface` no-type: unknown class `Interface`
 - `node:readline.promises.Readline` no-type: unknown class `Readline`
 - `node:readline.promises.createInterface` unclear: `readline/promises.createInterface` takes 0 to 1 argument(s)
 - `node:readline.promises.Interface.prototype.question` unclear: no receiver could be written for this surface
-- `node:readline.promises.Readline.prototype.clearLine` unclear: no receiver could be written for this surface
-- `node:readline.promises.Readline.prototype.clearScreenDown` unclear: no receiver could be written for this surface
-- `node:readline.promises.Readline.prototype.commit` unclear: no receiver could be written for this surface
-- `node:readline.promises.Readline.prototype.cursorTo` unclear: no receiver could be written for this surface
-- `node:readline.promises.Readline.prototype.moveCursor` unclear: no receiver could be written for this surface
-- `node:readline.promises.Readline.prototype.rollback` unclear: no receiver could be written for this surface
+- `node:readline.promises.Readline.prototype.clearLine` no-type: unknown class `Readline`
+- `node:readline.promises.Readline.prototype.clearScreenDown` no-type: unknown class `Readline`
+- `node:readline.promises.Readline.prototype.commit` no-type: unknown class `Readline`
+- `node:readline.promises.Readline.prototype.cursorTo` no-type: unknown class `Readline`
+- `node:readline.promises.Readline.prototype.moveCursor` no-type: unknown class `Readline`
+- `node:readline.promises.Readline.prototype.rollback` no-type: unknown class `Readline`
 
 ### `node:repl`: 0 of 18 built
 
@@ -1600,119 +1380,26 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:sqlite.StatementSync.prototype.setReturnArrays` declared: `StatementSync.prototype.setReturnArrays` is declared and not built: what a statement answers is its type here, settled where it was prepared, and a call cannot change one a program is already compiled against; `Object.values` of a row reads it positionally
 - `node:sqlite.StatementSync.prototype.stat` unclear: expected `"autoindex" | "memused" | "reprepare" | "run" | "sort"`, found `"a"`
 
-### `node:stream`: 72 of 170 built
+### `node:stream`: 164 of 170 built
 
 - `(the module itself, called)` unclear: a constructor must be invoked with `new`
-- `addAbortSignal` unclear: unknown class `Readable`
-- `compose` undeclared: `compose` is not exported by node:stream
-- `destroy` undeclared: `destroy` is not exported by node:stream
-- `finished` unclear: unknown class `Readable`
-- `isDestroyed` unclear: expected `Stream`, found `(number) => number`
-- `isDisturbed` unclear: expected `Stream`, found `(number) => number`
-- `isErrored` unclear: expected `Stream`, found `(number) => number`
-- `isReadable` unclear: expected `Stream`, found `(number) => number`
-- `isWritable` unclear: expected `Stream`, found `(number) => number`
-- `setDefaultHighWaterMark` unclear: unknown class `Readable`
-- `node:stream.Duplex.fromWeb` undeclared: `Duplex$unknown.unknown` has no static `fromWeb`
-- `node:stream.Duplex.toWeb` unclear: expected `Stream`, found `(number) => number`
-- `node:stream.Duplex.prototype.setDefaultEncoding` unclear: `Duplex$unknown.unknown.setDefaultEncoding` expects 1 argument(s), got 3
-- `node:stream.Readable.ReadableState` undeclared: `Readable$unknown` has no static `ReadableState`
-- `node:stream.Readable.from` unclear: `Readable$unknown.static.from` expects 1..2 argument(s), got 3
-- `node:stream.Readable.fromWeb` undeclared: `Readable$unknown` has no static `fromWeb`
-- `node:stream.Readable.toWeb` unclear: expected `Stream`, found `(number) => number`
-- `node:stream.Readable.wrap` unclear: expected `Stream`, found `string`
-- `node:stream.Readable.ReadableState.prototype.autoDestroy` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.closeEmitted` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.closed` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.constructed` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.dataEmitted` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.decoder` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.defaultEncoding` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.destroyed` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.emitClose` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.emittedReadable` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.encoding` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.endEmitted` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.ended` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.errorEmitted` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.errored` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.flowing` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.multiAwaitDrain` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.needReadable` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.objectMode` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.paused` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.pipesCount` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.readableListening` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.reading` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.readingMore` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.resumeScheduled` unclear: no receiver could be written for this surface
-- `node:stream.Readable.ReadableState.prototype.sync` unclear: no receiver could be written for this surface
+- `compose` unclear: expected `any[]`, found `(number) => number`
 - `node:stream.Readable.prototype.Symbol(Symbol.asyncDispose)` unclear: a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`
 - `node:stream.Readable.prototype.Symbol(Symbol.asyncIterator)` unclear: a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`
-- `node:stream.Readable.prototype.compose` undeclared: `Readable$unknown` has no method `compose`
-- `node:stream.Readable.prototype.drop` undeclared: `Readable$unknown` has no method `drop`
-- `node:stream.Readable.prototype.every` undeclared: `Readable$unknown` has no method `every`
-- `node:stream.Readable.prototype.filter` undeclared: `Readable$unknown` has no method `filter`
-- `node:stream.Readable.prototype.find` undeclared: `Readable$unknown` has no method `find`
-- `node:stream.Readable.prototype.flatMap` undeclared: `Readable$unknown` has no method `flatMap`
-- `node:stream.Readable.prototype.forEach` undeclared: `Readable$unknown` has no method `forEach`
-- `node:stream.Readable.prototype.map` undeclared: `Readable$unknown` has no method `map`
-- `node:stream.Readable.prototype.pipe` unclear: expected `Stream`, found `string`
-- `node:stream.Readable.prototype.reduce` undeclared: `Readable$unknown` has no method `reduce`
-- `node:stream.Readable.prototype.setEncoding` unclear: expected `"ascii" | "base64" | "base64url" | "binary" | "hex" | "latin1" | "ucs-2" | "ucs2" | "utf-16le" | "utf-8" | "utf16le" | "utf8"`, found `"a"`
-- `node:stream.Readable.prototype.some` undeclared: `Readable$unknown` has no method `some`
-- `node:stream.Readable.prototype.take` undeclared: `Readable$unknown` has no method `take`
-- `node:stream.Readable.prototype.toArray` undeclared: `Readable$unknown` has no method `toArray`
-- `node:stream.Readable.prototype.wrap` unclear: expected `Stream`, found `string`
-- `node:stream.Stream.prototype.pipe` unclear: `Stream.pipe` expects 1..2 argument(s), got 3
 - `node:stream.Writable.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState` undeclared: `Writable$unknown` has no static `WritableState`
-- `node:stream.Writable.fromWeb` undeclared: `Writable$unknown` has no static `fromWeb`
-- `node:stream.Writable.toWeb` unclear: expected `Stream`, found `(number) => number`
-- `node:stream.Writable.WritableState.prototype.afterWriteTickInfo` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.allBuffers` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.allNoop` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.autoDestroy` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.bufferProcessing` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.buffered` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.bufferedRequestCount` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.closeEmitted` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.closed` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.constructed` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.decodeStrings` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.defaultEncoding` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.destroyed` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.emitClose` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.ended` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.ending` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.errorEmitted` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.errored` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.finalCalled` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.finished` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.getBuffer` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.needDrain` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.objectMode` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.prefinished` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.sync` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.writable` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.writecb` unclear: no receiver could be written for this surface
-- `node:stream.Writable.WritableState.prototype.writing` unclear: no receiver could be written for this surface
 - `node:stream.Writable.prototype.Symbol(Symbol.asyncDispose)` unclear: a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`
-- `node:stream.Writable.prototype.pipe` unclear: `Writable$unknown.pipe` expects 1..2 argument(s), got 3
-- `node:stream.Writable.prototype.setDefaultEncoding` unclear: `Writable$unknown.setDefaultEncoding` expects 1 argument(s), got 3
 
 ### `node:stream/consumers`: 6 of 6 built
 
 
-### `node:stream/promises`: 1 of 2 built
+### `node:stream/promises`: 2 of 2 built
 
-- `finished` unclear: unknown class `Readable`
 
 ### `node:stream/web`: 2 of 18 built
 
-- `ByteLengthQueuingStrategy` unclear: `ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry
+- `ByteLengthQueuingStrategy` unclear: `new ByteLengthQueuingStrategy` expects 1..1 argument(s), got 0
 - `CompressionStream` unclear: `new CompressionStream` needs its format
-- `CountQueuingStrategy` unclear: `CountQueuingStrategy` is not built yet; write the strategy out as `{ highWaterMark: n }`, which is what a chunk counting as one already means here
+- `CountQueuingStrategy` unclear: `new CountQueuingStrategy` expects 1..1 argument(s), got 0
 - `DecompressionStream` unclear: `new DecompressionStream` needs its format
 - `ReadableByteStreamController` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStream` unclear: `new ReadableStream` needs a source here, as `{ pull(c) { ... } }`
@@ -1759,27 +1446,28 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 2 members, one reason: `node:trace_events` is not one of the node modules this compiler implements
 
-### `node:tty`: 3 of 12 built
+### `node:tty`: 1 of 12 built
 
-- `node:tty.ReadStream.prototype.setRawMode` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
-- `node:tty.WriteStream.prototype.clearLine` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
-- `node:tty.WriteStream.prototype.clearScreenDown` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
-- `node:tty.WriteStream.prototype.cursorTo` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
-- `node:tty.WriteStream.prototype.getColorDepth` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
-- `node:tty.WriteStream.prototype.getWindowSize` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
-- `node:tty.WriteStream.prototype.hasColors` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
-- `node:tty.WriteStream.prototype.isTTY` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
-- `node:tty.WriteStream.prototype.moveCursor` no-type: `WriteStream` has no method `__tsllvm_ledger_probe__`
+- `ReadStream` undeclared: `ReadStream` is not a class
+- `WriteStream` undeclared: `WriteStream` is not a class
+- `node:tty.ReadStream.prototype.setRawMode` no-type: `ReadStream` is not a class
+- `node:tty.WriteStream.prototype.clearLine` no-type: `WriteStream` is not a class
+- `node:tty.WriteStream.prototype.clearScreenDown` no-type: `WriteStream` is not a class
+- `node:tty.WriteStream.prototype.cursorTo` no-type: `WriteStream` is not a class
+- `node:tty.WriteStream.prototype.getColorDepth` no-type: `WriteStream` is not a class
+- `node:tty.WriteStream.prototype.getWindowSize` no-type: `WriteStream` is not a class
+- `node:tty.WriteStream.prototype.hasColors` no-type: `WriteStream` is not a class
+- `node:tty.WriteStream.prototype.isTTY` no-type: `WriteStream` is not a class
+- `node:tty.WriteStream.prototype.moveCursor` no-type: `WriteStream` is not a class
 
 ### `node:url`: 19 of 19 built
 
 
-### `node:util`: 89 of 93 built
+### `node:util`: 90 of 93 built
 
 - `debug` unclear: expected `((((string, any[]) => void) & DebugLogger) => void) | undefined`, found `string`
 - `getCallSites` declared: `util.getCallSites` is declared and not built yet
 - `inherits` declared: `util.inherits` is declared and not built yet
-- `node:util.types.isBigIntObject` undeclared: `util.types.isBigIntObject` is not supported
 
 ### `node:v8`: 0 of 51 built
 
@@ -1818,17 +1506,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:worker_threads.Worker.prototype.stdin` declared: `Worker.prototype.stdin` is declared and not built yet
 - `node:worker_threads.Worker.prototype.stdout` declared: `Worker.prototype.stdout` is declared and not built yet
 
-### `node:zlib`: 233 of 358 built
+### `node:zlib`: 252 of 358 built
 
 - `BrotliCompress` declared: `zlib.createBrotliCompress` is declared and not built: brotli is a second library and a second format. Measured on this machine, its encoder and decoder are 963,824 bytes linked over 35 translation units, which is about fifteen times what zlib-ng costs a program here (65,000 bytes, a whole `node:zlib` program being 109,080 against a 44,080-byte floor). `gzipSync` is the one this build has
 - `BrotliDecompress` declared: `zlib.createBrotliDecompress` is declared and not built: brotli is a second library and a second format. Measured on this machine, its encoder and decoder are 963,824 bytes linked over 35 translation units, which is about fifteen times what zlib-ng costs a program here (65,000 bytes, a whole `node:zlib` program being 109,080 against a 44,080-byte floor). `gzipSync` is the one this build has
-- `DEFLATE` undeclared: `DEFLATE` is not exported by node:zlib
-- `DEFLATERAW` undeclared: `DEFLATERAW` is not exported by node:zlib
-- `GUNZIP` undeclared: `GUNZIP` is not exported by node:zlib
-- `GZIP` undeclared: `GZIP` is not exported by node:zlib
-- `INFLATE` undeclared: `INFLATE` is not exported by node:zlib
-- `INFLATERAW` undeclared: `INFLATERAW` is not exported by node:zlib
-- `UNZIP` undeclared: `UNZIP` is not exported by node:zlib
 - `ZSTD_CLEVEL_DEFAULT` undeclared: `ZSTD_CLEVEL_DEFAULT` is not exported by node:zlib
 - `ZSTD_COMPRESS` undeclared: `ZSTD_COMPRESS` is not exported by node:zlib
 - `ZSTD_DECOMPRESS` undeclared: `ZSTD_DECOMPRESS` is not exported by node:zlib
@@ -1892,18 +1573,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `ZSTD_greedy` undeclared: `ZSTD_greedy` is not exported by node:zlib
 - `ZSTD_lazy` undeclared: `ZSTD_lazy` is not exported by node:zlib
 - `ZSTD_lazy2` undeclared: `ZSTD_lazy2` is not exported by node:zlib
-- `Z_DEFAULT_CHUNK` undeclared: `Z_DEFAULT_CHUNK` is not exported by node:zlib
-- `Z_DEFAULT_LEVEL` undeclared: `Z_DEFAULT_LEVEL` is not exported by node:zlib
-- `Z_DEFAULT_MEMLEVEL` undeclared: `Z_DEFAULT_MEMLEVEL` is not exported by node:zlib
-- `Z_DEFAULT_WINDOWBITS` undeclared: `Z_DEFAULT_WINDOWBITS` is not exported by node:zlib
-- `Z_MAX_CHUNK` undeclared: `Z_MAX_CHUNK` is not exported by node:zlib
-- `Z_MAX_LEVEL` undeclared: `Z_MAX_LEVEL` is not exported by node:zlib
-- `Z_MAX_MEMLEVEL` undeclared: `Z_MAX_MEMLEVEL` is not exported by node:zlib
-- `Z_MAX_WINDOWBITS` undeclared: `Z_MAX_WINDOWBITS` is not exported by node:zlib
-- `Z_MIN_CHUNK` undeclared: `Z_MIN_CHUNK` is not exported by node:zlib
-- `Z_MIN_LEVEL` undeclared: `Z_MIN_LEVEL` is not exported by node:zlib
-- `Z_MIN_MEMLEVEL` undeclared: `Z_MIN_MEMLEVEL` is not exported by node:zlib
-- `Z_MIN_WINDOWBITS` undeclared: `Z_MIN_WINDOWBITS` is not exported by node:zlib
 - `ZipBuffer` undeclared: `ZipBuffer` is not exported by node:zlib
 - `ZipEntry` undeclared: `ZipEntry` is not exported by node:zlib
 - `ZipFile` undeclared: `ZipFile` is not exported by node:zlib
