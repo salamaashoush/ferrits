@@ -1043,7 +1043,7 @@ export class VideoEncoder extends EventTarget {
     }
     const chunk = new EncodedVideoChunk({
       type: out.key ? "key" : "delta", timestamp: out.timestamp,
-      duration: duration ?? 0, data: out.bytes,
+      duration: duration ?? undefined, data: out.bytes,
       transfer: [out.bytes.buffer],
     });
     const metadata: EncodedVideoChunkMetadata = {};
