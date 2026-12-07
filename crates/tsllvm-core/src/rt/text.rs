@@ -26,6 +26,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_strdec_encoding", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_strdec_write", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_strdec_end", "ptr", &["ptr", "ptr"], Flag::NOUNWIND),
+    rt("ts_strdec_last_char", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_strdec_last_need", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_strdec_last_total", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_strdec_text", "ptr", &["ptr", "ptr", "double"], Flag::NOUNWIND),
     // The URI escapes and the two base64 functions. The `i32` on each pair is
     // which of the two members it is: `encodeURIComponent` escapes the
     // reserved characters and `encodeURI` does not, and `decodeURI` refuses to

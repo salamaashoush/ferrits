@@ -263,3 +263,264 @@ export function createSlidingWindowHistogram(
 ): SlidingWindowHistogram {
   return new SlidingWindowHistogram(options);
 }
+
+export class PerformanceEntry {
+  readonly name: string;
+  readonly entryType: string;
+  readonly startTime: number;
+  readonly duration: number;
+  readonly detail: unknown;
+
+  constructor(name: string, entryType: string, startTime: number, duration: number, detail?: unknown) {
+    this.name = name;
+    this.entryType = entryType;
+    this.startTime = startTime;
+    this.duration = duration;
+    this.detail = detail;
+  }
+
+  toJSON(): Record<string, unknown> {
+    return {
+      name: this.name,
+      entryType: this.entryType,
+      startTime: this.startTime,
+      duration: this.duration,
+    };
+  }
+}
+
+export class PerformanceMark extends PerformanceEntry {
+  constructor(name: string, options?: { startTime?: number; detail?: unknown }) {
+    super(name, "mark", options?.startTime ?? performance.now(), 0, options?.detail);
+  }
+}
+
+export class PerformanceMeasure extends PerformanceEntry {
+  constructor(name: string, startTime: number, duration: number, detail?: unknown) {
+    super(name, "measure", startTime, duration, detail);
+  }
+}
+
+export class PerformanceResourceTiming extends PerformanceEntry {
+  readonly initiatorType: string = "";
+  readonly nextHopProtocol: string = "";
+  readonly workerStart: number = 0;
+  readonly redirectStart: number = 0;
+  readonly redirectEnd: number = 0;
+  readonly fetchStart: number = 0;
+  readonly domainLookupStart: number = 0;
+  readonly domainLookupEnd: number = 0;
+  readonly connectStart: number = 0;
+  readonly connectEnd: number = 0;
+  readonly secureConnectionStart: number = 0;
+  readonly requestStart: number = 0;
+  readonly responseStart: number = 0;
+  readonly responseEnd: number = 0;
+  readonly transferSize: number = 0;
+  readonly encodedBodySize: number = 0;
+  readonly decodedBodySize: number = 0;
+
+  constructor(name: string, startTime = 0, duration = 0) {
+    super(name, "resource", startTime, duration);
+  }
+}
+
+export class PerformanceObserverEntryList {
+  private readonly _entries: PerformanceEntry[];
+
+  constructor(entries: PerformanceEntry[]) {
+    this._entries = entries;
+  }
+
+  getEntries(): PerformanceEntry[] {
+    return this._entries.slice();
+  }
+
+  getEntriesByName(name: string, type?: string): PerformanceEntry[] {
+    return this._entries.filter((e) => e.name === name && (type === undefined || e.entryType === type));
+  }
+
+  getEntriesByType(type: string): PerformanceEntry[] {
+    return this._entries.filter((e) => e.entryType === type);
+  }
+}
+
+export interface PerformanceObserverInit {
+  entryTypes?: string[];
+  type?: string;
+  buffered?: boolean;
+}
+
+export type PerformanceObserverCallback = (
+  list: PerformanceObserverEntryList,
+  observer: PerformanceObserver,
+) => void;
+
+const activeObservers = new Set<PerformanceObserver>();
+
+function notifyObservers(entry: PerformanceEntry): void {
+  for (const obs of activeObservers) {
+    obs._enqueue(entry);
+  }
+}
+
+export class PerformanceObserver {
+  private readonly _cb: PerformanceObserverCallback;
+  private _types: Set<string> = new Set<string>();
+  private _queue: PerformanceEntry[] = [];
+  private _scheduled = false;
+
+  static readonly supportedEntryTypes: readonly string[] = [
+    "dns",
+    "function",
+    "gc",
+    "http",
+    "http2",
+    "mark",
+    "measure",
+    "net",
+    "node",
+    "resource",
+  ];
+
+  constructor(callback: PerformanceObserverCallback) {
+    this._cb = callback;
+  }
+
+  observe(options: PerformanceObserverInit): void {
+    if (options.entryTypes) {
+      for (let i = 0; i < options.entryTypes.length; i++) {
+        this._types.add(options.entryTypes[i]!);
+      }
+    }
+    if (options.type) {
+      this._types.add(options.type);
+    }
+    activeObservers.add(this);
+  }
+
+  disconnect(): void {
+    activeObservers.delete(this);
+    this._types.clear();
+    this._queue = [];
+  }
+
+  takeRecords(): PerformanceEntry[] {
+    const out = this._queue;
+    this._queue = [];
+    return out;
+  }
+
+  _enqueue(entry: PerformanceEntry): void {
+    if (!this._types.has(entry.entryType)) return;
+    this._queue.push(entry);
+    if (!this._scheduled) {
+      this._scheduled = true;
+      queueMicrotask(() => {
+        this._scheduled = false;
+        if (this._queue.length === 0) return;
+        const batch = this._queue;
+        this._queue = [];
+        this._cb(new PerformanceObserverEntryList(batch), this);
+      });
+    }
+  }
+}
+
+export class Performance {
+  get timeOrigin(): number {
+    return performance.timeOrigin;
+  }
+
+  now(): number {
+    return performance.now();
+  }
+
+  mark(name: string, options?: { startTime?: number; detail?: unknown }): PerformanceMark {
+    const m = new PerformanceMark(name, options);
+    notifyObservers(m);
+    return m;
+  }
+
+  measure(name: string, startMark?: string, endMark?: string): PerformanceMeasure {
+    performance.measure(name, startMark, endMark);
+    const m = new PerformanceMeasure(name, performance.now(), 0);
+    notifyObservers(m);
+    return m;
+  }
+
+  toJSON(): Record<string, unknown> {
+    return { timeOrigin: this.timeOrigin };
+  }
+}
+
+export interface EventLoopUtilization {
+  idle: number;
+  active: number;
+  utilization: number;
+}
+
+export function eventLoopUtilization(
+  utilization1?: EventLoopUtilization,
+  utilization2?: EventLoopUtilization,
+): EventLoopUtilization {
+  const nowActive = performance.now();
+  const cur: EventLoopUtilization = { idle: 0, active: nowActive, utilization: nowActive > 0 ? 1 : 0 };
+  if (!utilization1) return cur;
+  const base = utilization2 ?? utilization1;
+  const target = utilization2 ? utilization1 : cur;
+  const idle = Math.max(0, target.idle - base.idle);
+  const active = Math.max(0, target.active - base.active);
+  const total = idle + active;
+  return { idle, active, utilization: total > 0 ? active / total : 0 };
+}
+
+export function timerify<A extends any[], R>(
+  fn: (...args: A) => R,
+  options?: { histogram?: RecordableHistogram },
+): (...args: A) => R {
+  const hist = options?.histogram;
+  return (...args: A): R => {
+    const start = performance.now();
+    const startNs = hist ? process.hrtime.bigint() : 0n;
+    try {
+      return fn(...args);
+    } finally {
+      const duration = performance.now() - start;
+      if (hist) {
+        const elapsed = process.hrtime.bigint() - startNs;
+        hist.record(elapsed > 0n ? elapsed : 1n);
+      }
+      notifyObservers(new PerformanceEntry("timerified", "function", start, duration));
+    }
+  };
+}
+
+export const constants = {
+  NODE_PERFORMANCE_GC_MAJOR: 4,
+  NODE_PERFORMANCE_GC_MINOR: 1,
+  NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP: 2,
+  NODE_PERFORMANCE_GC_INCREMENTAL: 8,
+  NODE_PERFORMANCE_GC_WEAKCB: 16,
+  NODE_PERFORMANCE_GC_FLAGS_NO: 0,
+  NODE_PERFORMANCE_GC_FLAGS_CONSTRUCT_RETAINED: 2,
+  NODE_PERFORMANCE_GC_FLAGS_FORCED: 4,
+  NODE_PERFORMANCE_GC_FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING: 8,
+  NODE_PERFORMANCE_GC_FLAGS_ALL_AVAILABLE_GARBAGE: 16,
+  NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY: 32,
+  NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE: 64,
+  NODE_PERFORMANCE_ENTRY_TYPE_GC: 0,
+  NODE_PERFORMANCE_ENTRY_TYPE_HTTP: 1,
+  NODE_PERFORMANCE_ENTRY_TYPE_HTTP2: 2,
+  NODE_PERFORMANCE_ENTRY_TYPE_NET: 3,
+  NODE_PERFORMANCE_ENTRY_TYPE_DNS: 4,
+  NODE_PERFORMANCE_ENTRY_TYPE_QUIC: 5,
+  NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN_TIMESTAMP: 0,
+  NODE_PERFORMANCE_MILESTONE_TIME_ORIGIN: 1,
+  NODE_PERFORMANCE_MILESTONE_ENVIRONMENT: 2,
+  NODE_PERFORMANCE_MILESTONE_NODE_START: 3,
+  NODE_PERFORMANCE_MILESTONE_V8_START: 4,
+  NODE_PERFORMANCE_MILESTONE_LOOP_START: 5,
+  NODE_PERFORMANCE_MILESTONE_LOOP_EXIT: 6,
+  NODE_PERFORMANCE_MILESTONE_BOOTSTRAP_COMPLETE: 7,
+} as const;

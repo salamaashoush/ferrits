@@ -147,6 +147,14 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:net.BlockList.prototype", "new net.BlockList()");
     m.insert("node:net.BoundSocket.prototype", "new net.BoundSocket()");
     m.insert("node:url.Url.prototype", "new url.Url()");
+    m.insert("node:util.MIMEType.prototype", "new util.MIMEType(\"text/plain\")");
+    m.insert("node:util.MIMEParams.prototype", "new util.MIMEType(\"text/plain;a=1\").params");
+    m.insert("node:diagnostics_channel.BoundedChannel.prototype", "diagnostics_channel.boundedChannel(\"x\")");
+    m.insert("node:assert.Assert.prototype", "new assert.Assert()");
+    m.insert("node:assert.AssertionError.prototype", "new assert.AssertionError({ message: \"e\" })");
+    m.insert("node:tty.ReadStream.prototype", "process.stdin");
+    m.insert("node:tty.WriteStream.prototype", "process.stdout");
+    m.insert("node:console.Console.prototype", "new console_.Console(process.stdout)");
     m.insert("node:dns.Resolver.prototype", "new dns.Resolver()");
     m.insert("node:dns/promises.Resolver.prototype", "new dns_promises.Resolver()");
     m.insert("node:dgram.Socket.prototype", "dgram.createSocket(\"udp4\")");
@@ -426,6 +434,42 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("Temporal.PlainYearMonth.prototype", "toPlainDate") => return Some(vec!["({ day: 1 })"]),
         ("Temporal.PlainMonthDay.prototype", "toPlainDate") => return Some(vec!["({ year: 2026 })"]),
         ("Temporal.PlainDateTime.prototype", "withPlainTime") => return Some(vec!["({ hour: 2 })"]),
+        ("node:path", "format") | ("node:path.win32", "format") => return Some(vec!["({ dir: \"/a\", base: \"b\" })"]),
+        ("node:util", "deprecate") => return Some(vec!["() => {}", "\"msg\""]),
+        ("node:util", "markPromiseAsHandled") => return Some(vec!["Promise.resolve(1)"]),
+        ("node:util", "debounce") => return Some(vec!["() => {}", "10"]),
+        ("node:util", "throttle") => return Some(vec!["() => {}", "1", "10"]),
+        ("node:util", "formatWithOptions") => return Some(vec!["({ colors: false })", "\"%s\"", "\"a\""]),
+        ("node:util", "convertProcessSignalToExitCode") => return Some(vec!["\"SIGINT\""]),
+        ("node:util", "diff") => return Some(vec!["\"abc\"", "\"axc\""]),
+        ("node:async_hooks", "createHook") => return Some(vec!["({})"]),
+        ("node:diagnostics_channel.Channel.prototype", "bindStore") => return Some(vec!["new AsyncLocalStorage<object>()"]),
+        ("node:diagnostics_channel.Channel.prototype", "unbindStore") => return Some(vec!["new AsyncLocalStorage<object>()"]),
+        ("node:diagnostics_channel.Channel.prototype", "runStores") => return Some(vec!["({})", "() => 1"]),
+        ("node:diagnostics_channel.Channel.prototype", "withStoreScope") => return Some(vec!["({})"]),
+        ("node:diagnostics_channel.BoundedChannel.prototype", "subscribe")
+        | ("node:diagnostics_channel.BoundedChannel.prototype", "unsubscribe") => return Some(vec!["({ start: () => {} })"]),
+        ("node:diagnostics_channel.BoundedChannel.prototype", "run") => return Some(vec!["({})", "() => 1"]),
+        ("node:diagnostics_channel.BoundedChannel.prototype", "withScope") => return Some(vec!["({})"]),
+        ("node:events", "addAbortListener") => return Some(vec!["new AbortController().signal", "() => {}"]),
+        ("node:events", "getEventListeners") | ("node:events", "listenerCount") | ("node:events", "on") | ("node:events", "once") => return Some(vec!["new events.EventEmitter()", "\"x\""]),
+        ("node:events", "getMaxListeners") | ("node:events", "init") => return Some(vec!["new events.EventEmitter()"]),
+        ("node:assert", "match") | ("node:assert", "doesNotMatch") | ("node:assert/strict", "match") | ("node:assert/strict", "doesNotMatch") | ("node:assert.Assert.prototype", "match") | ("node:assert.Assert.prototype", "doesNotMatch") => return Some(vec!["\"abc\"", "/a/"]),
+        ("node:assert.Assert.prototype", "throws") | ("node:assert.Assert.prototype", "doesNotThrow") => return Some(vec!["() => {}"]),
+        ("node:assert.Assert.prototype", "rejects") | ("node:assert.Assert.prototype", "doesNotReject") => return Some(vec!["async () => {}"]),
+        ("node:timers", "clearTimeout") => return Some(vec!["setTimeout(() => {}, 1)"]),
+        ("node:timers", "clearInterval") => return Some(vec!["setInterval(() => {}, 1)"]),
+        ("node:timers", "clearImmediate") => return Some(vec!["setImmediate(() => {})"]),
+        ("node:buffer.Buffer", "compare") => return Some(vec!["Buffer.alloc(1)", "Buffer.alloc(1)"]),
+        ("node:buffer.Buffer.prototype", "compare") | ("node:buffer.Buffer.prototype", "equals") | ("node:buffer.Buffer.prototype", "copy") => return Some(vec!["Buffer.alloc(1)"]),
+        ("node:buffer", "transcode") => return Some(vec!["Buffer.from(\"a\")", "\"utf8\"", "\"latin1\""]),
+        ("node:perf_hooks", "createSlidingWindowHistogram") => return Some(vec!["({ windowMs: 1000 })"]),
+        ("node:perf_hooks", "timerify") => return Some(vec!["() => 1"]),
+        ("node:test/reporters", "tap")
+        | ("node:test/reporters", "spec")
+        | ("node:test/reporters", "dot")
+        | ("node:test/reporters", "junit")
+        | ("node:test/reporters", "lcov") => return Some(vec!["(async function* () { yield { type: \"test:pass\" }; })()"]),
         _ => {}
     }
     let base = surface.strip_suffix(".prototype")?;
@@ -582,6 +626,8 @@ pub fn imports_for(surface: &str) -> Vec<String> {
     // `files` writes beside the probe.
     if surface == "WebAssembly.Memory.prototype" {
         lines.push("import * as m from \"./memory.wasm\";".to_string());
+    } else if surface == "node:diagnostics_channel.Channel.prototype" {
+        lines.push("import { AsyncLocalStorage } from \"node:async_hooks\";".to_string());
     } else if surface.starts_with("node:wasi") {
         lines.push("import * as prog from \"./wasi.wasm\";".to_string());
         lines.push("import * as reactor from \"./reactor.wasm\";".to_string());

@@ -1235,3 +1235,49 @@ TsString *ts_strdec_write(TsCoder *c, TsArray *bytes) {
 TsString *ts_strdec_end(TsCoder *c, TsArray *bytes) {
   return strdec_feed(c, bytes, 1);
 }
+
+static int32_t strdec_total_bytes(const TsCoder *c) {
+  if (!c || c->carry_len <= 0) return 0;
+  if (c->encoding == ENC_UTF8) {
+    unsigned char b = c->carry[0];
+    if ((b & 0xE0u) == 0xC0u) return 2;
+    if ((b & 0xF0u) == 0xE0u) return 3;
+    if ((b & 0xF8u) == 0xF0u) return 4;
+    return 0;
+  }
+  if (c->encoding == ENC_UTF16LE) return c->carry_len == 1 ? 2 : 4;
+  if (c->encoding == ENC_BASE64 || c->encoding == ENC_BASE64URL) return 3;
+  return 0;
+}
+
+double ts_strdec_last_total(TsCoder *c) {
+  return (double)strdec_total_bytes(c);
+}
+
+double ts_strdec_last_need(TsCoder *c) {
+  int32_t total = strdec_total_bytes(c);
+  int32_t need = c && total > c->carry_len ? total - c->carry_len : 0;
+  return (double)need;
+}
+
+TsArray *ts_strdec_last_char(TsCoder *c) {
+  TsArray *out = ts_array_new(1, 4, NULL);
+  if (c && c->carry_len > 0) {
+    int32_t n = c->carry_len < 4 ? c->carry_len : 4;
+    memcpy(out->data, c->carry, (size_t)n);
+  }
+  return out;
+}
+
+TsString *ts_strdec_text(TsCoder *c, TsArray *bytes, double offset) {
+  if (!bytes || bytes->len <= 0) return ts_str_new_lit("");
+  int64_t off = (int64_t)offset;
+  if (off <= 0) return strdec_feed(c, bytes, 0);
+  if (off >= bytes->len) return ts_str_new_lit("");
+  int64_t rem = bytes->len - off;
+  TsArray *sub = ts_array_new(1, rem, NULL);
+  memcpy(sub->data, bytes->data + off, (size_t)rem);
+  TsString *res = strdec_feed(c, sub, 0);
+  ts_array_drop(sub);
+  return res;
+}

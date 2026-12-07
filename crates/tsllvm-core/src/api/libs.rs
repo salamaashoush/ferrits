@@ -35,6 +35,11 @@ use std::sync::OnceLock;
 /// bare spelling as well, because node resolves those without it.
 pub static NODE_SOURCES: &[(&str, &str)] = &[
     ("node:test", "lib/node/test/index.ts"),
+    ("node:test/reporters", "lib/node/test/reporters.ts"),
+    ("node:punycode", "lib/node/punycode.ts"),
+    ("punycode", "lib/node/punycode.ts"),
+    ("node:path/win32", "lib/node/path/win32.ts"),
+    ("path/win32", "lib/node/path/win32.ts"),
     ("node:timers/promises", "lib/node/timers/promises.ts"),
     ("timers/promises", "lib/node/timers/promises.ts"),
     ("node:stream/consumers", "lib/node/stream/consumers.ts"),
@@ -84,6 +89,11 @@ pub static NODE_OVERLAYS: &[(&str, &str)] = &[
     ("module", "lib/node/module.ts"),
     ("perf_hooks", "lib/node/perf_hooks.ts"),
     ("url", "lib/node/url.ts"),
+    ("path", "lib/node/path.ts"),
+    ("async_hooks", "lib/node/async_hooks.ts"),
+    ("assert", "lib/node/assert.ts"),
+    ("assert.strict", "lib/node/assert/strict.ts"),
+    ("buffer", "lib/node/buffer.ts"),
 ];
 
 pub fn node_overlay(module: &str) -> Option<&'static str> {

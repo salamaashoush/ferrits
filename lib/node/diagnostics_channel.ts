@@ -1,18 +1,26 @@
 // `node:diagnostics_channel` — pure TypeScript implementation over `Map` and
 // copy-on-write subscriber lists (zero allocation on `publish`, zero C glue).
+import { AsyncLocalStorage } from "node:async_hooks";
 
 type AnySubscriber = (message: any, name: string) => void;
+
+interface StoreBinding {
+  key: unknown;
+  run: (context: any, next: () => any) => any;
+  enter: (context: any) => void;
+}
 
 class ChannelCore {
   readonly name: string;
   subs: AnySubscriber[] = [];
+  stores: StoreBinding[] = [];
 
   constructor(name: string) {
     this.name = name;
   }
 
   get hasSubscribers(): boolean {
-    return this.subs.length > 0;
+    return this.subs.length > 0 || this.stores.length > 0;
   }
 
   subscribe(fn: AnySubscriber): void {
@@ -77,6 +85,110 @@ export class Channel<T = unknown> {
   unsubscribe(onMessage: (message: T, name: string) => void): boolean {
     return this.#core.unsubscribe(onMessage as AnySubscriber);
   }
+
+  bindStore<S>(
+    store: AsyncLocalStorage<S>,
+    transform?: (context: T) => S,
+  ): void {
+    const next = this.#core.stores.slice();
+    next.push({
+      key: store as unknown,
+      run: (ctx: any, fn: () => any): any => {
+        const val = transform ? transform(ctx as T) : (ctx as S);
+        return store.run(val, fn);
+      },
+      enter: (ctx: any): void => {
+        const val = transform ? transform(ctx as T) : (ctx as S);
+        store.enterWith(val);
+      },
+    });
+    this.#core.stores = next;
+  }
+
+  unbindStore<S>(store: AsyncLocalStorage<S>): boolean {
+    const target: unknown = store;
+    const idx = this.#core.stores.findIndex((b) => b.key === target);
+    if (idx === -1) return false;
+    const next = this.#core.stores.slice();
+    next.splice(idx, 1);
+    this.#core.stores = next;
+    return true;
+  }
+
+  runStores<R>(context: T, fn: () => R): R {
+    const bindings = this.#core.stores;
+    const runAt = (i: number): R => {
+      if (i >= bindings.length) {
+        if (this.#core.subs.length > 0) this.#core.publish(context);
+        return fn();
+      }
+      return bindings[i]!.run(context, () => runAt(i + 1)) as R;
+    };
+    return runAt(0);
+  }
+
+  withStoreScope(context: T): Disposable {
+    const bindings = this.#core.stores;
+    for (let i = 0; i < bindings.length; i++) {
+      bindings[i]!.enter(context);
+    }
+    if (this.#core.subs.length > 0) this.#core.publish(context);
+    return { [Symbol.dispose](): void {} };
+  }
+}
+
+export interface BoundedChannelSubscribers<T = unknown> {
+  start?: (message: T, name: string) => void;
+  end?: (message: T, name: string) => void;
+}
+
+export class BoundedChannel<T = unknown> {
+  readonly start: Channel<T>;
+  readonly end: Channel<T>;
+
+  constructor(name: string) {
+    this.start = channel<T>(`bounded:${name}:start`);
+    this.end = channel<T>(`bounded:${name}:end`);
+  }
+
+  get hasSubscribers(): boolean {
+    return this.start.hasSubscribers || this.end.hasSubscribers;
+  }
+
+  subscribe(handlers: BoundedChannelSubscribers<T>): void {
+    if (handlers.start) this.start.subscribe(handlers.start);
+    if (handlers.end) this.end.subscribe(handlers.end);
+  }
+
+  unsubscribe(handlers: BoundedChannelSubscribers<T>): boolean {
+    let all = true;
+    if (handlers.start) all = this.start.unsubscribe(handlers.start) && all;
+    if (handlers.end) all = this.end.unsubscribe(handlers.end) && all;
+    return all;
+  }
+
+  withScope(context: T): Disposable {
+    if (this.start.hasSubscribers) this.start.publish(context);
+    const endCh = this.end;
+    return {
+      [Symbol.dispose](): void {
+        if (endCh.hasSubscribers) endCh.publish(context);
+      },
+    };
+  }
+
+  run<R>(context: T, fn: () => R): R {
+    const scope = this.withScope(context);
+    try {
+      return fn();
+    } finally {
+      scope[Symbol.dispose]();
+    }
+  }
+}
+
+export function boundedChannel<T = unknown>(name: string): BoundedChannel<T> {
+  return new BoundedChannel<T>(name);
 }
 
 export interface TracingChannelSubscribers<T = unknown> {

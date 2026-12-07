@@ -1006,3 +1006,36 @@ export function addAbortListener(signal: AbortSignal, listener: (event: Event) =
   }
   return new AbortListenerDisposable(signal, listener);
 }
+
+export const kMaxEventTargetListeners = Symbol.for("nodejs.kMaxEventTargetListeners");
+export const kMaxEventTargetListenersWarned = Symbol.for("nodejs.kMaxEventTargetListenersWarned");
+
+export function init(emitter: EventEmitter): void {
+  // Legacy Node helper kept for EventEmitter subclass initialization.
+  emitter.setMaxListeners(emitter.getMaxListeners());
+}
+
+export interface EventEmitterAsyncResourceOptions {
+  name?: string;
+  triggerAsyncId?: number;
+  requireManualDestroy?: boolean;
+  captureRejections?: boolean;
+}
+
+export class EventEmitterAsyncResource<Events = any> extends EventEmitter<Events> {
+  readonly asyncId: number;
+  readonly triggerAsyncId: number;
+  readonly asyncResource: { name: string; emitDestroy(): void };
+
+  constructor(options?: string | EventEmitterAsyncResourceOptions) {
+    super();
+    const name = typeof options === "string" ? options : (options?.name ?? "EventEmitterAsyncResource");
+    this.asyncId = 1;
+    this.triggerAsyncId = typeof options === "object" && options?.triggerAsyncId !== undefined ? options.triggerAsyncId : 0;
+    this.asyncResource = { name, emitDestroy(): void {} };
+  }
+
+  emitDestroy(): void {
+    this.asyncResource.emitDestroy();
+  }
+}

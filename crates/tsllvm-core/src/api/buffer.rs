@@ -73,12 +73,22 @@ members! {
         // because V8's string is the tighter of the two.
         prop kMaxLength() -> Num = Lower::Const(I(9007199254740991));
         prop kStringMaxLength() -> Num = Lower::Const(I(536870888));
+        prop INSPECT_MAX_BYTES() -> Num = Lower::Const(I(50));
         // What the bytes are, rather than what a decode of them would be.
         fn isUtf8(Bytes) -> Bool = Lower::Rt("ts_buf_is_utf8", &[At(0)]);
         fn isAscii(Bytes) -> Bool = Lower::Rt("ts_buf_is_ascii", &[At(0)]);
+        fn atob(Str) -> Str = Lower::Rt("ts_base64_decode", &[At(0)]);
+        fn btoa(Str) -> Str = Lower::Rt("ts_base64_encode", &[At(0)]);
+    }
+
+    "buffer.constants" {
+        prop MAX_LENGTH() -> Num = Lower::Const(I(9007199254740991));
+        prop MAX_STRING_LENGTH() -> Num = Lower::Const(I(536870888));
     }
 
     "Buffer" {
+        prop poolSize() -> Num = Lower::Const(I(65536));
+        rest of() -> Buffer = Lower::Custom(crate::build::lower::bytes::static_from);
         // Zeroed, and `allocUnsafe` is the same allocation under the other
         // name: node's is uninitialised because it comes off a pool, and every
         // payload here arrives zeroed from the allocator, so the two answer
@@ -219,6 +229,96 @@ members! {
         fn swap16() -> Self = Lower::Rt("ts_buf_swap", &[Recv, Const(I(2))]);
         fn swap32() -> Self = Lower::Rt("ts_buf_swap", &[Recv, Const(I(4))]);
         fn swap64() -> Self = Lower::Rt("ts_buf_swap", &[Recv, Const(I(8))]);
+
+        // Lowercase `Uint` aliases (Node.js v14+).
+        opt0 readUint8(Num) -> Num =
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(1)), Const(I(1))]);
+        opt1 writeUint8(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(1)), Const(I(1))]);
+        opt0 readUint16BE(Num) -> Num =
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(4)), Const(I(0))]);
+        opt0 readUint16LE(Num) -> Num =
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(4)), Const(I(1))]);
+        opt0 readUint32BE(Num) -> Num =
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(6)), Const(I(0))]);
+        opt0 readUint32LE(Num) -> Num =
+            Lower::Rt("ts_view_get_int", &[Recv, AtOr(0, I(0)), Const(I(6)), Const(I(1))]);
+        opt1 writeUint16BE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(4)), Const(I(0))]);
+        opt1 writeUint16LE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(4)), Const(I(1))]);
+        opt1 writeUint32BE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(6)), Const(I(0))]);
+        opt1 writeUint32LE(Num, Num) -> Num = Lower::Rt(
+            "ts_buf_write_num", &[Recv, AtOr(1, I(0)), At(0), Const(I(6)), Const(I(1))]);
+        opt0 readBigUint64BE(Num) -> BigInt =
+            Lower::Rt("ts_view_get_big", &[Recv, AtOr(0, I(0)), Const(I(10)), Const(I(0))]);
+        opt0 readBigUint64LE(Num) -> BigInt =
+            Lower::Rt("ts_view_get_big", &[Recv, AtOr(0, I(0)), Const(I(10)), Const(I(1))]);
+        opt1 writeBigUint64BE(BigInt, Num) -> Num = Lower::Rt(
+            "ts_buf_write_big", &[Recv, AtOr(1, I(0)), At(0), Const(I(10)), Const(I(0))]);
+        opt1 writeBigUint64LE(BigInt, Num) -> Num = Lower::Rt(
+            "ts_buf_write_big", &[Recv, AtOr(1, I(0)), At(0), Const(I(10)), Const(I(1))]);
+
+        // Variable-width 1..6 byte integer readers & writers.
+        fn readIntBE(Num, Num) -> Num =
+            Lower::Rt("ts_buf_read_var", &[Recv, At(0), At(1), Const(I(1)), Const(I(0))]);
+        fn readIntLE(Num, Num) -> Num =
+            Lower::Rt("ts_buf_read_var", &[Recv, At(0), At(1), Const(I(1)), Const(I(1))]);
+        fn readUIntBE(Num, Num) -> Num =
+            Lower::Rt("ts_buf_read_var", &[Recv, At(0), At(1), Const(I(0)), Const(I(0))]);
+        fn readUIntLE(Num, Num) -> Num =
+            Lower::Rt("ts_buf_read_var", &[Recv, At(0), At(1), Const(I(0)), Const(I(1))]);
+        fn readUintBE(Num, Num) -> Num =
+            Lower::Rt("ts_buf_read_var", &[Recv, At(0), At(1), Const(I(0)), Const(I(0))]);
+        fn readUintLE(Num, Num) -> Num =
+            Lower::Rt("ts_buf_read_var", &[Recv, At(0), At(1), Const(I(0)), Const(I(1))]);
+        fn writeIntBE(Num, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write_var", &[Recv, At(0), At(1), At(2), Const(I(1)), Const(I(0))]);
+        fn writeIntLE(Num, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write_var", &[Recv, At(0), At(1), At(2), Const(I(1)), Const(I(1))]);
+        fn writeUIntBE(Num, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write_var", &[Recv, At(0), At(1), At(2), Const(I(0)), Const(I(0))]);
+        fn writeUIntLE(Num, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write_var", &[Recv, At(0), At(1), At(2), Const(I(0)), Const(I(1))]);
+        fn writeUintBE(Num, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write_var", &[Recv, At(0), At(1), At(2), Const(I(0)), Const(I(0))]);
+        fn writeUintLE(Num, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write_var", &[Recv, At(0), At(1), At(2), Const(I(0)), Const(I(1))]);
+
+        // Encoding-specific slice & write helpers, plus legacy properties.
+        opt0 asciiSlice(Num, Num) -> Str =
+            Lower::Rt("ts_buf_to_str", &[Recv, Const(S("ascii")), AtOr(0, I(0)), AtOrLen(1)]);
+        opt0 base64Slice(Num, Num) -> Str =
+            Lower::Rt("ts_buf_to_str", &[Recv, Const(S("base64")), AtOr(0, I(0)), AtOrLen(1)]);
+        opt0 base64urlSlice(Num, Num) -> Str =
+            Lower::Rt("ts_buf_to_str", &[Recv, Const(S("base64url")), AtOr(0, I(0)), AtOrLen(1)]);
+        opt0 hexSlice(Num, Num) -> Str =
+            Lower::Rt("ts_buf_to_str", &[Recv, Const(S("hex")), AtOr(0, I(0)), AtOrLen(1)]);
+        opt0 latin1Slice(Num, Num) -> Str =
+            Lower::Rt("ts_buf_to_str", &[Recv, Const(S("latin1")), AtOr(0, I(0)), AtOrLen(1)]);
+        opt0 ucs2Slice(Num, Num) -> Str =
+            Lower::Rt("ts_buf_to_str", &[Recv, Const(S("utf16le")), AtOr(0, I(0)), AtOrLen(1)]);
+        opt0 utf8Slice(Num, Num) -> Str =
+            Lower::Rt("ts_buf_to_str", &[Recv, Const(S("utf8")), AtOr(0, I(0)), AtOrLen(1)]);
+        opt1 asciiWrite(Str, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write", &[Recv, At(0), AtOr(1, F(0.0)), AtOrLen(2), Const(S("ascii"))]);
+        opt1 base64Write(Str, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write", &[Recv, At(0), AtOr(1, F(0.0)), AtOrLen(2), Const(S("base64"))]);
+        opt1 base64urlWrite(Str, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write", &[Recv, At(0), AtOr(1, F(0.0)), AtOrLen(2), Const(S("base64url"))]);
+        opt1 hexWrite(Str, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write", &[Recv, At(0), AtOr(1, F(0.0)), AtOrLen(2), Const(S("hex"))]);
+        opt1 latin1Write(Str, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write", &[Recv, At(0), AtOr(1, F(0.0)), AtOrLen(2), Const(S("latin1"))]);
+        opt1 ucs2Write(Str, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write", &[Recv, At(0), AtOr(1, F(0.0)), AtOrLen(2), Const(S("utf16le"))]);
+        opt1 utf8Write(Str, Num, Num) -> Num =
+            Lower::Rt("ts_buf_write", &[Recv, At(0), AtOr(1, F(0.0)), AtOrLen(2), Const(S("utf8"))]);
+        fn toLocaleString() -> Str =
+            Lower::Rt("ts_buf_to_str", &[Recv, Const(S("utf8")), Const(I(0)), Arg::RecvLen]);
+        prop offset() -> Num = Lower::Rt("ts_bytes_byte_offset", &[Recv]);
+        prop parent() -> ArrayBuffer = Lower::Rt("ts_bytes_buffer", &[Recv]);
     }
 }
 

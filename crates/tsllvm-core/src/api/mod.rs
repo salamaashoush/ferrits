@@ -1145,13 +1145,11 @@ pub static MODULES: &[&str] = &[
     "net/promises",
     "os",
     "path",
-    // `path.posix`, under the specifier node also gives it. `node:path/win32`
-    // is deliberately absent: there is no surface behind it, and aliasing it
-    // to the posix one would answer POSIX separators to a program that asked
-    // for Windows ones.
     "path/posix",
+    "path/win32",
     "perf_hooks",
     "process",
+    "punycode",
     "querystring",
     "readline",
     "readline/promises",
@@ -2246,7 +2244,7 @@ pub fn internal_binding(spec: &str) -> Option<&'static str> {
 /// is the test runner, so `module.builtinModules` leaves it out while
 /// `module.isBuiltin` answers true for the prefixed spelling. That asymmetry
 /// is node's own and was read off `node -e` rather than out of a list.
-pub static PREFIX_ONLY: &[&str] = &["ffi", "sqlite", "test"];
+pub static PREFIX_ONLY: &[&str] = &["ffi", "sqlite", "test", "test/reporters"];
 
 /// The members a global-backed library adds to a surface *this* table laid
 /// out, and the global each one belongs to.

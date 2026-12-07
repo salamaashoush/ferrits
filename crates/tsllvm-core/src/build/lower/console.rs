@@ -27,41 +27,50 @@ fn may_be_string(ty: &Ty) -> bool {
 
 impl<'a> Builder<'a> {
     fn console_log(&mut self, c: &'a CallExpression<'a>, to_err: bool) -> R<(RValue, Ty, Repr)> {
+        self.console_log_args(&c.arguments, c.span, to_err)
+    }
+
+    fn console_log_args(
+        &mut self,
+        arguments: &'a [Argument<'a>],
+        span: Span,
+        to_err: bool,
+    ) -> R<(RValue, Ty, Repr)> {
         let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
         let end = if to_err { "ts_err_end" } else { "ts_log_end" };
 
         // A literal first argument holding placeholders is a format string, and
         // the plan for it is made here rather than at run time, where the count
         // of the arguments after it is known here too.
-        let spread = c.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_)));
-        let plan = match c.arguments.first().and_then(|a| a.as_expression()) {
+        let spread = arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_)));
+        let plan = match arguments.first().and_then(|a| a.as_expression()) {
             Some(Expression::StringLiteral(sl)) if !spread => {
-                Self::format_plan(sl.value.as_str(), c.arguments.len() - 1)
+                Self::format_plan(sl.value.as_str(), arguments.len() - 1)
             }
             _ => None,
         };
         if let Some((pieces, used)) = plan {
-            return self.console_format(c, to_err, &pieces, used);
+            return self.console_format_args(arguments, span, to_err, &pieces, used);
         }
         // A format that is not a literal, or one whose arguments arrive
         // through a spread, is scanned while the program runs.
-        let first_may_format = match c.arguments.first() {
+        let first_may_format = match arguments.first() {
             Some(Argument::SpreadElement(sp)) => may_be_string(&self.node_ty(sp.argument.node_id())),
             Some(a) => match a.as_expression() {
                 Some(Expression::StringLiteral(sl)) => spread && sl.value.contains('%'),
-                Some(e) => c.arguments.len() > 1 && may_be_string(&self.node_ty(e.node_id())),
+                Some(e) => arguments.len() > 1 && may_be_string(&self.node_ty(e.node_id())),
                 None => false,
             },
             None => false,
         };
         if first_may_format {
-            return self.console_dynamic(c, to_err);
+            return self.console_dynamic_args(arguments, span, to_err);
         }
 
         // Every argument is evaluated before the line is opened. That is the
         // order JavaScript uses, and it is what keeps a console.log inside an
         // argument from printing in the middle of this one.
-        let values = self.logged_values(c)?;
+        let values = self.logged_values_args(arguments, span)?;
         let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         for value in values {
@@ -96,10 +105,15 @@ impl<'a> Builder<'a> {
     /// program built, or arguments arriving through a spread. The runtime scans
     /// the format as node does and answers the placeholder each argument meets;
     /// the conversion for each is still chosen here, from the argument's type.
-    fn console_dynamic(&mut self, c: &'a CallExpression<'a>, to_err: bool) -> R<(RValue, Ty, Repr)> {
+    fn console_dynamic_args(
+        &mut self,
+        arguments: &'a [Argument<'a>],
+        span: Span,
+        to_err: bool,
+    ) -> R<(RValue, Ty, Repr)> {
         let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
         let end = if to_err { "ts_err_end" } else { "ts_log_end" };
-        let values = self.logged_values(c)?;
+        let values = self.logged_values_args(arguments, span)?;
         let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         let mut total = Operand::Const(Const::Int(0));
@@ -219,9 +233,13 @@ impl<'a> Builder<'a> {
     /// JavaScript uses, and it is what keeps a console.log inside an argument
     /// from printing in the middle of this one.
     fn logged_values(&mut self, c: &'a CallExpression<'a>) -> R<Vec<Logged>> {
+        self.logged_values_args(&c.arguments, c.span)
+    }
+
+    fn logged_values_args(&mut self, arguments: &'a [Argument<'a>], span: Span) -> R<Vec<Logged>> {
         let mut values = Vec::new();
-        for (at, arg) in c.arguments.iter().enumerate() {
-            let later = self.rest_impure(c.arguments[at + 1..].iter().map(|a| a.as_expression()));
+        for (at, arg) in arguments.iter().enumerate() {
+            let later = self.rest_impure(arguments[at + 1..].iter().map(|a| a.as_expression()));
             if let Argument::SpreadElement(spread) = arg {
                 let (o, t, _) = self.spread_source(spread)?;
                 values.push(match t.inner().clone() {
@@ -234,7 +252,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let Some(e) = arg.as_expression() else {
-                return err(self.file, c.span, "this argument is not supported yet in the MIR builder");
+                return err(self.file, span, "this argument is not supported yet in the MIR builder");
             };
             let (rv, t, r) = self.expr(e)?;
             let o = self.materialise(rv, t.clone(), r);
@@ -2360,6 +2378,13 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(begin));
         if member == "format" {
             self.console_log(c, false)?;
+        } else if member == "formatWithOptions" {
+            if let Some(opts) = c.arguments.first().and_then(|a| a.as_expression()) {
+                let (rv, t, r) = self.expr(opts)?;
+                let _ = self.materialise(rv, t, r);
+            }
+            let rest = if c.arguments.is_empty() { &[][..] } else { &c.arguments[1..] };
+            self.console_log_args(rest, c.span, false)?;
         } else {
             // `inspect` writes one value as it appears inside a container, so
             // a string comes back quoted where `format("%s", s)` would not.
@@ -2415,9 +2440,10 @@ impl<'a> Builder<'a> {
     /// The substituted pieces make one run of output with no spaces between
     /// them, and whatever arguments the placeholders did not consume follow
     /// separated by spaces, exactly as an ordinary call prints them.
-    fn console_format(
+    fn console_format_args(
         &mut self,
-        c: &'a CallExpression<'a>,
+        arguments: &'a [Argument<'a>],
+        span: Span,
         to_err: bool,
         pieces: &[FmtPiece],
         used: usize,
@@ -2427,9 +2453,9 @@ impl<'a> Builder<'a> {
         // The arguments are evaluated before anything is written, which is the
         // order JavaScript uses and what keeps a nested log out of this line.
         let mut vals: Vec<(Operand, Ty, Repr)> = Vec::new();
-        for a in &c.arguments[1..] {
+        for a in &arguments[1..] {
             let Some(e) = a.as_expression() else {
-                return err(self.file, c.span, "spread arguments are not supported yet in the MIR builder");
+                return err(self.file, span, "spread arguments are not supported yet in the MIR builder");
             };
             let (rv, t, r) = self.expr(e)?;
             let o = self.materialise(rv, t.clone(), r);

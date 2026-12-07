@@ -15,10 +15,7 @@ members! {
     "util" {
         // The walk `console.log` uses, with the sink swapped for a buffer.
         rest format() -> Str = Lower::Custom(crate::build::lower::console::util_text);
-        // Declared and not built: the options are what makes it different from
-        // `format`, and `colors` and `depth` both change the output. Accepting
-        // the object and ignoring it would answer something node does not.
-        rest formatWithOptions() -> Str = Lower::Todo;
+        rest formatWithOptions() -> Str = Lower::Custom(crate::build::lower::console::util_text);
         // One value, written as it would appear inside a container: a string
         // comes back quoted, which is the difference from `format("%s", x)`.
         rest inspect() -> Str = Lower::Custom(crate::build::lower::console::util_text);
@@ -51,11 +48,6 @@ members! {
 
         // Prototype surgery on a class, and a class is not a value here.
         fn inherits(Str, Str) -> Void = Lower::Todo;
-        // Node 26.10's three. `debounce` and `throttle` answer a function made
-        // at run time around the one they are given, and `markPromiseAsHandled`
-        // reaches into a promise's rejection tracking.
-        opt1 debounce(_, Num, Opts) -> _ = Lower::Todo;
-        opt1 throttle(_, Num, Opts) -> _ = Lower::Todo;
         fn markPromiseAsHandled(_) -> Void from mark_promise_ty =
             Lower::Custom(crate::build::lower::util::mark_promise_as_handled);
         // The same walk `assert.deepStrictEqual` is, answering rather than

@@ -68,21 +68,8 @@ members! {
         opt1 doesNotReject(_, _, Str) -> (Promise<Void>) =
             Lower::Custom(crate::build::lower::assert::rejects);
 
-        // Node's own `AssertionError`, which a failure here is one of: the
-        // throw goes through `tsi_throw_named`, so what a program catches is
-        // an `Error` whose `name` is `AssertionError` and whose `message` is
-        // node's. Constructing one, and reading `actual`, `expected`,
-        // `operator` and `code` off one, are what is missing, and both want
-        // the class to be a value.
-        prop AssertionError() -> _ = Lower::Refused(
-            "a failed assertion throws an `Error` named `AssertionError`; the class \
-             itself is not a value here, so `actual`, `expected` and `operator` are \
-             not on it. `e.name` and `e.message` are",
-        );
-        prop Assert() -> _ = Lower::Refused(
-            "`Assert` is the constructor behind `assert.strict`, and a class is not \
-             a value here. `assert.strict.equal(a, b)` reaches the same surface",
-        );
+        // `AssertionError` and `Assert` are provided by the TypeScript overlay
+        // `lib/node/assert.ts`.
         prop strict() -> _ = Lower::Refused(
             "`assert.strict` is a namespace here rather than a value: write \
              `assert.strict.equal(a, b)`, which is the same surface",

@@ -21,10 +21,15 @@ members! {
         // `[ 'encoding' ]`. Here it is a member like any other, which reads
         // the same and prints the same.
         prop encoding() -> Str = Lower::Rt("ts_strdec_encoding", &[Recv]);
+        prop lastChar() -> Bytes = Lower::Rt("ts_strdec_last_char", &[Recv]);
+        prop lastNeed() -> Num = Lower::Rt("ts_strdec_last_need", &[Recv]);
+        prop lastTotal() -> Num = Lower::Rt("ts_strdec_last_total", &[Recv]);
         fn write(Bytes) -> Str = Lower::Rt("ts_strdec_write", &[Recv, At(0)]);
         // The bytes are optional: `end()` flushes what is held and `end(b)` is
         // a last `write` and then the flush.
         opt0 end(Bytes) -> Str =
             Lower::Rt("ts_strdec_end", &[Recv, AtOr(0, Lit::Undef)]);
+        opt1 text(Bytes, Num) -> Str =
+            Lower::Rt("ts_strdec_text", &[Recv, At(0), AtOr(1, F(0.0))]);
     }
 }

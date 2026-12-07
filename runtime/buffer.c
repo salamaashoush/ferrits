@@ -764,3 +764,50 @@ TsRecBufferJson *ts_buf_to_json(TsArray *b, const TsElemOps *ops) {
   r->type = ts_str_new_lit("Buffer");
   return r;
 }
+
+double ts_buf_read_var(TsArray *a, double offset, double byte_len, int32_t is_signed, int32_t le) {
+  int64_t off = (int64_t)offset;
+  int64_t len = (int64_t)byte_len;
+  int64_t n = a ? a->len : 0;
+  if (len < 1 || len > 6) tsi_throw_named("RangeError", "The value of \"byteLength\" is out of range");
+  if (off < 0 || off + len > n) tsi_throw_named("RangeError", "Attempt to access memory outside buffer bounds");
+  const unsigned char *p = (const unsigned char *)a->data + off;
+  uint64_t val = 0;
+  if (le) {
+    for (int64_t i = len - 1; i >= 0; i--) val = (val << 8) | p[i];
+  } else {
+    for (int64_t i = 0; i < len; i++) val = (val << 8) | p[i];
+  }
+  if (is_signed) {
+    uint64_t sign_bit = UINT64_C(1) << (len * 8 - 1);
+    if (val & sign_bit) {
+      uint64_t mask = (UINT64_C(1) << (len * 8)) - 1;
+      return -(double)((~val & mask) + 1);
+    }
+  }
+  return (double)val;
+}
+
+int64_t ts_buf_write_var(TsArray *a, double value, double offset, double byte_len, int32_t is_signed, int32_t le) {
+  int64_t off = (int64_t)offset;
+  int64_t len = (int64_t)byte_len;
+  int64_t n = a ? a->len : 0;
+  if (len < 1 || len > 6) tsi_throw_named("RangeError", "The value of \"byteLength\" is out of range");
+  if (off < 0 || off + len > n) tsi_throw_named("RangeError", "Attempt to access memory outside buffer bounds");
+  (void)is_signed;
+  int64_t iv = (int64_t)value;
+  uint64_t u = (uint64_t)iv;
+  unsigned char *p = (unsigned char *)a->data + off;
+  if (le) {
+    for (int64_t i = 0; i < len; i++) {
+      p[i] = (unsigned char)(u & 0xFFu);
+      u >>= 8;
+    }
+  } else {
+    for (int64_t i = len - 1; i >= 0; i--) {
+      p[i] = (unsigned char)(u & 0xFFu);
+      u >>= 8;
+    }
+  }
+  return off + len;
+}

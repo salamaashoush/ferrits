@@ -401,3 +401,410 @@ export function parseArgs(config?: ParseArgsConfig): ParseArgsResult {
   }
   return { values, positionals };
 }
+
+export const debug = debuglog;
+
+export function isArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
+}
+
+const SIGNAL_NUMBERS: Record<string, number> = {
+  SIGHUP: 1,
+  SIGINT: 2,
+  SIGQUIT: 3,
+  SIGILL: 4,
+  SIGTRAP: 5,
+  SIGABRT: 6,
+  SIGIOT: 6,
+  SIGBUS: 7,
+  SIGFPE: 8,
+  SIGKILL: 9,
+  SIGUSR1: 10,
+  SIGSEGV: 11,
+  SIGUSR2: 12,
+  SIGPIPE: 13,
+  SIGALRM: 14,
+  SIGTERM: 15,
+  SIGSTKFLT: 16,
+  SIGCHLD: 17,
+  SIGCONT: 18,
+  SIGSTOP: 19,
+  SIGTSTP: 20,
+  SIGTTIN: 21,
+  SIGTTOU: 22,
+  SIGURG: 23,
+  SIGXCPU: 24,
+  SIGXFSZ: 25,
+  SIGVTALRM: 26,
+  SIGPROF: 27,
+  SIGWINCH: 28,
+  SIGIO: 29,
+  SIGPOLL: 29,
+  SIGPWR: 30,
+  SIGSYS: 31,
+};
+
+export function convertProcessSignalToExitCode(signalCode: string): number {
+  const num = SIGNAL_NUMBERS[signalCode];
+  if (num === undefined) {
+    throw new NodeTypeError("ERR_UNKNOWN_SIGNAL", `Unknown signal: ${signalCode}`);
+  }
+  return 128 + num;
+}
+
+export function setTraceSigInt(_enable: boolean): void {
+  // No-op in AOT binary without V8 inspector stack sampling.
+}
+
+export interface DebounceOptions {
+  leading?: boolean;
+  trailing?: boolean;
+  maxWait?: number;
+  signal?: AbortSignal;
+}
+
+export function debounce<T extends (...args: any[]) => any>(
+  fn: T,
+  wait = 0,
+  options?: DebounceOptions,
+): (...args: any[]) => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const leading = options?.leading ?? false;
+  const trailing = options?.trailing ?? true;
+  return (...args: any[]): void => {
+    const callNow = leading && timer === undefined;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (trailing && !callNow) {
+        fn(...args);
+      }
+    }, wait);
+    if (callNow) {
+      fn(...args);
+    }
+  };
+}
+
+export interface ThrottleOptions {
+  signal?: AbortSignal;
+}
+
+export function throttle<T extends (...args: any[]) => any>(
+  fn: T,
+  limit: number,
+  interval: number,
+  _options?: ThrottleOptions,
+): (...args: any[]) => any {
+  const timestamps: number[] = [];
+  return (...args: any[]): any => {
+    const now = Date.now();
+    while (timestamps.length > 0 && now - timestamps[0]! >= interval) {
+      timestamps.shift();
+    }
+    if (timestamps.length < limit) {
+      timestamps.push(now);
+      return fn(...args);
+    }
+    return undefined;
+  };
+}
+
+// Myers / LCS line-or-element diff matching Node's `util.diff(actual, expected)`:
+// op 0 = equal, 1 = actual only, -1 = expected only.
+export function diff(actual: string | string[], expected: string | string[]): [number, string][] {
+  const a: string[] = typeof actual === "string" ? Array.from(actual) : actual;
+  const b: string[] = typeof expected === "string" ? Array.from(expected) : expected;
+  const m = a.length;
+  const n = b.length;
+  // Build LCS DP table bottom-up.
+  const dp: number[][] = [];
+  for (let i = 0; i <= m; i++) {
+    const row: number[] = [];
+    for (let j = 0; j <= n; j++) row.push(0);
+    dp.push(row);
+  }
+  for (let i = m - 1; i >= 0; i--) {
+    const row = dp[i]!;
+    const nextRow = dp[i + 1]!;
+    const ai = a[i]!;
+    for (let j = n - 1; j >= 0; j--) {
+      if (ai === b[j]!) {
+        row[j] = nextRow[j + 1]! + 1;
+      } else {
+        const down = nextRow[j]!;
+        const right = row[j + 1]!;
+        row[j] = down >= right ? down : right;
+      }
+    }
+  }
+  const out: [number, string][] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i]! === b[j]!) {
+      out.push([0, a[i]!]);
+      i++;
+      j++;
+    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      out.push([1, a[i]!]);
+      i++;
+    } else {
+      out.push([-1, b[j]!]);
+      j++;
+    }
+  }
+  while (i < m) out.push([1, a[i++]!]);
+  while (j < n) out.push([-1, b[j++]!]);
+  return out;
+}
+
+// WHATWG MIME Sniffing Standard `MIMEParams` and `MIMEType`.
+
+function isHttpTokenCodePoint(c: number): boolean {
+  if ((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)) {
+    return true;
+  }
+  return (
+    c === 0x21 || c === 0x23 || c === 0x24 || c === 0x25 || c === 0x26 ||
+    c === 0x27 || c === 0x2A || c === 0x2B || c === 0x2D || c === 0x2E ||
+    c === 0x5E || c === 0x5F || c === 0x60 || c === 0x7C || c === 0x7E
+  );
+}
+
+function isHttpToken(s: string): boolean {
+  if (s.length === 0) return false;
+  for (let i = 0; i < s.length; i++) {
+    if (!isHttpTokenCodePoint(s.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function isHttpQuotedStringTokenCodePoint(c: number): boolean {
+  return c === 0x09 || (c >= 0x20 && c <= 0x7E) || (c >= 0x80 && c <= 0xFF);
+}
+
+function isValidParamValue(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (!isHttpQuotedStringTokenCodePoint(s.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function isHttpWhitespace(c: number): boolean {
+  return c === 0x09 || c === 0x0A || c === 0x0D || c === 0x20;
+}
+
+function trimHttpWhitespace(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && isHttpWhitespace(s.charCodeAt(start))) start++;
+  while (end > start && isHttpWhitespace(s.charCodeAt(end - 1))) end--;
+  return s.slice(start, end);
+}
+
+function serializeMimeParamValue(val: string): string {
+  if (val.length > 0 && isHttpToken(val)) return val;
+  let out = '"';
+  for (let i = 0; i < val.length; i++) {
+    const ch = val[i]!;
+    if (ch === '"' || ch === "\\") out += "\\" + ch;
+    else out += ch;
+  }
+  return out + '"';
+}
+
+export class MIMEParams {
+  private readonly map: Map<string, string> = new Map<string, string>();
+
+  delete(name: string): void {
+    this.map.delete(name);
+  }
+
+  get(name: string): string | null {
+    const v = this.map.get(name);
+    return v === undefined ? null : v;
+  }
+
+  has(name: string): boolean {
+    return this.map.has(name);
+  }
+
+  set(name: string, value: string): void {
+    const key = String(name);
+    const val = String(value);
+    if (!isHttpToken(key)) {
+      throw new NodeTypeError("ERR_INVALID_MIME_SYNTAX", `Invalid MIME parameter name: ${key}`);
+    }
+    if (!isValidParamValue(val)) {
+      throw new NodeTypeError("ERR_INVALID_MIME_SYNTAX", `Invalid MIME parameter value: ${val}`);
+    }
+    this.map.set(key, val);
+  }
+
+  entries(): IterableIterator<[string, string]> {
+    return this.map.entries();
+  }
+
+  keys(): IterableIterator<string> {
+    return this.map.keys();
+  }
+
+  values(): IterableIterator<string> {
+    return this.map.values();
+  }
+
+  [Symbol.iterator](): IterableIterator<[string, string]> {
+    return this.map.entries();
+  }
+
+  toString(): string {
+    let out = "";
+    let first = true;
+    for (const [k, v] of this.map.entries()) {
+      if (!first) out += ";";
+      first = false;
+      out += k + "=" + serializeMimeParamValue(v);
+    }
+    return out;
+  }
+
+  toJSON(): string {
+    return this.toString();
+  }
+}
+
+export class MIMEType {
+  private _type: string;
+  private _subtype: string;
+  readonly params: MIMEParams = new MIMEParams();
+
+  constructor(input: string) {
+    const trimmed = trimHttpWhitespace(String(input));
+    const slash = trimmed.indexOf("/");
+    if (slash <= 0) {
+      throw new NodeTypeError("ERR_INVALID_MIME_SYNTAX", `Invalid MIME type: ${input}`);
+    }
+    const rawType = trimmed.slice(0, slash);
+    if (!isHttpToken(rawType)) {
+      throw new NodeTypeError("ERR_INVALID_MIME_SYNTAX", `Invalid MIME type: ${input}`);
+    }
+    let pos = slash + 1;
+    let semi = trimmed.indexOf(";", pos);
+    const rawSubtypeEnd = semi === -1 ? trimmed.length : semi;
+    let rawSubtype = trimmed.slice(pos, rawSubtypeEnd);
+    let endTrim = rawSubtype.length;
+    while (endTrim > 0 && isHttpWhitespace(rawSubtype.charCodeAt(endTrim - 1))) endTrim--;
+    rawSubtype = rawSubtype.slice(0, endTrim);
+    if (!isHttpToken(rawSubtype)) {
+      throw new NodeTypeError("ERR_INVALID_MIME_SYNTAX", `Invalid MIME subtype: ${input}`);
+    }
+    this._type = rawType.toLowerCase();
+    this._subtype = rawSubtype.toLowerCase();
+
+    if (semi !== -1) {
+      pos = semi + 1;
+      const len = trimmed.length;
+      while (pos < len) {
+        while (pos < len && isHttpWhitespace(trimmed.charCodeAt(pos))) pos++;
+        if (pos >= len) break;
+        const nameStart = pos;
+        while (pos < len && trimmed.charCodeAt(pos) !== 0x3B && trimmed.charCodeAt(pos) !== 0x3D) {
+          pos++;
+        }
+        const paramName = trimmed.slice(nameStart, pos).toLowerCase();
+        if (pos < len && trimmed.charCodeAt(pos) === 0x3B) {
+          pos++;
+          continue;
+        }
+        if (pos >= len) break;
+        pos++; // skip '='
+        let paramValue = "";
+        if (pos < len && trimmed.charCodeAt(pos) === 0x22 /* " */) {
+          pos++;
+          while (pos < len) {
+            const c = trimmed.charCodeAt(pos);
+            if (c === 0x22) {
+              pos++;
+              break;
+            }
+            if (c === 0x5C /* \ */) {
+              pos++;
+              if (pos < len) {
+                paramValue += trimmed[pos]!;
+                pos++;
+              } else {
+                paramValue += "\\";
+              }
+            } else {
+              paramValue += trimmed[pos]!;
+              pos++;
+            }
+          }
+          while (pos < len && trimmed.charCodeAt(pos) !== 0x3B) pos++;
+          if (pos < len) pos++;
+        } else {
+          const valStart = pos;
+          while (pos < len && trimmed.charCodeAt(pos) !== 0x3B) pos++;
+          let valEnd = pos;
+          while (valEnd > valStart && isHttpWhitespace(trimmed.charCodeAt(valEnd - 1))) valEnd--;
+          paramValue = trimmed.slice(valStart, valEnd);
+          if (pos < len) pos++;
+        }
+        if (
+          paramName.length > 0 &&
+          isHttpToken(paramName) &&
+          isValidParamValue(paramValue) &&
+          !this.params.has(paramName)
+        ) {
+          this.params.set(paramName, paramValue);
+        }
+      }
+    }
+  }
+
+  static parse(input: string): MIMEType | null {
+    try {
+      return new MIMEType(input);
+    } catch {
+      return null;
+    }
+  }
+
+  get type(): string {
+    return this._type;
+  }
+
+  set type(value: string) {
+    const s = String(value);
+    if (!isHttpToken(s)) {
+      throw new NodeTypeError("ERR_INVALID_MIME_SYNTAX", `Invalid MIME type: ${s}`);
+    }
+    this._type = s.toLowerCase();
+  }
+
+  get subtype(): string {
+    return this._subtype;
+  }
+
+  set subtype(value: string) {
+    const s = String(value);
+    if (!isHttpToken(s)) {
+      throw new NodeTypeError("ERR_INVALID_MIME_SYNTAX", `Invalid MIME subtype: ${s}`);
+    }
+    this._subtype = s.toLowerCase();
+  }
+
+  get essence(): string {
+    return `${this._type}/${this._subtype}`;
+  }
+
+  toString(): string {
+    const p = this.params.toString();
+    return p.length > 0 ? `${this._type}/${this._subtype};${p}` : `${this._type}/${this._subtype}`;
+  }
+
+  toJSON(): string {
+    return this.toString();
+  }
+}

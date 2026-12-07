@@ -81,12 +81,8 @@ members! {
     }
 
     "async_hooks" {
-        // The hook surface. `createHook` is a callback per resource lifecycle
-        // event and the two id members name a resource; all three need the
-        // registry above, which nothing else here would read.
-        fn createHook(Opts) -> _ = Lower::Todo;
-        fn executionAsyncId() -> Num = Lower::Todo;
-        fn triggerAsyncId() -> Num = Lower::Todo;
-        fn executionAsyncResource() -> _ = Lower::Todo;
+        // `createHook`, `executionAsyncId`, `triggerAsyncId`,
+        // `executionAsyncResource`, and `asyncWrapProviders` are provided by
+        // the TypeScript overlay `lib/node/async_hooks.ts`.
     }
 }
