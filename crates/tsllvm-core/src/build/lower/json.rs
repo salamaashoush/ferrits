@@ -570,7 +570,7 @@ impl<'a> Builder<'a> {
                         continue;
                     }
                     let f = f.clone();
-                    let skips = json_field_may_be_absent(&f.ty);
+                    let skips = self.json_field_may_be_absent(&f.ty);
                     self.json_field(
                         w,
                         base,
@@ -641,8 +641,19 @@ impl<'a> Builder<'a> {
         lead: Option<&str>,
         span: Span,
     ) -> R<()> {
-        let skips = json_field_may_be_absent(&f.ty);
-        let after = if skips {
+        let boxes = matches!(f.ty.inner(), Ty::Unknown | Ty::Any)
+            || matches!(f.ty.inner(), Ty::Sum(i) if self.a.sums[*i as usize].members.contains(&Ty::Described));
+        let after = if boxes {
+            let (rv, t, r) = self.convert(RValue::Use(v.clone()), f.ty.clone(), f.repr, &Ty::Unknown, Repr::F64);
+            let value = self.materialise(rv, t, r);
+            let described = self.json_described_writer(span)?;
+            let rv = self.rt_call("ts_json_unwritten", vec![value, described], Ty::Bool, Repr::Int);
+            let missing = self.into_temp(rv, Ty::Bool, Repr::Int);
+            let (skip, write) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: missing, then: skip, else_: write });
+            self.start(write);
+            Some(skip)
+        } else if self.json_field_may_be_absent(&f.ty) {
             let missing = self.nullish_test(v.clone(), crate::ty::Nullish::UNDEF);
             let (skip, write) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: missing, then: skip, else_: write });
@@ -1028,7 +1039,7 @@ impl<'a> Builder<'a> {
                 if json_field_unwritten(&f.ty) {
                     continue;
                 }
-                let skips = json_field_may_be_absent(&f.ty);
+                let skips = b.json_field_may_be_absent(&f.ty);
                 b.json_field(w, base, i as u32, FieldOwner::Shape(idx), &f, lead, span)?;
                 lead = if skips { None } else { lead.map(|_| ",") };
             }
@@ -1125,7 +1136,7 @@ impl<'a> Builder<'a> {
             return Ok(Some(Operand::Const(Const::Bool(true))));
         }
         let boxes = |b: &Self, t: &Ty| match t.inner() {
-            Ty::Unknown => true,
+            Ty::Unknown | Ty::Any => true,
             Ty::Sum(i) => b.a.sums[*i as usize].members.contains(&Ty::Described),
             _ => false,
         };
@@ -1141,16 +1152,19 @@ impl<'a> Builder<'a> {
         }
         Ok(None)
     }
+
+    /// Nullish assertions keep their operand's sentinel, so even a field narrowed
+    /// to `null` can contain undefined. Dynamic `unknown`/`any` fields may also
+    /// hold `undefined`, a function, or a symbol and therefore omit the key.
+    fn json_field_may_be_absent(&self, ty: &Ty) -> bool {
+        matches!(ty.inner(), Ty::Null | Ty::Undef | Ty::Unknown | Ty::Any)
+            || ty.nullish().is_some_and(|n| n.undef)
+            || matches!(ty.inner(), Ty::Sum(i) if self.a.sums[*i as usize].members.contains(&Ty::Described))
+    }
 }
 
-/// Nullish assertions keep their operand's sentinel, so even a field narrowed
-/// to `null` can contain undefined. Share this decision with separator planning.
 /// A property whose value has no document, which the standard leaves out of
 /// the object: a function and a symbol.
 pub(super) fn json_field_unwritten(ty: &Ty) -> bool {
     matches!(ty.inner(), Ty::Fn(_) | Ty::Symbol | Ty::UniqueSym(_) | Ty::Void)
-}
-
-fn json_field_may_be_absent(ty: &Ty) -> bool {
-    matches!(ty.inner(), Ty::Null | Ty::Undef) || ty.nullish().is_some_and(|n| n.undef)
 }
