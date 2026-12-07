@@ -184,9 +184,11 @@ pub fn notify<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((rv, Ty::Num, Repr::F64))
 }
 
-/// `Atomics.waitAsync` (ES2024): synchronous `{ async: false, value: "not-equal" | "timed-out" }`
-/// when the value differs or timeout is 0, otherwise submits a pool wait returning
-/// `{ async: true, value: Promise<"ok" | "timed-out"> }`.
+/// `Atomics.waitAsync` (ES2024).
+///
+/// Returns `{ async: false, value: "not-equal" | "timed-out" }` synchronously
+/// when the value differs or timeout is 0, and submits a pool wait returning
+/// `{ async: true, value: Promise<"ok" | "timed-out"> }` otherwise.
 pub fn wait_async<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (arr, kind) = view(b, &cx)?;
     if !matches!(&kind, Operand::Const(Const::Int(4))) {
