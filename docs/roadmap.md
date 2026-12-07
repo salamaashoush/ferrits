@@ -28,14 +28,14 @@ compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    779        56          26       11          0       80    952
-Web APIs                      233         8          75      123          0      145    584
-node modules and globals     1505        63         809       49        165      544   3135
+Web APIs                      269         8          66       95          0      146    584
+node modules and globals     1624        63         689       49        165      545   3135
 tsllvm: modules              3548       919           0        0          0        0   4467
 
-wasm32-wasip1               2262 of 2458 built members compile, 196 refused by name, 0 failed
-wasm32-wasip2               2415 of 2458 built members compile, 43 refused by name, 0 failed
-wasm32-wasip3               2415 of 2458 built members compile, 43 refused by name, 0 failed
-wasm32-wasip1-threads       2284 of 2458 built members compile, 174 refused by name, 0 failed
+wasm32-wasip1               2366 of 2613 built members compile, 247 refused by name, 0 failed
+wasm32-wasip2               2570 of 2613 built members compile, 43 refused by name, 0 failed
+wasm32-wasip3               2570 of 2613 built members compile, 43 refused by name, 0 failed
+wasm32-wasip1-threads       2388 of 2613 built members compile, 225 refused by name, 0 failed
 
 ES2015                    24 of 25 built
 ES2016                     1 of 1 built
@@ -61,22 +61,22 @@ node:child_process            10 of 13 built
 node:cluster                   0 of 19 built
 node:console                  18 of 46 built
 node:crypto                   23 of 212 built
-node:dgram                    11 of 30 built
+node:dgram                    29 of 30 built
 node:diagnostics_channel      10 of 22 built
-node:dns                       4 of 65 built
-node:dns/promises             15 of 61 built
+node:dns                      48 of 65 built
+node:dns/promises             45 of 61 built
 node:domain                    0 of 12 built
 node:events                   22 of 33 built
 node:ffi                       3 of 65 built
 node:fs                      133 of 187 built
 node:fs/promises              32 of 32 built
-node:http                     41 of 150 built
-node:http2                   247 of 316 built
+node:http                     42 of 150 built
+node:http2                   260 of 316 built
 node:https                    12 of 14 built
 node:inspector                 0 of 25 built
 node:inspector/promises        0 of 7 built
 node:module                    9 of 33 built
-node:net                      48 of 55 built
+node:net                      49 of 55 built
 node:os                      146 of 146 built
 node:path                     13 of 28 built
 node:perf_hooks                3 of 40 built
@@ -96,7 +96,7 @@ node:test                     16 of 18 built
 node:test/reporters            0 of 5 built
 node:timers                    4 of 7 built
 node:timers/promises           4 of 4 built
-node:tls                      24 of 44 built
+node:tls                      36 of 44 built
 node:trace_events              0 of 2 built
 node:tty                       1 of 12 built
 node:url                       4 of 19 built

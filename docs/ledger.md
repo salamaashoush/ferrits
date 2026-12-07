@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **6065** built
+- **6220** built
 - **1046** declared and refused by name
-- **910** refused, and not in the API table at all
-- **183** on a type that does not exist here
+- **781** refused, and not in the API table at all
+- **155** on a type that does not exist here
 - **165** on a module this compiler does not implement
-- **769** known to the checker, no probe could call them
+- **771** known to the checker, no probe could call them
 - 9138 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,28 +31,28 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 2262 of 2458 built members compile, 196 refused by name
+### `wasm32-wasip1`: 2366 of 2613 built members compile, 247 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
-- `node:dns`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:dns/promises`, 15: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
+- `node:dns`, 19: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:dns/promises`, 17: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
-- `node:http`, 37: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http`, 38: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:http2`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:https`, 12: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:net`, 36: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:tls`, 23: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:tls`, 33: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
-- `WebSocket`, 12: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 2415 of 2458 built members compile, 43 refused by name
+### `wasm32-wasip2`: 2570 of 2613 built members compile, 43 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -64,7 +64,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 2415 of 2458 built members compile, 43 refused by name
+### `wasm32-wasip3`: 2570 of 2613 built members compile, 43 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
@@ -76,23 +76,23 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 2284 of 2458 built members compile, 174 refused by name
+### `wasm32-wasip1-threads`: 2388 of 2613 built members compile, 225 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:dgram`, 11: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
-- `node:dns`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:dns/promises`, 15: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
+- `node:dns`, 19: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:dns/promises`, 17: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:ffi`, 3: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
-- `node:http`, 37: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
+- `node:http`, 38: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:http2`, 3: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:https`, 12: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:net`, 36: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
-- `node:tls`, 23: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
+- `node:tls`, 33: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
-- `WebSocket`, 12: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 1: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 
 ## ECMAScript
@@ -512,9 +512,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Blob.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 - `Blob.prototype.textStream` undeclared: `Blob` has no method `textStream`
 
-### `BroadcastChannel`: 0 of 6 built
+### `BroadcastChannel`: 6 of 6 built
 
-6 members, one reason: unknown class `BroadcastChannel`
 
 ### `ByteLengthQueuingStrategy`: 0 of 3 built
 
@@ -606,17 +605,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `ErrorEvent.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `Event`: 14 of 23 built
+### `Event`: 22 of 23 built
 
-- `AT_TARGET` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
-- `BUBBLING_PHASE` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
-- `CAPTURING_PHASE` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
-- `NONE` no-type: `Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one
 - `Event.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Event.prototype.cancelBubble` undeclared: `Event` has no property `cancelBubble`
-- `Event.prototype.initEvent` undeclared: `Event` has no method `initEvent`
-- `Event.prototype.returnValue` undeclared: `Event` has no property `returnValue`
-- `Event.prototype.srcElement` undeclared: `Event` has no property `srcElement`
 
 ### `EventTarget`: 2 of 4 built
 
@@ -775,15 +766,14 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 5 members, one reason: no receiver could be written for this surface
 
-### `URL`: 16 of 19 built
+### `URL`: 17 of 19 built
 
-- `createObjectURL` undeclared: `URL.createObjectURL` is not supported
-- `revokeObjectURL` undeclared: `URL.revokeObjectURL` is not supported
+- `createObjectURL` unclear: expected `Blob`, found `string`
 - `URL.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `URLPattern`: 0 of 12 built
+### `URLPattern`: 11 of 12 built
 
-12 members, one reason: unknown class `URLPattern`
+- `URLPattern.prototype.Symbol(Symbol.toStringTag)` undeclared: `URLPattern` has no property `@@toStringTag`
 
 ### `URLSearchParams`: 13 of 15 built
 
@@ -838,16 +828,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly.Table.prototype.set` unclear: no receiver could be written for this surface
 - `WebAssembly.Tag.prototype.Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 
-### `WebSocket`: 12 of 21 built
+### `WebSocket`: 20 of 21 built
 
-- `CLOSED` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
-- `CLOSING` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
-- `CONNECTING` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
-- `OPEN` no-type: `WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one
-- `WebSocket.prototype.CLOSED` undeclared: `WebSocket` has no property `CLOSED`
-- `WebSocket.prototype.CLOSING` undeclared: `WebSocket` has no property `CLOSING`
-- `WebSocket.prototype.CONNECTING` undeclared: `WebSocket` has no property `CONNECTING`
-- `WebSocket.prototype.OPEN` undeclared: `WebSocket` has no property `OPEN`
 - `WebSocket.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `WritableStream`: 4 of 5 built
@@ -862,9 +844,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `globals`: 39 of 66 built
+### `globals`: 41 of 66 built
 
-- `BroadcastChannel` no-type: unknown class `BroadcastChannel`
 - `ByteLengthQueuingStrategy` unclear: `ByteLengthQueuingStrategy` is not built yet: a chunk counts as one here, and counting its bytes instead is the `size` a strategy would carry
 - `CloseEvent` declared: `CloseEvent` is declared but not implemented yet
 - `CountQueuingStrategy` unclear: `CountQueuingStrategy` is not built yet; write the strategy out as `{ highWaterMark: n }`, which is what a chunk counting as one already means here
@@ -883,7 +864,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `ReadableStreamDefaultController` declared: `ReadableStreamDefaultController` is declared but not implemented yet
 - `Storage` no-type: `localStorage` is not defined
 - `TransformStreamDefaultController` declared: `TransformStreamDefaultController` is declared but not implemented yet
-- `URLPattern` no-type: unknown class `URLPattern`
 - `WebAssembly` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `WritableStreamDefaultController` declared: `WritableStreamDefaultController` is declared but not implemented yet
 - `clearInterval` unclear: expected `Timeout | undefined`, found `(number) => number`
@@ -1320,27 +1300,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:crypto.constants.defaultCipherList` undeclared: `crypto.constants` is not supported
 - `node:crypto.constants.defaultCoreCipherList` undeclared: `crypto.constants` is not supported
 
-### `node:dgram`: 11 of 30 built
+### `node:dgram`: 29 of 30 built
 
 - `node:dgram.Socket.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
-- `node:dgram.Socket.prototype.addSourceSpecificMembership` undeclared: `dgram.Socket` has no method `addSourceSpecificMembership`
-- `node:dgram.Socket.prototype.bindSync` undeclared: `dgram.Socket` has no method `bindSync`
-- `node:dgram.Socket.prototype.connect` undeclared: `dgram.Socket` has no method `connect`
-- `node:dgram.Socket.prototype.connectSync` undeclared: `dgram.Socket` has no method `connectSync`
-- `node:dgram.Socket.prototype.disconnect` undeclared: `dgram.Socket` has no method `disconnect`
-- `node:dgram.Socket.prototype.dropSourceSpecificMembership` undeclared: `dgram.Socket` has no method `dropSourceSpecificMembership`
-- `node:dgram.Socket.prototype.getRecvBufferSize` undeclared: `dgram.Socket` has no method `getRecvBufferSize`
-- `node:dgram.Socket.prototype.getSendBufferSize` undeclared: `dgram.Socket` has no method `getSendBufferSize`
-- `node:dgram.Socket.prototype.getSendQueueCount` undeclared: `dgram.Socket` has no method `getSendQueueCount`
-- `node:dgram.Socket.prototype.getSendQueueSize` undeclared: `dgram.Socket` has no method `getSendQueueSize`
-- `node:dgram.Socket.prototype.ref` undeclared: `dgram.Socket` has no method `ref`
-- `node:dgram.Socket.prototype.remoteAddress` undeclared: `dgram.Socket` has no method `remoteAddress`
-- `node:dgram.Socket.prototype.send` unclear: expected `number`, found `Uint8Array`
-- `node:dgram.Socket.prototype.sendto` undeclared: `dgram.Socket` has no method `sendto`
-- `node:dgram.Socket.prototype.setMulticastInterface` undeclared: `dgram.Socket` has no method `setMulticastInterface`
-- `node:dgram.Socket.prototype.setRecvBufferSize` undeclared: `dgram.Socket` has no method `setRecvBufferSize`
-- `node:dgram.Socket.prototype.setSendBufferSize` undeclared: `dgram.Socket` has no method `setSendBufferSize`
-- `node:dgram.Socket.prototype.unref` undeclared: `dgram.Socket` has no method `unref`
 
 ### `node:diagnostics_channel`: 10 of 22 built
 
@@ -1357,54 +1319,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:diagnostics_channel.Channel.prototype.unbindStore` undeclared: `Channel$unknown` has no method `unbindStore`
 - `node:diagnostics_channel.Channel.prototype.withStoreScope` undeclared: `Channel$unknown` has no method `withStoreScope`
 
-### `node:dns`: 4 of 65 built
+### `node:dns`: 48 of 65 built
 
-- `ADDRGETNETWORKPARAMS` undeclared: `dns.ADDRGETNETWORKPARAMS` is not supported
-- `BADFAMILY` undeclared: `dns.BADFAMILY` is not supported
-- `BADFLAGS` undeclared: `dns.BADFLAGS` is not supported
-- `BADHINTS` undeclared: `dns.BADHINTS` is not supported
-- `BADNAME` undeclared: `dns.BADNAME` is not supported
-- `BADQUERY` undeclared: `dns.BADQUERY` is not supported
-- `BADRESP` undeclared: `dns.BADRESP` is not supported
-- `BADSTR` undeclared: `dns.BADSTR` is not supported
-- `CANCELLED` undeclared: `dns.CANCELLED` is not supported
-- `CONNREFUSED` undeclared: `dns.CONNREFUSED` is not supported
-- `DESTRUCTION` undeclared: `dns.DESTRUCTION` is not supported
-- `EOF` undeclared: `dns.EOF` is not supported
-- `FILE` undeclared: `dns.FILE` is not supported
-- `FORMERR` undeclared: `dns.FORMERR` is not supported
-- `LOADIPHLPAPI` undeclared: `dns.LOADIPHLPAPI` is not supported
-- `NODATA` undeclared: `dns.NODATA` is not supported
-- `NOMEM` undeclared: `dns.NOMEM` is not supported
-- `NONAME` undeclared: `dns.NONAME` is not supported
-- `NOTFOUND` undeclared: `dns.NOTFOUND` is not supported
-- `NOTIMP` undeclared: `dns.NOTIMP` is not supported
-- `NOTINITIALIZED` undeclared: `dns.NOTINITIALIZED` is not supported
-- `REFUSED` undeclared: `dns.REFUSED` is not supported
-- `Resolver` undeclared: `Resolver` is not a class
-- `SERVFAIL` undeclared: `dns.SERVFAIL` is not supported
-- `TIMEOUT` undeclared: `dns.TIMEOUT` is not supported
-- `getDefaultResultOrder` undeclared: `dns.getDefaultResultOrder` is not supported
-- `getServers` undeclared: `dns.getServers` is not supported
 - `lookup` unclear: `lookup` needs its callback, which is its last argument
-- `lookupService` undeclared: `dns.lookupService` is not supported
-- `resolve` undeclared: `dns.resolve` is not supported
-- `resolve4` undeclared: `dns.resolve4` is not supported
-- `resolve6` undeclared: `dns.resolve6` is not supported
-- `resolveAny` undeclared: `dns.resolveAny` is not supported
-- `resolveCaa` undeclared: `dns.resolveCaa` is not supported
-- `resolveCname` undeclared: `dns.resolveCname` is not supported
-- `resolveMx` undeclared: `dns.resolveMx` is not supported
-- `resolveNaptr` undeclared: `dns.resolveNaptr` is not supported
-- `resolveNs` undeclared: `dns.resolveNs` is not supported
-- `resolvePtr` undeclared: `dns.resolvePtr` is not supported
-- `resolveSoa` undeclared: `dns.resolveSoa` is not supported
-- `resolveSrv` undeclared: `dns.resolveSrv` is not supported
-- `resolveTlsa` undeclared: `dns.resolveTlsa` is not supported
-- `resolveTxt` undeclared: `dns.resolveTxt` is not supported
-- `reverse` undeclared: `dns.reverse` is not supported
-- `setDefaultResultOrder` undeclared: `dns.setDefaultResultOrder` is not supported
-- `setServers` undeclared: `dns.setServers` is not supported
+- `lookupService` unclear: expected `number`, found `() => void`
 - `node:dns.Resolver.prototype.resolve` unclear: no receiver could be written for this surface
 - `node:dns.Resolver.prototype.resolve4` unclear: no receiver could be written for this surface
 - `node:dns.Resolver.prototype.resolve6` unclear: no receiver could be written for this surface
@@ -1421,39 +1339,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:dns.Resolver.prototype.resolveTxt` unclear: no receiver could be written for this surface
 - `node:dns.Resolver.prototype.reverse` unclear: no receiver could be written for this surface
 
-### `node:dns/promises`: 15 of 61 built
+### `node:dns/promises`: 45 of 61 built
 
-- `ADDRGETNETWORKPARAMS` undeclared: `dns/promises.ADDRGETNETWORKPARAMS` is not supported
-- `BADFAMILY` undeclared: `dns/promises.BADFAMILY` is not supported
-- `BADFLAGS` undeclared: `dns/promises.BADFLAGS` is not supported
-- `BADHINTS` undeclared: `dns/promises.BADHINTS` is not supported
-- `BADNAME` undeclared: `dns/promises.BADNAME` is not supported
-- `BADQUERY` undeclared: `dns/promises.BADQUERY` is not supported
-- `BADRESP` undeclared: `dns/promises.BADRESP` is not supported
-- `BADSTR` undeclared: `dns/promises.BADSTR` is not supported
-- `CANCELLED` undeclared: `dns/promises.CANCELLED` is not supported
-- `CONNREFUSED` undeclared: `dns/promises.CONNREFUSED` is not supported
-- `DESTRUCTION` undeclared: `dns/promises.DESTRUCTION` is not supported
-- `EOF` undeclared: `dns/promises.EOF` is not supported
-- `FILE` undeclared: `dns/promises.FILE` is not supported
-- `FORMERR` undeclared: `dns/promises.FORMERR` is not supported
-- `LOADIPHLPAPI` undeclared: `dns/promises.LOADIPHLPAPI` is not supported
-- `NODATA` undeclared: `dns/promises.NODATA` is not supported
-- `NOMEM` undeclared: `dns/promises.NOMEM` is not supported
-- `NONAME` undeclared: `dns/promises.NONAME` is not supported
-- `NOTFOUND` undeclared: `dns/promises.NOTFOUND` is not supported
-- `NOTIMP` undeclared: `dns/promises.NOTIMP` is not supported
-- `NOTINITIALIZED` undeclared: `dns/promises.NOTINITIALIZED` is not supported
-- `REFUSED` undeclared: `dns/promises.REFUSED` is not supported
-- `Resolver` undeclared: `Resolver` is not a class
-- `SERVFAIL` undeclared: `dns/promises.SERVFAIL` is not supported
-- `TIMEOUT` undeclared: `dns/promises.TIMEOUT` is not supported
-- `getDefaultResultOrder` undeclared: `dns/promises.getDefaultResultOrder` is not supported
 - `lookupService` unclear: `dns/promises.lookupService` needs 2 arguments
-- `resolve` undeclared: `dns/promises.resolve` is not supported
-- `resolveAny` undeclared: `dns/promises.resolveAny` is not supported
-- `resolveTlsa` undeclared: `dns/promises.resolveTlsa` is not supported
-- `setDefaultResultOrder` undeclared: `dns/promises.setDefaultResultOrder` is not supported
 - `node:dns/promises.Resolver.prototype.resolve` unclear: no receiver could be written for this surface
 - `node:dns/promises.Resolver.prototype.resolve4` unclear: no receiver could be written for this surface
 - `node:dns/promises.Resolver.prototype.resolve6` unclear: no receiver could be written for this surface
@@ -1613,7 +1501,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:fs/promises`: 32 of 32 built
 
 
-### `node:http`: 41 of 150 built
+### `node:http`: 42 of 150 built
 
 - `CloseEvent` undeclared: `http.CloseEvent` is not supported
 - `IncomingMessage` unclear: this constructor expects at least 1 argument(s), got 0
@@ -1628,7 +1516,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:http.Agent.prototype.removeSocket` unclear: `Agent.removeSocket` expects 2 argument(s), got 3
 - `node:http.Agent.prototype.reuseSocket` unclear: `Agent.reuseSocket` expects 2 argument(s), got 3
 - `node:http.ClientRequest.prototype.onSocket` unclear: `ClientRequest.onSocket` expects 1..2 argument(s), got 3
-- `node:http.IncomingMessage.prototype.signal` undeclared: `IncomingMessage` has no property `signal`
 - `node:http.OutgoingMessage.prototype.addTrailers` unclear: no receiver could be written for this surface
 - `node:http.OutgoingMessage.prototype.appendHeader` unclear: no receiver could be written for this surface
 - `node:http.OutgoingMessage.prototype.closed` unclear: no receiver could be written for this surface
@@ -1725,7 +1612,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:http.ServerResponse.prototype.assignSocket` unclear: `ServerResponse.assignSocket` expects 1 argument(s), got 3
 - `node:http.ServerResponse.prototype.detachSocket` unclear: `ServerResponse.detachSocket` expects 1 argument(s), got 3
 
-### `node:http2`: 247 of 316 built
+### `node:http2`: 260 of 316 built
 
 - `Http2ServerRequest` unclear: `new Http2ServerRequest` expects 3..3 argument(s), got 0
 - `Http2ServerResponse` unclear: `new Http2ServerResponse` expects 2..2 argument(s), got 0
@@ -1783,19 +1670,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:http2.Http2ServerResponse.prototype.writeEarlyHints` unclear: no receiver could be written for this surface
 - `node:http2.Http2ServerResponse.prototype.writeHead` unclear: no receiver could be written for this surface
 - `node:http2.Http2ServerResponse.prototype.writeInformation` unclear: no receiver could be written for this surface
-- `node:http2.constants.NGHTTP2_ERR_DEFERRED` undeclared: `object` has no property `NGHTTP2_ERR_DEFERRED`
-- `node:http2.constants.NGHTTP2_ERR_INVALID_ARGUMENT` undeclared: `object` has no property `NGHTTP2_ERR_INVALID_ARGUMENT`
-- `node:http2.constants.NGHTTP2_ERR_NOMEM` undeclared: `object` has no property `NGHTTP2_ERR_NOMEM`
-- `node:http2.constants.NGHTTP2_ERR_STREAM_CLOSED` undeclared: `object` has no property `NGHTTP2_ERR_STREAM_CLOSED`
-- `node:http2.constants.NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE` undeclared: `object` has no property `NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE`
-- `node:http2.constants.NGHTTP2_HCAT_HEADERS` undeclared: `object` has no property `NGHTTP2_HCAT_HEADERS`
-- `node:http2.constants.NGHTTP2_HCAT_PUSH_RESPONSE` undeclared: `object` has no property `NGHTTP2_HCAT_PUSH_RESPONSE`
-- `node:http2.constants.NGHTTP2_HCAT_REQUEST` undeclared: `object` has no property `NGHTTP2_HCAT_REQUEST`
-- `node:http2.constants.NGHTTP2_HCAT_RESPONSE` undeclared: `object` has no property `NGHTTP2_HCAT_RESPONSE`
-- `node:http2.constants.NGHTTP2_NV_FLAG_NONE` undeclared: `object` has no property `NGHTTP2_NV_FLAG_NONE`
-- `node:http2.constants.NGHTTP2_NV_FLAG_NO_INDEX` undeclared: `object` has no property `NGHTTP2_NV_FLAG_NO_INDEX`
-- `node:http2.constants.STREAM_OPTION_EMPTY_PAYLOAD` undeclared: `object` has no property `STREAM_OPTION_EMPTY_PAYLOAD`
-- `node:http2.constants.STREAM_OPTION_GET_TRAILERS` undeclared: `object` has no property `STREAM_OPTION_GET_TRAILERS`
 
 ### `node:https`: 12 of 14 built
 
@@ -1837,9 +1711,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:module.SourceMap.prototype.lineLengths` unclear: no receiver could be written for this surface
 - `node:module.SourceMap.prototype.payload` unclear: no receiver could be written for this surface
 
-### `node:net`: 48 of 55 built
+### `node:net`: 49 of 55 built
 
-- `BlockList` undeclared: `BlockList` is not exported by node:net
 - `BoundSocket` undeclared: `BoundSocket` is not exported by node:net
 - `node:net.BoundSocket.prototype.Symbol(Symbol.dispose)` unclear: no receiver could be written for this surface
 - `node:net.BoundSocket.prototype.address` unclear: no receiver could be written for this surface
@@ -2274,28 +2147,16 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:timers/promises`: 4 of 4 built
 
 
-### `node:tls`: 24 of 44 built
+### `node:tls`: 36 of 44 built
 
 - `checkServerIdentity` unclear: expected `PeerCertificate`, found `(number) => number`
 - `connect` unclear: expected `number | ConnectionOptions`, found `string`
 - `convertALPNProtocols` unclear: expected `string[] | Uint8Array`, found `string`
-- `getCACertificates` undeclared: `getCACertificates` is not exported by node:tls
-- `getCertificateCompressionAlgorithms` undeclared: `getCertificateCompressionAlgorithms` is not exported by node:tls
-- `setDefaultCACertificates` undeclared: `setDefaultCACertificates` is not exported by node:tls
 - `node:tls.Server.prototype.addContext` unclear: `Server$3.addContext` expects 2 argument(s), got 3
 - `node:tls.Server.prototype.setSecureContext` unclear: `Server$3.setSecureContext` expects 1 argument(s), got 3
 - `node:tls.Server.prototype.setTicketKeys` unclear: `Server$3.setTicketKeys` expects 1 argument(s), got 5
-- `node:tls.TLSSocket.prototype.enableTrace` undeclared: `TLSSocket` has no method `enableTrace`
-- `node:tls.TLSSocket.prototype.exportKeyingMaterial` undeclared: `TLSSocket` has no method `exportKeyingMaterial`
-- `node:tls.TLSSocket.prototype.getCertificate` undeclared: `TLSSocket` has no method `getCertificate`
-- `node:tls.TLSSocket.prototype.getFinished` undeclared: `TLSSocket` has no method `getFinished`
-- `node:tls.TLSSocket.prototype.getPeerFinished` undeclared: `TLSSocket` has no method `getPeerFinished`
-- `node:tls.TLSSocket.prototype.getPeerX509Certificate` undeclared: `TLSSocket` has no method `getPeerX509Certificate`
-- `node:tls.TLSSocket.prototype.getSharedSigalgs` undeclared: `TLSSocket` has no method `getSharedSigalgs`
-- `node:tls.TLSSocket.prototype.getTLSTicket` undeclared: `TLSSocket` has no method `getTLSTicket`
-- `node:tls.TLSSocket.prototype.getX509Certificate` undeclared: `TLSSocket` has no method `getX509Certificate`
 - `node:tls.TLSSocket.prototype.renegotiate` unclear: `TLSSocket.renegotiate` expects 2 argument(s), got 5
-- `node:tls.TLSSocket.prototype.setKeyCert` undeclared: `TLSSocket` has no method `setKeyCert`
+- `node:tls.TLSSocket.prototype.setKeyCert` unclear: `TLSSocket.setKeyCert` expects 1 argument(s), got 3
 
 ### `node:trace_events`: 0 of 2 built
 

@@ -35,12 +35,12 @@
   ],
   "counts": {
     "all": {
-      "built": 6065,
+      "built": 6220,
       "declared": 1046,
-      "undeclared": 910,
-      "no-type": 183,
+      "undeclared": 781,
+      "no-type": 155,
       "no-module": 165,
-      "unclear": 769,
+      "unclear": 771,
       "total": 9138
     },
     "realms": {
@@ -54,21 +54,21 @@
         "total": 952
       },
       "web": {
-        "built": 233,
+        "built": 269,
         "declared": 8,
-        "undeclared": 75,
-        "no-type": 123,
+        "undeclared": 66,
+        "no-type": 95,
         "no-module": 0,
-        "unclear": 145,
+        "unclear": 146,
         "total": 584
       },
       "node": {
-        "built": 1505,
+        "built": 1624,
         "declared": 63,
-        "undeclared": 809,
+        "undeclared": 689,
         "no-type": 49,
         "no-module": 165,
-        "unclear": 544,
+        "unclear": 545,
         "total": 3135
       },
       "tsllvm": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 2262,
-        "refused": 196,
+        "built": 2366,
+        "refused": 247,
         "failed": 0,
-        "probed": 2458
+        "probed": 2613
       },
       "wasm32-wasip2": {
-        "built": 2415,
+        "built": 2570,
         "refused": 43,
         "failed": 0,
-        "probed": 2458
+        "probed": 2613
       },
       "wasm32-wasip3": {
-        "built": 2415,
+        "built": 2570,
         "refused": 43,
         "failed": 0,
-        "probed": 2458
+        "probed": 2613
       },
       "wasm32-wasip1-threads": {
-        "built": 2284,
-        "refused": 174,
+        "built": 2388,
+        "refused": 225,
         "failed": 0,
-        "probed": 2458
+        "probed": 2613
       }
     }
   },
@@ -25537,12 +25537,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "addSourceSpecificMembership",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `addSourceSpecificMembership`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25586,12 +25591,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "bindSync",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `bindSync`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25617,12 +25627,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "connect",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `connect`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25630,12 +25645,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "connectSync",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `connectSync`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25643,12 +25663,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "disconnect",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `disconnect`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25674,12 +25699,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "dropSourceSpecificMembership",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `dropSourceSpecificMembership`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25687,12 +25717,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "getRecvBufferSize",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `getRecvBufferSize`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25700,12 +25735,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "getSendBufferSize",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `getSendBufferSize`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25713,12 +25753,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "getSendQueueCount",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `getSendQueueCount`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25726,12 +25771,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "getSendQueueSize",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `getSendQueueSize`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25739,12 +25789,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "ref",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `ref`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25752,12 +25807,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "remoteAddress",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `remoteAddress`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25765,12 +25825,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "send",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `number`, found `Uint8Array`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25778,12 +25843,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "sendto",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `sendto`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25809,12 +25879,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "setMulticastInterface",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `setMulticastInterface`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25858,12 +25933,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "setRecvBufferSize",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `setRecvBufferSize`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25871,12 +25951,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "setSendBufferSize",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `setSendBufferSize`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25902,12 +25987,17 @@
       "surface": "node:dgram.Socket.prototype",
       "name": "unref",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dgram.Socket` has no method `unref`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26269,12 +26359,17 @@
       "surface": "node:dns",
       "name": "ADDRGETNETWORKPARAMS",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.ADDRGETNETWORKPARAMS` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26300,12 +26395,17 @@
       "surface": "node:dns",
       "name": "BADFAMILY",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.BADFAMILY` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26313,12 +26413,17 @@
       "surface": "node:dns",
       "name": "BADFLAGS",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.BADFLAGS` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26326,12 +26431,17 @@
       "surface": "node:dns",
       "name": "BADHINTS",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.BADHINTS` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26339,12 +26449,17 @@
       "surface": "node:dns",
       "name": "BADNAME",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.BADNAME` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26352,12 +26467,17 @@
       "surface": "node:dns",
       "name": "BADQUERY",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.BADQUERY` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26365,12 +26485,17 @@
       "surface": "node:dns",
       "name": "BADRESP",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.BADRESP` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26378,12 +26503,17 @@
       "surface": "node:dns",
       "name": "BADSTR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.BADSTR` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26391,12 +26521,17 @@
       "surface": "node:dns",
       "name": "CANCELLED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.CANCELLED` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26404,12 +26539,17 @@
       "surface": "node:dns",
       "name": "CONNREFUSED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.CONNREFUSED` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26417,12 +26557,17 @@
       "surface": "node:dns",
       "name": "DESTRUCTION",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.DESTRUCTION` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26430,12 +26575,17 @@
       "surface": "node:dns",
       "name": "EOF",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.EOF` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26443,12 +26593,17 @@
       "surface": "node:dns",
       "name": "FILE",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.FILE` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26456,12 +26611,17 @@
       "surface": "node:dns",
       "name": "FORMERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.FORMERR` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26469,12 +26629,17 @@
       "surface": "node:dns",
       "name": "LOADIPHLPAPI",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.LOADIPHLPAPI` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26482,12 +26647,17 @@
       "surface": "node:dns",
       "name": "NODATA",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.NODATA` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26495,12 +26665,17 @@
       "surface": "node:dns",
       "name": "NOMEM",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.NOMEM` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26508,12 +26683,17 @@
       "surface": "node:dns",
       "name": "NONAME",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.NONAME` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26521,12 +26701,17 @@
       "surface": "node:dns",
       "name": "NOTFOUND",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.NOTFOUND` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26534,12 +26719,17 @@
       "surface": "node:dns",
       "name": "NOTIMP",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.NOTIMP` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26547,12 +26737,17 @@
       "surface": "node:dns",
       "name": "NOTINITIALIZED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.NOTINITIALIZED` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26560,12 +26755,17 @@
       "surface": "node:dns",
       "name": "REFUSED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.REFUSED` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26573,12 +26773,17 @@
       "surface": "node:dns",
       "name": "Resolver",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`Resolver` is not a class",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26586,12 +26791,17 @@
       "surface": "node:dns",
       "name": "SERVFAIL",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.SERVFAIL` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26599,12 +26809,17 @@
       "surface": "node:dns",
       "name": "TIMEOUT",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns.TIMEOUT` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26630,12 +26845,17 @@
       "surface": "node:dns",
       "name": "getDefaultResultOrder",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.getDefaultResultOrder` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26643,12 +26863,17 @@
       "surface": "node:dns",
       "name": "getServers",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.getServers` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26669,8 +26894,8 @@
       "surface": "node:dns",
       "name": "lookupService",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.lookupService` is not supported",
+      "verdict": "unclear",
+      "reason": "expected `number`, found `() => void`",
       "engines": [
         "node"
       ],
@@ -26700,12 +26925,17 @@
       "surface": "node:dns",
       "name": "resolve",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolve` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26713,12 +26943,17 @@
       "surface": "node:dns",
       "name": "resolve4",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolve4` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26726,12 +26961,17 @@
       "surface": "node:dns",
       "name": "resolve6",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolve6` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26739,12 +26979,17 @@
       "surface": "node:dns",
       "name": "resolveAny",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolveAny` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26752,12 +26997,17 @@
       "surface": "node:dns",
       "name": "resolveCaa",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolveCaa` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26765,12 +27015,17 @@
       "surface": "node:dns",
       "name": "resolveCname",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolveCname` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26778,12 +27033,17 @@
       "surface": "node:dns",
       "name": "resolveMx",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolveMx` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26791,12 +27051,17 @@
       "surface": "node:dns",
       "name": "resolveNaptr",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolveNaptr` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26804,12 +27069,17 @@
       "surface": "node:dns",
       "name": "resolveNs",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolveNs` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26817,12 +27087,17 @@
       "surface": "node:dns",
       "name": "resolvePtr",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolvePtr` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26830,12 +27105,17 @@
       "surface": "node:dns",
       "name": "resolveSoa",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolveSoa` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26843,12 +27123,17 @@
       "surface": "node:dns",
       "name": "resolveSrv",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolveSrv` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26856,12 +27141,17 @@
       "surface": "node:dns",
       "name": "resolveTlsa",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolveTlsa` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26869,12 +27159,17 @@
       "surface": "node:dns",
       "name": "resolveTxt",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.resolveTxt` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26882,12 +27177,17 @@
       "surface": "node:dns",
       "name": "reverse",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.reverse` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26895,12 +27195,17 @@
       "surface": "node:dns",
       "name": "setDefaultResultOrder",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.setDefaultResultOrder` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -26908,12 +27213,17 @@
       "surface": "node:dns",
       "name": "setServers",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns.setServers` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27116,12 +27426,17 @@
       "surface": "node:dns/promises",
       "name": "ADDRGETNETWORKPARAMS",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.ADDRGETNETWORKPARAMS` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27129,12 +27444,17 @@
       "surface": "node:dns/promises",
       "name": "BADFAMILY",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.BADFAMILY` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27142,12 +27462,17 @@
       "surface": "node:dns/promises",
       "name": "BADFLAGS",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.BADFLAGS` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27155,12 +27480,17 @@
       "surface": "node:dns/promises",
       "name": "BADHINTS",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.BADHINTS` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27168,12 +27498,17 @@
       "surface": "node:dns/promises",
       "name": "BADNAME",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.BADNAME` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27181,12 +27516,17 @@
       "surface": "node:dns/promises",
       "name": "BADQUERY",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.BADQUERY` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27194,12 +27534,17 @@
       "surface": "node:dns/promises",
       "name": "BADRESP",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.BADRESP` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27207,12 +27552,17 @@
       "surface": "node:dns/promises",
       "name": "BADSTR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.BADSTR` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27220,12 +27570,17 @@
       "surface": "node:dns/promises",
       "name": "CANCELLED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.CANCELLED` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27233,12 +27588,17 @@
       "surface": "node:dns/promises",
       "name": "CONNREFUSED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.CONNREFUSED` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27246,12 +27606,17 @@
       "surface": "node:dns/promises",
       "name": "DESTRUCTION",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.DESTRUCTION` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27259,12 +27624,17 @@
       "surface": "node:dns/promises",
       "name": "EOF",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.EOF` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27272,12 +27642,17 @@
       "surface": "node:dns/promises",
       "name": "FILE",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.FILE` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27285,12 +27660,17 @@
       "surface": "node:dns/promises",
       "name": "FORMERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.FORMERR` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27298,12 +27678,17 @@
       "surface": "node:dns/promises",
       "name": "LOADIPHLPAPI",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.LOADIPHLPAPI` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27311,12 +27696,17 @@
       "surface": "node:dns/promises",
       "name": "NODATA",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.NODATA` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27324,12 +27714,17 @@
       "surface": "node:dns/promises",
       "name": "NOMEM",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.NOMEM` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27337,12 +27732,17 @@
       "surface": "node:dns/promises",
       "name": "NONAME",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.NONAME` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27350,12 +27750,17 @@
       "surface": "node:dns/promises",
       "name": "NOTFOUND",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.NOTFOUND` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27363,12 +27768,17 @@
       "surface": "node:dns/promises",
       "name": "NOTIMP",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.NOTIMP` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27376,12 +27786,17 @@
       "surface": "node:dns/promises",
       "name": "NOTINITIALIZED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.NOTINITIALIZED` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27389,12 +27804,17 @@
       "surface": "node:dns/promises",
       "name": "REFUSED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.REFUSED` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27402,12 +27822,17 @@
       "surface": "node:dns/promises",
       "name": "Resolver",
       "kind": "class",
-      "verdict": "undeclared",
-      "reason": "`Resolver` is not a class",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27415,12 +27840,17 @@
       "surface": "node:dns/promises",
       "name": "SERVFAIL",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.SERVFAIL` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27428,12 +27858,17 @@
       "surface": "node:dns/promises",
       "name": "TIMEOUT",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.TIMEOUT` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27441,12 +27876,17 @@
       "surface": "node:dns/promises",
       "name": "getDefaultResultOrder",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.getDefaultResultOrder` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27503,12 +27943,17 @@
       "surface": "node:dns/promises",
       "name": "resolve",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.resolve` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27552,12 +27997,17 @@
       "surface": "node:dns/promises",
       "name": "resolveAny",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.resolveAny` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27709,12 +28159,17 @@
       "surface": "node:dns/promises",
       "name": "resolveTlsa",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.resolveTlsa` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -27758,12 +28213,17 @@
       "surface": "node:dns/promises",
       "name": "setDefaultResultOrder",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`dns/promises.setDefaultResultOrder` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33866,12 +34326,17 @@
       "surface": "node:http.IncomingMessage.prototype",
       "name": "signal",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`IncomingMessage` has no property `signal`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:http`'s parser: WASI preview 1 has no socket for a message to arrive on; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:http`'s parser: WASI preview 1 has no socket for a message to arrive on; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -39874,12 +40339,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_ERR_DEFERRED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_ERR_DEFERRED`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -39905,12 +40375,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_ERR_INVALID_ARGUMENT",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_ERR_INVALID_ARGUMENT`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -39918,12 +40393,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_ERR_NOMEM",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_ERR_NOMEM`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -39931,12 +40411,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_ERR_STREAM_CLOSED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_ERR_STREAM_CLOSED`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -39944,12 +40429,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40101,12 +40591,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_HCAT_HEADERS",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_HCAT_HEADERS`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40114,12 +40609,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_HCAT_PUSH_RESPONSE",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_HCAT_PUSH_RESPONSE`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40127,12 +40627,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_HCAT_REQUEST",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_HCAT_REQUEST`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40140,12 +40645,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_HCAT_RESPONSE",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_HCAT_RESPONSE`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40225,12 +40735,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_NV_FLAG_NONE",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_NV_FLAG_NONE`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40238,12 +40753,17 @@
       "surface": "node:http2.constants",
       "name": "NGHTTP2_NV_FLAG_NO_INDEX",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `NGHTTP2_NV_FLAG_NO_INDEX`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40683,12 +41203,17 @@
       "surface": "node:http2.constants",
       "name": "STREAM_OPTION_EMPTY_PAYLOAD",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `STREAM_OPTION_EMPTY_PAYLOAD`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -40696,12 +41221,17 @@
       "surface": "node:http2.constants",
       "name": "STREAM_OPTION_GET_TRAILERS",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`object` has no property `STREAM_OPTION_GET_TRAILERS`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -41841,12 +42371,17 @@
       "surface": "node:net",
       "name": "BlockList",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`BlockList` is not exported by node:net",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56022,12 +56557,17 @@
       "surface": "node:tls",
       "name": "getCACertificates",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`getCACertificates` is not exported by node:tls",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56035,12 +56575,17 @@
       "surface": "node:tls",
       "name": "getCertificateCompressionAlgorithms",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`getCertificateCompressionAlgorithms` is not exported by node:tls",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56084,12 +56629,17 @@
       "surface": "node:tls",
       "name": "setDefaultCACertificates",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`setDefaultCACertificates` is not exported by node:tls",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56172,12 +56722,17 @@
       "surface": "node:tls.TLSSocket.prototype",
       "name": "enableTrace",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`TLSSocket` has no method `enableTrace`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56185,12 +56740,17 @@
       "surface": "node:tls.TLSSocket.prototype",
       "name": "exportKeyingMaterial",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`TLSSocket` has no method `exportKeyingMaterial`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56198,12 +56758,17 @@
       "surface": "node:tls.TLSSocket.prototype",
       "name": "getCertificate",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`TLSSocket` has no method `getCertificate`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56247,12 +56812,17 @@
       "surface": "node:tls.TLSSocket.prototype",
       "name": "getFinished",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`TLSSocket` has no method `getFinished`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56278,12 +56848,17 @@
       "surface": "node:tls.TLSSocket.prototype",
       "name": "getPeerFinished",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`TLSSocket` has no method `getPeerFinished`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56291,12 +56866,17 @@
       "surface": "node:tls.TLSSocket.prototype",
       "name": "getPeerX509Certificate",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`TLSSocket` has no method `getPeerX509Certificate`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56340,12 +56920,17 @@
       "surface": "node:tls.TLSSocket.prototype",
       "name": "getSharedSigalgs",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`TLSSocket` has no method `getSharedSigalgs`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56353,12 +56938,17 @@
       "surface": "node:tls.TLSSocket.prototype",
       "name": "getTLSTicket",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`TLSSocket` has no method `getTLSTicket`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56366,12 +56956,17 @@
       "surface": "node:tls.TLSSocket.prototype",
       "name": "getX509Certificate",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`TLSSocket` has no method `getX509Certificate`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip1-threads": "refused: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56410,8 +57005,8 @@
       "surface": "node:tls.TLSSocket.prototype",
       "name": "setKeyCert",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`TLSSocket` has no method `setKeyCert`",
+      "verdict": "unclear",
+      "reason": "`TLSSocket.setKeyCert` expects 1 argument(s), got 3",
       "engines": [
         "node"
       ],
@@ -107212,12 +107807,17 @@
       "surface": "BroadcastChannel.prototype",
       "name": "close",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `BroadcastChannel`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -107225,12 +107825,17 @@
       "surface": "BroadcastChannel.prototype",
       "name": "onmessage",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `BroadcastChannel`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -107238,12 +107843,17 @@
       "surface": "BroadcastChannel.prototype",
       "name": "onmessageerror",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `BroadcastChannel`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -107251,12 +107861,17 @@
       "surface": "BroadcastChannel.prototype",
       "name": "postMessage",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `BroadcastChannel`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -107264,12 +107879,17 @@
       "surface": "BroadcastChannel.prototype",
       "name": "ref",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `BroadcastChannel`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -107277,12 +107897,17 @@
       "surface": "BroadcastChannel.prototype",
       "name": "unref",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `BroadcastChannel`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108468,12 +109093,17 @@
       "surface": "Event",
       "name": "AT_TARGET",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108481,12 +109111,17 @@
       "surface": "Event",
       "name": "BUBBLING_PHASE",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108494,12 +109129,17 @@
       "surface": "Event",
       "name": "CAPTURING_PHASE",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108507,12 +109147,17 @@
       "surface": "Event",
       "name": "NONE",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`Event` is a type here rather than a value: there is no `Event` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108551,12 +109196,17 @@
       "surface": "Event.prototype",
       "name": "cancelBubble",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Event` has no property `cancelBubble`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108672,12 +109322,17 @@
       "surface": "Event.prototype",
       "name": "initEvent",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`Event` has no method `initEvent`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108721,12 +109376,17 @@
       "surface": "Event.prototype",
       "name": "returnValue",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Event` has no property `returnValue`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108734,12 +109394,17 @@
       "surface": "Event.prototype",
       "name": "srcElement",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`Event` has no property `srcElement`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -112616,8 +113281,8 @@
       "surface": "URL",
       "name": "createObjectURL",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`URL.createObjectURL` is not supported",
+      "verdict": "unclear",
+      "reason": "expected `Blob`, found `string`",
       "engines": [
         "node"
       ],
@@ -112647,12 +113312,17 @@
       "surface": "URL",
       "name": "revokeObjectURL",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`URL.revokeObjectURL` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -112925,8 +113595,8 @@
       "surface": "URLPattern.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "undeclared",
+      "reason": "`URLPattern` has no property `@@toStringTag`",
       "engines": [
         "node"
       ],
@@ -112938,12 +113608,17 @@
       "surface": "URLPattern.prototype",
       "name": "exec",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -112951,12 +113626,17 @@
       "surface": "URLPattern.prototype",
       "name": "hasRegExpGroups",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -112964,12 +113644,17 @@
       "surface": "URLPattern.prototype",
       "name": "hash",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -112977,12 +113662,17 @@
       "surface": "URLPattern.prototype",
       "name": "hostname",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -112990,12 +113680,17 @@
       "surface": "URLPattern.prototype",
       "name": "password",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113003,12 +113698,17 @@
       "surface": "URLPattern.prototype",
       "name": "pathname",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113016,12 +113716,17 @@
       "surface": "URLPattern.prototype",
       "name": "port",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113029,12 +113734,17 @@
       "surface": "URLPattern.prototype",
       "name": "protocol",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113042,12 +113752,17 @@
       "surface": "URLPattern.prototype",
       "name": "search",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113055,12 +113770,17 @@
       "surface": "URLPattern.prototype",
       "name": "test",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113068,12 +113788,17 @@
       "surface": "URLPattern.prototype",
       "name": "username",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113980,12 +114705,17 @@
       "surface": "WebSocket",
       "name": "CLOSED",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113993,12 +114723,17 @@
       "surface": "WebSocket",
       "name": "CLOSING",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114006,12 +114741,17 @@
       "surface": "WebSocket",
       "name": "CONNECTING",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114019,12 +114759,17 @@
       "surface": "WebSocket",
       "name": "OPEN",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`WebSocket` is a type here rather than a value: there is no `WebSocket` to call or read, only values that are one",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114032,12 +114777,17 @@
       "surface": "WebSocket.prototype",
       "name": "CLOSED",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`WebSocket` has no property `CLOSED`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114045,12 +114795,17 @@
       "surface": "WebSocket.prototype",
       "name": "CLOSING",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`WebSocket` has no property `CLOSING`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114058,12 +114813,17 @@
       "surface": "WebSocket.prototype",
       "name": "CONNECTING",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`WebSocket` has no property `CONNECTING`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114071,12 +114831,17 @@
       "surface": "WebSocket.prototype",
       "name": "OPEN",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`WebSocket` has no property `OPEN`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip1-threads": "refused: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -114630,12 +115395,17 @@
       "surface": "globals",
       "name": "BroadcastChannel",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "unknown class `BroadcastChannel`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -115345,12 +116115,17 @@
       "surface": "globals",
       "name": "URLPattern",
       "kind": "class",
-      "verdict": "no-type",
-      "reason": "unknown class `URLPattern`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
