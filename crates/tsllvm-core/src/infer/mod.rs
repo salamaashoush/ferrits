@@ -3516,6 +3516,12 @@ pub struct Analysis {
     /// it is. The signature in `fns` is the declaration's; what these add is
     /// where the body comes from, which is a wrapper the emitter writes.
     pub napi_fns: HashMap<String, (u32, String)>,
+    /// Static native C/C++ functions declared in `[native].bindings` `.d.ts` files,
+    /// keyed by `FnSig::ll_name` (`@ts.native.<file>.<export>`).
+    pub native_fns: HashMap<String, Arc<crate::ty::NativeSig>>,
+    /// Every parsed native declaration with its group index and source span,
+    /// consumed by compile-time `abi-header` verification.
+    pub native_decls: Vec<(usize, crate::loader::FileId, Span, Arc<crate::ty::NativeSig>)>,
     /// An export whose signature says something this boundary cannot carry,
     /// and the sentence the program gets. Reported where the import is written
     /// rather than here, which is the line a reader can act on.
@@ -6336,6 +6342,7 @@ fn typed<'a>(
         // cannot carry is a sentence at the import rather than a symbol the
         // assembler cannot find.
         inf.declare_napi(f);
+        inf.declare_native(f);
         inf.empties |= inf.has_empty();
     }
     inf.fill_deferred_joins(true);

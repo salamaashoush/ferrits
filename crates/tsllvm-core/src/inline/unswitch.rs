@@ -211,6 +211,10 @@ fn quiet(rv: &RValue) -> bool {
         RValue::Call { func: Callee::Runtime(name), .. } => {
             crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::PURE))
         }
+        RValue::Call { func: Callee::Native(sig), .. } => {
+            sig.flags.has(crate::ty::NativeFlags::PURE)
+                || sig.flags.has(crate::ty::NativeFlags::READONLY)
+        }
         RValue::Call { func: Callee::Intrinsic(..), .. } => true,
         // An allocation touches no array but its own; a constructor is a call.
         RValue::New { ctor, .. } => !ctor,

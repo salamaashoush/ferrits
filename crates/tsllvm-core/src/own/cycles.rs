@@ -1155,7 +1155,7 @@ impl<'a> Funcs<'a> {
                 let own = crate::rt::find(name).map_or(crate::rt::Own::DEFAULT, |r| r.own);
                 self.helper(b, args, &nodes, dest, dest_ty, own);
             }
-            Callee::Intrinsic(..) | Callee::Foreign { .. } => {}
+            Callee::Intrinsic(..) | Callee::Foreign { .. } | Callee::Native(_) => {}
         }
     }
 

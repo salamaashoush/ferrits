@@ -405,6 +405,17 @@ impl Effects {
                 }
                 Cow::Owned(r)
             }
+            Callee::Native(sig) => {
+                if sig.flags.has(crate::ty::NativeFlags::PURE)
+                    || sig.flags.has(crate::ty::NativeFlags::READONLY)
+                {
+                    Cow::Owned(Summary::default())
+                } else if sig.flags.has(crate::ty::NativeFlags::NO_CALLBACKS) {
+                    Cow::Owned(self.runtime_args(body, Contents::ByType, args))
+                } else {
+                    Cow::Borrowed(&self.universe)
+                }
+            }
             Callee::Intrinsic(..) => Cow::Owned(Summary::default()),
             Callee::Closure(_) | Callee::Bound { .. } => Cow::Borrowed(&self.universe),
             Callee::Foreign { .. } => Cow::Owned(Summary::everything()),
@@ -441,6 +452,16 @@ impl Effects {
                 let (r, runs) = self.runtime(body, name, args);
                 own.join(&r);
                 reaches_any |= runs;
+            }
+            Callee::Native(sig) => {
+                if sig.flags.has(crate::ty::NativeFlags::PURE)
+                    || sig.flags.has(crate::ty::NativeFlags::READONLY)
+                {
+                } else if sig.flags.has(crate::ty::NativeFlags::NO_CALLBACKS) {
+                    own.join(&self.runtime_args(body, Contents::ByType, args));
+                } else {
+                    reaches_any = true;
+                }
             }
             Callee::Intrinsic(..) => {}
             Callee::Closure(_) | Callee::Bound { .. } => reaches_any = true,
@@ -560,7 +581,7 @@ impl Effects {
                 | Ty::BigInt | Ty::Undef | Ty::Null | Ty::Void => {}
                 // Bytes hold no reference to anything counted, so writing,
                 // viewing or detaching them takes nothing out of a container.
-                Ty::TypedArray(_) | Ty::ArrayBuffer | Ty::SharedArrayBuffer => {}
+                Ty::TypedArray(_) | Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::NativeHandle => {}
                 // A closure handed to a helper that runs no program code is
                 // a value it compares, counts or stores, never one it calls.
                 Ty::Fn(_) => {}

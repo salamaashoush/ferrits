@@ -504,6 +504,7 @@ impl<'a> Infer<'a> {
             && self.graph.unit(from).declaration
             && !self.graph.unit(self.file).declaration
             && !self.a.napi_dts.contains_key(&from)
+            && !self.graph.native_bindings.contains_key(&from)
         {
             let what = self.graph.unit(from).display();
             self.err(
@@ -14892,6 +14893,102 @@ impl Infer<'_> {
         }
     }
 
+    /// Parse every `export declare function` in a `[native].bindings` `.d.ts`
+    /// file, extracting its `NativeSig` from transparent `tsllvm:native` type
+    /// aliases (`i32`, `f32`, `i53`, `cstr`, `f64_slice`, `Throws<T>`, `Pure<T>`,
+    /// `Symbol<"...">`, `Refused<"...">`, etc.).
+    pub(super) fn declare_native(&mut self, file: FileId) {
+        let Some(&group_idx) = self.graph.native_bindings.get(&file) else {
+            return;
+        };
+        let symbol_prefix = self.graph.native_groups[group_idx].symbol_prefix.clone();
+        let prev_file = self.file;
+        self.file = file;
+        let body = &self.graph.unit(file).program.body;
+        for stmt in body {
+            let func = match stmt {
+                Statement::ExportDeclaration(exp) => match &exp.declaration {
+                    Declaration::FunctionDeclaration(f) => f,
+                    _ => continue,
+                },
+                Statement::FunctionDeclaration(f) => f,
+                _ => continue,
+            };
+            let Some(id) = &func.id else { continue };
+            let ts_name = id.name.as_str().to_string();
+            let Some(key) = self.exports[file as usize]
+                .get(&ts_name)
+                .and_then(|ex| ex.func.clone())
+            else {
+                continue;
+            };
+            let mut params = Vec::with_capacity(func.params.items.len());
+            let mut ok = true;
+            for item in &func.params.items {
+                let Some(ann) = &item.type_annotation else {
+                    self.err(
+                        item.span,
+                        format!("native declaration `{ts_name}` requires explicit `tsllvm:native` parameter types"),
+                    );
+                    ok = false;
+                    break;
+                };
+                match parse_native_param(&ann.type_annotation) {
+                    Ok(p) => params.push(p),
+                    Err(msg) => {
+                        self.err(item.span, format!("native declaration `{ts_name}`: {msg}"));
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let ret_parsed = match &func.return_type {
+                Some(ann) => parse_native_ret(&ann.type_annotation),
+                None => Ok((
+                    crate::ty::NativeType::Void,
+                    crate::ty::NativeFlags::DEFAULT,
+                    None,
+                    None,
+                )),
+            };
+            let (ret, flags, sym_override, refused) = match ret_parsed {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.err(func.span, format!("native declaration `{ts_name}`: {msg}"));
+                    continue;
+                }
+            };
+            let symbol = match (sym_override, &symbol_prefix) {
+                (Some(s), _) => s,
+                (None, Some(prefix)) => format!("{prefix}{ts_name}"),
+                (None, None) => ts_name.clone(),
+            };
+            let nsig = Arc::new(crate::ty::NativeSig {
+                symbol,
+                params,
+                ret,
+                flags,
+                refused,
+            });
+            let ll_name = format!("@ts.native.{file}.{ts_name}");
+            if let Some(sig) = self.a.fns.get_mut(&key) {
+                sig.ll_name = ll_name.clone();
+                sig.params = nsig.params.iter().map(|p| p.ty.ts()).collect();
+                sig.param_repr = nsig.params.iter().map(|p| p.ty.repr()).collect();
+                sig.ret = nsig.ret.ts();
+                sig.ret_repr = nsig.ret.repr();
+                sig.min_args = sig.params.len();
+                sig.rest = false;
+            }
+            self.a.native_fns.insert(ll_name, Arc::clone(&nsig));
+            self.a.native_decls.push((group_idx, file, func.span, nsig));
+        }
+        self.file = prev_file;
+    }
+
     /// Every `number` a signature carries across this boundary, demoted.
     ///
     /// An array's payload and a layout's field are both held at whatever the
@@ -16102,4 +16199,211 @@ pub(super) fn js_class_local_name<'a>(program: &'a Program<'a>, class: &'a Class
         }
     }
     None
+}
+
+fn ts_type_ref_name<'a>(r: &'a TSTypeReference<'a>) -> Option<&'a str> {
+    match &r.type_name {
+        TSTypeName::IdentifierReference(id) => Some(id.name.as_str()),
+        TSTypeName::QualifiedName(q) => Some(q.right.name.as_str()),
+        TSTypeName::ThisExpression(_) => None,
+    }
+}
+
+fn ts_string_literal_arg(t: &TSType<'_>) -> Option<String> {
+    if let TSType::TSLiteralType(lit) = t
+        && let TSLiteral::StringLiteral(s) = &lit.literal
+    {
+        return Some(s.value.to_string());
+    }
+    None
+}
+
+fn parse_native_promise_inner(t: &TSType<'_>) -> Result<crate::ty::NativePromiseInner, String> {
+    use crate::ty::{NativePromiseInner as P, NativeType as N};
+    match parse_native_type(t)? {
+        N::Void => Ok(P::Void),
+        N::F64 | N::F32 | N::I32 | N::U32 | N::I53 => Ok(P::Num),
+        N::TsStr | N::CStr => Ok(P::Str),
+        N::TsTypedArray(p) | N::Slice(p) => Ok(P::TypedArray(p)),
+        N::TsStrArray => Ok(P::StrArray),
+        N::TsNumArray => Ok(P::NumArray),
+        N::TsArrayBuffer => Ok(P::ArrayBuffer),
+        N::TsExt => Ok(P::Ext),
+        other => Err(format!("`ts_promise<...>` does not support inner native type `{other:?}`")),
+    }
+}
+
+fn parse_native_type(mut t: &TSType<'_>) -> Result<crate::ty::NativeType, String> {
+    use crate::ty::NativeType as N;
+    while let TSType::TSParenthesizedType(p) = t {
+        t = &p.type_annotation;
+    }
+    match t {
+        TSType::TSVoidKeyword(_) => Ok(N::Void),
+        TSType::TSBooleanKeyword(_) => Ok(N::Bool),
+        TSType::TSNumberKeyword(_) => Ok(N::F64),
+        TSType::TSStringKeyword(_) => Ok(N::TsStr),
+        TSType::TSBigIntKeyword(_) => Ok(N::I64),
+        TSType::TSArrayType(arr) => match &arr.element_type {
+            TSType::TSStringKeyword(_) => Ok(N::TsStrArray),
+            TSType::TSNumberKeyword(_) => Ok(N::TsNumArray),
+            _ => Err("only `string[]` (`ts_str_array`) and `number[]` (`ts_num_array`) are supported as native arrays".into()),
+        },
+        TSType::TSTypeReference(r) => {
+            let Some(name) = ts_type_ref_name(r) else {
+                return Err("unsupported type reference in native declaration".into());
+            };
+            if matches!(name, "ts_promise" | "Promise") {
+                let inner = r
+                    .type_arguments
+                    .as_ref()
+                    .and_then(|a| a.params.first())
+                    .ok_or_else(|| format!("`{name}` requires a type argument"))?;
+                return Ok(N::TsPromise(parse_native_promise_inner(inner)?));
+            }
+            N::from_alias(name).ok_or_else(|| {
+                format!(
+                    "unsupported native ABI type `{name}`; use `tsllvm:native` aliases \
+                     (`i32`, `u32`, `i53`, `i64`, `f32`, `f64`, `bool`, `cstr`, `raw_ptr`, \
+                     `u8_slice`/`f32_slice`/`f64_slice`, `ts_str`, `ts_u8_array`, `ts_ext`, `ts_promise<T>`)"
+                )
+            })
+        }
+        _ => Err("unsupported type syntax in native declaration; use `tsllvm:native` type aliases".into()),
+    }
+}
+
+fn parse_native_param(mut t: &TSType<'_>) -> Result<crate::ty::NativeParam, String> {
+    let mut nocapture = true;
+    let mut readonly = false;
+    loop {
+        while let TSType::TSParenthesizedType(p) = t {
+            t = &p.type_annotation;
+        }
+        if let TSType::TSTypeReference(r) = t
+            && let Some(name) = ts_type_ref_name(r)
+            && matches!(name, "Captures" | "Readonly")
+        {
+            let inner = r
+                .type_arguments
+                .as_ref()
+                .and_then(|a| a.params.first())
+                .ok_or_else(|| format!("`{name}<T>` requires one type argument"))?;
+            if name == "Captures" {
+                nocapture = false;
+            } else {
+                readonly = true;
+            }
+            t = inner;
+            continue;
+        }
+        break;
+    }
+    let ty = parse_native_type(t)?;
+    if matches!(ty, crate::ty::NativeType::Void | crate::ty::NativeType::TsPromise(_)) {
+        return Err(format!("`{ty:?}` is not valid in parameter position"));
+    }
+    if matches!(ty, crate::ty::NativeType::CStr) {
+        readonly = true;
+    }
+    Ok(crate::ty::NativeParam { ty, nocapture, readonly })
+}
+
+fn parse_native_ret(
+    mut t: &TSType<'_>,
+) -> Result<(crate::ty::NativeType, crate::ty::NativeFlags, Option<String>, Option<String>), String> {
+    use crate::ty::{NativeFlags, NativeType};
+    let mut flags = NativeFlags::DEFAULT;
+    let mut sym_override: Option<String> = None;
+    let mut refused: Option<String> = None;
+    loop {
+        while let TSType::TSParenthesizedType(p) = t {
+            t = &p.type_annotation;
+        }
+        if let TSType::TSTypeReference(r) = t
+            && let Some(name) = ts_type_ref_name(r)
+        {
+            match name {
+                "Symbol" => {
+                    let args = r
+                        .type_arguments
+                        .as_ref()
+                        .ok_or("`Symbol<Name, Ret>` requires two type arguments")?;
+                    if args.params.len() != 2 {
+                        return Err("`Symbol<Name, Ret>` requires two type arguments".into());
+                    }
+                    let Some(s) = ts_string_literal_arg(&args.params[0]) else {
+                        return Err("`Symbol<Name, Ret>` first argument must be a string literal".into());
+                    };
+                    sym_override = Some(s);
+                    t = &args.params[1];
+                    continue;
+                }
+                "Throws" => {
+                    let inner = r
+                        .type_arguments
+                        .as_ref()
+                        .and_then(|a| a.params.first())
+                        .ok_or("`Throws<Ret>` requires one type argument")?;
+                    flags = flags.without(NativeFlags::NOUNWIND);
+                    t = inner;
+                    continue;
+                }
+                "Pure" => {
+                    let inner = r
+                        .type_arguments
+                        .as_ref()
+                        .and_then(|a| a.params.first())
+                        .ok_or("`Pure<Ret>` requires one type argument")?;
+                    flags = flags.with(NativeFlags::PURE);
+                    t = inner;
+                    continue;
+                }
+                "Readonly" => {
+                    let inner = r
+                        .type_arguments
+                        .as_ref()
+                        .and_then(|a| a.params.first())
+                        .ok_or("`Readonly<Ret>` requires one type argument")?;
+                    flags = flags.with(NativeFlags::READONLY);
+                    t = inner;
+                    continue;
+                }
+                "Callbacks" => {
+                    let inner = r
+                        .type_arguments
+                        .as_ref()
+                        .and_then(|a| a.params.first())
+                        .ok_or("`Callbacks<Ret>` requires one type argument")?;
+                    flags = flags
+                        .without(NativeFlags::NO_CALLBACKS)
+                        .without(NativeFlags::NOUNWIND);
+                    t = inner;
+                    continue;
+                }
+                "Refused" => {
+                    let arg = r
+                        .type_arguments
+                        .as_ref()
+                        .and_then(|a| a.params.first())
+                        .ok_or("`Refused<Reason>` requires a string literal reason")?;
+                    let Some(reason) = ts_string_literal_arg(arg) else {
+                        return Err("`Refused<Reason>` argument must be a string literal".into());
+                    };
+                    refused = Some(reason);
+                    return Ok((NativeType::Void, flags, sym_override, refused));
+                }
+                _ => {}
+            }
+        }
+        break;
+    }
+    let ret = parse_native_type(t)?;
+    if matches!(ret, NativeType::Slice(_) | NativeType::CStr) {
+        return Err("borrowed slice/`cstr` types are parameter-only; return `ts_str` or `ts_*_array` instead".into());
+    }
+    if matches!(ret, NativeType::TsPromise(_)) {
+        flags = flags.with(NativeFlags::LOOP);
+    }
+    Ok((ret, flags, sym_override, refused))
 }

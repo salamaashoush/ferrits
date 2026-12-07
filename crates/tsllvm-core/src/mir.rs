@@ -566,6 +566,11 @@ pub fn unwinding_bodies(
                             seed = true;
                         }
                     }
+                    Callee::Native(sig) => {
+                        if sig.unwinds() {
+                            seed = true;
+                        }
+                    }
                     // A method reached through a witness is whatever the value
                     // that crossed into it declares, which is not known here.
                     Callee::Bound { .. } => seed = true,
@@ -1297,7 +1302,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         for o in args {
                             scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
                         }
-                        if matches!(func, Callee::Runtime(_) | Callee::Foreign { .. }) {
+                        if matches!(func, Callee::Runtime(_) | Callee::Native(_) | Callee::Foreign { .. }) {
                             let pt = dest.as_ref().and_then(|p| place_ty_of(body, p, input.global_tys, input.field_ty));
                             if let Some(pt) = pt {
                                 (input.collect_builtins)(pt, &mut builtins);
@@ -1468,7 +1473,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                             place_names(p, &mut names);
                             place_global_reads(p, false, &mut greads);
                         }
-                        if matches!(func, Callee::Runtime(_) | Callee::Foreign { .. }) {
+                        if matches!(func, Callee::Runtime(_) | Callee::Native(_) | Callee::Foreign { .. }) {
                             let pt = dest.as_ref().and_then(|p| place_ty_of(body, p, input.global_tys, input.field_ty));
                             if let Some(pt) = pt {
                                 (input.collect_builtins)(pt, &mut builtins);
@@ -1885,7 +1890,7 @@ fn callee_global_reads(c: &Callee, out: &mut Vec<String>) {
         | Callee::Bound { witness: o, .. }
         | Callee::Closure(o)
         | Callee::Foreign { ptr: o, .. } => operand_global_reads(o, out),
-        Callee::Static(_) | Callee::Runtime(_) | Callee::Intrinsic(..) => {}
+        Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(..) => {}
     }
 }
 
@@ -2297,7 +2302,7 @@ fn callee_names(c: &Callee, out: &mut Vec<String>, vcalls: &mut Vec<(String, u32
         // The address is a value like any other and the symbol behind it is
         // not this program's, so there is no body to name.
         Callee::Foreign { ptr, .. } => operand_names(ptr, out),
-        Callee::Runtime(_) | Callee::Intrinsic(..) => {}
+        Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(..) => {}
     }
 }
 
@@ -3313,6 +3318,10 @@ pub enum Callee {
     /// A runtime helper. These never unwind unless marked, and never take
     /// ownership of their arguments.
     Runtime(&'static str),
+    /// A static C/C++ symbol declared in a native package `.d.ts` (`tsllvm:native`).
+    /// Emits a direct LLVM `call @sym(...)` with full LTO inlining, escape/borrow
+    /// precision, and per-symbol unwinding contracts.
+    Native(Arc<crate::ty::NativeSig>),
     /// An LLVM intrinsic, with the type it returns. These fold for constant
     /// arguments and become one instruction otherwise.
     Intrinsic(String, &'static str),
@@ -3500,6 +3509,7 @@ pub fn rc_managed(ty: &Ty) -> bool {
         | Ty::Sql
         | Ty::SqlConn
         | Ty::Library
+        | Ty::NativeHandle
         | Ty::Session
         | Ty::Statement(_)
         | Ty::PgStatement(_)

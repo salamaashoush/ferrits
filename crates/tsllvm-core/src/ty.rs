@@ -409,6 +409,8 @@ pub enum Ty {
     /// reference does, so a symbol resolved out of one cannot outlive the
     /// image it points into.
     Library,
+    /// Perceus-counted opaque native resource handle (`tsllvm_ext` / `NativeHandle`).
+    NativeHandle,
     /// A C function reached through `dlopen`, carrying its C signature.
     ///
     /// The signature and not a `Ty::Fn`, because `int32` and `float64` are
@@ -1979,6 +1981,7 @@ impl Ty {
             | Ty::Sql
             | Ty::SqlConn
             | Ty::Library
+            | Ty::NativeHandle
             | Ty::Session
             | Ty::Foreign(_)
             | Ty::Unknown
@@ -2385,6 +2388,7 @@ impl std::fmt::Display for Ty {
             Ty::HttpParser => f.write_str("HTTPParser"),
             Ty::Database => f.write_str("DatabaseSync"),
             Ty::Library => f.write_str("DynamicLibrary"),
+            Ty::NativeHandle => f.write_str("NativeHandle"),
             Ty::Session => f.write_str("Session"),
             Ty::Foreign(sig) => {
                 let ps: Vec<&str> = sig.params.iter().map(|p| p.name()).collect();
@@ -2753,6 +2757,313 @@ impl CType {
     }
 }
 
+/// Inner TS type carried by a C-settled `tsllvm_promise` (`ts_promise<T>`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum NativePromiseInner {
+    Void,
+    Num,
+    Str,
+    TypedArray(Prim),
+    StrArray,
+    NumArray,
+    ArrayBuffer,
+    Ext,
+}
+
+impl NativePromiseInner {
+    pub fn ts(self) -> Ty {
+        match self {
+            NativePromiseInner::Void => Ty::Void,
+            NativePromiseInner::Num => Ty::Num,
+            NativePromiseInner::Str => Ty::Str,
+            NativePromiseInner::TypedArray(p) => Ty::TypedArray(p),
+            NativePromiseInner::StrArray => Ty::Array(Arc::new(Ty::Str)),
+            NativePromiseInner::NumArray => Ty::Array(Arc::new(Ty::Num)),
+            NativePromiseInner::ArrayBuffer => Ty::ArrayBuffer,
+            NativePromiseInner::Ext => Ty::NativeHandle,
+        }
+    }
+}
+
+/// ABI type of a parameter or return value on a static `tsllvm:native` C/C++ call.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum NativeType {
+    Void,
+    Bool,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    /// Unboxed 64-bit integer held as JS `number` (`Repr::Int` -> LLVM `i64`).
+    I53,
+    I64,
+    U64,
+    Isize,
+    Usize,
+    F32,
+    F64,
+    /// Raw C `void *` (`bigint | null`).
+    RawPtr,
+    /// Borrowed NUL-terminated `const char *` (zero-copy for literals & flat strings).
+    CStr,
+    /// Zero-copy borrowed TypedArray slice; expands to `(T *ptr, size_t len)` at the C ABI.
+    Slice(Prim),
+    /// Managed `<tsllvm.h>` opaque handle types (borrowed in, owned +1 RC out).
+    TsStr,
+    TsTypedArray(Prim),
+    TsStrArray,
+    TsNumArray,
+    TsArrayBuffer,
+    TsExt,
+    TsPromise(NativePromiseInner),
+}
+
+impl NativeType {
+    /// Parse a `tsllvm:native` alias name into its `NativeType`.
+    pub fn from_alias(name: &str) -> Option<Self> {
+        Some(match name {
+            "void" => Self::Void,
+            "bool" | "boolean" => Self::Bool,
+            "i8" => Self::I8,
+            "u8" => Self::U8,
+            "i16" => Self::I16,
+            "u16" => Self::U16,
+            "i32" => Self::I32,
+            "u32" => Self::U32,
+            "i53" => Self::I53,
+            "i64" => Self::I64,
+            "u64" => Self::U64,
+            "isize" => Self::Isize,
+            "usize" => Self::Usize,
+            "f32" => Self::F32,
+            "f64" | "number" => Self::F64,
+            "raw_ptr" => Self::RawPtr,
+            "cstr" => Self::CStr,
+            "u8_slice" => Self::Slice(Prim::U8),
+            "i8_slice" => Self::Slice(Prim::I8),
+            "u16_slice" => Self::Slice(Prim::U16),
+            "i16_slice" => Self::Slice(Prim::I16),
+            "u32_slice" => Self::Slice(Prim::U32),
+            "i32_slice" => Self::Slice(Prim::I32),
+            "u64_slice" => Self::Slice(Prim::U64),
+            "i64_slice" => Self::Slice(Prim::I64),
+            "f32_slice" => Self::Slice(Prim::F32),
+            "f64_slice" => Self::Slice(Prim::F64),
+            "ts_str" | "string" => Self::TsStr,
+            "ts_u8_array" | "Uint8Array" => Self::TsTypedArray(Prim::U8),
+            "ts_i8_array" | "Int8Array" => Self::TsTypedArray(Prim::I8),
+            "ts_u16_array" | "Uint16Array" => Self::TsTypedArray(Prim::U16),
+            "ts_i16_array" | "Int16Array" => Self::TsTypedArray(Prim::I16),
+            "ts_u32_array" | "Uint32Array" => Self::TsTypedArray(Prim::U32),
+            "ts_i32_array" | "Int32Array" => Self::TsTypedArray(Prim::I32),
+            "ts_u64_array" | "BigUint64Array" => Self::TsTypedArray(Prim::U64),
+            "ts_i64_array" | "BigInt64Array" => Self::TsTypedArray(Prim::I64),
+            "ts_f32_array" | "Float32Array" => Self::TsTypedArray(Prim::F32),
+            "ts_f64_array" | "Float64Array" => Self::TsTypedArray(Prim::F64),
+            "ts_str_array" => Self::TsStrArray,
+            "ts_num_array" => Self::TsNumArray,
+            "ts_arraybuffer" | "ArrayBuffer" => Self::TsArrayBuffer,
+            "ts_ext" | "NativeHandle" => Self::TsExt,
+            _ => return None,
+        })
+    }
+
+    pub fn ts(self) -> Ty {
+        match self {
+            Self::Void => Ty::Void,
+            Self::Bool => Ty::Bool,
+            Self::I8 | Self::U8 | Self::I16 | Self::U16 | Self::I32 | Self::U32 | Self::I53
+            | Self::F32 | Self::F64 => Ty::Num,
+            Self::I64 | Self::U64 | Self::Isize | Self::Usize => Ty::BigInt,
+            Self::RawPtr => Ty::BigInt.opt_with(Nullish::NULL),
+            Self::CStr | Self::TsStr => Ty::Str,
+            Self::Slice(p) | Self::TsTypedArray(p) => Ty::TypedArray(p),
+            Self::TsStrArray => Ty::Array(Arc::new(Ty::Str)),
+            Self::TsNumArray => Ty::Array(Arc::new(Ty::Num)),
+            Self::TsArrayBuffer => Ty::ArrayBuffer,
+            Self::TsExt => Ty::NativeHandle,
+            Self::TsPromise(inner) => Ty::Promise(Arc::new(inner.ts())),
+        }
+    }
+
+    /// Representation held on the tsllvm side (keeps integer widths & `i53` in GPRs).
+    pub fn repr(self) -> Repr {
+        match self {
+            Self::Void | Self::Bool | Self::I8 | Self::U8 | Self::I16 | Self::U16
+            | Self::I32 | Self::U32 | Self::I53 => Repr::Int,
+            _ => Repr::F64,
+        }
+    }
+
+    pub fn is_unsigned(self) -> bool {
+        matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::Usize | Self::Bool)
+    }
+
+    pub fn is_pointer_param(self) -> bool {
+        matches!(
+            self,
+            Self::RawPtr
+                | Self::CStr
+                | Self::Slice(_)
+                | Self::TsStr
+                | Self::TsTypedArray(_)
+                | Self::TsStrArray
+                | Self::TsNumArray
+                | Self::TsArrayBuffer
+                | Self::TsExt
+                | Self::TsPromise(_)
+        )
+    }
+
+    /// LLVM extension attribute required by C ABI on narrow integers & `bool`.
+    pub fn llvm_ext_attr(self) -> Option<&'static str> {
+        match self {
+            Self::Bool | Self::U8 | Self::U16 => Some("zeroext"),
+            Self::I8 | Self::I16 => Some("signext"),
+            _ => None,
+        }
+    }
+
+    /// Single LLVM scalar/pointer type for non-slice values (`ptr_bits` is 32 or 64).
+    pub fn llvm_scalar(self, ptr_bits: u32) -> &'static str {
+        match self {
+            Self::Void => "void",
+            Self::Bool => "i1",
+            Self::I8 | Self::U8 => "i8",
+            Self::I16 | Self::U16 => "i16",
+            Self::I32 | Self::U32 => "i32",
+            Self::I53 | Self::I64 | Self::U64 => "i64",
+            Self::Isize | Self::Usize => if ptr_bits == 32 { "i32" } else { "i64" },
+            Self::F32 => "float",
+            Self::F64 => "double",
+            Self::RawPtr
+            | Self::CStr
+            | Self::Slice(_)
+            | Self::TsStr
+            | Self::TsTypedArray(_)
+            | Self::TsStrArray
+            | Self::TsNumArray
+            | Self::TsArrayBuffer
+            | Self::TsExt
+            | Self::TsPromise(_) => "ptr",
+        }
+    }
+
+    /// C parameter type string(s) for compile-time `clang -fsyntax-only` ABI verification.
+    pub fn c_param_types(self) -> &'static [&'static str] {
+        match self {
+            Self::Void => &["void"],
+            Self::Bool => &["bool"],
+            Self::I8 => &["int8_t"],
+            Self::U8 => &["uint8_t"],
+            Self::I16 => &["int16_t"],
+            Self::U16 => &["uint16_t"],
+            Self::I32 => &["int32_t"],
+            Self::U32 => &["uint32_t"],
+            Self::I53 | Self::I64 => &["int64_t"],
+            Self::U64 => &["uint64_t"],
+            Self::Isize => &["ptrdiff_t"],
+            Self::Usize => &["size_t"],
+            Self::F32 => &["float"],
+            Self::F64 => &["double"],
+            Self::RawPtr => &["void *"],
+            Self::CStr => &["const char *"],
+            Self::Slice(Prim::U8 | Prim::U8C | Prim::U8B) => &["uint8_t *", "size_t"],
+            Self::Slice(Prim::I8) => &["int8_t *", "size_t"],
+            Self::Slice(Prim::U16 | Prim::F16) => &["uint16_t *", "size_t"],
+            Self::Slice(Prim::I16) => &["int16_t *", "size_t"],
+            Self::Slice(Prim::U32) => &["uint32_t *", "size_t"],
+            Self::Slice(Prim::I32) => &["int32_t *", "size_t"],
+            Self::Slice(Prim::U64) => &["uint64_t *", "size_t"],
+            Self::Slice(Prim::I64) => &["int64_t *", "size_t"],
+            Self::Slice(Prim::F32) => &["float *", "size_t"],
+            Self::Slice(Prim::F64) => &["double *", "size_t"],
+            Self::TsStr => &["tsllvm_str"],
+            Self::TsTypedArray(Prim::U8 | Prim::U8C | Prim::U8B) => &["tsllvm_u8_array"],
+            Self::TsTypedArray(Prim::I8) => &["tsllvm_i8_array"],
+            Self::TsTypedArray(Prim::U16 | Prim::F16) => &["tsllvm_u16_array"],
+            Self::TsTypedArray(Prim::I16) => &["tsllvm_i16_array"],
+            Self::TsTypedArray(Prim::U32) => &["tsllvm_u32_array"],
+            Self::TsTypedArray(Prim::I32) => &["tsllvm_i32_array"],
+            Self::TsTypedArray(Prim::U64) => &["tsllvm_u64_array"],
+            Self::TsTypedArray(Prim::I64) => &["tsllvm_i64_array"],
+            Self::TsTypedArray(Prim::F32) => &["tsllvm_f32_array"],
+            Self::TsTypedArray(Prim::F64) => &["tsllvm_f64_array"],
+            Self::TsStrArray => &["tsllvm_str_array"],
+            Self::TsNumArray => &["tsllvm_num_array"],
+            Self::TsArrayBuffer => &["tsllvm_arraybuffer"],
+            Self::TsExt => &["tsllvm_ext"],
+            Self::TsPromise(_) => &["tsllvm_promise"],
+        }
+    }
+
+    pub fn c_ret_type(self) -> &'static str {
+        self.c_param_types()[0]
+    }
+}
+
+/// One parameter of a static `tsllvm:native` function.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub struct NativeParam {
+    pub ty: NativeType,
+    /// C does not retain the pointer past the call (`nocapture`, no heap escape).
+    pub nocapture: bool,
+    /// C does not write through the pointer (`readonly`).
+    pub readonly: bool,
+}
+
+/// Optimization and unwinding contract for a static `tsllvm:native` call.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub struct NativeFlags(pub u16);
+
+impl NativeFlags {
+    pub const NONE: Self = Self(0);
+    /// Function does not throw / unwind (default ON; cleared by `Throws<T>` or `Callbacks<T>`).
+    pub const NOUNWIND: Self = Self(1 << 0);
+    /// Function does not re-enter TS callbacks (default ON; cleared by `Callbacks<T>`).
+    pub const NO_CALLBACKS: Self = Self(1 << 1);
+    /// Pure: `memory(none) willreturn nounwind`.
+    pub const PURE: Self = Self(1 << 2);
+    /// Readonly: `memory(read) willreturn`.
+    pub const READONLY: Self = Self(1 << 3);
+    /// Function returns a Promise or drives the event loop (`drains_loop`).
+    pub const LOOP: Self = Self(1 << 4);
+
+    pub const DEFAULT: Self = Self(Self::NOUNWIND.0 | Self::NO_CALLBACKS.0);
+
+    pub const fn has(self, flag: Self) -> bool {
+        (self.0 & flag.0) != 0
+    }
+
+    pub const fn with(self, flag: Self) -> Self {
+        Self(self.0 | flag.0)
+    }
+
+    pub const fn without(self, flag: Self) -> Self {
+        Self(self.0 & !flag.0)
+    }
+}
+
+/// Static signature of a C/C++ symbol declared in a native package `.d.ts`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub struct NativeSig {
+    /// Exact C linker symbol name.
+    pub symbol: String,
+    pub params: Vec<NativeParam>,
+    pub ret: NativeType,
+    pub flags: NativeFlags,
+    /// When `Some`, calling this symbol is a compile-time error with this message (`Refused<Msg>`).
+    pub refused: Option<String>,
+}
+
+impl NativeSig {
+    pub fn unwinds(&self) -> bool {
+        !self.flags.has(NativeFlags::NOUNWIND)
+    }
+}
+
 
 pub static BUILTINS: &[Builtin] = &[
     b(Ty::Console, Some("Console.prototype"), ("ts_console_dup", "ts_console_drop"), "@ts_elem_console"),
@@ -2893,6 +3204,7 @@ pub static BUILTINS: &[Builtin] = &[
     b(Ty::Sql, Some("SQL.prototype"), ("ts_pg_pool_dup", "ts_pg_pool_drop"), "@ts_elem_pg_pool"),
     b(Ty::SqlConn, Some("SQLConnection.prototype"), ("ts_pg_dup", "ts_pg_drop"), "@ts_elem_pg"),
     b(Ty::Library, Some("DynamicLibrary.prototype"), ("ts_ffi_dup", "ts_ffi_drop"), "@ts_elem_library"),
+    b(Ty::NativeHandle, None, ("ts_ext_dup", "ts_ext_drop"), "@ts_elem_ext"),
     b(Ty::Session, Some("Session.prototype"), ("ts_sqlite_session_dup", "ts_sqlite_session_drop"), "@ts_elem_sqlite_session"),
     b(Ty::Http2Session, Some("Http2Session.prototype"), ("ts_http2_session_dup", "ts_http2_session_drop"), "@ts_elem_http2_session"),
     b(Ty::QuicEndpoint, Some("QuicEndpoint.prototype"), ("ts_quic_endpoint_dup", "ts_quic_endpoint_drop"), "@ts_elem_quic_endpoint"),

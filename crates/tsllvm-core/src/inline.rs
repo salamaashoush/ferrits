@@ -241,7 +241,7 @@ fn rename_operand(operand: &mut Operand, offset: LocalId, subst: &HashMap<LocalI
 
 fn callee_operand(func: &mut Callee, mut visit: impl FnMut(&mut Operand)) -> bool {
     match func {
-        Callee::Static(_) | Callee::Runtime(_) | Callee::Intrinsic(..) => true,
+        Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(..) => true,
         Callee::Virtual { recv, .. }
         | Callee::Closure(recv)
         | Callee::Bound { witness: recv, .. }
@@ -278,6 +278,9 @@ fn flow(body: &Body) -> Option<Flow> {
             if !operands(rv, |o| valid &= simple(o)) || !valid { return None; }
             if let RValue::Call { func: Callee::Runtime(name), .. } = rv
                 && !crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::NOUNWIND))
+            { return None; }
+            if let RValue::Call { func: Callee::Native(sig), .. } = rv
+                && sig.unwinds()
             { return None; }
         }
         match &mut block.term {
@@ -344,7 +347,7 @@ fn operands(rv: &mut RValue, mut visit: impl FnMut(&mut Operand)) -> bool {
         RValue::Integer { args, .. }
         | RValue::Array { items: args, .. }
         | RValue::ConcatN(args)
-        | RValue::Call { func: Callee::Static(_) | Callee::Runtime(_) | Callee::Intrinsic(..), args } => {
+        | RValue::Call { func: Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(..), args } => {
             for arg in args { visit(arg); }
         }
         RValue::Tuple { items, length, .. } => {
@@ -382,6 +385,9 @@ fn template(body: &Body) -> Option<Template> {
         if !operands(rv, |o| valid &= simple(o)) || !valid { return None; }
         if let RValue::Call { func: Callee::Runtime(name), .. } = rv
             && !crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::NOUNWIND))
+        { return None; }
+        if let RValue::Call { func: Callee::Native(sig), .. } = rv
+            && sig.unwinds()
         { return None; }
     }
     let fixed = fixed_params(&body.params, std::slice::from_ref(first));
@@ -668,7 +674,7 @@ impl ClassCallTable {
                     let term = &body.blocks[b as usize].term;
                     if let Term::Call { func, .. } = term {
                         match func {
-                            Callee::Runtime(_) => {}
+                            Callee::Runtime(_) | Callee::Native(_) => {}
                             Callee::Static(sym) if sym.trim_start_matches('@') == "ts.any.call_fallback" => {}
                             Callee::Static(sym) => {
                                 if found_call.is_some() {

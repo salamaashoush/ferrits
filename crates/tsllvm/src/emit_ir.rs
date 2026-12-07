@@ -228,6 +228,17 @@ fn operand_supported(a: &Analysis, envs: &[Vec<EnvSlot>], b: &Body, o: &Operand)
 fn callee_supported(a: &Analysis, envs: &[Vec<EnvSlot>], b: &Body, c: &Callee) -> bool {
     match c {
         Callee::Static(_) | Callee::Runtime(_) => true,
+        Callee::Native(sig) => {
+            let ok = |t: crate::ty::NativeType| !matches!(
+                t,
+                crate::ty::NativeType::I64
+                    | crate::ty::NativeType::U64
+                    | crate::ty::NativeType::Isize
+                    | crate::ty::NativeType::Usize
+                    | crate::ty::NativeType::RawPtr
+            );
+            ok(sig.ret) && sig.params.iter().all(|p| ok(p.ty))
+        }
         Callee::Intrinsic(name, ret) => {
             matches!(*ret, "double" | "i64" | "i32" | "i1" | "void") && !name.is_empty()
         }
@@ -521,6 +532,7 @@ struct DirectEmitter<'a, 'ctx> {
     bool_box: Global<'ctx>,
 
     str_globals: Vec<Global<'ctx>>,
+    str_data_globals: Vec<Global<'ctx>>,
     shape_tys: Vec<Type<'ctx>>,
     env_tys: Vec<Type<'ctx>>,
     class_tys: HashMap<String, Type<'ctx>>,
@@ -628,6 +640,7 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
             bool_box_ty,
             bool_box,
             str_globals: Vec::with_capacity(in_.strings.len()),
+            str_data_globals: Vec::with_capacity(in_.strings.len()),
             shape_tys: Vec::with_capacity(in_.analysis.shapes.len()),
             env_tys: Vec::with_capacity(in_.envs.len()),
             class_tys: HashMap::default(),
@@ -932,6 +945,7 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 .set_alignment(16)
                 .set_initializer(str_init);
             self.str_globals.push(str_gv);
+            self.str_data_globals.push(data_gv);
         }
     }
 
@@ -2708,6 +2722,9 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
                 let res = do_call(self.b, ft, f.as_value(), &vals);
                 (res, ret_st)
             }
+            Callee::Native(sig) => {
+                self.emit_native_call_direct(body, slots, sig, args, do_call)
+            }
             Callee::Closure(_) | Callee::Lambda { .. } => {
                 let (f_op, known) = match callee {
                     Callee::Closure(f) => (f, None),
@@ -2767,6 +2784,130 @@ impl<'a, 'ctx> DirectEmitter<'a, 'ctx> {
             other => unreachable!("unsupported callee in emit_ir: {other:?}"),
         }
     }
+
+    fn emit_native_call_direct(
+        &mut self,
+        body: &Body,
+        slots: &[Option<(Value<'ctx>, ScalarTy)>],
+        sig: &crate::ty::NativeSig,
+        args: &[Operand],
+        do_call: impl FnOnce(&Builder<'ctx>, Type<'ctx>, Value<'ctx>, &[Value<'ctx>]) -> Value<'ctx>,
+    ) -> (Value<'ctx>, ScalarTy) {
+        use crate::ty::{NativeFlags, NativeType as N};
+        let i64_ty = self.ctx.i64_ty();
+        let ptr_ty = self.ctx.ptr_ty();
+        let llvm_ty = |nt: N| -> Type<'ctx> {
+            match nt {
+                N::Void => self.ctx.void_ty(),
+                N::Bool => self.ctx.i1_ty(),
+                N::I8 | N::U8 => self.ctx.i8_ty(),
+                N::I16 | N::U16 => self.ctx.i16_ty(),
+                N::I32 | N::U32 => self.ctx.i32_ty(),
+                N::I53 | N::I64 | N::U64 | N::Isize | N::Usize => self.ctx.i64_ty(),
+                N::F32 => self.ctx.f32_ty(),
+                N::F64 => self.ctx.f64_ty(),
+                _ => self.ctx.ptr_ty(),
+            }
+        };
+        let mut param_tys: Vec<Type<'ctx>> = Vec::with_capacity(sig.params.len() + 2);
+        let mut param_attrs: Vec<(u32, &'static str)> = Vec::new();
+        for p in &sig.params {
+            let idx = (param_tys.len() + 1) as u32;
+            match p.ty {
+                N::Slice(_) => {
+                    param_tys.push(ptr_ty);
+                    if p.nocapture { param_attrs.push((idx, "nocapture")); }
+                    if p.readonly { param_attrs.push((idx, "readonly")); }
+                    param_tys.push(i64_ty);
+                }
+                _ => {
+                    param_tys.push(llvm_ty(p.ty));
+                    if let Some(ext) = p.ty.llvm_ext_attr() {
+                        param_attrs.push((idx, ext));
+                    }
+                    if p.ty.is_pointer_param() {
+                        if p.nocapture { param_attrs.push((idx, "nocapture")); }
+                        if p.readonly { param_attrs.push((idx, "readonly")); }
+                    }
+                }
+            }
+        }
+        let ret_ty = llvm_ty(sig.ret);
+        let fn_ty = self.ctx.fn_ty(ret_ty, &param_tys, false);
+        let sym = sig.symbol.trim_start_matches('@');
+        let func = self.m.get_or_add_function(sym, fn_ty);
+        if !sig.unwinds() {
+            self.ctx.add_enum_attr(func, ATTR_FN_INDEX, "nounwind", 0);
+        }
+        if sig.flags.has(NativeFlags::PURE) || sig.flags.has(NativeFlags::READONLY) {
+            self.ctx.add_enum_attr(func, ATTR_FN_INDEX, "willreturn", 0);
+        }
+        if let Some(ext) = sig.ret.llvm_ext_attr() {
+            self.ctx.add_enum_attr(func, 0, ext, 0);
+        }
+        for (idx, attr) in param_attrs {
+            self.ctx.add_enum_attr(func, idx, attr, 0);
+        }
+
+        let mut vals: Vec<Value<'ctx>> = Vec::with_capacity(param_tys.len());
+        for (aop, p) in args.iter().zip(&sig.params) {
+            match p.ty {
+                N::CStr => {
+                    if let Operand::Const(Const::Str(id)) = aop {
+                        vals.push(self.str_data_globals[*id as usize].as_value());
+                    } else {
+                        let (v, st) = self.emit_operand(body, slots, aop);
+                        let sp = self.coerce(v, st, ScalarTy::Ptr);
+                        let cstr_ty = self.ctx.fn_ty(ptr_ty, &[ptr_ty], false);
+                        let cstr_fn = self.m.get_or_add_function("tsllvm_str_cstr", cstr_ty);
+                        self.ctx.add_enum_attr(cstr_fn, ATTR_FN_INDEX, "nounwind", 0);
+                        vals.push(self.b.call(cstr_ty, cstr_fn.as_value(), &[sp]));
+                    }
+                }
+                N::Slice(_) => {
+                    let (v, st) = self.emit_operand(body, slots, aop);
+                    let arr = self.coerce(v, st, ScalarTy::Ptr);
+                    let lp = self.b.struct_gep(self.ts_array_ty, arr, 2);
+                    let len64 = self.b.load(i64_ty, lp);
+                    let dp = self.b.struct_gep(self.ts_array_ty, arr, 5);
+                    let raw = self.b.load(ptr_ty, dp);
+                    let empty = self.b.icmp(IntPred::Eq, len64, self.ctx.const_i64(0));
+                    let ptr_val = self.b.select(empty, self.ctx.const_null_ptr(), raw);
+                    vals.push(ptr_val);
+                    vals.push(len64);
+                }
+                _ => {
+                    let (v, st) = self.emit_operand(body, slots, aop);
+                    let cv = match (p.ty, st) {
+                        (N::Bool, ScalarTy::I1) => v,
+                        (N::Bool, _) => self.coerce(v, st, ScalarTy::I1),
+                        (N::I8 | N::I16 | N::I32, ScalarTy::I64) => self.b.trunc(v, llvm_ty(p.ty)),
+                        (N::I8 | N::I16 | N::I32, ScalarTy::F64) => self.b.fptosi(v, llvm_ty(p.ty)),
+                        (N::U8 | N::U16 | N::U32, ScalarTy::I64) => self.b.trunc(v, llvm_ty(p.ty)),
+                        (N::U8 | N::U16 | N::U32, ScalarTy::F64) => self.b.fptoui(v, llvm_ty(p.ty)),
+                        (N::I53, _) => self.coerce(v, st, ScalarTy::I64),
+                        (N::F32, ScalarTy::F64) => self.b.fptrunc(v, self.ctx.f32_ty()),
+                        (N::F32, ScalarTy::I64) => self.b.sitofp(v, self.ctx.f32_ty()),
+                        (N::F64, _) => self.coerce(v, st, ScalarTy::F64),
+                        _ => self.coerce(v, st, ScalarTy::Ptr),
+                    };
+                    vals.push(cv);
+                }
+            }
+        }
+
+        let res = do_call(self.b, fn_ty, func.as_value(), &vals);
+        match sig.ret {
+            N::Void => (res, ScalarTy::Void),
+            N::Bool => (res, ScalarTy::I1),
+            N::I8 | N::I16 | N::I32 => (self.b.sext(res, i64_ty), ScalarTy::I64),
+            N::U8 | N::U16 | N::U32 => (self.b.zext(res, i64_ty), ScalarTy::I64),
+            N::I53 => (res, ScalarTy::I64),
+            N::F32 => (self.b.fpext(res, self.ctx.f64_ty()), ScalarTy::F64),
+            N::F64 => (res, ScalarTy::F64),
+            _ => (res, ScalarTy::Ptr),
+        }
+    }
 }
 
 fn body_may_unwind(body: &Body) -> bool {
@@ -2792,6 +2933,7 @@ fn body_may_unwind(body: &Body) -> bool {
 fn callee_may_unwind(c: &Callee) -> bool {
     match c {
         Callee::Runtime(n) => rt::find(n).is_none_or(|r| r.unwinds()),
+        Callee::Native(sig) => sig.unwinds(),
         Callee::Intrinsic(..) | Callee::Foreign { .. } => false,
         Callee::Static(_) | Callee::Lambda { .. } | Callee::Closure(_) | Callee::Virtual { .. } | Callee::Bound { .. } => true,
     }

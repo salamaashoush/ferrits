@@ -2203,10 +2203,36 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
+        if let Some(nsig) = self.a.native_fns.get(&sig.ll_name).cloned() {
+            return self.call_native(&nsig, sig, c, ty, repr);
+        }
         let args = self.args_for(c, sig)?;
         let ret = sig.call_result();
         let actual_repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
         let rv = self.user_call(sig.ll_name.clone(), args, ret.clone(), actual_repr);
+        let (rv, got, got_repr) = self.narrowed_call(c, rv, ret, actual_repr)?;
+        Ok(self.convert(rv, got, got_repr, &ty, repr))
+    }
+
+    fn call_native(
+        &mut self,
+        nsig: &Arc<crate::ty::NativeSig>,
+        sig: &FnSig,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        if let Some(reason) = &nsig.refused {
+            return err(self.file, c.span, reason.clone());
+        }
+        let args = self.args_for(c, sig)?;
+        let ret = nsig.ret.ts();
+        let actual_repr = nsig.ret.repr();
+        let rv = if nsig.unwinds() {
+            self.call_with(Callee::Native(Arc::clone(nsig)), args, ret.clone(), actual_repr)
+        } else {
+            RValue::Call { func: Callee::Native(Arc::clone(nsig)), args }
+        };
         let (rv, got, got_repr) = self.narrowed_call(c, rv, ret, actual_repr)?;
         Ok(self.convert(rv, got, got_repr, &ty, repr))
     }
@@ -3262,6 +3288,37 @@ impl<'a> Builder<'a> {
     /// against a block that holds none of it, which walked past the end of an
     /// eight-byte allocation and freed it by a size the allocator never saw.
     pub(in crate::build) fn fn_as_value(&mut self, key: &str, sig: &FnSig) -> (RValue, Ty, Repr) {
+        if let Some(nsig) = self.a.native_fns.get(&sig.ll_name).cloned() {
+            let symbol = format!("ts.native.{key}.thunk");
+            if !self.extra.iter().any(|b| b.name == symbol) {
+                let signature = sig.as_value();
+                let saved = self.swap_out();
+                let (_, taken, _) = self.start_adapter_body(&symbol, &signature, Ty::Undef, None);
+                let mut call_args = Vec::with_capacity(nsig.params.len());
+                for (i, p) in nsig.params.iter().enumerate() {
+                    let arg = taken
+                        .get(i)
+                        .map(|&l| Operand::Copy(Place::Local(l)))
+                        .unwrap_or(Operand::Const(Const::Undef));
+                    let from_ty = signature.params.get(i).cloned().unwrap_or(p.ty.ts());
+                    let (cv, ct, cr) = self.convert(RValue::Use(arg), from_ty, Repr::F64, &p.ty.ts(), p.ty.repr());
+                    call_args.push(self.materialise(cv, ct, cr));
+                }
+                let ret_ty = nsig.ret.ts();
+                let ret_repr = nsig.ret.repr();
+                let rv = if nsig.unwinds() {
+                    self.call_with(Callee::Native(nsig), call_args, ret_ty.clone(), ret_repr)
+                } else {
+                    RValue::Call { func: Callee::Native(nsig), args: call_args }
+                };
+                let built = self.finish_adapter_body(rv, ret_ty, ret_repr, &signature.ret);
+                self.swap_in(saved);
+                self.extra.push(built);
+            }
+            let ty = Ty::Fn(Arc::new(sig.as_value()));
+            let value = self.static_closure(symbol, sig.function_kind);
+            return (value, ty, Repr::F64);
+        }
         self.fn_thunks.insert(key.to_string());
         let ty = Ty::Fn(Arc::new(sig.as_value()));
         let value = self.static_closure(format!("ts.{key}.thunk"), sig.function_kind);

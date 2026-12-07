@@ -26,4 +26,4 @@ pub mod verify;
 pub mod wasm;
 
 pub(crate) use tsllvm_runtime::{cpu, runtime, runtime_dir};
-pub(crate) use tsllvm_support::{config, fail, icu, options, regex, target};
+pub(crate) use tsllvm_support::{config, fail, icu, native_config, options, regex, target};

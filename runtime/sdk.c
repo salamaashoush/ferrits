@@ -455,8 +455,10 @@ static void sdk_ext_drop(TsExternal *e) {
   tsi_bump_free(e, sz);
 }
 
-// Element ops for promises carrying a `tsllvm_ext` (shared with `sdk_async.c`).
-TS_ELEM_OPS(tsi_elem_ext, TsExternal, sdk_ext_dup, sdk_ext_drop);
+// Element ops for promises and compiler-counted `Ty::NativeHandle` values.
+void ts_ext_dup(void *e) { sdk_ext_dup((TsExternal *)e); }
+void ts_ext_drop(void *e) { sdk_ext_drop((TsExternal *)e); }
+TS_ELEM_OPS(ts_elem_ext, TsExternal, sdk_ext_dup, sdk_ext_drop);
 
 tsllvm_ext tsllvm_ext_new(void *ptr, const tsllvm_type_tag *tag,
                           tsllvm_finalizer finalize, void *hint) {
@@ -519,3 +521,19 @@ void *tsllvm_ext_detach(tsllvm_ext h, const tsllvm_type_tag *expected_tag) {
 
 void tsllvm_ext_retain(tsllvm_ext h) { sdk_ext_dup(as_ext(h)); }
 void tsllvm_ext_release(tsllvm_ext h) { sdk_ext_drop(as_ext(h)); }
+
+// Compiler-emitted bridges for `raw_ptr` (`bigint | null` <-> `void *`) so
+// both 32-bit (`wasm32`) and 64-bit targets handle `tsi_null` without branching
+// in MIR.
+extern int64_t ts_bigint_to_i64_wrap(void *b);
+extern void *ts_bigint_from_u64(uint64_t v);
+
+void *tsi_sdk_ptr_in(void *v) {
+  if (!v || v == tsi_null) return NULL;
+  return (void *)(uintptr_t)(uint64_t)ts_bigint_to_i64_wrap(v);
+}
+
+void *tsi_sdk_ptr_out(void *p) {
+  if (!p) return tsi_null;
+  return ts_bigint_from_u64((uint64_t)(uintptr_t)p);
+}

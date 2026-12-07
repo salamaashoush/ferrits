@@ -962,6 +962,9 @@ impl<'a> Infer<'a> {
             self.open_fed(sym);
         }
         let Some(sig) = self.a.fns.get_mut(key) else { return };
+        if self.a.native_fns.contains_key(&sig.ll_name) {
+            return;
+        }
         for (ty, repr) in sig.params.iter().zip(sig.param_repr.iter_mut()) {
             if ty.inner().is_num() && *repr != Repr::F64 {
                 *repr = Repr::F64;
@@ -3110,6 +3113,7 @@ impl<'a> Infer<'a> {
             // converted at the call site rather than moving the signature.
             if r == Repr::F64 && i < fixed && sig.param_repr[i] != Repr::F64
                 && !self.a.wasm_fns.contains(name)
+                && !self.a.native_fns.contains_key(&sig.ll_name)
                 && let Some(f) = self.a.fns.get_mut(name)
             {
                 f.param_repr[i] = Repr::F64;

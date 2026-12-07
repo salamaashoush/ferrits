@@ -283,6 +283,11 @@ pub struct Graph<'a> {
     pub wasm: Vec<crate::wasm::Instance>,
     /// Every `.node` addon it names, in the order their registration runs in.
     pub addons: Vec<Addon>,
+    /// Active resolved native C/C++/asm groups declared via `[native]` in
+    /// evaluated packages' `tsllvm.toml`, ordered consumer-before-provider.
+    pub native_groups: Vec<crate::native_config::ResolvedNativeGroup>,
+    /// Maps each loaded native binding `.d.ts` `FileId` to its index in `native_groups`.
+    pub native_bindings: HashMap<FileId, usize>,
     /// The file the program starts at, whose top level is `main`'s last.
     pub entry: FileId,
     /// The edges a thread's own order steps over: those cut to break a ring
@@ -1209,7 +1214,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
         exports_fields: Vec::new(),
         ..l.resolver.options().clone()
     });
-    let compilation = crate::compilation::Compilation::resolve(target, opts, &config, &absolute(opts.project_entry.as_deref().unwrap_or(&entry)), |file, spec| {
+    let mut compilation = crate::compilation::Compilation::resolve(target, opts, &config, &absolute(opts.project_entry.as_deref().unwrap_or(&entry)), |file, spec| {
         let manifest = format!("{spec}/package.json");
         let mut resolved = metadata.resolve_file(file, &manifest);
         if resolved.is_err() && l.install_once(file) {
@@ -1251,6 +1256,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
+                native_groups: Vec::new(),
+                native_bindings: HashMap::default(),
                 entry: 0,
                 cuts: Default::default(),
                 per_thread: Default::default(),
@@ -1425,6 +1432,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
+                native_groups: Vec::new(),
+                native_bindings: HashMap::default(),
                 entry: 0,
                 cuts: Default::default(),
                 per_thread: Default::default(),
@@ -1460,6 +1469,43 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
                 .find(|f| l.units[*f as usize].deps.iter().any(|(_, d)| matches!(d, Dep::Wasm(x) if *x as usize == w)));
         }
     }
+    let (native_groups, native_bindings, native_errs) = match &sorted {
+        Ok((order, _, cuts)) => discover_native_packages(
+            &l.units,
+            &l.by_path,
+            order,
+            cuts,
+            entry,
+            &mut compilation,
+        ),
+        Err(_) => (Vec::new(), HashMap::default(), Vec::new()),
+    };
+    if !native_errs.is_empty() {
+        let errs = native_errs
+            .into_iter()
+            .map(|msg| Error::new(entry, Span::new(0, 0), msg))
+            .collect();
+        return (
+            Graph {
+                units: l.units,
+                order: Vec::new(),
+                cycle: false,
+                wasm: l.wasm,
+                addons: l.addons,
+                native_groups,
+                native_bindings,
+                entry: 0,
+                cuts: Default::default(),
+                per_thread: Default::default(),
+                no_unchecked_indexed_access: ts.no_unchecked_indexed_access,
+                workers_by_value: false,
+                config,
+                compilation,
+                timing: l.timing,
+            },
+            errs,
+        );
+    }
     match sorted {
         Ok((order, cycle, cuts)) => (
             Graph {
@@ -1473,6 +1519,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
                 cuts,
                 wasm: l.wasm,
                 addons: l.addons,
+                native_groups,
+                native_bindings,
                 config,
                 compilation,
                 timing: l.timing,
@@ -1486,6 +1534,8 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
                 cycle: false,
                 wasm: l.wasm,
                 addons: l.addons,
+                native_groups: Vec::new(),
+                native_bindings: HashMap::default(),
                 entry: 0,
                 cuts: Default::default(),
                 per_thread: Default::default(),
@@ -1667,6 +1717,10 @@ impl<'a> Loader<'a> {
         // specifier does, because nothing on disk is ever called `tsllvm:tui`
         // and the message that came back would be about a package. What is
         // useful here is the list, which is short.
+        if spec == "tsllvm:native" {
+            let p = crate::runtime_dir().join("lib/native.d.ts");
+            return self.add(&p, Some((from, span))).map(Dep::File);
+        }
         if spec.starts_with(crate::api::TSLLVM_NS) {
             let have = crate::api::tsllvm_modules().join("`, `");
             self.err(
@@ -1733,10 +1787,13 @@ impl<'a> Loader<'a> {
         // algorithm answers nothing for. TypeScript's does, and a `.d.ts` is
         // the one place it is the right question, so it is asked only there
         // and only after the ordinary one has failed.
-        if resolved.is_err() && declaration_file(file)
+        if resolved.is_err()
             && let Ok(r) = self.dts.resolve_dts(file, spec)
         {
-            resolved = Ok(r);
+            let p = absolute(r.path());
+            if declaration_file(file) || (declaration_file(&p) && is_native_binding_file(&p)) {
+                resolved = Ok(r);
+            }
         }
         self.timing.resolve += t.elapsed();
         self.timing.resolved += 1;
@@ -3936,4 +3993,238 @@ fn absolute(p: &Path) -> PathBuf {
             std::env::current_dir().unwrap_or_default().join(p)
         }
     })
+}
+
+/// Nearest enclosing directory containing `tsllvm.toml` or `package.json`.
+fn nearest_package_root(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.join("tsllvm.toml").is_file() || dir.join("package.json").is_file() {
+            return Some(absolute(dir));
+        }
+        if dir.file_name().and_then(|n| n.to_str()) == Some("node_modules") {
+            return None;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// True when `dts_path` is listed in its enclosing package's `[native].bindings`.
+fn is_native_binding_file(dts_path: &Path) -> bool {
+    let Some(root) = nearest_package_root(dts_path) else {
+        return false;
+    };
+    let toml_path = root.join("tsllvm.toml");
+    if !toml_path.is_file() {
+        return false;
+    }
+    let (cfg, _) = crate::config::Config::read(&toml_path);
+    if cfg.native.is_empty() {
+        return false;
+    }
+    let target = absolute(dts_path);
+    for g in &cfg.native {
+        if g.bindings.iter().any(|b| absolute(b) == target) {
+            return true;
+        }
+        for ov in &g.overrides {
+            if ov.bindings.iter().any(|b| absolute(b) == target) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Read the `"name"` field from `package.json` if present, otherwise use the directory name.
+fn package_display_name(root: &Path) -> String {
+    if let Ok(text) = std::fs::read_to_string(root.join("package.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(name) = val.get("name").and_then(|v| v.as_str())
+        && !name.is_empty()
+    {
+        return name.to_string();
+    }
+    root.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("native")
+        .to_string()
+}
+
+/// Stage A native package discovery: inspects evaluated packages in
+/// consumer-before-provider order, resolves `[native]`/`[[native]]` conditions
+/// against `compilation`, checks `links` uniqueness, and maps native `.d.ts`
+/// binding `FileId`s to their resolved native groups.
+fn discover_native_packages(
+    units: &[Unit<'_>],
+    by_path: &HashMap<PathBuf, FileId>,
+    order: &[FileId],
+    cuts: &Cuts,
+    entry: FileId,
+    compilation: &mut crate::compilation::Compilation,
+) -> (
+    Vec<crate::native_config::ResolvedNativeGroup>,
+    HashMap<FileId, usize>,
+    Vec<String>,
+) {
+    let runtime_root = absolute(&crate::runtime_dir());
+    // Collect all evaluated files (entry + workers + value-imported native .d.ts).
+    let mut evaluated: Vec<FileId> = evaluation_order(units, cuts, entry);
+    let mut seen_files: HashSet<FileId> = evaluated.iter().copied().collect();
+    for f in per_thread(units, cuts) {
+        if seen_files.insert(f) {
+            evaluated.push(f);
+        }
+    }
+    // Also include `.d.ts` files directly imported as value dependencies of evaluated files.
+    let extra_dts: Vec<FileId> = evaluated
+        .iter()
+        .flat_map(|&f| {
+            let u = &units[f as usize];
+            u.deps.iter().filter_map(|(spec, d)| {
+                if u.type_deps.contains(spec) {
+                    return None;
+                }
+                match d {
+                    Dep::File(target) if units[*target as usize].declaration => Some(*target),
+                    _ => None,
+                }
+            })
+        })
+        .collect();
+    for f in extra_dts {
+        if seen_files.insert(f) {
+            evaluated.push(f);
+        }
+    }
+    // Order consumer-before-provider (reverse of dependency-first `order`).
+    let mut ordered_eval: Vec<FileId> = order
+        .iter()
+        .rev()
+        .copied()
+        .filter(|f| seen_files.contains(f))
+        .collect();
+    for f in evaluated {
+        if !ordered_eval.contains(&f) {
+            ordered_eval.push(f);
+        }
+    }
+
+    let mut visited_roots: HashSet<PathBuf> = HashSet::default();
+    let mut groups: Vec<crate::native_config::ResolvedNativeGroup> = Vec::new();
+    let mut bindings: HashMap<FileId, usize> = HashMap::default();
+    let mut links_owners: HashMap<String, PathBuf> = HashMap::default();
+    let mut errs: Vec<String> = Vec::new();
+    let empty_features = std::collections::BTreeSet::new();
+
+    for fid in ordered_eval {
+        let u = &units[fid as usize];
+        if u.ambient.is_some() || u.path.starts_with(&runtime_root) {
+            continue;
+        }
+        let Some(pkg_root) = nearest_package_root(&u.path) else {
+            continue;
+        };
+        if !visited_roots.insert(pkg_root.clone()) {
+            continue;
+        }
+        let toml_path = pkg_root.join("tsllvm.toml");
+        if !toml_path.is_file() {
+            continue;
+        }
+        // Reuse already-parsed Config from `compilation.features.packages` when present.
+        let (cfg, pkg_features, in_feature_graph) = if let Some(pkg) = compilation.features.packages.get(&pkg_root) {
+            (pkg.config.clone(), pkg.enabled.clone(), true)
+        } else {
+            let (cfg, read_errs) = crate::config::Config::read(&toml_path);
+            if !read_errs.is_empty() {
+                errs.extend(read_errs);
+                continue;
+            }
+            if let Some((src_path, text)) = &cfg.source {
+                compilation.features.sources.insert(src_path.clone(), text.clone());
+            }
+            (cfg, empty_features.clone(), false)
+        };
+        if cfg.native.is_empty() {
+            continue;
+        }
+        let pkg_name = package_display_name(&pkg_root);
+        for raw_group in &cfg.native {
+            let ref_feats = raw_group.referenced_features();
+            if !ref_feats.is_empty() {
+                if !in_feature_graph {
+                    errs.push(format!(
+                        "{}: `[native]` references features {:?}, but package `{pkg_name}` is not declared in `[dependencies]`",
+                        toml_path.display(),
+                        ref_feats
+                    ));
+                    continue;
+                }
+                for rf in ref_feats {
+                    if !cfg.features.contains_key(rf) {
+                        errs.push(format!(
+                            "{}: `[native]` references undeclared feature `{rf}`",
+                            toml_path.display()
+                        ));
+                    }
+                }
+            }
+            let mut cpu_err: Option<String> = None;
+            let resolved = raw_group.resolve(
+                &pkg_root,
+                &pkg_name,
+                &compilation.target,
+                compilation.debug,
+                &pkg_features,
+                |feat| match compilation.cpu.has_feature(feat) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        cpu_err = Some(e);
+                        false
+                    }
+                },
+            );
+            if let Some(e) = cpu_err {
+                errs.push(format!("{}: {e}", toml_path.display()));
+                continue;
+            }
+            let Some(resolved) = resolved else {
+                continue;
+            };
+            if let Some(reason) = &resolved.unsupported {
+                errs.push(format!(
+                    "package `{pkg_name}` ({}) is not supported on target `{}`: {reason}",
+                    resolved.name,
+                    compilation.target.triple.as_deref().unwrap_or(compilation.target.os)
+                ));
+                continue;
+            }
+            if let Some(link_name) = &resolved.links {
+                if let Some(prev) = links_owners.get(link_name) {
+                    if prev != &pkg_root {
+                        errs.push(format!(
+                            "duplicate native `links = \"{link_name}\"` claimed by both `{}` and `{}`",
+                            prev.display(),
+                            pkg_root.display()
+                        ));
+                        continue;
+                    }
+                } else {
+                    links_owners.insert(link_name.clone(), pkg_root.clone());
+                }
+            }
+            let group_idx = groups.len();
+            for bpath in &resolved.bindings {
+                let canon = absolute(bpath);
+                if let Some(&bfid) = by_path.get(&canon) {
+                    bindings.insert(bfid, group_idx);
+                }
+            }
+            groups.push(resolved);
+        }
+    }
+
+    (groups, bindings, errs)
 }

@@ -403,7 +403,7 @@ fn term_operands(t: &mut Term, f: &mut impl FnMut(&mut Operand)) {
                 | Callee::Foreign { ptr: o, .. }
                 | Callee::Bound { witness: o, .. }
                 | Callee::Lambda { closure: o, .. } => f(o),
-                Callee::Static(_) | Callee::Runtime(_) | Callee::Intrinsic(..) => {}
+                Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(..) => {}
             }
         }
         Term::Await { promise, .. } => f(promise),

@@ -1622,6 +1622,15 @@ fn quiet(c: &Callee) -> bool {
                 || r.flags.has(crate::rt::Flag::READONLY)
                 || r.own.contents == crate::rt::Contents::Untouched
         }),
+        Callee::Native(sig) => {
+            sig.flags.has(crate::ty::NativeFlags::PURE)
+                || sig.flags.has(crate::ty::NativeFlags::READONLY)
+                || (sig.flags.has(crate::ty::NativeFlags::NO_CALLBACKS)
+                    && sig.params.iter().all(|p| !matches!(
+                        p.ty,
+                        crate::ty::NativeType::TsStrArray | crate::ty::NativeType::TsNumArray
+                    )))
+        }
         _ => false,
     }
 }
@@ -2684,6 +2693,13 @@ fn count_neutral(place: &Place, rv: &RValue, aliases: &[LocalId]) -> bool {
         RValue::Call { func: Callee::Runtime(name), .. } => {
             if !crate::rt::find(name)
                 .is_some_and(|r| r.flags.has(crate::rt::Flag::PURE) || r.flags.has(crate::rt::Flag::READONLY))
+            {
+                return false;
+            }
+        }
+        RValue::Call { func: Callee::Native(sig), .. } => {
+            if !(sig.flags.has(crate::ty::NativeFlags::PURE)
+                || sig.flags.has(crate::ty::NativeFlags::READONLY))
             {
                 return false;
             }

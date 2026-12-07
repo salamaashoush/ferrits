@@ -14,7 +14,7 @@
 
 #include <stdlib.h>
 
-extern const TsElemOps tsi_elem_ext;
+extern const TsElemOps ts_elem_ext;
 void ts_loop_pump(double ms);
 TsPromise *ts_loop_frame_gap(double ms);
 double ts_perf_now(void);
@@ -211,7 +211,7 @@ tsllvm_deferred *tsllvm_promise_new(tsllvm_promise *out_promise, tsllvm_promise_
     case TSLLVM_PROMISE_STR:    p = tsi_promise_for_str(); break;
     case TSLLVM_PROMISE_ARRAY:  p = tsi_promise_for_array(); break;
     case TSLLVM_PROMISE_BUFFER: p = tsi_promise_for(&ts_elem_buffer); break;
-    case TSLLVM_PROMISE_EXT:    p = tsi_promise_for(&tsi_elem_ext); break;
+    case TSLLVM_PROMISE_EXT:    p = tsi_promise_for(&ts_elem_ext); break;
     default:                    tsi_throw_named("RangeError", "unknown tsllvm_promise_kind");
   }
   tsllvm_deferred *d = malloc(sizeof(*d));

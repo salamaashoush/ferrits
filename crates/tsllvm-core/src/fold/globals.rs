@@ -130,6 +130,7 @@ impl<'a> Effects<'a> {
             // or user code. NOUNWIND alone says nothing about callbacks or reentry.
             Callee::Runtime("ts_array_new" | "ts_bytes_new") => true,
             Callee::Runtime(name) => crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::PURE)),
+            Callee::Native(sig) => sig.flags.has(crate::ty::NativeFlags::PURE),
             _ => false,
         }
     }

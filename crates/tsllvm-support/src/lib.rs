@@ -6,6 +6,7 @@
 pub mod cache;
 pub mod config;
 pub mod icu;
+pub mod native_config;
 pub mod options;
 pub mod regex;
 pub mod shard;

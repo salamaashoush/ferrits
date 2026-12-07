@@ -62,6 +62,7 @@ pub struct Config {
     pub features: std::collections::BTreeMap<String, Vec<String>>,
     pub dependencies: std::collections::BTreeMap<String, Dependency>,
     pub dev_dependencies: std::collections::BTreeMap<String, Dependency>,
+    pub native: Vec<crate::native_config::NativeGroup>,
     pub build: Build,
     /// The schema to check `node:sqlite` statements against, in the order it
     /// is applied, resolved against the file that named it.
@@ -80,7 +81,7 @@ pub struct Config {
 /// nothing. A config that decides whether a program's SQL is checked at all is
 /// the last place to accept a key and ignore it.
 const KEYS: &[(&str, &[&str])] =
-    &[("build", &["opt", "lto", "linker", "pie", "cflags", "ldflags", "target-cpu", "target-features"]), ("sql", &["sqlite", "postgres"]), ("features", &[]), ("dependencies", &[]), ("dev-dependencies", &[])];
+    &[("build", &["opt", "lto", "linker", "pie", "cflags", "ldflags", "target-cpu", "target-features"]), ("sql", &["sqlite", "postgres"]), ("features", &[]), ("dependencies", &[]), ("dev-dependencies", &[]), ("native", &[])];
 
 impl Config {
     /// The first `tsllvm.toml` at or above the entry, and what it says.
@@ -141,6 +142,10 @@ impl Config {
                         }
                     }
                 } else { errs.push(format!("{name}: features must be a section")); }
+                continue;
+            }
+            if section == "native" {
+                out.native.extend(crate::native_config::parse_native_section(&name.to_string(), base, value, &mut errs));
                 continue;
             }
             let Some((_, keys)) = KEYS.iter().find(|(s, _)| s == section) else {

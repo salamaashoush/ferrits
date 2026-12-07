@@ -634,6 +634,15 @@ impl<'x> Walk<'x> {
                 self.apply(s, &vals, at)
             }
             Callee::Runtime(name) => self.runtime(name, &vals, at),
+            Callee::Native(sig) => {
+                for (i, v) in vals.iter().enumerate() {
+                    let nocapture = sig.params.get(i).is_some_and(|p| p.nocapture);
+                    if !nocapture {
+                        self.leave(v);
+                    }
+                }
+                if sig.ret.is_pointer_param() { vec![at] } else { Vec::new() }
+            }
             Callee::Intrinsic(..) => Vec::new(),
             // Calling a closure keeps neither it nor what it captured: what
             // its body does with those was read where it was made. What it is
@@ -1417,6 +1426,18 @@ fn grown(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>) -> HashSet<
                     handed(&|_| true, out);
                 }
             }
+            Callee::Native(sig) => {
+                let quiet = sig.flags.has(crate::ty::NativeFlags::PURE)
+                    || sig.flags.has(crate::ty::NativeFlags::READONLY)
+                    || (sig.flags.has(crate::ty::NativeFlags::NO_CALLBACKS)
+                        && sig.params.iter().all(|p| !matches!(
+                            p.ty,
+                            crate::ty::NativeType::TsStrArray | crate::ty::NativeType::TsNumArray
+                        )));
+                if !quiet {
+                    handed(&|_| true, out);
+                }
+            }
             Callee::Intrinsic(..) => {}
             _ => handed(&|_| true, out),
         }
@@ -1535,6 +1556,15 @@ fn dirtied(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, a: &Layou
                         }
                     }
                     Keeps::Nothing => {}
+                }
+            }
+            Callee::Native(sig) => {
+                if !sig.flags.has(crate::ty::NativeFlags::NO_CALLBACKS) {
+                    handed(out, &mut |_| true);
+                } else {
+                    handed(out, &mut |j| {
+                        sig.params.get(j).is_some_and(|p| !p.nocapture && !p.readonly)
+                    });
                 }
             }
             Callee::Intrinsic(..) => {}
@@ -4222,6 +4252,15 @@ fn stores_into(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, graph
                 None => args.iter().any(touches),
             },
             Callee::Intrinsic(..) => false,
+            Callee::Native(sig) => {
+                if !sig.flags.has(crate::ty::NativeFlags::NO_CALLBACKS) {
+                    args.iter().any(touches)
+                } else {
+                    args.iter().enumerate().any(|(i, a)| {
+                        touches(a) && sig.params.get(i).is_some_and(|p| !p.nocapture && !p.readonly)
+                    })
+                }
+            }
             _ => args.iter().any(touches),
         }
     };

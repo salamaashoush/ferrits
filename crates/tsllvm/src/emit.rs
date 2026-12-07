@@ -11490,6 +11490,9 @@ impl<'a> Emitter<'a> {
             // converted into them by the same `coerce` every other call uses.
             // There is no cif, no trampoline and no per-argument shim, and the
             // instruction is the one the C would have written.
+            Callee::Native(sig) => {
+                self.emit_native_call(b, sig, args)
+            }
             Callee::Foreign { ptr, sig } => {
                 let (f, _) = self.operand(b, ptr);
                 let mut parts = Vec::new();
@@ -11687,6 +11690,238 @@ impl<'a> Emitter<'a> {
         let out = self.t();
         self.line_fmt(format_args!("{out} = fptoui double {bounded} to i8"));
         out
+    }
+
+    /// Lower a direct static C/C++ native call (`Callee::Native`), emitting
+    /// `declare @sym(...)` with exact C ABI types & optimization attributes
+    /// (`nounwind`, `memory(none/read)`, `willreturn`, `nocapture`, `readonly`,
+    /// `zeroext`/`signext`), inline zero-copy slice extraction, and zero-copy
+    /// `.rodata` string literals.
+    fn emit_native_call(
+        &mut self,
+        b: &Body,
+        sig: &crate::ty::NativeSig,
+        args: &[Operand],
+    ) -> (String, String) {
+        use crate::ty::{NativeFlags, NativeType as N};
+        let ptr_bits: u32 = if self.a.target.wasm { 32 } else { 64 };
+        let usize_ll = if ptr_bits == 32 { "i32" } else { "i64" };
+
+        // Register module-level `declare` for this symbol (dead-stripped if never emitted).
+        let mut decl_params: Vec<String> = Vec::with_capacity(sig.params.len() + 2);
+        for p in &sig.params {
+            match p.ty {
+                N::Slice(_) => {
+                    let mut pspec = String::from("ptr");
+                    if p.nocapture { pspec.push_str(" nocapture"); }
+                    if p.readonly { pspec.push_str(" readonly"); }
+                    decl_params.push(pspec);
+                    decl_params.push(usize_ll.to_string());
+                }
+                _ => {
+                    let ll = p.ty.llvm_scalar(ptr_bits);
+                    let mut pspec = String::from(ll);
+                    if let Some(ext) = p.ty.llvm_ext_attr() {
+                        pspec.push(' ');
+                        pspec.push_str(ext);
+                    }
+                    if p.ty.is_pointer_param() {
+                        if p.nocapture { pspec.push_str(" nocapture"); }
+                        if p.readonly { pspec.push_str(" readonly"); }
+                    }
+                    decl_params.push(pspec);
+                }
+            }
+        }
+        let ret_ll = sig.ret.llvm_scalar(ptr_bits);
+        let ret_prefix = match sig.ret.llvm_ext_attr() {
+            Some(ext) => format!("{ext} {ret_ll}"),
+            None => ret_ll.to_string(),
+        };
+        let mut fn_attrs = String::new();
+        if !sig.unwinds() {
+            fn_attrs.push_str(" nounwind");
+        }
+        if sig.flags.has(NativeFlags::PURE) {
+            fn_attrs.push_str(" memory(none) willreturn");
+        } else if sig.flags.has(NativeFlags::READONLY) {
+            fn_attrs.push_str(" memory(read) willreturn");
+        }
+        let sym = sig.symbol.trim_start_matches('@');
+        self.intrinsics.insert(format!(
+            "declare {ret_prefix} @{sym}({}){fn_attrs}",
+            decl_params.join(", ")
+        ));
+
+        // Lower arguments to exact C ABI values.
+        let mut call_parts: Vec<String> = Vec::with_capacity(decl_params.len());
+        for (a, p) in args.iter().zip(&sig.params) {
+            match p.ty {
+                N::CStr => {
+                    if let Operand::Const(Const::Str(id)) = a {
+                        self.used_strings.insert(*id as usize);
+                        call_parts.push(format!("ptr @.sdata.{id}"));
+                    } else {
+                        let (v, ll) = self.operand(b, a);
+                        let v = self.coerce(&v, &ll, "ptr");
+                        self.intrinsics.insert("declare ptr @tsllvm_str_cstr(ptr) nounwind".into());
+                        let c = self.t();
+                        self.line_fmt(format_args!("{c} = call ptr @tsllvm_str_cstr(ptr {v})"));
+                        call_parts.push(format!("ptr {c}"));
+                    }
+                }
+                N::Slice(_) => {
+                    let (v, ll) = self.operand(b, a);
+                    let arr = self.coerce(&v, &ll, "ptr");
+                    let lp = self.t();
+                    self.line_fmt(format_args!("{lp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 2"));
+                    let len64 = self.t();
+                    self.line_fmt(format_args!("{len64} = load i64, ptr {lp}"));
+                    let dp = self.t();
+                    self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"));
+                    let raw = self.t();
+                    self.line_fmt(format_args!("{raw} = load ptr, ptr {dp}"));
+                    let empty = self.t();
+                    self.line_fmt(format_args!("{empty} = icmp eq i64 {len64}, 0"));
+                    let ptr_val = self.t();
+                    self.line_fmt(format_args!("{ptr_val} = select i1 {empty}, ptr null, ptr {raw}"));
+                    let len_val = if ptr_bits == 32 {
+                        let l32 = self.t();
+                        self.line_fmt(format_args!("{l32} = trunc i64 {len64} to i32"));
+                        l32
+                    } else {
+                        len64
+                    };
+                    call_parts.push(format!("ptr {ptr_val}"));
+                    call_parts.push(format!("{usize_ll} {len_val}"));
+                }
+                N::I64 | N::U64 | N::Isize | N::Usize => {
+                    let (v, ll) = self.operand(b, a);
+                    let bi = self.coerce(&v, &ll, "ptr");
+                    self.used_rt.insert("ts_bigint_to_i64_wrap");
+                    let i64v = self.t();
+                    self.line_fmt(format_args!("{i64v} = call i64 @ts_bigint_to_i64_wrap(ptr {bi})"));
+                    let target_ll = p.ty.llvm_scalar(ptr_bits);
+                    let out = if target_ll == "i32" {
+                        let t32 = self.t();
+                        self.line_fmt(format_args!("{t32} = trunc i64 {i64v} to i32"));
+                        t32
+                    } else {
+                        i64v
+                    };
+                    call_parts.push(format!("{target_ll} {out}"));
+                }
+                N::RawPtr => {
+                    let (v, ll) = self.operand(b, a);
+                    let ptr_in = self.coerce(&v, &ll, "ptr");
+                    self.intrinsics.insert("declare ptr @tsi_sdk_ptr_in(ptr) nounwind".into());
+                    let raw = self.t();
+                    self.line_fmt(format_args!("{raw} = call ptr @tsi_sdk_ptr_in(ptr {ptr_in})"));
+                    call_parts.push(format!("ptr {raw}"));
+                }
+                _ => {
+                    let (v, ll) = self.operand(b, a);
+                    let target_ll = p.ty.llvm_scalar(ptr_bits);
+                    let cv = self.coerce_to_native(&v, &ll, p.ty, target_ll);
+                    let spec = match p.ty.llvm_ext_attr() {
+                        Some(ext) => format!("{target_ll} {ext} {cv}"),
+                        None => format!("{target_ll} {cv}"),
+                    };
+                    call_parts.push(spec);
+                }
+            }
+        }
+
+        // Emit direct `call` / `invoke`.
+        if sig.ret == N::Void {
+            self.call_line("", &format!("void @{sym}({})", call_parts.join(", ")));
+            return (String::new(), "void".into());
+        }
+        let raw_ret = self.t();
+        self.call_line(
+            &format!("{raw_ret} = "),
+            &format!("{ret_prefix} @{sym}({})", call_parts.join(", ")),
+        );
+
+        // Convert return value back to tsllvm's internal LLVM representation.
+        match sig.ret {
+            N::Bool => (raw_ret, "i1".into()),
+            N::I8 | N::I16 | N::I32 => {
+                let s = self.t();
+                self.line_fmt(format_args!("{s} = sext {ret_ll} {raw_ret} to i64"));
+                (s, "i64".into())
+            }
+            N::U8 | N::U16 | N::U32 => {
+                let z = self.t();
+                self.line_fmt(format_args!("{z} = zext {ret_ll} {raw_ret} to i64"));
+                (z, "i64".into())
+            }
+            N::I53 => (raw_ret, "i64".into()),
+            N::F32 => {
+                let d = self.t();
+                self.line_fmt(format_args!("{d} = fpext float {raw_ret} to double"));
+                (d, "double".into())
+            }
+            N::F64 => (raw_ret, "double".into()),
+            N::I64 | N::Isize => {
+                let v64 = if ret_ll == "i32" {
+                    let s = self.t();
+                    self.line_fmt(format_args!("{s} = sext i32 {raw_ret} to i64"));
+                    s
+                } else {
+                    raw_ret
+                };
+                self.used_rt.insert("ts_bigint_from_i64");
+                let bi = self.t();
+                self.line_fmt(format_args!("{bi} = call ptr @ts_bigint_from_i64(i64 {v64})"));
+                (bi, "ptr".into())
+            }
+            N::U64 | N::Usize => {
+                let v64 = if ret_ll == "i32" {
+                    let z = self.t();
+                    self.line_fmt(format_args!("{z} = zext i32 {raw_ret} to i64"));
+                    z
+                } else {
+                    raw_ret
+                };
+                self.used_rt.insert("ts_bigint_from_u64");
+                let bi = self.t();
+                self.line_fmt(format_args!("{bi} = call ptr @ts_bigint_from_u64(i64 {v64})"));
+                (bi, "ptr".into())
+            }
+            N::RawPtr => {
+                self.intrinsics.insert("declare ptr @tsi_sdk_ptr_out(ptr) nounwind".into());
+                let out = self.t();
+                self.line_fmt(format_args!("{out} = call ptr @tsi_sdk_ptr_out(ptr {raw_ret})"));
+                (out, "ptr".into())
+            }
+            N::TsStr
+            | N::TsTypedArray(_)
+            | N::TsStrArray
+            | N::TsNumArray
+            | N::TsArrayBuffer
+            | N::TsExt
+            | N::TsPromise(_) => (raw_ret, "ptr".into()),
+            N::Void | N::CStr | N::Slice(_) => unreachable!(),
+        }
+    }
+
+    fn coerce_to_native(
+        &mut self,
+        v: &str,
+        from: &str,
+        nt: crate::ty::NativeType,
+        to: &str,
+    ) -> String {
+        if from == to {
+            return v.to_string();
+        }
+        if nt.is_unsigned() && from == "double" && matches!(to, "i8" | "i16" | "i32" | "i64") {
+            let t = self.t();
+            self.line_fmt(format_args!("{t} = fptoui double {v} to {to}"));
+            return t;
+        }
+        self.coerce(v, from, to)
     }
 
     fn coerce(&mut self, v: &str, from: &str, to: &str) -> String {
@@ -12203,6 +12438,23 @@ pub(crate) fn drains_loop(bodies: &[Body]) -> bool {
                     _ => None,
                 });
             if names.into_iter().any(|n| !is_pure_helper(n)) {
+                return true;
+            }
+            let has_native_loop = blk
+                .stmts
+                .iter()
+                .any(|s| matches!(
+                    &s.kind,
+                    StmtKind::Assign(_, RValue::Call { func: Callee::Native(sig), .. })
+                    | StmtKind::Eval(RValue::Call { func: Callee::Native(sig), .. })
+                    if sig.flags.has(crate::ty::NativeFlags::LOOP)
+                ))
+                || matches!(
+                    &blk.term,
+                    Term::Call { func: Callee::Native(sig), .. }
+                    if sig.flags.has(crate::ty::NativeFlags::LOOP)
+                );
+            if has_native_loop {
                 return true;
             }
         }

@@ -220,6 +220,7 @@ impl Unwinding {
                 !self.bodies.contains(n) || self.unwinding.contains(n)
             }
             Callee::Runtime(n) => crate::rt::find(n).is_none_or(|r| r.unwinds()),
+            Callee::Native(sig) => sig.unwinds(),
             Callee::Intrinsic(..) | Callee::Foreign { .. } => false,
             Callee::Virtual { .. } | Callee::Closure(_) | Callee::Bound { .. } => true,
         }

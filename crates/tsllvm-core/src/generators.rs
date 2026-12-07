@@ -554,7 +554,7 @@ fn callee(func: &mut Callee, visit: &mut impl FnMut(&mut Place)) {
         | Callee::Bound { witness: o, .. }
         | Callee::Lambda { closure: o, .. }
         | Callee::Foreign { ptr: o, .. } => operand(o, visit),
-        Callee::Static(_) | Callee::Runtime(_) | Callee::Intrinsic(..) => {}
+        Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(..) => {}
     }
 }
 

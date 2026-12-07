@@ -71,6 +71,12 @@ fn discardable(rv: &RValue) -> bool {
             }) || matches!(*name, "ts_array_own_rest" | "ts_array_lend"))
                 && args.iter().all(scalar)
         }
+        RValue::Call { func: Callee::Native(sig), args } => {
+            (sig.flags.has(crate::ty::NativeFlags::PURE)
+                || sig.flags.has(crate::ty::NativeFlags::READONLY))
+                && !sig.unwinds()
+                && args.iter().all(scalar)
+        }
         RValue::Tuple { items, length, .. } => scalar(length) && items.iter().all(scalar),
         RValue::Object { fields, spread, .. } => spread.is_empty() && fields.iter().all(scalar),
         _ => false,
