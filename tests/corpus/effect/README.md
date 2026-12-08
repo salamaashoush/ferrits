@@ -6,8 +6,8 @@ cleanup on success and failure, interruption after acquisition, Schema decoding,
 and stream transformations. Interruption waits for an explicit signal before
 interrupting the child, so the test does not depend on scheduling delays.
 
-The reference is Effect 4.0.5, the release tagged `effect@4.0.5`, source checkout
-commit `7f524e25c`, with Node 26.10.0. All ten programs pass the checked-in expected outputs under Node and
+The reference is Effect 4.2.1, the release tagged `effect@4.2.1`, source checkout
+commit `97bb35b0d`, with Node 26.10.0. All ten programs pass the checked-in expected outputs under Node and
 pass TypeScript with the options in `tsconfig.json`. Index checking follows the
 Effect source project's setting; it does not enable `noUncheckedIndexedAccess`.
 
