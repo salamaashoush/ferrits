@@ -1208,6 +1208,17 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
         ambient: HashMap::default(),
         ambient_units: HashMap::default(),
         pending_references: Vec::new(),
+        entry: None,
+        demanded: Vec::new(),
+        scanned: Vec::new(),
+        demand_queued: Vec::new(),
+        has_reexports: Vec::new(),
+        reexports: Vec::new(),
+        demand_worklist: Vec::new(),
+        dep_ranks: Vec::new(),
+        needs_dep_sort: Vec::new(),
+        dir_pkg_root: HashMap::default(),
+        pkg_side_effects: HashMap::default(),
     };
 
     let metadata = l.resolver.clone_with_options(oxc_resolver::ResolveOptions {
@@ -1235,7 +1246,9 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
     // as it reads it, and the order a unit is added in is the order that runs.
     let ts = tsconfig(&entry);
     for t in &ts.types {
-        l.add(t, None);
+        if let Some(f) = l.add(t, None) {
+            l.add_demand(f, &Demand::All);
+        }
     }
     // Against the entry, at its first character, because a `tsllvm.toml` is not
     // a unit and has no `FileId` of its own. The message carries the file and
@@ -1248,7 +1261,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
     // begins. `entry_id` above is what that id *will* be and is needed before
     // the unit exists; this is the unit itself.
     let entry_file = l.add(&entry, None);
-    if entry_file.is_none() {
+    let Some(entry_unit) = entry_file else {
         return (
             Graph {
                 units: l.units,
@@ -1269,7 +1282,9 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
             },
             l.errors,
         );
-    }
+    };
+    l.entry = Some(entry_unit);
+    l.add_demand(entry_unit, &Demand::All);
 
     let mut next = 0;
     // The files a `new URL("./w.ts", import.meta.url)` names, which are what a
@@ -1279,149 +1294,119 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
     // carries on over what they bring.
     let mut candidates: Vec<(FileId, String, Span, bool)> = Vec::new();
     let mut workers_by_value = false;
-    while next < l.units.len() {
+    while next < l.units.len() || !l.demand_worklist.is_empty() {
         l.resolve_references();
-        let id = next as FileId;
-        next += 1;
-        let t = Instant::now();
-        let scan = {
-            let u = &l.units[id as usize];
-            specifiers(u, &compilation, id, &mut l.errors)
-        };
-        workers_by_value |= scan.by_value;
-        candidates.extend(scan.candidates.into_iter().map(|(lit, span, relative)| (id, lit, span, relative)));
-        let direct = scan.direct;
-        for (spec, name) in &scan.type_imports {
-            let Some(module) = builtin(spec) else { continue };
-            if crate::api::module_export(module, name).is_some() { continue; }
-            let key = builtin_types_key(module);
-            if l.units[id as usize].dep(&key).is_some() { continue; }
-            let canonical = format!("node:{module}");
-            let declaration = if l.ambient.contains_key(&canonical) { canonical } else { spec.clone() };
-            if let Some(view) = l.ambient_unit(&declaration) {
-                l.units[id as usize].deps.push((key, Dep::File(view)));
+        if next < l.units.len() {
+            let id = next as FileId;
+            next += 1;
+            l.scanned[id as usize] = true;
+            let t = Instant::now();
+            let scan = {
+                let u = &l.units[id as usize];
+                specifiers(u, &compilation, id, &mut l.errors)
+            };
+            workers_by_value |= scan.by_value;
+            candidates.extend(scan.candidates.into_iter().map(|(lit, span, relative)| (id, lit, span, relative)));
+            let direct = scan.direct;
+            for (spec, name) in &scan.type_imports {
+                let Some(module) = builtin(spec) else { continue };
+                if crate::api::module_export(module, name).is_some() { continue; }
+                let key = builtin_types_key(module);
+                if l.units[id as usize].dep(&key).is_some() { continue; }
+                let canonical = format!("node:{module}");
+                let declaration = if l.ambient.contains_key(&canonical) { canonical } else { spec.clone() };
+                if let Some(view) = l.ambient_unit(&declaration) {
+                    l.units[id as usize].deps.push((key, Dep::File(view)));
+                }
             }
-        }
-        let specs = scan.specs;
-        l.units[id as usize].value_deps = scan.values;
-        l.units[id as usize].body_deps = scan.body;
-        l.units[id as usize].worker_specs = scan.workers;
-        l.units[id as usize].worklet_specs = scan.worklets;
-        let mut globals: Vec<_> = scan.globals.into_iter().collect();
-        for g in scan.members {
-            if !globals.contains(&g) {
-                globals.push(g);
+            let specs = scan.specs;
+            let spec_demands = scan.spec_demands;
+            let reexports = scan.reexports;
+            l.units[id as usize].value_deps = scan.values;
+            l.units[id as usize].body_deps = scan.body;
+            l.units[id as usize].worker_specs = scan.workers;
+            l.units[id as usize].worklet_specs = scan.worklets;
+            let mut globals: Vec<_> = scan.globals.into_iter().collect();
+            for g in scan.members {
+                if !globals.contains(&g) {
+                    globals.push(g);
+                }
             }
-        }
-        // The `lib/` modules this file reaches by naming a global rather than
-        // by importing one, and the ones it reaches by naming a *member* the
-        // library defines on a surface the table laid out. Each is added here
-        // rather than as a specifier because it is not one: no program can
-        // write the key these are filed under, and the only ways to the
-        // module are the global's name and one of those members'.
-        //
-        // The body runs, so it is an ordering constraint like any import, and
-        // it is added before the written specifiers are walked so that the
-        // module is in place by the time anything asks for it.
-        for name in globals {
-            let key = crate::api::global_library_key(name);
-            if l.units[id as usize].dep(&key).is_some() {
-                continue;
-            }
-            let Some(rel) = crate::api::libs::global_source_in(name, l.units[id as usize].worklet) else { continue };
-            if rel == "lib/global/dom_compat.ts" && !l.units[id as usize].program.source_type.is_javascript() {
-                continue;
-            }
-            let path = crate::runtime_dir().join(rel);
-            if let Some(f) = l.add(&path, None) {
-                l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
-                l.units[id as usize].value_deps.insert(key.clone());
-                l.units[id as usize].body_deps.insert(key);
-            }
-        }
-        l.timing.scan += t.elapsed();
-        l.timing.specifiers += specs.len();
-        let file = l.units[id as usize].path.clone();
-        for (spec, span) in specs {
-            l.resolve_references();
-            if l.units[id as usize].dep(&spec).is_some() {
-                continue;
-            }
-            // Whether this file ever reaches the specifier for a value. If it
-            // does not, the declaration is the whole of what it wanted.
+            // The `lib/` modules this file reaches by naming a global rather than
+            // by importing one, and the ones it reaches by naming a *member* the
+            // library defines on a surface the table laid out. Each is added here
+            // rather than as a specifier because it is not one: no program can
+            // write the key these are filed under, and the only ways to the
+            // module are the global's name and one of those members'.
             //
-            // Every import in a declaration file is one of these, whatever it
-            // is written as: a `.d.ts` has no runtime, so `import * as core
-            // from "express-serve-static-core"` in one cannot reach a value at
-            // run time however much it looks like it does. Reading that as a
-            // value import is what pulled `body-parser`'s JavaScript, and
-            // `debug`'s under it, into a program that asked for two types.
-            let type_only = l.units[id as usize].declaration
-                || !l.units[id as usize].value_deps.contains(&spec);
-            let worker = is_worker_key(&l.units[id as usize], &spec);
-            let before = l.errors.len();
-            let usage = if type_only { DependencyUse::Type } else { DependencyUse::Value };
-            let written = spec.strip_prefix(ENTRY_EDGE).unwrap_or(&spec);
-            if let Err(msg) = compilation.features.check_import(&file, written) {
-                l.errors.push(Error::new(id, span, msg));
-                continue;
+            // The body runs, so it is an ordering constraint like any import, and
+            // it is added before the written specifiers are walked so that the
+            // module is in place by the time anything asks for it.
+            for name in globals {
+                let key = crate::api::global_library_key(name);
+                if l.units[id as usize].dep(&key).is_some() {
+                    continue;
+                }
+                let Some(rel) = crate::api::libs::global_source_in(name, l.units[id as usize].worklet) else { continue };
+                if rel == "lib/global/dom_compat.ts" && !l.units[id as usize].program.source_type.is_javascript() {
+                    continue;
+                }
+                let path = crate::runtime_dir().join(rel);
+                if let Some(f) = l.add(&path, None) {
+                    l.add_demand(f, &Demand::All);
+                    l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
+                    l.units[id as usize].value_deps.insert(key.clone());
+                    l.units[id as usize].body_deps.insert(key);
+                }
             }
-            let dep = l.dep(&file, written, id, span, usage);
-            // A bare `new Worker("./w.ts")` is relative to the working
-            // directory, which is node's rule, so compiling from a directory
-            // that is not the file's does not find it. Node fails the same way
-            // and at run time; this says which spelling does not care.
-            if worker && dep.is_none() && l.errors.len() > before
-                && let Some(e) = l.errors.last_mut()
-            {
-                e.msg.push_str(
-                    ". A worker's file is relative to the working directory, which is \
-                     node's own rule; the `new URL(\"./w.ts\", import.meta.url)` \
-                     spelling is node's other one and is relative to the file"
+            l.timing.scan += t.elapsed();
+            l.timing.specifiers += specs.len() + reexports.len();
+            for (spec, span, pos) in specs {
+                l.dep_ranks[id as usize].entry(spec.clone()).or_insert(1 + pos);
+                let demand = spec_demands.get(&spec).cloned().unwrap_or(Demand::All);
+                let need_value = l.units[id as usize].value_deps.contains(&spec);
+                let need_body = l.units[id as usize].body_deps.contains(&spec);
+                l.attach_spec(
+                    id,
+                    AttachEdge { spec, span, need_value, need_body },
+                    &demand,
+                    &compilation,
                 );
             }
-            // The realm follows an import and starts at an `addModule`; a
-            // file already scanned keeps the one it was scanned in.
-            if let Some(Dep::File(f)) = dep
-                && f as usize >= next
-            {
-                let unit = &l.units[id as usize];
-                let worklet = unit.worklet_specs.values().any(|k| *k == spec) || (unit.worklet && !worker);
-                l.units[f as usize].worklet |= worklet;
+            if !reexports.is_empty() {
+                l.has_reexports[id as usize] = true;
+                l.reexports[id as usize] = reexports;
+                l.process_reexports(id, &compilation);
             }
-            if let Some(d) = dep {
-                if type_only {
-                    l.units[id as usize].type_deps.insert(spec.clone());
-                }
-                // A module with a file over its table brings the file: what
-                // the file declares is part of the module, and its body runs
-                // before the importer's as an import's does.
-                if let Dep::Builtin(m) = d
-                    && !written.starts_with(crate::api::INTERNAL_NS)
-                    && let Some(rel) = crate::api::libs::node_overlay(m)
-                {
-                    let key = crate::api::libs::overlay_key(m);
-                    if l.units[id as usize].dep(&key).is_none()
-                        && let Some(f) = l.add(&crate::runtime_dir().join(rel), Some((id, span)))
-                    {
-                        l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
-                        if !type_only {
-                            l.units[id as usize].value_deps.insert(key.clone());
-                            l.units[id as usize].body_deps.insert(key);
-                        }
-                    }
-                }
-                l.units[id as usize].deps.push((spec, d));
+            for (lit, span, relative) in direct {
+                l.entry_candidate(&compilation, id, &lit, relative, span);
             }
+        } else if let Some(id) = l.demand_worklist.pop() {
+            l.demand_queued[id as usize] = false;
+            l.process_reexports(id, &compilation);
         }
-        for (lit, span, relative) in direct {
-            l.entry_candidate(&compilation, id, &lit, relative, span);
-        }
-        if next == l.units.len() && workers_by_value {
+        if next == l.units.len() && l.demand_worklist.is_empty() && workers_by_value {
             for (from, lit, span, relative) in std::mem::take(&mut candidates) {
                 l.entry_candidate(&compilation, from, &lit, relative, span);
             }
         }
+    }
+    for (idx, needs_sort) in l.needs_dep_sort.iter().enumerate() {
+        if !*needs_sort {
+            continue;
+        }
+        let ranks = &l.dep_ranks[idx];
+        l.units[idx].deps.sort_by_key(|(spec, _)| {
+            if let Some(&r) = ranks.get(spec) {
+                r
+            } else if spec.starts_with(ENTRY_EDGE) {
+                usize::MAX
+            } else if spec.starts_with('\0') {
+                0
+            } else {
+                usize::MAX - 1
+            }
+        });
     }
 
     if !l.errors.is_empty() {
@@ -1449,7 +1434,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
     let t = Instant::now();
     let sorted = order(&l.units);
     l.timing.order = t.elapsed();
-    let entry = entry_file.unwrap_or(0);
+    let entry = entry_unit;
     // A module with an import bound to a source file is instantiated at the
     // head of the earliest file that imports it, so that every file its
     // imports name has run and no file that calls it has.
@@ -1557,6 +1542,91 @@ enum DependencyUse {
     Reference,
 }
 
+/// Package-level `"sideEffects"` policy parsed from `package.json`.
+#[derive(Clone, Debug)]
+enum SideEffects {
+    /// Absent, `true`, or unrecognized: conservatively treat every file as side-effectful.
+    All,
+    /// `"sideEffects": false` or `[]`: no file in the package has top-level side effects.
+    None,
+    /// `"sideEffects": [pattern, ...]`: only files matching a pattern have side effects.
+    Patterns(Vec<String>),
+}
+
+/// Which exports of a module are demanded by its importers.
+#[derive(Clone, Debug)]
+enum Demand {
+    Names(HashSet<String>),
+    All,
+}
+
+impl Default for Demand {
+    fn default() -> Self {
+        Self::Names(HashSet::default())
+    }
+}
+
+impl Demand {
+    /// Merges `other` into `self` and reports whether `self` grew.
+    fn merge(&mut self, other: &Demand) -> bool {
+        match (&mut *self, other) {
+            (Demand::All, _) => false,
+            (_, Demand::All) => {
+                *self = Demand::All;
+                true
+            }
+            (Demand::Names(dst), Demand::Names(src)) => {
+                let before = dst.len();
+                dst.extend(src.iter().cloned());
+                dst.len() > before
+            }
+        }
+    }
+
+    fn insert_name(&mut self, name: String) -> bool {
+        match self {
+            Demand::All => false,
+            Demand::Names(set) => set.insert(name),
+        }
+    }
+
+    fn set_all(&mut self) {
+        *self = Demand::All;
+    }
+
+    fn is_all(&self) -> bool {
+        matches!(self, Demand::All)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ReexportKind {
+    /// `export { local as exported, ... } from "./src"` (`(exported, local, is_type)`).
+    Named(Vec<(String, String, bool)>),
+    /// `export * as alias from "./src"`.
+    Namespace(String),
+    /// `export * from "./src"` (forwards every export except `"default"`).
+    Star,
+}
+
+#[derive(Clone, Debug)]
+struct ReexportEdge {
+    spec: String,
+    span: Span,
+    type_only: bool,
+    written_pos: usize,
+    kind: ReexportKind,
+    forwarded: Demand,
+    activated: bool,
+}
+
+struct AttachEdge {
+    spec: String,
+    span: Span,
+    need_value: bool,
+    need_body: bool,
+}
+
 struct Loader<'a> {
     alloc: &'a Allocator,
     project_entry: PathBuf,
@@ -1587,9 +1657,386 @@ struct Loader<'a> {
     ambient: HashMap<String, Vec<(FileId, &'a TSExternalModuleDeclaration<'a>)>>,
     ambient_units: HashMap<String, FileId>,
     pending_references: Vec<FileId>,
+    entry: Option<FileId>,
+    /// Export names demanded from each unit; drives sound `"sideEffects"` barrel pruning.
+    demanded: Vec<Demand>,
+    scanned: Vec<bool>,
+    demand_queued: Vec<bool>,
+    has_reexports: Vec<bool>,
+    reexports: Vec<Vec<ReexportEdge>>,
+    demand_worklist: Vec<FileId>,
+    /// First-written specifier ranks per unit, used to preserve ES module evaluation order
+    /// when deferred re-exports activate out of order.
+    dep_ranks: Vec<HashMap<String, usize>>,
+    needs_dep_sort: Vec<bool>,
+    /// Cached nearest owning package directory per directory (stops at `node_modules`).
+    dir_pkg_root: HashMap<PathBuf, Option<PathBuf>>,
+    /// Cached `package.json` `"sideEffects"` policy per package directory.
+    pkg_side_effects: HashMap<PathBuf, SideEffects>,
 }
 
 impl<'a> Loader<'a> {
+    /// Grows the demanded export set of `target`, queuing already-scanned barrels
+    /// whose deferred re-exports may now match and mirroring onto paired `.d.ts` files.
+    fn add_demand(&mut self, target: FileId, demand: &Demand) {
+        let idx = target as usize;
+        if self.demanded[idx].merge(demand) {
+            if self.scanned[idx] && self.has_reexports[idx] && !self.demand_queued[idx] {
+                self.demand_queued[idx] = true;
+                self.demand_worklist.push(target);
+            }
+            if let Some(dts) = self.units[idx].types {
+                self.add_demand(dts, demand);
+            }
+        }
+    }
+
+    /// Resolves and attaches a specifier edge to `id`, upgrading a prior type-only edge
+    /// when a value edge is now required and propagating `demand` to the target unit.
+    fn attach_spec(
+        &mut self,
+        id: FileId,
+        edge: AttachEdge,
+        demand: &Demand,
+        compilation: &crate::compilation::Compilation,
+    ) {
+        self.resolve_references();
+        let AttachEdge { spec, span, need_value, need_body } = edge;
+        if need_value {
+            self.units[id as usize].value_deps.insert(spec.clone());
+        }
+        if need_body && need_value {
+            self.units[id as usize].body_deps.insert(spec.clone());
+        }
+        // Whether this file ever reaches the specifier for a value. If it
+        // does not, the declaration is the whole of what it wanted.
+        //
+        // Every import in a declaration file is one of these, whatever it
+        // is written as: a `.d.ts` has no runtime, so `import * as core
+        // from "express-serve-static-core"` in one cannot reach a value at
+        // run time however much it looks like it does. Reading that as a
+        // value import is what pulled `body-parser`'s JavaScript, and
+        // `debug`'s under it, into a program that asked for two types.
+        let type_only = self.units[id as usize].declaration
+            || !self.units[id as usize].value_deps.contains(&spec);
+
+        if let Some(existing) = self.units[id as usize].dep(&spec) {
+            let needs_upgrade = !type_only && self.units[id as usize].type_deps.remove(&spec);
+            if !needs_upgrade {
+                if let Dep::File(f) = existing {
+                    self.add_demand(f, demand);
+                }
+                return;
+            }
+            let file = self.units[id as usize].path.clone();
+            let written = spec.strip_prefix(ENTRY_EDGE).unwrap_or(&spec);
+            if let Some(new_dep) = self.dep(&file, written, id, span, DependencyUse::Value) {
+                if let Dep::File(f) = new_dep
+                    && !self.scanned[f as usize]
+                {
+                    let worker = is_worker_key(&self.units[id as usize], &spec);
+                    let unit = &self.units[id as usize];
+                    let worklet = unit.worklet_specs.values().any(|k| *k == spec) || (unit.worklet && !worker);
+                    self.units[f as usize].worklet |= worklet;
+                }
+                if let Dep::Builtin(m) = new_dep
+                    && !written.starts_with(crate::api::INTERNAL_NS)
+                    && let Some(rel) = crate::api::libs::node_overlay(m)
+                {
+                    let key = crate::api::libs::overlay_key(m);
+                    if self.units[id as usize].dep(&key).is_none()
+                        && let Some(f) = self.add(&crate::runtime_dir().join(rel), Some((id, span)))
+                    {
+                        self.add_demand(f, &Demand::All);
+                        let rank = self.dep_ranks[id as usize].get(&spec).copied().unwrap_or(usize::MAX - 1);
+                        self.dep_ranks[id as usize].entry(key.clone()).or_insert(rank);
+                        self.units[id as usize].deps.push((key.clone(), Dep::File(f)));
+                        self.units[id as usize].value_deps.insert(key.clone());
+                        self.units[id as usize].body_deps.insert(key);
+                    } else if self.units[id as usize].dep(&key).is_some() {
+                        self.units[id as usize].value_deps.insert(key.clone());
+                        self.units[id as usize].body_deps.insert(key);
+                    }
+                }
+                if let Some(slot) = self.units[id as usize].deps.iter_mut().find(|(s, _)| *s == spec) {
+                    slot.1 = new_dep;
+                }
+                if let Dep::File(f) = new_dep {
+                    self.add_demand(f, demand);
+                    if let Dep::File(old_f) = existing
+                        && old_f != f
+                    {
+                        let old_demand = self.demanded[old_f as usize].clone();
+                        self.add_demand(f, &old_demand);
+                    }
+                }
+            }
+            return;
+        }
+
+        let file = self.units[id as usize].path.clone();
+        let worker = is_worker_key(&self.units[id as usize], &spec);
+        let before = self.errors.len();
+        let usage = if type_only { DependencyUse::Type } else { DependencyUse::Value };
+        let written = spec.strip_prefix(ENTRY_EDGE).unwrap_or(&spec);
+        if let Err(msg) = compilation.features.check_import(&file, written) {
+            self.errors.push(Error::new(id, span, msg));
+            return;
+        }
+        let dep = self.dep(&file, written, id, span, usage);
+        // A bare `new Worker("./w.ts")` is relative to the working
+        // directory, which is node's rule, so compiling from a directory
+        // that is not the file's does not find it. Node fails the same way
+        // and at run time; this says which spelling does not care.
+        if worker && dep.is_none() && self.errors.len() > before
+            && let Some(e) = self.errors.last_mut()
+        {
+            e.msg.push_str(
+                ". A worker's file is relative to the working directory, which is \
+                 node's own rule; the `new URL(\"./w.ts\", import.meta.url)` \
+                 spelling is node's other one and is relative to the file"
+            );
+        }
+        // The realm follows an import and starts at an `addModule`; a
+        // file already scanned keeps the one it was scanned in.
+        if let Some(Dep::File(f)) = dep
+            && !self.scanned[f as usize]
+        {
+            let unit = &self.units[id as usize];
+            let worklet = unit.worklet_specs.values().any(|k| *k == spec) || (unit.worklet && !worker);
+            self.units[f as usize].worklet |= worklet;
+        }
+        if let Some(d) = dep {
+            if type_only {
+                self.units[id as usize].type_deps.insert(spec.clone());
+            }
+            // A module with a file over its table brings the file: what
+            // the file declares is part of the module, and its body runs
+            // before the importer's as an import's does.
+            if let Dep::Builtin(m) = d
+                && !written.starts_with(crate::api::INTERNAL_NS)
+                && let Some(rel) = crate::api::libs::node_overlay(m)
+            {
+                let key = crate::api::libs::overlay_key(m);
+                if self.units[id as usize].dep(&key).is_none()
+                    && let Some(f) = self.add(&crate::runtime_dir().join(rel), Some((id, span)))
+                {
+                    self.add_demand(f, &Demand::All);
+                    let rank = self.dep_ranks[id as usize].get(&spec).copied().unwrap_or(usize::MAX - 1);
+                    self.dep_ranks[id as usize].entry(key.clone()).or_insert(rank);
+                    self.units[id as usize].deps.push((key.clone(), Dep::File(f)));
+                    if !type_only {
+                        self.units[id as usize].value_deps.insert(key.clone());
+                        self.units[id as usize].body_deps.insert(key);
+                    }
+                }
+            }
+            self.units[id as usize].deps.push((spec, d));
+            if let Dep::File(f) = d {
+                self.add_demand(f, demand);
+            }
+        }
+    }
+
+    /// Evaluates re-export edges of `id` against its current export demand.
+    ///
+    /// Undemanded re-export targets are deferred only when their owning package's
+    /// `package.json` `"sideEffects"` field explicitly declares them side-effect-free.
+    fn process_reexports(&mut self, id: FileId, compilation: &crate::compilation::Compilation) {
+        let mut edges = std::mem::take(&mut self.reexports[id as usize]);
+        if edges.is_empty() {
+            return;
+        }
+        let current = self.demanded[id as usize].clone();
+        let unit_is_decl = self.units[id as usize].declaration;
+        for edge in &mut edges {
+            let mut propagate: Option<Demand> = None;
+            let mut need_value = false;
+
+            match &edge.kind {
+                ReexportKind::Namespace(alias) => {
+                    if !edge.forwarded.is_all() {
+                        let demanded = match &current {
+                            Demand::All => true,
+                            Demand::Names(set) => set.contains(alias),
+                        };
+                        if demanded {
+                            edge.forwarded.set_all();
+                            propagate = Some(Demand::All);
+                            need_value = !edge.type_only;
+                        }
+                    }
+                }
+                ReexportKind::Named(specs) => {
+                    let mut locals = HashSet::default();
+                    for (exported, local, is_type) in specs {
+                        let demanded = match &current {
+                            Demand::All => true,
+                            Demand::Names(set) => set.contains(exported),
+                        };
+                        if demanded && edge.forwarded.insert_name(exported.clone()) {
+                            locals.insert(local.clone());
+                            if !edge.type_only && !*is_type {
+                                need_value = true;
+                            }
+                        }
+                    }
+                    if !locals.is_empty() {
+                        propagate = Some(Demand::Names(locals));
+                    }
+                }
+                ReexportKind::Star => {
+                    if !edge.forwarded.is_all() {
+                        match &current {
+                            Demand::All => {
+                                edge.forwarded.set_all();
+                                propagate = Some(Demand::All);
+                                need_value = !edge.type_only;
+                            }
+                            Demand::Names(set) => {
+                                let mut fresh = HashSet::default();
+                                for name in set {
+                                    if name != "default" && edge.forwarded.insert_name(name.clone()) {
+                                        fresh.insert(name.clone());
+                                    }
+                                }
+                                if !fresh.is_empty() {
+                                    propagate = Some(Demand::Names(fresh));
+                                    need_value = !edge.type_only;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(prop) = propagate {
+                if !edge.activated {
+                    edge.activated = true;
+                    self.needs_dep_sort[id as usize] = true;
+                }
+                self.dep_ranks[id as usize].entry(edge.spec.clone()).or_insert(1 + edge.written_pos);
+                self.attach_spec(
+                    id,
+                    AttachEdge {
+                        spec: edge.spec.clone(),
+                        span: edge.span,
+                        need_value,
+                        need_body: need_value,
+                    },
+                    &prop,
+                    compilation,
+                );
+            } else if !edge.activated
+                && !self.reexport_is_side_effect_free(id, &edge.spec, edge.type_only || unit_is_decl)
+            {
+                edge.activated = true;
+                self.needs_dep_sort[id as usize] = true;
+                self.dep_ranks[id as usize].entry(edge.spec.clone()).or_insert(1 + edge.written_pos);
+                let val = !edge.type_only;
+                self.attach_spec(
+                    id,
+                    AttachEdge {
+                        spec: edge.spec.clone(),
+                        span: edge.span,
+                        need_value: val,
+                        need_body: val,
+                    },
+                    &Demand::default(),
+                    compilation,
+                );
+            }
+        }
+        self.reexports[id as usize] = edges;
+    }
+
+    /// Reports whether skipping an undemanded re-export from `from` to `spec` is
+    /// permitted by the target package's `package.json` `"sideEffects"` declaration.
+    fn reexport_is_side_effect_free(&mut self, from: FileId, spec: &str, type_only: bool) -> bool {
+        if self.entry == Some(from) || self.units[from as usize].ambient.is_some() {
+            return false;
+        }
+        if spec.starts_with(crate::api::INTERNAL_NS)
+            || spec.starts_with(crate::api::TSLLVM_NS)
+            || spec.starts_with("node:")
+            || builtin(spec).is_some()
+            || crate::api::libs::node_source(spec).is_some()
+        {
+            return false;
+        }
+        let from_path = self.units[from as usize].path.clone();
+        if spec.starts_with("./") || spec.starts_with("../") {
+            let Some(from_dir) = from_path.parent() else { return false };
+            let Some(joined) = lexical_join(from_dir, spec) else { return false };
+            if joined.extension().is_some_and(|e| e == WASM_EXT || e == NODE_EXT) {
+                return false;
+            }
+            let known_source_ext = joined.extension().is_some_and(|e| {
+                let s = e.to_string_lossy();
+                SOURCE_EXTS.contains(&s.as_ref()) || s == JSON_EXT
+            });
+            let nested_pkg_dir = !known_source_ext && joined.join("package.json").is_file();
+            if !nested_pkg_dir {
+                let Some(target_parent) = joined.parent() else { return false };
+                let Some(pkg_root) = self.cached_package_root(target_parent) else { return false };
+                let se = self.cached_side_effects(&pkg_root);
+                return !path_has_side_effects_in_pkg(&pkg_root, &joined, &se);
+            }
+        }
+        let resolved = if type_only {
+            self.dts
+                .resolve_dts(&from_path, spec)
+                .or_else(|_| self.resolver.resolve_file(&from_path, spec))
+        } else {
+            self.resolver.resolve_file(&from_path, spec)
+        };
+        let Ok(res) = resolved else {
+            return false;
+        };
+        let target = absolute(res.path());
+        if target.extension().is_some_and(|e| e == WASM_EXT || e == NODE_EXT) {
+            return false;
+        }
+        let Some(target_parent) = target.parent() else { return false };
+        let Some(pkg_root) = self.cached_package_root(target_parent) else { return false };
+        let se = self.cached_side_effects(&pkg_root);
+        !exact_path_has_side_effects_in_pkg(&pkg_root, &target, &se)
+    }
+
+    fn cached_package_root(&mut self, dir: &Path) -> Option<PathBuf> {
+        if let Some(cached) = self.dir_pkg_root.get(dir) {
+            return cached.clone();
+        }
+        let mut visited: Vec<PathBuf> = Vec::new();
+        let mut cur: Option<&Path> = Some(dir);
+        let found = loop {
+            let Some(d) = cur else { break None };
+            if let Some(cached) = self.dir_pkg_root.get(d) {
+                break cached.clone();
+            }
+            if d.file_name().and_then(|n| n.to_str()) == Some("node_modules") {
+                break None;
+            }
+            visited.push(d.to_path_buf());
+            if d.join("package.json").is_file() {
+                break Some(d.to_path_buf());
+            }
+            cur = d.parent();
+        };
+        for d in visited {
+            self.dir_pkg_root.insert(d, found.clone());
+        }
+        found
+    }
+
+    fn cached_side_effects(&mut self, pkg_root: &Path) -> SideEffects {
+        if let Some(cached) = self.pkg_side_effects.get(pkg_root) {
+            return cached.clone();
+        }
+        let parsed = parse_package_side_effects(pkg_root);
+        self.pkg_side_effects.insert(pkg_root.to_path_buf(), parsed.clone());
+        parsed
+    }
     /// A file a worker may be started on that no `new Worker` imported by
     /// name is written around: one a `new URL("./w.ts", import.meta.url)`
     /// names, which a worker handed a value may run, or one written at a
@@ -1629,6 +2076,9 @@ impl<'a> Loader<'a> {
             return;
         }
         let Some(dep) = self.dep(&file, &spec, from, span, DependencyUse::Value) else { return };
+        if let Dep::File(f) = dep {
+            self.add_demand(f, &Demand::All);
+        }
         let edge = format!("{ENTRY_EDGE}{spec}");
         let unit = &mut self.units[from as usize];
         unit.worker_specs.insert(key, edge.clone());
@@ -1947,6 +2397,8 @@ impl<'a> Loader<'a> {
         self.record_dts_root(&code, &decl);
         if let Some(d) = self.add(&decl, Some((from, span))) {
             self.units[id as usize].types = Some(d);
+            let existing = self.demanded[id as usize].clone();
+            self.add_demand(d, &existing);
         }
     }
 
@@ -2123,6 +2575,7 @@ impl<'a> Loader<'a> {
                 }
             };
             let Some(f) = self.add(&resolved, Some((from, span))) else { continue };
+            self.add_demand(f, &Demand::All);
             self.units[from as usize].deps.push((format!("\0wasm:{}:{module}", display), Dep::File(f)));
             *bind = crate::wasm::Bind::Module { file: f, name };
         }
@@ -2217,6 +2670,7 @@ impl<'a> Loader<'a> {
         if let Some(dts_path) = declared {
             let display = shortest(&path);
             let dts = self.add(&dts_path, Some((from, span)))?;
+            self.add_demand(dts, &Demand::All);
             let id = self.addons.len() as u32;
             self.by_napi.insert(path.clone(), id);
             self.addons.push(Addon { id, path, display, dts });
@@ -2273,6 +2727,7 @@ impl<'a> Loader<'a> {
         };
         let display = shortest(&path);
         let dts = self.add(&dts_path, Some((from, span)))?;
+        self.add_demand(dts, &Demand::All);
         let id = self.addons.len() as u32;
         self.by_napi.insert(path.clone(), id);
         self.addons.push(Addon { id, path, display, dts });
@@ -2462,6 +2917,13 @@ impl<'a> Loader<'a> {
             worklet_specs: HashMap::default(),
             worklet: false,
         });
+        self.demanded.push(Demand::default());
+        self.scanned.push(false);
+        self.demand_queued.push(false);
+        self.has_reexports.push(false);
+        self.reexports.push(Vec::new());
+        self.dep_ranks.push(HashMap::default());
+        self.needs_dep_sort.push(false);
         id
     }
 
@@ -2495,6 +2957,9 @@ impl<'a> Loader<'a> {
                 let key = format!("\0reference:{spec}");
                 if self.units[id as usize].dep(&key).is_some() { continue; }
                 if let Some(dep) = self.dep(&path, &spec, id, span, DependencyUse::Reference) {
+                    if let Dep::File(f) = dep {
+                        self.add_demand(f, &Demand::All);
+                    }
                     self.units[id as usize].deps.push((key, dep));
                 }
             }
@@ -2509,6 +2974,7 @@ impl<'a> Loader<'a> {
         let program = self.ambient_program(source_file, declaration.span, None);
         let source = &self.units[source_file as usize];
         let owner = self.register_program(source.path.clone(), source.source, program, false, Some(spec.to_string()));
+        self.add_demand(owner, &Demand::All);
         self.ambient_units.insert(spec.to_string(), owner);
         self.extend_ambient_unit(spec, owner);
         Some(owner)
@@ -2521,6 +2987,7 @@ impl<'a> Loader<'a> {
             let program = self.ambient_program(source_file, declaration.span, declaration.body.as_deref());
             let source = &self.units[source_file as usize];
             let part = self.register_program(source.path.clone(), source.source, program, false, Some(spec.to_string()));
+            self.add_demand(part, &Demand::All);
             self.units[part as usize].ambient_parent = Some(owner);
             let module = &mut self.units[owner as usize];
             module.ambient_parts.push(part);
@@ -2602,6 +3069,8 @@ impl<'a> Loader<'a> {
         // second question about the same path would answer the same absence.
         self.resolver.clear_cache();
         self.dts.clear_cache();
+        self.dir_pkg_root.clear();
+        self.pkg_side_effects.clear();
         true
     }
 
@@ -2609,6 +3078,213 @@ impl<'a> Loader<'a> {
     fn err(&mut self, file: FileId, span: Span, msg: String) {
         self.errors.push(Error::new(file, span, msg));
     }
+}
+
+/// Parses the `"sideEffects"` field of `pkg_dir/package.json`.
+///
+/// Conservative by default: any missing, malformed, or unrecognized value
+/// returns `SideEffects::All` so nothing is ever pruned unsafely.
+fn parse_package_side_effects(pkg_dir: &Path) -> SideEffects {
+    let Ok(text) = std::fs::read_to_string(pkg_dir.join("package.json")) else {
+        return SideEffects::All;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return SideEffects::All;
+    };
+    let Some(se) = val.get("sideEffects") else {
+        return SideEffects::All;
+    };
+    match se {
+        serde_json::Value::Bool(false) => SideEffects::None,
+        serde_json::Value::Array(items) => {
+            let mut pats = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return SideEffects::All;
+                };
+                pats.push(s.to_string());
+            }
+            if pats.is_empty() {
+                SideEffects::None
+            } else {
+                SideEffects::Patterns(pats)
+            }
+        }
+        _ => SideEffects::All,
+    }
+}
+
+/// Joins a relative specifier onto `base_dir` lexically without touching the filesystem.
+fn lexical_join(base_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let mut out = base_dir.to_path_buf();
+    for c in Path::new(rel).components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn rel_forward_slash(pkg_root: &Path, target: &Path) -> Option<String> {
+    let rel = target.strip_prefix(pkg_root).ok()?;
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn exact_path_has_side_effects_in_pkg(pkg_root: &Path, target: &Path, se: &SideEffects) -> bool {
+    match se {
+        SideEffects::All => true,
+        SideEffects::None => false,
+        SideEffects::Patterns(pats) => {
+            let Some(rel) = rel_forward_slash(pkg_root, target) else {
+                return true;
+            };
+            pats.iter().any(|p| side_effects_pattern_matches(p, &rel))
+        }
+    }
+}
+
+fn path_has_side_effects_in_pkg(pkg_root: &Path, joined: &Path, se: &SideEffects) -> bool {
+    match se {
+        SideEffects::All => true,
+        SideEffects::None => false,
+        SideEffects::Patterns(pats) => {
+            let Some(rel) = rel_forward_slash(pkg_root, joined) else {
+                return true;
+            };
+            let matches_any = |candidate: &str| pats.iter().any(|p| side_effects_pattern_matches(p, candidate));
+            if matches_any(&rel) {
+                return true;
+            }
+            if let Some(stem) = rel.strip_suffix(".js") {
+                return [".ts", ".tsx", ".d.ts"]
+                    .iter()
+                    .any(|ext| matches_any(&format!("{stem}{ext}")));
+            }
+            if let Some(stem) = rel.strip_suffix(".mjs") {
+                return [".mts", ".d.mts", ".d.ts"]
+                    .iter()
+                    .any(|ext| matches_any(&format!("{stem}{ext}")));
+            }
+            if let Some(stem) = rel.strip_suffix(".cjs") {
+                return [".cts", ".d.cts", ".d.ts"]
+                    .iter()
+                    .any(|ext| matches_any(&format!("{stem}{ext}")));
+            }
+            if rel.ends_with(".ts")
+                || rel.ends_with(".tsx")
+                || rel.ends_with(".mts")
+                || rel.ends_with(".cts")
+                || rel.ends_with(".jsx")
+                || rel.ends_with(".json")
+            {
+                return false;
+            }
+            const ALL_EXTS: &[&str] = &[
+                "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "d.ts", "d.mts", "d.cts", "json",
+            ];
+            ALL_EXTS.iter().any(|ext| {
+                matches_any(&format!("{rel}.{ext}")) || matches_any(&format!("{rel}/index.{ext}"))
+            })
+        }
+    }
+}
+
+/// Whether `rel_path` (package-relative, forward-slash separated) matches a
+/// `package.json` `"sideEffects"` pattern (Webpack / esbuild / Rollup rules).
+fn side_effects_pattern_matches(pattern: &str, rel_path: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if !pattern.contains('/') {
+        let base = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        glob_match(pattern, base)
+    } else {
+        let pat = pattern
+            .strip_prefix("./")
+            .or_else(|| pattern.strip_prefix('/'))
+            .unwrap_or(pattern);
+        glob_match(pat, rel_path)
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    glob_match_braces(pattern, text, 0)
+}
+
+fn glob_match_braces(pattern: &str, text: &str, depth: u8) -> bool {
+    if depth < 4
+        && let Some(open) = pattern.find('{')
+        && let Some(rel_close) = pattern[open + 1..].find('}')
+    {
+        let close = open + 1 + rel_close;
+        let prefix = &pattern[..open];
+        let suffix = &pattern[close + 1..];
+        let body = &pattern[open + 1..close];
+        if !body.contains('{') {
+            return body
+                .split(',')
+                .any(|alt| glob_match_braces(&format!("{prefix}{alt}{suffix}"), text, depth + 1));
+        }
+    }
+    glob_match_bytes(pattern.as_bytes(), text.as_bytes())
+}
+
+fn glob_match_bytes(pat: &[u8], text: &[u8]) -> bool {
+    let plen = pat.len();
+    let tlen = text.len();
+    if plen > 512 || tlen > 512 {
+        return true;
+    }
+    let stride = tlen + 1;
+    let mut memo = vec![0u8; (plen + 1) * stride];
+
+    fn rec(pat: &[u8], text: &[u8], pi: usize, ti: usize, stride: usize, memo: &mut [u8]) -> bool {
+        let idx = pi * stride + ti;
+        match memo[idx] {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let res = if pi == pat.len() {
+            ti == text.len()
+        } else if pat[pi..].starts_with(b"**/") {
+            rec(pat, text, pi + 3, ti, stride, memo)
+                || text[ti..]
+                    .iter()
+                    .position(|&b| b == b'/')
+                    .is_some_and(|off| rec(pat, text, pi, ti + off + 1, stride, memo))
+        } else if pat[pi..].starts_with(b"**") {
+            rec(pat, text, pi + 2, ti, stride, memo)
+                || (ti < text.len() && rec(pat, text, pi, ti + 1, stride, memo))
+        } else if pat[pi] == b'*' {
+            rec(pat, text, pi + 1, ti, stride, memo)
+                || (ti < text.len() && text[ti] != b'/' && rec(pat, text, pi, ti + 1, stride, memo))
+        } else if pat[pi] == b'?' {
+            ti < text.len() && text[ti] != b'/' && rec(pat, text, pi + 1, ti + 1, stride, memo)
+        } else {
+            ti < text.len() && pat[pi] == text[ti] && rec(pat, text, pi + 1, ti + 1, stride, memo)
+        };
+        memo[idx] = if res { 2 } else { 1 };
+        res
+    }
+
+    rec(pat, text, 0, 0, stride, &mut memo)
 }
 
 /// `node:fs` and `fs` name the same module; anything else is not one we have.
@@ -2954,7 +3630,9 @@ fn references(program: &Program<'_>, source: &str) -> Vec<(String, Span)> {
 struct Scan {
     globals: HashSet<&'static str>,
     type_imports: Vec<(String, String)>,
-    specs: Vec<(String, Span)>,
+    specs: Vec<(String, Span, usize)>,
+    spec_demands: HashMap<String, Demand>,
+    reexports: Vec<ReexportEdge>,
     values: HashSet<String>,
     body: HashSet<String>,
     workers: HashMap<String, String>,
@@ -2986,6 +3664,9 @@ fn specifiers<'a>(
         globals: HashSet::default(),
         eval: crate::compilation::Eval { compilation, file: &unit.path, semantic: sem, bindings: &unit.bindings },
         out: Vec::new(),
+        spec_demands: HashMap::default(),
+        reexports: Vec::new(),
+        pos: 0,
         type_imports: Vec::new(),
         declaration,
         values: HashSet::default(),
@@ -3018,6 +3699,8 @@ fn specifiers<'a>(
         globals: v.globals,
         type_imports: v.type_imports,
         specs: v.out,
+        spec_demands: v.spec_demands,
+        reexports: v.reexports,
         values: v.values,
         body,
         workers: v.workers,
@@ -3035,7 +3718,10 @@ struct Specs<'a, 'e> {
     type_imports: Vec<(String, String)>,
     declaration: bool,
     ambient_declarations: bool,
-    out: Vec<(String, Span)>,
+    out: Vec<(String, Span, usize)>,
+    spec_demands: HashMap<String, Demand>,
+    reexports: Vec<ReexportEdge>,
+    pos: usize,
     /// The specifiers this file reaches for a *value*, which is what decides
     /// evaluation order. `import type { T } from "./t"` reaches for a type and
     /// nothing runs on the way, so an edge that is only ever that one is not
@@ -3161,7 +3847,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             // In a module this is an augmentation, which names a module the
             // way a type-only import does: `tsc` resolves it whether or not
             // the file imports it, and the merge needs its types loaded.
-            self.out.push((declaration.id.value.to_string(), declaration.id.span));
+            self.push_spec(declaration.id.value.to_string(), declaration.id.span, Demand::All);
             walk::walk_ts_external_module_declaration(self, declaration);
         }
     }
@@ -3214,7 +3900,8 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
                 }
             }
         }
-        self.out.push((spec, it.source.span));
+        let demand = demand_for_import(it);
+        self.push_spec(spec, it.source.span, demand);
     }
 
     /// `new Worker("./work.ts")`, which names a file the way an import does.
@@ -3329,11 +4016,27 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         let type_only = it.export_kind.is_type()
             || (!it.specifiers.is_empty()
                 && it.specifiers.iter().all(|s| s.export_kind.is_type()));
-        if !type_only {
-            self.values.insert(spec.clone());
-            self.eager.insert(spec.clone());
-        }
-        self.out.push((spec, it.source.span));
+        let specs: Vec<(String, String, bool)> = it
+            .specifiers
+            .iter()
+            .map(|s| {
+                (
+                    s.exported.name().to_string(),
+                    s.local.name().to_string(),
+                    it.export_kind.is_type() || s.export_kind.is_type(),
+                )
+            })
+            .collect();
+        let written_pos = self.next_pos();
+        self.reexports.push(ReexportEdge {
+            spec,
+            span: it.source.span,
+            type_only,
+            written_pos,
+            kind: ReexportKind::Named(specs),
+            forwarded: Demand::default(),
+            activated: false,
+        });
     }
 
     /// `export { a, b }` of bindings the module already has is a live binding
@@ -3349,11 +4052,21 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
 
     fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
         let spec = it.source.value.to_string();
-        if !it.export_kind.is_type() {
-            self.values.insert(spec.clone());
-            self.eager.insert(spec.clone());
-        }
-        self.out.push((spec, it.source.span));
+        let type_only = it.export_kind.is_type();
+        let kind = match &it.exported {
+            Some(alias) => ReexportKind::Namespace(alias.name().to_string()),
+            None => ReexportKind::Star,
+        };
+        let written_pos = self.next_pos();
+        self.reexports.push(ReexportEdge {
+            spec,
+            span: it.source.span,
+            type_only,
+            written_pos,
+            kind,
+            forwarded: Demand::default(),
+            activated: false,
+        });
     }
 
     /// `import("pkg").Name` in a type position, which is how a generated
@@ -3371,7 +4084,15 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
         if it.qualifier.is_none() && crate::api::libs::node_source(&spec).is_some() {
             self.values.insert(spec.clone());
         }
-        self.out.push((spec, it.source.span));
+        let demand = match &it.qualifier {
+            Some(q) => {
+                let mut names = HashSet::default();
+                names.insert(import_type_root_name(q).to_string());
+                Demand::Names(names)
+            }
+            None => Demand::All,
+        };
+        self.push_spec(spec, it.source.span, demand);
         walk::walk_ts_import_type(self, it);
     }
 
@@ -3380,7 +4101,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             Expression::StringLiteral(s) => {
                 self.values.insert(s.value.to_string());
                 self.eager.insert(s.value.to_string());
-                self.out.push((s.value.to_string(), s.span));
+                self.push_spec(s.value.to_string(), s.span, Demand::All);
             }
             other => self.errors.push(Error::new(
                 self.file,
@@ -3418,7 +4139,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
                     Some(Argument::StringLiteral(s)) => {
                         self.values.insert(s.value.to_string());
                         self.eager.insert(s.value.to_string());
-                        self.out.push((s.value.to_string(), s.span));
+                        self.push_spec(s.value.to_string(), s.span, Demand::All);
                     }
                     Some(other) => self.errors.push(Error::new(
                         self.file,
@@ -3445,7 +4166,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             {
                 self.values.insert(spec.to_string());
                 self.eager.insert(spec.to_string());
-                self.out.push((spec.to_string(), s.span));
+                self.push_spec(spec.to_string(), s.span, Demand::All);
             }
         }
         walk::walk_call_expression(self, it);
@@ -3453,6 +4174,17 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
 }
 
 impl<'a> Specs<'a, '_> {
+    fn next_pos(&mut self) -> usize {
+        let p = self.pos;
+        self.pos += 1;
+        p
+    }
+
+    fn push_spec(&mut self, spec: String, span: Span, demand: Demand) {
+        let pos = self.next_pos();
+        self.spec_demands.entry(spec.clone()).or_default().merge(&demand);
+        self.out.push((spec, span, pos));
+    }
     /// The file `new Worker(...)` names, in either of the two spellings node
     /// resolves.
     ///
@@ -3490,7 +4222,7 @@ impl<'a> Specs<'a, '_> {
         let edge = format!("{ENTRY_EDGE}{resolved}");
         self.values.insert(edge.clone());
         self.workers.insert(worker_key(lit, relative), edge.clone());
-        self.out.push((edge, span));
+        self.push_spec(edge, span, Demand::All);
     }
 
     /// The file `audioWorklet.addModule(...)` names, under the rules a worker's
@@ -3519,7 +4251,36 @@ impl<'a> Specs<'a, '_> {
         let edge = format!("{ENTRY_EDGE}{resolved}");
         self.values.insert(edge.clone());
         self.worklets.insert(worker_key(lit, relative), edge.clone());
-        self.out.push((edge, span));
+        self.push_spec(edge, span, Demand::All);
+    }
+}
+
+fn demand_for_import(it: &ImportDeclaration<'_>) -> Demand {
+    let Some(specs) = &it.specifiers else {
+        return Demand::All;
+    };
+    if specs.is_empty() {
+        return Demand::All;
+    }
+    let mut names = HashSet::default();
+    for s in specs {
+        match s {
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => return Demand::All,
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
+                names.insert("default".to_string());
+            }
+            ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                names.insert(named.imported.name().to_string());
+            }
+        }
+    }
+    Demand::Names(names)
+}
+
+fn import_type_root_name<'a>(q: &TSImportTypeQualifier<'a>) -> &'a str {
+    match q {
+        TSImportTypeQualifier::Identifier(id) => id.name.as_str(),
+        TSImportTypeQualifier::QualifiedName(n) => import_type_root_name(&n.left),
     }
 }
 

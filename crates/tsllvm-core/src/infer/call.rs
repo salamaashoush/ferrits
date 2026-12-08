@@ -7347,6 +7347,125 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// `Array.prototype.slice.call(receiver, start?, end?)` (and `[].slice.call`).
+    fn tc_array_prototype_slice_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
+        if c.arguments.is_empty() {
+            self.err(c.span, "`Array.prototype.slice.call` needs a receiver argument");
+            return Ty::Error;
+        }
+        if c.arguments.len() > 3 {
+            self.err(
+                c.span,
+                format!(
+                    "`Array.prototype.slice.call` expects 1..=3 argument(s), got {}",
+                    c.arguments.len()
+                ),
+            );
+            return Ty::Error;
+        }
+        let Some(recv_expr) = c.arguments[0].as_expression() else {
+            self.err(
+                c.arguments[0].span(),
+                "spread arguments are not supported in `Array.prototype.slice.call`",
+            );
+            return Ty::Error;
+        };
+        let source_hint = hint.filter(|h| matches!(h.inner(), Ty::Array(_)));
+        let recv_ty = self.tc_expr(recv_expr, source_hint);
+        let opt_num = Ty::Num.opt();
+        for arg in c.arguments.iter().skip(1) {
+            let Some(e) = arg.as_expression() else {
+                self.err(
+                    arg.span(),
+                    "spread arguments are not supported in `Array.prototype.slice.call`",
+                );
+                return Ty::Error;
+            };
+            let got = self.tc_expr(e, Some(&opt_num));
+            self.check(e.span(), &got, &opt_num);
+        }
+        if matches!(recv_ty, Ty::Error) {
+            return Ty::Error;
+        }
+        if recv_ty.is_opt() {
+            self.err(
+                recv_expr.span(),
+                format!("`Array.prototype.slice.call` cannot take a `{}`", self.a.show(&recv_ty)),
+            );
+            return Ty::Error;
+        }
+        match recv_ty.inner() {
+            Ty::Never => Ty::Never,
+            Ty::Array(elem) => Ty::Array(Arc::clone(elem)),
+            Ty::Arguments => Ty::Array(Arc::new(Ty::Any)),
+            Ty::TemplateStrings | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                Ty::Array(Arc::new(Ty::Str))
+            }
+            Ty::TypedArray(p) => Ty::Array(Arc::new(p.elem_ty())),
+            Ty::Unknown => Ty::Array(Arc::new(if matches!(recv_ty, Ty::Any) {
+                Ty::Any
+            } else {
+                Ty::Unknown
+            })),
+            Ty::Tuple(parts) => {
+                let elem = if parts.is_empty() {
+                    match hint.map(Ty::inner) {
+                        Some(Ty::Array(x)) => (**x).clone(),
+                        _ => Ty::Never,
+                    }
+                } else {
+                    let mut up = super::UnionParts::default();
+                    for p in parts.iter() {
+                        self.collect_member(p.clone(), &mut up);
+                    }
+                    self.assemble_union(recv_expr.span(), up)
+                };
+                Ty::Array(Arc::new(elem))
+            }
+            other => {
+                self.err(
+                    recv_expr.span(),
+                    format!("`Array.prototype.slice.call` cannot take a `{}`", self.a.show(other)),
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    /// The method of `Array.prototype.M.call(...)` (or `[].M.call(...)` for
+    /// `"map"` and `"slice"`), where the callee is written so. Returns
+    /// `Some((method, Some(array_id)))` for `Array.prototype.M.call` so callers
+    /// can verify `Array` is not shadowed, and `Some((method, None))` for
+    /// `[].M.call`.
+    pub(crate) fn array_prototype_call<'x>(
+        callee: &'x Expression<'a>,
+    ) -> Option<(&'x str, Option<&'x IdentifierReference<'a>>)> {
+        let Expression::StaticMemberExpression(call) = callee.without_parentheses() else {
+            return None;
+        };
+        if call.property.name != "call" {
+            return None;
+        }
+        let Expression::StaticMemberExpression(method) = call.object.without_parentheses() else {
+            return None;
+        };
+        let name = method.property.name.as_str();
+        match method.object.without_parentheses() {
+            Expression::StaticMemberExpression(proto) if proto.property.name == "prototype" => {
+                let Expression::Identifier(array) = proto.object.without_parentheses() else {
+                    return None;
+                };
+                (array.name == "Array").then_some((name, Some(&**array)))
+            }
+            Expression::ArrayExpression(arr)
+                if arr.elements.is_empty() && matches!(name, "map" | "slice") =>
+            {
+                Some((name, None))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether `name` is the iteration member a value of this type answers
     /// itself from.
     pub(crate) fn iterates_itself(recv: &Ty, name: &str) -> bool {
@@ -7892,25 +8011,34 @@ impl<'a> Infer<'a> {
         // element in order, which is `Array.from(bytes, f)` with the same two
         // arguments. A callback that takes the receiver third is handed the
         // value itself there, which no copy is.
-        if let Some((method, array)) = array_prototype_call(&c.callee)
-            && self.sym_of(array).is_none()
+        //
+        // `Array.prototype.slice.call(recv, start?, end?)` (and `[].slice.call`):
+        // slices an array, `arguments`, tuple, string, typed array, or unknown
+        // value into a plain array.
+        if let Some((method, array)) = Self::array_prototype_call(&c.callee)
+            && array.is_none_or(|id| self.sym_of(id).is_none())
         {
-            if method != "map" {
-                self.err(c.span, format!("`Array.prototype.{method}.call` is not built; `Array.from` and the method are"));
-                return Ty::Error;
-            }
-            if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression())
-                && match cb.without_parentheses() {
-                    Expression::ArrowFunctionExpression(f) => f.params.items.len() > 2 || f.params.rest.is_some(),
-                    Expression::FunctionExpression(f) => f.params.items.len() > 2 || f.params.rest.is_some(),
-                    _ => false,
+            match method {
+                "map" => {
+                    if let Some(cb) = c.arguments.get(1).and_then(|a| a.as_expression())
+                        && match cb.without_parentheses() {
+                            Expression::ArrowFunctionExpression(f) => f.params.items.len() > 2 || f.params.rest.is_some(),
+                            Expression::FunctionExpression(f) => f.params.items.len() > 2 || f.params.rest.is_some(),
+                            _ => false,
+                        }
+                    {
+                        self.err(cb.span(), "`Array.prototype.map.call` hands its callback the value it was lent to as the third argument, which is not built; read it from the outer binding instead");
+                        return Ty::Error;
+                    }
+                    self.a.array_prototype_maps.insert((self.scope, c.node_id()));
+                    return self.tc_array_from(c, hint);
                 }
-            {
-                self.err(cb.span(), "`Array.prototype.map.call` hands its callback the value it was lent to as the third argument, which is not built; read it from the outer binding instead");
-                return Ty::Error;
+                "slice" => return self.tc_array_prototype_slice_call(c, hint),
+                _ => {
+                    self.err(c.span, format!("`Array.prototype.{method}.call` is not built; `Array.from` and the method are"));
+                    return Ty::Error;
+                }
             }
-            self.a.array_prototype_maps.insert((self.scope, c.node_id()));
-            return self.tc_array_from(c, hint);
         }
         if let Some((generic, public)) = self.generic_alias(&c.callee) {
             if let Some(symbol) = self.value_symbol(&c.callee) { self.a.captured.insert(symbol); }
@@ -10103,16 +10231,4 @@ fn flat_map_answer(cb: &Expression<'_>, want: Option<Ty>) -> Ty {
 fn returns_list(stmts: &[Statement<'_>]) -> bool {
     stmts.iter().any(|s| matches!(s, Statement::ReturnStatement(r)
         if r.argument.as_ref().is_some_and(|e| matches!(e.without_parentheses(), Expression::ArrayExpression(_)))))
-}
-
-/// The method of `Array.prototype.M.call(...)`, where the callee is written so.
-pub(crate) fn array_prototype_call<'x, 'a>(callee: &'x Expression<'a>) -> Option<(&'x str, &'x IdentifierReference<'a>)> {
-    let Expression::StaticMemberExpression(call) = callee else { return None };
-    if call.property.name != "call" {
-        return None;
-    }
-    let Expression::StaticMemberExpression(method) = &call.object else { return None };
-    let Expression::StaticMemberExpression(proto) = &method.object else { return None };
-    let Expression::Identifier(array) = &proto.object else { return None };
-    (array.name == "Array" && proto.property.name == "prototype").then_some((method.property.name.as_str(), &**array))
 }

@@ -1072,6 +1072,11 @@ impl<'a> Builder<'a> {
         if self.a.array_prototype_maps.contains(&(self.scope, node)) {
             return self.array_from(c, ty, repr, c.span);
         }
+        if let Some(("slice", array)) = crate::infer::Infer::array_prototype_call(&c.callee)
+            && array.is_none_or(|id| self.sym_of_ref(id).is_none())
+        {
+            return self.array_prototype_slice_call(c, ty, repr, c.span);
+        }
         // A callee that binds nothing, read under a `@ts-ignore`: the read
         // throws before any argument is evaluated, as node's does.
         if let Expression::Identifier(id) = &c.callee
@@ -2914,6 +2919,138 @@ impl<'a> Builder<'a> {
             );
             return self.array_from_map(Some((src, ty)), len, cb, &answer, span);
         }
+        Ok((rv, ty, repr))
+    }
+
+    /// `Array.prototype.slice.call(receiver, start?, end?)` (and `[].slice.call`).
+    ///
+    /// Evaluates the arguments left-to-right, converts non-array receivers into
+    /// an array payload where needed, and delegates clamping and copying to
+    /// `ts_array_slice`.
+    fn array_prototype_slice_call(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(recv_expr) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            return err(self.file, span, "`Array.prototype.slice.call` needs a receiver argument");
+        };
+        let (rv, rt, rr) = self.expr(recv_expr)?;
+        if matches!(rt.inner(), Ty::Never) {
+            return Ok((RValue::Use(zero_of(&ty, repr)), ty, repr));
+        }
+        let recv = self.materialise(rv, rt.clone(), rr);
+        let later_after_recv = self.rest_impure(c.arguments[1..].iter().map(|a| a.as_expression()));
+        let recv = self.snapshot(recv, &rt, rr, later_after_recv);
+
+        let zero = Operand::Const(Const::F64(0f64.to_bits()));
+        let opt_num = Ty::Num.opt();
+        let from = match c.arguments.get(1) {
+            Some(arg) => {
+                let Some(e) = arg.as_expression() else {
+                    return err(self.file, span, "spread arguments are not supported yet in the MIR builder");
+                };
+                let (rv, t, r) = self.expr_as(e, &opt_num, Repr::F64)?;
+                let o = self.materialise(rv, t.clone(), r);
+                let later = self.rest_impure(c.arguments[2..].iter().map(|a| a.as_expression()));
+                self.snapshot(o, &t, r, later)
+            }
+            None => zero.clone(),
+        };
+        let to = match c.arguments.get(2) {
+            Some(arg) => {
+                let Some(e) = arg.as_expression() else {
+                    return err(self.file, span, "spread arguments are not supported yet in the MIR builder");
+                };
+                let (rv, t, r) = self.expr_as(e, &opt_num, Repr::F64)?;
+                self.materialise(rv, t, r)
+            }
+            None => zero,
+        };
+        let has_to = Operand::Const(Const::Bool(c.arguments.len() > 2));
+
+        let arr = match rt.inner().widen_lits() {
+            Ty::Array(_) | Ty::Arguments | Ty::TemplateStrings => recv,
+            Ty::Str => {
+                let empty_str = Operand::Const(Const::Str(self.intern("")));
+                let no_limit = Operand::Const(Const::F64((-1.0f64).to_bits()));
+                let units_ty = Ty::Array(Arc::new(Ty::Str));
+                let units = self.rt_call(
+                    "ts_str_split",
+                    vec![recv, empty_str, no_limit],
+                    units_ty.clone(),
+                    Repr::F64,
+                );
+                self.into_temp(units, units_ty, Repr::F64)
+            }
+            Ty::Tuple(parts) => {
+                let Some(&tshape) = self.a.tuple_shape.get(parts.as_slice()) else {
+                    return err(self.file, span, "unknown tuple layout");
+                };
+                let Ty::Array(elem) = ty.inner().clone() else {
+                    return err(self.file, span, "`Array.prototype.slice.call` should answer an array");
+                };
+                let elem = (*elem).clone();
+                let er = self.elem_r(&elem);
+                let arr = self.into_temp(
+                    RValue::Array { elem: elem.clone(), elem_repr: er, items: vec![], on_stack: false },
+                    ty.clone(),
+                    Repr::F64,
+                );
+                let Some(base) = recv.local() else {
+                    return err(self.file, span, "`Array.prototype.slice.call` needs its tuple in a local");
+                };
+                for (index, part) in parts.iter().enumerate() {
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: index as u32,
+                        owner: FieldOwner::Tuple(tshape),
+                    });
+                    let (rv, t, r) = self.convert(load, part.clone(), Repr::F64, &elem, er);
+                    let item = self.materialise(rv, t, r);
+                    self.push_array(&arr, item, &elem, er);
+                }
+                arr
+            }
+            Ty::TypedArray(p) => {
+                let elem = p.elem_ty();
+                if p.is_float() {
+                    self.runtime_array(&elem, "Array.prototype.slice.call", span)?;
+                }
+                let er = self.elem_r(&elem);
+                let (size, _) = elem.layout(er, self.a.target);
+                let seed = self.rt_call(
+                    "ts_array_new",
+                    vec![
+                        Operand::Const(Const::Int(size as i64)),
+                        Operand::Const(Const::Int(0)),
+                        elem_ops_operand(&elem),
+                    ],
+                    ty.clone(),
+                    Repr::F64,
+                );
+                let arr = self.into_temp(seed, ty.clone(), Repr::F64);
+                let Some(dst) = arr.local() else {
+                    return err(self.file, span, "`Array.prototype.slice.call` needs its answer in a local");
+                };
+                self.append_all(dst, recv, &elem, er, span)?;
+                arr
+            }
+            Ty::Unknown => {
+                let from_unk = self.array_from_unknown(recv, ty.clone(), span)?;
+                self.into_temp(from_unk, ty.clone(), Repr::F64)
+            }
+            other => {
+                return err(
+                    self.file,
+                    span,
+                    format!("`Array.prototype.slice.call` over {other} is not supported yet in the MIR builder"),
+                );
+            }
+        };
+        let rv = self.rt_call("ts_array_slice", vec![arr, from, to, has_to], ty.clone(), repr);
         Ok((rv, ty, repr))
     }
 

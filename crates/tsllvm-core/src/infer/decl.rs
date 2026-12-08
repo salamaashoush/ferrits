@@ -723,6 +723,7 @@ impl<'a> Infer<'a> {
                             }
                             continue;
                         }
+                        None => continue,
                         _ => {
                             self.err(d.span, "`export *` from this module is not supported");
                             continue;
@@ -11219,6 +11220,7 @@ impl<'a> Infer<'a> {
             let mut getters = HashMap::default();
             let mut setters = HashMap::default();
             let mut ctor = None;
+            let mut ctor_fn: Option<&'a Function<'a>> = None;
             let mut ctor_repr = vec![];
             let mut ctor_min = 0usize;
             let mut ctor_rest = false;
@@ -11679,18 +11681,7 @@ impl<'a> Infer<'a> {
                                         ahead += 1;
                                     }
                                 }
-                                // `Object.defineProperty(this, k, { value,
-                                // enumerable: false })` in the body declares
-                                // a field the same way `this.k = value`
-                                // would, and one that does not enumerate.
-                                for (fname, ty, enumerable) in self.defined_own_fields(f, &params) {
-                                    if !fields.iter().any(|f| f.name == fname) {
-                                        fields.push(Field { optional: false, name: fname.clone(), ty, repr: Repr::Int });
-                                    }
-                                    if !enumerable {
-                                        hidden.insert(fname);
-                                    }
-                                }
+                                ctor_fn = Some(f);
                                 ctor_repr = vec![Repr::Int; params.len()];
                                 ctor_min = min_args;
                                 ctor_rest = f.params.rest.is_some();
@@ -12123,45 +12114,6 @@ impl<'a> Infer<'a> {
                 }
                 self.file = save;
             }
-            // Untyped JS classes (`.js`/`.mjs`/`.cjs`) often initialize fields
-            // only via `this.prop = expr` inside the constructor/methods or
-            // `ClassName.prop = expr` at module top level (e.g. esbuild static
-            // field lowering). Register any such own fields with `Ty::Error` so
-            // `infer_members` infers their types from the assignments once all
-            // declarations are in place.
-            if self.graph.unit(self.file).program.source_type.is_javascript() {
-                for (fname, in_ctor) in collect_js_this_writes(class) {
-                    if fields.iter().any(|f| f.name == fname)
-                        || getters.contains_key(&fname)
-                        || setters.contains_key(&fname)
-                        || methods.contains_key(&fname)
-                    {
-                        continue;
-                    }
-                    fields.push(Field {
-                        optional: !in_ctor,
-                        name: fname,
-                        ty: Ty::Error,
-                        repr: Repr::Int,
-                    });
-                }
-                let prog = &self.graph.unit(self.file).program;
-                for (sname, _) in collect_js_static_writes(prog, local) {
-                    if statics.iter().any(|f| f.name == sname)
-                        || static_methods.contains_key(&sname)
-                        || static_getters.contains_key(&sname)
-                        || static_setters.contains_key(&sname)
-                    {
-                        continue;
-                    }
-                    statics.push(Field {
-                        optional: false,
-                        name: sname,
-                        ty: Ty::Error,
-                        repr: Repr::Int,
-                    });
-                }
-            }
             // The `interface C` beside this `class C`. Its properties are
             // fields of the class, laid out after the class's own and
             // promising nothing about who writes them, which is exactly what
@@ -12207,6 +12159,65 @@ impl<'a> Infer<'a> {
                     }
                 }
                 fields.extend(extra);
+            }
+            // `Object.defineProperty(this, k, { value, enumerable: false })` in
+            // the constructor declares a field the same way `this.k = value`
+            // would, and one that does not enumerate. Run after all class,
+            // `.d.ts`, and companion interface fields are collected so a
+            // property already declared on the class (or inherited from a base)
+            // reuses its declared field type.
+            if let (Some(f), Some(params)) = (ctor_fn, ctor.as_deref()) {
+                for (fname, ty, enumerable) in self.defined_own_fields(&name, f, params, &fields) {
+                    let inherited = matches!(
+                        self.class_member_up(&name, &fname, 0),
+                        Some(ProjectionMember::Field(_))
+                    );
+                    if !inherited && !fields.iter().any(|fl| fl.name == fname) {
+                        fields.push(Field { optional: false, name: fname.clone(), ty, repr: Repr::Int });
+                    }
+                    if !enumerable {
+                        hidden.insert(fname);
+                    }
+                }
+            }
+            // Untyped JS classes (`.js`/`.mjs`/`.cjs`) often initialize fields
+            // only via `this.prop = expr` inside the constructor/methods or
+            // `ClassName.prop = expr` at module top level (e.g. esbuild static
+            // field lowering). Register any such own fields with `Ty::Error` so
+            // `infer_members` infers their types from the assignments once all
+            // declarations are in place.
+            if self.graph.unit(self.file).program.source_type.is_javascript() {
+                for (fname, in_ctor) in collect_js_this_writes(class) {
+                    if fields.iter().any(|f| f.name == fname)
+                        || getters.contains_key(&fname)
+                        || setters.contains_key(&fname)
+                        || methods.contains_key(&fname)
+                    {
+                        continue;
+                    }
+                    fields.push(Field {
+                        optional: !in_ctor,
+                        name: fname,
+                        ty: Ty::Error,
+                        repr: Repr::Int,
+                    });
+                }
+                let prog = &self.graph.unit(self.file).program;
+                for (sname, _) in collect_js_static_writes(prog, local) {
+                    if statics.iter().any(|f| f.name == sname)
+                        || static_methods.contains_key(&sname)
+                        || static_getters.contains_key(&sname)
+                        || static_setters.contains_key(&sname)
+                    {
+                        continue;
+                    }
+                    statics.push(Field {
+                        optional: false,
+                        name: sname,
+                        ty: Ty::Error,
+                        repr: Repr::Int,
+                    });
+                }
             }
             let mut own: HashSet<String> = fields.iter().map(|field| field.name.clone())
                 .chain(methods.keys().cloned()).chain(getters.keys().cloned())
@@ -12922,7 +12933,13 @@ impl<'a> Infer<'a> {
     /// a parameter has its declared type, a literal its own, and a field
     /// already declared the class's. Anything else is refused by name, since
     /// a slot has to have a type before an instance is laid out.
-    fn defined_own_fields(&mut self, f: &'a Function<'a>, params: &[Ty]) -> Vec<(String, Ty, bool)> {
+    fn defined_own_fields(
+        &mut self,
+        class_name: &str,
+        f: &'a Function<'a>,
+        params: &[Ty],
+        existing: &[Field],
+    ) -> Vec<(String, Ty, bool)> {
         let Some(body) = &f.body else { return Vec::new() };
         let mut calls: Vec<&'a CallExpression<'a>> = Vec::new();
         for st in &body.statements {
@@ -12961,17 +12978,37 @@ impl<'a> Infer<'a> {
                 self.err(descriptor.span, "a property defined on `this` needs a `value`");
                 continue;
             };
-            let ty = match value.without_parentheses() {
-                Expression::Identifier(id) => f
-                    .params
-                    .items
-                    .iter()
-                    .position(|p| matches!(&p.pattern, BindingPattern::BindingIdentifier(b) if b.name == id.name))
-                    .and_then(|i| params.get(i).cloned()),
-                Expression::StaticMemberExpression(m) if matches!(m.object, Expression::ThisExpression(_)) => {
-                    out.iter().find(|(n, _, _)| *n == m.property.name.as_str()).map(|(_, t, _)| t.clone())
-                }
-                other => literal_ty(other),
+            let ty = {
+                let declared_field = |field: &str| -> Option<Ty> {
+                    existing
+                        .iter()
+                        .find(|fl| fl.name == field)
+                        .map(|fl| fl.ty.clone())
+                        .or_else(|| match self.class_member_up(class_name, field, 0) {
+                            Some(ProjectionMember::Field(fl)) => Some(fl.ty.clone()),
+                            _ => None,
+                        })
+                };
+                declared_field(&name).or_else(|| match value.without_parentheses() {
+                    Expression::Identifier(id) => f
+                        .params
+                        .items
+                        .iter()
+                        .position(|p| matches!(&p.pattern, BindingPattern::BindingIdentifier(b) if b.name == id.name))
+                        .and_then(|i| params.get(i).cloned()),
+                    Expression::StaticMemberExpression(m)
+                        if matches!(m.object, Expression::ThisExpression(_)) =>
+                    {
+                        out.iter()
+                            .find(|(n, _, _)| *n == m.property.name.as_str())
+                            .map(|(_, t, _)| t.clone())
+                            .or_else(|| {
+                                declared_field(m.property.name.as_str())
+                                    .filter(|t| !matches!(t, Ty::Error))
+                            })
+                    }
+                    other => literal_ty(other),
+                })
             };
             let Some(ty) = ty else {
                 self.err(
