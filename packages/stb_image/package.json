@@ -1,0 +1,11 @@
+{
+  "name": "@tsllvm/stb_image",
+  "version": "2.34.0",
+  "private": true,
+  "description": "Zero-OS-dependency image decode (PNG/JPEG/BMP/TGA/GIF/PSD/PIC/PNM), encode (PNG/BMP/TGA/JPEG), and resize (stb_image v2.34, stb_image_write v1.19, stb_image_resize2 v2.51) packaged as a native tsllvm package.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./raw": "./src/raw.d.ts"
+  }
+}
