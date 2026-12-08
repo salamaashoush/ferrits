@@ -16,13 +16,13 @@ members! {
         // and a name arrived at by arithmetic leaves the answer unspellable.
         // A record is the other way round, every entry there holding the same
         // type, so a computed name is fine over one.
-        fn get(_, Str) -> _ from get_ty = Lower::Custom(crate::build::lower::reflect::statik);
-        fn set(_, Str, _) -> Bool = Lower::Custom(crate::build::lower::reflect::statik);
+        fn get(_, _) -> _ from get_ty = Lower::Custom(crate::build::lower::reflect::statik);
+        fn set(_, _, _) -> Bool = Lower::Custom(crate::build::lower::reflect::statik);
         // Neither of these needs the name written out: what they answer is a
         // boolean and a list of strings whatever it was.
-        fn has(_, Str) -> Bool = Lower::Custom(crate::build::lower::reflect::statik);
+        fn has(_, _) -> Bool = Lower::Custom(crate::build::lower::reflect::statik);
         fn ownKeys(_) -> [Str] = Lower::Custom(crate::build::lower::reflect::statik);
-        fn deleteProperty(_, Str) -> Bool =
+        fn deleteProperty(_, _) -> Bool =
             Lower::Custom(crate::build::lower::reflect::statik);
         // An object here has no prototype to read.
         fn getPrototypeOf(Str) -> Str =
@@ -46,6 +46,40 @@ fn apply_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let Some(target) = args.first() else {
         return Err("`Reflect.apply` needs a target function, a `this` value, and an argument list".into());
     };
+    if let Ty::Sum(_) = target.inner()
+        && let Some(members) = r.tagged_members(target.inner())
+        && !members.is_empty()
+        && members.iter().all(|m| matches!(m.inner(), Ty::Fn(_)))
+    {
+        let mut rets = Vec::with_capacity(members.len());
+        for m in &members {
+            let Ty::Fn(f) = m.inner() else { unreachable!() };
+            if let (Some(this), Some(given)) = (&f.this_param, args.get(1))
+                && !matches!(given.inner(), Ty::Undef | Ty::Null | Ty::Void)
+            {
+                let direct = r.compatible(given, this);
+                if !direct && !r.compatible(this, given) {
+                    return Err(format!(
+                        "`Reflect.apply` hands this function a `{}` as `this`, and it reads a `{}`",
+                        r.show(given),
+                        r.show(this)
+                    ));
+                }
+            }
+            rets.push(f.ret.clone());
+        }
+        let first = rets[0].clone();
+        if rets.iter().all(|t| *t == first) {
+            return Ok(first);
+        }
+        if rets.iter().any(|t| matches!(t, Ty::Any)) {
+            return Ok(Ty::Any);
+        }
+        if rets.iter().any(|t| matches!(t, Ty::Unknown)) {
+            return Ok(Ty::Unknown);
+        }
+        return Ok(r.intern_sum(rets));
+    }
     let Ty::Fn(f) = target.inner() else {
         return Err(format!("`Reflect.apply` needs a function, got `{}`", r.show(target)));
     };
@@ -111,6 +145,24 @@ fn get_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // same way an index is.
     if let Ty::Dict(v) = o.inner() {
         return Ok((**v).clone().opt());
+    }
+    if matches!(o.inner(), Ty::Unknown | Ty::Any) {
+        return Ok(if matches!(o, Ty::Any) { Ty::Any } else { Ty::Unknown });
+    }
+    if let Ty::Sum(_) = o.inner()
+        && r.tagged_members(o.inner()).is_some_and(|ms| {
+            super::object::open_object(&ms)
+                || (!ms.is_empty()
+                    && ms.iter().all(|m| {
+                        matches!(
+                            m,
+                            Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_) | Ty::Fn(_) | Ty::Array(_) | Ty::Described
+                        )
+                    }))
+        })
+    {
+        let _ = r.compatible(o, &Ty::Unknown);
+        return Ok(Ty::Unknown);
     }
     let Ty::Shape(i) = o.inner() else {
         return Err(format!("`Reflect.get` needs an object with a declared layout, got `{o}`"));

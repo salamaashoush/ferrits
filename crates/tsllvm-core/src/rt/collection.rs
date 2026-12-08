@@ -97,4 +97,12 @@ pub(super) static MEMBERS: &[Rt] = &[
     // `Dict` and a `Map<string, V>` being one runtime object. The entries and
     // the index are copied rather than rebuilt, a string key hashing by value.
     rt("ts_dict_from_map", "ptr", &["ptr"], Flag::NOUNWIND),
+    // Symbol-keyed properties on a record (`TsMap`), stored in a lazily
+    // allocated side table keyed by `TsSymbol *` pointer identity.
+    rt("ts_dict_get_sym", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)).own(Own::SLOT0),
+    rt("ts_dict_set_sym", "void", &["ptr", "ptr", "i64"], Flag::NOUNWIND).own(Own::DEFAULT.keeps(Keeps::Into(&[1, 2])).contents(Contents::WritesValues)),
+    rt("ts_dict_set_sym_unknown", "void", &["ptr", "ptr", "ptr"], Flag::UNKNOWN).own(Own::DEFAULT.keeps(Keeps::Into(&[1, 2])).contents(Contents::WritesValues)),
+    rt("ts_dict_has_sym", "i32", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::READONLY)).own(Own::READS),
+    rt("ts_dict_del_sym", "i32", &["ptr", "ptr"], Flag::NOUNWIND).own(Own::DEFAULT.keeps(Keeps::Nothing).contents(Contents::WritesValues)),
+    rt("ts_dict_own_symbols", "ptr", &["ptr"], Flag::NOUNWIND).own(Own::DEFAULT.keeps(Keeps::Nothing).contents(Contents::AddsValues)),
 ];

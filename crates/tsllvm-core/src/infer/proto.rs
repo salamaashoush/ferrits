@@ -926,6 +926,7 @@ impl<'a> Infer<'a> {
             }
             let Some(prop_name) = self.key_name_of(key_expr) else { break };
             self.extract_descriptor(prop_name, desc, &mut out, &mut accessors);
+            self.a.proto_defines.insert(def.node_id());
             made = (parent, def.node_id());
         }
         let mut written: Vec<Write> = Vec::new();

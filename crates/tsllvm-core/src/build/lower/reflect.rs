@@ -76,9 +76,41 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         "get" => {
             let (o, ot, name) = b.reflect_target(&cx, true)?;
             if let Ty::Dict(v) = ot.inner().clone() {
-                let key = key_of(b, &cx, 1)?;
-                let rv = b.dict_get(o, key, &v, cx.ty.clone(), cx.repr);
+                let Some(ke) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+                    return err(b.file, cx.span, "`Reflect.get` needs a property name");
+                };
+                let key = b.dict_key_of(ke)?;
+                let rv = b.dict_get_key(o, key, &v, cx.ty.clone(), cx.repr, cx.span)?;
                 return Ok((rv, cx.ty, cx.repr));
+            }
+            if matches!(ot.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_)) {
+                let Some(ke) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+                    return err(b.file, cx.span, "`Reflect.get` needs a property name");
+                };
+                let o = b.snapshot(o, &ot, Repr::F64, b.rest_impure(std::iter::once(Some(ke))));
+                let key = b.dict_key_of(ke)?;
+                let (brv, bt, br) = b.convert(RValue::Use(o), ot, Repr::F64, &Ty::Unknown, Repr::F64);
+                let boxed = b.materialise(brv, bt, br);
+                return b.dispatch_dict_key(
+                    key,
+                    cx.ty.clone(),
+                    cx.repr,
+                    cx.span,
+                    |b, str_key| {
+                        let getter = b.property_getter(&Ty::Unknown)?;
+                        let rv = b.user_call(
+                            getter,
+                            vec![boxed.clone(), str_key, Operand::Const(Const::Int(1))],
+                            Ty::Unknown,
+                            Repr::F64,
+                        );
+                        Ok(b.convert(rv, Ty::Unknown, Repr::F64, &cx.ty, cx.repr))
+                    },
+                    |b, sym| {
+                        let rv = b.unknown_get_sym(boxed.clone(), sym, cx.ty.clone(), cx.repr);
+                        Ok((rv, cx.ty.clone(), cx.repr))
+                    },
+                );
             }
             let Some(name) = name else {
                 return err(b.file, cx.span, "`Reflect.get` needs its property name written out at the call".to_string());
@@ -118,10 +150,14 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 return err(b.file, cx.span, "`Reflect.set` needs a value".to_string());
             };
             if let Ty::Dict(v) = ot.inner().clone() {
-                let key = key_of(b, &cx, 1)?;
+                let Some(ke) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+                    return err(b.file, cx.span, "`Reflect.set` needs a property name");
+                };
+                let key = b.dict_key_of(ke)?;
+                let key = b.snapshot_dict_key(key, b.rest_impure(std::iter::once(Some(ve))));
                 let (rv, t, r) = b.expr_as(ve, &v, Repr::F64)?;
                 let val = b.materialise(rv, t, r);
-                b.dict_set(o, key, val);
+                b.dict_set_key_at(o, key, val, &v, cx.span)?;
                 return Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int));
             }
             let Some(name) = name else {
@@ -138,13 +174,11 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         "deleteProperty" => {
             let (o, ot, name) = b.reflect_target(&cx, true)?;
             if matches!(ot.inner(), Ty::Dict(_)) {
-                let key = key_of(b, &cx, 1)?;
-                let rv = b.rt_call(
-                    "ts_map_delete",
-                    vec![o, Operand::Const(Const::F64(0)), key],
-                    Ty::Bool,
-                    Repr::Int,
-                );
+                let Some(ke) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+                    return err(b.file, cx.span, "`Reflect.deleteProperty` needs a property name");
+                };
+                let key = b.dict_key_of(ke)?;
+                let rv = b.dict_del_key(o, key, cx.span)?;
                 return Ok((rv, Ty::Bool, Repr::Int));
             }
             let Some(name) = name else {
@@ -205,12 +239,55 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 return err(b.file, cx.span, "`Reflect.apply` needs an argument list");
             };
             let (tv, tt, tr) = b.expr(te)?;
+            let this_arg = cx.call.arguments.get(1).and_then(|a| a.as_expression());
+            if let Ty::Sum(_) = tt.inner()
+                && b.a.tagged_members(tt.inner()).is_some_and(|ms| {
+                    !ms.is_empty() && ms.iter().all(|m| matches!(m.inner(), Ty::Fn(_)))
+                })
+            {
+                let recv = b.materialise(tv, tt.clone(), tr);
+                let recv = b.snapshot(
+                    recv,
+                    &tt,
+                    tr,
+                    b.rest_impure([this_arg, Some(list)].into_iter()),
+                );
+                let this_eval = match this_arg {
+                    Some(e) => {
+                        let (rv, ht, hr) = b.expr(e)?;
+                        let op = b.materialise(rv, ht.clone(), hr);
+                        let op = b.snapshot(op, &ht, hr, b.rest_impure(std::iter::once(Some(list))));
+                        Some((op, ht, hr))
+                    }
+                    None => None,
+                };
+                let of = tt.inner().clone();
+                return b.dispatch_members(recv, &of, cx.ty.clone(), cx.repr, cx.span, |b, fn_val, member| {
+                    let Ty::Fn(sig) = member.inner().clone() else {
+                        return err(b.file, cx.span, format!("`Reflect.apply` needs a function, got `{member}`"));
+                    };
+                    let sig = Arc::unwrap_or_clone(sig);
+                    let receiver = match (&sig.this_param, &this_eval) {
+                        (Some(this), Some((held, ht, hr))) => {
+                            if **this == Ty::Unknown || **this == Ty::Any {
+                                Some(b.receiver_word(held.clone(), ht))
+                            } else {
+                                let (crv, ct, cr) =
+                                    b.convert(RValue::Use(held.clone()), ht.clone(), *hr, this, Repr::F64);
+                                Some(b.materialise(crv, ct, cr))
+                            }
+                        }
+                        (Some(this), None) => Some(zero_of(this, Repr::F64)),
+                        (None, _) => None,
+                    };
+                    b.apply_callee_with(fn_val, &sig, receiver, list, cx.span)
+                });
+            }
             let Ty::Fn(sig) = tt.inner().clone() else {
                 return err(b.file, cx.span, format!("`Reflect.apply` needs a function, got `{tt}`"));
             };
             let sig = Arc::unwrap_or_clone(sig);
             let recv = b.materialise(tv, tt, tr);
-            let this_arg = cx.call.arguments.get(1).and_then(|a| a.as_expression());
             let receiver = match &sig.this_param {
                 Some(this) => {
                     let (held, ty) = b.applied_receiver_expr(this_arg, this)?;
@@ -249,13 +326,4 @@ pub fn statik<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         "getOwnPropertyDescriptor" => super::object::get_own_property_descriptor(b, cx),
         other => err(b.file, cx.span, format!("`Reflect.{other}` is not supported yet in the MIR builder")),
     }
-}
-
-/// The property name, as the string a record's table is keyed by.
-fn key_of<'a>(b: &mut Builder<'a>, cx: &Cx<'a>, n: usize) -> R<Operand> {
-    let Some(e) = cx.call.arguments.get(n).and_then(|a| a.as_expression()) else {
-        return err(b.file, cx.span, format!("`Reflect.{}` needs a property name", cx.name()));
-    };
-    let (rv, t, r) = b.expr_as(e, &Ty::Str, Repr::F64)?;
-    Ok(b.materialise(rv, t, r))
 }

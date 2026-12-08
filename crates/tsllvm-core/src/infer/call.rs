@@ -8744,6 +8744,9 @@ impl<'a> Infer<'a> {
     /// one, which leaves the table to say what a descriptor cannot do here.
     fn tc_define_own(&mut self, c: &'a CallExpression<'a>) -> Option<Ty> {
         let (target, key, descriptor) = crate::infer::define_property_call(c)?;
+        if self.a.proto_defines.contains(&c.node_id()) {
+            return Some(self.tc_expr(target, None));
+        }
         if let Expression::StaticMemberExpression(m) = &c.callee
             && let Expression::Identifier(id) = &m.object
             && self.sym_of(id).is_some()
@@ -10228,7 +10231,13 @@ impl<'a> Infer<'a> {
         items: &crate::ty::TupleTy,
         prop: &str,
     ) -> Option<Ty> {
-        if matches!(prop, "push" | "pop" | "shift" | "unshift" | "splice" | "sort" | "reverse" | "fill" | "copyWithin") {
+        // An uninhabited `[never]` tuple (e.g. `NonEmptyArray<never>` after
+        // `...never[]` was stripped) is unreachable at runtime and may use
+        // array mutators through `tuple_receivers`.
+        let uninhabited = !items.is_empty() && items.iter().all(|t| *t == Ty::Never);
+        if !uninhabited
+            && matches!(prop, "push" | "pop" | "shift" | "unshift" | "splice" | "sort" | "reverse" | "fill" | "copyWithin")
+        {
             self.err(
                 m.span,
                 format!("`{prop}` on a tuple is not supported: it writes the tuple in place, and a tuple's positions are laid out at their own types rather than as an array's elements"),

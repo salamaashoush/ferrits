@@ -6,7 +6,10 @@
 #include "arraybuffer.h"
 #include "bigint.h"
 #include "collections.h"
+#include "symbol.h"
 #include "text.h"
+
+extern const TsElemOps ts_elem_symbol;
 
 // ----------------------------------------------------------------- arrays
 
@@ -1535,6 +1538,11 @@ typedef struct TsMap {
   const TsElemOps *vops;
   TsPropertyGet property_get;
   void *(*query)(void *, void *, int64_t);
+  // Lazily allocated side table for symbol-keyed properties on records, keyed
+  // by `TsSymbol *` pointer identity (`TS_MAP_KEY_OBJ` with `ts_elem_symbol`).
+  // NULL for string-only dicts/maps so they pay zero extra allocations and
+  // symbol keys never appear in `Object.keys` or `for...in`.
+  struct TsMap *symbols;
   MapEntry inline_entries[TS_MAP_INLINE];
   uint32_t inline_index[2 * TS_MAP_INLINE];
 } TsMap;
@@ -1841,6 +1849,7 @@ static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
 void tsi_map_persist(TsMap *m) {
   m->rc = TS_RC_PERSISTENT;
   m->kind = (int32_t)((uint32_t)m->kind & ~TS_TRACED);
+  if (m->symbols) tsi_map_persist(m->symbols);
 }
 
 static int32_t map_kind(int32_t key_kind, const TsElemOps *kops,
@@ -1859,9 +1868,10 @@ int32_t ts_map_is_null_proto(const TsMap *m) { return (int32_t)(__atomic_load_n(
 // value of `never`, so no slot is read under the operations it had.
 void ts_map_adopt_values(TsMap *m, const TsElemOps *vops) {
   if (m->vops == vops) return;
-  if (m->len != 0) trap("a record of nothing holds something");
+  if (m->len != 0 || (m->symbols && m->symbols->len != 0)) trap("a record of nothing holds something");
   m->vops = vops;
   m->kind = (int32_t)((uint32_t)map_kind(m->key_kind, m->kops, vops) | ((uint32_t)m->kind & TS_IN_REGION));
+  if (m->symbols) ts_map_adopt_values(m->symbols, vops);
 }
 
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
@@ -1879,6 +1889,7 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   m->vops = vops;
   m->property_get = NULL;
   m->query = NULL;
+  m->symbols = NULL;
   m->poisoned = 0;
   m->iterators = 0;
   if (key_kind == TS_MAP_KEY_STR) {
@@ -1912,6 +1923,10 @@ static void map_region_release(void *p) {
     if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
     else map_drop_kept(&m->entries[i]);
   }
+  if (m->symbols) {
+    ts_map_drop(m->symbols);
+    m->symbols = NULL;
+  }
 }
 
 TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops, int32_t closed) {
@@ -1926,6 +1941,7 @@ TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, cons
   m->vops = vops;
   m->property_get = NULL;
   m->query = NULL;
+  m->symbols = NULL;
   m->poisoned = 0;
   m->iterators = 0;
   // The region's bytes arrive zeroed, so the inline entries are ready for
@@ -2772,6 +2788,7 @@ void ts_map_clear(TsMap *m) {
   m->poisoned = 0;
   if (!m->iterators) m->used = 0;
   if (m->index != map_no_index) memset(m->index, 0, sizeof *m->index * (size_t)m->index_cap);
+  if (m->symbols) ts_map_clear(m->symbols);
 }
 
 double ts_map_size(TsMap *m) { return (double)m->len; }
@@ -2795,6 +2812,7 @@ void ts_map_dup(TsMap *m) {
 // graph and cannot lie on a cycle; skipping `tsi_cycle_candidate` avoids
 // buffering empty maps and transient primitive-valued records.
 static inline int map_has_traced_child(const TsMap *m) {
+  if (m->symbols && child_is_live_traced((TsCounted *)m->symbols)) return 1;
   if (m->len == 0) return 0;
   if (m->used > 16) return 1;
   if (__builtin_expect(!m->poisoned && m->key_kind == TS_MAP_KEY_STR && m->vops && m->vops->any == TSI_ANY_UNKNOWN, 1)) {
@@ -2835,7 +2853,7 @@ __attribute__((noinline)) static void map_maybe_buffer(TsMap *m) {
 __attribute__((noinline)) static void map_free(TsMap *m) {
   MapEntry *entries = m->entries;
   const int64_t used = m->used;
-  if (__builtin_expect(used == 0 && !((uint32_t)m->kind & TS_BUFFERED)
+  if (__builtin_expect(used == 0 && !m->symbols && !((uint32_t)m->kind & TS_BUFFERED)
                        && (!entries || entries == m->inline_entries)
                        && (m->index == map_no_index || m->index == m->inline_index), 0)) {
 #ifdef TS_RC_CHECK
@@ -2902,6 +2920,10 @@ __attribute__((noinline)) static void map_free(TsMap *m) {
       else map_drop_kept(&entries[i]);
     }
   }
+  if (m->symbols) {
+    ts_map_drop(m->symbols);
+    m->symbols = NULL;
+  }
   if ((uint32_t)m->kind & TS_BUFFERED) {
     tsi_cycle_free((TsCounted *)m);
   } else if (__builtin_expect((!m->entries || m->entries == m->inline_entries)
@@ -2942,6 +2964,7 @@ void tsi_map_free_blocks(TsMap *m) {
     map_block_free(m, m->index, sizeof *m->index * (size_t)m->index_cap);
   m->entries = NULL;
   m->index = NULL;
+  m->symbols = NULL;
 #ifdef TS_RC_CHECK
   memset(m, TS_POISON, sizeof(TsMap));
 #endif
@@ -2949,6 +2972,7 @@ void tsi_map_free_blocks(TsMap *m) {
 }
 
 void tsi_map_trace(TsMap *m, TsTrace *t) {
+  if (m->symbols) tsi_trace_push(t, (TsCounted *)m->symbols);
   for (int64_t i = 0; i < m->used; i++) {
     MapEntry *e = &m->entries[i];
     if (!e->live) continue;
@@ -2977,6 +3001,10 @@ void tsi_map_release(TsMap *m) {
     else if (m->key_kind == TS_MAP_KEY_OBJ)
       map_release_untraced(e->ks, m->kops);
     map_release_untraced(ts_load_ptr((const char *)&e->val), entry_vops(m, e));
+  }
+  if (m->symbols) {
+    map_release_untraced(m->symbols, &ts_elem_map);
+    m->symbols = NULL;
   }
 }
 
@@ -3125,6 +3153,7 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   d->vops = m->vops;
   d->property_get = m->property_get;
   d->query = m->query;
+  d->symbols = NULL;
   d->iterators = 0;
   d->poisoned = 0;
   d->entries = NULL;
@@ -4459,6 +4488,18 @@ int32_t ts_set_is_disjoint_from(TsMap *a, TsMap *b) {
   return 1;
 }
 
+static inline TsMap *dict_symbols_mut(TsMap *m) {
+  if (!m->symbols) {
+    m->symbols = ts_map_new(TS_MAP_KEY_OBJ, &ts_elem_symbol, m->vops);
+  }
+  return m->symbols;
+}
+
+static void map_extend_symbols(TsMap *into, TsMap *from) {
+  if (!into || !from || into == from || !from->symbols || from->symbols->len == 0) return;
+  ts_map_extend(dict_symbols_mut(into), from->symbols);
+}
+
 void ts_map_extend(TsMap *into, TsMap *from) {
   if (!into || !from) return;
   // A table of one value type read under a name that says `unknown`s, copied
@@ -4508,6 +4549,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
         into->used = w;
         into->len = w;
         map_forget_order(into);
+        map_extend_symbols(into, from);
         return;
       }
       if (need > into->cap) {
@@ -4569,6 +4611,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
       into->used = w;
       into->len = w;
       map_forget_order(into);
+      map_extend_symbols(into, from);
       return;
     }
     const TsElemOps *vops = into->vops;
@@ -4627,6 +4670,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
       uint64_t *slot = found ? map_replace(into, found) : map_append(into, h, 0, ks);
       *slot = val;
     }
+    map_extend_symbols(into, from);
     return;
   }
   for (int64_t i = 0; i < from->used; i++) {
@@ -4649,6 +4693,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
     uint64_t value = e->val;
     ts_map_set_value(into, e->kn, e->ks, value);
   }
+  map_extend_symbols(into, from);
 }
 
 // A record's values as `unknown`s, for a reader that knows the table only as
@@ -4692,6 +4737,7 @@ TsArray *ts_record_values_unknown(TsMap *m) {
 int32_t ts_map_narrow_values(TsMap *m, const TsElemOps *to) {
   if (m->vops == to) return 1;
   if (!m->vops || m->vops->any != TSI_ANY_UNKNOWN || !to) return 0;
+  if (m->symbols && m->symbols->len > 0) return 0;
   int want;
   switch (to->any) {
     case TSI_ANY_STR: want = TSI_UNK_STR; break;
@@ -4728,6 +4774,7 @@ int32_t ts_map_narrow_values(TsMap *m, const TsElemOps *to) {
     }
   }
   m->vops = to;
+  if (m->symbols) m->symbols->vops = to;
   return 1;
 }
 
@@ -4738,13 +4785,8 @@ int32_t ts_map_narrow_values(TsMap *m, const TsElemOps *to) {
 // wider name store anything and node stores it; here a value the table
 // cannot hold stops the program, the alternative being a slot the table's
 // own readers would misread.
-void ts_map_set_str_unknown(TsMap *m, TsString *key, void *value) {
-  const TsElemOps *ops = m->vops;
+static uint64_t map_unbox_unknown_value(const TsElemOps *ops, void *value) {
   const int32_t any = ops ? ops->any : TSI_ANY_NONE;
-  if (any == TSI_ANY_UNKNOWN) {
-    ts_map_set_str(m, key, (uint64_t)(uintptr_t)value);
-    return;
-  }
   const uintptr_t bits = (uintptr_t)value;
   void *bare = (void *)(bits & ~(uintptr_t)7);
   const int slot = value && value != tsi_null ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
@@ -4813,5 +4855,56 @@ void ts_map_set_str_unknown(TsMap *m, TsString *key, void *value) {
                     "this record holds values of one type under a name that takes any, and "
                     "the value stored through that name is not of that type");
   }
+  return stored;
+}
+
+void ts_map_set_str_unknown(TsMap *m, TsString *key, void *value) {
+  const TsElemOps *ops = m->vops;
+  const int32_t any = ops ? ops->any : TSI_ANY_NONE;
+  if (any == TSI_ANY_UNKNOWN) {
+    ts_map_set_str(m, key, (uint64_t)(uintptr_t)value);
+    return;
+  }
+  uint64_t stored = map_unbox_unknown_value(ops, value);
   ts_map_set_str(m, key, stored);
+}
+
+uint64_t *ts_dict_get_sym(TsMap *m, void *sym) {
+  if (!m || !m->symbols) return NULL;
+  return ts_map_slot(m->symbols, 0, (TsString *)sym);
+}
+
+void ts_dict_set_sym(TsMap *m, void *sym, uint64_t bits) {
+  if (!m) return;
+  ts_map_set_value(dict_symbols_mut(m), 0, (TsString *)sym, bits);
+}
+
+void ts_dict_set_sym_unknown(TsMap *m, void *sym, void *value) {
+  if (!m) return;
+  TsMap *syms = dict_symbols_mut(m);
+  const TsElemOps *ops = syms->vops;
+  const int32_t any = ops ? ops->any : TSI_ANY_NONE;
+  if (any == TSI_ANY_UNKNOWN) {
+    ts_map_set_value(syms, 0, (TsString *)sym, (uint64_t)(uintptr_t)value);
+    return;
+  }
+  uint64_t stored = map_unbox_unknown_value(ops, value);
+  ts_map_set_value(syms, 0, (TsString *)sym, stored);
+}
+
+int32_t ts_dict_has_sym(TsMap *m, void *sym) {
+  if (!m || !m->symbols) return 0;
+  return ts_map_slot(m->symbols, 0, (TsString *)sym) != NULL;
+}
+
+int32_t ts_dict_del_sym(TsMap *m, void *sym) {
+  if (!m || !m->symbols) return 0;
+  return ts_map_delete(m->symbols, 0, (TsString *)sym);
+}
+
+TsArray *ts_dict_own_symbols(TsMap *m) {
+  if (!m || !m->symbols || m->symbols->len == 0) {
+    return ts_array_new(TS_PTR, 0, &ts_elem_symbol);
+  }
+  return map_keys(m->symbols, 1);
 }

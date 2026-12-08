@@ -53,6 +53,13 @@ pub struct Checked<'a> {
     host_records: Vec<(checker::TypeId, String, bool)>,
     /// Whether `host_records` have been rebound for the current `Infer` round.
     host_rebound: bool,
+    /// Well-known symbol property names (`"@@iterator"` -> `"__@iterator@<id>"`),
+    /// populated lazily from `SymbolConstructor` so anonymous objects raised to
+    /// `crates/checker` match symbol-keyed interface members.
+    known_symbols: Option<rustc_hash::FxHashMap<String, String>>,
+    /// Reverse mapping from infer symbol keys (`"@@..."`) to the checker's
+    /// internal property names (`"__@...@<id>"`) recorded during `symbol_key`.
+    symbol_key_rev: rustc_hash::FxHashMap<String, String>,
 }
 
 /// Whether a `Ty` carries no round-local shape, sum, union, or class ids and
@@ -168,7 +175,7 @@ impl<'a> Checked<'a> {
             }
         }
         checker.set_module_resolutions(resolutions);
-        Checked { checker, file_of, unit_of, lowering: Vec::new(), standing: Default::default(), standing_for: Default::default(), raising: Vec::new(), raised: Default::default(), opaque: false, transient: false, host_standing: false, host_records: Vec::new(), host_rebound: true }
+        Checked { checker, file_of, unit_of, lowering: Vec::new(), standing: Default::default(), standing_for: Default::default(), raising: Vec::new(), raised: Default::default(), opaque: false, transient: false, host_standing: false, host_records: Vec::new(), host_rebound: true, known_symbols: None, symbol_key_rev: Default::default() }
     }
 }
 
@@ -618,7 +625,12 @@ impl<'a> Infer<'a> {
     /// `@@sym:k`, matching `super::decl::symbol_for_key`.
     fn symbol_key(&mut self, name: &str) -> String {
         if let Some(known) = self.checked().checker.known_symbol_of_property(name) {
-            return format!("@@{known}");
+            let mapped = format!("@@{known}");
+            self.checked()
+                .symbol_key_rev
+                .entry(mapped.clone())
+                .or_insert_with(|| name.to_string());
+            return mapped;
         }
         if let Some(rest) = name.strip_prefix("__@")
             && let Some((sym_name, id_str)) = rest.rsplit_once('@')
@@ -653,12 +665,66 @@ impl<'a> Infer<'a> {
                     if let oxc_ast::ast::Expression::CallExpression(c) = expr
                         && let Some(key) = super::decl::symbol_for_key(c)
                     {
+                        self.checked()
+                            .symbol_key_rev
+                            .entry(key.clone())
+                            .or_insert_with(|| name.to_string());
                         return key;
                     }
                 }
             }
         }
         name.to_string()
+    }
+
+    /// Map an infer field name (`"@@iterator"`, `"@@sym:..."`) back to the
+    /// check stage's internal property name (`"__@iterator@<id>"`, etc.).
+    fn raise_property_name(&mut self, name: &str) -> String {
+        if !name.starts_with("@@") {
+            return name.to_string();
+        }
+        if let Some(mapped) = self.checked().symbol_key_rev.get(name).cloned() {
+            return mapped;
+        }
+        if self.checked().known_symbols.is_none() {
+            let mut map = rustc_hash::FxHashMap::default();
+            let sym_ctor = self
+                .checked()
+                .checker
+                .global_type_of("SymbolConstructor", Vec::new());
+            if let Some(ctor) = sym_ctor {
+                let view = self.checked().checker.object_view(ctor);
+                for p in view.properties {
+                    if let checker::TypeView::UniqueSymbol(sym_name, _) =
+                        self.checked().checker.view(p.t)
+                    {
+                        map.insert(format!("@@{}", p.name), sym_name);
+                    }
+                }
+            }
+            self.checked().known_symbols = Some(map);
+        }
+        if let Some(mapped) = self
+            .checked()
+            .known_symbols
+            .as_ref()
+            .and_then(|m| m.get(name))
+            .cloned()
+        {
+            return mapped;
+        }
+        name.to_string()
+    }
+
+    /// The source interface declaration `(file, node, type_args)` behind a
+    /// shape index, when it came from a plain or generic `interface`.
+    fn shape_declaration(&self, idx: u32) -> Option<(FileId, NodeId, Vec<Ty>)> {
+        if let Some(decl) = self.shape_declarations.get(&idx) {
+            return Some(decl.clone());
+        }
+        self.interface_declarations
+            .get(&idx)
+            .map(|(file, _, d)| (*file, d.node_id(), Vec::new()))
     }
 
     /// The check stage's type of the value at `node`, lowered.
@@ -807,6 +873,13 @@ impl<'a> Infer<'a> {
     }
 
     fn lower_uncached(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
+        // A synthetic stand-in object created by `raise_one` round-trips back
+        // to the exact infer type it stood for without walking cyclic fields.
+        if let Some(stood) = self.checked().standing_for.get(&t).cloned()
+            && self.checked().standing.get(&stood) == Some(&t)
+        {
+            return Ok(stood);
+        }
         // An alias of the program's that holds itself through a container is
         // the sum infer gives every mention of it, `JSONArray` reached through
         // a conditional type and `JSONArray` written being one type. Lowered
@@ -1745,7 +1818,10 @@ impl<'a> Infer<'a> {
                 }
                 // A part handed over whole comes back as itself.
                 if let Some(stood) = self.checked().standing_for.get(&o).cloned()
-                    && let Some(i) = objects.iter().position(|m| *m == stood)
+                    && let Some(i) = objects.iter().position(|m| {
+                        *m == stood
+                            || (m.named_shape().is_some() && m.named_shape() == stood.named_shape())
+                    })
                 {
                     kept[i] = true;
                     continue;
@@ -1891,7 +1967,9 @@ impl<'a> Infer<'a> {
                     proved.push(l);
                     continue;
                 }
-                if let Some(i) = objects.iter().position(|m| *m == l) {
+                if let Some(i) = objects.iter().position(|m| {
+                    *m == l || (m.named_shape().is_some() && m.named_shape() == l.named_shape())
+                }) {
                     kept[i] = true;
                     continue;
                 }
@@ -1899,7 +1977,8 @@ impl<'a> Infer<'a> {
                 let nominal = !matches!(l.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Dict(_) | Ty::Array(_) | Ty::Tuple(_) | Ty::Fn(_) | Ty::Sum(_) | Ty::Union(_));
                 let shape_sub = matches!(l.inner(), Ty::Shape(_) | Ty::Iface(_))
                     && (!declared.is_opt() || matches!(l.inner(), Ty::Shape(_)))
-                    && objects.iter().filter(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_))).count() == 1;
+                    && (objects.iter().filter(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_))).count() == 1
+                        || fits.len() == 1);
                 match fits.as_slice() {
                     // A layout an interface declares is what a class's
                     // instance is erased into, and `instanceof` takes the
@@ -1917,12 +1996,26 @@ impl<'a> Infer<'a> {
                     fs if nominal && !fs.is_empty() && fs.iter().all(|&i| !self.extends_type(&objects[i], &l)) => proved.push(l),
                     fs if shape_sub
                         && !fs.is_empty()
-                        && fs.iter().all(|&i| matches!(objects[i].inner(), Ty::Shape(_) | Ty::Iface(_)) && !self.extends_type(&objects[i], &l)) =>
+                        && fs.iter().all(|&i| {
+                            matches!(objects[i].inner(), Ty::Shape(_) | Ty::Iface(_))
+                                && !self.extends_type(&objects[i], &l)
+                                && match objects[i].inner() {
+                                    Ty::Shape(si) => self.can_demote_shape(*si),
+                                    _ => true,
+                                }
+                        }) =>
                     {
                         for &i in fs {
                             if let Ty::Shape(si) | Ty::Iface(si) = objects[i].inner() {
                                 self.viewed.borrow_mut().insert(*si);
+                                let _ = self.compatible(&objects[i], &Ty::Unknown);
                             }
+                        }
+                        if let Ty::Shape(li) = l.inner()
+                            && objects.len() > 1
+                            && self.can_demote_shape(*li)
+                        {
+                            self.viewed.borrow_mut().insert(*li);
                         }
                         proved.push(l);
                     }
@@ -2037,6 +2130,57 @@ impl<'a> Infer<'a> {
 }
 
 impl<'a> Infer<'a> {
+    /// Whether marking shape `b` as viewed allows every discriminated union
+    /// containing `b` (and any `Sum` holding such a union) to demote cleanly
+    /// within the seven-slot limit.
+    fn can_demote_shape(&self, b: u32) -> bool {
+        if !self.a.union_shapes.contains(&b) {
+            return true;
+        }
+        let already = self.viewed.borrow();
+        let mut demoted: Vec<(u32, Vec<Ty>)> = Vec::new();
+        for (v, u) in self.a.unions.iter().enumerate() {
+            let has_b = u.members.iter().any(|(_, m)| *m == crate::mir::FieldOwner::Shape(b));
+            if !has_b {
+                continue;
+            }
+            let mut members: Vec<Ty> = u
+                .members
+                .iter()
+                .map(|(_, m)| match m {
+                    crate::mir::FieldOwner::Shape(i) if *i == b || already.contains(i) => Ty::Iface(*i),
+                    other => self.a.member_ty(other),
+                })
+                .collect();
+            members.sort();
+            members.dedup();
+            if crate::ty::sum_slots(&members).is_none() {
+                return false;
+            }
+            demoted.push((v as u32, members));
+        }
+        for s in &self.a.sums {
+            if !s.members.iter().any(|m| matches!(m, Ty::Union(v) if demoted.iter().any(|(dv, _)| dv == v))) {
+                continue;
+            }
+            let mut flat: Vec<Ty> = Vec::new();
+            for m in &s.members {
+                match m {
+                    Ty::Union(v) if let Some((_, dm)) = demoted.iter().find(|(dv, _)| dv == v) => {
+                        flat.extend(dm.iter().cloned());
+                    }
+                    other => flat.push(other.clone()),
+                }
+            }
+            flat.sort();
+            flat.dedup();
+            if crate::ty::sum_slots(&flat).is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether the check stage's object is a layout's own type: every
     /// literal it holds is the layout's, and each has every field the other
     /// requires. A layout has no type the check stage can be handed, so
@@ -2557,6 +2701,26 @@ impl<'a> Infer<'a> {
                     Ty::Shape(i) | Ty::Iface(i) => *i,
                     _ => unreachable!(),
                 };
+                // A plain or generic `interface` raises directly to the check
+                // stage's own declaration + type arguments, preserving symbol
+                // properties (`[Symbol.iterator]`), overloaded inherited
+                // methods (`Pipeable.pipe`), and nominal/guard identity
+                // (`isTimeZone`, `[Arg] extends [Effect<infer A, E, R>]`).
+                if matches!(t, Ty::Shape(_) | Ty::Iface(_))
+                    && !self.checked().raising.contains(t)
+                    && let Some((unit, node, args)) = self.shape_declaration(i)
+                    && let Some(file) = self.checked().file_of.get(unit as usize).copied().flatten()
+                {
+                    self.checked().raising.push(t.clone());
+                    let raised_args = args.iter().map(|a| self.raise(a)).collect::<Option<Vec<_>>>();
+                    self.checked().raising.pop();
+                    if let Some(raised_args) = raised_args
+                        && let Some(tid) = self.checked().checker.class_instance_type(file, node, raised_args)
+                    {
+                        self.checked().standing_for.insert(tid, t.clone());
+                        return Some(tid);
+                    }
+                }
                 let pending = self.interface_pending(i)
                     || self.active_generic_shapes.iter().any(|(_, _, idx)| *idx == i)
                     || self.deferred_joins.iter().any(|j| j.at == i);
@@ -2579,11 +2743,13 @@ impl<'a> Infer<'a> {
                         Some(ft) => ft,
                         None => self.checked().checker.intrinsic_type("unknown")?,
                     };
-                    properties.push((f.name.clone(), ft, f.optional));
+                    let pname = self.raise_property_name(&f.name);
+                    properties.push((pname, ft, f.optional));
                 }
                 self.checked().checker.set_object_properties(s, &properties);
                 if self.checked().transient {
                     self.checked().standing.remove(t);
+                    self.checked().standing_for.remove(&s);
                 }
                 s
             }

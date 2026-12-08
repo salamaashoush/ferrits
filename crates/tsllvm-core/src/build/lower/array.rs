@@ -317,10 +317,12 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(join));
 
                 self.start(miss);
-                self.emit(StmtKind::Assign(
-                    Place::Local(out),
-                    RValue::Use(Operand::Const(Const::Undef)),
-                ));
+                let miss_rv = if ty.is_opt() || matches!(ty, Ty::Unknown | Ty::Any | Ty::Undef | Ty::Sum(_)) {
+                    self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr).0
+                } else {
+                    RValue::Use(zero_of(&ty, repr))
+                };
+                self.emit(StmtKind::Assign(Place::Local(out), miss_rv));
                 self.terminate(Term::Goto(join));
 
                 self.start(join);
@@ -399,10 +401,12 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(join));
 
                 self.start(miss);
-                self.emit(StmtKind::Assign(
-                    Place::Local(out),
-                    RValue::Use(Operand::Const(Const::Undef)),
-                ));
+                let miss_rv = if ty.is_opt() || matches!(ty, Ty::Unknown | Ty::Any | Ty::Undef | Ty::Sum(_)) {
+                    self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr).0
+                } else {
+                    RValue::Use(zero_of(&ty, repr))
+                };
+                self.emit(StmtKind::Assign(Place::Local(out), miss_rv));
                 self.terminate(Term::Goto(join));
 
                 self.start(join);
@@ -580,8 +584,13 @@ impl<'a> Builder<'a> {
                     self.require_unknown_slots(&recv);
                 }
                 let self_ty = self.body.locals[recv.local().unwrap_or(0) as usize].ty.clone();
+                let copy_ty = if matches!(self_ty.inner(), Ty::Array(_)) {
+                    Ty::Array(Arc::new(elem.clone()))
+                } else {
+                    self_ty
+                };
                 let subject = if copying {
-                    self.array_copy(&recv, &self_ty, repr)
+                    self.array_copy(&recv, &copy_ty, repr)
                 } else {
                     recv
                 };
@@ -610,7 +619,7 @@ impl<'a> Builder<'a> {
                         removed_ty.clone(),
                         Repr::F64,
                     );
-                    Some(self.into_temp(rv, removed_ty, Repr::F64))
+                    Some(self.into_temp(rv, removed_ty.clone(), Repr::F64))
                 };
                 // The inserts, front to back, each opening one slot. `start`
                 // is re-resolved per insert against the length as it grows,
@@ -641,8 +650,8 @@ impl<'a> Builder<'a> {
                     self.emit(StmtKind::Assign(Place::Cell(slot), RValue::Use(v)));
                 }
                 match removed {
-                    _ if copying => Ok((RValue::Use(subject), ty, repr)),
-                    Some(removed) => Ok((RValue::Use(removed), ty, repr)),
+                    _ if copying => Ok(self.convert(RValue::Use(subject), copy_ty, repr, &ty, repr)),
+                    Some(removed) => Ok(self.convert(RValue::Use(removed), removed_ty, Repr::F64, &ty, repr)),
                     None => Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::F64)),
                 }
             }
@@ -2042,6 +2051,9 @@ pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
         let out = b.join_op(texts, &Ty::Str, Repr::F64, sep, cx.span)?;
         return Ok((RValue::Use(out), cx.ty, cx.repr));
     }
+    // `OpenTuple` and `ArrayMin` unwrap via `.inner()` to their underlying
+    // `Ty::Array(elem)` (`TsArray *`) so mutators (`push`/`pop`/`shift`/
+    // `unshift`/`splice`) operate directly on the backing `TsArray *`.
     let elem = crate::api::elem_of(&cx.recv_ty);
     b.array_method(cx.name(), recv, &elem, cx.call, cx.ty, cx.repr, cx.span)
 }

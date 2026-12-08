@@ -227,7 +227,58 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Propagate `polymorphic = true` (and sorted `vslots`) to `abstract`
+    /// root instantiations of a generic class whenever another root
+    /// instantiation of that generic class is polymorphic (e.g.
+    /// `ReasonBase<"Fail">` extended by `Fail<E>` beside `ReasonBase<string>`
+    /// used only in a generic constraint). Both then share the exact same
+    /// vtable header slot and field offsets.
+    fn sync_abstract_generic_polymorphic(&mut self) {
+        let mut poly_generics: HashSet<String> = HashSet::default();
+        for (cls, (generic, _)) in &self.a.class_origin {
+            if self.a.classes.get(cls).is_some_and(|ci| ci.polymorphic && ci.base.is_none()) {
+                poly_generics.insert(generic.clone());
+            }
+        }
+        if poly_generics.is_empty() {
+            return;
+        }
+        let targets: Vec<String> = self
+            .a
+            .class_origin
+            .iter()
+            .filter(|(cls, (generic, _))| {
+                poly_generics.contains(generic)
+                    && self
+                        .a
+                        .classes
+                        .get(*cls)
+                        .is_some_and(|ci| ci.is_abstract && !ci.polymorphic && ci.base.is_none())
+            })
+            .map(|(cls, _)| cls.clone())
+            .collect();
+        for cls in targets {
+            if let Some(ci) = self.a.classes.get_mut(&cls) {
+                ci.polymorphic = true;
+                if ci.vslots.is_empty() {
+                    let mut slots = Vec::new();
+                    let mut names: Vec<&String> = ci.methods.keys().filter(|n| !n.starts_with('#')).collect();
+                    names.sort();
+                    slots.extend(names.into_iter().map(|n| VSlot::Method(n.clone())));
+                    let mut names: Vec<&String> = ci.getters.keys().collect();
+                    names.sort();
+                    slots.extend(names.into_iter().map(|n| VSlot::Get(n.clone())));
+                    let mut names: Vec<&String> = ci.setters.keys().collect();
+                    names.sort();
+                    slots.extend(names.into_iter().map(|n| VSlot::Set(n.clone())));
+                    ci.vslots = slots;
+                }
+            }
+        }
+    }
+
     pub(super) fn typecheck(&mut self, program: &'a Program<'a>) {
+        self.sync_abstract_generic_polymorphic();
         self.mark_top_globals(&program.body);
         let tops = crate::loader::top_level(&program.body);
         for top in &tops {
@@ -3491,6 +3542,15 @@ impl<'a> Infer<'a> {
             self.observe_iface_methods(got, want);
         }
         if !self.compatible(got, want) {
+            if let (Ty::Class(a), Ty::Class(b)) = (got.inner(), want.inner())
+                && self.a.class_origin.contains_key(a)
+                && self.a.class_origin.get(a).map(|(g, _)| g) == self.a.class_origin.get(b).map(|(g, _)| g)
+            {
+                self.sync_abstract_generic_polymorphic();
+                if self.compatible(got, want) {
+                    return;
+                }
+            }
             if self.rebind_unpinned(got, want) {
                 return;
             }
@@ -4230,8 +4290,35 @@ impl<'a> Infer<'a> {
                         let got = self.tc_expr(e, None);
                         // `return log(x)` where `log` is itself void is a
                         // statement and an exit, which `tsc` takes: the value
-                        // is `undefined` either way.
-                        if matches!(got.inner(), Ty::Void | Ty::Undef | Ty::Any | Ty::Never | Ty::Error) {
+                        // is `undefined` either way. Also accept expressions
+                        // whose lowered type is `unknown` (from `any` or an
+                        // erased interface generic) when the check stage types
+                        // them as `void`, `undefined`, `any`, or `never`.
+                        let checked_voidable = matches!(got.inner(), Ty::Unknown)
+                            && self.checked_type(e.node_id()).is_some_and(|t| {
+                                let Some(checked) = self.checked.as_deref_mut() else {
+                                    return false;
+                                };
+                                let c = &mut checked.checker;
+                                let is_void_atom = |v: &checker::TypeView| {
+                                    matches!(
+                                        v,
+                                        checker::TypeView::Void
+                                            | checker::TypeView::Undefined
+                                            | checker::TypeView::Any
+                                            | checker::TypeView::Never
+                                    )
+                                };
+                                match c.view(t) {
+                                    checker::TypeView::Union(parts) if !parts.is_empty() => {
+                                        parts.into_iter().all(|p| is_void_atom(&c.view(p)))
+                                    }
+                                    other => is_void_atom(&other),
+                                }
+                            });
+                        if matches!(got.inner(), Ty::Void | Ty::Undef | Ty::Any | Ty::Never | Ty::Error)
+                            || checked_voidable
+                        {
                         } else if self.yield_ty.is_none() && self.in_async && matches!(&got, Ty::Promise(settles) if matches!(settles.inner(), Ty::Void | Ty::Undef)) {
                             // `return work()` out of an `async` body that
                             // answers nothing: its promise adopts `work`'s.

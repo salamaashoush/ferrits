@@ -920,6 +920,11 @@ impl<'a> Builder<'a> {
                 self.start(join);
                 (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), Repr::F64)
             }
+            (Some(held), _) if *held == Ty::Void && !matches!(want, Ty::Void | Ty::Never) => {
+                let (rv, ty, repr) = self.member_value(recv, receiver, member, held)?;
+                self.into_temp(rv, ty, repr);
+                (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)
+            }
             (Some(held), _) => self.member_value(recv, receiver, member, held)?,
             // A member the value's layout does not declare is one the value
             // may still have, where it was read out of a document.
@@ -1079,7 +1084,9 @@ impl<'a> Builder<'a> {
     /// JavaScript calls a method read off its object with. A body that reads
     /// its receiver throws in node where it does, so one is refused by name.
     pub(in crate::build) fn unbound_method(&mut self, cls: &str, member: &str, looked_up: Operand, this: MethodThis) -> R<(RValue, Ty, Repr)> {
-        let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(member)).cloned() else {
+        let bound = self.a.bound_methods.get(&(cls.to_string(), member.to_string())).cloned();
+        let actual = bound.as_deref().unwrap_or(member);
+        let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(actual)).cloned() else {
             return err(self.file, self.span, format!("`{cls}` has no method `{member}`"));
         };
         let env_shape = self.bound_env(cls);
@@ -1088,7 +1095,7 @@ impl<'a> Builder<'a> {
         let length = self.method_decls.get(&sig.ll_name).map_or(sig.params.len() as u32, |d| Self::js_length(&d.def.value.params));
         let kind = Self::fn_kind(sig.is_async, sig.is_generator);
         if this == MethodThis::Object {
-            let func = self.bound_thunk(cls, member, &sig, env_shape)?;
+            let func = self.bound_thunk(cls, actual, &sig, env_shape)?;
             self.record_fn_meta(&func, member, length, kind, None);
             let closure = RValue::Closure {
                 func,
@@ -1099,8 +1106,8 @@ impl<'a> Builder<'a> {
             };
             return Ok((closure, Ty::Fn(Arc::new(sig.as_value())), Repr::F64));
         }
-        if !self.a.receiver_readers(cls, member).is_empty() {
-            let func = self.detachable_thunk(cls, member, &sig, env_shape)?;
+        if !self.a.receiver_readers(cls, actual).is_empty() {
+            let func = self.detachable_thunk(cls, actual, &sig, env_shape)?;
             self.record_fn_meta(&func, member, length, kind, None);
             let closure = RValue::Closure {
                 func,
@@ -1113,7 +1120,7 @@ impl<'a> Builder<'a> {
             value.this_param = Some(Arc::new(Ty::Class(cls.to_string())));
             return Ok((closure, Ty::Fn(Arc::new(value)), Repr::F64));
         }
-        let func = self.bound_thunk(cls, member, &sig, env_shape)?;
+        let func = self.bound_thunk(cls, actual, &sig, env_shape)?;
         self.record_fn_meta(&func, member, length, kind, None);
         let closure = RValue::Closure {
             func,
@@ -1200,14 +1207,22 @@ impl<'a> Builder<'a> {
     /// body: the method of whichever class under it implements one, where the
     /// instance is of one, and `undefined` otherwise.
     pub(in crate::build) fn method_or_absent(&mut self, cls: &str, member: &str, o: Operand, this: MethodThis) -> R<(RValue, Ty, Repr)> {
-        let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(member)).cloned() else {
+        let bound = self.a.bound_methods.get(&(cls.to_string(), member.to_string())).cloned();
+        let actual = bound.as_deref().unwrap_or(member);
+        let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(actual)).cloned() else {
             return err(self.file, self.span, format!("`{cls}` has no method `{member}`"));
         };
         if !self.a.absent_methods.contains(&sig.ll_name) {
             return self.unbound_method(cls, member, o, this);
         }
         let implements = |k: &str| {
-            self.a.classes.get(k).and_then(|ci| ci.methods.get(member)).is_some_and(|s| !self.a.absent_methods.contains(&s.ll_name))
+            let k_actual = self
+                .a
+                .bound_methods
+                .get(&(k.to_string(), member.to_string()))
+                .map(String::as_str)
+                .unwrap_or(member);
+            self.a.classes.get(k).and_then(|ci| ci.methods.get(k_actual)).is_some_and(|s| !self.a.absent_methods.contains(&s.ll_name))
         };
         let roots: Vec<String> = self.a.class_order.iter()
             .filter(|k| *k != cls && crate::infer::Infer::derives_from(self.a, k, cls) && implements(k))
@@ -1248,7 +1263,9 @@ impl<'a> Builder<'a> {
     /// under it implementing it, or a function the instance was given in
     /// its place. Asked without making the method a value.
     pub(in crate::build) fn method_present(&mut self, cls: &str, member: &str, o: Operand) -> R<Operand> {
-        let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(member)).cloned() else {
+        let bound = self.a.bound_methods.get(&(cls.to_string(), member.to_string())).cloned();
+        let actual = bound.as_deref().unwrap_or(member);
+        let Some(sig) = self.a.classes.get(cls).and_then(|ci| ci.methods.get(actual)).cloned() else {
             return Ok(Operand::Const(Const::Bool(false)));
         };
         let mut holders = self.own_slot_holders(cls, member);

@@ -1269,6 +1269,15 @@ impl<'a> Builder<'a> {
         if self.is_ext_define(c) {
             return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
         }
+        // `Object.defineProperty(proto, k, { get })` handled as a prototype
+        // accessor by `proto.rs`: no runtime descriptor to install, just
+        // evaluate and return `proto`.
+        if self.a.proto_defines.contains(&c.node_id())
+            && let Some((target, _, _)) = crate::infer::define_property_call(c)
+        {
+            let (rv, tt, tr) = self.expr(target)?;
+            return Ok(self.convert(rv, tt, tr, &ty, repr));
+        }
         // `Object.defineProperty(x, k, { value })` on an instance is the
         // store into the field the class declared for `k`, and answers `x`.
         if let Some((class, name)) = self.a.own_defines.get(&(self.scope, c.node_id())).cloned()

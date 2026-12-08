@@ -1378,6 +1378,47 @@ impl<'a> Infer<'a> {
         // hint is what a value in a position with no expectation gets anyway.
         if let Some(n) = param_named(want, names) {
             if let Some(existing) = out.get(&n).cloned() {
+                // When a `T extends string` parameter captured a string literal
+                // from an earlier argument and a later argument passes another
+                // string literal or a wider `string`, join/widen so calls like
+                // `pick("a", "b")` or `pick("a", s)` accept every argument.
+                if matches!(existing, Ty::StrLit(_) | Ty::StrSet(_))
+                    && g_params
+                        .iter()
+                        .find(|p| p.name == n)
+                        .is_some_and(|p| matches!(p.constraint, Some(TSType::TSStringKeyword(_))))
+                {
+                    match arg.without_parentheses() {
+                        Expression::StringLiteral(sl) => {
+                            let s = sl.value.as_str();
+                            match existing {
+                                Ty::StrLit(prev) if prev != s => {
+                                    let mut vs = vec![prev, s.to_string()];
+                                    vs.sort();
+                                    vs.dedup();
+                                    out.insert(n, Ty::StrSet(vs));
+                                }
+                                Ty::StrSet(mut vs) if !vs.iter().any(|x| x == s) => {
+                                    vs.push(s.to_string());
+                                    vs.sort();
+                                    vs.dedup();
+                                    out.insert(n, Ty::StrSet(vs));
+                                }
+                                _ => {}
+                            }
+                            return;
+                        }
+                        _ => {
+                            let quiet = std::mem::replace(&mut self.quiet, true);
+                            let got = self.tc_expr(arg, None);
+                            self.quiet = quiet;
+                            if got.inner().widen_lits() == Ty::Str && !self.compatible(&got, &existing) {
+                                out.insert(n, Ty::Str);
+                            }
+                            return;
+                        }
+                    }
+                }
                 // In JS modules, a `.d.ts` generic like `assignWithIgnore<T>(target: T, options: T)`
                 // may be called with unrelated runtime types (e.g. a `Class` and an options `Iface`)
                 // because TypeScript erased `as any`. Keeping `T = Class` forces a doomed runtime
@@ -1457,7 +1498,17 @@ impl<'a> Infer<'a> {
                 return;
             }
             let hint = self.literal_constraint(&n, g_params, decl_file, out);
-            let t = self.tc_expr(arg, hint.as_ref());
+            let t = if hint.is_none()
+                && let Expression::StringLiteral(sl) = arg.without_parentheses()
+                && g_params
+                    .iter()
+                    .find(|p| p.name == n)
+                    .is_some_and(|p| matches!(p.constraint, Some(TSType::TSStringKeyword(_))))
+            {
+                Ty::StrLit(sl.value.as_str().to_string())
+            } else {
+                self.tc_expr(arg, hint.as_ref())
+            };
             out.insert(n, t);
             return;
         }
@@ -1492,9 +1543,12 @@ impl<'a> Infer<'a> {
             // `apply<A, B>(f: (a: A) => B, x: A)` from
             // `apply((n: number) => n * 2, 21)`, where the annotation names
             // `A` and only the body names `B`.
-            let annotated = !params.items.is_empty()
-                && params.rest.is_none()
-                && params.items.iter().all(|p| p.type_annotation.is_some());
+            let annotated = (params.rest.is_none()
+                && !params.items.is_empty()
+                && params.items.iter().all(|p| p.type_annotation.is_some()))
+                || (params.items.is_empty()
+                    && params.rest.is_none()
+                    && !matches!(want, TSType::TSFunctionType(_)));
             if annotated {
                 let got = self.tc_expr(arg, None);
                 self.unify_decl_ty(decl_file, want, &got, names, out);
@@ -1625,6 +1679,30 @@ impl<'a> Infer<'a> {
         g_params: &[TypeParam<'a>],
         out: &mut HashMap<String, Ty>,
     ) {
+        match want {
+            TSType::TSParenthesizedType(p) => {
+                self.unify_literal(&p.type_annotation, o, names, decl_file, entry, g_params, out);
+                return;
+            }
+            TSType::TSUnionType(u) => {
+                for arm in &u.types {
+                    self.unify_literal(arm, o, names, decl_file, entry, g_params, out);
+                }
+                return;
+            }
+            TSType::TSTypeLiteral(lit) => {
+                for member in &lit.members {
+                    let TSSignature::TSPropertySignature(prop) = member else { continue };
+                    let Some(name) = prop_name(&prop.key) else { continue };
+                    let Some(ann) = &prop.type_annotation else { continue };
+                    let Some(value) = object_property(o, &name) else { continue };
+                    self.unify_arg(&ann.type_annotation, value, names, decl_file, entry, g_params, out);
+                }
+                return;
+            }
+            TSType::TSTypeReference(_) => {}
+            _ => return,
+        }
         let TSType::TSTypeReference(r) = want else { return };
         let TSTypeName::IdentifierReference(id) = &r.type_name else { return };
         let n = id.name.as_str();

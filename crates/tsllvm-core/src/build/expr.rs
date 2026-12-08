@@ -64,6 +64,40 @@ impl<'a> Builder<'a> {
             }
             _ => (rv, got, r),
         };
+        // Casting a builtin prototype surface (e.g. `Uint8Array.prototype as { toHex?: ... }`)
+        // to an all-optional probe shape: none of those ES-next probe members
+        // live on our builtin surface, so yield an empty object/view with all
+        // optional fields absent.
+        if let Some(w) = &want
+            && let Ty::Module(crate::loader::Dep::Builtin(surface)) = got.inner()
+            && surface.ends_with(".prototype")
+            && let Ty::Shape(shape) | Ty::Iface(shape) = w.inner()
+            && self.a.shapes.get(*shape as usize).is_some_and(|sh| {
+                !sh.fields.is_empty() && sh.fields.iter().all(|f| f.optional || f.ty.is_opt())
+            })
+        {
+            let shape = *shape;
+            let wr = self.node_repr(e.node_id());
+            let is_iface = matches!(w.inner(), Ty::Iface(_)) || self.a.shapes[shape as usize].iface;
+            if is_iface {
+                let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+                let empty = self.dict_new(&Ty::Unknown, dict_ty.clone());
+                return Ok(self.witness(empty, dict_ty, Repr::F64, shape, w, wr));
+            }
+            let fields = self.a.shapes[shape as usize]
+                .fields
+                .iter()
+                .map(|f| zero_of(&f.ty, f.repr))
+                .collect();
+            let obj = RValue::Object {
+                shape,
+                fields,
+                present: crate::mir::Presence::from(0u32),
+                spread: Vec::new(),
+                on_stack: false,
+            };
+            return Ok(self.convert(obj, Ty::Shape(shape), Repr::F64, w, wr));
+        }
         if self.a.deferred_casts.contains(&e.node_id())
             && let Some(w) = &want
             && matches!(self.asserted(&got, w), Some(crate::relation::Asserted::Instance(_)))
@@ -1158,6 +1192,12 @@ impl<'a> Builder<'a> {
             && !crate::ty::fn_abi_same(src, dst, self.a.target)
         {
             let (src, dst) = ((**src).clone(), (**dst).clone());
+            let is_sum_rest = |f: &crate::ty::FnTy| {
+                f.rest && matches!(f.params.last().map(Ty::inner), Some(Ty::Sum(_)))
+            };
+            if is_sum_rest(&src) || is_sum_rest(&dst) {
+                return self.fn_sum_rest_adapter(rv, src, dst, want, wr);
+            }
             return self.fn_adapter(rv, src, dst, want, wr);
         }
         if let (Ty::Tuple(from), Ty::Tuple(to)) = (&ty, want)
@@ -1254,7 +1294,7 @@ impl<'a> Builder<'a> {
         if let Ty::Array(elem) = ty.inner()
             && !ty.is_opt()
             && *want == Ty::Unknown
-            && crate::ty::widens_by_copy(elem)
+            && (crate::ty::widens_by_copy(elem) || matches!(elem.inner(), Ty::Fn(_)))
         {
             let from = (**elem).clone();
             let value = self.materialise(rv, ty.clone(), repr);
@@ -2097,6 +2137,26 @@ impl<'a> Builder<'a> {
                 let span = self.span;
                 return self
                     .dispatch_members(o, &g, want.clone(), wr, span, |_, value, member| Ok((RValue::Use(value), member, Repr::F64)))
+                    .unwrap_or_else(|e| {
+                        self.record(e);
+                        (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                    });
+            }
+            // A sum whose members are all arms or sub-unions of a discriminated
+            // union: dispatch each member and convert it into the target union.
+            if let Ty::Union(_) = want.inner()
+                && !ty.is_opt()
+                && let Some(members) = self.a.tagged_members(&g)
+                && !members.is_empty()
+                && members.iter().all(|m| matches!(m, Ty::Shape(_) | Ty::Class(_) | Ty::Union(_)))
+            {
+                let o = self.materialise(rv, ty, repr);
+                let target = want.clone();
+                let span = self.span;
+                return self
+                    .dispatch_members(o, &g, target.clone(), wr, span, |b, value, member| {
+                        Ok(b.convert(RValue::Use(value), member, Repr::F64, &target, wr))
+                    })
                     .unwrap_or_else(|e| {
                         self.record(e);
                         (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
@@ -5943,8 +6003,46 @@ impl<'a> Builder<'a> {
             // string or a box is asked as it is, whatever the name.
             let named = matches!(b.left.without_parentheses(), Expression::StringLiteral(_));
             let asked = !named || matches!(ot.inner(), Ty::Sum(_) | Ty::Unknown);
+            if matches!(ot.inner(), Ty::Dict(_)) {
+                self.require_property_receiver(subject.clone());
+                let dk = self.dict_key_from_val(key, kt, kr, b.left.span())?;
+                let rv = self.dict_has_key(subject, dk, b.left.span())?;
+                return Ok((rv, Ty::Bool, Repr::Int));
+            }
             if self.a.has_property_adapter(&ot) || (asked && self.a.answers_presence(&ot)) {
                 self.require_property_receiver(subject.clone());
+                let has_sym = matches!(kt.inner(), Ty::Symbol | Ty::UniqueSym(_) | Ty::Unknown | Ty::Any)
+                    || (matches!(kt.inner(), Ty::Sum(_))
+                        && self.a.tagged_members(kt.inner()).is_some_and(|ms| {
+                            ms.iter().any(|m| matches!(m.inner(), Ty::Symbol | Ty::UniqueSym(_) | Ty::Described))
+                        }));
+                if has_sym {
+                    let dk = self.dict_key_from_val(key, kt, kr, b.left.span())?;
+                    return self.dispatch_dict_key(
+                        dk,
+                        Ty::Bool,
+                        Repr::Int,
+                        b.left.span(),
+                        |this, s| {
+                            let rv = this.object_has_property(subject.clone(), &ot, s, true)?;
+                            Ok((rv, Ty::Bool, Repr::Int))
+                        },
+                        |this, sym| {
+                            if matches!(ot.inner(), Ty::Sum(_) | Ty::Unknown) {
+                                this.dispatch_members(subject.clone(), ot.inner(), Ty::Bool, Repr::Int, b.span, |b2, val, member| {
+                                    if matches!(member.inner(), Ty::Dict(_)) {
+                                        let rv = b2.rt_call("ts_dict_has_sym", vec![val, sym.clone()], Ty::Bool, Repr::Int);
+                                        Ok((rv, Ty::Bool, Repr::Int))
+                                    } else {
+                                        Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int))
+                                    }
+                                })
+                            } else {
+                                Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int))
+                            }
+                        },
+                    );
+                }
                 let key = self.to_string_op(key, &kt, kr, b.left.span())?;
                 let rv = self.object_has_property(subject, &ot, key, true)?;
                 return Ok((rv, Ty::Bool, Repr::Int));
@@ -9683,6 +9781,326 @@ impl<'a> Builder<'a> {
             }
             other => err(self.file, span, format!("`yield*` over union member `{other}` is not supported yet")),
         }
+    }
+
+    /// Function adapter when either side carries a `Ty::Sum` of tuple rest
+    /// parameters (e.g. `dual` functions `(...args: [A] | [S, A]) => R`).
+    fn fn_sum_rest_adapter(
+        &mut self,
+        rv: RValue,
+        src: crate::ty::FnTy,
+        dst: crate::ty::FnTy,
+        want: &Ty,
+        wr: Repr,
+    ) -> (RValue, Ty, Repr) {
+        let inner = self.materialise(rv, Ty::Fn(Arc::new(src.clone())), Repr::F64);
+        let key = (
+            src.clone(),
+            dst.clone(),
+            src.min_args,
+            dst.min_args,
+            src.this_param.as_deref().cloned(),
+            dst.this_param.as_deref().cloned(),
+        );
+        let (func, env_shape) = match self.fn_adapters.get(&key) {
+            Some(p) => p.clone(),
+            None => {
+                let env_shape = self.envs.len() as u32;
+                self.envs.push(vec![crate::mir::EnvSlot {
+                    ll: "ptr",
+                    ty: Ty::Fn(Arc::new(src.clone())),
+                    cell: false,
+                }]);
+                let func = format!("ts.fnadapt.{}", self.fn_adapters.len());
+                self.fn_adapters.insert(key, (func.clone(), env_shape));
+                let saved = self.swap_out();
+                let built = self.fn_sum_rest_adapter_body(&func, &src, &dst, env_shape);
+                self.swap_in(saved);
+                self.extra.push(built);
+                (func, env_shape)
+            }
+        };
+        (
+            RValue::Closure {
+                func,
+                env: vec![inner],
+                env_shape,
+                kind: ClosureKind::Adapter,
+                function_kind: crate::ty::FunctionKind::NonConstructor,
+            },
+            want.clone(),
+            wr,
+        )
+    }
+
+    fn fn_sum_rest_adapter_body(
+        &mut self,
+        func: &str,
+        src: &crate::ty::FnTy,
+        dst: &crate::ty::FnTy,
+        env_shape: u32,
+    ) -> Body {
+        let is_boxed_this = |t: &Ty| {
+            matches!(t, Ty::Any)
+                || matches!(t, Ty::Opt(inner, _) if matches!(**inner, Ty::Any))
+                || matches!(t.inner(), Ty::Sum(_))
+        };
+        let this = dst.this_param.as_ref().map(|t| {
+            if is_boxed_this(t)
+                || (src.this_param.as_deref() == Some(&Ty::Any) && **t != Ty::Unknown)
+            {
+                (**t).clone()
+            } else {
+                Ty::Undef
+            }
+        });
+        let (env, this_local, taken, count) =
+            self.start_adapter_body_with(func, dst, Ty::Undef, Some(env_shape), this);
+        let callee = self.into_temp(
+            RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
+            Ty::Fn(Arc::new(src.clone())),
+            Repr::F64,
+        );
+        let this_arg = src.this_param.as_ref().map(|src_this| match this_local {
+            Some(l) => {
+                let raw = Operand::Copy(Place::Local(l));
+                let dst_this = dst.this_param.as_deref();
+                if let Some(dt) = dst_this
+                    && is_boxed_this(dt)
+                    && !is_boxed_this(src_this)
+                    && **src_this != Ty::Unknown
+                {
+                    let from_ty = if matches!(dt, Ty::Any)
+                        || matches!(dt, Ty::Opt(inner, _) if matches!(**inner, Ty::Any))
+                    {
+                        Ty::Unknown
+                    } else {
+                        dt.clone()
+                    };
+                    let absent = self.into_temp(
+                        RValue::Binary(BinOp::Eq, raw.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (none, some, join) = (self.fresh(), self.fresh(), self.fresh());
+                    let slot = self.body.new_local((**src_this).clone(), Repr::F64, Some("this_u".into()));
+                    self.terminate(Term::If { cond: absent, then: none, else_: some });
+                    self.start(none);
+                    self.emit(StmtKind::Assign(Place::Local(slot), RValue::Use(zero_of(src_this, Repr::F64))));
+                    self.terminate(Term::Goto(join));
+                    self.start(some);
+                    let (rv, _, _) = self.adapt_one(RValue::Use(raw), from_ty, src_this, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(slot), rv));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    Operand::Copy(Place::Local(slot))
+                } else if **src_this == Ty::Any
+                    && let Some(dt) = dst_this
+                    && !matches!(dt.inner(), Ty::Any | Ty::Unknown)
+                {
+                    let (rv, t, r) = self.convert(RValue::Use(raw), dt.clone(), Repr::F64, &Ty::Any, Repr::F64);
+                    self.materialise(rv, t, r)
+                } else {
+                    raw
+                }
+            }
+            None => {
+                if **src_this == Ty::Any {
+                    let (rv, _, _) = self.convert(
+                        RValue::Use(Operand::Const(Const::Undef)),
+                        Ty::Undef,
+                        Repr::F64,
+                        src_this,
+                        Repr::F64,
+                    );
+                    self.materialise(rv, (**src_this).clone(), Repr::F64)
+                } else {
+                    Operand::Const(Const::Undef)
+                }
+            }
+        });
+        let dst_sum = dst.rest && matches!(dst.params.last().map(Ty::inner), Some(Ty::Sum(_)));
+        let rv = if dst_sum {
+            let dst_fixed = dst.params.len() - 1;
+            let dst_rest_ty = &dst.params[dst_fixed];
+            let rest_val = Operand::Copy(Place::Local(taken[dst_fixed]));
+            let ret = src.ret.clone();
+            let span = self.span;
+            match self.dispatch_members(rest_val, dst_rest_ty, ret.clone(), Repr::F64, span, |b, arm_val, member| {
+                let Some(arm_local) = arm_val.local() else {
+                    return Ok((RValue::Use(zero_of(&ret, Repr::F64)), ret.clone(), Repr::F64));
+                };
+                if !matches!(member, Ty::Tuple(_) | Ty::Array(_)) {
+                    return Ok((RValue::Use(zero_of(&ret, Repr::F64)), ret.clone(), Repr::F64));
+                }
+                let mut dst_arm = dst.clone();
+                dst_arm.params[dst_fixed] = member;
+                let mut taken_arm = taken.clone();
+                taken_arm[dst_fixed] = arm_local;
+                let input = crate::build::lambda::AdapterInput { sig: &dst_arm, taken: &taken_arm, count };
+                let call = b.sum_rest_call_src(&input, src, &callee, this_arg.clone(), count);
+                Ok((call, ret.clone(), Repr::F64))
+            }) {
+                Ok((rv, _, _)) => rv,
+                Err(e) => {
+                    self.record(e);
+                    RValue::Use(zero_of(&src.ret, Repr::F64))
+                }
+            }
+        } else {
+            let input = crate::build::lambda::AdapterInput { sig: dst, taken: &taken, count };
+            self.sum_rest_call_src(&input, src, &callee, this_arg, count)
+        };
+        self.finish_adapter_body(rv, src.ret.clone(), Repr::F64, &dst.ret)
+    }
+
+    fn sum_rest_call_src(
+        &mut self,
+        input: &crate::build::lambda::AdapterInput<'_>,
+        src: &crate::ty::FnTy,
+        callee: &Operand,
+        this_arg: Option<Operand>,
+        count: LocalId,
+    ) -> RValue {
+        let src_sum = src.rest && matches!(src.params.last().map(Ty::inner), Some(Ty::Sum(_)));
+        let mut given = if !src_sum {
+            self.adapter_arguments(input, src, &[])
+        } else {
+            let src_fixed = src.params.len() - 1;
+            let src_rest_ty = &src.params[src_fixed];
+            let mut args = Vec::with_capacity(src.params.len());
+            for (i, want) in src.params.iter().enumerate().take(src_fixed) {
+                args.push(self.adapter_argument(
+                    input,
+                    i,
+                    want,
+                    i < src.min_args && !want.is_opt(),
+                    Repr::F64,
+                ));
+            }
+            let input_fixed = input.sig.params.len() - usize::from(input.sig.rest);
+            let direct_arm = input.sig.rest
+                && input_fixed == src_fixed
+                && self
+                    .a
+                    .tagged_members(src_rest_ty)
+                    .is_some_and(|ms| ms.contains(&input.sig.params[input_fixed]));
+            let rest_arg = if direct_arm {
+                let arm_ty = input.sig.params[input_fixed].clone();
+                let arm_val = Operand::Copy(Place::Local(input.taken[input_fixed]));
+                let (rv, t, r) = self.convert(RValue::Use(arm_val), arm_ty, Repr::F64, src_rest_ty, Repr::F64);
+                self.materialise(rv, t, r)
+            } else {
+                let src_arms: Vec<crate::ty::TupleTy> = self
+                    .a
+                    .tagged_members(src_rest_ty)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|m| match m {
+                        Ty::Tuple(parts) => Some(parts),
+                        _ => None,
+                    })
+                    .collect();
+                if src_arms.is_empty() {
+                    zero_of(src_rest_ty, Repr::F64)
+                } else {
+                    let rest_count = if src_fixed == 0 {
+                        Operand::Copy(Place::Local(input.count))
+                    } else {
+                        self.into_temp(
+                            RValue::Binary(
+                                BinOp::Sub,
+                                Operand::Copy(Place::Local(input.count)),
+                                Operand::Const(Const::Int(src_fixed as i64)),
+                            ),
+                            Ty::Num,
+                            Repr::Int,
+                        )
+                    };
+                    let rest_out = self.temp(src_rest_ty.clone(), Repr::F64);
+                    let join = self.fresh();
+                    for (idx, parts) in src_arms.iter().enumerate() {
+                        let is_last = idx + 1 == src_arms.len();
+                        let next = if !is_last {
+                            let here = self.fresh();
+                            let next = self.fresh();
+                            let min_ok = self.into_temp(
+                                RValue::Binary(
+                                    BinOp::Ge,
+                                    rest_count.clone(),
+                                    Operand::Const(Const::Int(parts.required_count() as i64)),
+                                ),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            let max_ok = self.into_temp(
+                                RValue::Binary(
+                                    BinOp::Le,
+                                    rest_count.clone(),
+                                    Operand::Const(Const::Int(parts.len() as i64)),
+                                ),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            let cond = self.into_temp(
+                                RValue::Binary(BinOp::BitAnd, min_ok, max_ok),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            self.terminate(Term::If { cond, then: here, else_: next });
+                            self.start(here);
+                            Some(next)
+                        } else {
+                            None
+                        };
+                        let packed = if let Some(&shape) = self.a.tuple_shape.get(parts.as_slice()) {
+                            let items: Vec<Operand> = parts
+                                .iter()
+                                .enumerate()
+                                .map(|(j, ty)| {
+                                    self.adapter_argument(input, src_fixed + j, ty, !ty.is_opt(), Repr::F64)
+                                })
+                                .collect();
+                            let length = self.bounded_tail_length(
+                                Operand::Copy(Place::Local(input.count)),
+                                src_fixed,
+                                parts.len(),
+                            );
+                            let tup_ty = Ty::Tuple(parts.clone());
+                            let tup = self.into_temp(
+                                RValue::Tuple { shape, items, length, on_stack: false },
+                                tup_ty.clone(),
+                                Repr::F64,
+                            );
+                            let (tagged, _, _) =
+                                self.convert(RValue::Use(tup), tup_ty, Repr::F64, src_rest_ty, Repr::F64);
+                            tagged
+                        } else {
+                            RValue::Use(zero_of(src_rest_ty, Repr::F64))
+                        };
+                        self.emit(StmtKind::Assign(Place::Local(rest_out), packed));
+                        self.terminate(Term::Goto(join));
+                        if let Some(next) = next {
+                            self.start(next);
+                        }
+                    }
+                    self.start(join);
+                    Operand::Copy(Place::Local(rest_out))
+                }
+            };
+            args.push(rest_arg);
+            args
+        };
+        if let Some(recv) = this_arg {
+            given.insert(0, recv);
+        }
+        self.closure_call_n(
+            Callee::Closure(callee.clone()),
+            given,
+            Operand::Copy(Place::Local(count)),
+            src.ret.clone(),
+            Repr::F64,
+        )
     }
 }
 

@@ -200,9 +200,81 @@ impl<'a> Infer<'a> {
         if matches!(t.inner(), Ty::Error) {
             return Ty::Error;
         }
-        let e = self.spread_elem(t, sp.span);
+        let e = self.spread_elem_of(sp, t);
         self.a.spread_elems.insert(sp.argument.node_id(), e.clone());
         e
+    }
+
+    fn spread_elem_of(&mut self, sp: &SpreadElement<'a>, t: &Ty) -> Ty {
+        if matches!(t.inner(), Ty::Unknown)
+            && (super::cast_to_any(&sp.argument).is_some()
+                || self.is_any_node(sp.argument.node_id(), t))
+        {
+            return Ty::Any;
+        }
+        self.spread_elem(t, sp.span)
+    }
+
+    /// Instantiate a generic function read as a value (e.g. `Tuple.make` passed
+    /// to `zipWith`) with contextual signature inference, including single
+    /// variadic rest-parameter functions `(...args: [...P]) => ...` against a
+    /// fixed-arity callback hint `(a: A, b: B) => R`.
+    fn generic_value_with_hint(
+        &mut self,
+        g: &GenericFn<'a>,
+        node: NodeId,
+        hint: Option<&Ty>,
+    ) -> Option<Ty> {
+        if let Some(Ty::Fn(pos)) = hint.map(Ty::inner)
+            && !pos.rest
+            && !pos.any
+            && g.decl.params().items.is_empty()
+            && let Some(rest) = &g.decl.params().rest
+            && let Some(rest_ann) = &rest.type_annotation
+        {
+            let rest_param = match &rest_ann.type_annotation {
+                TSType::TSTupleType(t) if t.element_types.len() == 1 => {
+                    if let TSTupleElement::TSRestType(r) = &t.element_types[0]
+                        && let TSType::TSTypeReference(tr) = &r.type_annotation
+                        && let TSTypeName::IdentifierReference(id) = &tr.type_name
+                        && g.params.iter().any(|p| p.name == id.name.as_str())
+                    {
+                        Some(id.name.to_string())
+                    } else {
+                        None
+                    }
+                }
+                TSType::TSTypeReference(tr) => {
+                    if let TSTypeName::IdentifierReference(id) = &tr.type_name
+                        && g.params.iter().any(|p| p.name == id.name.as_str())
+                    {
+                        Some(id.name.to_string())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(pname) = rest_param {
+                let save = self.file;
+                self.file = g.file;
+                let seed: HashMap<String, Ty> =
+                    g.params.iter().map(|p| (p.name.clone(), Ty::Unknown)).collect();
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let once = self.bind_own_params(&g.params, seed, true);
+                let mut args = self.bind_own_params(&g.params, once, false);
+                self.quiet = quiet;
+                self.file = save;
+                args.insert(pname, Ty::Tuple(crate::ty::TupleTy::required(pos.params.clone())));
+                if let Some(key) = self.instantiate_fn(g, args, &[])
+                    && let Some(sig) = self.a.fns.get(&key).cloned()
+                {
+                    self.a.fn_value.insert((self.scope, node), key);
+                    return Some(Ty::Fn(Arc::new(sig.as_value())));
+                }
+            }
+        }
+        self.generic_as_value(g, node, hint)
     }
 
 
@@ -1448,7 +1520,7 @@ impl<'a> Infer<'a> {
                                 let file = self.file as usize;
                                 match self.generic_fns[file].get(id.name.as_str()).cloned() {
                                     Some(g) => self
-                                        .generic_as_value(&g, id.node_id(), hint)
+                                        .generic_value_with_hint(&g, id.node_id(), hint)
                                         .unwrap_or(Ty::Num),
                                     // A function declared inside a body,
                                     // below this use. It is bound where it
@@ -1768,7 +1840,7 @@ impl<'a> Infer<'a> {
                                 | "Proxy"
                         ))
                 {
-                    return Ty::StrLit("function".into());
+                    return Ty::Str;
                 }
                 // `typeof window` where nothing binds the name and this
                 // runtime has no global of it. JavaScript answers
@@ -2519,7 +2591,7 @@ impl<'a> Infer<'a> {
             // object is here, narrowed by the tests and stores on the path to
             // the read.
             Expression::StaticMemberExpression(m) => {
-                let t = self.tc_static_member(m);
+                let t = self.tc_static_member_with_hint(m, hint);
                 self.member_flow_ty(e, t)
             }
             Expression::ComputedMemberExpression(m) => {
@@ -2619,7 +2691,7 @@ impl<'a> Infer<'a> {
                             saw_spread = true;
                             let t = self.tc_expr(&sp.argument, None);
                             count += t.minimum_len();
-                            let e = self.spread_elem(&t, sp.span);
+                            let e = self.spread_elem_of(sp, &t);
                             let expected = if i < want.head.len() { &elem_joined } else { &want.rest };
                             self.check_assign(sp.span, &e, expected);
                             let _ = self.compatible(&e, &elem_joined);
@@ -2681,7 +2753,7 @@ impl<'a> Infer<'a> {
                         spread = true;
                         let t = self.tc_expr(&sp.argument, None);
                         minimum += t.minimum_len();
-                        let e = self.spread_elem(&t, sp.span);
+                        let e = self.spread_elem_of(sp, &t);
                         match &inferred {
                             Some(w) if annotated => self.check(sp.span, &e, w),
                             Some(w) if !self.type_relation().compatible(&e, w) => {
@@ -3142,8 +3214,11 @@ impl<'a> Infer<'a> {
                                 continue;
                             };
                             let k = self.tc_expr(computed, Some(&Ty::Str));
-                            if !self.is_record_key(&k) {
-                                self.err(computed.span(), format!("a record's key is a string or a number, found `{k}`"));
+                            if !self.is_record_key(&k)
+                                && !self.is_any_node(computed.node_id(), &k)
+                                && !self.checked_is_property_key(computed.node_id())
+                            {
+                                self.err(computed.span(), format!("a record's key is a string, number, or symbol, found `{k}`"));
                             }
                         }
                         let got = if let Some(f) = literal_method(pr) {
@@ -4731,9 +4806,11 @@ impl<'a> Infer<'a> {
                         format!("`in` tests properties, and `{}` keeps its entries elsewhere; use `.has(k)`", r.inner()),
                     ),
                     object if self.a.has_property_adapter(object) => {
-                        let keys = self.a.tagged_members(&l).unwrap_or_else(|| vec![l.clone()]);
-                        if !keys.iter().all(|key| matches!(key.widen_lits(), Ty::Str | Ty::Num)) {
-                            self.err(b.left.span(), "computed property checks need a string or number key here");
+                        let key_ok = self.is_record_key(&l)
+                            || self.is_any_node(b.left.node_id(), &l)
+                            || self.checked_is_property_key(b.left.node_id());
+                        if !key_ok {
+                            self.err(b.left.span(), "computed property checks need a string, number, or symbol key here");
                         }
                     }
                     Ty::Class(c) => {
@@ -6451,6 +6528,10 @@ impl<'a> Infer<'a> {
     }
 
     fn tc_static_member(&mut self, m: &'a StaticMemberExpression<'a>) -> Ty {
+        self.tc_static_member_with_hint(m, None)
+    }
+
+    fn tc_static_member_with_hint(&mut self, m: &'a StaticMemberExpression<'a>, hint: Option<&Ty>) -> Ty {
         let prop = m.property.name.as_str().to_string();
         if let Some(receiver) = self.cast_property_member(&m.object, m.node_id()) {
             if matches!(receiver.inner(), Ty::Fn(_)) { self.check_function_property(&prop, m.span); }
@@ -6491,6 +6572,16 @@ impl<'a> Infer<'a> {
             }
         }
         if let Some(dep) = self.module_of(&m.object) {
+            if let Dep::File(f) = dep
+                && hint.is_some()
+                && let Some(e) = self.exports[f as usize].get(&prop)
+                && e.var.is_none()
+                && e.func.is_none()
+                && let Some(g) = e.generic_fn.clone()
+                && let Some(t) = self.generic_value_with_hint(&g, m.node_id(), hint)
+            {
+                return t;
+            }
             return self.module_member_ty(dep, &prop, m.span, m.node_id());
         }
         // A namespace inside a module: `os.constants.signals.SIGINT` is a
@@ -6821,20 +6912,13 @@ impl<'a> Infer<'a> {
         if let Ty::Dict(v) = obj.inner() {
             let v = (**v).clone();
             let k = self.tc_expr(&m.expression, Some(&Ty::Str));
-            // A record here holds no property under a symbol: a store by one
-            // is refused, so nothing can have put one there, and a read by
-            // one answers `undefined` as a read of any key that is not there
-            // does. `globalThis[Symbol.for("...")]` is the shape, asking for
-            // something another runtime keeps on its global.
-            if matches!(k.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
-                return v.opt();
-            }
             let key_ok = self.is_record_key(&k)
-                || self.is_any_node(m.expression.node_id(), &k);
+                || self.is_any_node(m.expression.node_id(), &k)
+                || self.checked_is_property_key(m.expression.node_id());
             if !key_ok {
                 self.err(
                     m.expression.span(),
-                    format!("a record's key is a string or a number, found `{k}`"),
+                    format!("a record's key is a string, number, or symbol, found `{k}`"),
                 );
             }
             return v.opt();
@@ -6865,10 +6949,13 @@ impl<'a> Infer<'a> {
                     self.a.described_reads.insert(m.node_id());
                 }
                 let k = self.tc_expr(&m.expression, Some(&Ty::Str));
-                if !self.is_record_key(&k) {
+                let key_ok = self.is_record_key(&k)
+                    || self.is_any_node(m.expression.node_id(), &k)
+                    || self.checked_is_property_key(m.expression.node_id());
+                if !key_ok {
                     self.err(
                         m.expression.span(),
-                        format!("a record's key is a string or a number, found `{k}`"),
+                        format!("a record's key is a string, number, or symbol, found `{k}`"),
                     );
                 }
                 let first = vals[0].clone();
@@ -7254,6 +7341,19 @@ impl<'a> Infer<'a> {
             let _ = self.compatible(&obj, &Ty::Unknown);
             self.a.any_reads.insert(m.node_id());
             return if obj == Ty::Any { Ty::Any } else { Ty::Unknown };
+        }
+        // `gen[Symbol.iterator]` / `iter[Symbol.iterator]`: generators and
+        // iterators are their own iterables (`function() { return this }`).
+        if matches!(obj.inner(), Ty::Gen(..) | Ty::Iter(_)) {
+            let (_, named) = self.keyed_name(&m.expression);
+            if named.as_deref() == Some(super::ITERATOR)
+                || crate::infer::well_known_symbol_of(m.expression.without_parentheses())
+                    == Some(super::ITERATOR)
+            {
+                return Ty::Fn(Arc::new(crate::ty::FnTy::new(Vec::new(), obj.inner().clone())));
+            }
+            self.err(m.span, format!("cannot index into `{}`", self.a.show(obj.inner())));
+            return Ty::Error;
         }
         let idx = self.tc_expr(&m.expression, Some(&Ty::Num));
         // A key the program holds as `any` is a property key at run time,
@@ -8033,22 +8133,46 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// Whether `k` is valid as a `Record` property key: a string/number key,
-    /// a union of string/number keys (`string | number`), or optional in JS.
+    /// Whether `k` is valid as a `Record` property key: a string, number, or
+    /// symbol key, a union of them (`string | number | symbol`), or optional
+    /// in JS.
     fn is_record_key(&self, k: &Ty) -> bool {
         let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
-        if crate::ty::record_key(k) || (is_js && crate::ty::record_key(k.inner())) {
+        let atom = |t: &Ty| crate::ty::record_key(t) || matches!(t, Ty::Symbol | Ty::UniqueSym(_));
+        if atom(k) || (is_js && atom(k.inner())) {
             return true;
         }
         let check = if is_js { k.inner() } else { k };
         if let Ty::Sum(_) = check
             && let Some(members) = self.a.tagged_members(check)
             && !members.is_empty()
-            && members.iter().all(|m| crate::ty::record_key(m) || (is_js && matches!(m, Ty::Undef | Ty::Null)))
+            && members.iter().all(|m| atom(m) || (is_js && matches!(m, Ty::Undef | Ty::Null)))
         {
             return true;
         }
         false
+    }
+
+    /// Whether `crates/checker` proves `node` is assignable to `PropertyKey`
+    /// (`string | number | symbol`), e.g. a constrained type parameter
+    /// `X extends K` where `K extends string | symbol` whose lowered type in
+    /// `infer` became `unknown`.
+    fn checked_is_property_key(&mut self, node: NodeId) -> bool {
+        let Some(t) = self.checked_type(node) else { return false };
+        let Some(checked) = self.checked.as_deref_mut() else { return false };
+        let c = &mut checked.checker;
+        if matches!(
+            c.view(t),
+            checker::TypeView::Any
+                | checker::TypeView::Unknown
+                | checker::TypeView::Void
+                | checker::TypeView::Undefined
+                | checker::TypeView::Null
+        ) {
+            return false;
+        }
+        let prop_key = c.get_union_type(&[c.string, c.number, c.es_symbol]);
+        c.is_type_assignable_to(t, prop_key)
     }
 
     /// A canonical name for an access path, so `r.note` and `this.head.next`

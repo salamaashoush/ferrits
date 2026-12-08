@@ -137,13 +137,12 @@ members! {
         fn isWellFormed() -> Bool = Lower::Rt("ts_str_is_well_formed", &[Recv]);
         fn toWellFormed() -> Str = Lower::Rt("ts_str_to_well_formed", &[Recv]);
 
-        // The root locale, which is what these two are for every locale but
-        // Turkish, Azeri and Lithuanian: only those three map a letter
-        // differently, and reaching them needs a locale argument this does not
-        // take. `Number.prototype.toLocaleString` is a `Todo` rather than this,
-        // because its default differs from the plain answer for every number.
-        fn toLocaleUpperCase() -> Str = Lower::Rt("ts_str_upper", &[Recv]);
-        fn toLocaleLowerCase() -> Str = Lower::Rt("ts_str_lower", &[Recv]);
+        // Root-locale case mapping, accepting the optional `locales` argument
+        // (`string | Intl.Locale | (string | Intl.Locale)[] | undefined`).
+        opt0 toLocaleUpperCase(_) -> Str from locale_case_ty =
+            Lower::Custom(crate::build::lower::string::locale_case);
+        opt0 toLocaleLowerCase(_) -> Str from locale_case_ty =
+            Lower::Custom(crate::build::lower::string::locale_case);
 
         // ICU's normaliser under the four names the standard gives it,
         // which is `runtime/intl.c` because that is the file that has ICU.
@@ -228,6 +227,44 @@ fn split_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         return Err(format!("`split` limit must be a number, got `{}`", r.show(limit)));
     }
     Ok(Ty::Array(Arc::new(Ty::Str)))
+}
+
+fn is_locale_arg(r: &dyn Ret, t: &Ty) -> bool {
+    match t.inner() {
+        Ty::Str
+        | Ty::StrLit(_)
+        | Ty::StrSet(_)
+        | Ty::Locale
+        | Ty::Undef
+        | Ty::Void
+        | Ty::Any
+        | Ty::Unknown
+        | Ty::Never
+        | Ty::Error => true,
+        Ty::Array(e) => is_locale_arg(r, e),
+        Ty::Tuple(items) => items.iter().all(|item| is_locale_arg(r, item)),
+        Ty::Sum(_) => r.tagged_members(t.inner()).is_some_and(|ms| {
+            !ms.is_empty() && ms.iter().all(|m| is_locale_arg(r, m))
+        }),
+        _ => false,
+    }
+}
+
+fn locale_case_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args();
+    if args.len() > 1 {
+        return Err(format!("`{}` takes 0..1 argument(s), got {}", r.member(), args.len()));
+    }
+    if let Some(locales) = args.first()
+        && !is_locale_arg(r, locales)
+    {
+        return Err(format!(
+            "`{}` locales must be a string, `Intl.Locale`, or list of them, got `{}`",
+            r.member(),
+            r.show(locales)
+        ));
+    }
+    Ok(Ty::Str)
 }
 
 fn replace_ty(r: &mut dyn Ret) -> Result<Ty, String> {

@@ -1120,16 +1120,15 @@ impl<'a> Builder<'a> {
         let span = m.span;
         let (orv, ot, or_) = self.expr(&m.object)?;
         let recv = self.materialise(orv, ot, or_);
-        let (krv, kt, kr) = self.expr(&m.expression)?;
-        let key = self.materialise(krv, kt.clone(), kr);
-        let key = self.to_string_op(key, &kt, kr, m.expression.span())?;
+        let key = self.dict_key_of(&m.expression)?;
         let read_ty = want.clone();
         let read = &mut |b: &mut Self| -> R<(RValue, Ty, Repr)> {
             let k = key.clone();
             b.dispatch_members(recv.clone(), &held, read_ty.clone(), Repr::F64, span, |b, table, member| {
                 let Ty::Dict(v) = member else { unreachable!("every member is a record") };
                 let got = (*v).clone().opt();
-                Ok((b.dict_get(table, k.clone(), &v, got.clone(), Repr::F64), got, Repr::F64))
+                let rv = b.dict_get_key(table, k.clone(), &v, got.clone(), Repr::F64, span)?;
+                Ok((rv, got, Repr::F64))
             })
         };
         let stored = want.clone();
@@ -1140,7 +1139,7 @@ impl<'a> Builder<'a> {
                 match b.asserted(&stored, &slot) {
                     Some(plan) => {
                         let value = b.read_asserted(&plan, v.clone(), &stored, Repr::F64, &slot, Repr::F64)?;
-                        b.dict_set_at(table, k.clone(), value, &slot);
+                        b.dict_set_key_at(table, k.clone(), value, &slot, span)?;
                     }
                     None => {
                         b.stop_asserting();
@@ -1929,15 +1928,18 @@ impl<'a> Builder<'a> {
                 let (orv, ot, or_) = self.expr(object)?;
                 let d = self.materialise(orv, ot, or_);
                 let k = if let Some(m) = computed_target(&a.left) {
-                    self.record_key(&m.expression)?
+                    self.dict_key_of(&m.expression)?
                 } else {
                     let m = static_target(&a.left).expect("a dictionary member target");
-                    Operand::Const(Const::Str(self.intern(m.property.name.as_str())))
+                    crate::build::lower::dict::DictKey::Str(Operand::Const(Const::Str(
+                        self.intern(m.property.name.as_str()),
+                    )))
                 };
                 if a.operator == AssignmentOperator::Assign {
+                    let k = self.snapshot_dict_key(k, self.rest_impure(std::iter::once(Some(&a.right))));
                     let (vrv, vt, vr) = self.expr_as(&a.right, &v, Repr::F64)?;
                     let val = self.materialise(vrv, vt, vr);
-                    self.dict_set_at(d, k, val.clone(), &v);
+                    self.dict_set_key_at(d, k, val.clone(), &v, a.span)?;
                     return Ok((RValue::Use(val), (*v).clone(), Repr::F64));
                 }
                 // `(groups[k] ??= []).push(x)`: the entry is read once as
@@ -2468,12 +2470,12 @@ impl<'a> Builder<'a> {
         &mut self,
         a: &'a AssignmentExpression<'a>,
         d: Operand,
-        k: Operand,
+        k: crate::build::lower::dict::DictKey,
         v: &Ty,
         discard: bool,
     ) -> R<(RValue, Ty, Repr)> {
         let held = v.clone().opt();
-        let read = self.dict_get(d.clone(), k.clone(), v, held.clone(), Repr::F64);
+        let read = self.dict_get_key(d.clone(), k.clone(), v, held.clone(), Repr::F64, a.span)?;
         let old = self.into_temp(read, held.clone(), Repr::F64);
         let cond = if a.operator == AssignmentOperator::LogicalNullish {
             self.is_nullish(old.clone(), &held)
@@ -2493,7 +2495,7 @@ impl<'a> Builder<'a> {
         self.start(store);
         let (rv, vt, vr) = self.expr_as(&a.right, v, Repr::F64)?;
         let value = self.materialise(rv, vt.clone(), vr);
-        self.dict_set_at(d, k, value.clone(), v);
+        self.dict_set_key_at(d, k, value.clone(), v, a.span)?;
         if let Some(out) = out {
             let (rv, _, _) = self.convert(RValue::Use(value), vt, vr, &want, wr);
             self.emit(StmtKind::Assign(Place::Local(out), rv));
@@ -2518,7 +2520,7 @@ impl<'a> Builder<'a> {
         &mut self,
         a: &'a AssignmentExpression<'a>,
         d: Operand,
-        k: Operand,
+        k: crate::build::lower::dict::DictKey,
         v: &Ty,
     ) -> R<(Operand, Ty, Repr)> {
         let vty = v.clone();
@@ -2528,12 +2530,12 @@ impl<'a> Builder<'a> {
         // the value alone. The conversion below is what turns it into one, and
         // it is the same conversion `Number(x)` is.
         let opt = vty.clone().opt();
-        let read = self.dict_get(d.clone(), k.clone(), &vty, opt.clone(), Repr::F64);
+        let read = self.dict_get_key(d.clone(), k.clone(), &vty, opt.clone(), Repr::F64, a.span)?;
         let old = self.into_temp(read, opt.clone(), Repr::F64);
         let (val, ty, repr) = self.compound_value(a, old, &opt, Repr::F64, &vty, Repr::F64)?;
         let (stored, st, sr) = self.convert(RValue::Use(val.clone()), ty.clone(), repr, v, Repr::F64);
         let stored = self.materialise(stored, st, sr);
-        self.dict_set_at(d, k, stored, v);
+        self.dict_set_key_at(d, k, stored, v, a.span)?;
         Ok((val, ty, repr))
     }
 

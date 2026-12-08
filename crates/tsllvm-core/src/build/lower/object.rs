@@ -261,6 +261,12 @@ pub fn define_property<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
     if let Some(defined) = define_dict_property(b, &cx)? {
         return Ok(defined);
     }
+    if let Some(defined) = define_open_object_property(b, &cx)? {
+        return Ok(defined);
+    }
+    if let Some(defined) = define_strset_field_property(b, &cx)? {
+        return Ok(defined);
+    }
     let mut target = None;
     for arg in &cx.call.arguments {
         let Some(e) = arg.as_expression() else {
@@ -347,7 +353,8 @@ fn define_function_meta<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RValu
 }
 
 /// `Object.defineProperty(dict, key, { value, writable: true, enumerable: true,
-/// configurable: true })` over a record lowers to a plain `dict_set`.
+/// configurable: true })` over a record lowers to a plain `dict_set_key_at`
+/// (handling string, number, and symbol keys).
 fn define_dict_property<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RValue, Ty, Repr)>> {
     let [Some(target_expr), Some(key_expr), Some(desc_expr)] =
         [0, 1, 2].map(|i| cx.call.arguments.get(i).and_then(|a| a.as_expression()))
@@ -366,8 +373,8 @@ fn define_dict_property<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RValu
         repr,
         b.rest_impure([Some(key_expr), Some(desc_expr)].into_iter()),
     );
-    let key = b.record_key(key_expr)?;
-    let key = b.snapshot(key, &Ty::Str, Repr::F64, b.rest_impure(std::iter::once(Some(desc_expr))));
+    let key = b.dict_key_of(key_expr)?;
+    let key = b.snapshot_dict_key(key, b.rest_impure(std::iter::once(Some(desc_expr))));
     let (rv, dt, dr) = b.expr(desc_expr)?;
     let described = b.materialise(rv, dt.clone(), dr);
     let Some((val_rv, vt, vr)) = b.named_field_value(&described, &dt, "value", cx.span)? else {
@@ -375,7 +382,224 @@ fn define_dict_property<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RValu
     };
     let (val_rv, vt, vr) = b.convert(val_rv, vt, vr, &val_ty, Repr::F64);
     let val = b.materialise(val_rv, vt, vr);
-    b.dict_set(target.clone(), key, val);
+    b.dict_set_key_at(target.clone(), key, val, &val_ty, cx.span)?;
+    Ok(Some(b.convert(RValue::Use(target), ty, repr, &cx.ty, cx.repr)))
+}
+
+/// `Object.defineProperty(self, key, { value, writable: true, enumerable: true,
+/// configurable: true })` where `self` is an open `object` (`Ty::Sum` /
+/// `Ty::Unknown`): dispatches by the target's runtime tag.
+fn define_open_object_property<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+    let [Some(target_expr), Some(key_expr), Some(desc_expr)] =
+        [0, 1, 2].map(|i| cx.call.arguments.get(i).and_then(|a| a.as_expression()))
+    else {
+        return Ok(None);
+    };
+    let target_ty = b.node_ty(target_expr.node_id());
+    if !matches!(target_ty.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_)) {
+        return Ok(None);
+    }
+    let desc_ty = b.node_ty(desc_expr.node_id());
+    if !matches!(desc_ty.inner(), Ty::Shape(d) if b.a.shapes[*d as usize].field("value").is_some()) {
+        return Ok(None);
+    }
+    let (rv, ty, repr) = b.expr(target_expr)?;
+    let target = b.materialise(rv, ty.clone(), repr);
+    let target = b.snapshot(
+        target,
+        &ty,
+        repr,
+        b.rest_impure([Some(key_expr), Some(desc_expr)].into_iter()),
+    );
+    let key = b.dict_key_of(key_expr)?;
+    let key = b.snapshot_dict_key(key, b.rest_impure(std::iter::once(Some(desc_expr))));
+    let (rv, dt, dr) = b.expr(desc_expr)?;
+    let described = b.materialise(rv, dt.clone(), dr);
+    let Some((val_rv, vt, vr)) = b.named_field_value(&described, &dt, "value", cx.span)? else {
+        return Ok(None);
+    };
+    let (val_rv, ut, ur) = b.convert(val_rv, vt, vr, &Ty::Unknown, Repr::F64);
+    let val_unk = b.materialise(val_rv, ut, ur);
+    let of = ty.inner().clone();
+    if matches!(of, Ty::Unknown | Ty::Any) {
+        let nullish = b.is_nullish(target.clone(), &Ty::Unknown);
+        let (bad, ok) = (b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: nullish, then: bad, else_: ok });
+        b.start(bad);
+        let throws = b.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+        b.emit(StmtKind::Eval(throws));
+        b.terminate(Term::Unreachable);
+        b.start(ok);
+    }
+    let whole = target.clone();
+    let (rv, _, _) = b.dispatch_members(target.clone(), &of, Ty::Void, Repr::Int, cx.span, |b, member_val, member| {
+        match member.inner().clone() {
+            Ty::Dict(v) => {
+                let stored = if matches!(v.inner(), Ty::Unknown | Ty::Any) {
+                    val_unk.clone()
+                } else {
+                    let (crv, ct, cr) = b.convert(RValue::Use(val_unk.clone()), Ty::Unknown, Repr::F64, &v, Repr::F64);
+                    b.materialise(crv, ct, cr)
+                };
+                b.dict_set_key_at(member_val, key.clone(), stored, &v, cx.span)?;
+            }
+            Ty::Fn(_) => {
+                let _ = b.dispatch_dict_key(
+                    key.clone(),
+                    Ty::Void,
+                    Repr::Int,
+                    cx.span,
+                    |b, str_key| {
+                        let call = b.rt_call(
+                            "ts_fn_define_prop",
+                            vec![
+                                member_val.clone(),
+                                str_key,
+                                val_unk.clone(),
+                                Operand::Const(Const::ElemOps(Ty::Unknown)),
+                                Operand::Const(Const::Bool(true)),
+                            ],
+                            Ty::Void,
+                            Repr::Int,
+                        );
+                        b.emit(StmtKind::Eval(call));
+                        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+                    },
+                    |_, _| Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int)),
+                )?;
+            }
+            Ty::Described => {
+                let cell = if matches!(of, Ty::Unknown | Ty::Any) {
+                    whole.clone()
+                } else {
+                    let (crv, ct, cr) = b.convert(RValue::Use(whole.clone()), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                    b.materialise(crv, ct, cr)
+                };
+                let desc_join = b.fresh();
+                b.desc_switch(
+                    &cell,
+                    None,
+                    desc_join,
+                    |_, t| matches!(t.inner(), Ty::Fn(_)),
+                    |b, fn_obj, _| {
+                        let _ = b.dispatch_dict_key(
+                            key.clone(),
+                            Ty::Void,
+                            Repr::Int,
+                            cx.span,
+                            |b, str_key| {
+                                let call = b.rt_call(
+                                    "ts_fn_define_prop",
+                                    vec![
+                                        fn_obj.clone(),
+                                        str_key,
+                                        val_unk.clone(),
+                                        Operand::Const(Const::ElemOps(Ty::Unknown)),
+                                        Operand::Const(Const::Bool(true)),
+                                    ],
+                                    Ty::Void,
+                                    Repr::Int,
+                                );
+                                b.emit(StmtKind::Eval(call));
+                                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+                            },
+                            |_, _| Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int)),
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                b.terminate(Term::Goto(desc_join));
+                b.start(desc_join);
+            }
+            _ => {}
+        }
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    })?;
+    b.emit(StmtKind::Eval(rv));
+    Ok(Some(b.convert(RValue::Use(target), ty, repr, &cx.ty, cx.repr)))
+}
+
+/// `Object.defineProperty(this, slot, { value, writable: true, configurable: true })`
+/// where `slot` is a `StrSet` (or `StrLit`) of declared optional fields on
+/// `Shape`/`Iface`: lowers to a string-switch field store.
+fn define_strset_field_property<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+    let [Some(target_expr), Some(key_expr), Some(desc_expr)] =
+        [0, 1, 2].map(|i| cx.call.arguments.get(i).and_then(|a| a.as_expression()))
+    else {
+        return Ok(None);
+    };
+    let target_ty = b.node_ty(target_expr.node_id());
+    let shape_idx = match target_ty.inner() {
+        Ty::Shape(i) | Ty::Iface(i) => *i,
+        _ => return Ok(None),
+    };
+    let key_ty = b.node_ty(key_expr.node_id());
+    let names: Vec<String> = match key_ty.inner() {
+        Ty::StrSet(ns) if !ns.is_empty() => ns.clone(),
+        Ty::StrLit(s) => vec![s.clone()],
+        _ => match crate::infer::written_name(key_expr) {
+            Some(s) => vec![s],
+            None => return Ok(None),
+        },
+    };
+    let desc_ty = b.node_ty(desc_expr.node_id());
+    if !matches!(desc_ty.inner(), Ty::Shape(d) if b.a.shapes[*d as usize].field("value").is_some()) {
+        return Ok(None);
+    }
+    let fields = b.a.shapes[shape_idx as usize].fields.clone();
+    let all_opt = names.iter().all(|name| {
+        fields.iter().any(|f| f.name == *name && f.may_be_absent())
+    });
+    if !all_opt {
+        return Ok(None);
+    }
+    let (rv, ty, repr) = b.expr(target_expr)?;
+    let target = b.materialise(rv, ty.clone(), repr);
+    let target = b.snapshot(
+        target,
+        &ty,
+        repr,
+        b.rest_impure([Some(key_expr), Some(desc_expr)].into_iter()),
+    );
+    let (krv, kt, kr) = b.expr_as(key_expr, &Ty::Str, Repr::F64)?;
+    let key = b.materialise(krv, kt, kr);
+    let key = b.snapshot(key, &Ty::Str, Repr::F64, b.rest_impure(std::iter::once(Some(desc_expr))));
+    let (rv, dt, dr) = b.expr(desc_expr)?;
+    let described = b.materialise(rv, dt.clone(), dr);
+    let Some((val_rv, vt, vr)) = b.named_field_value(&described, &dt, "value", cx.span)? else {
+        return Ok(None);
+    };
+    let val = b.materialise(val_rv, vt.clone(), vr);
+    let join = b.fresh();
+    for name in &names {
+        let lit = Operand::Const(Const::Str(b.intern(name)));
+        let eq = b.rt_call("ts_str_eq", vec![key.clone(), lit], Ty::Bool, Repr::Int);
+        let cond = b.into_temp(eq, Ty::Bool, Repr::Int);
+        let (hit, next) = (b.fresh(), b.fresh());
+        b.terminate(Term::If { cond, then: hit, else_: next });
+        b.start(hit);
+        if let Some((index, f)) = fields.iter().enumerate().find(|(_, f)| f.name == *name) {
+            match ty.inner() {
+                Ty::Shape(si) => {
+                    if let Some(base) = target.local() {
+                        let (conv, _, _) = b.convert(RValue::Use(val.clone()), vt.clone(), vr, &f.ty, f.repr);
+                        let place = Place::Field { base, index: index as u32, owner: FieldOwner::Shape(*si) };
+                        b.store_into(&place, conv, &f.ty, f.repr);
+                    }
+                }
+                Ty::Iface(_) => {
+                    let (conv, ct, cr) = b.convert(RValue::Use(val.clone()), vt.clone(), vr, &f.ty, Repr::F64);
+                    let stored = b.materialise(conv, ct, cr);
+                    b.member_store(target.clone(), &ty, name, &f.ty, stored)?;
+                }
+                _ => {}
+            }
+        }
+        b.terminate(Term::Goto(join));
+        b.start(next);
+    }
+    b.terminate(Term::Goto(join));
+    b.start(join);
     Ok(Some(b.convert(RValue::Use(target), ty, repr, &cx.ty, cx.repr)))
 }
 
@@ -391,6 +615,7 @@ fn define_function_getter<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RVa
     let target_view = match b.node_ty(function.node_id()).inner() {
         Ty::Fn(_) => None,
         Ty::Iface(view) => Some(*view),
+        Ty::Shape(view) if b.a.viewed.contains(view) => Some(*view),
         _ => return Ok(None),
     };
     let Some(name) = crate::infer::written_name(key)
@@ -399,7 +624,7 @@ fn define_function_getter<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RVa
             _ => None,
         })
         .or_else(|| match b.node_ty(key.node_id()).inner() {
-            Ty::StrLit(s) => Some(s.clone()),
+            Ty::StrLit(s) | Ty::UniqueSym(s) => Some(s.clone()),
             _ => None,
         })
     else {
@@ -448,7 +673,13 @@ fn define_function_getter<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RVa
     if let Some(view) = target_view {
         let (getter_unk, ut, ur) = b.convert(getter, gt, gr, &Ty::Unknown, Repr::F64);
         let getter_unk = b.materialise(getter_unk, ut, ur);
-        b.view_property_set(target.clone(), view, &accessor, getter_unk);
+        let view_target = if matches!(ty.inner(), Ty::Iface(_)) {
+            target.clone()
+        } else {
+            let (vrv, vt, vr) = b.convert(RValue::Use(target.clone()), ty.clone(), repr, &Ty::Iface(view), Repr::F64);
+            b.materialise(vrv, vt, vr)
+        };
+        b.view_property_set(view_target, view, &accessor, getter_unk);
         Ok(Some(b.convert(RValue::Use(target), ty, repr, &cx.ty, cx.repr)))
     } else {
         b.function_property_set(target.clone(), &accessor, getter, gt, gr);
@@ -2512,15 +2743,57 @@ impl<'a> Builder<'a> {
         let (rv, at, ar) = self.expr(oe)?;
         let o = self.materialise(rv, at.clone(), ar);
         let o = self.snapshot(o, &at, ar, self.rest_impure(std::iter::once(Some(ke))));
-        let (krv, kt, kr) = self.expr_as(ke, &Ty::Str, Repr::F64)?;
-        let key = self.materialise(krv, kt, kr);
+        let dk = self.dict_key_of(ke)?;
         if !matches!(
             at.inner(),
             Ty::Unknown | Ty::Sum(_) | Ty::Num | Ty::Bool | Ty::BigInt | Ty::Null | Ty::Undef | Ty::Void
         ) {
             self.require_property_receiver(o.clone());
         }
-        let rv = self.object_has_property(o, &at, key, false)?;
+        if matches!(at.inner(), Ty::Dict(_)) {
+            let rv = self.dict_has_key(o, dk, c.span)?;
+            let _ = (ty, repr);
+            return Ok((rv, Ty::Bool, Repr::Int));
+        }
+        let (rv, _, _) = self.dispatch_dict_key(
+            dk,
+            Ty::Bool,
+            Repr::Int,
+            c.span,
+            |b, key| {
+                let rv = b.object_has_property(o.clone(), &at, key, false)?;
+                Ok((rv, Ty::Bool, Repr::Int))
+            },
+            |b, sym| {
+                if matches!(at.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_)) {
+                    let (urv, ut, ur) = b.convert(RValue::Use(o.clone()), at.clone(), ar, &Ty::Unknown, Repr::F64);
+                    let boxed = b.materialise(urv, ut, ur);
+                    let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+                    if let Some((_, rec_tag)) = b.a.slot_of(&Ty::Unknown, &dict_ty) {
+                        let out = b.temp(Ty::Bool, Repr::Int);
+                        let tag = b.into_temp(RValue::SumTag(boxed.clone()), Ty::Num, Repr::Int);
+                        let is_rec = b.into_temp(
+                            RValue::Binary(BinOp::Eq, tag, Operand::Const(Const::Int(i64::from(rec_tag)))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (hit, miss, join) = (b.fresh(), b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond: is_rec, then: hit, else_: miss });
+                        b.start(hit);
+                        let d = b.into_temp(b.sum_get(&Ty::Unknown, &dict_ty, boxed), dict_ty, Repr::F64);
+                        let has = b.rt_call("ts_dict_has_sym", vec![d, sym], Ty::Bool, Repr::Int);
+                        b.emit(StmtKind::Assign(Place::Local(out), has));
+                        b.terminate(Term::Goto(join));
+                        b.start(miss);
+                        b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+                        b.terminate(Term::Goto(join));
+                        b.start(join);
+                        return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
+                    }
+                }
+                Ok((RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int))
+            },
+        )?;
         let _ = (ty, repr);
         Ok((rv, Ty::Bool, Repr::Int))
     }
@@ -4460,6 +4733,7 @@ impl<'a> Builder<'a> {
                 })?;
                 Ok(RValue::Use(arr))
             }
+            Ty::Dict(_) => Ok(self.rt_call("ts_dict_own_symbols", vec![o.clone()], sym_arr, Repr::F64)),
             Ty::Iface(_) => {
                 let (rv, t, r) = self.convert(RValue::Use(o.clone()), ty.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
                 let unk = self.materialise(rv, t, r);

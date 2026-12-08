@@ -1325,6 +1325,47 @@ impl<'a> Builder<'a> {
     pub fn build_classes(&mut self) -> R<Vec<Body>> {
         let mut out = self.each_file(Self::classes_of)?;
         out.extend(self.build_class_instances()?);
+        // Prototype-object, prototype-constructor, and synthetic classes do not
+        // pass through `classes_of` (no `class` AST node), so emit any
+        // prototype mixin accessors/methods installed onto them here.
+        let mut built_names: std::collections::HashSet<String> =
+            out.iter().map(|b| b.name.clone()).collect();
+        let mut extra_mixins: Vec<String> = self
+            .a
+            .class_mixins
+            .iter()
+            .filter(|(c, mixins)| {
+                !self.a.unbuilt_classes.contains(*c)
+                    && self.a.classes.get(*c).is_some_and(|info| {
+                        mixins.iter().any(|m| {
+                            let sym = crate::infer::symbolic(&m.name);
+                            let (sig, raw) = match m.kind {
+                                crate::infer::MixinMemberKind::Method => {
+                                    (info.methods.get(&m.name), format!("ts.{c}.{sym}"))
+                                }
+                                crate::infer::MixinMemberKind::Get => {
+                                    (info.getters.get(&m.name), format!("ts.{c}.get${sym}"))
+                                }
+                                crate::infer::MixinMemberKind::Set => {
+                                    (info.setters.get(&m.name), format!("ts.{c}.set${sym}"))
+                                }
+                                crate::infer::MixinMemberKind::Field => return false,
+                            };
+                            sig.is_some_and(|s| s.ll_name.trim_start_matches('@') == raw)
+                                && !built_names.contains(&raw)
+                        })
+                    })
+            })
+            .map(|(c, _)| c.clone())
+            .collect();
+        extra_mixins.sort();
+        for cname in extra_mixins {
+            for body in self.build_mixin_members(&cname) {
+                if built_names.insert(body.name.clone()) {
+                    out.push(body);
+                }
+            }
+        }
         if self.a.synth_errors.iter().any(|name| name == "SuppressedError") {
             out.push(self.builtin_suppressed_error()?);
         }

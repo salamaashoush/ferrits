@@ -5,8 +5,18 @@
 //! differs is the surface: a record is indexed and enumerated the way an
 //! object is, and has no `get` for a key called `get` to collide with.
 
+use std::sync::Arc;
 use super::super::*;
 use super::collection::MapKey;
+
+/// A record property key: a known string, a known symbol, or a dynamic union /
+/// `unknown` that dispatches at runtime between symbol and stringified keys.
+#[derive(Clone)]
+pub(in crate::build) enum DictKey {
+    Str(Operand),
+    Sym(Operand),
+    Dyn(Operand, Ty, Repr),
+}
 
 impl<'a> Builder<'a> {
     /// A fresh empty record. Its keys are always strings, so the table is
@@ -73,6 +83,480 @@ impl<'a> Builder<'a> {
         };
         let call = self.rt_call("ts_map_set_str_hint", vec![recv, key, bits, fresh], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(call));
+    }
+
+    /// Classify an already-evaluated key value as a string, symbol, or dynamic
+    /// `PropertyKey` (`string | number | symbol` / `unknown`).
+    pub(in crate::build) fn dict_key_from_val(
+        &mut self,
+        value: Operand,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<DictKey> {
+        if !ty.is_opt() && matches!(ty.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
+            let (rv, t, r) = self.convert(RValue::Use(value), ty, repr, &Ty::Symbol, Repr::F64);
+            return Ok(DictKey::Sym(self.materialise(rv, t, r)));
+        }
+        if ty.is_opt() && matches!(ty.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
+            return Ok(DictKey::Dyn(value, ty, repr));
+        }
+        if matches!(ty.inner(), Ty::Unknown | Ty::Any)
+            || (matches!(ty.inner(), Ty::Sum(_))
+                && self.a.tagged_members(ty.inner()).is_some_and(|ms| {
+                    ms.iter().any(|m| matches!(m.inner(), Ty::Symbol | Ty::UniqueSym(_) | Ty::Described))
+                }))
+        {
+            return Ok(DictKey::Dyn(value, ty, repr));
+        }
+        if ty.is_str() && !ty.is_opt() {
+            let (rv, t, r) = self.convert(RValue::Use(value), ty, repr, &Ty::Str, Repr::F64);
+            return Ok(DictKey::Str(self.materialise(rv, t, r)));
+        }
+        Ok(DictKey::Str(self.to_string_op(value, &ty, repr, span)?))
+    }
+
+    /// Evaluate a computed property key expression into a `DictKey`.
+    pub(in crate::build) fn dict_key_of(&mut self, index: &'a Expression<'a>) -> R<DictKey> {
+        let (rv, ty, repr) = self.expr(index)?;
+        let value = self.materialise(rv, ty.clone(), repr);
+        self.dict_key_from_val(value, ty, repr, index.span())
+    }
+
+    /// Snapshot a `DictKey` across a potentially impure subsequent evaluation.
+    pub(in crate::build) fn snapshot_dict_key(&mut self, key: DictKey, impure: bool) -> DictKey {
+        match key {
+            DictKey::Str(op) => DictKey::Str(self.snapshot(op, &Ty::Str, Repr::F64, impure)),
+            DictKey::Sym(op) => DictKey::Sym(self.snapshot(op, &Ty::Symbol, Repr::F64, impure)),
+            DictKey::Dyn(op, ty, repr) => {
+                let op = self.snapshot(op, &ty, repr, impure);
+                DictKey::Dyn(op, ty, repr)
+            }
+        }
+    }
+
+    /// Dispatch a `DictKey` into a string-key path or a symbol-key path.
+    pub(in crate::build) fn dispatch_dict_key(
+        &mut self,
+        key: DictKey,
+        result_ty: Ty,
+        result_repr: Repr,
+        span: Span,
+        mut on_str: impl FnMut(&mut Self, Operand) -> R<(RValue, Ty, Repr)>,
+        mut on_sym: impl FnMut(&mut Self, Operand) -> R<(RValue, Ty, Repr)>,
+    ) -> R<(RValue, Ty, Repr)> {
+        match key {
+            DictKey::Str(s) => on_str(self, s),
+            DictKey::Sym(s) => on_sym(self, s),
+            DictKey::Dyn(k, kt, kr) => {
+                let out = (result_ty != Ty::Void).then(|| self.temp(result_ty.clone(), result_repr));
+                let join = self.fresh();
+                let emit_arm = |b: &mut Self, rv: RValue, t: Ty, r: Repr| {
+                    let (rv, _, _) = b.convert(rv, t, r, &result_ty, result_repr);
+                    if let Some(out) = out {
+                        b.emit(StmtKind::Assign(Place::Local(out), rv));
+                    } else {
+                        b.emit(StmtKind::Eval(rv));
+                    }
+                    b.terminate(Term::Goto(join));
+                };
+                if kt.is_opt() && matches!(kt.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
+                    let nullish = self.is_nullish(k.clone(), &kt);
+                    let (null_bb, sym_bb) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: nullish, then: null_bb, else_: sym_bb });
+                    self.start(null_bb);
+                    let s = self.to_string_op(k.clone(), &kt, kr, span)?;
+                    let (rv, t, r) = on_str(self, s)?;
+                    emit_arm(self, rv, t, r);
+                    self.start(sym_bb);
+                    let (srv, st, sr) = self.convert(RValue::Use(k), kt, kr, &Ty::Symbol, Repr::F64);
+                    let sym = self.materialise(srv, st, sr);
+                    let (rv, t, r) = on_sym(self, sym)?;
+                    emit_arm(self, rv, t, r);
+                    self.start(join);
+                    return Ok(match out {
+                        Some(out) => (RValue::Use(Operand::Copy(Place::Local(out))), result_ty, result_repr),
+                        None => (RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int),
+                    });
+                }
+                let of = kt.inner().clone();
+                let val = if kt.is_opt() || matches!(of, Ty::Unknown | Ty::Any) {
+                    let nullish = self.is_nullish(k.clone(), &kt);
+                    let (null_bb, non_null_bb) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: nullish, then: null_bb, else_: non_null_bb });
+                    self.start(null_bb);
+                    let s = self.to_string_op(k.clone(), &kt, kr, span)?;
+                    let (rv, t, r) = on_str(self, s)?;
+                    emit_arm(self, rv, t, r);
+                    self.start(non_null_bb);
+                    if kt.is_opt() {
+                        let (urv, ut, ur) = self.convert(RValue::Use(k), kt, kr, &of, Repr::F64);
+                        self.materialise(urv, ut, ur)
+                    } else {
+                        k
+                    }
+                } else {
+                    k
+                };
+                let whole = val.clone();
+                let of_for_arm = of.clone();
+                let (rv, t, r) = self.dispatch_members(
+                    val,
+                    &of,
+                    result_ty.clone(),
+                    result_repr,
+                    span,
+                    |b, member_op, member_ty| {
+                        if matches!(member_ty.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
+                            let (srv, st, sr) =
+                                b.convert(RValue::Use(member_op), member_ty, Repr::F64, &Ty::Symbol, Repr::F64);
+                            let sym = b.materialise(srv, st, sr);
+                            return on_sym(b, sym);
+                        }
+                        if member_ty == Ty::Described {
+                            let cell = if matches!(of_for_arm, Ty::Unknown | Ty::Any) {
+                                whole.clone()
+                            } else {
+                                let (crv, ct, cr) = b.convert(
+                                    RValue::Use(whole.clone()),
+                                    of_for_arm.clone(),
+                                    Repr::F64,
+                                    &Ty::Unknown,
+                                    Repr::F64,
+                                );
+                                b.materialise(crv, ct, cr)
+                            };
+                            let desc_out = (result_ty != Ty::Void)
+                                .then(|| b.temp(result_ty.clone(), result_repr));
+                            let desc_join = b.fresh();
+                            b.desc_switch(
+                                &cell,
+                                None,
+                                desc_join,
+                                |_, t| matches!(t.inner(), Ty::Symbol | Ty::UniqueSym(_)),
+                                |b, raw_sym, raw_ty| {
+                                    let (srv, st, sr) = b.convert(
+                                        RValue::Use(raw_sym),
+                                        raw_ty.clone(),
+                                        Repr::F64,
+                                        &Ty::Symbol,
+                                        Repr::F64,
+                                    );
+                                    let sym = b.materialise(srv, st, sr);
+                                    let (rv, t, r) = on_sym(b, sym)?;
+                                    let (rv, _, _) = b.convert(rv, t, r, &result_ty, result_repr);
+                                    if let Some(o) = desc_out {
+                                        b.emit(StmtKind::Assign(Place::Local(o), rv));
+                                    } else {
+                                        b.emit(StmtKind::Eval(rv));
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                            let s = b.to_string_op(cell, &Ty::Unknown, Repr::F64, span)?;
+                            let (rv, t, r) = on_str(b, s)?;
+                            let (rv, _, _) = b.convert(rv, t, r, &result_ty, result_repr);
+                            if let Some(o) = desc_out {
+                                b.emit(StmtKind::Assign(Place::Local(o), rv));
+                            } else {
+                                b.emit(StmtKind::Eval(rv));
+                            }
+                            b.terminate(Term::Goto(desc_join));
+                            b.start(desc_join);
+                            return Ok(match desc_out {
+                                Some(o) => (RValue::Use(Operand::Copy(Place::Local(o))), result_ty.clone(), result_repr),
+                                None => (RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int),
+                            });
+                        }
+                        let str_key = if member_ty.is_str() && !member_ty.is_opt() {
+                            let (srv, st, sr) =
+                                b.convert(RValue::Use(member_op), member_ty, Repr::F64, &Ty::Str, Repr::F64);
+                            b.materialise(srv, st, sr)
+                        } else {
+                            b.to_string_op(member_op, &member_ty, Repr::F64, span)?
+                        };
+                        on_str(b, str_key)
+                    },
+                )?;
+                emit_arm(self, rv, t, r);
+                self.start(join);
+                Ok(match out {
+                    Some(out) => (RValue::Use(Operand::Copy(Place::Local(out))), result_ty, result_repr),
+                    None => (RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int),
+                })
+            }
+        }
+    }
+
+    /// `d[sym]`, reading from the record's lazily allocated symbol side-table.
+    pub(in crate::build) fn dict_get_sym(
+        &mut self,
+        recv: Operand,
+        sym: Operand,
+        vty: &Ty,
+        ty: Ty,
+        repr: Repr,
+    ) -> RValue {
+        let call = self.rt_call("ts_dict_get_sym", vec![recv.clone(), sym], Ty::Num, Repr::Int);
+        let held = crate::own::table::runtime_counts(vty);
+        let (slot_ty, slot_repr) = if held { (vty.clone(), Repr::F64) } else { (Ty::Num, Repr::Int) };
+        let slot = self.slot_temp(slot_ty, slot_repr, &recv);
+        self.emit(StmtKind::Assign(Place::Local(slot), call));
+        let out = self.temp(ty.clone(), repr);
+        let found = self.into_temp(
+            RValue::Binary(
+                BinOp::Ne,
+                Operand::Copy(Place::Local(slot)),
+                Operand::Const(Const::Undef),
+            ),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let hit = self.fresh();
+        let miss = self.fresh();
+        let join = self.fresh();
+        self.terminate(Term::If { cond: found, then: hit, else_: miss });
+        self.start(hit);
+        if self.a.records_widened.load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(vty.inner(), Ty::Iface(_) | Ty::Shape(_) | Ty::Class(_))
+            && !self.reads_widened(vty)
+        {
+            let is_unk = self.rt_call(
+                "ts_map_values_are",
+                vec![recv.clone(), elem_ops_operand(&Ty::Unknown)],
+                Ty::Num,
+                Repr::Int,
+            );
+            let is_unk = self.into_temp(is_unk, Ty::Num, Repr::Int);
+            let is_unk = self.into_temp(
+                RValue::Binary(BinOp::Ne, is_unk, Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let hit_unk = self.fresh();
+            let hit_typed = self.fresh();
+            self.terminate(Term::If { cond: is_unk, then: hit_unk, else_: hit_typed });
+            self.start(hit_unk);
+            let word = self.rt_call(
+                "ts_map_slot_unknown",
+                vec![recv.clone(), Operand::Copy(Place::Local(slot))],
+                Ty::Num,
+                Repr::Int,
+            );
+            let bits = self.into_temp(word, Ty::Num, Repr::Int);
+            let unk = self.into_temp(RValue::FromBits(bits, Ty::Unknown), Ty::Unknown, Repr::F64);
+            let (conv, _, _) = self.convert(RValue::Use(unk), Ty::Unknown, Repr::F64, &ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), conv));
+            self.terminate(Term::Goto(join));
+            self.start(hit_typed);
+        }
+        let v = if self.reads_widened(vty) {
+            let word = self.rt_call(
+                "ts_map_slot_unknown",
+                vec![recv, Operand::Copy(Place::Local(slot))],
+                Ty::Num,
+                Repr::Int,
+            );
+            let bits = self.into_temp(word, Ty::Num, Repr::Int);
+            self.into_temp(RValue::FromBits(bits, Ty::Unknown), vty.clone(), Repr::F64)
+        } else if held {
+            self.into_temp(RValue::Load(Place::Cell(slot)), vty.clone(), Repr::F64)
+        } else {
+            let bits = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Num, Repr::Int);
+            self.into_temp(RValue::FromBits(bits, vty.clone()), vty.clone(), Repr::F64)
+        };
+        let (conv, _, _) = self.convert(RValue::Use(v), vty.clone(), Repr::F64, &ty, repr);
+        self.emit(StmtKind::Assign(Place::Local(out), conv));
+        self.terminate(Term::Goto(join));
+        self.start(miss);
+        let miss_rv = if ty.is_opt() || matches!(ty, Ty::Unknown | Ty::Any | Ty::Undef | Ty::Sum(_)) {
+            self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr).0
+        } else {
+            RValue::Use(zero_of(&ty, repr))
+        };
+        self.emit(StmtKind::Assign(Place::Local(out), miss_rv));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        RValue::Use(Operand::Copy(Place::Local(out)))
+    }
+
+    /// `d[sym] = v` into the record's lazily allocated symbol side-table.
+    pub(in crate::build) fn dict_set_sym(&mut self, recv: Operand, sym: Operand, value: Operand) {
+        let bits = {
+            let rv = RValue::ToBits(value.clone());
+            match value.local() {
+                Some(from) => self.borrow_temp(rv, Ty::Num, Repr::Int, from),
+                None => self.into_temp(rv, Ty::Num, Repr::Int),
+            }
+        };
+        let call = self.rt_call("ts_dict_set_sym", vec![recv, sym, bits], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+    }
+
+    /// `d[sym] = v` with widened-record checking when `vty` is `unknown`/`any`.
+    pub(in crate::build) fn dict_set_sym_at(
+        &mut self,
+        recv: Operand,
+        sym: Operand,
+        value: Operand,
+        vty: &Ty,
+    ) {
+        if !self.reads_widened(vty) {
+            return self.dict_set_sym(recv, sym, value);
+        }
+        let call = self.rt_call("ts_dict_set_sym_unknown", vec![recv, sym, value], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+    }
+
+    /// `d[k]` for a `DictKey` (string, symbol, or dynamic union).
+    pub(in crate::build) fn dict_get_key(
+        &mut self,
+        recv: Operand,
+        key: DictKey,
+        vty: &Ty,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<RValue> {
+        let (rv, _, _) = self.dispatch_dict_key(
+            key,
+            ty.clone(),
+            repr,
+            span,
+            |b, s| Ok((b.dict_get(recv.clone(), s, vty, ty.clone(), repr), ty.clone(), repr)),
+            |b, sym| Ok((b.dict_get_sym(recv.clone(), sym, vty, ty.clone(), repr), ty.clone(), repr)),
+        )?;
+        Ok(rv)
+    }
+
+    /// `d[k] = v` for a `DictKey`.
+    pub(in crate::build) fn dict_set_key(
+        &mut self,
+        recv: Operand,
+        key: DictKey,
+        value: Operand,
+        span: Span,
+    ) -> R<()> {
+        let _ = self.dispatch_dict_key(
+            key,
+            Ty::Void,
+            Repr::Int,
+            span,
+            |b, s| {
+                b.dict_set(recv.clone(), s, value.clone());
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            },
+            |b, sym| {
+                b.dict_set_sym(recv.clone(), sym, value.clone());
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            },
+        )?;
+        Ok(())
+    }
+
+    /// `d[k] = v` with widened-record checking for a `DictKey`.
+    pub(in crate::build) fn dict_set_key_at(
+        &mut self,
+        recv: Operand,
+        key: DictKey,
+        value: Operand,
+        vty: &Ty,
+        span: Span,
+    ) -> R<()> {
+        let _ = self.dispatch_dict_key(
+            key,
+            Ty::Void,
+            Repr::Int,
+            span,
+            |b, s| {
+                b.dict_set_at(recv.clone(), s, value.clone(), vty);
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            },
+            |b, sym| {
+                b.dict_set_sym_at(recv.clone(), sym, value.clone(), vty);
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+            },
+        )?;
+        Ok(())
+    }
+
+    /// `Object.hasOwn(d, k)` / `k in d` for a `DictKey`.
+    pub(in crate::build) fn dict_has_key(&mut self, recv: Operand, key: DictKey, span: Span) -> R<RValue> {
+        let (rv, _, _) = self.dispatch_dict_key(
+            key,
+            Ty::Bool,
+            Repr::Int,
+            span,
+            |b, s| {
+                let rv = b.rt_call("ts_map_has_str", vec![recv.clone(), s], Ty::Bool, Repr::Int);
+                Ok((rv, Ty::Bool, Repr::Int))
+            },
+            |b, sym| {
+                let rv = b.rt_call("ts_dict_has_sym", vec![recv.clone(), sym], Ty::Bool, Repr::Int);
+                Ok((rv, Ty::Bool, Repr::Int))
+            },
+        )?;
+        Ok(rv)
+    }
+
+    /// `delete d[k]` / `Reflect.deleteProperty(d, k)` for a `DictKey`.
+    pub(in crate::build) fn dict_del_key(&mut self, recv: Operand, key: DictKey, span: Span) -> R<RValue> {
+        let (rv, _, _) = self.dispatch_dict_key(
+            key,
+            Ty::Bool,
+            Repr::Int,
+            span,
+            |b, s| {
+                let rv = b.rt_call(
+                    "ts_map_delete",
+                    vec![recv.clone(), Operand::Const(Const::F64(0)), s],
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                Ok((rv, Ty::Bool, Repr::Int))
+            },
+            |b, sym| {
+                let rv = b.rt_call("ts_dict_del_sym", vec![recv.clone(), sym], Ty::Bool, Repr::Int);
+                Ok((rv, Ty::Bool, Repr::Int))
+            },
+        )?;
+        Ok(rv)
+    }
+
+    /// Read a symbol property from a non-nullish `Ty::Unknown` value: if the
+    /// value holds a `Dict` (`Rec` tag), reads its symbol side-table; otherwise
+    /// answers `undefined`.
+    pub(in crate::build) fn unknown_get_sym(
+        &mut self,
+        boxed: Operand,
+        sym: Operand,
+        ty: Ty,
+        repr: Repr,
+    ) -> RValue {
+        let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+        let Some((_, rec_tag)) = self.a.slot_of(&Ty::Unknown, &dict_ty) else {
+            return self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr).0;
+        };
+        let out = self.temp(ty.clone(), repr);
+        let tag = self.into_temp(RValue::SumTag(boxed.clone()), Ty::Num, Repr::Int);
+        let is_rec = self.into_temp(
+            RValue::Binary(BinOp::Eq, tag, Operand::Const(Const::Int(i64::from(rec_tag)))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (hit, miss, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: is_rec, then: hit, else_: miss });
+        self.start(hit);
+        let d = self.into_temp(self.sum_get(&Ty::Unknown, &dict_ty, boxed), dict_ty, Repr::F64);
+        let got = self.dict_get_sym(d, sym, &Ty::Unknown, ty.clone(), repr);
+        self.emit(StmtKind::Assign(Place::Local(out), got));
+        self.terminate(Term::Goto(join));
+        self.start(miss);
+        let undef = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr).0;
+        self.emit(StmtKind::Assign(Place::Local(out), undef));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        RValue::Use(Operand::Copy(Place::Local(out)))
     }
 
     /// One spread source's properties into the record `d` holding `vty`s,
@@ -221,16 +705,20 @@ impl<'a> Builder<'a> {
             // `{ [Level.Warn]: "W" }`: a record's names are data, so one that
             // is computed is a key like the one `r[k] = v` stores under, read
             // before the value as the source has them.
-            let key = match crate::infer::prop_name(&prop.key) {
-                Some(name) => Operand::Const(Const::Str(self.intern(&name))),
-                None => match prop.key.as_expression() {
-                    Some(computed) => self.record_key(computed)?,
+            let key = if !prop.computed
+                && let Some(name) = crate::infer::prop_name(&prop.key)
+            {
+                DictKey::Str(Operand::Const(Const::Str(self.intern(&name))))
+            } else {
+                match prop.key.as_expression() {
+                    Some(computed) => self.dict_key_of(computed)?,
                     None => return err(self.file, prop.span, "a record's key has to be a name or a value here"),
-                },
+                }
             };
+            let key = self.snapshot_dict_key(key, self.rest_impure(std::iter::once(Some(&prop.value))));
             let (rv, t, r) = self.expr_as(&prop.value, vty, Repr::F64)?;
             let v = self.materialise(rv, t, r);
-            self.dict_set(d.clone(), key, v);
+            self.dict_set_key(d.clone(), key, v, prop.span)?;
         }
         Ok((RValue::Use(d), ty, Repr::F64))
     }

@@ -2375,6 +2375,51 @@ impl<'a> Builder<'a> {
         let o = self.snapshot(o, &ot, _or, impure);
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
+        // `gen[Symbol.iterator]` / `iter[Symbol.iterator]`: generators and
+        // iterators are their own iterables (`function() { return this }`).
+        if matches!(ot.inner(), Ty::Gen(..) | Ty::Iter(_))
+            && (crate::infer::well_known_symbol_of(index.without_parentheses()) == Some("@@iterator")
+                || matches!(
+                    self.a.index_plan(self.scope, index.node_id()),
+                    Some(crate::infer::IndexKey::Named(k)) if k == "@@iterator"
+                ))
+        {
+            if crate::infer::well_known_symbol_of(index.without_parentheses()).is_none() {
+                let (krv, kt, kr) = self.expr(index)?;
+                self.materialise(krv, kt, kr);
+            }
+            let iter_ty = ot.inner().clone();
+            let (recv_rv, _, _) = self.convert(RValue::Use(o), ot, _or, &iter_ty, Repr::F64);
+            let captured = self.materialise(recv_rv, iter_ty.clone(), Repr::F64);
+            let env_shape = self.envs.len() as u32;
+            self.envs.push(vec![crate::mir::EnvSlot {
+                ll: "ptr",
+                ty: iter_ty.clone(),
+                cell: false,
+            }]);
+            let fn_ty = crate::ty::FnTy::new(Vec::new(), iter_ty.clone());
+            let func = format!("ts.iter.self.{env_shape}");
+            self.record_fn_meta(&func, "[Symbol.iterator]", 0, crate::build::FnKind::Plain, None);
+            let saved = self.swap_out();
+            let (env, _, _) = self.start_adapter_body(&func, &fn_ty, Ty::Undef, Some(env_shape));
+            let load = RValue::Load(Place::Field {
+                base: env,
+                index: 0,
+                owner: FieldOwner::Env(env_shape),
+            });
+            let body = self.finish_adapter_body(load, iter_ty.clone(), Repr::F64, &fn_ty.ret);
+            self.swap_in(saved);
+            self.extra.push(body);
+            let closure = RValue::Closure {
+                func,
+                env: vec![captured],
+                env_shape,
+                kind: ClosureKind::Fresh,
+                function_kind: crate::ty::FunctionKind::NonConstructor,
+            };
+            let made_ty = Ty::Fn(Arc::new(fn_ty));
+            return Ok(self.convert(closure, made_ty, Repr::F64, &ty, repr));
+        }
         if matches!(ot, Ty::Indexed { .. }) {
             let declared = match self.a.index_plan(self.scope, index.node_id()) {
                 Some(crate::infer::IndexKey::Named(name)) => self.a.data_member(ot.inner(), name).is_some(),
@@ -2609,7 +2654,7 @@ impl<'a> Builder<'a> {
         {
             let of = ot.inner().clone();
             let members = self.a.sums[*u as usize].members.clone();
-            let key = self.record_key(index)?;
+            let key = self.dict_key_of(index)?;
             let out = self.temp(ty.clone(), repr);
             let join = self.fresh();
             let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
@@ -2630,7 +2675,7 @@ impl<'a> Builder<'a> {
                 if let Ty::Dict(v) = &m {
                     let v = (**v).clone();
                     let want = v.clone().opt();
-                    let got = self.dict_get(held, key.clone(), &v, want.clone(), Repr::F64);
+                    let got = self.dict_get_key(held, key.clone(), &v, want.clone(), Repr::F64, span)?;
                     let (rv, t, r) = self.convert(got, want, Repr::F64, &ty, repr);
                     let value = self.materialise(rv, t, r);
                     self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(value)));
@@ -2643,24 +2688,51 @@ impl<'a> Builder<'a> {
                     _ => return err(self.file, span, format!("indexing {m} by a key is not built")),
                 };
                 let names: Vec<String> = self.a.member_fields(&owner).iter().map(|f| f.name.clone()).collect();
-                for name in names {
-                    let literal = self.intern(&name);
-                    let test = self.rt_call("ts_str_eq", vec![key.clone(), Operand::Const(Const::Str(literal))], Ty::Bool, Repr::Int);
-                    let cond = self.into_temp(test, Ty::Bool, Repr::Int);
-                    let found = self.fresh();
-                    let next = self.fresh();
-                    self.terminate(Term::If { cond, then: found, else_: next });
-                    self.start(found);
-                    let (rv, got, r) = self.member_on((held.clone(), m.clone(), Repr::F64), &name, node, span)?;
-                    let (rv, t, r) = self.convert(rv, got, r, &ty, repr);
-                    let value = self.materialise(rv, t, r);
-                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(value)));
-                    self.terminate(Term::Goto(join));
-                    self.start(next);
-                }
-                let (rv, t, r) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
-                let value = self.materialise(rv, t, r);
-                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(value)));
+                let (rv, _, _) = self.dispatch_dict_key(
+                    key.clone(),
+                    ty.clone(),
+                    repr,
+                    span,
+                    |b, str_key| {
+                        let arm_out = b.temp(ty.clone(), repr);
+                        let arm_join = b.fresh();
+                        for name in &names {
+                            let literal = b.intern(name);
+                            let test = b.rt_call(
+                                "ts_str_eq",
+                                vec![str_key.clone(), Operand::Const(Const::Str(literal))],
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            let cond = b.into_temp(test, Ty::Bool, Repr::Int);
+                            let found = b.fresh();
+                            let next = b.fresh();
+                            b.terminate(Term::If { cond, then: found, else_: next });
+                            b.start(found);
+                            let (rv, got, r) =
+                                b.member_on((held.clone(), m.clone(), Repr::F64), name, node, span)?;
+                            let (rv, t, r) = b.convert(rv, got, r, &ty, repr);
+                            let value = b.materialise(rv, t, r);
+                            b.emit(StmtKind::Assign(Place::Local(arm_out), RValue::Use(value)));
+                            b.terminate(Term::Goto(arm_join));
+                            b.start(next);
+                        }
+                        let (rv, t, r) = b.convert(
+                            RValue::Use(Operand::Const(Const::Undef)),
+                            Ty::Undef,
+                            Repr::F64,
+                            &ty,
+                            repr,
+                        );
+                        let value = b.materialise(rv, t, r);
+                        b.emit(StmtKind::Assign(Place::Local(arm_out), RValue::Use(value)));
+                        b.terminate(Term::Goto(arm_join));
+                        b.start(arm_join);
+                        Ok((RValue::Use(Operand::Copy(Place::Local(arm_out))), ty.clone(), repr))
+                    },
+                    |b, _| Ok(b.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr)),
+                )?;
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
             }
             // Every tag in the cell was written by a widening into this sum.
@@ -2691,7 +2763,7 @@ impl<'a> Builder<'a> {
                 })
                 .collect();
             if let Some(vals) = vals.filter(|v| !v.is_empty()) {
-                let key = self.record_key(index)?;
+                let key = self.dict_key_of(index)?;
                 let out = self.temp(ty.clone(), repr);
                 let join = self.fresh();
                 let tag = self.into_temp(RValue::SumTag(o.clone()), Ty::Num, Repr::Int);
@@ -2713,10 +2785,18 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Switch { scrutinee: tag, arms, default });
                 if let Some(b) = opaque {
                     self.start(b);
-                    let held = self.described_property_get(&o, &of, key.clone())?;
-                    let (rv, t, r) = self.convert(RValue::Use(held), Ty::Unknown, Repr::F64, &ty, repr);
-                    let v = self.materialise(rv, t, r);
-                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(v)));
+                    let (rv, _, _) = self.dispatch_dict_key(
+                        key.clone(),
+                        ty.clone(),
+                        repr,
+                        span,
+                        |b, str_key| {
+                            let held = b.described_property_get(&o, &of, str_key)?;
+                            Ok(b.convert(RValue::Use(held), Ty::Unknown, Repr::F64, &ty, repr))
+                        },
+                        |b, _| Ok(b.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr)),
+                    )?;
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
                     self.terminate(Term::Goto(join));
                 }
                 for (b, m, vty) in plan {
@@ -2724,7 +2804,7 @@ impl<'a> Builder<'a> {
                     let read = self.sum_get(&of, &m, o.clone());
                     let d = self.into_temp(read, m.clone(), Repr::F64);
                     let want = vty.clone().opt();
-                    let got = self.dict_get(d, key.clone(), &vty, want.clone(), Repr::F64);
+                    let got = self.dict_get_key(d, key.clone(), &vty, want.clone(), Repr::F64, span)?;
                     let (crv, ct, cr) =
                         self.convert(got, want, Repr::F64, &ty, repr);
                     let v = self.materialise(crv, ct, cr);
@@ -2745,21 +2825,13 @@ impl<'a> Builder<'a> {
                 return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
             }
         }
-        // A record is keyed by strings, so the index goes in as one rather
-        // than through the integer path every other indexable type takes.
+        // A record is keyed by strings and symbols (via its lazily allocated
+        // symbol side-table), so the index dispatches through `dict_key_of`.
         if let Ty::Dict(v) = ot.inner() {
             let v = (**v).clone();
-            // By a symbol, which no record here has a property under: the
-            // key is evaluated for what it does and the answer is that
-            // nothing is there.
-            if matches!(self.node_ty(index.node_id()).inner(), Ty::Symbol | Ty::UniqueSym(_)) {
-                let (krv, kt, kr) = self.expr(index)?;
-                self.materialise(krv, kt, kr);
-                let absent = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr);
-                return Ok(absent);
-            }
-            let key = self.record_key(index)?;
-            return Ok((self.dict_get(o, key, &v, ty.clone(), repr), ty, repr));
+            let key = self.dict_key_of(index)?;
+            let rv = self.dict_get_key(o, key, &v, ty.clone(), repr, span)?;
+            return Ok((rv, ty, repr));
         }
         // `o[k]` where the key is known: the same field access `o.k` lowers
         // to, with no lookup at run time. The key comes from the index's
@@ -2883,91 +2955,105 @@ impl<'a> Builder<'a> {
             let key = self.materialise(krv, kt.clone(), kr);
             let (brv, bt, br) = self.convert(RValue::Use(o), ot, _or, &Ty::Unknown, Repr::F64);
             let boxed = self.materialise(brv, bt, br);
-            if matches!(kt.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
-                let absent = self.into_temp(
-                    RValue::Binary(BinOp::Eq, boxed, Operand::Const(Const::Undef)),
-                    Ty::Bool,
-                    Repr::Int,
-                );
-                let (bad, ok) = (self.fresh(), self.fresh());
-                self.terminate(Term::If { cond: absent, then: bad, else_: ok });
-                self.start(bad);
-                let sym = self.intern("Symbol");
-                let throws = self.rt_call(
-                    "ts_null_read",
-                    vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Str(sym))],
-                    Ty::Void,
-                    Repr::Int,
-                );
-                self.emit(StmtKind::Eval(throws));
-                self.terminate(Term::Unreachable);
-                self.start(ok);
-                return Ok(self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr));
-            }
-            let key = if kt.is_str() && !kt.is_opt() {
-                key
-            } else {
-                self.to_string_op(key, &kt, kr, index.span())?
-            };
-            let getter = self.property_getter(&Ty::Unknown)?;
-            let rv = self.user_call(
-                getter,
-                vec![boxed, key, Operand::Const(Const::Int(1))],
-                Ty::Unknown,
-                Repr::F64,
+            let dk = self.dict_key_from_val(key, kt, kr, index.span())?;
+            return self.dispatch_dict_key(
+                dk,
+                ty.clone(),
+                repr,
+                span,
+                |b, str_key| {
+                    let getter = b.property_getter(&Ty::Unknown)?;
+                    let rv = b.user_call(
+                        getter,
+                        vec![boxed.clone(), str_key, Operand::Const(Const::Int(1))],
+                        Ty::Unknown,
+                        Repr::F64,
+                    );
+                    Ok(b.convert(rv, Ty::Unknown, Repr::F64, &ty, repr))
+                },
+                |b, sym| {
+                    let absent = b.into_temp(
+                        RValue::Binary(BinOp::Eq, boxed.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (bad, ok) = (b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond: absent, then: bad, else_: ok });
+                    b.start(bad);
+                    let sym_name = b.intern("Symbol");
+                    let throws = b.rt_call(
+                        "ts_null_read",
+                        vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Str(sym_name))],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    b.emit(StmtKind::Eval(throws));
+                    b.terminate(Term::Unreachable);
+                    b.start(ok);
+                    let rv = b.unknown_get_sym(boxed.clone(), sym, ty.clone(), repr);
+                    Ok((rv, ty.clone(), repr))
+                },
             );
-            return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
         }
         if *ot.inner() == Ty::Unknown {
             let (krv, kt, kr) = self.expr(index)?;
             let key = self.materialise(krv, kt.clone(), kr);
-            if matches!(kt.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
-                let absent = self.into_temp(
-                    RValue::Binary(BinOp::Eq, o, Operand::Const(Const::Undef)),
-                    Ty::Bool,
-                    Repr::Int,
-                );
-                let (bad, ok) = (self.fresh(), self.fresh());
-                self.terminate(Term::If { cond: absent, then: bad, else_: ok });
-                self.start(bad);
-                let sym = self.intern("Symbol");
-                let throws = self.rt_call(
-                    "ts_null_read",
-                    vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Str(sym))],
-                    Ty::Void,
-                    Repr::Int,
-                );
-                self.emit(StmtKind::Eval(throws));
-                self.terminate(Term::Unreachable);
-                self.start(ok);
-                return Ok(self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr));
-            }
-            let key = self.to_string_op(key, &kt, kr, index.span())?;
-            let absent = self.into_temp(
-                RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
-                Ty::Bool,
-                Repr::Int,
+            let dk = self.dict_key_from_val(key, kt, kr, index.span())?;
+            return self.dispatch_dict_key(
+                dk,
+                ty.clone(),
+                repr,
+                span,
+                |b, str_key| {
+                    let absent = b.into_temp(
+                        RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (bad, ok) = (b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond: absent, then: bad, else_: ok });
+                    b.start(bad);
+                    let throws = b.rt_call(
+                        "ts_null_read",
+                        vec![Operand::Const(Const::Int(0)), str_key.clone()],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    b.emit(StmtKind::Eval(throws));
+                    b.terminate(Term::Unreachable);
+                    b.start(ok);
+                    let getter = b.property_getter(&Ty::Unknown)?;
+                    let rv = b.user_call(
+                        getter,
+                        vec![o.clone(), str_key, Operand::Const(Const::Int(1))],
+                        Ty::Unknown,
+                        Repr::F64,
+                    );
+                    Ok(b.convert(rv, Ty::Unknown, Repr::F64, &ty, repr))
+                },
+                |b, sym| {
+                    let absent = b.into_temp(
+                        RValue::Binary(BinOp::Eq, o.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (bad, ok) = (b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond: absent, then: bad, else_: ok });
+                    b.start(bad);
+                    let sym_name = b.intern("Symbol");
+                    let throws = b.rt_call(
+                        "ts_null_read",
+                        vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Str(sym_name))],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    b.emit(StmtKind::Eval(throws));
+                    b.terminate(Term::Unreachable);
+                    b.start(ok);
+                    let rv = b.unknown_get_sym(o.clone(), sym, ty.clone(), repr);
+                    Ok((rv, ty.clone(), repr))
+                },
             );
-            let (bad, ok) = (self.fresh(), self.fresh());
-            self.terminate(Term::If { cond: absent, then: bad, else_: ok });
-            self.start(bad);
-            let throws = self.rt_call(
-                "ts_null_read",
-                vec![Operand::Const(Const::Int(0)), key.clone()],
-                Ty::Void,
-                Repr::Int,
-            );
-            self.emit(StmtKind::Eval(throws));
-            self.terminate(Term::Unreachable);
-            self.start(ok);
-            let getter = self.property_getter(&Ty::Unknown)?;
-            let rv = self.user_call(
-                getter,
-                vec![o, key, Operand::Const(Const::Int(1))],
-                Ty::Unknown,
-                Repr::F64,
-            );
-            return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
         }
         let (irv, it, ir) = self.expr(index)?;
         let num = it.is_num();

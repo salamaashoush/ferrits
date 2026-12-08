@@ -94,6 +94,21 @@ pub fn normalize<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok(b.convert(rv, Ty::Str, Repr::F64, &cx.ty, cx.repr))
 }
 
+/// `String.prototype.toLocaleUpperCase(locales?)` and
+/// `String.prototype.toLocaleLowerCase(locales?)`.
+pub fn locale_case<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let helper = if cx.name() == "toLocaleUpperCase" { "ts_str_upper" } else { "ts_str_lower" };
+    let recv = cx.receiver(b)?;
+    let locale_arg = cx.call.arguments.first().and_then(|a| a.as_expression());
+    let recv = b.snapshot(recv, &Ty::Str, Repr::F64, b.rest_impure(std::iter::once(locale_arg)));
+    if let Some(arg) = locale_arg {
+        let (rv, ty, repr) = b.expr(arg)?;
+        b.materialise(rv, ty, repr);
+    }
+    let rv = b.rt_call(helper, vec![recv], Ty::Str, Repr::F64);
+    Ok(b.convert(rv, Ty::Str, Repr::F64, &cx.ty, cx.repr))
+}
+
 /// Annex B HTML wrapper methods that take an optional attribute value
 /// (`anchor`, `link`, `fontcolor`, `fontsize`).
 pub fn html<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {

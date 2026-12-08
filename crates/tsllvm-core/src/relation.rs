@@ -354,12 +354,12 @@ impl TypeRelation<'_> {
         // an array of itself, and Hono's overflowed the stack.
         let cyclic = matches!(
             (got.inner(), want.inner()),
-            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_) | Ty::Union(_) | Ty::Sum(_), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))
+            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_) | Ty::Union(_) | Ty::Sum(_), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Union(_))
                 | (Ty::Array(_) | Ty::Dict(_) | Ty::Sum(_), Ty::Unknown)
                 | (Ty::Sum(_), Ty::Sum(_))
                 | (Ty::Array(_), Ty::Array(_))
                 | (Ty::Dict(_), Ty::Dict(_))
-        ) || matches!((got.inner(), want.inner()), (Ty::Fn(a), Ty::Fn(b)) if a.properties.is_some() && b.properties.is_some());
+        ) || matches!((got.inner(), want.inner()), (Ty::Fn(a), Ty::Fn(b)) if (a.properties.is_some() && b.properties.is_some()) || a.overloads.is_some());
         if !cyclic {
             return self.compatible_inner(got, want);
         }
@@ -510,7 +510,10 @@ impl TypeRelation<'_> {
                         || (self.js_erased && !matches!(**b, Ty::Unknown | Ty::Any)))
             }
             (Ty::Gen(a, a_ret, a_sent), Ty::Gen(b, b_ret, b_sent)) => {
-                self.compatible(a, b) && self.compatible(a_ret, b_ret) && self.compatible(b_sent, a_sent)
+                self.compatible(a, b)
+                    && self.compatible(a_ret, b_ret)
+                    && (self.compatible(b_sent, a_sent)
+                        || (**a_sent == Ty::Never && matches!(**b_sent, Ty::Any | Ty::Unknown)))
             }
             (Ty::AsyncGen(a), Ty::AsyncGen(b)) => self.compatible(a, b),
             // An object whose class has `[Symbol.asyncIterator]` where an
@@ -663,21 +666,25 @@ impl TypeRelation<'_> {
             }
             (Ty::Shape(i), Ty::Union(u)) => {
                 let info = &self.a.unions[*u as usize];
-                info.members.iter().any(|(lit, o)| match o {
+                let tag = info.tag.clone();
+                let numeric = info.numeric;
+                let members = info.members.clone();
+                members.iter().any(|(lit, o)| match o {
                     FieldOwner::Shape(b) if b == i => true,
                     // A layout narrowed out of another union with the same
                     // discriminant (or a standalone layout whose discriminant
                     // field holds that literal) that widens by prefix into
-                    // this arm: `Analysis::union_arms` recovers its
-                    // discriminant from that union or `Analysis::shape_tags`
-                    // and dispatches its layout id cleanly.
+                    // this arm, or satisfies it through a demotable witness
+                    // view: `Analysis::union_arms` recovers its discriminant
+                    // from that union or `Analysis::shape_tags` and dispatches
+                    // its layout id cleanly.
                     FieldOwner::Shape(b) => {
                         let layout = FieldOwner::Shape(*i);
                         let says = self
                             .a
                             .unions
                             .iter()
-                            .filter(|other| other.tag == info.tag && other.numeric == info.numeric)
+                            .filter(|other| other.tag == tag && other.numeric == numeric)
                             .find_map(|other| {
                                 other.members.iter().find(|(_, mo)| *mo == layout).map(|(l, _)| l.as_str())
                             });
@@ -687,25 +694,37 @@ impl TypeRelation<'_> {
                                 .a
                                 .shapes
                                 .get(*i as usize)
-                                .and_then(|sh| sh.field(&info.tag))
-                                .and_then(|(_, f)| crate::infer::tag_literal_matching(&f.ty, info.numeric))
+                                .and_then(|sh| sh.field(&tag))
+                                .and_then(|(_, f)| crate::infer::tag_literal_matching(&f.ty, numeric))
                                 .as_deref()
                                 == Some(lit.as_str())
                                 || self
                                     .a
                                     .shape_tags
-                                    .get(&(*i, info.tag.clone()))
+                                    .get(&(*i, tag.clone()))
                                     .is_some_and(|l| {
                                         l == lit
                                             && self
                                                 .a
                                                 .shapes
                                                 .get(*i as usize)
-                                                .and_then(|sh| sh.field(&info.tag))
-                                                .is_some_and(|(_, f)| info.numeric == matches!(f.ty, Ty::Num | Ty::NumSet(_)))
+                                                .and_then(|sh| sh.field(&tag))
+                                                .is_some_and(|(_, f)| numeric == matches!(f.ty, Ty::Num | Ty::NumSet(_)))
                                     }),
                         };
-                        matched && self.widens(*i, *b)
+                        if !matched {
+                            return false;
+                        }
+                        if self.widens(*i, *b) {
+                            return true;
+                        }
+                        if self.views(got, *b, false) {
+                            if !self.type_level {
+                                let _ = self.compatible(got, &Ty::Unknown);
+                            }
+                            return true;
+                        }
+                        false
                     }
                     _ => false,
                 })
@@ -771,7 +790,7 @@ impl TypeRelation<'_> {
                                     && match m {
                                         Ty::Array(e) => matches!(
                                             e.inner(),
-                                            Ty::Iface(_) | Ty::Tuple(_) | Ty::RegExp | Ty::Never
+                                            Ty::Iface(_) | Ty::Tuple(_) | Ty::RegExp | Ty::Never | Ty::Fn(_)
                                         ),
                                         Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) => true,
                                         _ => false,
@@ -816,7 +835,7 @@ impl TypeRelation<'_> {
             // box carries, so its type is described here as it is where one
             // object goes in: the array's operations then carry the id.
             (Ty::Array(e), Ty::Unknown) if **e == Ty::Never => true,
-            (Ty::Array(e), Ty::Unknown) if crate::ty::widens_by_copy(e) => {
+            (Ty::Array(e), Ty::Unknown) if crate::ty::widens_by_copy(e) || matches!(e.inner(), Ty::Fn(_)) => {
                 if matches!(e.inner(), Ty::Sum(_)) {
                     self.a.tagged_members(e).is_some_and(|members| members.iter().all(|m| self.compatible(m, &Ty::Unknown)))
                 } else {
@@ -911,13 +930,41 @@ impl TypeRelation<'_> {
                     return false;
                 }
                 let mut view_pairs: Vec<(u32, u32)> = Vec::new();
+                let mut class_views: Vec<(String, u32)> = Vec::new();
                 let ok = from.members.iter().all(|(lit, member)| match (member, to.member_of(lit)) {
                     (_, Some(target)) if *member == target => true,
+                    (FieldOwner::Class(c), Some(FieldOwner::Shape(b))) => {
+                        if self.no_views {
+                            return false;
+                        }
+                        if self.a.union_shapes.contains(&b) && !self.can_demote_union_shape(b) {
+                            return false;
+                        }
+                        let Some(sh) = self.a.shapes.get(b as usize) else {
+                            return false;
+                        };
+                        if sh.fields.is_empty()
+                            || sh.null_proto
+                            || !sh.brands.is_empty()
+                            || sh.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
+                        {
+                            return false;
+                        }
+                        if self.satisfies_with(&Ty::Class(c.clone()), b, false) {
+                            class_views.push((c.clone(), b));
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     (FieldOwner::Shape(a), Some(FieldOwner::Shape(b))) => {
                         if self.widens(*a, b) {
                             return true;
                         }
                         if self.no_views {
+                            return false;
+                        }
+                        if self.a.union_shapes.contains(&b) && !self.can_demote_union_shape(b) {
                             return false;
                         }
                         let Some(sh) = self.a.shapes.get(b as usize) else {
@@ -939,11 +986,16 @@ impl TypeRelation<'_> {
                     }
                     _ => false,
                 });
-                if ok && !view_pairs.is_empty() && !self.type_level {
+                if ok && (!view_pairs.is_empty() || !class_views.is_empty()) && !self.type_level {
                     for (a, b) in view_pairs {
                         self.viewed.borrow_mut().insert(b);
                         self.a.view_sources.write().unwrap().insert((a, b));
                         let _ = self.compatible(&Ty::Shape(a), &Ty::Unknown);
+                    }
+                    for (c, b) in class_views {
+                        self.viewed.borrow_mut().insert(b);
+                        self.a.view_classes.write().unwrap().insert((c.clone(), b));
+                        let _ = self.compatible(&Ty::Class(c), &Ty::Unknown);
                     }
                 }
                 ok
@@ -1221,65 +1273,188 @@ impl TypeRelation<'_> {
                 // arguments back out of the packed array.
                 // A union-of-tuples rest parameter (`...args: [A] | [B, C]`)
                 // cannot be adapted across differing signatures by `fn_adapter`.
+                let sum_rest_tuples = |f: &crate::ty::FnTy| -> Option<Vec<crate::ty::TupleTy>> {
+                    let rest = f.arguments().rest_type()?;
+                    if !matches!(rest.inner(), Ty::Sum(_)) {
+                        return None;
+                    }
+                    let members = self.a.tagged_members(rest.inner())?;
+                    if members.is_empty() {
+                        return None;
+                    }
+                    members
+                        .into_iter()
+                        .map(|m| match m {
+                            Ty::Tuple(parts) => Some(parts),
+                            _ => None,
+                        })
+                        .collect()
+                };
                 let sum_rest = |f: &crate::ty::FnTy| {
                     matches!(f.arguments().rest_type().map(Ty::inner), Some(Ty::Sum(_)))
                 };
-                if (sum_rest(a) || sum_rest(b))
-                    && !(a.rest
+                let a_sum = sum_rest(a);
+                let b_sum = sum_rest(b);
+                let ret_ok = b.ret == Ty::Void
+                    || b.ret == Ty::Bool
+                    // A slot no call can reach, one of whose parameters is
+                    // `never`, has no answer to hold a function to: Hono's
+                    // `get` at an `E` whose variables have no key.
+                    || (0..b.positional_count()).any(|i| b.argument_type(i).is_some_and(|t| t == Ty::Never))
+                    // A function that answers nothing where the position
+                    // admits `undefined`, `boolean | void` being held as
+                    // `boolean | undefined`: the call answers `undefined`
+                    // through the adapter, which is what it answers.
+                    || (a.ret == Ty::Void && b.ret.nullish().is_some_and(|n| n.undef))
+                    // A promise of nothing is only awaited, so a promise
+                    // of anything is one: a call through `Function` hands
+                    // `() => dispatch(i + 1)` to a `Next`. The promise
+                    // carries its own value's counting either way.
+                    || matches!((&a.ret, &b.ret), (Ty::Promise(_), Ty::Promise(v)) if **v == Ty::Void)
+                    || self.compatible(&a.ret, &b.ret);
+                let direct_ok = if a_sum || b_sum {
+                    let a_tuples = if a_sum { sum_rest_tuples(a) } else { None };
+                    let b_tuples = if b_sum { sum_rest_tuples(b) } else { None };
+                    if (a_sum && a_tuples.is_none()) || (b_sum && b_tuples.is_none()) {
+                        false
+                    } else if a.rest
                         && b.rest
                         && a.arguments().fixed_count() == b.arguments().fixed_count()
-                        && a.arguments().rest_type() == b.arguments().rest_type())
-                {
-                    return false;
-                }
-                (b.unbounded_rest() || a.required_count() <= b.positional_count())
-                    // Either way round, which is what TypeScript does for a
-                    // member declared as a method: `cleanup?(ctx: C<T>)` and
-                    // `cleanup?(ctx: C<U>)` are one type there, and the
-                    // contravariant reading would refuse every generic
-                    // interface passed at another instantiation.
-                    && (0..a.positional_count().max(b.positional_count())).all(|i| {
-                        // Past what the position declares is a parameter the
-                        // call never fills, which JavaScript leaves
-                        // `undefined` and TypeScript does not check.
-                        // `new Promise<void>((res) => setTimeout(res, 10))`
-                        // is the shape: `res` takes an optional value and
-                        // `setTimeout`'s callback declares none.
-                        match (a.argument_type(i), b.argument_type(i)) {
+                        && a.arguments().rest_type() == b.arguments().rest_type()
+                    {
+                        (0..a.arguments().fixed_count()).all(|i| match (a.argument_type(i), b.argument_type(i)) {
                             (Some(x), Some(y)) => {
-                                let compatible = self.compatible(&y, &x) || self.compatible(&x, &y);
-                                // Bivariance does not reverse the runtime flow into the implementation.
-                                if compatible { self.value_view(&y, &x); }
-                                compatible
+                                let ok = self.compatible(&y, &x) || self.compatible(&x, &y);
+                                if ok {
+                                    self.value_view(&y, &x);
+                                }
+                                ok
                             }
                             _ => true,
-                        }
-                    })
-                    // A position asking for a `boolean` is asking whether what
-                    // it gets is true, which every value answers.
-                    // TypeScript's own `some`, `every`, `filter` and the
-                    // `find` family declare that return as `unknown` for this
-                    // reason, and `some(v => v.help)` over a
-                    // `string | undefined` is what it buys. The truthiness
-                    // test is the conversion at the callback's return, so what
-                    // reaches the caller is still a boolean.
-                    && (b.ret == Ty::Void
+                        }) && ret_ok
+                    } else {
+                        let a_fixed = a.arguments().fixed_count();
+                        let b_fixed = b.arguments().fixed_count();
+                        let a_min = match &a_tuples {
+                            Some(ts) => a_fixed + ts.iter().map(|t| t.required_count()).min().unwrap_or(0),
+                            None => a.required_count(),
+                        };
+                        let b_max = match &b_tuples {
+                            Some(ts) => b_fixed + ts.iter().map(|t| t.len()).max().unwrap_or(0),
+                            None => b.positional_count(),
+                        };
+                        let pair_ok = |x: &Ty, y: &Ty| {
+                            let ok = self.compatible(y, x) || self.compatible(x, y);
+                            if ok {
+                                self.value_view(y, x);
+                            }
+                            ok
+                        };
+                        let arg_at = |f: &crate::ty::FnTy, fixed: usize, tup: Option<&crate::ty::TupleTy>, i: usize| {
+                            if let Some(t) = tup {
+                                if i < fixed {
+                                    f.params.get(i).cloned()
+                                } else {
+                                    t.get(i - fixed).cloned()
+                                }
+                            } else {
+                                f.argument_type(i)
+                            }
+                        };
+                        let check_combo = |at: Option<&crate::ty::TupleTy>, bt: Option<&crate::ty::TupleTy>| {
+                            let a_len = at.map_or_else(|| a.positional_count(), |t| a_fixed + t.len());
+                            let b_len = bt.map_or_else(|| b.positional_count(), |t| b_fixed + t.len());
+                            (0..a_len.max(b_len)).all(|i| match (arg_at(a, a_fixed, at, i), arg_at(b, b_fixed, bt, i)) {
+                                (Some(x), Some(y)) => pair_ok(&x, &y),
+                                _ => true,
+                            })
+                        };
+                        let params_ok = match (&a_tuples, &b_tuples) {
+                            (Some(ats), Some(bts)) => bts.iter().all(|bt| {
+                                ats.iter().any(|at| {
+                                    a_fixed + at.required_count() <= b_fixed + bt.len()
+                                        && b_fixed + bt.required_count() <= a_fixed + at.len()
+                                        && check_combo(Some(at), Some(bt))
+                                })
+                            }),
+                            (Some(ats), None) => ats.iter().all(|at| check_combo(Some(at), None)),
+                            (None, Some(bts)) => bts.iter().all(|bt| check_combo(None, Some(bt))),
+                            (None, None) => unreachable!(),
+                        };
+                        (b.unbounded_rest() || a_min <= b_max) && params_ok && ret_ok
+                    }
+                } else {
+                    (b.unbounded_rest() || a.required_count() <= b.positional_count())
+                        // Either way round, which is what TypeScript does for a
+                        // member declared as a method: `cleanup?(ctx: C<T>)` and
+                        // `cleanup?(ctx: C<U>)` are one type there, and the
+                        // contravariant reading would refuse every generic
+                        // interface passed at another instantiation.
+                        && (0..a.positional_count().max(b.positional_count())).all(|i| {
+                            // Past what the position declares is a parameter the
+                            // call never fills, which JavaScript leaves
+                            // `undefined` and TypeScript does not check.
+                            // `new Promise<void>((res) => setTimeout(res, 10))`
+                            // is the shape: `res` takes an optional value and
+                            // `setTimeout`'s callback declares none.
+                            match (a.argument_type(i), b.argument_type(i)) {
+                                (Some(x), Some(y)) => {
+                                    let compatible = self.compatible(&y, &x) || self.compatible(&x, &y);
+                                    // Bivariance does not reverse the runtime flow into the implementation.
+                                    if compatible { self.value_view(&y, &x); }
+                                    compatible
+                                }
+                                _ => true,
+                            }
+                        })
+                        && ret_ok
+                };
+                if direct_ok {
+                    return true;
+                }
+                // An overloaded function (such as a `dual` helper) passed to a
+                // callback slot: accept when an overload satisfies the target
+                // signature (or every target overload when the target itself
+                // is overloaded) and the merged return type can be adapted.
+                if let Some(a_idx) = a.overloads
+                    && let Some(a_set) = self.a.fn_sets.get(a_idx as usize)
+                    && !a_set.is_empty()
+                {
+                    let ov_fn = |ov: &crate::infer::Overload, base: &crate::ty::FnTy| {
+                        let mut f = crate::ty::FnTy::with_rest(
+                            ov.params.clone(),
+                            ov.ret.clone(),
+                            ov.min_args,
+                            ov.rest,
+                        );
+                        f.this_param = base.this_param.clone();
+                        f.construct = base.construct;
+                        f.callable_constructor = base.callable_constructor;
+                        f.abstract_construct = base.abstract_construct;
+                        f.properties = base.properties;
+                        Ty::Fn(Arc::new(f))
+                    };
+                    let ret_adapt = b.ret == Ty::Void
                         || b.ret == Ty::Bool
-                        // A slot no call can reach, one of whose parameters is
-                        // `never`, has no answer to hold a function to: Hono's
-                        // `get` at an `E` whose variables have no key.
-                        || (0..b.positional_count()).any(|i| b.argument_type(i).is_some_and(|t| t == Ty::Never))
-                        // A function that answers nothing where the position
-                        // admits `undefined`, `boolean | void` being held as
-                        // `boolean | undefined`: the call answers `undefined`
-                        // through the adapter, which is what it answers.
-                        || (a.ret == Ty::Void && b.ret.nullish().is_some_and(|n| n.undef))
-                        // A promise of nothing is only awaited, so a promise
-                        // of anything is one: a call through `Function` hands
-                        // `() => dispatch(i + 1)` to a `Next`. The promise
-                        // carries its own value's counting either way.
-                        || matches!((&a.ret, &b.ret), (Ty::Promise(_), Ty::Promise(v)) if **v == Ty::Void)
-                        || self.compatible(&a.ret, &b.ret))
+                        || self.compatible(&a.ret, &b.ret)
+                        || (!self.assuming.borrow().contains(&(a.ret.clone(), b.ret.clone()))
+                            && self.asserted(&a.ret, &b.ret).is_some());
+                    if ret_adapt {
+                        if let Some(b_idx) = b.overloads
+                            && let Some(b_set) = self.a.fn_sets.get(b_idx as usize)
+                            && b_set.len() > 1
+                        {
+                            return b_set.iter().all(|b_ov| {
+                                let bw = ov_fn(b_ov, b);
+                                a_set.iter().any(|a_ov| self.compatible(&ov_fn(a_ov, a), &bw))
+                            });
+                        }
+                        if a_set.len() > 1 {
+                            return a_set.iter().any(|a_ov| self.compatible(&ov_fn(a_ov, a), want));
+                        }
+                    }
+                }
+                false
             }
             _ => false,
         }
@@ -1780,6 +1955,81 @@ impl TypeRelation<'_> {
             {
                 Some(Asserted::Widened)
             }
+            // A builtin prototype surface asserted to an all-optional probe
+            // shape (e.g. `Uint8Array.prototype as { readonly toHex?: ... }`):
+            // lowered to an object/view with all optional fields absent.
+            (Ty::Module(crate::loader::Dep::Builtin(surface)), Ty::Shape(s) | Ty::Iface(s))
+                if surface.ends_with(".prototype")
+                    && self.a.shapes.get(*s as usize).is_some_and(|sh| {
+                        !sh.fields.is_empty() && sh.fields.iter().all(|f| f.optional || f.ty.is_opt())
+                    }) =>
+            {
+                Some(Asserted::Widened)
+            }
+            // A single arm shape/class asserted into a discriminated union
+            // (e.g. `Success<A, E> as Result<A, never>`): match the arm carrying
+            // the same discriminant and assert into that arm.
+            (Ty::Shape(i), Ty::Union(u)) => {
+                let info = &self.a.unions[*u as usize];
+                let tag = info.tag.clone();
+                let numeric = info.numeric;
+                let members = info.members.clone();
+                let layout = FieldOwner::Shape(*i);
+                let says = self
+                    .a
+                    .unions
+                    .iter()
+                    .filter(|other| other.tag == tag && other.numeric == numeric)
+                    .find_map(|other| {
+                        other.members.iter().find(|(_, mo)| *mo == layout).map(|(l, _)| l.as_str())
+                    });
+                let arm_tag = says
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        self.a
+                            .shapes
+                            .get(*i as usize)
+                            .and_then(|sh| sh.field(&tag))
+                            .and_then(|(_, f)| crate::infer::tag_literal_matching(&f.ty, numeric))
+                    })
+                    .or_else(|| {
+                        self.a
+                            .shape_tags
+                            .get(&(*i, tag.clone()))
+                            .filter(|_| {
+                                self.a
+                                    .shapes
+                                    .get(*i as usize)
+                                    .and_then(|sh| sh.field(&tag))
+                                    .is_some_and(|(_, f)| numeric == matches!(f.ty, Ty::Num | Ty::NumSet(_)))
+                            })
+                            .cloned()
+                    });
+                members.into_iter().find_map(|(lit, owner)| {
+                    if arm_tag.as_deref() != Some(lit.as_str()) {
+                        return None;
+                    }
+                    let arm_ty = self.a.member_ty(&owner);
+                    self.asserted(got, &arm_ty).map(|read| Asserted::Into(arm_ty, Box::new(read)))
+                })
+            }
+            (Ty::Class(_), Ty::Union(u)) => {
+                let info = &self.a.unions[*u as usize];
+                let tag = info.tag.clone();
+                let numeric = info.numeric;
+                let members = info.members.clone();
+                let class_tag = self
+                    .a
+                    .data_member(got, &tag)
+                    .and_then(|t| crate::infer::tag_literal_matching(&t, numeric));
+                members.into_iter().find_map(|(lit, owner)| {
+                    if class_tag.as_deref().is_some_and(|t| t != lit.as_str()) {
+                        return None;
+                    }
+                    let arm_ty = self.a.member_ty(&owner);
+                    self.asserted(got, &arm_ty).map(|read| Asserted::Into(arm_ty, Box::new(read)))
+                })
+            }
             // A value read as one member of a tagged type, `f as Handler`
             // where the handler is one arm of a union of signatures: the
             // member it reads as is the one it goes under.
@@ -1937,7 +2187,8 @@ impl TypeRelation<'_> {
                 // was refused for being wider than before there were views.
                 return match self.a.data_member(got, &f.name) {
                     Some(t) => self.compatible(&t, &f.ty)
-                        || (narrowing && self.compatible(&f.ty, &t)),
+                        || (narrowing
+                            && (self.compatible(&f.ty, &t) || matches!(t, Ty::Void | Ty::Undef))),
                     // Absent is `undefined`, which is node's answer for a
                     // name node has not got either and not for one a record
                     // leaves out of what node answers.
@@ -2240,7 +2491,28 @@ impl TypeRelation<'_> {
         let same = related
             && bases
             && ca.fields.iter().zip(&cb.fields).all(|(f, g)| {
-                f.name == g.name && f.optional == g.optional && f.repr == g.repr && self.held_alike(&f.ty, &g.ty, seen)
+                let phantom_contravariant = ca.is_abstract
+                    && cb.is_abstract
+                    && match (f.ty.inner(), g.ty.inner()) {
+                        (Ty::Fn(fa), Ty::Fn(fb))
+                            if !fa.rest
+                                && !fb.rest
+                                && fa.params.len() == 1
+                                && fb.params.len() == 1
+                                && fa.ret == Ty::Void
+                                && fb.ret == Ty::Void =>
+                        {
+                            (matches!(fb.params[0].inner(), Ty::Unknown | Ty::Any)
+                                && xs.iter().any(|x| *x == fa.params[0]))
+                                || (matches!(fa.params[0].inner(), Ty::Unknown | Ty::Any)
+                                    && ys.iter().any(|y| *y == fb.params[0]))
+                        }
+                        _ => false,
+                    };
+                f.name == g.name
+                    && f.optional == g.optional
+                    && f.repr == g.repr
+                    && (self.held_alike(&f.ty, &g.ty, seen) || phantom_contravariant)
             });
         seen.classes.pop();
         same
@@ -2287,11 +2559,14 @@ impl TypeRelation<'_> {
                     && self.held_alike(av, bv, seen)
             }
             (Ty::Fn(f), Ty::Fn(g)) => {
-                f.params.len() == g.params.len()
-                    && crate::ty::fn_abi_same(f, g, self.a.target)
-                    && crate::ty::fn_abi_same(g, f, self.a.target)
-                    && f.params.iter().zip(&g.params).all(|(p, q)| self.held_alike(p, q, seen))
-                    && self.held_alike(&f.ret, &g.ret, seen)
+                // Covariant phantom variance markers `(_: never) => T` cannot
+                // be invoked and share the exact same `TsClosure*` slot and RC.
+                (f.params.contains(&Ty::Never) && g.params.contains(&Ty::Never))
+                    || (f.params.len() == g.params.len()
+                        && crate::ty::fn_abi_same(f, g, self.a.target)
+                        && crate::ty::fn_abi_same(g, f, self.a.target)
+                        && f.params.iter().zip(&g.params).all(|(p, q)| self.held_alike(p, q, seen))
+                        && self.held_alike(&f.ret, &g.ret, seen))
             }
             // Two unions are one word where each member is held as the other's
             // at the same tag and in the same slot, which is what a handler

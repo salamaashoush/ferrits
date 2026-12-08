@@ -1485,6 +1485,11 @@ impl<'a> Infer<'a> {
                 }
                 if let Some(sym) = var {
                     if let Some(t) = self.a.var_ty.get(&sym) {
+                        if matches!(t, Ty::Str)
+                            && let Some(lit) = self.unannotated_const_str_lit(sym)
+                        {
+                            return Some(lit);
+                        }
                         return Some(t.clone());
                     }
                     if let Some(t) = self.const_annotation_ty(sym) {
@@ -1492,7 +1497,15 @@ impl<'a> Infer<'a> {
                     }
                     self.ensure_const_type(sym);
                     if let Some(t) = self.a.var_ty.get(&sym) {
+                        if matches!(t, Ty::Str)
+                            && let Some(lit) = self.unannotated_const_str_lit(sym)
+                        {
+                            return Some(lit);
+                        }
                         return Some(t.clone());
+                    }
+                    if let Some(lit) = self.unannotated_const_str_lit(sym) {
+                        return Some(lit);
                     }
                 }
                 let sig = self.a.fns.get(&func?)?;
@@ -2819,7 +2832,18 @@ impl<'a> Infer<'a> {
                 self.inherit(base, &base_clauses, *base_span, file, bases, seen);
                 seen.pop();
             }
-            let inherited = self.a.shapes[base as usize].clone();
+            let mut inherited = self.a.shapes[base as usize].clone();
+            let base_this = self.this_origins_of(base);
+            if !base_this.is_empty() {
+                let target = self.shape_ty(idx);
+                let mut memo = HashMap::default();
+                for f in &mut inherited.fields {
+                    if self.ty_mentions_any_shape(&f.ty, &base_this, &mut HashSet::default()) {
+                        f.ty = self.rebind_this_shapes(&f.ty, &base_this, &target, &mut memo);
+                    }
+                }
+                self.shapes_with_this.insert(idx);
+            }
             index_value = self.merge_index_value(index_value, inherited.index_value.clone(), span);
             for f in &inherited.fields {
                 if !base_names.contains(&f.name) {
@@ -3063,9 +3087,44 @@ impl<'a> Infer<'a> {
     /// the whole reason a program writes the annotation. Nothing else is
     /// typed here, a key being read while the layouts are still being built.
     fn key_literal(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
-        let Expression::Identifier(id) = e else { return None };
-        let sym = self.sym_of(id)?;
-        self.var_ty_of(sym).cloned()
+        match e.without_parentheses() {
+            Expression::Identifier(id) => {
+                let sym = self.sym_of(id)?;
+                self.var_ty_of(sym).cloned()
+            }
+            Expression::StaticMemberExpression(m) => {
+                let obj = self.key_literal(&m.object)?;
+                let prop = m.property.name.as_str();
+                match obj.inner() {
+                    Ty::Shape(i) | Ty::Iface(i) => {
+                        self.a.shapes.get(*i as usize)?.field(prop).map(|(_, f)| f.ty.clone())
+                    }
+                    Ty::Class(c) => self.a.classes.get(c)?.field(prop).map(|(_, f)| f.ty.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The string literal type of an unannotated `const` bound to a string
+    /// expression, even after `ensure_const_type` has cached its widened
+    /// `Ty::Str` in `var_ty`.
+    fn unannotated_const_str_lit(&self, sym: SymbolId) -> Option<Ty> {
+        let s = self.a.const_str.get(&sym)?;
+        if self.a.const_num.contains(&sym) {
+            return None;
+        }
+        let init = self.const_initializers.get(&sym)?;
+        if init.annotation.is_some() {
+            return None;
+        }
+        if let Expression::TSAsExpression(a) = init.expression.without_parentheses()
+            && !crate::infer::expr::is_const_assertion(&a.type_annotation)
+        {
+            return None;
+        }
+        Some(Ty::StrLit(s.clone()))
     }
 
     /// The string an expression names, read rather than typed.
@@ -3095,32 +3154,34 @@ impl<'a> Infer<'a> {
             Expression::Identifier(id) => {
                 let sym = self.sym_of(id)?;
                 if let Some(t) = self.var_ty_of(sym) {
-                    return matches!(
+                    if matches!(
                         t,
                         Ty::StrLit(_) | Ty::UniqueSym(_) | Ty::NumSet(_) | Ty::BoolLit(_)
-                    )
-                    .then(|| t.clone());
+                    ) {
+                        return Some(t.clone());
+                    }
+                    if !matches!(t, Ty::Str) {
+                        return None;
+                    }
                 }
-                if let Some(s) = self.a.const_str.get(&sym)
-                    && !self.a.const_num.contains(&sym)
-                    && self.const_initializers.get(&sym).is_some_and(|i| i.annotation.is_none())
-                {
-                    return Some(Ty::StrLit(s.clone()));
-                }
-                None
+                self.unannotated_const_str_lit(sym)
             }
             Expression::StaticMemberExpression(m) => {
                 let Expression::Identifier(ns) = &m.object else { return None };
                 let file = self.namespace_file(ns)?;
                 let sym = self.exports[file as usize].get(m.property.name.as_str())?.var?;
                 if let Some(t) = self.var_ty_of(sym) {
-                    return matches!(
+                    if matches!(
                         t,
                         Ty::StrLit(_) | Ty::UniqueSym(_) | Ty::NumSet(_) | Ty::BoolLit(_)
-                    )
-                    .then(|| t.clone());
+                    ) {
+                        return Some(t.clone());
+                    }
+                    if !matches!(t, Ty::Str) {
+                        return None;
+                    }
                 }
-                None
+                self.unannotated_const_str_lit(sym)
             }
             Expression::TSAsExpression(a)
                 if crate::infer::expr::is_const_assertion(&a.type_annotation) =>
@@ -4642,6 +4703,11 @@ impl<'a> Infer<'a> {
             }
             self.ensure_const_type(sym);
             if let Some(t) = self.var_ty_of(sym) {
+                if matches!(t, Ty::Str)
+                    && let Some(lit) = self.unannotated_const_str_lit(sym)
+                {
+                    return Some(lit);
+                }
                 return Some(t.clone());
             }
             if let Some(t) = self.param_declared.get(&sym) {
@@ -4654,11 +4720,11 @@ impl<'a> Infer<'a> {
             // value's own type does not exist yet. Unannotated `const`
             // string bindings keep their literal type (matching `tsc`),
             // while annotated or mutable bindings widen to `string`.
-            if let Some(s) = self.a.const_str.get(&sym) {
+            if self.a.const_str.contains_key(&sym) {
                 return Some(if self.a.const_num.contains(&sym) {
                     Ty::Num
-                } else if self.const_initializers.get(&sym).is_some_and(|i| i.annotation.is_none()) {
-                    Ty::StrLit(s.clone())
+                } else if let Some(lit) = self.unannotated_const_str_lit(sym) {
+                    lit
                 } else {
                     Ty::Str
                 });
@@ -5464,6 +5530,7 @@ impl<'a> Infer<'a> {
         self.active_generic_shapes.push((from, name.to_string(), idx));
         self.instantiations.insert(id.clone(), self.a.shape_ty(idx));
         self.a.shape_origin.insert(idx, (name.to_string(), id.2.clone()));
+        self.shape_declarations.insert(idx, (from, d.node_id(), id.2.clone()));
         // Reserve before reading signatures or heritage: a base's arguments
         // may name this instantiation recursively. A callable answers its
         // signature once filled, with this reservation holding its members.
@@ -8530,7 +8597,10 @@ impl<'a> Infer<'a> {
                     // filled: reserved before its fields, which is what lets a
                     // member name it at all.
                     None => match self.cur_shape {
-                        Some(i) => self.shape_ty(i),
+                        Some(i) => {
+                            self.shapes_with_this.insert(i);
+                            self.shape_ty(i)
+                        }
                         None => {
                             self.err(
                                 t.span,
@@ -9596,6 +9666,7 @@ impl<'a> Infer<'a> {
         {
             let options = LayoutOptions { index_value: Some(Ty::Unknown), spelled: true, ..Default::default() };
             let joined = self.intern_layout(fields, options);
+            self.propagate_this_origins(joined, &contributors);
             return self.a.shape_ty(joined);
         }
         if !signatures.is_empty() {
@@ -9655,12 +9726,18 @@ impl<'a> Infer<'a> {
                 return Ty::Shape(only);
             }
             let (fields, iface) = (own.fields.clone(), own.iface);
-            return Ty::Shape(self.intern_ordered(fields, iface, brands));
+            let res = self.intern_ordered(fields, iface, brands);
+            self.propagate_this_origins(res, &contributors);
+            return Ty::Shape(res);
         }
         if force_iface {
-            return Ty::Iface(self.intern_branded(fields, true, brands));
+            let res = self.intern_branded(fields, true, brands);
+            self.propagate_this_origins(res, &contributors);
+            return Ty::Iface(res);
         }
-        Ty::Shape(self.intern_branded(fields, false, brands))
+        let res = self.intern_branded(fields, false, brands);
+        self.propagate_this_origins(res, &contributors);
+        Ty::Shape(res)
     }
 
     /// What a `true` from this function proves, where its return type says so.
@@ -11338,16 +11415,354 @@ impl<'a> Infer<'a> {
         // `Readable` the factory's class implements, and a field beside it
         // would be a second slot for the name.
         if let (Some(base), Ty::Shape(idx) | Ty::Iface(idx)) = (&found, &ret) {
+            let this_bases = self.this_origins_of(*idx);
             let declared = self.a.shapes[*idx as usize].fields.clone();
-            let extras: Vec<Field> = declared
-                .into_iter()
-                .filter(|f| self.class_member_up(base, &f.name, 0).is_none())
-                .collect();
+            let target = Ty::Class(key.to_string());
+            let mut memo = HashMap::default();
+            let mut extras: Vec<Field> = Vec::new();
+            for mut f in declared {
+                let rebind_hit = !this_bases.is_empty()
+                    && self.ty_mentions_any_shape(&f.ty, &this_bases, &mut HashSet::default());
+                if rebind_hit {
+                    f.ty = self.rebind_this_shapes(&f.ty, &this_bases, &target, &mut memo);
+                }
+                let keep = match self.class_member_up(base, &f.name, 0) {
+                    None => true,
+                    Some(ProjectionMember::Field(bf)) => {
+                        rebind_hit
+                            || (matches!(bf.ty, Ty::Str)
+                                && matches!(f.ty, Ty::StrLit(_) | Ty::StrSet(_)))
+                            || (matches!(bf.ty, Ty::Num) && matches!(f.ty, Ty::NumSet(_)))
+                            || (matches!(bf.ty, Ty::Bool) && matches!(f.ty, Ty::BoolLit(_)))
+                    }
+                    Some(_) => false,
+                };
+                if keep {
+                    extras.push(f);
+                }
+            }
             if !extras.is_empty() {
                 self.base_extras.insert(key.to_string(), extras);
             }
         }
         (found, false)
+    }
+
+    fn this_origins_of(&self, idx: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        if self.shapes_with_this.contains(&idx) {
+            out.push(idx);
+        }
+        if let Some(origins) = self.shape_this_origins.get(&idx) {
+            for &o in origins {
+                if !out.contains(&o) {
+                    out.push(o);
+                }
+            }
+        }
+        out
+    }
+
+    fn propagate_this_origins(&mut self, target: u32, sources: &[u32]) {
+        let mut origins = Vec::new();
+        for &s in sources {
+            for o in self.this_origins_of(s) {
+                if o != target && !origins.contains(&o) {
+                    origins.push(o);
+                }
+            }
+        }
+        if !origins.is_empty() {
+            let entry = self.shape_this_origins.entry(target).or_default();
+            for o in origins {
+                if !entry.contains(&o) {
+                    entry.push(o);
+                }
+            }
+        }
+    }
+
+    fn ty_mentions_any_shape(&self, ty: &Ty, shapes: &[u32], visited: &mut HashSet<(u8, u32)>) -> bool {
+        match ty {
+            Ty::Shape(s) | Ty::Iface(s) => {
+                if shapes.contains(s) {
+                    return true;
+                }
+                if !visited.insert((0, *s)) {
+                    return false;
+                }
+                let Some(sh) = self.a.shapes.get(*s as usize) else {
+                    return false;
+                };
+                sh.fields
+                    .iter()
+                    .any(|f| self.ty_mentions_any_shape(&f.ty, shapes, visited))
+                    || sh
+                        .index_value
+                        .as_ref()
+                        .is_some_and(|v| self.ty_mentions_any_shape(v, shapes, visited))
+                    || sh
+                        .brands
+                        .iter()
+                        .any(|b| self.ty_mentions_any_shape(b, shapes, visited))
+            }
+            Ty::Opt(inner, _)
+            | Ty::Array(inner)
+            | Ty::ArrayMin(inner, _)
+            | Ty::Dict(inner)
+            | Ty::Set(inner)
+            | Ty::Promise(inner)
+            | Ty::Iter(inner)
+            | Ty::AsyncGen(inner)
+            | Ty::ReadableStream(inner)
+            | Ty::WritableStream(inner)
+            | Ty::StreamReader(inner)
+            | Ty::StreamWriter(inner)
+            | Ty::StreamController(inner)
+            | Ty::TransformController(inner)
+            | Ty::Group(inner)
+            | Ty::Awaitable(inner)
+            | Ty::AsyncLocalStorage(inner)
+            | Ty::PortEvent(inner)
+            | Ty::RowIter(inner)
+            | Ty::PgStatement(inner)
+            | Ty::Statement(inner) => self.ty_mentions_any_shape(inner, shapes, visited),
+            Ty::TransformStream(a, b)
+            | Ty::Worker(a, b)
+            | Ty::MessagePort(a, b)
+            | Ty::MessageChannel(a, b)
+            | Ty::Map(a, b) => {
+                self.ty_mentions_any_shape(a, shapes, visited)
+                    || self.ty_mentions_any_shape(b, shapes, visited)
+            }
+            Ty::Indexed { object, value } => {
+                self.ty_mentions_any_shape(object, shapes, visited)
+                    || self.ty_mentions_any_shape(value, shapes, visited)
+            }
+            Ty::Gen(y, r, s) => {
+                self.ty_mentions_any_shape(y, shapes, visited)
+                    || self.ty_mentions_any_shape(r, shapes, visited)
+                    || self.ty_mentions_any_shape(s, shapes, visited)
+            }
+            Ty::Fn(f) => {
+                f.params
+                    .iter()
+                    .any(|p| self.ty_mentions_any_shape(p, shapes, visited))
+                    || self.ty_mentions_any_shape(&f.ret, shapes, visited)
+                    || f.this_param
+                        .as_ref()
+                        .is_some_and(|tp| self.ty_mentions_any_shape(tp, shapes, visited))
+            }
+            Ty::Tuple(items) => items
+                .iter()
+                .any(|e| self.ty_mentions_any_shape(e, shapes, visited)),
+            Ty::OpenTuple(o) => {
+                self.ty_mentions_any_shape(&o.array, shapes, visited)
+                    || o.head
+                        .iter()
+                        .any(|e| self.ty_mentions_any_shape(e, shapes, visited))
+                    || self.ty_mentions_any_shape(&o.rest, shapes, visited)
+            }
+            Ty::Sum(i) => {
+                if !visited.insert((1, *i)) {
+                    return false;
+                }
+                self.a.sums.get(*i as usize).is_some_and(|s| {
+                    s.members
+                        .iter()
+                        .any(|m| self.ty_mentions_any_shape(m, shapes, visited))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn rebind_this_shapes(
+        &mut self,
+        ty: &Ty,
+        from_shapes: &[u32],
+        target: &Ty,
+        memo: &mut HashMap<u32, u32>,
+    ) -> Ty {
+        match ty {
+            Ty::Opt(inner, n) => {
+                let mapped = self.rebind_this_shapes(inner, from_shapes, target, memo);
+                if mapped == **inner {
+                    ty.clone()
+                } else {
+                    mapped.opt_with(*n)
+                }
+            }
+            Ty::Shape(s) | Ty::Iface(s) => {
+                let s = *s;
+                let is_iface = matches!(ty, Ty::Iface(_));
+                if from_shapes.contains(&s) {
+                    return target.clone();
+                }
+                if let Some(&mapped) = memo.get(&s) {
+                    return if is_iface { Ty::Iface(mapped) } else { Ty::Shape(mapped) };
+                }
+                if !self.ty_mentions_any_shape(ty, from_shapes, &mut HashSet::default()) {
+                    return ty.clone();
+                }
+                let cloned = self.a.shapes[s as usize].clone();
+                let orig_fields = cloned.fields.clone();
+                let orig_index = cloned.index_value.clone();
+                let orig_brands = cloned.brands.clone();
+                let new_idx = self.a.shapes.len() as u32;
+                self.a.shapes.push(cloned);
+                memo.insert(s, new_idx);
+                let new_fields: Vec<Field> = orig_fields
+                    .into_iter()
+                    .map(|mut f| {
+                        f.ty = self.rebind_this_shapes(&f.ty, from_shapes, target, memo);
+                        f
+                    })
+                    .collect();
+                let new_index =
+                    orig_index.map(|iv| self.rebind_this_shapes(&iv, from_shapes, target, memo));
+                let new_brands: Vec<Ty> = orig_brands
+                    .iter()
+                    .map(|b| self.rebind_this_shapes(b, from_shapes, target, memo))
+                    .collect();
+                if let Some((origin_name, origin_args)) = self.a.shape_origin.get(&s).cloned() {
+                    let new_args: Vec<Ty> = origin_args
+                        .iter()
+                        .map(|a| self.rebind_this_shapes(a, from_shapes, target, memo))
+                        .collect();
+                    self.a.shape_origin.insert(new_idx, (origin_name, new_args));
+                }
+                if let Some((dfile, dnode, dargs)) = self.shape_declarations.get(&s).cloned() {
+                    let new_args: Vec<Ty> = dargs
+                        .iter()
+                        .map(|a| self.rebind_this_shapes(a, from_shapes, target, memo))
+                        .collect();
+                    self.shape_declarations.insert(new_idx, (dfile, dnode, new_args));
+                }
+                let sh = &mut self.a.shapes[new_idx as usize];
+                sh.fields = new_fields;
+                sh.index_value = new_index;
+                sh.brands = new_brands;
+                if is_iface { Ty::Iface(new_idx) } else { Ty::Shape(new_idx) }
+            }
+            Ty::Fn(f) => {
+                let mut next = (**f).clone();
+                let mut changed = false;
+                for p in &mut next.params {
+                    let m = self.rebind_this_shapes(p, from_shapes, target, memo);
+                    if m != *p {
+                        *p = m;
+                        changed = true;
+                    }
+                }
+                let ret = self.rebind_this_shapes(&next.ret, from_shapes, target, memo);
+                if ret != next.ret {
+                    next.ret = ret;
+                    changed = true;
+                }
+                if let Some(tp) = &next.this_param {
+                    let m = self.rebind_this_shapes(tp, from_shapes, target, memo);
+                    if m != **tp {
+                        next.this_param = Some(Arc::new(m));
+                        changed = true;
+                    }
+                }
+                if changed { Ty::Fn(Arc::new(next)) } else { ty.clone() }
+            }
+            Ty::Gen(y, r, s) => {
+                let ny = self.rebind_this_shapes(y, from_shapes, target, memo);
+                let nr = self.rebind_this_shapes(r, from_shapes, target, memo);
+                let ns = self.rebind_this_shapes(s, from_shapes, target, memo);
+                if ny == **y && nr == **r && ns == **s {
+                    ty.clone()
+                } else {
+                    Ty::Gen(Arc::new(ny), Arc::new(nr), Arc::new(ns))
+                }
+            }
+            Ty::Array(e) => {
+                let ne = self.rebind_this_shapes(e, from_shapes, target, memo);
+                if ne == **e { ty.clone() } else { Ty::Array(Arc::new(ne)) }
+            }
+            Ty::Iter(e) => {
+                let ne = self.rebind_this_shapes(e, from_shapes, target, memo);
+                if ne == **e { ty.clone() } else { Ty::Iter(Arc::new(ne)) }
+            }
+            Ty::AsyncGen(e) => {
+                let ne = self.rebind_this_shapes(e, from_shapes, target, memo);
+                if ne == **e { ty.clone() } else { Ty::AsyncGen(Arc::new(ne)) }
+            }
+            Ty::Promise(e) => {
+                let ne = self.rebind_this_shapes(e, from_shapes, target, memo);
+                if ne == **e { ty.clone() } else { Ty::Promise(Arc::new(ne)) }
+            }
+            Ty::Dict(e) => {
+                let ne = self.rebind_this_shapes(e, from_shapes, target, memo);
+                if ne == **e { ty.clone() } else { Ty::Dict(Arc::new(ne)) }
+            }
+            Ty::Set(e) => {
+                let ne = self.rebind_this_shapes(e, from_shapes, target, memo);
+                if ne == **e { ty.clone() } else { Ty::Set(Arc::new(ne)) }
+            }
+            Ty::Map(k, v) => {
+                let nk = self.rebind_this_shapes(k, from_shapes, target, memo);
+                let nv = self.rebind_this_shapes(v, from_shapes, target, memo);
+                if nk == **k && nv == **v { ty.clone() } else { Ty::Map(Arc::new(nk), Arc::new(nv)) }
+            }
+            Ty::Indexed { object, value } => {
+                let no = self.rebind_this_shapes(object, from_shapes, target, memo);
+                let nv = self.rebind_this_shapes(value, from_shapes, target, memo);
+                if no == **object && nv == **value {
+                    ty.clone()
+                } else {
+                    Ty::Indexed { object: Arc::new(no), value: Arc::new(nv) }
+                }
+            }
+            Ty::Tuple(items) => {
+                let mut next = items.clone();
+                let mut changed = false;
+                for item in next.iter_mut() {
+                    let m = self.rebind_this_shapes(item, from_shapes, target, memo);
+                    if m != *item {
+                        *item = m;
+                        changed = true;
+                    }
+                }
+                if changed { Ty::Tuple(next) } else { ty.clone() }
+            }
+            Ty::Sum(i) => {
+                let i = *i;
+                if !self.ty_mentions_any_shape(ty, from_shapes, &mut HashSet::default()) {
+                    return ty.clone();
+                }
+                let sum_key = u32::MAX - i;
+                if let Some(&mapped) = memo.get(&sum_key) {
+                    return Ty::Sum(mapped);
+                }
+                let Some(members) = self.a.sums.get(i as usize).map(|s| s.members.clone()) else {
+                    return ty.clone();
+                };
+                let reserved = self.a.sums.len() as u32;
+                self.a.sums.push(SumInfo { members: Vec::new() });
+                memo.insert(sum_key, reserved);
+                let mut changed = false;
+                let mut mapped = Vec::with_capacity(members.len());
+                for m in &members {
+                    let nm = self.rebind_this_shapes(m, from_shapes, target, memo);
+                    if nm != *m {
+                        changed = true;
+                    }
+                    mapped.push(nm);
+                }
+                if changed {
+                    self.a.sums[reserved as usize].members = mapped;
+                    Ty::Sum(reserved)
+                } else {
+                    memo.insert(sum_key, i);
+                    ty.clone()
+                }
+            }
+            _ => ty.clone(),
+        }
     }
 
     /// The fields a class's base signature declared beyond the class it
@@ -12789,6 +13204,8 @@ impl<'a> Infer<'a> {
                             (Ty::StrLit(_) | Ty::StrSet(_), Ty::Str | Ty::StrSet(_)) => true,
                             (Ty::NumSet(_), Ty::Num | Ty::NumSet(_)) => true,
                             (Ty::BoolLit(_), Ty::Bool) => true,
+                            (Ty::Shape(a), Ty::Shape(b)) => self.type_relation().interchangeable(*a, *b),
+                            (Ty::Fn(a), Ty::Fn(b)) => crate::ty::fn_abi_same(a, b, self.a.target),
                             _ => false,
                         });
                 if !matches!(existing.ty, Ty::Error) && !same_slot_repr {

@@ -3182,6 +3182,10 @@ pub struct Analysis {
     pub proto_objects: HashMap<NodeId, String>,
     /// `Object.create(P)` calls, by node: the class the object they make is.
     pub created: HashMap<NodeId, String>,
+    /// `Object.defineProperty(target, key, desc)` calls unwrapped into a
+    /// prototype descriptor by `proto::created_writes`, so call checking and
+    /// codegen pass through the target value cleanly.
+    pub proto_defines: HashSet<NodeId>,
     /// The class whose slots a class made out of a prototype object reads
     /// what it does not hold itself: the prototype's, and that one's own.
     pub proto_parents: HashMap<String, String>,
@@ -5172,6 +5176,16 @@ pub struct Infer<'a> {
     /// What a class's base signature declared beyond the class it answers,
     /// by the class's key, until `apply_base_extras` makes them its own.
     base_extras: HashMap<String, Vec<Field>>,
+    /// Interface shapes whose own declaration referenced polymorphic `this`
+    /// (`TSThisType`).
+    shapes_with_this: HashSet<u32>,
+    /// Polymorphic-`this` base shape ids whose members flowed into a derived
+    /// or intersected shape.
+    shape_this_origins: HashMap<u32, Vec<u32>>,
+    /// Instantiated generic interface shapes mapped back to their source
+    /// declaration `(file, node, type_args)` so `raise_one` hands `crates/checker`
+    /// the real interface reference instead of an anonymous stand-in object.
+    shape_declarations: HashMap<u32, (FileId, NodeId, Vec<Ty>)>,
     sig_deferred: bool,
     /// Each `(x as any).m()` whose receiver was read as the one class
     /// that has `m`, asked again once every instance exists: where it was
@@ -6171,6 +6185,9 @@ fn typed<'a>(
         class_sources: HashMap::default(),
         pending_bases: Vec::new(),
         base_extras: HashMap::default(),
+        shapes_with_this: HashSet::default(),
+        shape_this_origins: HashMap::default(),
+        shape_declarations: HashMap::default(),
         sig_deferred: false,
         any_receivers: Vec::new(),
         deferred_sigs: Vec::new(),
