@@ -1010,7 +1010,16 @@ impl<'a> Infer<'a> {
                 let dep = self.module_of(&m.object)?;
                 let prop = m.property.name.as_str().to_string();
                 let f = match dep {
-                    Dep::File(f) => f,
+                    Dep::File(f) => {
+                        if let Some((module, member)) = self.builtin_reexport(f, &prop) {
+                            if crate::api::module_class(module, &member) {
+                                return Some(member);
+                            }
+                            self.err(span, format!("`{prop}` is not a class"));
+                            return None;
+                        }
+                        f
+                    }
                     Dep::Builtin(module) => match crate::infer::overlay_member(&self.a, self.file, module, &prop) {
                         Some(f) => f,
                         None => {

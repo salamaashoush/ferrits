@@ -770,6 +770,88 @@ export function diffieHellman(options: { privateKey: KeyObj; publicKey: KeyObj }
   return internal._diffieHellman(options.privateKey, options.publicKey);
 }
 
+// -------------------------------------------------- RSA Encrypt / Decrypt
+
+export interface RsaKeyOptions {
+  key: KeyObj | string | Uint8Array;
+  padding?: number;
+  oaepHash?: string;
+  oaepLabel?: Uint8Array | ArrayBuffer | ArrayBufferView;
+  passphrase?: string;
+}
+
+export type RsaKeyInput = KeyObj | string | Uint8Array | RsaKeyOptions;
+
+function rsaDataToBuf(data: string | Uint8Array | ArrayBuffer | ArrayBufferView): Buffer {
+  if (typeof data === "string") return Buffer.from(data, "utf8");
+  if (data instanceof Uint8Array) return Buffer.from(data);
+  if (data instanceof ArrayBuffer) return Buffer.from(new Uint8Array(data));
+  return Buffer.from(data.buffer as ArrayBuffer, data.byteOffset, data.byteLength);
+}
+
+function rsaLabelToBuf(label: Uint8Array | ArrayBuffer | ArrayBufferView | undefined): Buffer {
+  if (label === undefined) return Buffer.alloc(0);
+  if (label instanceof Uint8Array) return Buffer.from(label);
+  if (label instanceof ArrayBuffer) return Buffer.from(new Uint8Array(label));
+  return Buffer.from(label.buffer as ArrayBuffer, label.byteOffset, label.byteLength);
+}
+
+function rsaCrypt(
+  keyOrOpts: RsaKeyInput,
+  buffer: string | Uint8Array | ArrayBuffer | ArrayBufferView,
+  op: number,
+  defaultPadding: number,
+  requirePrivate: boolean,
+): Buffer {
+  let keyObj: KeyObj;
+  let padding = defaultPadding;
+  let oaepHash = "sha1";
+  let oaepLabel = Buffer.alloc(0);
+
+  if (typeof keyOrOpts === "string") {
+    keyObj = requirePrivate ? internal.createPrivateKey(keyOrOpts) : internal.createPublicKey(keyOrOpts);
+  } else if (keyOrOpts instanceof Uint8Array) {
+    keyObj = requirePrivate ? internal.createPrivateKey(keyOrOpts) : internal.createPublicKey(keyOrOpts);
+  } else if ("key" in keyOrOpts) {
+    keyObj = requirePrivate ? toPrivateKeyObj(keyOrOpts.key) : toPublicKeyObj(keyOrOpts.key);
+    if (keyOrOpts.padding !== undefined) padding = keyOrOpts.padding;
+    if (keyOrOpts.oaepHash !== undefined) oaepHash = keyOrOpts.oaepHash;
+    if (keyOrOpts.oaepLabel !== undefined) oaepLabel = rsaLabelToBuf(keyOrOpts.oaepLabel);
+  } else {
+    keyObj = keyOrOpts;
+  }
+
+  return internal._rsaCrypt(keyObj, rsaDataToBuf(buffer), op, padding, oaepHash, oaepLabel);
+}
+
+export function publicEncrypt(
+  key: RsaKeyInput,
+  buffer: string | Uint8Array | ArrayBuffer | ArrayBufferView,
+): Buffer {
+  return rsaCrypt(key, buffer, 0, constants.RSA_PKCS1_OAEP_PADDING, false);
+}
+
+export function privateDecrypt(
+  privateKey: RsaKeyInput,
+  buffer: string | Uint8Array | ArrayBuffer | ArrayBufferView,
+): Buffer {
+  return rsaCrypt(privateKey, buffer, 1, constants.RSA_PKCS1_OAEP_PADDING, true);
+}
+
+export function privateEncrypt(
+  privateKey: RsaKeyInput,
+  buffer: string | Uint8Array | ArrayBuffer | ArrayBufferView,
+): Buffer {
+  return rsaCrypt(privateKey, buffer, 2, constants.RSA_PKCS1_PADDING, true);
+}
+
+export function publicDecrypt(
+  key: RsaKeyInput,
+  buffer: string | Uint8Array | ArrayBuffer | ArrayBufferView,
+): Buffer {
+  return rsaCrypt(key, buffer, 3, constants.RSA_PKCS1_PADDING, false);
+}
+
 // ------------------------------------------------------- BigInt Prime Tools
 
 function bufToBigInt(buf: Uint8Array): bigint {

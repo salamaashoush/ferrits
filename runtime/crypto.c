@@ -27,6 +27,7 @@
 #include <openssl/hmac.h>
 #include <openssl/mem.h>
 #include <openssl/rand.h>
+#include <openssl/rsa.h>
 #include <openssl/sha.h>
 
 // `runtime/bytes.c`'s, which is what `Buffer.toString("base64")` already
@@ -721,5 +722,144 @@ TsArray *ts_crypto_scrypt(TsArray *pass, TsArray *salt, double keylen, double co
     ERR_clear_error();
     tsi_throw_named("Error", "Invalid scrypt params");
   }
+  return out;
+}
+
+// -------------------------------------------------- RSA public/private crypt
+
+enum {
+  TS_CRYPTO_KEY_SECRET = 0,
+  TS_CRYPTO_KEY_PUBLIC = 1,
+  TS_CRYPTO_KEY_PRIVATE = 2,
+};
+
+// Layout-compatible prefix of `TsCryptoKey` in `runtime/subtle.c`.
+typedef struct TsCryptoKeyView {
+  int32_t rc;
+  int32_t kind;
+  int32_t type;
+  int32_t extractable;
+  int32_t alg;
+  int32_t curve;
+  const EVP_MD *md;
+  uint8_t *raw;
+  size_t raw_len;
+  EVP_PKEY *pkey;
+} TsCryptoKeyView;
+
+// Thin BoringSSL primitive behind `crypto.publicEncrypt`, `privateDecrypt`,
+// `privateEncrypt`, and `publicDecrypt`.
+// `op`: 0 = publicEncrypt, 1 = privateDecrypt, 2 = privateEncrypt, 3 = publicDecrypt.
+TsArray *ts_crypto_rsa_crypt(void *key_obj, TsArray *data, int32_t op, int32_t padding,
+                             TsString *oaep_hash, TsArray *oaep_label) {
+  if (op < 0 || op > 3) {
+    tsi_throw_named("RangeError", "Invalid RSA operation");
+  }
+  TsCryptoKeyView *k = (TsCryptoKeyView *)key_obj;
+  if (!k || k->kind != TS_OBJ_CRYPTOKEY || !k->pkey) {
+    tsi_throw_named("TypeError", "Invalid RSA key");
+  }
+  if (EVP_PKEY_id(k->pkey) != EVP_PKEY_RSA) {
+    tsi_throw_named("TypeError", "Key must be an RSA key");
+  }
+  if ((op == 1 || op == 2) && k->type != TS_CRYPTO_KEY_PRIVATE) {
+    tsi_throw_named("TypeError", "Key must be a private key");
+  }
+
+  const uint8_t *in_buf =
+      (data && data->data) ? (const uint8_t *)data->data : (const uint8_t *)"";
+  size_t in_len = (data && data->len > 0) ? (size_t)data->len : 0;
+
+  if (op == 0 || op == 1) {
+    if (padding != RSA_PKCS1_PADDING && padding != RSA_NO_PADDING &&
+        padding != RSA_PKCS1_OAEP_PADDING) {
+      tsi_throw_named("Error", "Unsupported RSA padding");
+    }
+    const EVP_MD *md = NULL;
+    if (padding == RSA_PKCS1_OAEP_PADDING) {
+      if (oaep_hash && oaep_hash->len > 0) {
+        md = digest_for(oaep_hash);
+        if (md == NULL) unknown_digest(oaep_hash);
+      } else {
+        md = EVP_sha1();
+      }
+    }
+
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(k->pkey, NULL);
+    if (!ctx) {
+      ERR_clear_error();
+      tsi_throw_named("Error",
+                      op == 0 ? "RSA publicEncrypt failed" : "RSA privateDecrypt failed");
+    }
+
+    int ok = (op == 0) ? EVP_PKEY_encrypt_init(ctx) : EVP_PKEY_decrypt_init(ctx);
+    ok = ok && EVP_PKEY_CTX_set_rsa_padding(ctx, padding);
+    if (ok && padding == RSA_PKCS1_OAEP_PADDING) {
+      ok = EVP_PKEY_CTX_set_rsa_oaep_md(ctx, md) &&
+           EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, md);
+      if (ok && oaep_label && oaep_label->len > 0) {
+        size_t label_len = (size_t)oaep_label->len;
+        uint8_t *label = OPENSSL_malloc(label_len);
+        if (!label) {
+          ok = 0;
+        } else {
+          memcpy(label, oaep_label->data, label_len);
+          if (!EVP_PKEY_CTX_set0_rsa_oaep_label(ctx, label, label_len)) {
+            OPENSSL_free(label);
+            ok = 0;
+          }
+        }
+      }
+    }
+
+    size_t out_len = 0;
+    if (ok) {
+      ok = (op == 0) ? EVP_PKEY_encrypt(ctx, NULL, &out_len, in_buf, in_len)
+                     : EVP_PKEY_decrypt(ctx, NULL, &out_len, in_buf, in_len);
+    }
+    if (!ok) {
+      EVP_PKEY_CTX_free(ctx);
+      ERR_clear_error();
+      tsi_throw_named("Error",
+                      op == 0 ? "RSA publicEncrypt failed" : "RSA privateDecrypt failed");
+    }
+
+    TsArray *out = ts_array_new(1, (int64_t)out_len, NULL);
+    ok = (op == 0)
+             ? EVP_PKEY_encrypt(ctx, (uint8_t *)out->data, &out_len, in_buf, in_len)
+             : EVP_PKEY_decrypt(ctx, (uint8_t *)out->data, &out_len, in_buf, in_len);
+    EVP_PKEY_CTX_free(ctx);
+    if (!ok) {
+      ts_array_drop(out);
+      ERR_clear_error();
+      tsi_throw_named("Error",
+                      op == 0 ? "RSA publicEncrypt failed" : "RSA privateDecrypt failed");
+    }
+    out->len = (int64_t)out_len;
+    return out;
+  }
+
+  if (padding != RSA_PKCS1_PADDING && padding != RSA_NO_PADDING) {
+    tsi_throw_named("Error", "Unsupported RSA padding");
+  }
+  RSA *rsa = EVP_PKEY_get0_RSA(k->pkey);
+  if (!rsa) {
+    tsi_throw_named("TypeError", "Key must be an RSA key");
+  }
+  unsigned rsa_len = RSA_size(rsa);
+  if (rsa_len == 0) {
+    tsi_throw_named("Error", "Invalid RSA key size");
+  }
+  TsArray *out = ts_array_new(1, (int64_t)rsa_len, NULL);
+  int n = (op == 2)
+              ? RSA_private_encrypt(in_len, in_buf, (uint8_t *)out->data, rsa, padding)
+              : RSA_public_decrypt(in_len, in_buf, (uint8_t *)out->data, rsa, padding);
+  if (n < 0) {
+    ts_array_drop(out);
+    ERR_clear_error();
+    tsi_throw_named("Error",
+                    op == 2 ? "RSA privateEncrypt failed" : "RSA publicDecrypt failed");
+  }
+  out->len = (int64_t)n;
   return out;
 }

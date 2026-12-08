@@ -130,10 +130,6 @@ members! {
         fn getEnvironmentData(Str) -> (Opt<Str>) =
             Lower::Rt("ts_env_data_get", &[At(0)]);
 
-        // `{}` in node's main thread, and a record of four numbers in a
-        // worker. An empty layout under a name that means something else is
-        // worse than saying so.
-        prop resourceLimits() -> _ = Lower::Todo;
         // A symbol used as a sentinel in `new Worker(..., { env: SHARE_ENV })`.
         prop SHARE_ENV() -> _ = Lower::Todo;
         // Node 24's web locks, which are a scheduler over threads.
@@ -187,7 +183,6 @@ members! {
         prop stdin() -> _ = Lower::Todo;
         prop stdout() -> _ = Lower::Todo;
         prop stderr() -> _ = Lower::Todo;
-        prop resourceLimits() -> _ = Lower::Todo;
         prop performance() -> _ = Lower::Todo;
     }
 

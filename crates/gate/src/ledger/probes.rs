@@ -182,6 +182,15 @@ pub fn receivers() -> BTreeMap<&'static str, &'static str> {
     m.insert("node:stream.Transform.prototype", "new Transform()");
     m.insert("node:stream.PassThrough.prototype", "new PassThrough()");
     m.insert("node:stream.Stream.prototype", "new Stream()");
+    m.insert("node:stream/web.ByteLengthQueuingStrategy.prototype", "new stream_web.ByteLengthQueuingStrategy({ highWaterMark: 1 })");
+    m.insert("node:stream/web.CountQueuingStrategy.prototype", "new stream_web.CountQueuingStrategy({ highWaterMark: 1 })");
+    m.insert("node:stream/web.CompressionStream.prototype", "new stream_web.CompressionStream(\"gzip\")");
+    m.insert("node:stream/web.DecompressionStream.prototype", "new stream_web.DecompressionStream(\"gzip\")");
+    m.insert("node:stream/web.ReadableStream.prototype", "new stream_web.ReadableStream<Uint8Array>({ pull(c) { c.close(); } })");
+    m.insert("node:stream/web.ReadableStreamDefaultReader.prototype", "new stream_web.ReadableStreamDefaultReader(new stream_web.ReadableStream<Uint8Array>({ pull(c) { c.close(); } }))");
+    m.insert("node:stream/web.TransformStream.prototype", "new stream_web.TransformStream<Uint8Array, Uint8Array>({ transform(chunk, c) { c.enqueue(chunk); } })");
+    m.insert("node:stream/web.WritableStream.prototype", "new stream_web.WritableStream<Uint8Array>({ write(chunk) {} })");
+    m.insert("node:stream/web.WritableStreamDefaultWriter.prototype", "new stream_web.WritableStreamDefaultWriter(new stream_web.WritableStream<Uint8Array>({ write(chunk) {} }))");
     m.insert("node:crypto.Hash.prototype", "crypto_.createHash(\"sha256\")");
     m.insert("node:crypto.Hmac.prototype", "crypto_.createHmac(\"sha256\", \"k\")");
     m.insert("node:crypto.Cipheriv.prototype", "crypto_.createCipheriv(\"aes-128-cbc\", new Uint8Array(16), new Uint8Array(16))");
@@ -378,13 +387,13 @@ pub fn palette(surface: &str) -> Vec<&'static str> {
         "node:stream" => &["new Readable()"],
         "node:stream/promises" => &["new Readable()", "new Writable()"],
         "node:stream/consumers" => &["new ReadableStream<Uint8Array>({ pull(c) { c.close(); } })"],
-        "node:perf_hooks" | "performance" => &["\"a\""],
+        "node:perf_hooks" | "performance" | "Performance.prototype" => &["\"a\""],
         "node:diagnostics_channel" => &["\"x\"", "() => {}"],
         "node:sqlite" => &["\":memory:\""],
         "node:wasi.WASI.prototype" => &["prog"],
         "node:ffi" => &["null", "({})"],
         "console" => &["\"a\"", "\"b\""],
-        "crypto" => &["new Uint8Array(4)"],
+        "crypto" | "Crypto.prototype" => &["new Uint8Array(4)"],
         "WebAssembly" => &["({ initial: 1 })"],
         "globals" => &["() => {}", "1"],
         "URL" => &["\"http://example.com/\""],
@@ -485,6 +494,8 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:crypto", "createCipheriv") | ("node:crypto", "createDecipheriv") => return Some(vec!["\"aes-128-cbc\"", "new Uint8Array(16)", "new Uint8Array(16)"]),
         ("node:crypto", "createMac") => return Some(vec!["\"hmac\"", "new Uint8Array(16)", "({ digest: \"sha256\" })"]),
         ("node:crypto", "generateKeyPair") => return Some(vec!["\"ed25519\"", "() => {}"]),
+        ("node:crypto", "publicEncrypt") | ("node:crypto", "publicDecrypt") => return Some(vec!["crypto_.generateKeyPairSync(\"rsa\", { modulusLength: 2048 }).publicKey", "new Uint8Array(4)"]),
+        ("node:crypto", "privateDecrypt") | ("node:crypto", "privateEncrypt") => return Some(vec!["crypto_.generateKeyPairSync(\"rsa\", { modulusLength: 2048 }).privateKey", "new Uint8Array(4)"]),
         ("node:crypto", "setFips") => return Some(vec!["false"]),
         ("node:crypto", "generateKeyPairSync") => return Some(vec!["\"ed25519\""]),
         ("node:crypto", "pbkdf2Sync") => return Some(vec!["\"pw\"", "new Uint8Array(8)", "1", "16", "\"sha256\""]),
@@ -619,6 +630,25 @@ pub fn exact(surface: &str, name: &str) -> Option<Vec<&'static str>> {
         ("node:stream.Readable.prototype", "compose") => return Some(vec!["new stream.PassThrough()"]),
         ("ByteLengthQueuingStrategy.prototype", "size") => return Some(vec!["new Uint8Array(4)"]),
         ("PerformanceObserver.prototype", "observe") => return Some(vec!["({ entryTypes: [\"mark\"] })"]),
+        ("SubtleCrypto.prototype", "digest") => return Some(vec!["\"SHA-256\"", "new Uint8Array(4)"]),
+        ("SubtleCrypto.prototype", "generateKey") => return Some(vec!["{ name: \"AES-GCM\", length: 256 }", "true", "[\"encrypt\", \"decrypt\"]"]),
+        ("SubtleCrypto.prototype", "importKey") => return Some(vec!["\"raw\"", "new Uint8Array(16)", "{ name: \"AES-GCM\" }", "true", "[\"encrypt\"]"]),
+        ("SubtleCrypto.prototype", "exportKey") => return Some(vec!["\"raw\"", "await crypto.subtle.generateKey({ name: \"AES-GCM\", length: 256 }, true, [\"encrypt\"])"]),
+        ("SubtleCrypto.prototype", "encrypt") | ("SubtleCrypto.prototype", "decrypt") => return Some(vec!["{ name: \"AES-GCM\", iv: new Uint8Array(12) }", "await crypto.subtle.generateKey({ name: \"AES-GCM\", length: 256 }, true, [\"encrypt\", \"decrypt\"])", "new Uint8Array(4)"]),
+        ("SubtleCrypto.prototype", "sign") => return Some(vec!["\"HMAC\"", "await crypto.subtle.generateKey({ name: \"HMAC\", hash: \"SHA-256\" }, true, [\"sign\"])", "new Uint8Array(4)"]),
+        ("SubtleCrypto.prototype", "verify") => return Some(vec!["\"HMAC\"", "await crypto.subtle.generateKey({ name: \"HMAC\", hash: \"SHA-256\" }, true, [\"verify\"])", "new Uint8Array(32)", "new Uint8Array(4)"]),
+        ("SubtleCrypto.prototype", "deriveBits") => return Some(vec!["{ name: \"HKDF\", hash: \"SHA-256\", salt: new Uint8Array(16), info: new Uint8Array(4) }", "await crypto.subtle.importKey(\"raw\", new Uint8Array(16), \"HKDF\", false, [\"deriveBits\"])", "256"]),
+        ("SubtleCrypto.prototype", "deriveKey") => return Some(vec!["{ name: \"HKDF\", hash: \"SHA-256\", salt: new Uint8Array(16), info: new Uint8Array(4) }", "await crypto.subtle.importKey(\"raw\", new Uint8Array(16), \"HKDF\", false, [\"deriveKey\"])", "{ name: \"AES-GCM\", length: 256 }", "true", "[\"encrypt\"]"]),
+        ("SubtleCrypto.prototype", "wrapKey") => return Some(vec!["\"raw\"", "await crypto.subtle.generateKey({ name: \"AES-GCM\", length: 256 }, true, [\"encrypt\"])", "await crypto.subtle.generateKey({ name: \"AES-KW\", length: 256 }, true, [\"wrapKey\"])", "\"AES-KW\""]),
+        ("SubtleCrypto.prototype", "unwrapKey") => return Some(vec!["\"raw\"", "new Uint8Array(40)", "await crypto.subtle.generateKey({ name: \"AES-KW\", length: 256 }, true, [\"unwrapKey\"])", "\"AES-KW\"", "\"AES-GCM\"", "true", "[\"encrypt\"]"]),
+        ("EventTarget.prototype", "dispatchEvent") => return Some(vec!["new Event(\"x\")"]),
+        ("ReadableStream.prototype", "pipeThrough") => return Some(vec!["new TransformStream<Uint8Array, Uint8Array>({ transform(chunk, c) { c.enqueue(chunk); } })"]),
+        ("ReadableStream.prototype", "pipeTo") => return Some(vec!["new WritableStream<Uint8Array>({ write() {} })"]),
+        ("TextEncoder.prototype", "encodeInto") => return Some(vec!["\"a\"", "new Uint8Array(4)"]),
+        ("URL", "createObjectURL") => return Some(vec!["new Blob([\"a\"])"]),
+        ("globals", "clearTimeout") => return Some(vec!["setTimeout(() => {}, 1)"]),
+        ("globals", "clearInterval") => return Some(vec!["setInterval(() => {}, 1)"]),
+        ("globals", "fetch") => return Some(vec!["\"http://127.0.0.1:1/\""]),
         ("node:perf_hooks", "createSlidingWindowHistogram") => return Some(vec!["({ windowMs: 1000 })"]),
         ("node:perf_hooks", "timerify") => return Some(vec!["() => 1"]),
         ("node:console", "createTask") => return Some(vec!["\"t\""]),
@@ -882,7 +912,13 @@ pub fn program(surface: &str, stmt: &str) -> String {
 pub fn surface_probe(surface: &str, receivers: &BTreeMap<&str, &str>) -> Option<String> {
     if let Some(recv) = receivers.get(surface) {
         if bare(recv) {
-            return Some(program(surface, &format!("{recv}.{ABSENT_MEMBER}();")));
+            // A bare namespace receiver (`performance`, `crypto`,
+            // `crypto.subtle`, `navigator`) cannot be evaluated as
+            // `const v = {recv}`, and probing `{recv}.{ABSENT_MEMBER}()`
+            // fails with `Undeclared`, which `check_surfaces` marks as
+            // `Absent::Type` for any surface in `receivers`. Skip the
+            // surface pre-check so each member is probed directly.
+            return None;
         }
         return Some(program(surface, &format!("const v = {recv};\nconsole.log(typeof v);")));
     }

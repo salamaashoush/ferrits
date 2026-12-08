@@ -1,8 +1,29 @@
 // `node:worker_threads` overlay over `tsllvm:internal/worker_threads`.
-// Re-exports `BroadcastChannel` and implements `markAsUntransferable`,
-// `isMarkedAsUntransferable`, and `markAsUncloneable`.
+// Re-exports `BroadcastChannel`, implements `markAsUntransferable`,
+// `isMarkedAsUntransferable`, `markAsUncloneable`, and `resourceLimits`.
 
 export { BroadcastChannel } from "../global/broadcast_channel.ts";
+
+export interface ResourceLimits {
+  maxYoungGenerationSizeMb?: number;
+  maxOldGenerationSizeMb?: number;
+  codeRangeSizeMb?: number;
+  stackSizeMb?: number;
+}
+
+export const resourceLimits: ResourceLimits = {};
+
+declare global {
+  interface Worker {
+    readonly resourceLimits: ResourceLimits;
+  }
+}
+
+Object.defineProperty(Worker.prototype, "resourceLimits", {
+  get() {
+    return {};
+  },
+});
 
 const untransferable = new WeakSet<object>();
 const uncloneable = new WeakSet<object>();

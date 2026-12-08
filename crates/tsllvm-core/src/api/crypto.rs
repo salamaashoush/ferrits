@@ -82,6 +82,8 @@ members! {
         // Internal thin BoringSSL primitives consumed by `lib/node/crypto.ts`.
         fn _scrypt(Bytes, Bytes, Num, Num, Num, Num, Num) -> Buffer =
             Lower::Rt("ts_crypto_scrypt", &[At(0), At(1), At(2), At(3), At(4), At(5), At(6)]);
+        fn _rsaCrypt(KeyObject, Bytes, Num, Num, Str, Bytes) -> Buffer =
+            Lower::Rt("ts_crypto_rsa_crypt", &[At(0), At(1), At(2), At(3), At(4), At(5)]);
         fn _signKey(Str, Bytes, KeyObject) -> Buffer =
             Lower::Rt("ts_crypto_sign_key", &[At(0), At(1), At(2)]);
         fn _verifyKey(Str, Bytes, KeyObject, Bytes) -> Bool =
@@ -116,10 +118,6 @@ members! {
             Lower::Refused("BoringSSL has no OpenSSL ENGINE loader");
         opt2 argon2(Str, _, _) -> Void = Lower::Todo;
         opt2 argon2Sync(Str, _) -> Buffer = Lower::Todo;
-        fn publicEncrypt(_, Bytes) -> Buffer = Lower::Todo;
-        fn privateDecrypt(_, Bytes) -> Buffer = Lower::Todo;
-        fn privateEncrypt(_, Bytes) -> Buffer = Lower::Todo;
-        fn publicDecrypt(_, Bytes) -> Buffer = Lower::Todo;
         opt1 encapsulate(_, _) -> Void = Lower::Todo;
         opt2 decapsulate(_, Bytes, _) -> Void = Lower::Todo;
     }

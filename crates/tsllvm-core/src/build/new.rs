@@ -672,7 +672,11 @@ impl<'a> Builder<'a> {
             Expression::StaticMemberExpression(m) => match self.module_of(&m.object) {
                 Some(Dep::File(f)) => self.a.exports[f as usize]
                     .get(m.property.name.as_str())
-                    .and_then(|e| e.class.clone()),
+                    .and_then(|e| e.class.clone())
+                    .or_else(|| {
+                        let (module, member) = self.a.builtin_exports.get(f as usize)?.get(m.property.name.as_str())?;
+                        crate::api::module_class(module, member).then(|| member.clone())
+                    }),
                 // `new m.Name(...)` over a builtin module's class, which the
                 // checker resolved the same way; see `new_target`.
                 Some(Dep::Builtin(module))
