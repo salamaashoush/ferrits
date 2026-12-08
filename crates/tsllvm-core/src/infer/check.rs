@@ -5296,6 +5296,486 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Walks a statement list while tracking `const t = typeof x` aliases and
+    /// early-exit nullish / aliased-`typeof` guards so patterns such as
+    /// `const selfType = typeof self; if (selfType !== "object" && selfType !== "function") return ...;`
+    /// narrow `self` (and `that` across `selfType !== typeof that || ...`) cleanly.
+    pub(super) fn tc_seq_checked(&mut self, stmts: &'a [Statement<'a>]) {
+        let mut typeof_aliases: HashMap<SymbolId, SymbolId> = HashMap::default();
+        let mut non_null: HashSet<SymbolId> = HashSet::default();
+        let mut narrowed_object: HashSet<SymbolId> = HashSet::default();
+        let mut saved_tys: Vec<(SymbolId, Ty)> = Vec::new();
+
+        for st in stmts {
+            match st {
+                Statement::VariableDeclaration(d) => {
+                    self.tc_stmt(st);
+                    if d.kind == VariableDeclarationKind::Const {
+                        for decl in &d.declarations {
+                            if let BindingPattern::BindingIdentifier(bid) = &decl.id
+                                && let Some(init) = &decl.init
+                                && let Expression::UnaryExpression(u) = init.without_parentheses()
+                                && u.operator == UnaryOperator::Typeof
+                                && let Expression::Identifier(src_id) = u.argument.without_parentheses()
+                                && let (Some(alias_sym), Some(src_sym)) =
+                                    (self.binding_sym(bid), self.sym_of(src_id))
+                                && self.symbol_unmutated(src_sym)
+                            {
+                                typeof_aliases.insert(alias_sym, src_sym);
+                            }
+                        }
+                    }
+                }
+                Statement::IfStatement(s) => {
+                    let folded = self.graph.fold_bool(self.file, &s.test);
+                    let uses_alias = folded.is_none()
+                        && !typeof_aliases.is_empty()
+                        && self.expr_uses_typeof_alias(&s.test, &typeof_aliases);
+                    if uses_alias {
+                        self.tc_cond_with_aliases(&s.test, &typeof_aliases, &non_null, &narrowed_object);
+                        if !self.type_params.is_empty()
+                            && let Some(Ty::BoolLit(live)) = self.instance_answer(&s.test)
+                        {
+                            self.a.folded_tests.insert((self.scope, s.test.node_id()), live);
+                            if live {
+                                self.tc_stmt(&s.consequent);
+                            } else if let Some(a) = &s.alternate {
+                                self.tc_stmt(a);
+                            }
+                            continue;
+                        }
+                        let pos = self.alias_true_narrowings(&s.test, &typeof_aliases, &non_null, &narrowed_object);
+                        let mut pos_saved = Vec::new();
+                        for (sym, ty) in pos {
+                            self.apply_alias_narrow(sym, ty, &mut pos_saved);
+                        }
+                        self.tc_stmt(&s.consequent);
+                        for (sym, orig) in pos_saved.into_iter().rev() {
+                            self.set_var_ty(sym, orig);
+                        }
+                        if let Some(a) = &s.alternate {
+                            let neg = self.alias_false_narrowings(&s.test, &typeof_aliases, &non_null, &narrowed_object);
+                            let mut neg_saved = Vec::new();
+                            for (sym, ty, _) in neg {
+                                self.apply_alias_narrow(sym, ty, &mut neg_saved);
+                            }
+                            self.tc_stmt(a);
+                            for (sym, orig) in neg_saved.into_iter().rev() {
+                                self.set_var_ty(sym, orig);
+                            }
+                        }
+                    } else {
+                        self.tc_stmt(st);
+                    }
+                    if folded.is_none() && s.alternate.is_none() {
+                        let exits = {
+                            let ex = self.exhaustive_in(self.file);
+                            stmt_returns(&s.consequent, &ex)
+                        };
+                        if exits {
+                            self.collect_non_null_disjuncts(&s.test, &mut non_null);
+                            if !typeof_aliases.is_empty() {
+                                let neg = self.alias_false_narrowings(
+                                    &s.test,
+                                    &typeof_aliases,
+                                    &non_null,
+                                    &narrowed_object,
+                                );
+                                for (sym, ty, is_obj) in neg {
+                                    self.apply_alias_narrow(sym, ty, &mut saved_tys);
+                                    if is_obj {
+                                        narrowed_object.insert(sym);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => self.tc_stmt(st),
+            }
+        }
+
+        for (sym, orig) in saved_tys.into_iter().rev() {
+            self.set_var_ty(sym, orig);
+        }
+    }
+
+    fn symbol_unmutated(&self, sym: SymbolId) -> bool {
+        let base = self.graph.unit(self.file).sym_base;
+        sym.index().checked_sub(base).is_some_and(|local| {
+            let scoping = self.sem().scoping();
+            local < scoping.symbols_len()
+                && scoping
+                    .get_resolved_references(oxc_semantic::SymbolId::from_usize(local))
+                    .all(|r| !r.is_write())
+        })
+    }
+
+    fn apply_alias_narrow(&mut self, sym: SymbolId, target: Ty, saved: &mut Vec<(SymbolId, Ty)>) {
+        if !self.symbol_unmutated(sym) {
+            return;
+        }
+        let Some(cur) = self.var_ty_of(sym).cloned() else { return };
+        if cur != target && target != Ty::Never && target != Ty::Error {
+            saved.push((sym, cur));
+            self.set_var_ty(sym, target);
+        }
+    }
+
+    fn expr_uses_typeof_alias(
+        &self,
+        e: &Expression<'a>,
+        aliases: &HashMap<SymbolId, SymbolId>,
+    ) -> bool {
+        match e.without_parentheses() {
+            Expression::Identifier(id) => self.sym_of(id).is_some_and(|s| aliases.contains_key(&s)),
+            Expression::BinaryExpression(b) => {
+                self.expr_uses_typeof_alias(&b.left, aliases)
+                    || self.expr_uses_typeof_alias(&b.right, aliases)
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_uses_typeof_alias(&l.left, aliases)
+                    || self.expr_uses_typeof_alias(&l.right, aliases)
+            }
+            Expression::UnaryExpression(u) => self.expr_uses_typeof_alias(&u.argument, aliases),
+            _ => false,
+        }
+    }
+
+    fn tc_cond_with_aliases(
+        &mut self,
+        e: &'a Expression<'a>,
+        aliases: &HashMap<SymbolId, SymbolId>,
+        non_null: &HashSet<SymbolId>,
+        narrowed_object: &HashSet<SymbolId>,
+    ) -> Ty {
+        if let Expression::LogicalExpression(l) = e.without_parentheses()
+            && matches!(l.operator, LogicalOperator::Or | LogicalOperator::And)
+            && self.expr_uses_typeof_alias(&l.left, aliases)
+        {
+            let lt = self.tc_cond_with_aliases(&l.left, aliases, non_null, narrowed_object);
+            let mut local_saved = Vec::new();
+            let mut local_obj = narrowed_object.clone();
+            if l.operator == LogicalOperator::Or {
+                let neg = self.alias_false_narrowings(&l.left, aliases, non_null, narrowed_object);
+                for (sym, ty, is_obj) in neg {
+                    self.apply_alias_narrow(sym, ty, &mut local_saved);
+                    if is_obj {
+                        local_obj.insert(sym);
+                    }
+                }
+            } else {
+                let pos = self.alias_true_narrowings(&l.left, aliases, non_null, narrowed_object);
+                for (sym, ty) in pos {
+                    self.apply_alias_narrow(sym, ty, &mut local_saved);
+                }
+            }
+            let rt = self.tc_cond_with_aliases(&l.right, aliases, non_null, &local_obj);
+            for (sym, orig) in local_saved.into_iter().rev() {
+                self.set_var_ty(sym, orig);
+            }
+            let out = if lt == Ty::Bool && rt == Ty::Bool {
+                Ty::Bool
+            } else {
+                self.join_types(vec![lt, rt]).unwrap_or(Ty::Bool)
+            };
+            return self.set_ty(e.node_id(), out);
+        }
+        let t = self.tc_expr(e, None);
+        if !(t.is_bool() || t.is_num() || t.is_str() || t.is_opt() || t.is_ptr())
+            && !matches!(t, Ty::Error | Ty::Never)
+        {
+            let shown = self.a.show(&t).to_string();
+            self.err(e.span(), format!("`{shown}` is not usable as a condition"));
+        }
+        t
+    }
+
+    fn collect_non_null_disjuncts(&self, e: &'a Expression<'a>, non_null: &mut HashSet<SymbolId>) {
+        match e.without_parentheses() {
+            Expression::LogicalExpression(l) if l.operator == LogicalOperator::Or => {
+                self.collect_non_null_disjuncts(&l.left, non_null);
+                self.collect_non_null_disjuncts(&l.right, non_null);
+            }
+            Expression::BinaryExpression(b)
+                if matches!(b.operator, BinaryOperator::Equality | BinaryOperator::StrictEquality) =>
+            {
+                let is_null_or_undef = |expr: &'a Expression<'a>| {
+                    matches!(expr.without_parentheses(), Expression::NullLiteral(_))
+                        || matches!(
+                            expr.without_parentheses(),
+                            Expression::Identifier(id) if id.name == "undefined" && self.sym_of(id).is_none()
+                        )
+                };
+                let target = if is_null_or_undef(&b.right) {
+                    Some(&b.left)
+                } else if is_null_or_undef(&b.left) {
+                    Some(&b.right)
+                } else {
+                    None
+                };
+                if let Some(t) = target
+                    && let Expression::Identifier(id) = t.without_parentheses()
+                    && let Some(sym) = self.sym_of(id)
+                    && self.symbol_unmutated(sym)
+                {
+                    let proves_non_null = b.operator == BinaryOperator::Equality
+                        || matches!(b.left.without_parentheses(), Expression::NullLiteral(_))
+                        || matches!(b.right.without_parentheses(), Expression::NullLiteral(_));
+                    if proves_non_null {
+                        non_null.insert(sym);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn alias_typeof_eq(
+        &self,
+        e: &'a Expression<'a>,
+        aliases: &HashMap<SymbolId, SymbolId>,
+    ) -> Option<(SymbolId, &'a str, bool)> {
+        let Expression::BinaryExpression(b) = e.without_parentheses() else { return None };
+        let negated = match b.operator {
+            BinaryOperator::StrictEquality | BinaryOperator::Equality => false,
+            BinaryOperator::StrictInequality | BinaryOperator::Inequality => true,
+            _ => return None,
+        };
+        let extract = |lhs: &'a Expression<'a>, rhs: &'a Expression<'a>| -> Option<(SymbolId, &'a str)> {
+            let Expression::Identifier(id) = lhs.without_parentheses() else { return None };
+            let src = *aliases.get(&self.sym_of(id)?)?;
+            let Expression::StringLiteral(sl) = rhs.without_parentheses() else { return None };
+            Some((src, sl.value.as_str()))
+        };
+        let (src, tag) = extract(&b.left, &b.right).or_else(|| extract(&b.right, &b.left))?;
+        Some((src, tag, negated))
+    }
+
+    fn alias_typeof_cmp_other(
+        &self,
+        e: &'a Expression<'a>,
+        aliases: &HashMap<SymbolId, SymbolId>,
+    ) -> Option<(SymbolId, SymbolId, bool)> {
+        let Expression::BinaryExpression(b) = e.without_parentheses() else { return None };
+        let negated = match b.operator {
+            BinaryOperator::StrictEquality | BinaryOperator::Equality => false,
+            BinaryOperator::StrictInequality | BinaryOperator::Inequality => true,
+            _ => return None,
+        };
+        let extract = |lhs: &'a Expression<'a>, rhs: &'a Expression<'a>| -> Option<(SymbolId, SymbolId)> {
+            let Expression::Identifier(aid) = lhs.without_parentheses() else { return None };
+            let src = *aliases.get(&self.sym_of(aid)?)?;
+            let Expression::UnaryExpression(u) = rhs.without_parentheses() else { return None };
+            if u.operator != UnaryOperator::Typeof {
+                return None;
+            }
+            let Expression::Identifier(yid) = u.argument.without_parentheses() else { return None };
+            let other = self.sym_of(yid)?;
+            Some((src, other))
+        };
+        let (src, other) = extract(&b.left, &b.right).or_else(|| extract(&b.right, &b.left))?;
+        Some((src, other, negated))
+    }
+
+    fn narrow_for_alias_tags(
+        &mut self,
+        sym: SymbolId,
+        tags: &[&str],
+        non_null: &HashSet<SymbolId>,
+    ) -> Option<(Ty, bool)> {
+        let orig = self.var_ty_of(sym)?.clone();
+        if matches!(orig, Ty::Unknown | Ty::Any) {
+            let has_obj = tags.contains(&"object");
+            let has_fn = tags.contains(&"function");
+            if tags.len() == 1 {
+                let ty = match tags[0] {
+                    "string" => Ty::Str,
+                    "number" => Ty::Num,
+                    "boolean" => Ty::Bool,
+                    "bigint" => Ty::BigInt,
+                    "symbol" => Ty::Symbol,
+                    "undefined" => Ty::Undef,
+                    "function" => Ty::Fn(Arc::new(crate::ty::FnTy::any_fn())),
+                    "object" => {
+                        let obj = Ty::Sum(self.intern_sum(crate::ty::object_members()));
+                        if non_null.contains(&sym) {
+                            return Some((obj, true));
+                        }
+                        return Some((obj.opt_with(crate::ty::Nullish::NULL), false));
+                    }
+                    _ => return None,
+                };
+                return Some((ty, false));
+            }
+            if has_obj && has_fn && tags.len() == 2 && non_null.contains(&sym) {
+                let obj = Ty::Sum(self.intern_sum(crate::ty::object_members()));
+                return Some((obj, true));
+            }
+            return None;
+        }
+        let narrowed = self.narrow_by_typeof(Span::default(), &orig, tags, false);
+        let narrowed = if non_null.contains(&sym) {
+            match narrowed {
+                Ty::Null => Ty::Never,
+                Ty::Opt(t, n) if n.null => {
+                    if n.undef {
+                        Ty::Opt(t, crate::ty::Nullish::UNDEF)
+                    } else {
+                        Arc::unwrap_or_clone(t)
+                    }
+                }
+                other => other,
+            }
+        } else {
+            narrowed
+        };
+        let is_obj = tags.contains(&"object") && non_null.contains(&sym);
+        (narrowed != orig && narrowed != Ty::Never).then_some((narrowed, is_obj))
+    }
+
+    /// Narrowings guaranteed when `e` evaluates to `false` (e.g. RHS of `||`,
+    /// `else` branch, or statements after an exiting `if (e) return ...`).
+    fn alias_false_narrowings(
+        &mut self,
+        e: &'a Expression<'a>,
+        aliases: &HashMap<SymbolId, SymbolId>,
+        non_null: &HashSet<SymbolId>,
+        narrowed_object: &HashSet<SymbolId>,
+    ) -> Vec<(SymbolId, Ty, bool)> {
+        let mut out = Vec::new();
+        let mut disjuncts = Vec::new();
+        fn split_or<'x>(e: &'x Expression<'x>, out: &mut Vec<&'x Expression<'x>>) {
+            match e.without_parentheses() {
+                Expression::LogicalExpression(l) if l.operator == LogicalOperator::Or => {
+                    split_or(&l.left, out);
+                    split_or(&l.right, out);
+                }
+                other => out.push(other),
+            }
+        }
+        split_or(e, &mut disjuncts);
+        for d in disjuncts {
+            // `!d` means every conjunct in `d` cannot all be true.
+            // Specifically: `!(t !== "object" && t !== "function")` => `t === "object" || t === "function"`.
+            let mut conjuncts = Vec::new();
+            fn split_and<'x>(e: &'x Expression<'x>, out: &mut Vec<&'x Expression<'x>>) {
+                match e.without_parentheses() {
+                    Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+                        split_and(&l.left, out);
+                        split_and(&l.right, out);
+                    }
+                    other => out.push(other),
+                }
+            }
+            split_and(d, &mut conjuncts);
+            if let Some((src, other, true)) = self.alias_typeof_cmp_other(d, aliases)
+                && narrowed_object.contains(&src)
+                && non_null.contains(&other)
+                && let Some((ty, is_obj)) = self.narrow_for_alias_tags(other, &["object", "function"], non_null)
+            {
+                out.push((other, ty, is_obj));
+                continue;
+            }
+            let mut target_sym: Option<SymbolId> = None;
+            let mut tags: Vec<&str> = Vec::new();
+            let mut all_neg_eq = !conjuncts.is_empty();
+            for c in &conjuncts {
+                if let Some((src, tag, true)) = self.alias_typeof_eq(c, aliases) {
+                    if target_sym.is_none() || target_sym == Some(src) {
+                        target_sym = Some(src);
+                        if !tags.contains(&tag) {
+                            tags.push(tag);
+                        }
+                    } else {
+                        all_neg_eq = false;
+                        break;
+                    }
+                } else {
+                    all_neg_eq = false;
+                    break;
+                }
+            }
+            if all_neg_eq
+                && let Some(sym) = target_sym
+                && let Some((ty, is_obj)) = self.narrow_for_alias_tags(sym, &tags, non_null)
+            {
+                out.push((sym, ty, is_obj));
+            }
+        }
+        out
+    }
+
+    /// Narrowings guaranteed when `e` evaluates to `true` (e.g. `if (e)` body
+    /// or RHS of `&&`).
+    fn alias_true_narrowings(
+        &mut self,
+        e: &'a Expression<'a>,
+        aliases: &HashMap<SymbolId, SymbolId>,
+        non_null: &HashSet<SymbolId>,
+        narrowed_object: &HashSet<SymbolId>,
+    ) -> Vec<(SymbolId, Ty)> {
+        let mut out = Vec::new();
+        let mut conjuncts = Vec::new();
+        fn split_and<'x>(e: &'x Expression<'x>, out: &mut Vec<&'x Expression<'x>>) {
+            match e.without_parentheses() {
+                Expression::LogicalExpression(l) if l.operator == LogicalOperator::And => {
+                    split_and(&l.left, out);
+                    split_and(&l.right, out);
+                }
+                other => out.push(other),
+            }
+        }
+        split_and(e, &mut conjuncts);
+        for c in conjuncts {
+            if let Some((src, other, false)) = self.alias_typeof_cmp_other(c, aliases)
+                && narrowed_object.contains(&src)
+                && non_null.contains(&other)
+                && let Some((ty, _)) = self.narrow_for_alias_tags(other, &["object", "function"], non_null)
+            {
+                out.push((other, ty));
+                continue;
+            }
+            let mut disjuncts = Vec::new();
+            fn split_or<'x>(e: &'x Expression<'x>, out: &mut Vec<&'x Expression<'x>>) {
+                match e.without_parentheses() {
+                    Expression::LogicalExpression(l) if l.operator == LogicalOperator::Or => {
+                        split_or(&l.left, out);
+                        split_or(&l.right, out);
+                    }
+                    other => out.push(other),
+                }
+            }
+            split_or(c, &mut disjuncts);
+            let mut target_sym: Option<SymbolId> = None;
+            let mut tags: Vec<&str> = Vec::new();
+            let mut all_pos_eq = !disjuncts.is_empty();
+            for d in &disjuncts {
+                if let Some((src, tag, false)) = self.alias_typeof_eq(d, aliases) {
+                    if target_sym.is_none() || target_sym == Some(src) {
+                        target_sym = Some(src);
+                        if !tags.contains(&tag) {
+                            tags.push(tag);
+                        }
+                    } else {
+                        all_pos_eq = false;
+                        break;
+                    }
+                } else {
+                    all_pos_eq = false;
+                    break;
+                }
+            }
+            if all_pos_eq
+                && let Some(sym) = target_sym
+                && let Some((ty, _)) = self.narrow_for_alias_tags(sym, &tags, non_null)
+            {
+                out.push((sym, ty));
+            }
+        }
+        out
+    }
+
     /// Binds every name a pattern introduces. Array elements are
     /// `T | undefined` because an array may be shorter than the pattern, which
     /// is what `tsc --noUncheckedIndexedAccess` says too.

@@ -2305,6 +2305,18 @@ impl<'a> Builder<'a> {
         if let Some((surface, names, exhaustive)) = self.a.namespace_index.get(&m.node_id()).cloned() {
             return self.namespace_index(m, surface, &names, exhaustive);
         }
+        if let Some(surface) = self.prototype_surface_of(&m.object) {
+            let key = if let Some(sym) = crate::infer::well_known_symbol_of(m.expression.without_parentheses()) {
+                Some(sym.to_string())
+            } else {
+                self.evaluated_index_key(&m.expression)?
+            };
+            if let Some(name) = key
+                && let Some(member) = crate::api::find(surface, &name).filter(|m| m.has_value())
+            {
+                return self.api_as_value(member, m.span);
+            }
+        }
         if let Some(e) = self.enum_value(&m.object) {
             let info = self.a.enums[&e].clone();
             if let Expression::StringLiteral(name) = &m.expression {

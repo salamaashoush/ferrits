@@ -32,6 +32,8 @@ members! {
             Lower::Custom(crate::build::lower::object::proto_to_string);
         fn valueOf() -> _ from proto_value_of_ty =
             Lower::Custom(crate::build::lower::object::proto_value_of);
+        opt0 constructor(Unknown) -> Any value crate::build::lower::object::object_ctor_value =
+            Lower::Custom(crate::build::lower::object::proto_constructor);
         opt0 toLocaleString(_, Opts) -> Str =
             Lower::Custom(crate::build::lower::object::proto_to_string);
 
@@ -118,11 +120,12 @@ members! {
         fn freeze(Str) -> Str = Lower::Refused(FREEZE);
         fn isFrozen(Str) -> Bool = Lower::Refused(FREEZE);
         fn setPrototypeOf(_, _) -> _ from set_prototype_ty = Lower::Custom(crate::build::lower::object::set_prototype);
-        fn getPrototypeOf(Str) -> Str = Lower::Refused(PROTO);
+        fn getPrototypeOf(_) -> Any from get_prototype_of_ty =
+            Lower::Custom(crate::build::lower::object::get_prototype_of);
         // `Object.create(null)` is the dictionary a program makes so that a
         // key may be `__proto__`, which a record here always may be; the
         // record carries the flag node prints in front of one.
-        fn create(_) -> _ from create_ty = Lower::Custom(crate::build::lower::object::create);
+        opt1 create(_, _) -> _ from create_ty = Lower::Custom(crate::build::lower::object::create);
         // Node's answer is an object with a null prototype, which
         // `console.log` prints as `[Object: null prototype] { ... }`.
         fn groupBy(_, _) -> _ hint group_by_params from object_group_by_ty =
@@ -141,15 +144,8 @@ members! {
     
         fn getOwnPropertyDescriptors(_) -> _ from get_own_property_descriptors_ty =
             Lower::Custom(crate::build::lower::object::get_own_property_descriptors);
-        // Every property key here is a string and `Symbol` is not a type, so
-        // an object has no symbol keys to answer with. The empty array would
-        // be the true answer and is refused instead, because a program asking
-        // this is asking about a mechanism that is not here rather than about
-        // one that happens to be unused.
-        fn getOwnPropertySymbols(_) -> ([Str]) = Lower::Refused(
-            "every property key here is a string and `Symbol` is not a type, so there are no \
-             symbol keys for it to answer with"
-        );
+        fn getOwnPropertySymbols(_) -> ([Symbol]) =
+            Lower::Custom(crate::build::lower::object::get_own_property_symbols);
 }
 }
 
@@ -308,6 +304,24 @@ pub(super) fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             return Ok(Ty::Fn(signature));
         }
     }
+    // `Object.defineProperty(fn, "length" | "name", { value, ... })`:
+    // override the function's own non-enumerable `length` or `name` property.
+    if let (Ty::Fn(_), Ty::Shape(d), Some(key)) = (target.inner(), descriptor.inner(), key_name.clone())
+        && matches!(key.as_str(), "length" | "name")
+    {
+        let described = r.fields_of(*d);
+        let value = described.iter().find(|f| f.name == "value").map(|f| f.ty.clone());
+        let plain = described
+            .iter()
+            .all(|f| matches!(f.name.as_str(), "value" | "writable" | "enumerable" | "configurable"));
+        if let (Some(val_ty), true) = (value, plain) {
+            let want = if key == "length" { Ty::Num } else { Ty::Str };
+            if r.compatible(&val_ty, &want) {
+                let _ = r.compatible(&val_ty, &Ty::Unknown);
+                return Ok(target);
+            }
+        }
+    }
     // A getter on an interface view (e.g. a callable interface whose backing
     // receiver is a function behind a witness): store it through the view's
     // property-write slot under the accessor key, leaving single-valued
@@ -391,11 +405,22 @@ pub(super) fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(target)
 }
 
+fn get_prototype_of_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if let Some(arg) = r.args().first().cloned()
+        && matches!(arg.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_) | Ty::Union(_) | Ty::Iface(_))
+    {
+        let _ = r.compatible(&arg, &Ty::Unknown);
+    }
+    Ok(Ty::Any)
+}
+
 /// `Object.create(null)`, which `tsc` types as `any`: a record of what the
 /// place it is written wants. Any other prototype is one an object here has
 /// no slot for.
 fn create_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    if !matches!(r.args(), [Ty::Null]) || r.args().len() != 1 {
+    let null_create = matches!(r.args(), [Ty::Null])
+        || matches!(r.args(), [Ty::Null, second] if matches!(second.inner(), Ty::Undef | Ty::Void));
+    if !null_create {
         return Err(format!("`Object.create` is declared and not built: {PROTO}"));
     }
     // Nothing yet decides what it holds where no place says: an empty
@@ -635,6 +660,12 @@ fn entries_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Array(Arc::new(Ty::tuple(vec![Ty::Str, ft]))))
 }
 
+fn is_open_object_ty(r: &dyn Ret, t: &Ty) -> bool {
+    matches!(t.inner(), Ty::Unknown)
+        || (matches!(t.inner(), Ty::Sum(_))
+            && r.tagged_members(t.inner()).is_some_and(|ms| open_object(&ms)))
+}
+
 /// `Object.assign(target, ...sources)`.
 ///
 /// The mutating form is the one node's semantics are visible in, and it is
@@ -682,10 +713,28 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
                 // A layout's properties are set on the record one at a time,
                 // each converted to what the record holds.
                 Ty::Shape(si) if r.fields_of(*si).iter().all(|f| r.compatible(f.ty.inner(), value)) => {}
+                _ if is_open_object_ty(r, source) && matches!(value.inner(), Ty::Unknown) => {
+                    let _ = r.compatible(source, &Ty::Unknown);
+                }
                 _ => return Err(format!("`Object.assign` into `{target}` needs records with the same value type, or an object whose properties are values it holds; got `{source}`")),
             }
         }
         return Ok(target.clone());
+    }
+    if is_open_object_ty(r, target) {
+        let _ = r.compatible(target, &Ty::Unknown);
+        for source in &args[1..] {
+            let _ = r.compatible(source, &Ty::Unknown);
+        }
+        return Ok(target.clone());
+    }
+    if matches!(target.inner(), Ty::Shape(si) if r.fields_of(*si).is_empty())
+        && args[1..].iter().any(|s| is_open_object_ty(r, s))
+    {
+        for source in &args[1..] {
+            let _ = r.compatible(source, &Ty::Unknown);
+        }
+        return Ok(Ty::Dict(Arc::new(Ty::Unknown)));
     }
     // A class's layout is declared and cannot grow a property, so the merged
     // form does not arise for one: either every source fits, and this is the

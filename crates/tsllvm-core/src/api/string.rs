@@ -128,7 +128,8 @@ members! {
         // A string is already itself, which is what both of these answer.
         // They are here because a program written against the standard calls
         // them, and refusing a no-op is a stop for nothing.
-        fn valueOf() -> Str = Lower::Custom(crate::build::lower::string::identity);
+        fn valueOf() -> Str value crate::build::lower::string::proto_value_of_value =
+            Lower::Custom(crate::build::lower::string::identity);
         fn toString() -> Str = Lower::Custom(crate::build::lower::string::identity);
 
         // Strings here are UTF-8, which cannot hold a lone surrogate, so every

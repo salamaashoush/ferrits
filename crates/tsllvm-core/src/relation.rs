@@ -541,6 +541,54 @@ impl TypeRelation<'_> {
                     && self.compatible(&pair, y)
                     && self.compatible(&Ty::Undef, r)
             }
+            // A custom structural `Iterable<T>` (with `[Symbol.iterator]()`) or
+            // `Iterator<T>` (with `next()` returning an `IteratorResult`) where
+            // `Ty::Gen` is expected: the builder wraps it in a sync protocol
+            // generator thunk that steps the iterator lazily.
+            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_), Ty::Gen(y, r, _)) if !self.type_level => {
+                let ret_ok = |rv: &Ty| **r == Ty::Void || self.compatible(rv, r);
+                if let Some(iter_ty) = self.a.iterator_of(got) {
+                    match iter_ty.inner() {
+                        Ty::Gen(ey, er, _) => {
+                            let ok = self.compatible(ey, y)
+                                && (self.compatible(er, r)
+                                    || (**er == Ty::Void && ret_ok(&Ty::Undef))
+                                    || **r == Ty::Void);
+                            if ok {
+                                self.value_view(&iter_ty, want);
+                            }
+                            ok
+                        }
+                        Ty::Iter(e) => {
+                            let ok = self.compatible(e, y) && ret_ok(&Ty::Undef);
+                            if ok {
+                                self.value_view(&iter_ty, want);
+                            }
+                            ok
+                        }
+                        Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) => {
+                            iterator_step_types(self.a, &iter_ty).is_some_and(|(yielded, returned)| {
+                                yielded.iter().all(|v| self.compatible(v, y))
+                                    && if returned.is_empty() {
+                                        ret_ok(&Ty::Undef)
+                                    } else {
+                                        returned.iter().all(&ret_ok)
+                                    }
+                            })
+                        }
+                        _ => false,
+                    }
+                } else {
+                    iterator_step_types(self.a, got).is_some_and(|(yielded, returned)| {
+                        yielded.iter().all(|v| self.compatible(v, y))
+                            && if returned.is_empty() {
+                                ret_ok(&Ty::Undef)
+                            } else {
+                                returned.iter().all(&ret_ok)
+                            }
+                    })
+                }
+            }
             // A `Map` or `Set` whose keys and values share identical runtime
             // storage (or empty `never` maps/sets rebuilt for the target ops).
             (Ty::Map(ak, av), Ty::Map(bk, bv)) => {
@@ -1077,11 +1125,14 @@ impl TypeRelation<'_> {
             {
                 self.views(got, *b, false)
             }
-            // A class itself where a layout of its statics is wanted: a
-            // constructor is a function and keeps them nowhere a layout
-            // reads, so it goes in as a view too, each member answered by
-            // the static of that name on whichever class the value is.
-            (Ty::Fn(f), Ty::Shape(b)) if crate::infer::class_constructed(f).is_some() => {
+            // A class itself (or any callable with attached properties) where a
+            // layout of its statics/properties is wanted: a constructor is a
+            // function and keeps them nowhere a layout reads, so it goes in as
+            // a view too, each member answered by the static or attached
+            // property of that name.
+            (Ty::Fn(f), Ty::Shape(b))
+                if crate::infer::class_constructed(f).is_some() || f.properties.is_some() =>
+            {
                 self.views(got, *b, false)
                     || (self.js_erased
                         && !self.no_views
@@ -1168,6 +1219,19 @@ impl TypeRelation<'_> {
                 // one: `(a, b) => ...` in a `(...args: T[]) => R` slot is a
                 // call node makes and `fn_adapter` is what reads the two
                 // arguments back out of the packed array.
+                // A union-of-tuples rest parameter (`...args: [A] | [B, C]`)
+                // cannot be adapted across differing signatures by `fn_adapter`.
+                let sum_rest = |f: &crate::ty::FnTy| {
+                    matches!(f.arguments().rest_type().map(Ty::inner), Some(Ty::Sum(_)))
+                };
+                if (sum_rest(a) || sum_rest(b))
+                    && !(a.rest
+                        && b.rest
+                        && a.arguments().fixed_count() == b.arguments().fixed_count()
+                        && a.arguments().rest_type() == b.arguments().rest_type())
+                {
+                    return false;
+                }
                 (b.unbounded_rest() || a.required_count() <= b.positional_count())
                     // Either way round, which is what TypeScript does for a
                     // member declared as a method: `cleanup?(ctx: C<T>)` and
@@ -1374,7 +1438,11 @@ impl TypeRelation<'_> {
         if sh.fields.is_empty()
             || sh.null_proto
             || (!sh.brands.is_empty()
-                && !matches!(got.inner(), Ty::Shape(a) | Ty::Iface(a) if self.branded(*a, b)))
+                && !match got.inner() {
+                    Ty::Shape(a) | Ty::Iface(a) => self.branded(*a, b),
+                    Ty::Fn(f) => f.properties.is_some_and(|a| self.branded(a, b)),
+                    _ => false,
+                })
             || sh.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
         {
             return false;
@@ -1699,9 +1767,16 @@ impl TypeRelation<'_> {
             // `undefined`, so what is asserted is tested where each is read.
             (Ty::Fn(g), Ty::Fn(w))
                 if !g.construct && !w.construct && !g.any && !w.any
-                    && g.min_args <= w.params.len()
-                    && w.params.iter().zip(g.params.iter()).all(|(to, from)| self.compatible(to, from) || self.asserted(to, from).is_some())
-                    && (self.compatible(&g.ret, &w.ret) || self.asserted(&g.ret, &w.ret).is_some()) =>
+                    && !matches!(g.arguments().rest_type().map(Ty::inner), Some(Ty::Sum(_)))
+                    && !matches!(w.arguments().rest_type().map(Ty::inner), Some(Ty::Sum(_)))
+                    && (w.unbounded_rest() || g.required_count() <= w.positional_count())
+                    && (0..g.positional_count().max(w.positional_count())).all(|i| {
+                        match (g.argument_type(i), w.argument_type(i)) {
+                            (Some(from), Some(to)) => self.compatible(&to, &from) || self.asserted(&to, &from).is_some(),
+                            _ => true,
+                        }
+                    })
+                    && (w.ret == Ty::Void || self.compatible(&g.ret, &w.ret) || self.asserted(&g.ret, &w.ret).is_some()) =>
             {
                 Some(Asserted::Widened)
             }
@@ -2405,4 +2480,72 @@ fn static_type(a: &Analysis, sig: &crate::ty::FnTy, name: &str) -> Option<Ty> {
         crate::infer::StaticMember::Getter(g) => Some(g.ret),
         crate::infer::StaticMember::Method(key) => a.fns.get(&key).map(|s| Ty::Fn(Arc::new(s.as_value()))),
     }
+}
+
+/// The yielded and returned `value` types of a custom iterator object whose
+/// `next()` returns an `IteratorResult` (a shape, interface, class, or union
+/// thereof with `done` and `value` fields).
+pub(crate) fn iterator_step_types(a: &Analysis, iter: &Ty) -> Option<(Vec<Ty>, Vec<Ty>)> {
+    let step = match iter.inner() {
+        Ty::Class(c) => {
+            let sig = a.classes.get(c)?.methods.get("next")?;
+            let takes_none = sig.min_args == 0
+                || (sig.min_args == 1
+                    && sig.params.first().is_some_and(|p| {
+                        p.is_opt() || matches!(p.inner(), Ty::Unknown | Ty::Any | Ty::Undef)
+                    }));
+            if !takes_none {
+                return None;
+            }
+            sig.call_result()
+        }
+        Ty::Shape(i) | Ty::Iface(i) => {
+            let (_, field) = a.shapes.get(*i as usize)?.field("next")?;
+            let Ty::Fn(f) = field.ty.inner() else { return None };
+            let takes_none = f.min_args == 0
+                || (f.min_args == 1
+                    && f.params.first().is_some_and(|p| {
+                        p.is_opt() || matches!(p.inner(), Ty::Unknown | Ty::Any | Ty::Undef)
+                    }));
+            if !takes_none {
+                return None;
+            }
+            f.ret.clone()
+        }
+        _ => return None,
+    };
+    let variants = a
+        .layout_members(step.inner())
+        .or_else(|| a.tagged_members(step.inner()))
+        .unwrap_or_else(|| vec![step.inner().clone()]);
+    if variants.is_empty() {
+        return None;
+    }
+    let (mut yielded, mut returned) = (Vec::new(), Vec::new());
+    let mut saw_iter_field = false;
+    for v in &variants {
+        let fields = match v.inner() {
+            Ty::Shape(i) | Ty::Iface(i) => a.shapes.get(*i as usize)?.fields.clone(),
+            Ty::Class(c) => a.member_fields(&FieldOwner::Class(c.clone())).to_vec(),
+            _ => return None,
+        };
+        let has_value = fields.iter().any(|f| f.name == "value");
+        let has_done = fields.iter().any(|f| f.name == "done");
+        if !has_value && !has_done {
+            return None;
+        }
+        saw_iter_field |= has_value || has_done;
+        let value = fields.iter().find(|f| f.name == "value").map(|f| f.ty.clone()).unwrap_or(Ty::Undef);
+        let done = fields.iter().find(|f| f.name == "done").map(|f| f.ty.clone()).unwrap_or(Ty::Undef);
+        match done.inner() {
+            Ty::BoolLit(true) => returned.push(value),
+            Ty::BoolLit(false) | Ty::Undef => yielded.push(value),
+            Ty::Bool => {
+                yielded.push(value.clone());
+                returned.push(value);
+            }
+            _ => return None,
+        }
+    }
+    saw_iter_field.then_some((yielded, returned))
 }

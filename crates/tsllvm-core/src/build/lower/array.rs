@@ -4,6 +4,102 @@ use std::sync::Arc;
 use super::super::*;
 use super::{Args, Cx, Passed};
 
+/// `Array.prototype.toString` held as a value (`Array.prototype.toString.call(x)`).
+pub fn proto_to_string_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((recv, _, _)) = values.first() else {
+        return err(b.file, span, "`Array.prototype.toString` needs a receiver");
+    };
+    let out = b.temp(Ty::Str, Repr::F64);
+    let join = b.fresh();
+    let is_nullish = b.is_nullish(recv.clone(), &Ty::Unknown);
+    let (bad, check) = (b.fresh(), b.fresh());
+    b.terminate(Term::If { cond: is_nullish, then: bad, else_: check });
+    b.start(bad);
+    let msg = Operand::Const(Const::Str(b.intern("Cannot convert undefined or null to object")));
+    let throws = b.rt_call("ts_type_error", vec![msg], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(throws));
+    b.terminate(Term::Unreachable);
+    b.start(check);
+    let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
+    let comma = Operand::Const(Const::Str(b.intern(",")));
+    if let Some((_, arr_tag)) = b.a.slot_of(&Ty::Unknown, &arr_ty) {
+        let tag = b.into_temp(RValue::SumTag(recv.clone()), Ty::Num, Repr::Int);
+        let is_arr = b.into_temp(
+            RValue::Binary(BinOp::Eq, tag, Operand::Const(Const::Int(i64::from(arr_tag)))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (hit, fallback) = (b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: is_arr, then: hit, else_: fallback });
+        b.start(hit);
+        let arr = b.tagged_member_read(&Ty::Unknown, &arr_ty, recv.clone(), Repr::F64);
+        let joined = b.join_op(arr, &Ty::Unknown, Repr::F64, comma, span)?;
+        b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(joined)));
+        b.terminate(Term::Goto(join));
+        b.start(fallback);
+    }
+    // Per ES2024 23.1.3.35: fall back to `Object.prototype.toString.call(this)`.
+    let (rv, _, _) = super::object::proto_to_string_value(b, values, span)?;
+    b.emit(StmtKind::Assign(Place::Local(out), rv));
+    b.terminate(Term::Goto(join));
+    b.start(join);
+    Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64))
+}
+
+/// `Array.prototype[Symbol.iterator]` (`values`) held as a value.
+pub fn proto_values_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((recv, _, _)) = values.first() else {
+        return err(b.file, span, "`Array.prototype[Symbol.iterator]` needs a receiver");
+    };
+    let iter_ty = Ty::Iter(Arc::new(Ty::Unknown));
+    let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
+    let out = b.temp(iter_ty.clone(), Repr::F64);
+    let join = b.fresh();
+    let is_nullish = b.is_nullish(recv.clone(), &Ty::Unknown);
+    let (bad, check) = (b.fresh(), b.fresh());
+    b.terminate(Term::If { cond: is_nullish, then: bad, else_: check });
+    b.start(bad);
+    let msg = Operand::Const(Const::Str(b.intern("Cannot convert undefined or null to object")));
+    let throws = b.rt_call("ts_type_error", vec![msg], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(throws));
+    b.terminate(Term::Unreachable);
+    b.start(check);
+    if let Some((_, arr_tag)) = b.a.slot_of(&Ty::Unknown, &arr_ty) {
+        let tag = b.into_temp(RValue::SumTag(recv.clone()), Ty::Num, Repr::Int);
+        let is_arr = b.into_temp(
+            RValue::Binary(BinOp::Eq, tag, Operand::Const(Const::Int(i64::from(arr_tag)))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (hit, other) = (b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: is_arr, then: hit, else_: other });
+        b.start(hit);
+        let arr = b.tagged_member_read(&Ty::Unknown, &arr_ty, recv.clone(), Repr::F64);
+        let iter = b.rt_call("ts_iter_new", vec![arr], iter_ty.clone(), Repr::F64);
+        b.emit(StmtKind::Assign(Place::Local(out), iter));
+        b.terminate(Term::Goto(join));
+        b.start(other);
+    }
+    let empty = b.into_temp(
+        RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: vec![], on_stack: false },
+        arr_ty,
+        Repr::F64,
+    );
+    let iter = b.rt_call("ts_iter_new", vec![empty], iter_ty.clone(), Repr::F64);
+    b.emit(StmtKind::Assign(Place::Local(out), iter));
+    b.terminate(Term::Goto(join));
+    b.start(join);
+    Ok((RValue::Use(Operand::Copy(Place::Local(out))), iter_ty, Repr::F64))
+}
+
 /// `Array.isArray(x)` lowered via `Args`, serving first-class `Array.isArray`
 /// function values as well as table dispatch.
 pub fn is_array<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
@@ -553,7 +649,7 @@ impl<'a> Builder<'a> {
             // The payload itself rather than a copy of it, which is both what
             // node does and one allocation fewer: the iterator takes a
             // reference and yields whatever the array holds when it is asked.
-            "values" => {
+            "values" | "@@iterator" => {
                 let rv = self.rt_call("ts_iter_new", vec![recv], ty.clone(), repr);
                 Ok((rv, ty, repr))
             }

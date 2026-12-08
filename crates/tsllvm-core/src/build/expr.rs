@@ -2,6 +2,7 @@
 //! ownership rules that decide when a value is copied and when it is borrowed.
 
 use std::sync::Arc;
+use crate::build::stmt::SyncIterator;
 use super::*;
 
 impl<'a> Builder<'a> {
@@ -493,6 +494,23 @@ impl<'a> Builder<'a> {
                     let Some(inner) = &y.argument else {
                         return err(self.file, y.span, "`yield*` needs something to delegate to");
                     };
+                    if self.node_ty_opt(inner.node_id()).is_some_and(|t| matches!(t.inner(), Ty::Union(_) | Ty::Sum(_))) {
+                        let (rv, ity, ir) = self.expr(inner)?;
+                        let subject = self.materialise(rv, ity.clone(), ir);
+                        let (res_ty, res_repr) = wanted.clone().unwrap_or((Ty::Void, Repr::Int));
+                        let (rv, _, _) = self.dispatch_members(
+                            subject,
+                            ity.inner(),
+                            res_ty,
+                            res_repr,
+                            y.span,
+                            |b, held, member| b.delegate_union_member(held, member, y.span, wanted.clone()),
+                        )?;
+                        return Ok(match wanted {
+                            Some(_) => (rv, ty, Repr::F64),
+                            None => (RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64),
+                        });
+                    }
                     return Ok(match self.yield_delegate(inner, y.span, wanted)? {
                         Some(value) => (RValue::Use(value), ty, Repr::F64),
                         None => (RValue::Use(Operand::Const(Const::Undef)), ty, Repr::F64),
@@ -1935,6 +1953,9 @@ impl<'a> Builder<'a> {
                                     | Ty::Map(..)
                                     | Ty::Iter(_)
                                     | Ty::Str
+                                    | Ty::Shape(_)
+                                    | Ty::Iface(_)
+                                    | Ty::Class(_)
                             ) && relation.compatible(m, want)
                         })
                 })
@@ -2247,6 +2268,23 @@ impl<'a> Builder<'a> {
                     Repr::F64,
                 );
                 (walked, want.clone(), Repr::F64)
+            }
+            // A custom structural `Iterable<T>` or `Iterator<T>` where a
+            // generator (`Ty::Gen`) is expected: emit a lazy wrapper generator
+            // that calls `[Symbol.iterator]()` (if present) and steps `next()`.
+            (Ty::Gen(..), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_)) => {
+                let source = self.materialise(rv, ty.clone(), repr);
+                let has_iter = self.a.iterator_of(&ty).is_some();
+                match self.sync_protocol_generator(&ty, want, has_iter, self.span) {
+                    Ok(start) => {
+                        let rv = self.call_with(Callee::Static(start), vec![source], want.clone(), Repr::F64);
+                        (rv, want.clone(), Repr::F64)
+                    }
+                    Err(e) => {
+                        self.record(e);
+                        (RValue::Use(Operand::Const(Const::Undef)), want.clone(), Repr::F64)
+                    }
+                }
             }
             // A stateless compiled pattern literal (`Ty::Regex`, held as an
             // interned `"/source/flags"` string) where a `RegExp` object is
@@ -3723,7 +3761,7 @@ impl<'a> Builder<'a> {
         self.a.slot_of(of, &Ty::Described).map_or(0, |(_, t)| t)
     }
 
-    fn related(&self, got: &Ty, want: &Ty) -> bool {
+    pub(in crate::build) fn related(&self, got: &Ty, want: &Ty) -> bool {
         let boxed = std::cell::RefCell::default();
         let assuming = std::cell::RefCell::default();
         let widened = std::cell::RefCell::default();
@@ -4738,6 +4776,10 @@ impl<'a> Builder<'a> {
     /// the null pointer, and a `typeof import("./m") | undefined` has to
     /// tell the two apart. A static string is never counted or freed.
     pub(in crate::build) fn module_word(&mut self, dep: Dep) -> (RValue, Ty, Repr) {
+        if matches!(dep, Dep::Builtin("Object.prototype")) {
+            let rv = self.rt_call("ts_object_prototype", vec![], Ty::Unknown, Repr::F64);
+            return (rv, Ty::Unknown, Repr::F64);
+        }
         let word = Operand::Const(Const::Str(self.intern("module")));
         (RValue::Use(word), Ty::Module(dep), Repr::F64)
     }
@@ -6394,6 +6436,16 @@ impl<'a> Builder<'a> {
         // `i1`, which the module refused to assemble; where the types happened
         // to line up it compared a fresh cell's address, so `u === "a"` was
         // false for every string.
+        let lt = if matches!(lt.inner(), Ty::Module(Dep::Builtin("Object.prototype"))) {
+            Ty::Unknown
+        } else {
+            lt
+        };
+        let rt = if matches!(rt.inner(), Ty::Module(Dep::Builtin("Object.prototype"))) {
+            Ty::Unknown
+        } else {
+            rt
+        };
         if matches!(op, BinOp::Eq | BinOp::Ne) {
             let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown | Ty::Any);
             let pair = match (tagged(&lt), tagged(&rt)) {
@@ -6857,6 +6909,29 @@ impl<'a> Builder<'a> {
                 if self.a.native_method_tests.contains(&(self.scope, node)) {
                     let word = self.intern("function");
                     return Ok((RValue::Use(Operand::Const(Const::Str(word))), Ty::Str, Repr::F64));
+                }
+                // An unshadowed builtin global constructor (`typeof MessageChannel`,
+                // `typeof SharedArrayBuffer`, etc.) answers `"function"` directly.
+                if let Expression::Identifier(id) = u.argument.without_parentheses()
+                    && self.sym_of_ref(id).is_none()
+                    && !self.a.ext_globals.contains_key(id.name.as_str())
+                    && crate::api::globalthis::NODE_GLOBALS.contains(&id.name.as_str())
+                    && (crate::ty::builtin_named(id.name.as_str()).is_some()
+                        || matches!(
+                            id.name.as_str(),
+                            "BigInt"
+                                | "Symbol"
+                                | "Function"
+                                | "Object"
+                                | "Array"
+                                | "String"
+                                | "Number"
+                                | "Boolean"
+                                | "Proxy"
+                        ))
+                {
+                    let word = self.intern("function");
+                    return Ok((RValue::Use(Operand::Const(Const::Str(word))), ty, Repr::F64));
                 }
                 // A name that binds nothing and is no global here, which
                 // the analysis read as the `undefined` it is: there is no
@@ -9032,6 +9107,582 @@ impl<'a> Builder<'a> {
             RValue::Binary(op, old.clone(), Operand::Const(one)), Ty::Num, want,
         );
         Ok((old, next))
+    }
+
+    /// Element type yielded by a structural `Iterable<T>` or `Iterator<T>`
+    /// (shape, interface, or class).
+    pub(in crate::build) fn sync_iterable_elem_of(&self, t: &Ty) -> Option<Ty> {
+        let pick = |yielded: Vec<Ty>| -> Option<Ty> {
+            let first = yielded.first()?.clone();
+            if yielded.iter().all(|y| *y == first) {
+                Some(first)
+            } else {
+                Some(Ty::Unknown)
+            }
+        };
+        if let Some(iter) = self.a.iterator_of(t) {
+            match iter.inner() {
+                Ty::Gen(e, ..) | Ty::Iter(e) => return Some((**e).clone()),
+                _ => {
+                    if let Some((yielded, _)) = crate::relation::iterator_step_types(self.a, &iter) {
+                        return pick(yielded).or(Some(Ty::Unknown));
+                    }
+                }
+            }
+        }
+        if let Some((yielded, _)) = crate::relation::iterator_step_types(self.a, t) {
+            return pick(yielded).or(Some(Ty::Unknown));
+        }
+        None
+    }
+
+    /// `recv.name(...values)` on a class, view, or layout value already in hand.
+    pub(in crate::build) fn call_protocol_member(
+        &mut self,
+        recv: Operand,
+        recv_ty: &Ty,
+        name: &str,
+        values: Vec<(Operand, Ty, Repr)>,
+        span: Span,
+    ) -> R<(Operand, Ty, Repr)> {
+        match recv_ty.inner() {
+            Ty::Class(c) => {
+                let c = c.clone();
+                let Some(sig) = self.a.classes.get(&c).and_then(|ci| ci.methods.get(name)).cloned() else {
+                    return err(self.file, span, format!("`{c}` has no method `{name}`"));
+                };
+                let member = crate::infer::VSlot::Method(name.to_string());
+                let out = sig.call_result();
+                let repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
+                let func = match self.virtual_slot(&c, &member) {
+                    Some(slot) => Callee::Virtual { recv: recv.clone(), class: c.clone(), slot },
+                    None => Callee::Static(self.exact_impl(&c, &member).unwrap_or_else(|| sig.ll_name.clone())),
+                };
+                let packed = self.pack_operands(values, span, &sig.params, &sig.param_repr, sig.rest)?;
+                let mut args = self.named_arguments(packed, &sig);
+                args.insert(0, recv);
+                let rv = self.call_with(func, args, out.clone(), repr);
+                Ok((self.materialise(rv, out.clone(), repr), out, repr))
+            }
+            Ty::Iface(i) | Ty::Shape(i) => {
+                let i = *i;
+                let Some((slot, field)) = self
+                    .a
+                    .shapes
+                    .get(i as usize)
+                    .and_then(|sh| sh.field(name))
+                    .map(|(k, f)| (k as u32, f.clone()))
+                else {
+                    return err(self.file, span, format!("`{recv_ty}` has no method `{name}`"));
+                };
+                let Ty::Fn(sig) = field.ty.inner().clone() else {
+                    return err(self.file, span, format!("`{name}` on `{recv_ty}` is not a method"));
+                };
+                let reprs = vec![Repr::F64; sig.params.len()];
+                let packed = self.pack_operands(values, span, &sig.params, &reprs, sig.rest)?;
+                let mut args = packed.values;
+                self.pad_closure_args(&mut args, &sig.params);
+                let func = if matches!(recv_ty.inner(), Ty::Iface(_)) {
+                    Callee::Bound { witness: recv, slot }
+                } else {
+                    let Some(base) = recv.local() else {
+                        return err(self.file, span, "a method call needs its receiver in a local");
+                    };
+                    let held = RValue::Load(Place::Field { base, index: slot, owner: FieldOwner::Shape(i) });
+                    let f = self.into_temp(held, field.ty.clone(), field.repr);
+                    if sig.this_param.is_some() {
+                        args.insert(0, recv);
+                    }
+                    Callee::Closure(f)
+                };
+                let rv = self.closure_call_n(func, args, packed.count, sig.ret.clone(), Repr::F64);
+                Ok((self.materialise(rv, sig.ret.clone(), Repr::F64), sig.ret.clone(), Repr::F64))
+            }
+            other => err(self.file, span, format!("calling `{name}` on `{other}` is not supported yet in the MIR builder")),
+        }
+    }
+
+    /// Reads `name` off one `IteratorResult` variant, returning `undefined`
+    /// where the variant omits the field (`done?: false` or `{ done: true }`).
+    fn iter_step_field(&mut self, member: (Operand, Ty), name: &str, span: Span) -> R<(RValue, Ty, Repr)> {
+        let (value, ty) = member;
+        match self.named_field_value(&value, &ty, name, span)? {
+            Some(read) => Ok(read),
+            None => Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)),
+        }
+    }
+
+    /// Dispatches an operation over each variant of an `IteratorResult` step,
+    /// passing `Some(true/false)` when `done` is a boolean literal and `None`
+    /// when `done` must be read at run time.
+    pub(in crate::build) fn dispatch_iter_steps(
+        &mut self,
+        step: Operand,
+        step_ty: &Ty,
+        result: Ty,
+        repr: Repr,
+        span: Span,
+        mut op: impl FnMut(&mut Self, (Operand, Ty), Option<bool>) -> R<(RValue, Ty, Repr)>,
+    ) -> R<(RValue, Ty, Repr)> {
+        let finished = |b: &Self, member: &Ty| -> Option<bool> {
+            let done_ty = match member.inner() {
+                Ty::Shape(i) | Ty::Iface(i) => b
+                    .a
+                    .shapes
+                    .get(*i as usize)
+                    .and_then(|sh| sh.field("done"))
+                    .map(|(_, f)| f.ty.clone()),
+                Ty::Class(c) => b
+                    .a
+                    .member_fields(&FieldOwner::Class(c.clone()))
+                    .iter()
+                    .find(|f| f.name == "done")
+                    .map(|f| f.ty.clone()),
+                _ => return None,
+            };
+            match done_ty {
+                None => Some(false),
+                Some(t) => match t.inner() {
+                    Ty::BoolLit(true) => Some(true),
+                    Ty::BoolLit(false) | Ty::Undef => Some(false),
+                    _ => None,
+                },
+            }
+        };
+        if matches!(step_ty.inner(), Ty::Union(_) | Ty::Sum(_)) {
+            return self.dispatch_members(step, step_ty.inner(), result, repr, span, |b, value, member| {
+                let f = finished(b, &member);
+                op(b, (value, member), f)
+            });
+        }
+        let f = finished(self, step_ty.inner());
+        let (rv, t, r) = op(self, (step, step_ty.inner().clone()), f)?;
+        Ok(self.convert(rv, t, r, &result, repr))
+    }
+
+    /// Emits a lazy sync generator thunk wrapping a custom structural
+    /// `Iterable<T>` (`has_iter = true`) or `Iterator<T>` (`has_iter = false`).
+    pub(in crate::build) fn sync_protocol_generator(
+        &mut self,
+        source_ty: &Ty,
+        want: &Ty,
+        has_iter: bool,
+        span: Span,
+    ) -> R<String> {
+        let Ty::Gen(y, r, sent) = want.inner() else {
+            return err(self.file, span, format!("expected generator target, found `{want}`"));
+        };
+        let src_inner = source_ty.inner().clone();
+        let key = (format!("sync:{has_iter}:{src_inner}"), want.clone());
+        if let Some(name) = self.protocol_generators.get(&key) {
+            return Ok(name.clone());
+        }
+        let name = format!("ts.gen.over.{}", self.protocol_generators.len());
+        let ll = format!("@{name}");
+        self.protocol_generators.insert(key, ll.clone());
+        let ret_ty = (**r).clone();
+        let ret_repr = if matches!(ret_ty, Ty::Void) { Repr::Int } else { Repr::F64 };
+        let sig = FnSig {
+            function_kind: crate::ty::FunctionKind::Generator,
+            ll_name: ll.clone(),
+            reads_arguments: false,
+            min_args: 1,
+            rest: false,
+            is_async: false,
+            is_generator: true,
+            yields: (**y).clone(),
+            sent: (**sent).clone(),
+            params: vec![src_inner.clone()],
+            ret: ret_ty,
+            param_repr: vec![Repr::F64],
+            ret_repr,
+            predicate: None,
+            properties: None,
+            receiver: None,
+        };
+        let saved = self.swap_out();
+        let built = self.sync_protocol_generator_body(&sig, &name, &src_inner, has_iter, span);
+        let started = match built {
+            Ok(body) => {
+                self.extra.push(body);
+                self.spawner_for(&sig, None, None)
+            }
+            Err(e) => Err(e),
+        };
+        self.swap_in(saved);
+        if let Some(body) = started? {
+            self.extra.push(body);
+        }
+        Ok(ll)
+    }
+
+    fn sync_protocol_generator_body(
+        &mut self,
+        sig: &FnSig,
+        name: &str,
+        source_ty: &Ty,
+        has_iter: bool,
+        span: Span,
+    ) -> R<Body> {
+        let frame = self.frames.len() as u32;
+        let param_lls = vec![source_ty.ll_repr(Repr::F64)];
+        self.frames.push(vec![crate::mir::FrameSlot {
+            ll: source_ty.ll_held(Repr::F64),
+            ty: source_ty.clone(),
+            cell: false,
+            env: None,
+        }]);
+        self.frame_of.insert(name.to_string(), frame);
+        self.body = Body::new(format!("{name}.body"), (sig.ret.clone(), sig.ret_repr));
+        self.body.is_async = false;
+        self.body.is_generator = true;
+        self.body.yields = Some(sig.yields.clone());
+        self.body.coroutine = Some(Coroutine { frame, param_lls, state_slot: None });
+        self.vars.clear();
+        self.loops.clear();
+        self.labels.clear();
+        self.unwind.clear();
+        self.unwind_entry.clear();
+        self.cleanups.clear();
+        self.arguments_local = None;
+        self.lazy_arguments = None;
+        let fr = self.body.new_local(Ty::Undef, Repr::F64, Some("frame".into()));
+        self.body.params.push(fr);
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let read = RValue::Load(Place::Field { base: fr, index: 0, owner: FieldOwner::Frame(frame) });
+        let source = self.into_temp(read, source_ty.clone(), Repr::F64);
+        let (iterator, iter_ty) = if has_iter {
+            let (it, it_ty, _) =
+                self.call_protocol_member(source, source_ty, crate::infer::ITERATOR, Vec::new(), span)?;
+            (it, it_ty)
+        } else {
+            (source, source_ty.clone())
+        };
+
+        let elem = sig.yields.clone();
+        if matches!(iter_ty.inner(), Ty::Gen(..) | Ty::Iter(_)) {
+            let (inner_elem, kind, inner_ret) = match iter_ty.inner() {
+                Ty::Gen(e, ret, _) => ((**e).clone(), SyncIterator::Generator, Some((**ret).clone())),
+                Ty::Iter(e) => ((**e).clone(), SyncIterator::Iterator, None),
+                _ => unreachable!(),
+            };
+            let (head, body_b, exit) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::Goto(head));
+            self.start(head);
+            let raw = self.sync_iteration_step(iterator.clone(), &inner_elem, kind, body_b, exit)?;
+            let (rv, yt, yr) = self.convert(RValue::Use(raw), inner_elem, Repr::F64, &elem, Repr::F64);
+            let val = self.materialise(rv, yt.clone(), yr);
+            let handed = self.coerce(val, yt, yr, Repr::F64);
+            self.suspend_yield(handed)?;
+            if matches!(kind, SyncIterator::Generator) {
+                let fwd = self.rt_call("ts_gen_forward_sent", vec![iterator.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(fwd));
+            }
+            self.terminate(Term::Goto(head));
+            self.start(exit);
+            if matches!(sig.ret, Ty::Void) {
+                self.terminate(Term::Return(None));
+            } else if let Some(ir) = inner_ret {
+                let rv = self.generator_result(iterator, &ir, &sig.ret, Repr::F64)?;
+                self.terminate(Term::Return(Some(rv)));
+            } else {
+                let rv = self.undefined_as(&sig.ret, Repr::F64)?;
+                self.terminate(Term::Return(Some(rv)));
+            }
+            return Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))));
+        }
+
+        let takes = match iter_ty.inner() {
+            Ty::Class(c) => self.a.classes.get(c).and_then(|ci| ci.methods.get("next")).and_then(|s| {
+                match (s.rest, s.params.first()) {
+                    (true, Some(Ty::Array(e))) => Some((**e).clone()),
+                    (false, Some(t)) => Some(t.clone()),
+                    _ => None,
+                }
+            }),
+            Ty::Shape(i) | Ty::Iface(i) => self.a.shapes.get(*i as usize).and_then(|sh| sh.field("next")).and_then(|(_, f)| {
+                let Ty::Fn(s) = f.ty.inner() else { return None };
+                match (s.rest, s.params.first()) {
+                    (true, Some(Ty::Array(e))) => Some((**e).clone()),
+                    (false, Some(t)) => Some(t.clone()),
+                    _ => None,
+                }
+            }),
+            _ => None,
+        };
+        let first_args = match &takes {
+            Some(t) => vec![(self.undefined_as(t, Repr::F64)?, t.clone(), Repr::F64)],
+            None => Vec::new(),
+        };
+        let (first, step_ty, first_repr) =
+            self.call_protocol_member(iterator.clone(), &iter_ty, "next", first_args, span)?;
+        let step_local = self.temp(step_ty.clone(), first_repr);
+        self.emit(StmtKind::Assign(Place::Local(step_local), RValue::Use(first)));
+        let (test, going, ended) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::Goto(test));
+        let step = Operand::Copy(Place::Local(step_local));
+
+        self.start(test);
+        let (done, _, _) = self.dispatch_iter_steps(
+            step.clone(),
+            &step_ty,
+            Ty::Bool,
+            Repr::Int,
+            span,
+            |b, member, finished| {
+                Ok(match finished {
+                    Some(f) => (RValue::Use(Operand::Const(Const::Bool(f))), Ty::Bool, Repr::Int),
+                    None => {
+                        let (rv, t, r) = b.iter_step_field(member, "done", span)?;
+                        let held = b.materialise(rv, t.clone(), r);
+                        (RValue::Use(b.truthy(held, &t)), Ty::Bool, Repr::Int)
+                    }
+                })
+            },
+        )?;
+        let done = self.into_temp(done, Ty::Bool, Repr::Int);
+        self.terminate(Term::If { cond: done, then: ended, else_: going });
+
+        self.start(going);
+        let (value, _, _) = self.dispatch_iter_steps(
+            step.clone(),
+            &step_ty,
+            elem.clone(),
+            Repr::F64,
+            span,
+            |b, member, finished| {
+                if finished == Some(true) {
+                    return Ok((RValue::Use(zero_of(&elem, Repr::F64)), elem.clone(), Repr::F64));
+                }
+                b.iter_step_field(member, "value", span)
+            },
+        )?;
+        let value = self.materialise(value, elem.clone(), Repr::F64);
+        let handed = self.coerce(value, elem, Repr::F64, Repr::F64);
+        self.suspend_yield(handed)?;
+        let next_args = match &takes {
+            Some(t) => vec![(self.take_sent(t, Repr::F64)?, t.clone(), Repr::F64)],
+            None => Vec::new(),
+        };
+        let (next, next_ty, next_repr) =
+            self.call_protocol_member(iterator, &iter_ty, "next", next_args, span)?;
+        let (rv, _, _) = self.convert(RValue::Use(next), next_ty, next_repr, &step_ty, first_repr);
+        self.emit(StmtKind::Assign(Place::Local(step_local), rv));
+        self.terminate(Term::Goto(test));
+
+        self.start(ended);
+        if matches!(sig.ret, Ty::Void) {
+            self.terminate(Term::Return(None));
+        } else {
+            let ret_ty = sig.ret.clone();
+            let (value, _, _) = self.dispatch_iter_steps(
+                step,
+                &step_ty,
+                ret_ty.clone(),
+                Repr::F64,
+                span,
+                |b, member, finished| {
+                    if finished == Some(false) {
+                        return Ok((RValue::Use(zero_of(&ret_ty, Repr::F64)), ret_ty.clone(), Repr::F64));
+                    }
+                    b.iter_step_field(member, "value", span)
+                },
+            )?;
+            let rv = self.materialise(value, ret_ty, Repr::F64);
+            self.terminate(Term::Return(Some(rv)));
+        }
+        Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
+    }
+
+    /// Delegates `yield*` over one concrete arm of a `Ty::Union` or `Ty::Sum`.
+    fn delegate_union_member(
+        &mut self,
+        subject: Operand,
+        ity: Ty,
+        span: Span,
+        result: Option<(Ty, Repr)>,
+    ) -> R<(RValue, Ty, Repr)> {
+        let (out_ty, out_repr) = result.clone().unwrap_or((Ty::Void, Repr::Int));
+        match ity.inner().clone() {
+            Ty::Never => Ok((RValue::Use(zero_of(&out_ty, out_repr)), out_ty, out_repr)),
+            Ty::Union(_) | Ty::Sum(_) => self.dispatch_members(
+                subject,
+                ity.inner(),
+                out_ty,
+                out_repr,
+                span,
+                |b, held, member| b.delegate_union_member(held, member, span, result.clone()),
+            ),
+            Ty::Gen(e, returned, _) => {
+                let elem = Arc::unwrap_or_clone(e);
+                let (head, body_b, exit) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::Goto(head));
+                self.start(head);
+                let v = self.sync_iteration_step(subject.clone(), &elem, SyncIterator::Generator, body_b, exit)?;
+                let (v, vt, vr) = match self.body.yields.clone() {
+                    Some(w) => {
+                        let (rv, t, r) = self.convert(RValue::Use(v), elem.clone(), Repr::F64, &w, Repr::F64);
+                        let o = self.materialise(rv, t.clone(), r);
+                        (o, t, r)
+                    }
+                    None => (v, elem.clone(), Repr::F64),
+                };
+                let handed = self.coerce(v, vt, vr, Repr::F64);
+                self.suspend_yield(handed)?;
+                if !self.body.is_async {
+                    let call = self.rt_call("ts_gen_forward_sent", vec![subject.clone()], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
+                }
+                self.terminate(Term::Goto(head));
+                self.start(exit);
+                match result {
+                    Some((t, r)) => {
+                        let val = self.generator_result(subject, &returned, &t, r)?;
+                        Ok((RValue::Use(val), t, r))
+                    }
+                    None => Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int)),
+                }
+            }
+            Ty::Iter(e) => {
+                let elem = Arc::unwrap_or_clone(e);
+                let (head, body_b, exit) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::Goto(head));
+                self.start(head);
+                let v = self.sync_iteration_step(subject, &elem, SyncIterator::Iterator, body_b, exit)?;
+                let (v, vt, vr) = match self.body.yields.clone() {
+                    Some(w) => {
+                        let (rv, t, r) = self.convert(RValue::Use(v), elem.clone(), Repr::F64, &w, Repr::F64);
+                        let o = self.materialise(rv, t.clone(), r);
+                        (o, t, r)
+                    }
+                    None => (v, elem.clone(), Repr::F64),
+                };
+                let handed = self.coerce(v, vt, vr, Repr::F64);
+                self.suspend_yield(handed)?;
+                self.terminate(Term::Goto(head));
+                self.start(exit);
+                match result {
+                    Some((t, r)) => Ok((RValue::Use(self.undefined_as(&t, r)?), t, r)),
+                    None => Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int)),
+                }
+            }
+            Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_) if self.a.iterator_of(&ity).is_some() => {
+                let (iterator, ity_iter, _) =
+                    self.call_protocol_member(subject, &ity, crate::infer::ITERATOR, Vec::new(), span)?;
+                if matches!(ity_iter.inner(), Ty::Gen(..) | Ty::Iter(_)) {
+                    return self.delegate_union_member(iterator, ity_iter, span, result);
+                }
+                let takes = match ity_iter.inner() {
+                    Ty::Class(c) => self.a.classes.get(c).and_then(|ci| ci.methods.get("next")).and_then(|s| {
+                        match (s.rest, s.params.first()) {
+                            (true, Some(Ty::Array(e))) => Some((**e).clone()),
+                            (false, Some(t)) => Some(t.clone()),
+                            _ => None,
+                        }
+                    }),
+                    Ty::Shape(i) | Ty::Iface(i) => self.a.shapes.get(*i as usize).and_then(|sh| sh.field("next")).and_then(|(_, f)| {
+                        let Ty::Fn(s) = f.ty.inner() else { return None };
+                        match (s.rest, s.params.first()) {
+                            (true, Some(Ty::Array(e))) => Some((**e).clone()),
+                            (false, Some(t)) => Some(t.clone()),
+                            _ => None,
+                        }
+                    }),
+                    _ => None,
+                };
+                let elem = self.body.yields.clone().unwrap_or(Ty::Unknown);
+                let first_args = match &takes {
+                    Some(t) => vec![(self.undefined_as(t, Repr::F64)?, t.clone(), Repr::F64)],
+                    None => Vec::new(),
+                };
+                let (first, step_ty, first_repr) =
+                    self.call_protocol_member(iterator.clone(), &ity_iter, "next", first_args, span)?;
+                let step_local = self.temp(step_ty.clone(), first_repr);
+                self.emit(StmtKind::Assign(Place::Local(step_local), RValue::Use(first)));
+                let (test, going, ended) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::Goto(test));
+                let step = Operand::Copy(Place::Local(step_local));
+
+                self.start(test);
+                let (done, _, _) = self.dispatch_iter_steps(
+                    step.clone(),
+                    &step_ty,
+                    Ty::Bool,
+                    Repr::Int,
+                    span,
+                    |b, member, finished| {
+                        Ok(match finished {
+                            Some(f) => (RValue::Use(Operand::Const(Const::Bool(f))), Ty::Bool, Repr::Int),
+                            None => {
+                                let (rv, t, r) = b.iter_step_field(member, "done", span)?;
+                                let held = b.materialise(rv, t.clone(), r);
+                                (RValue::Use(b.truthy(held, &t)), Ty::Bool, Repr::Int)
+                            }
+                        })
+                    },
+                )?;
+                let done = self.into_temp(done, Ty::Bool, Repr::Int);
+                self.terminate(Term::If { cond: done, then: ended, else_: going });
+
+                self.start(going);
+                let (value, _, _) = self.dispatch_iter_steps(
+                    step.clone(),
+                    &step_ty,
+                    elem.clone(),
+                    Repr::F64,
+                    span,
+                    |b, member, finished| {
+                        if finished == Some(true) {
+                            return Ok((RValue::Use(zero_of(&elem, Repr::F64)), elem.clone(), Repr::F64));
+                        }
+                        b.iter_step_field(member, "value", span)
+                    },
+                )?;
+                let value = self.materialise(value, elem.clone(), Repr::F64);
+                let handed = self.coerce(value, elem, Repr::F64, Repr::F64);
+                self.suspend_yield(handed)?;
+                let next_args = match &takes {
+                    Some(t) => vec![(self.take_sent(t, Repr::F64)?, t.clone(), Repr::F64)],
+                    None => Vec::new(),
+                };
+                let (next, next_ty, next_repr) =
+                    self.call_protocol_member(iterator, &ity_iter, "next", next_args, span)?;
+                let (rv, _, _) = self.convert(RValue::Use(next), next_ty, next_repr, &step_ty, first_repr);
+                self.emit(StmtKind::Assign(Place::Local(step_local), rv));
+                self.terminate(Term::Goto(test));
+
+                self.start(ended);
+                if let Some((ty, repr)) = result {
+                    let (value, _, _) = self.dispatch_iter_steps(
+                        step,
+                        &step_ty,
+                        ty.clone(),
+                        repr,
+                        span,
+                        |b, member, finished| {
+                            if finished == Some(false) {
+                                return Ok((RValue::Use(zero_of(&ty, repr)), ty.clone(), repr));
+                            }
+                            b.iter_step_field(member, "value", span)
+                        },
+                    )?;
+                    Ok((value, ty, repr))
+                } else {
+                    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+                }
+            }
+            Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) | Ty::Set(_) | Ty::Map(..) | Ty::Str => {
+                let y = self.body.yields.clone().unwrap_or(Ty::Unknown);
+                let gen_ty = Ty::Gen(Arc::new(y), Arc::new(Ty::Undef), Arc::new(Ty::Unknown));
+                let (rv, gt, gr) = self.convert(RValue::Use(subject), ity, Repr::F64, &gen_ty, Repr::F64);
+                let generator = self.materialise(rv, gt.clone(), gr);
+                self.delegate_union_member(generator, gt, span, result)
+            }
+            other => err(self.file, span, format!("`yield*` over union member `{other}` is not supported yet")),
+        }
     }
 }
 

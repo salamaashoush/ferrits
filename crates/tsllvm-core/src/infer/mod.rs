@@ -6720,6 +6720,7 @@ fn typed<'a>(
     inf.lowered_types.clear();
     inf.described_index.borrow_mut().take();
     inf.each_file(|inf, p| inf.typecheck(p));
+    inf.tc_proto_accessors();
     // After the bodies, since an alias may name a value's type, `typeof`
     // a `const` that only the pass above has typed.
     inf.each_file(|inf, p| inf.check_aliases(&p.body));

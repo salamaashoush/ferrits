@@ -20,7 +20,19 @@
 //! constructor is written: a context frame releases its value through the
 //! counting operations for its type and a bare double has none.
 
+use std::sync::Arc;
 use super::*;
+
+fn async_resource_ctor_ty(_r: &mut dyn Ret) -> Result<Ty, String> {
+    let mut sig = crate::ty::FnTy::with_rest(
+        vec![Ty::Str, Ty::Unknown],
+        Ty::AsyncResource,
+        1,
+        false,
+    );
+    sig.construct = true;
+    Ok(Ty::Fn(Arc::new(sig)))
+}
 
 /// What `run`, `exit` and `runInAsyncScope` answer: whatever the callback
 /// does. The callback is the last declared parameter in each of them, and the
@@ -80,5 +92,7 @@ members! {
         // `createHook`, `executionAsyncId`, `triggerAsyncId`,
         // `executionAsyncResource`, and `asyncWrapProviders` are provided by
         // the TypeScript overlay `lib/node/async_hooks.ts`.
+        prop AsyncResource() -> _ from async_resource_ctor_ty =
+            Lower::CustomProp(crate::build::lower::object::async_resource_ctor);
     }
 }

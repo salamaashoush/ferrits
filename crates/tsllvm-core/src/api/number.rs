@@ -51,6 +51,7 @@ members! {
             Lower::Custom(crate::build::lower::intl::number_to_locale);
 
         // A number is already itself.
-        fn valueOf() -> Num = Lower::Custom(crate::build::lower::number::value_of);
+        fn valueOf() -> Num value crate::build::lower::object::number_value_of_value =
+            Lower::Custom(crate::build::lower::number::value_of);
     }
 }

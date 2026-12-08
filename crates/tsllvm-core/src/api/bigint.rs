@@ -20,7 +20,8 @@ members! {
     // call fold away.
     "Boolean.prototype" {
         fn toString() -> Str = Lower::Rt("ts_bool_to_str", &[Recv]);
-        fn valueOf() -> Bool = Lower::Custom(crate::build::lower::number::identity);
+        fn valueOf() -> Bool value crate::build::lower::object::boolean_value_of_value =
+            Lower::Custom(crate::build::lower::number::identity);
     }
 
     "BigInt.prototype" {

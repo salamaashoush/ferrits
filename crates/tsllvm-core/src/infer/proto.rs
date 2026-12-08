@@ -87,15 +87,38 @@ fn is_object_create_null(expr: &Expression<'_>) -> bool {
         && matches!(c.arguments[0].as_expression().map(Expression::without_parentheses), Some(Expression::NullLiteral(_)))
 }
 
-/// `Object.create(p)` with the global `Object` and an identifier argument.
-fn create_argument<'a>(c: &'a CallExpression<'a>) -> Option<&'a IdentifierReference<'a>> {
+/// `Object.create(p)` or `Object.create(p, descriptors)` with the global
+/// `Object`, an identifier prototype argument, and an optional object literal
+/// of property descriptors (or `undefined`).
+fn create_argument<'a>(
+    c: &'a CallExpression<'a>,
+) -> Option<(&'a IdentifierReference<'a>, Option<&'a ObjectExpression<'a>>)> {
     let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { return None };
     let Expression::Identifier(object) = &m.object else { return None };
-    if object.name != "Object" || m.property.name != "create" || c.arguments.len() != 1 {
+    if object.name != "Object" || m.property.name != "create" || !(1..=2).contains(&c.arguments.len()) {
         return None;
     }
+    let descriptors = match c.arguments.get(1) {
+        None => None,
+        Some(arg) => match arg.as_expression()?.without_parentheses() {
+            Expression::Identifier(id) if id.name == "undefined" => None,
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::Void => None,
+            Expression::ObjectExpression(o)
+                if o.properties.iter().all(|p| {
+                    matches!(
+                        p,
+                        ObjectPropertyKind::ObjectProperty(pr)
+                            if matches!(pr.value.without_parentheses(), Expression::ObjectExpression(_))
+                    )
+                }) =>
+            {
+                Some(&**o)
+            }
+            _ => return None,
+        },
+    };
     match c.arguments[0].as_expression()?.without_parentheses() {
-        Expression::Identifier(p) => Some(p),
+        Expression::Identifier(p) => Some((p, descriptors)),
         _ => None,
     }
 }
@@ -180,7 +203,7 @@ impl<'a> Infer<'a> {
             let nodes = sem.nodes();
             for (at, node) in nodes.iter_enumerated() {
                 let AstKind::CallExpression(c) = node.kind() else { continue };
-                let Some(p) = create_argument(c) else { continue };
+                let Some((p, descriptors)) = create_argument(c) else { continue };
                 let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { continue };
                 let Expression::Identifier(object) = &m.object else { continue };
                 if self.sym_of(object).is_some() {
@@ -189,8 +212,8 @@ impl<'a> Infer<'a> {
                 let Some(sym) = self.sym_of(p) else { continue };
                 let Some((file, declarator, binding, init)) = self.module_const(sym) else { continue };
                 let proto = self.proto_class(sym, file, declarator, binding, init);
-                let (made, own) = self.created_writes(at);
-                sites.push(Site { call: c.node_id(), made, proto, own });
+                let (made, own, accessors) = self.created_writes(at, descriptors);
+                sites.push(Site { call: c.node_id(), made, proto, own, accessors });
             }
         }
         // A function whose `prototype` the program sets is a class: `new F`
@@ -210,12 +233,13 @@ impl<'a> Infer<'a> {
             }
             self.a.classes.get_mut(&class).expect("registered").fields = fields;
         }
-        let protos = std::mem::take(&mut self.proto_plan.protos);
+        let mut protos = std::mem::take(&mut self.proto_plan.protos);
         // One class per prototype and set of own properties, which is what
         // an engine's hidden class is: the objects one factory makes share
         // a layout, and the slots are the prototype's.
         let mut layouts: Vec<(String, Vec<Field>, String)> = Vec::new();
         let mut made: HashMap<NodeId, String> = HashMap::default();
+        let mut site_accessors: HashMap<String, Vec<ProtoAccessor>> = HashMap::default();
         for site in sites {
             // An object that is itself a prototype holds what it was given
             // and nothing writes it again, so its properties keep their
@@ -235,7 +259,7 @@ impl<'a> Infer<'a> {
             }
             let same = |f: &[Field]| f.len() == fields.len()
                 && f.iter().zip(&fields).all(|(a, b)| a.name == b.name && a.ty == b.ty && a.optional == b.optional);
-            let class = match layouts.iter().find(|(p, f, _)| *p == site.proto && same(f)) {
+            let class = match layouts.iter().find(|(p, f, _)| site.accessors.is_empty() && *p == site.proto && same(f)) {
                 Some((.., class)) => class.clone(),
                 None => {
                     let class = self.unique(&format!("{}.object", site.proto.trim_end_matches(".prototype")));
@@ -250,10 +274,22 @@ impl<'a> Infer<'a> {
                     self.a.proto_parents.insert(class.clone(), site.proto.clone());
                     self.a.class_order.push(class.clone());
                     self.a.classes.insert(class.clone(), info);
-                    layouts.push((site.proto.clone(), fields, class.clone()));
+                    if site.accessors.is_empty() {
+                        layouts.push((site.proto.clone(), fields, class.clone()));
+                    }
                     class
                 }
             };
+            if !site.accessors.is_empty() {
+                if prototype {
+                    site_accessors.insert(class.clone(), site.accessors);
+                } else {
+                    for acc in site.accessors {
+                        self.install_proto_accessor(&class, &acc);
+                        self.proto_plan.accessors.push((class.clone(), acc));
+                    }
+                }
+            }
             made.insert(site.made, class.clone());
             self.a.created.insert(site.call, class);
         }
@@ -262,17 +298,46 @@ impl<'a> Infer<'a> {
         // through that one's; a literal holds what its declared type says. A
         // function there is called off an instance, which is its `this`
         // however the type spelled it: `Omit` makes a method a property.
-        for (_, class, file, binding, init) in protos {
+        let mut idx = 0;
+        while idx < protos.len() {
+            let (_, class, file, binding, init) = protos[idx].clone();
+            idx += 1;
             self.file = file;
             let slots: Vec<(String, Ty)> = match made.get(&init) {
                 Some(instance) => {
                     self.a.proto_parents.insert(class.clone(), self.a.proto_parents[instance].clone());
+                    if let Some(accs) = site_accessors.get(instance).cloned() {
+                        for acc in accs {
+                            self.install_proto_accessor(&class, &acc);
+                            self.proto_plan.accessors.push((class.clone(), acc));
+                        }
+                    }
                     self.a.classes[instance].fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect()
                 }
-                None => self.checked_properties(binding, Span::default()),
+                None => {
+                    if let Some((psym, pfile, pdecl, pbinding, pinit)) = self.helper_proto_parent(init) {
+                        let parent_class = match protos.iter().find(|(s, ..)| *s == psym) {
+                            Some((_, existing, ..)) => existing.clone(),
+                            None => {
+                                let created = self.proto_class(psym, pfile, pdecl, pbinding, pinit);
+                                for entry in std::mem::take(&mut self.proto_plan.protos) {
+                                    protos.push(entry);
+                                }
+                                created
+                            }
+                        };
+                        if parent_class != class {
+                            self.a.proto_parents.insert(class.clone(), parent_class);
+                        }
+                    }
+                    self.checked_properties(binding, Span::default())
+                }
             };
             let info = self.a.classes.get_mut(&class).expect("registered");
             for (name, ty) in slots {
+                if info.getters.contains_key(&name) || info.setters.contains_key(&name) {
+                    continue;
+                }
                 let ty = match ty {
                     Ty::Fn(sig) => Ty::Fn(Arc::new(method_receiver(Arc::unwrap_or_clone(sig)))),
                     ty => ty,
@@ -280,6 +345,320 @@ impl<'a> Infer<'a> {
                 info.proto.push(Field { optional: false, name, ty, repr: Repr::F64 });
             }
         }
+        self.propagate_proto_accessors();
+    }
+
+    /// Install a getter/setter pair from an `Object.create(P, descriptors)` or
+    /// `Object.defineProperty(..., key, { get, set })` descriptor onto `cname`.
+    fn install_proto_accessor(&mut self, cname: &str, acc: &ProtoAccessor) {
+        let save_file = self.file;
+        self.file = acc.file;
+        let unit = self.graph.unit(acc.file);
+        if let Some(node) = acc.getter
+            && let Some(local) = unit.local_node_id(node)
+            && let AstKind::Function(fe) = unit.semantic.nodes().kind(local)
+        {
+            let ll_name = format!("@ts.{cname}.get${}", crate::infer::symbolic(&acc.name));
+            let ret = fe
+                .return_type
+                .as_ref()
+                .map(|a| self.resolve(&a.type_annotation))
+                .or_else(|| {
+                    let lowered = self.checked_lowered(fe.node_id(), fe.span)?;
+                    match lowered.inner() {
+                        Ty::Fn(sig) if !matches!(sig.ret, Ty::Error | Ty::Void) => Some(sig.ret.clone()),
+                        _ => None,
+                    }
+                })
+                .unwrap_or_else(|| {
+                    self.pending_getters.push((
+                        cname.to_string(),
+                        acc.name.clone(),
+                        acc.file,
+                        fe.span,
+                    ));
+                    Ty::Error
+                });
+            let sig = FnSig {
+                function_kind: crate::ty::FunctionKind::NonConstructor,
+                reads_arguments: false,
+                min_args: 0,
+                rest: false,
+                is_async: false,
+                is_generator: false,
+                yields: Ty::Void,
+                sent: Ty::Unknown,
+                ll_name,
+                params: Vec::new(),
+                ret,
+                param_repr: Vec::new(),
+                ret_repr: Repr::F64,
+                receiver: None,
+                properties: None,
+                predicate: None,
+            };
+            if let Some(info) = self.a.classes.get_mut(cname) {
+                info.fields.retain(|f| f.name != acc.name);
+                info.proto.retain(|f| f.name != acc.name);
+                info.getters.insert(acc.name.clone(), sig);
+            }
+            self.a.class_mixins.entry(cname.to_string()).or_default().push(MixinMember {
+                file: acc.file,
+                name: acc.name.clone(),
+                kind: MixinMemberKind::Get,
+                node,
+            });
+        }
+        if let Some(node) = acc.setter
+            && let Some(local) = unit.local_node_id(node)
+            && let AstKind::Function(fe) = unit.semantic.nodes().kind(local)
+        {
+            let ll_name = format!("@ts.{cname}.set${}", crate::infer::symbolic(&acc.name));
+            let checked_params = self.checked_lowered(fe.node_id(), fe.span).and_then(|t| match t.inner() {
+                Ty::Fn(sig) => Some(sig.params.clone()),
+                _ => None,
+            });
+            let mut params = Vec::new();
+            for (i, item) in fe.params.items.iter().enumerate() {
+                let pty = item
+                    .type_annotation
+                    .as_ref()
+                    .map(|a| self.resolve(&a.type_annotation))
+                    .or_else(|| checked_params.as_ref().and_then(|ps| ps.get(i).cloned()))
+                    .unwrap_or(Ty::Unknown);
+                params.push(pty);
+            }
+            let n = params.len();
+            let sig = FnSig {
+                function_kind: crate::ty::FunctionKind::NonConstructor,
+                reads_arguments: false,
+                min_args: n,
+                rest: false,
+                is_async: false,
+                is_generator: false,
+                yields: Ty::Void,
+                sent: Ty::Unknown,
+                ll_name,
+                params,
+                ret: Ty::Void,
+                param_repr: vec![Repr::F64; n],
+                ret_repr: Repr::F64,
+                receiver: None,
+                properties: None,
+                predicate: None,
+            };
+            if let Some(info) = self.a.classes.get_mut(cname) {
+                info.fields.retain(|f| f.name != acc.name);
+                info.proto.retain(|f| f.name != acc.name);
+                info.setters.insert(acc.name.clone(), sig);
+            }
+            self.a.class_mixins.entry(cname.to_string()).or_default().push(MixinMember {
+                file: acc.file,
+                name: acc.name.clone(),
+                kind: MixinMemberKind::Set,
+                node,
+            });
+        }
+        self.file = save_file;
+    }
+
+    /// Propagate prototype descriptor getters/setters down `proto_parents`
+    /// chains so instances (`OverlayProto.object`, `SomeImpl`, etc.) inherit
+    /// accessors defined on their prototype class.
+    fn propagate_proto_accessors(&mut self) {
+        let children: Vec<String> = self.a.proto_parents.keys().cloned().collect();
+        for child in children {
+            let mut chain: Vec<String> = Vec::new();
+            let mut cur = self.a.proto_parents.get(&child).cloned();
+            while let Some(p) = cur {
+                if chain.contains(&p) || p == child {
+                    break;
+                }
+                cur = self.a.proto_parents.get(&p).cloned();
+                chain.push(p);
+            }
+            for ancestor in chain {
+                let Some((getters, setters)) = self
+                    .a
+                    .classes
+                    .get(&ancestor)
+                    .map(|ci| (ci.getters.clone(), ci.setters.clone()))
+                else {
+                    continue;
+                };
+                let Some(info) = self.a.classes.get_mut(&child) else { break };
+                for (name, sig) in getters {
+                    if info.field(&name).is_none()
+                        && !info.getters.contains_key(&name)
+                        && !info.methods.contains_key(&name)
+                    {
+                        info.getters.insert(name, sig);
+                    }
+                }
+                for (name, sig) in setters {
+                    if info.field(&name).is_none()
+                        && !info.setters.contains_key(&name)
+                        && !info.methods.contains_key(&name)
+                    {
+                        info.setters.insert(name, sig);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Type-check getter and setter bodies installed by prototype descriptors
+    /// (`Object.create(P, descriptors)` and `Object.defineProperty(..., k, { get })`).
+    pub(super) fn tc_proto_accessors(&mut self) {
+        let accessors = std::mem::take(&mut self.proto_plan.accessors);
+        if accessors.is_empty() {
+            return;
+        }
+        let save_file = self.file;
+        for (cname, acc) in accessors {
+            self.file = acc.file;
+            let unit = self.graph.unit(acc.file);
+            let default_this = self
+                .a
+                .proto_parents
+                .iter()
+                .find_map(|(child, parent)| (parent == &cname).then(|| Ty::Class(child.clone())))
+                .unwrap_or_else(|| Ty::Class(cname.clone()));
+            let check_fn = |me: &mut Self, node: NodeId, sig: FnSig, fn_key: FnKey| {
+                let Some(local) = unit.local_node_id(node) else { return };
+                let AstKind::Function(f) = unit.semantic.nodes().kind(local) else { return };
+                let Some(body) = &f.body else { return };
+                let this_ty = me
+                    .declared_receiver(f.this_param.as_deref())
+                    .unwrap_or_else(|| default_this.clone());
+                me.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
+                me.this_sym.push(this_ty);
+                me.cur_class = Some(cname.clone());
+                me.bind_params(&f.params, &sig.params);
+                let prev = me.cur_fn.replace(fn_key);
+                let prev_yield = me.yield_ty.take();
+                let prev_async = std::mem::replace(&mut me.in_async, sig.is_async);
+                me.tc_seq(&body.statements);
+                me.yield_ty = prev_yield;
+                me.in_async = prev_async;
+                me.cur_fn = prev;
+                me.cur_class = None;
+                me.this_sym.pop();
+                me.binds_arguments.pop();
+            };
+            if let Some(node) = acc.getter
+                && let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.getters.get(&acc.name)).cloned()
+            {
+                check_fn(self, node, sig, FnKey::Method(cname.clone(), format!("$get.{}", acc.name)));
+            }
+            if let Some(node) = acc.setter
+                && let Some(sig) = self.a.classes.get(&cname).and_then(|ci| ci.setters.get(&acc.name)).cloned()
+            {
+                check_fn(self, node, sig, FnKey::Method(cname.clone(), format!("$set.{}", acc.name)));
+            }
+        }
+        self.file = save_file;
+    }
+
+    /// If `init` is a call to a helper function that constructs and returns a
+    /// prototype object by spreading a module `const` (e.g.
+    /// `makePrimitiveProto(...)` returning `{ ...EffectProto, ... } as any`)
+    /// or calling `Object.create(Parent)`, return that parent prototype's
+    /// `(sym, file, declarator, binding, init)`.
+    fn helper_proto_parent(&self, init: NodeId) -> Option<(SymbolId, FileId, NodeId, NodeId, NodeId)> {
+        let unit = self.graph.unit(self.file);
+        let local = unit.local_node_id(init)?;
+        let AstKind::CallExpression(call) = unit.semantic.nodes().kind(local) else {
+            return None;
+        };
+        let (fn_file, ret_expr): (FileId, &'a Expression<'a>) = match call.callee.without_parentheses() {
+            Expression::Identifier(id) => {
+                if let Some(g) = self.generic_fns[self.file as usize].get(id.name.as_str()) {
+                    let expr = match g.decl {
+                        GenericSyntax::Fn(f) => single_return_expr(f.body.as_deref()?)?,
+                        GenericSyntax::Arrow(a) => arrow_return_expr(a)?,
+                        _ => return None,
+                    };
+                    (g.file, expr)
+                } else {
+                    let sym = self.a.aliased(self.sym_of(id)?);
+                    self.resolve_fn_return_expr(sym)?
+                }
+            }
+            Expression::StaticMemberExpression(m) => {
+                let Expression::Identifier(ns) = m.object.without_parentheses() else {
+                    return None;
+                };
+                let dep_file = self.namespace_file(ns)?;
+                let export = self.exports[dep_file as usize].get(m.property.name.as_str())?;
+                if let Some(g) = &export.generic_fn {
+                    let expr = match g.decl {
+                        GenericSyntax::Fn(f) => single_return_expr(f.body.as_deref()?)?,
+                        GenericSyntax::Arrow(a) => arrow_return_expr(a)?,
+                        _ => return None,
+                    };
+                    (g.file, expr)
+                } else {
+                    let sym = export.var?;
+                    self.resolve_fn_return_expr(self.a.aliased(sym))?
+                }
+            }
+            _ => return None,
+        };
+        let inner = crate::infer::cast_inner(ret_expr);
+        let spread_id = match inner {
+            Expression::ObjectExpression(o) => o.properties.iter().find_map(|p| {
+                let ObjectPropertyKind::SpreadProperty(sp) = p else { return None };
+                match crate::infer::cast_inner(&sp.argument) {
+                    Expression::Identifier(id) => Some(id),
+                    _ => None,
+                }
+            })?,
+            Expression::CallExpression(c) => {
+                if let Some((p, _)) = create_argument(c) {
+                    p
+                } else if is_object_assign(c)
+                    && let Some(first) = c.arguments.first().and_then(|a| a.as_expression())
+                    && let Expression::CallExpression(inner_c) = first.without_parentheses()
+                    && let Some((p, _)) = create_argument(inner_c)
+                {
+                    p
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let fn_unit = self.graph.unit(fn_file);
+        let local_sym = fn_unit
+            .semantic
+            .scoping()
+            .get_reference(spread_id.reference_id.get()?)
+            .symbol_id()?;
+        let spread_sym = self.a.aliased(SymbolId::from_usize(fn_unit.sym_base + local_sym.index()));
+        let (pfile, pdecl, pbinding, pinit) = self.module_const(spread_sym)?;
+        Some((spread_sym, pfile, pdecl, pbinding, pinit))
+    }
+
+    fn resolve_fn_return_expr(&self, sym: SymbolId) -> Option<(FileId, &'a Expression<'a>)> {
+        let i = sym.index();
+        let (file, unit) = self.graph.units.iter().enumerate().rev().find(|(_, u)| i >= u.sym_base)?;
+        let local = SymbolId::from_usize(i - unit.sym_base);
+        let scoping = unit.semantic.scoping();
+        if local.index() >= scoping.symbols_len() {
+            return None;
+        }
+        let declared = scoping.symbol_declaration(local);
+        let expr = match unit.semantic.nodes().kind(declared) {
+            AstKind::Function(f) => single_return_expr(f.body.as_deref()?)?,
+            AstKind::VariableDeclarator(d) => match crate::infer::cast_inner(d.init.as_ref()?) {
+                Expression::ArrowFunctionExpression(a) => arrow_return_expr(a)?,
+                Expression::FunctionExpression(f) => single_return_expr(f.body.as_deref()?)?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((file as FileId, expr))
     }
 
     /// The class a prototype's slots are held in, made the first time the
@@ -429,19 +808,81 @@ impl<'a> Infer<'a> {
         (v.kind == VariableDeclarationKind::Const).then(|| (file as FileId, d.node_id(), id.node_id(), init.node_id()))
     }
 
+    fn extract_descriptor(
+        &mut self,
+        prop_name: String,
+        desc: &'a ObjectExpression<'a>,
+        writes: &mut Vec<Write>,
+        accessors: &mut Vec<ProtoAccessor>,
+    ) {
+        let mut getter: Option<NodeId> = None;
+        let mut setter: Option<NodeId> = None;
+        let mut value_expr: Option<&'a Expression<'a>> = None;
+        for p in &desc.properties {
+            let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
+            let Some(k) = pr.key.static_name() else { continue };
+            match k.as_ref() {
+                "get" => {
+                    if let Expression::FunctionExpression(fe) = pr.value.without_parentheses()
+                        && fe.body.is_some()
+                    {
+                        getter = Some(fe.node_id());
+                    }
+                }
+                "set" => {
+                    if let Expression::FunctionExpression(fe) = pr.value.without_parentheses()
+                        && fe.body.is_some()
+                    {
+                        setter = Some(fe.node_id());
+                    }
+                }
+                "value" => {
+                    value_expr = Some(&pr.value);
+                }
+                _ => {}
+            }
+        }
+        if getter.is_some() || setter.is_some() {
+            accessors.push(ProtoAccessor {
+                file: self.file,
+                name: prop_name,
+                getter,
+                setter,
+            });
+        } else if let Some(v) = value_expr {
+            let ty = self.checked_lowered(v.node_id(), v.span()).unwrap_or(Ty::Unknown);
+            let lit = self.checked_literal(v.node_id(), v.span());
+            writes.push(Write { name: prop_name, ty, lit, span: v.span(), always: true });
+        }
+    }
+
     /// What a program puts on the object `Object.create` made at `at`, and
     /// the node of the expression whose value the object then is. That is
-    /// the call, or the `Object.assign(Object.create(P), ...)` around it
-    /// whose sources are its first properties; after either, `const o =`
-    /// and then `o.name = value` anywhere the binding reaches, in the order
-    /// written. A write is `always` where it is a statement of the list
-    /// declaring `o`, which makes it a property every object made here has.
-    fn created_writes(&mut self, at: oxc_syntax::node::NodeId) -> (NodeId, Vec<Write>) {
+    /// the call, or the `Object.assign(Object.create(P), ...)` and/or
+    /// `Object.defineProperty(..., k, { get })` around it whose sources are
+    /// its first properties; after those, `const o =` and then `o.name = value`
+    /// anywhere the binding reaches, in the order written. A write is `always`
+    /// where it is a statement of the list declaring `o`, which makes it a
+    /// property every object made here has.
+    fn created_writes(
+        &mut self,
+        at: oxc_syntax::node::NodeId,
+        descriptors: Option<&'a ObjectExpression<'a>>,
+    ) -> (NodeId, Vec<Write>, Vec<ProtoAccessor>) {
         let sem = self.sem();
         let nodes = sem.nodes();
         let scoping = sem.scoping();
         let mut out: Vec<Write> = Vec::new();
+        let mut accessors: Vec<ProtoAccessor> = Vec::new();
         let AstKind::CallExpression(create) = nodes.kind(at) else { unreachable!("a call") };
+        if let Some(desc_map) = descriptors {
+            for p in &desc_map.properties {
+                let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
+                let Some(name) = self.key_name(&pr.key) else { continue };
+                let Expression::ObjectExpression(d) = pr.value.without_parentheses() else { continue };
+                self.extract_descriptor(name, d, &mut out, &mut accessors);
+            }
+        }
         let mut made = (at, create.node_id());
         let parent = nodes.parent_id(at);
         if let AstKind::CallExpression(assign) = nodes.kind(parent)
@@ -469,6 +910,23 @@ impl<'a> Infer<'a> {
                     out.push(Write { name, ty, lit, span: e.span(), always: true });
                 }
             }
+        }
+        loop {
+            let parent = nodes.parent_id(made.0);
+            let AstKind::CallExpression(def) = nodes.kind(parent) else { break };
+            let Some((target, key_expr, desc)) = super::define_property_call(def) else { break };
+            if target.without_parentheses().node_id() != made.1 {
+                break;
+            }
+            if let Expression::StaticMemberExpression(m) = def.callee.without_parentheses()
+                && let Expression::Identifier(obj) = &m.object
+                && self.sym_of(obj).is_some()
+            {
+                break;
+            }
+            let Some(prop_name) = self.key_name_of(key_expr) else { break };
+            self.extract_descriptor(prop_name, desc, &mut out, &mut accessors);
+            made = (parent, def.node_id());
         }
         let mut written: Vec<Write> = Vec::new();
         let declarator = nodes.parent_id(made.0);
@@ -529,7 +987,7 @@ impl<'a> Infer<'a> {
                 None => once.push(w),
             }
         }
-        (made.1, once)
+        (made.1, once, accessors)
     }
 
     /// Detect whether `self.file` is a CommonJS module (no ESM import/export
@@ -1761,6 +2219,28 @@ fn proto_mixin_copy_calls(func: &Function<'_>) -> Vec<NodeId> {
     checker.calls
 }
 
+fn single_return_expr<'a>(b: &'a FunctionBody<'a>) -> Option<&'a Expression<'a>> {
+    let Statement::ReturnStatement(r) = b.statements.last()? else { return None };
+    r.argument.as_ref()
+}
+
+fn arrow_return_expr<'a>(a: &'a ArrowFunctionExpression<'a>) -> Option<&'a Expression<'a>> {
+    match &a.body {
+        ArrowFunctionBody::FunctionBody(b) => single_return_expr(b),
+        other => other.as_expression(),
+    }
+}
+
+/// An accessor (`get`/`set`) defined via a property descriptor on a prototype
+/// object (`Object.create(P, descriptors)` or `Object.defineProperty(..., k, { get })`).
+#[derive(Clone)]
+struct ProtoAccessor {
+    file: FileId,
+    name: String,
+    getter: Option<NodeId>,
+    setter: Option<NodeId>,
+}
+
 /// What the first pass found for the second to lay out.
 #[derive(Default)]
 pub(super) struct Plan {
@@ -1769,6 +2249,8 @@ pub(super) struct Plan {
     protos: Vec<(SymbolId, String, FileId, NodeId, NodeId)>,
     /// Constructor functions: the file, the function's node and its class.
     ctors: Vec<(FileId, NodeId, String)>,
+    /// Prototype descriptor accessors to type-check once bodies are walked.
+    accessors: Vec<(String, ProtoAccessor)>,
 }
 
 /// A function whose `prototype` is set to a prototype object.
@@ -1790,6 +2272,7 @@ struct Site {
     made: NodeId,
     proto: String,
     own: Vec<Write>,
+    accessors: Vec<ProtoAccessor>,
 }
 
 /// One property a program writes onto a created object.

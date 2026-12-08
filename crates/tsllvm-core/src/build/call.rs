@@ -30,6 +30,8 @@ struct ArgumentPack<'s> {
     count: Operand,
     out: Vec<Operand>,
     items: Vec<Operand>,
+    sum_items: Vec<(Operand, Ty, Repr)>,
+    sum_direct: Option<Operand>,
     array: Option<Operand>,
     // Runtime cursor and materialised fixed slots, used only after variable arity.
     dynamic: Option<(LocalId, Vec<LocalId>)>,
@@ -43,8 +45,17 @@ impl<'s> ArgumentPack<'s> {
             params, reprs, rest: rest.then(|| params.last()).flatten().map(Ty::inner),
             fixed: params.len() - usize::from(rest), index: 0,
             count: Operand::Const(Const::Int(0)),
-            out: Vec::new(), items: Vec::new(), array: None, dynamic: None, positions: (0, 0),
+            out: Vec::new(), items: Vec::new(), sum_items: Vec::new(), sum_direct: None,
+            array: None, dynamic: None, positions: (0, 0),
         }
+    }
+
+    fn is_rest_sum(&self, b: &Builder<'_>) -> bool {
+        let Some(Ty::Sum(u)) = self.rest else { return false };
+        b.a.sums.get(*u as usize).is_some_and(|s| {
+            !s.members.is_empty()
+                && s.members.iter().all(|m| matches!(m.inner(), Ty::Tuple(_) | Ty::Array(_)))
+        })
     }
 
     fn add_count(&mut self, b: &mut Builder<'_>, amount: Operand) {
@@ -237,6 +248,102 @@ impl<'s> ArgumentPack<'s> {
                 }
                 array
             },
+            Ty::Sum(u)
+                if b.a.sums.get(*u as usize).is_some_and(|s| {
+                    !s.members.is_empty()
+                        && s.members.iter().all(|m| matches!(m.inner(), Ty::Tuple(_) | Ty::Array(_)))
+                }) =>
+            {
+                if let Some(direct) = self.sum_direct.take() {
+                    direct
+                } else {
+                    let members = b.a.sums[*u as usize].members.clone();
+                    let k = self.sum_items.len();
+                    let arm_takes = |m: &Ty| -> bool {
+                        k >= m.minimum_len()
+                            && match m.peel_opt() {
+                                Ty::Tuple(parts) => k <= parts.len(),
+                                _ => true,
+                            }
+                    };
+                    let arm_elem = |m: &Ty, j: usize| -> Option<Ty> {
+                        match m.peel_opt() {
+                            Ty::Tuple(parts) => parts.get(j).cloned(),
+                            Ty::OpenTuple(o) => Some(o.head.get(j).unwrap_or(&o.rest).clone()),
+                            _ => match m.inner() {
+                                Ty::Array(e) => Some((**e).clone()),
+                                _ => None,
+                            },
+                        }
+                    };
+                    let candidates: Vec<&Ty> = members.iter().filter(|m| arm_takes(m)).collect();
+                    let chosen = candidates
+                        .iter()
+                        .copied()
+                        .find(|m| {
+                            self.sum_items.iter().enumerate().all(|(j, (_, got, _))| {
+                                arm_elem(m, j).is_some_and(|w| *got == w || got.widen_lits() == w.widen_lits())
+                            })
+                        })
+                        .or_else(|| {
+                            candidates.iter().copied().find(|m| {
+                                self.sum_items.iter().enumerate().all(|(j, (_, got, _))| {
+                                    arm_elem(m, j).is_some_and(|w| b.related(got, &w))
+                                })
+                            })
+                        })
+                        .or_else(|| candidates.first().copied())
+                        .cloned();
+                    let Some(arm) = chosen else {
+                        return err(b.file, span, "no member of this rest union matches the argument count");
+                    };
+                    let packed_arm = match arm.peel_opt() {
+                        Ty::Tuple(parts) => {
+                            let Some(&shape) = b.a.tuple_shape.get(parts.as_slice()) else {
+                                return err(b.file, span, "unknown tuple layout for a rest parameter");
+                            };
+                            let mut conv_items = Vec::with_capacity(parts.len());
+                            for (j, (val, from_ty, from_repr)) in self.sum_items.into_iter().enumerate() {
+                                let want = &parts[j];
+                                let (rv, ct, cr) = b.convert(RValue::Use(val), from_ty, from_repr, want, Repr::F64);
+                                conv_items.push(b.materialise(rv, ct, cr));
+                            }
+                            for ty in parts.iter().skip(conv_items.len()) {
+                                conv_items.push(zero_of(ty, Repr::F64));
+                            }
+                            let length = b.bounded_tail_length(self.count.clone(), self.fixed, parts.len());
+                            b.into_temp(
+                                RValue::Tuple { shape, items: conv_items, length, on_stack: false },
+                                arm.clone(),
+                                Repr::F64,
+                            )
+                        }
+                        _ => {
+                            let Ty::Array(elem) = arm.inner() else {
+                                return err(b.file, span, "a rest parameter should be an array or tuple");
+                            };
+                            let elem_repr = b.elem_r(elem);
+                            let mut conv_items = Vec::with_capacity(k);
+                            for (val, from_ty, from_repr) in self.sum_items.into_iter() {
+                                let (rv, ct, cr) = b.convert(RValue::Use(val), from_ty, from_repr, elem, elem_repr);
+                                conv_items.push(b.materialise(rv, ct, cr));
+                            }
+                            b.into_temp(
+                                RValue::Array {
+                                    elem: (**elem).clone(),
+                                    elem_repr,
+                                    items: conv_items,
+                                    on_stack: false,
+                                },
+                                arm.clone(),
+                                Repr::F64,
+                            )
+                        }
+                    };
+                    let (rv, ct, cr) = b.convert(RValue::Use(packed_arm), arm, Repr::F64, rest, Repr::F64);
+                    b.materialise(rv, ct, cr)
+                }
+            }
             _ => return err(b.file, span, "a rest parameter should be an array or tuple"),
         };
         self.out.push(packed);
@@ -633,6 +740,11 @@ impl<'a> Builder<'a> {
         let mut pack = ArgumentPack::new(params, reprs, rest);
         for (value, ty, repr) in values {
             pack.add_count(self, Operand::Const(Const::Int(1)));
+            if pack.index >= pack.fixed && pack.is_rest_sum(self) {
+                pack.sum_items.push((value, ty, repr));
+                pack.index += 1;
+                continue;
+            }
             let Some((want, wr)) = pack.expected(self) else { continue };
             let (rv, t, r) = self.convert(RValue::Use(value), ty, repr, &want, wr);
             let value = self.materialise(rv, t, r);
@@ -668,7 +780,29 @@ impl<'a> Builder<'a> {
                 // A tuple's length is known here, so it fills parameters as
                 // if written out; anything else is walked into the rest.
                 if let Ty::Tuple(parts) = ty.inner() {
+                    if pack.index >= pack.fixed && pack.is_rest_sum(self) {
+                        let length = self.tuple_length(&src, parts);
+                        pack.add_count(self, length);
+                        self.walk_tuple(&src, parts, |b, _, from, load| {
+                            let v = b.materialise(load, from.clone(), Repr::F64);
+                            pack.sum_items.push((v, from.clone(), Repr::F64));
+                            Ok(())
+                        })?;
+                        pack.index += parts.len();
+                        continue;
+                    }
                     pack.spread_tuple(self, src, parts, span)?;
+                    continue;
+                }
+                if pack.index == pack.fixed
+                    && pack.sum_items.is_empty()
+                    && pack.sum_direct.is_none()
+                    && pack.is_rest_sum(self)
+                    && let Some(rest_ty) = pack.rest
+                {
+                    let (rv, ct, cr) = self.convert(RValue::Use(src), ty.clone(), Repr::F64, rest_ty, Repr::F64);
+                    let packed = self.materialise(rv, ct, cr);
+                    pack.sum_direct = Some(packed);
                     continue;
                 }
                 // Unpack a dynamic array or open-tuple spread (`fn(...args)`)
@@ -811,6 +945,19 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 pack.add_count(self, Operand::Const(Const::Int(1)));
+                if pack.index >= pack.fixed && pack.is_rest_sum(self) {
+                    let (value, ty, repr) = match pre {
+                        Some(held) => held,
+                        None => {
+                            let (rv, ty, repr) = self.expr(e)?;
+                            let value = self.materialise(rv, ty.clone(), repr);
+                            (self.snapshot(value, &ty, repr, later), ty, repr)
+                        }
+                    };
+                    pack.sum_items.push((value, ty, repr));
+                    pack.index += 1;
+                    continue;
+                }
                 if let Some((want, wr)) = pack.expected(self) {
                     let value = if let Some((op, t, r)) = pre {
                         if pack.index >= pack.fixed
@@ -2761,7 +2908,7 @@ impl<'a> Builder<'a> {
         let (rv, at, ar) = self.expr(e)?;
         // Every other iterable is the array `[...e]` builds.
         let (rv, at, ar) = match at.inner() {
-            Ty::Map(..) | Ty::Class(_) | Ty::FormData(_) | Ty::Headers | Ty::SearchParams => {
+            Ty::Map(..) | Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::FormData(_) | Ty::Headers | Ty::SearchParams => {
                 self.value_as_array(rv, at, ar, span)?
             }
             _ => (rv, at, ar),

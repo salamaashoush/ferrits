@@ -122,6 +122,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_class_is", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_class_base", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_function_property_set", "void", &["ptr", "ptr", "ptr", "ptr"], Flag::NONE),
+    rt("ts_fn_define_prop", "void", &["ptr", "ptr", "ptr", "ptr", "i32"], Flag::UNKNOWN),
     rt("ts_require_property_receiver", "void", &["ptr"], Flag::NONE),
     rt("ts_function_property_get", "ptr", &["ptr", "ptr", "i64"], Flag::UNKNOWN),
     rt("ts_function_props_record", "ptr", &["ptr", "ptr"], Flag::UNKNOWN),
@@ -135,6 +136,9 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_function_property_set_prototype", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_check_initialized", "void", &["ptr", "ptr"], Flag::NONE),
     rt("ts_keys_of_nothing", "ptr", &[], Flag::NONE),
+    rt("ts_object_prototype", "ptr", &[], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_builtin_prototype", "ptr", &["i64"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_proto_of_unknown", "ptr", &["ptr"], Flag::UNKNOWN),
     // A witness: the value that crossed into a structural type, and letting go
     // of one. Slot zero holds the element operations for that value.
     rt("ts_iface_identity", "ptr", &["ptr"], Flag::NOUNWIND),

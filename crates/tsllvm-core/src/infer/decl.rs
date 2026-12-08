@@ -3065,7 +3065,7 @@ impl<'a> Infer<'a> {
     fn key_literal(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
         let Expression::Identifier(id) = e else { return None };
         let sym = self.sym_of(id)?;
-        self.a.var_ty.get(&sym).cloned()
+        self.var_ty_of(sym).cloned()
     }
 
     /// The string an expression names, read rather than typed.
@@ -3094,7 +3094,7 @@ impl<'a> Infer<'a> {
         match e.without_parentheses() {
             Expression::Identifier(id) => {
                 let sym = self.sym_of(id)?;
-                if let Some(t) = self.a.var_ty.get(&sym) {
+                if let Some(t) = self.var_ty_of(sym) {
                     return matches!(
                         t,
                         Ty::StrLit(_) | Ty::UniqueSym(_) | Ty::NumSet(_) | Ty::BoolLit(_)
@@ -3113,7 +3113,7 @@ impl<'a> Infer<'a> {
                 let Expression::Identifier(ns) = &m.object else { return None };
                 let file = self.namespace_file(ns)?;
                 let sym = self.exports[file as usize].get(m.property.name.as_str())?.var?;
-                if let Some(t) = self.a.var_ty.get(&sym) {
+                if let Some(t) = self.var_ty_of(sym) {
                     return matches!(
                         t,
                         Ty::StrLit(_) | Ty::UniqueSym(_) | Ty::NumSet(_) | Ty::BoolLit(_)
@@ -3624,16 +3624,101 @@ impl<'a> Infer<'a> {
                     Some(p) => at.push(p),
                     // A signature that stops short leaves the position absent,
                     // which is what a caller writing fewer arguments passes.
-                    None => at.push(Ty::Undef),
+                    None => {
+                        if s.rest
+                            && let Some(last) = s.params.last()
+                        {
+                            let pos = i.saturating_sub(s.params.len() - 1);
+                            match last.inner() {
+                                Ty::Sum(u) => {
+                                    let members = self.a.sums[*u as usize].members.clone();
+                                    for m in &members {
+                                        match m.inner() {
+                                            Ty::Tuple(tup) => {
+                                                at.push(tup.get(pos).cloned().unwrap_or(Ty::Undef));
+                                            }
+                                            Ty::OpenTuple(ot) => {
+                                                at.push(
+                                                    ot.head
+                                                        .get(pos)
+                                                        .cloned()
+                                                        .unwrap_or_else(|| ot.rest.clone()),
+                                                );
+                                            }
+                                            Ty::Array(e) => at.push((**e).clone()),
+                                            Ty::ArrayMin(inner, _) => match inner.inner() {
+                                                Ty::Array(e) => at.push((**e).clone()),
+                                                _ => at.push(Ty::Undef),
+                                            },
+                                            _ => at.push(Ty::Undef),
+                                        }
+                                    }
+                                }
+                                Ty::OpenTuple(ot) => {
+                                    at.push(
+                                        ot.head
+                                            .get(pos)
+                                            .cloned()
+                                            .unwrap_or_else(|| ot.rest.clone()),
+                                    );
+                                }
+                                Ty::ArrayMin(inner, _) => match inner.inner() {
+                                    Ty::Array(e) => at.push((**e).clone()),
+                                    _ => at.push(Ty::Undef),
+                                },
+                                _ => at.push(Ty::Undef),
+                            }
+                        } else {
+                            at.push(Ty::Undef);
+                        }
+                    }
                 }
             }
             params.push(self.join_types(at)?);
         }
         if has_rest {
             let mut elems: Vec<Ty> = Vec::new();
+            let push_seq = |ty: &Ty, out: &mut Vec<Ty>, allow_tuple: bool| match ty.inner() {
+                Ty::Array(e) => out.push((**e).clone()),
+                Ty::ArrayMin(inner, _) => {
+                    if let Ty::Array(e) = inner.inner() {
+                        out.push((**e).clone());
+                    }
+                }
+                Ty::OpenTuple(ot) => {
+                    out.extend(ot.head.iter().cloned());
+                    out.push(ot.rest.clone());
+                }
+                Ty::Tuple(tup) if allow_tuple => {
+                    out.extend(tup.iter().cloned());
+                }
+                _ => {}
+            };
             for s in &sigs {
-                if s.rest && let Some(Ty::Array(e)) = s.params.last().map(|t| t.inner().clone()) {
-                    elems.push(Arc::unwrap_or_clone(e));
+                if s.rest
+                    && let Some(last) = s.params.last()
+                {
+                    match last.inner() {
+                        Ty::Sum(u) => {
+                            let members = self.a.sums[*u as usize].members.clone();
+                            if !members.is_empty()
+                                && members.iter().all(|m| {
+                                    matches!(
+                                        m.inner(),
+                                        Ty::Tuple(_)
+                                            | Ty::OpenTuple(_)
+                                            | Ty::Array(_)
+                                            | Ty::ArrayMin(..)
+                                    )
+                                })
+                            {
+                                for m in &members {
+                                    push_seq(m, &mut elems, true);
+                                }
+                            }
+                        }
+                        _ => push_seq(last, &mut elems, false),
+                    }
                 }
             }
             // A tuple rest is a fixed arity wearing a rest's syntax and
@@ -4556,7 +4641,7 @@ impl<'a> Infer<'a> {
                 }
             }
             self.ensure_const_type(sym);
-            if let Some(t) = self.a.var_ty.get(&sym) {
+            if let Some(t) = self.var_ty_of(sym) {
                 return Some(t.clone());
             }
             if let Some(t) = self.param_declared.get(&sym) {
@@ -4623,7 +4708,7 @@ impl<'a> Infer<'a> {
                 return Some(t);
             }
             self.ensure_const_type(sym);
-            if let Some(t) = self.a.var_ty.get(&sym) {
+            if let Some(t) = self.var_ty_of(sym) {
                 return Some(t.clone());
             }
         }
@@ -9422,6 +9507,32 @@ impl<'a> Infer<'a> {
                                 (**inner).clone()
                             })
                         };
+                        let preserve_optional_params = |chosen: Ty, other: &Ty| -> Ty {
+                            let merge = |c: &crate::ty::FnTy, o: &crate::ty::FnTy| -> Option<Ty> {
+                                if !c.rest
+                                    && !o.rest
+                                    && o.min_args <= c.params.len()
+                                    && c.params.len() < o.params.len()
+                                {
+                                    let mut merged = c.clone();
+                                    merged.params.extend_from_slice(&o.params[c.params.len()..]);
+                                    Some(Ty::Fn(Arc::new(merged)))
+                                } else {
+                                    None
+                                }
+                            };
+                            match (&chosen, other) {
+                                (Ty::Fn(c), Ty::Fn(o)) => merge(c, o).unwrap_or(chosen),
+                                (Ty::Opt(ci, n), Ty::Opt(oi, _)) => match (&**ci, &**oi) {
+                                    (Ty::Fn(c), Ty::Fn(o)) => {
+                                        let n = *n;
+                                        merge(c, o).map_or(chosen, |t| t.opt_with(n))
+                                    }
+                                    _ => chosen,
+                                },
+                                _ => chosen,
+                            }
+                        };
                         let lhs = strip_opt(&own, &f.ty).unwrap_or_else(|| own.clone());
                         let rhs = strip_opt(&f.ty, &own).unwrap_or_else(|| f.ty.clone());
                         if lhs == rhs {
@@ -9430,10 +9541,10 @@ impl<'a> Infer<'a> {
                                 fields[k].repr = f.repr;
                             }
                         } else if narrower(&rhs, &lhs) || self.compatible_strict(&rhs, &lhs) {
-                            fields[k].ty = rhs;
+                            fields[k].ty = preserve_optional_params(rhs, &lhs);
                             fields[k].repr = f.repr;
                         } else if narrower(&lhs, &rhs) || self.compatible_strict(&lhs, &rhs) {
-                            fields[k].ty = lhs;
+                            fields[k].ty = preserve_optional_params(lhs, &rhs);
                         } else {
                             self.err(
                                 *t,
@@ -9772,7 +9883,21 @@ impl<'a> Infer<'a> {
         {
             return Ty::Array(Arc::new(Ty::Any));
         }
-        if !matches!(t, Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) | Ty::Tuple(_) | Ty::Error) {
+        let ok = match &t {
+            Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) | Ty::Tuple(_) | Ty::Error => true,
+            Ty::Sum(u) => {
+                let members = &self.a.sums[*u as usize].members;
+                !members.is_empty()
+                    && members.iter().all(|m| {
+                        matches!(
+                            m,
+                            Ty::Tuple(_) | Ty::OpenTuple(_) | Ty::Array(_) | Ty::ArrayMin(..)
+                        )
+                    })
+            }
+            _ => false,
+        };
+        if !ok {
             let shown = self.a.show(&t).to_string();
             self.err(rest.span, format!("a rest parameter is an array or a tuple, not `{shown}`"));
         }
@@ -16730,23 +16855,35 @@ impl<'a> Infer<'a> {
                 // key type is the open map.
                 let literal: Option<Vec<String>> = match k.inner() {
                     Ty::StrLit(_) | Ty::StrSet(_) => k.string_literals().map(<[String]>::to_vec),
+                    Ty::UniqueSym(s) => Some(vec![s.clone()]),
                     Ty::NumSet(ns) => Some(ns.iter().map(|n| n.to_string()).collect()),
                     _ => None,
                 };
-                // Keys a type parameter names are built by the generic body a
-                // key at a time, `out[key(x)] ??= []` into a `{}`, so the
-                // value is the open map whatever the parameter is bound to.
-                let parametric = matches!(
-                    args.syntax(0),
-                    Some(TSType::TSTypeReference(r)) if matches!(&r.type_name, TSTypeName::IdentifierReference(id)
-                        if self.type_params.iter().any(|scope| scope.contains_key(id.name.as_str())))
-                );
-                if let Some(names) = literal.filter(|names| !names.is_empty() && !parametric) {
-                    let fields = names
-                        .into_iter()
-                        .map(|name| Field { optional: false, name, ty: v.clone(), repr: Repr::Int })
-                        .collect();
-                    return Some(Ty::Shape(self.intern_spelled(fields)));
+                // Keys an open-constrained type parameter names (e.g. `K extends string`)
+                // are built by the generic body a key at a time, `out[key(x)] ??= []` into
+                // a `{}`, so the value stays the open map even when instantiated at a
+                // literal union. A parameter constrained to a finite literal set
+                // (e.g. `S extends contA | contE`) still produces a closed shape.
+                if let Some(names) = literal.filter(|names| !names.is_empty()) {
+                    let parametric = match args.syntax(0) {
+                        Some(TSType::TSTypeReference(r))
+                            if matches!(&r.type_name, TSTypeName::IdentifierReference(id)
+                                if self.type_params.iter().any(|scope| scope.contains_key(id.name.as_str()))) =>
+                        {
+                            let TSTypeName::IdentifierReference(id) = &r.type_name else {
+                                unreachable!()
+                            };
+                            self.is_open_key_param(r, id.name.as_str())
+                        }
+                        _ => false,
+                    };
+                    if !parametric {
+                        let fields = names
+                            .into_iter()
+                            .map(|name| Field { optional: false, name, ty: v.clone(), repr: Repr::Int })
+                            .collect();
+                        return Some(Ty::Shape(self.intern_spelled(fields)));
+                    }
                 }
                 return Some(Ty::Dict(Arc::new(v)));
             }
@@ -16880,6 +17017,58 @@ impl<'a> Infer<'a> {
             return Some(self.property_key_ty(span));
         }
         None
+    }
+
+    /// Whether the type parameter named by `r` (`name`) has an open constraint
+    /// (`string`, `number`, `PropertyKey`, `any`, `unknown`, etc.) rather than
+    /// a finite literal/unique-symbol constraint.
+    fn is_open_key_param(&mut self, r: &'a TSTypeReference<'a>, name: &str) -> bool {
+        let Some(local) = self.graph.unit(self.file).local_node_id(r.node_id()) else {
+            return true;
+        };
+        let nodes = self.graph.unit(self.file).semantic.nodes();
+        let constraint: Option<Option<&'a TSType<'a>>> = nodes.ancestor_ids(local).find_map(|id| {
+            let tps: Option<&'a TSTypeParameterDeclaration<'a>> = match nodes.kind(id) {
+                oxc_ast::AstKind::Function(f) => f.type_parameters.as_deref(),
+                oxc_ast::AstKind::ArrowFunctionExpression(f) => f.type_parameters.as_deref(),
+                oxc_ast::AstKind::Class(c) => c.type_parameters.as_deref(),
+                oxc_ast::AstKind::TSInterfaceDeclaration(d) => d.type_parameters.as_deref(),
+                oxc_ast::AstKind::TSTypeAliasDeclaration(d) => d.type_parameters.as_deref(),
+                oxc_ast::AstKind::TSMethodSignature(m) => m.type_parameters.as_deref(),
+                oxc_ast::AstKind::TSCallSignatureDeclaration(c) => c.type_parameters.as_deref(),
+                oxc_ast::AstKind::TSConstructSignatureDeclaration(c) => c.type_parameters.as_deref(),
+                oxc_ast::AstKind::TSFunctionType(f) => f.type_parameters.as_deref(),
+                oxc_ast::AstKind::TSConstructorType(f) => f.type_parameters.as_deref(),
+                oxc_ast::AstKind::TSMappedType(m) if m.key.name.as_str() == name => {
+                    return Some(Some(&m.constraint));
+                }
+                _ => None,
+            };
+            tps?.params
+                .iter()
+                .find(|p| p.name.name.as_str() == name)
+                .map(|p| p.constraint.as_ref())
+        });
+        let Some(Some(c)) = constraint else {
+            return true;
+        };
+        if matches!(
+            c,
+            TSType::TSAnyKeyword(_)
+                | TSType::TSUnknownKeyword(_)
+                | TSType::TSStringKeyword(_)
+                | TSType::TSNumberKeyword(_)
+                | TSType::TSSymbolKeyword(_)
+        ) {
+            return true;
+        }
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let ct = self.resolve(c);
+        self.quiet = quiet;
+        !matches!(
+            ct.inner(),
+            Ty::StrLit(_) | Ty::StrSet(_) | Ty::NumSet(_) | Ty::UniqueSym(_)
+        )
     }
 }
 

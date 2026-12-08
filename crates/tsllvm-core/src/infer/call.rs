@@ -5474,6 +5474,9 @@ impl<'a> Infer<'a> {
         let classes = self.classes_behind(&held, member);
         let [class] = classes.as_slice() else {
             if classes.len() > 1 {
+                if self.compatible(&held, &Ty::Unknown) {
+                    return None;
+                }
                 self.err(
                     asserted.span,
                     format!(
@@ -8527,7 +8530,7 @@ impl<'a> Infer<'a> {
             {
                 return t;
             }
-            let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
+            let shadowed = self.sym_of(id).is_some_and(|s| self.var_ty_of(s).is_some());
             let is_top_level = {
                 let scoping = self.sem().scoping();
                 id.reference_id
@@ -9903,6 +9906,190 @@ impl<'a> Infer<'a> {
             Flat::Rest(_, _, minimum) => *minimum,
             _ => 1,
         }).sum();
+        let rest_sum = sig.rest_type().and_then(|rest| {
+            let Ty::Sum(u) = rest.inner() else { return None };
+            let members = self.a.sums.get(*u as usize)?.members.clone();
+            (!members.is_empty() && members.iter().all(|m| matches!(m.inner(), Ty::Tuple(_) | Ty::Array(_))))
+                .then_some((rest.clone(), members))
+        });
+        if let Some((rest_ty, sum_members)) = rest_sum {
+            let rest_member_takes = |m: &Ty, k: usize| -> bool {
+                k >= m.minimum_len()
+                    && match m.peel_opt() {
+                        Ty::Tuple(parts) => k <= parts.len(),
+                        _ => true,
+                    }
+            };
+            let rest_member_elem = |m: &Ty, j: usize| -> Option<Ty> {
+                match m.peel_opt() {
+                    Ty::Tuple(parts) => parts.get(j).cloned(),
+                    Ty::OpenTuple(o) => Some(o.head.get(j).unwrap_or(&o.rest).clone()),
+                    _ => match m.inner() {
+                        Ty::Array(e) => Some((**e).clone()),
+                        _ => None,
+                    },
+                }
+            };
+            let sum_min_rest = sum_members.iter().map(Ty::minimum_len).min().unwrap_or(0);
+            let min = if sum_min_rest == 0 { sig.min_args } else { sig.min_args.max(fixed + sum_min_rest) };
+            let sum_max = sum_members
+                .iter()
+                .map(|m| match m.peel_opt() {
+                    Ty::Tuple(parts) => Some(parts.len()),
+                    _ => None,
+                })
+                .try_fold(0usize, |acc, v| v.map(|x| acc.max(x)))
+                .map(|m| fixed + m);
+            let mut arity_errored = false;
+            if n < min && !dynamic_spread {
+                self.err(span, format!("{what} expects at least {min} argument(s), got {n}"));
+                arity_errored = true;
+            } else if !unknown_len
+                && let Some(max) = sum_max
+                && n > max
+                && !self.cast_arity.is_some_and(|cast| n <= cast)
+            {
+                let want = if min == max { max.to_string() } else { format!("{min}..{max}") };
+                self.err(span, format!("{what} expects {want} argument(s), got {n}"));
+                arity_errored = true;
+            }
+            let fixed_end = fixed.min(flat.len());
+            for (i, arg) in flat[..fixed_end].iter().enumerate() {
+                let want = sig.argument_type(i).cloned();
+                let got = match arg {
+                    Flat::Expr(e) => {
+                        let got = self.tc_expr(e, want.as_ref());
+                        if let Some(want) = &want { self.check_assign(e.span(), &got, want); }
+                        got
+                    }
+                    Flat::Spread(sp, ty) => {
+                        if let Some(want) = &want { self.check_assign(*sp, ty, want); }
+                        ty.clone()
+                    }
+                    Flat::Rest(sp, ty, _) => {
+                        if is_js || matches!(ty.inner(), Ty::Any) {
+                            for j in i..fixed {
+                                if let Some(w) = sig.argument_type(j) {
+                                    if matches!(ty.inner(), Ty::Any | Ty::Unknown) {
+                                        self.compatible(ty, w);
+                                    } else {
+                                        self.check_assign(*sp, ty, w);
+                                    }
+                                }
+                                if let Some(expected) = abi.as_ref().and_then(|abi| abi.argument_type(j)) {
+                                    self.compatible(ty, expected);
+                                }
+                            }
+                        } else {
+                            self.err(*sp, "a spread argument must either have a tuple type or be passed to a rest parameter");
+                        }
+                        ty.clone()
+                    }
+                };
+                if let Some(expected) = abi.as_ref().and_then(|abi| abi.argument_type(i)) {
+                    self.compatible(&got, expected);
+                }
+            }
+            let rest_flat = &flat[fixed_end..];
+            if !rest_flat.is_empty() {
+                if !unknown_len {
+                    let k = rest_flat.len();
+                    let candidates: Vec<&Ty> = sum_members.iter().filter(|m| rest_member_takes(m, k)).collect();
+                    if candidates.is_empty() {
+                        if !arity_errored {
+                            self.err(span, format!("{what} has no rest signature taking {n} argument(s)"));
+                        }
+                        for arg in rest_flat {
+                            if let Flat::Expr(e) = arg {
+                                self.tc_expr(e, None);
+                            }
+                        }
+                    } else {
+                        let chosen = if candidates.len() == 1 {
+                            candidates[0].clone()
+                        } else {
+                            let quiet = std::mem::replace(&mut self.quiet, true);
+                            let prev_q = self.quiet_errors;
+                            let prev_e = self.errors.len();
+                            let mut hit = None;
+                            for cand in &candidates {
+                                let q_before = self.quiet_errors;
+                                let ok = rest_flat.iter().enumerate().all(|(j, arg)| {
+                                    let Some(want) = rest_member_elem(cand, j) else { return false };
+                                    match arg {
+                                        Flat::Expr(e) => {
+                                            let got = self.tc_expr(e, Some(&want));
+                                            self.quiet_errors == q_before && self.compatible(&got, &want)
+                                        }
+                                        Flat::Spread(_, ty) => self.compatible(ty, &want),
+                                        Flat::Rest(..) => false,
+                                    }
+                                });
+                                if ok && self.quiet_errors == q_before {
+                                    hit = Some((*cand).clone());
+                                    break;
+                                }
+                            }
+                            self.quiet = quiet;
+                            self.quiet_errors = prev_q;
+                            self.errors.truncate(prev_e);
+                            hit.unwrap_or_else(|| candidates[0].clone())
+                        };
+                        let _ = self.compatible(&chosen, &rest_ty);
+                        for (j, arg) in rest_flat.iter().enumerate() {
+                            let want = rest_member_elem(&chosen, j);
+                            let got = match arg {
+                                Flat::Expr(e) => {
+                                    let got = self.tc_expr(e, want.as_ref());
+                                    if let Some(want) = &want { self.check_assign(e.span(), &got, want); }
+                                    got
+                                }
+                                Flat::Spread(sp, ty) => {
+                                    if let Some(want) = &want { self.check_assign(*sp, ty, want); }
+                                    ty.clone()
+                                }
+                                Flat::Rest(_, ty, _) => ty.clone(),
+                            };
+                            if let Some(expected) = abi.as_ref().and_then(|abi| abi.argument_type(fixed + j)) {
+                                self.compatible(&got, expected);
+                            }
+                        }
+                    }
+                } else {
+                    let forwarded = rest_flat.len() == 1
+                        && matches!(arguments.last(), Some(Argument::SpreadElement(_)))
+                        && if let Some(Argument::SpreadElement(sp)) = arguments.last() {
+                            let spread_ty = self.ty_at(sp.argument.node_id());
+                            self.compatible(&spread_ty, &rest_ty)
+                        } else {
+                            false
+                        };
+                    if !forwarded {
+                        let array_arm = sum_members
+                            .iter()
+                            .find(|m| matches!(m.inner(), Ty::Array(_)))
+                            .cloned();
+                        for (j, arg) in rest_flat.iter().enumerate() {
+                            let want = array_arm.as_ref().and_then(|m| rest_member_elem(m, j));
+                            match arg {
+                                Flat::Expr(e) => {
+                                    let got = self.tc_expr(e, want.as_ref());
+                                    if let Some(want) = &want { self.check_assign(e.span(), &got, want); }
+                                }
+                                Flat::Spread(sp, ty) | Flat::Rest(sp, ty, _) => {
+                                    if let Some(want) = &want {
+                                        self.check_assign(*sp, ty, want);
+                                    } else if !dynamic_spread {
+                                        self.err(*sp, "a spread argument must either have a tuple type or be passed to a rest parameter");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let min = sig.required_count();
         if n < min && !dynamic_spread {
             self.err(span, format!("{what} expects at least {min} argument(s), got {n}"));

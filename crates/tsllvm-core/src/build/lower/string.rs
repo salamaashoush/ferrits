@@ -21,6 +21,51 @@ pub fn identity<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok(b.convert(RValue::Use(recv), Ty::Str, Repr::F64, &ty, repr))
 }
 
+/// `String.prototype.valueOf` held as a value (`String.prototype.valueOf.call(x)`).
+/// Returns the primitive string if `this` is a string, otherwise throws `TypeError`.
+pub fn proto_value_of_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((recv, _, _)) = values.first() else {
+        return err(b.file, span, "`String.prototype.valueOf` needs a receiver");
+    };
+    let out = b.temp(Ty::Str, Repr::F64);
+    let (bad, check, join) = (b.fresh(), b.fresh(), b.fresh());
+    let is_nullish = b.is_nullish(recv.clone(), &Ty::Unknown);
+    b.terminate(Term::If { cond: is_nullish, then: bad, else_: check });
+    b.start(check);
+    if let Some((_, str_tag)) = b.a.slot_of(&Ty::Unknown, &Ty::Str) {
+        let tag = b.into_temp(RValue::SumTag(recv.clone()), Ty::Num, Repr::Int);
+        let is_str = b.into_temp(
+            RValue::Binary(BinOp::Eq, tag, Operand::Const(Const::Int(i64::from(str_tag)))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let hit = b.fresh();
+        b.terminate(Term::If { cond: is_str, then: hit, else_: bad });
+        b.start(hit);
+        let raw = b.into_temp(b.sum_get(&Ty::Unknown, &Ty::Str, recv.clone()), Ty::Str, Repr::F64);
+        let val = if b.a.string_objects {
+            b.rt_call("ts_string_primitive", vec![raw], Ty::Str, Repr::F64)
+        } else {
+            RValue::Use(raw)
+        };
+        b.emit(StmtKind::Assign(Place::Local(out), val));
+        b.terminate(Term::Goto(join));
+    } else {
+        b.terminate(Term::Goto(bad));
+    }
+    b.start(bad);
+    let msg = Operand::Const(Const::Str(b.intern("String.prototype.valueOf requires that 'this' be a String")));
+    let throws = b.rt_call("ts_type_error", vec![msg], Ty::Void, Repr::Int);
+    b.emit(StmtKind::Eval(throws));
+    b.terminate(Term::Unreachable);
+    b.start(join);
+    Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64))
+}
+
 /// `normalize`, with a canonical form written at the call taken apart.
 ///
 /// NFC and NFD take `ts_str_canonical`, because their tables are compiled

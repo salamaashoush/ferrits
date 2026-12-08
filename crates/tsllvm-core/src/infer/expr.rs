@@ -354,6 +354,29 @@ impl<'a> Infer<'a> {
                 }
                 Some((yielded, returned))
             }
+            Ty::Union(_) | Ty::Sum(_) => {
+                let members = self
+                    .a
+                    .tagged_members(subject.inner())
+                    .or_else(|| self.a.layout_members(subject.inner()))?;
+                if members.is_empty() {
+                    return None;
+                }
+                let mut yielded = Vec::new();
+                let mut returned = Vec::new();
+                for m in &members {
+                    let (y, r) = self.delegated(m, span)?;
+                    if y != Ty::Never {
+                        yielded.push(y);
+                    }
+                    if r != Ty::Never {
+                        returned.push(r);
+                    }
+                }
+                let y = if yielded.is_empty() { Ty::Never } else { self.join_types(yielded)? };
+                let r = if returned.is_empty() { Ty::Never } else { self.join_types(returned)? };
+                Some((y, r))
+            }
             _ => None,
         }
     }
@@ -1722,6 +1745,30 @@ impl<'a> Infer<'a> {
                         return Ty::Str;
                     }
                     self.rollback_errors(mark);
+                }
+                // An unshadowed builtin global constructor (`typeof MessageChannel`,
+                // `typeof SharedArrayBuffer`, etc.) answers `"function"` without
+                // requiring a runtime value for the constructor itself.
+                if u.operator == UnaryOperator::Typeof
+                    && let Expression::Identifier(id) = u.argument.without_parentheses()
+                    && self.sym_of(id).is_none()
+                    && !self.a.ext_globals.contains_key(id.name.as_str())
+                    && crate::api::globalthis::NODE_GLOBALS.contains(&id.name.as_str())
+                    && (crate::ty::builtin_named(id.name.as_str()).is_some()
+                        || matches!(
+                            id.name.as_str(),
+                            "BigInt"
+                                | "Symbol"
+                                | "Function"
+                                | "Object"
+                                | "Array"
+                                | "String"
+                                | "Number"
+                                | "Boolean"
+                                | "Proxy"
+                        ))
+                {
+                    return Ty::StrLit("function".into());
                 }
                 // `typeof window` where nothing binds the name and this
                 // runtime has no global of it. JavaScript answers
@@ -3403,7 +3450,34 @@ impl<'a> Infer<'a> {
                         continue;
                     }
                     written_out.push(name.clone());
-                    let fhint = want.as_ref().and_then(|w| w.field(&name)).map(|(_, f)| f.ty.clone());
+                    let fhint = want
+                        .as_ref()
+                        .and_then(|w| w.field(&name))
+                        .map(|(_, f)| f.ty.clone())
+                        .or_else(|| match hint.map(Ty::inner) {
+                            Some(Ty::Gen(y, r, s)) if name == super::ITERATOR => {
+                                Some(Ty::Fn(Arc::new(crate::ty::FnTy::new(
+                                    Vec::new(),
+                                    Ty::Gen(Arc::clone(y), Arc::clone(r), Arc::clone(s)),
+                                ))))
+                            }
+                            Some(Ty::Gen(y, r, s)) if name == "next" => {
+                                let ret = if matches!(r.inner(), Ty::Void) {
+                                    Ty::Undef
+                                } else {
+                                    (**r).clone()
+                                };
+                                let step = self.native_step_type(y, ret);
+                                let params = match literal_method(pr) {
+                                    Some(f) if f.params.items.is_empty() && f.params.rest.is_none() => {
+                                        Vec::new()
+                                    }
+                                    _ => vec![(**s).clone().opt()],
+                                };
+                                Some(Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(params, step, 0, false))))
+                            }
+                            _ => None,
+                        });
                     // A method takes the object it is called on as `this`,
                     // which is the layout this literal is about to be, so
                     // its body waits until the other properties have said
@@ -4572,12 +4646,24 @@ impl<'a> Infer<'a> {
                 let any_function = |a: &Ty, b: &Ty| {
                     matches!((a, b), (Ty::Fn(f), Ty::Fn(_)) if **f == crate::ty::FnTy::any_fn())
                 };
+                let obj_proto = |a: &Ty, b: &Ty| {
+                    matches!(a, Ty::Module(Dep::Builtin("Object.prototype")))
+                        && matches!(
+                            b,
+                            Ty::Unknown
+                                | Ty::Null
+                                | Ty::Undef
+                                | Ty::Module(Dep::Builtin("Object.prototype"))
+                        )
+                };
                 let overlaps = self.compatible(&l, &r)
                     || self.compatible(&r, &l)
                     || self.compatible(&li, &ri)
                     || self.compatible(&ri, &li)
                     || any_function(&li, &ri)
-                    || any_function(&ri, &li);
+                    || any_function(&ri, &li)
+                    || obj_proto(&li, &ri)
+                    || obj_proto(&ri, &li);
                 // Two literals of one primitive inside a generic body, where
                 // `ev === "data"` was written against an `E` and this instance
                 // has `E` at `"custom"`: the test answers false here, and
@@ -4651,20 +4737,25 @@ impl<'a> Infer<'a> {
                         }
                     }
                     Ty::Class(c) => {
-                        let Some(name) = string_literal(&b.left) else {
-                            self.err(b.span, "`in` over a class needs a literal property name");
-                            return Ty::Bool;
-                        };
-                        // An error's attached properties are there only where
-                        // something set them, and so is any other property a
-                        // value of the class may be without: the object's
-                        // presence bits answer it.
-                        if !self.a.attached_error_property(c, &name)
-                            && !self.a.error_stack(c, &name)
-                            && self.a.classes.get(c).and_then(|ci| ci.field(&name))
-                                .is_some_and(|(_, f)| f.ty.is_opt())
-                        {
-                            self.a.observed_class_properties.insert(c.clone());
+                        if let Some(name) = string_literal(&b.left) {
+                            // An error's attached properties are there only where
+                            // something set them, and so is any other property a
+                            // value of the class may be without: the object's
+                            // presence bits answer it.
+                            if !self.a.attached_error_property(c, &name)
+                                && !self.a.error_stack(c, &name)
+                                && self.a.classes.get(c).and_then(|ci| ci.field(&name))
+                                    .is_some_and(|(_, f)| f.ty.is_opt())
+                            {
+                                self.a.observed_class_properties.insert(c.clone());
+                            }
+                        } else {
+                            let keys = self.a.tagged_members(&l).unwrap_or_else(|| vec![l.clone()]);
+                            if !keys.iter().all(|key| matches!(key.widen_lits(), Ty::Str | Ty::Num)) {
+                                self.err(b.left.span(), "computed property checks need a string or number key here");
+                            } else {
+                                self.a.observed_class_properties.insert(c.clone());
+                            }
                         }
                     }
                     // A discriminated union answers this from its layout: the
@@ -5562,7 +5653,7 @@ impl<'a> Infer<'a> {
             return self.tc_sql_template(t);
         }
         if let Expression::Identifier(id) = t.tag.without_parentheses()
-            && !self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s))
+            && !self.sym_of(id).is_some_and(|s| self.var_ty_of(s).is_some())
             && let Some(sig) = self.fn_sig(id.name.as_str()).cloned()
         {
             let Some(first) = sig.params.first() else {
@@ -5943,7 +6034,7 @@ impl<'a> Infer<'a> {
             return self.a.enum_scope[f as usize].get(m.property.name.as_str()).cloned();
         }
         let Expression::Identifier(id) = e else { return None };
-        if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) {
+        if self.sym_of(id).is_some_and(|s| self.var_ty_of(s).is_some()) {
             return None;
         }
         self.a.enum_scope[self.file as usize].get(id.name.as_str()).cloned()
@@ -5979,7 +6070,7 @@ impl<'a> Infer<'a> {
     /// is not `net.Server`.
     pub(super) fn builtin_value(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
         let Expression::Identifier(id) = e else { return None };
-        if self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) || self.class_value(e).is_some() {
+        if self.sym_of(id).is_some_and(|s| self.var_ty_of(s).is_some()) || self.class_value(e).is_some() {
             return None;
         }
         if id.name == "FormData" {
@@ -8137,9 +8228,7 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_seq(&mut self, stmts: &'a [Statement<'a>]) {
-        for st in stmts {
-            self.tc_stmt(st);
-        }
+        self.tc_seq_checked(stmts);
     }
 
     /// One arm of a ternary rebuilt at the other arm's layout.

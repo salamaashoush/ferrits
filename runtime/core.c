@@ -1765,6 +1765,22 @@ static int64_t fn_underlying_kind(void *f) {
 }
 
 TsString *ts_fn_name(void *f) {
+  if (f && f != tsi_null && tsi_unknown_ready()) {
+    TsClosureRef *c = ts_closure_identity(f);
+    TsMap *own = ts_function_property_map_child(c);
+    if (own) {
+      TsString key = {.rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = 4, .data = "name", .u16len = 4, .hash = 0};
+      uint64_t *slot = ts_map_slot_str(own, &key);
+      if (slot) {
+        void *val = tsi_word_ptr(*slot);
+        if (val && tsi_unknown_slot[(uintptr_t)val & 7] == TSI_UNK_STR) {
+          TsString *s = (TsString *)((uintptr_t)val & ~(uintptr_t)7);
+          ts_str_dup(s);
+          return s;
+        }
+      }
+    }
+  }
   const TsFnMeta *m = fn_meta(f);
   if (m && m->kind == FN_BOUND) {
     TsString *bound = ts_str_new_lit("bound ");
@@ -1778,6 +1794,20 @@ TsString *ts_fn_name(void *f) {
 }
 
 double ts_fn_length(void *f) {
+  if (f && f != tsi_null && tsi_unknown_ready()) {
+    TsClosureRef *c = ts_closure_identity(f);
+    TsMap *own = ts_function_property_map_child(c);
+    if (own) {
+      TsString key = {.rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = 6, .data = "length", .u16len = 6, .hash = 0};
+      uint64_t *slot = ts_map_slot_str(own, &key);
+      if (slot) {
+        void *val = tsi_word_ptr(*slot);
+        if (val && tsi_unknown_slot[(uintptr_t)val & 7] == TSI_UNK_NUM) {
+          return tsi_num_get(val);
+        }
+      }
+    }
+  }
   const TsFnMeta *m = fn_meta(f);
   if (m && m->kind == FN_BOUND) {
     const double left = ts_fn_length(fn_bound_target(f)) - (double)m->length;
@@ -1952,6 +1982,16 @@ void ts_function_property_set(void *value, TsString *name, void *property,
   ts_map_set_value(function_property_map(closure, ops), 0, name, (uint64_t)(uintptr_t)property);
 }
 
+void ts_fn_define_prop(void *value, TsString *name, void *property,
+                       const TsElemOps *ops, int32_t enumerable);
+void ts_fn_define_prop(void *value, TsString *name, void *property,
+                       const TsElemOps *ops, int32_t enumerable) {
+  TsClosureRef *closure = function_property_receiver(value);
+  TsMap *own = function_property_map(closure, ops);
+  ts_map_set_value(own, 0, name, (uint64_t)(uintptr_t)property);
+  tsi_map_set_enumerable(own, name, enumerable);
+}
+
 static void function_property_initialize(TsClosureRef *closure, TsString *name) {
   if (closure->prototype_desc == -1 || name->len != 9 ||
       memcmp(ts_str_flatten(name), "prototype", 9) != 0 ||
@@ -2102,6 +2142,118 @@ void ts_function_property_set_prototype(void *value, void *parent,
 // a pointer so the call sits where the list of names would have.
 void *ts_keys_of_nothing(void) {
   tsi_throw_named("TypeError", "Cannot convert undefined or null to object");
+}
+
+// Canonical persistent prototype singletons for `Object.prototype` and builtin
+// / class prototypes. Each is a persistent (`TS_RC_PERSISTENT`) `TsMap` tagged
+// under `TSI_UNK_REC` so `dup`/`drop` are no-ops (safe under `--rc-check`),
+// `typeof` is `"object"`, `===` is pointer identity, and `Object.getPrototypeOf`
+// walks cleanly: instance -> builtin/class proto -> Object.prototype -> null.
+enum {
+  TSI_PROTO_GENERIC = 0,
+  TSI_PROTO_ARRAY = 1,
+  TSI_PROTO_STRING = 2,
+  TSI_PROTO_NUMBER = 3,
+  TSI_PROTO_BOOLEAN = 4,
+  TSI_PROTO_FUNCTION = 5,
+  TSI_PROTO_DATE = 6,
+  TSI_PROTO_REGEXP = 7,
+  TSI_PROTO_MAP = 8,
+  TSI_PROTO_SET = 9,
+  TSI_PROTO_ERROR = 10,
+  TSI_PROTO_SYMBOL = 11,
+  TSI_PROTO_BIGINT = 12,
+  TSI_PROTO_TYPED_ARRAY = 13,
+  TSI_PROTO_PROMISE = 14,
+  TSI_PROTO__N = 16
+};
+
+typedef struct ProtoSentinelTable {
+  TsMap *object_proto;
+  TsMap *builtins[TSI_PROTO__N];
+  TsMap **classes;
+  int64_t classes_cap;
+} ProtoSentinelTable;
+
+TSI_PER_THREAD(ProtoSentinelTable, proto_sentinels, {0});
+
+static TsMap *make_proto_sentinel(void) {
+  TsMap *m = ts_map_new(1, &ts_elem_str, tsi_unknown_ops);
+  tsi_map_persist(m);
+  return m;
+}
+
+static TsMap *object_proto_raw(void) {
+  ProtoSentinelTable *t = TSI_HERE(proto_sentinels);
+  if (!t->object_proto) t->object_proto = make_proto_sentinel();
+  return t->object_proto;
+}
+
+void *ts_object_prototype(void);
+void *ts_object_prototype(void) {
+  return tsi_unknown(object_proto_raw(), TSI_UNK_REC);
+}
+
+void *ts_builtin_prototype(int64_t kind);
+void *ts_builtin_prototype(int64_t kind) {
+  ProtoSentinelTable *t = TSI_HERE(proto_sentinels);
+  if (kind < 0) kind = TSI_PROTO_GENERIC;
+  if (kind < TSI_PROTO__N) {
+    if (!t->builtins[kind]) t->builtins[kind] = make_proto_sentinel();
+    return tsi_unknown(t->builtins[kind], TSI_UNK_REC);
+  }
+  int64_t idx = kind - TSI_PROTO__N;
+  if (idx >= t->classes_cap) {
+    int64_t cap = t->classes_cap ? t->classes_cap * 2 : 16;
+    while (cap <= idx) cap *= 2;
+    TsMap **grown = calloc((size_t)cap, sizeof(TsMap *));
+    if (!grown) trap("out of memory allocating prototype table");
+    if (t->classes) {
+      memcpy(grown, t->classes, (size_t)t->classes_cap * sizeof(TsMap *));
+      free(t->classes);
+    }
+    t->classes = grown;
+    t->classes_cap = cap;
+  }
+  if (!t->classes[idx]) t->classes[idx] = make_proto_sentinel();
+  return tsi_unknown(t->classes[idx], TSI_UNK_REC);
+}
+
+static int is_builtin_proto_map(const ProtoSentinelTable *t, const void *bare) {
+  for (int i = 0; i < TSI_PROTO__N; i++) {
+    if (t->builtins[i] == bare) return 1;
+  }
+  for (int64_t i = 0; i < t->classes_cap; i++) {
+    if (t->classes[i] == bare) return 1;
+  }
+  return 0;
+}
+
+void *ts_proto_of_unknown(void *u);
+void *ts_proto_of_unknown(void *u) {
+  if (!u) tsi_throw_named("TypeError", "Cannot convert undefined or null to object");
+  const int slot = tsi_unknown_slot[(uintptr_t)u & 7];
+  if (slot == TSI_UNK_NULL)
+    tsi_throw_named("TypeError", "Cannot convert undefined or null to object");
+  void *bare = (void *)((uintptr_t)u & ~(uintptr_t)7);
+  switch (slot) {
+    case TSI_UNK_REC: {
+      ProtoSentinelTable *t = TSI_HERE(proto_sentinels);
+      if (t->object_proto && bare == t->object_proto)
+        return tsi_unknown(tsi_null, TSI_UNK_NULL);
+      if (is_builtin_proto_map(t, bare))
+        return ts_object_prototype();
+      if (ts_map_is_null_proto((const TsMap *)bare))
+        return tsi_unknown(tsi_null, TSI_UNK_NULL);
+      return ts_object_prototype();
+    }
+    case TSI_UNK_ARR: return ts_builtin_prototype(TSI_PROTO_ARRAY);
+    case TSI_UNK_STR: return ts_builtin_prototype(TSI_PROTO_STRING);
+    case TSI_UNK_NUM: return ts_builtin_prototype(TSI_PROTO_NUMBER);
+    case TSI_UNK_BOOL: return ts_builtin_prototype(TSI_PROTO_BOOLEAN);
+    case TSI_UNK_DESC: return ts_builtin_prototype(TSI_PROTO_GENERIC);
+    default: return ts_object_prototype();
+  }
 }
 
 void ts_check_initialized(void *value, TsString *message) {

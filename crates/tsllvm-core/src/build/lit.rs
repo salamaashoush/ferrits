@@ -4342,8 +4342,12 @@ impl<'a> Builder<'a> {
             Ty::Map(k, v) => Ty::tuple(vec![(**k).clone(), (**v).clone()]),
             Ty::Set(e) | Ty::Gen(e, ..) | Ty::Iter(e) => (**e).clone(),
             Ty::FormData(value) => Ty::tuple(vec![Ty::Str, Ty::Sum(*value)]),
-            Ty::Class(c) => match self.a.iterator_method(c, false) {
-                Some((_, e)) => e,
+            Ty::Class(c) => match self.a.iterator_method(c, false).map(|(_, e)| e).or_else(|| self.sync_iterable_elem_of(&t)) {
+                Some(e) => e,
+                None => return Ok((rv, t, r)),
+            },
+            Ty::Shape(_) | Ty::Iface(_) => match self.sync_iterable_elem_of(&t) {
+                Some(e) => e,
                 None => return Ok((rv, t, r)),
             },
             _ => return Ok((rv, t, r)),
@@ -4387,7 +4391,44 @@ impl<'a> Builder<'a> {
                         e,
                         if matches!(ty, Ty::Iter(_)) { SyncIterator::Iterator } else { SyncIterator::Generator },
                     )),
-                    None => return err(self.file, span, format!("`{cname}` has no `[Symbol.iterator]` to walk")),
+                    None => {
+                        if let Some(elem) = self.sync_iterable_elem_of(st) {
+                            let has_iter = self.a.iterator_of(st).is_some();
+                            let gen_ty = Ty::Gen(Arc::new(elem.clone()), Arc::new(Ty::Undef), Arc::new(Ty::Unknown));
+                            let start = self.sync_protocol_generator(st, &gen_ty, has_iter, span)?;
+                            let rv = self.call_with(Callee::Static(start), vec![src.clone()], gen_ty.clone(), Repr::F64);
+                            let g = self.materialise(rv, gen_ty, Repr::F64);
+                            Some((g, elem, SyncIterator::Generator))
+                        } else {
+                            return err(self.file, span, format!("`{cname}` has no `[Symbol.iterator]` to walk"));
+                        }
+                    }
+                }
+            }
+            Ty::Shape(_) | Ty::Iface(_) => {
+                if self.a.iterator_of(st).is_some() {
+                    let (held, held_ty, _) =
+                        self.call_protocol_member(src.clone(), st, crate::infer::ITERATOR, Vec::new(), span)?;
+                    match held_ty.inner() {
+                        Ty::Gen(e, ..) => Some((held, (**e).clone(), SyncIterator::Generator)),
+                        Ty::Iter(e) => Some((held, (**e).clone(), SyncIterator::Iterator)),
+                        _ => {
+                            let elem = self.sync_iterable_elem_of(st).unwrap_or(Ty::Unknown);
+                            let gen_ty = Ty::Gen(Arc::new(elem.clone()), Arc::new(Ty::Undef), Arc::new(Ty::Unknown));
+                            let start = self.sync_protocol_generator(&held_ty, &gen_ty, false, span)?;
+                            let rv = self.call_with(Callee::Static(start), vec![held], gen_ty.clone(), Repr::F64);
+                            let g = self.materialise(rv, gen_ty, Repr::F64);
+                            Some((g, elem, SyncIterator::Generator))
+                        }
+                    }
+                } else if let Some(elem) = self.sync_iterable_elem_of(st) {
+                    let gen_ty = Ty::Gen(Arc::new(elem.clone()), Arc::new(Ty::Undef), Arc::new(Ty::Unknown));
+                    let start = self.sync_protocol_generator(st, &gen_ty, false, span)?;
+                    let rv = self.call_with(Callee::Static(start), vec![src.clone()], gen_ty.clone(), Repr::F64);
+                    let g = self.materialise(rv, gen_ty, Repr::F64);
+                    Some((g, elem, SyncIterator::Generator))
+                } else {
+                    None
                 }
             }
             _ => None,

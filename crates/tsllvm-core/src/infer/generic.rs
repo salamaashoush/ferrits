@@ -736,44 +736,71 @@ impl<'a> Infer<'a> {
         let mut keys: Vec<(String, String)> = self.generic_methods.keys().cloned().collect();
         keys.sort();
         for (cname, prop) in keys {
-            let Some(ci) = self.a.classes.get(&cname) else { continue };
-            if ci.polymorphic || ci.methods.contains_key(&prop) {
-                continue;
-            }
-            // Only a class that says it implements something is read
-            // through a view by declaration, and a body instantiated at
-            // bounds no call asked for may not compile at them.
-            let implements = self.a.class_declarations.get(&cname)
-                .and_then(|(f, node, _)| self.graph.unit(*f).class_at(*node))
-                .is_some_and(|c| !c.implements.is_empty());
-            if !implements {
-                continue;
-            }
-            let (file, m) = self.generic_methods[&(cname.clone(), prop.clone())];
-            let Some(ps) = m.value.type_parameters.as_ref() else { continue };
-            let params = type_params_of(ps);
-            let outer = self.class_args.get(&cname).cloned().unwrap_or_default();
-            let save = self.file;
-            self.file = file;
-            self.type_params.push(outer.clone());
-            let mut args: HashMap<String, Ty> = HashMap::default();
-            for p in &params {
-                let t = match p.constraint {
-                    Some(c) => {
-                        let quiet = std::mem::replace(&mut self.quiet, true);
-                        let t = self.resolve(c);
-                        self.quiet = quiet;
-                        t
-                    }
-                    None => Ty::Unknown,
-                };
-                args.insert(p.name.clone(), if t == Ty::Error { Ty::Unknown } else { t });
-            }
-            self.type_params.pop();
-            self.file = save;
-            if let Some(member) = self.method_instance(&cname, &prop, file, m, outer, args) {
-                self.a.bound_methods.insert((cname, prop), member);
-            }
+            self.bound_method_instance(&cname, &prop);
+        }
+    }
+
+    pub(super) fn bound_method_instances_for(&mut self, cname: &str) {
+        let mut props: Vec<String> = self
+            .generic_methods
+            .keys()
+            .filter(|(c, _)| c == cname)
+            .map(|(_, p)| p.clone())
+            .collect();
+        props.sort();
+        for prop in props {
+            self.bound_method_instance(cname, &prop);
+        }
+    }
+
+    fn bound_method_instance(&mut self, cname: &str, prop: &str) {
+        if self.a.bound_methods.contains_key(&(cname.to_string(), prop.to_string())) {
+            return;
+        }
+        let Some(ci) = self.a.classes.get(cname) else { return };
+        if ci.polymorphic || ci.methods.contains_key(prop) {
+            return;
+        }
+        // Only a class that says it implements something is read
+        // through a view by declaration, and a body instantiated at
+        // bounds no call asked for may not compile at them.
+        let implements = self
+            .a
+            .class_declarations
+            .get(cname)
+            .and_then(|(f, node, _)| self.graph.unit(*f).class_at(*node))
+            .is_some_and(|c| !c.implements.is_empty());
+        if !implements {
+            return;
+        }
+        let Some(&(file, m)) = self.generic_methods.get(&(cname.to_string(), prop.to_string())) else {
+            return;
+        };
+        let Some(ps) = m.value.type_parameters.as_ref() else { return };
+        let params = type_params_of(ps);
+        let outer = self.class_args.get(cname).cloned().unwrap_or_default();
+        let save = self.file;
+        let save_params = std::mem::take(&mut self.type_params);
+        self.file = file;
+        self.type_params.push(outer.clone());
+        let mut args: HashMap<String, Ty> = HashMap::default();
+        for p in &params {
+            let t = match p.constraint {
+                Some(c) => {
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let t = self.resolve(c);
+                    self.quiet = quiet;
+                    t
+                }
+                None => Ty::Unknown,
+            };
+            args.insert(p.name.clone(), if t == Ty::Error { Ty::Unknown } else { t });
+        }
+        self.type_params.pop();
+        self.type_params = save_params;
+        self.file = save;
+        if let Some(member) = self.method_instance(cname, prop, file, m, outer, args) {
+            self.a.bound_methods.insert((cname.to_string(), prop.to_string()), member);
         }
     }
 
@@ -1672,8 +1699,19 @@ impl<'a> Infer<'a> {
     ) {
         match want {
             TSType::TSArrayType(a) => {
-                if let Ty::Array(e) = got.inner() {
-                    let e = (**e).clone();
+                let elem = match got.inner() {
+                    Ty::Array(e) => Some((**e).clone()),
+                    Ty::ArrayMin(inner, _) => match inner.inner() {
+                        Ty::Array(e) => Some((**e).clone()),
+                        _ => None,
+                    },
+                    Ty::OpenTuple(ot) => match ot.array.inner() {
+                        Ty::Array(e) => Some((**e).clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(e) = elem {
                     self.unify_nested += 1;
                     self.unify_ty(&a.element_type, &e, names, out);
                     self.unify_nested -= 1;
@@ -1703,6 +1741,41 @@ impl<'a> Infer<'a> {
                             other => {
                                 if let Some(x) = other.as_ts_type() {
                                     self.unify_ty(x, &e, names, out);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ty::ArrayMin(inner, _) => {
+                    if let Ty::Array(e) = inner.inner() {
+                        let e = (**e).clone();
+                        for m in &t.element_types {
+                            match m {
+                                TSTupleElement::TSRestType(r) => {
+                                    let rest = Ty::Array(Arc::new(e.clone()));
+                                    self.unify_ty(&r.type_annotation, &rest, names, out);
+                                }
+                                other => {
+                                    if let Some(x) = other.as_ts_type() {
+                                        self.unify_ty(x, &e, names, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ty::OpenTuple(ot) => {
+                    let ot = Arc::clone(ot);
+                    for (i, m) in t.element_types.iter().enumerate() {
+                        match m {
+                            TSTupleElement::TSRestType(r) => {
+                                let rest = Ty::Array(Arc::new(ot.rest.clone()));
+                                self.unify_ty(&r.type_annotation, &rest, names, out);
+                            }
+                            other => {
+                                if let Some(x) = other.as_ts_type() {
+                                    let g = ot.head.get(i).unwrap_or(&ot.rest).clone();
+                                    self.unify_ty(x, &g, names, out);
                                 }
                             }
                         }
@@ -1827,6 +1900,14 @@ impl<'a> Infer<'a> {
                 // they are written.
                 let inner: Vec<Ty> = match (n, got.inner()) {
                     ("Array" | "ReadonlyArray", Ty::Array(e)) => vec![(**e).clone()],
+                    ("Array" | "ReadonlyArray", Ty::ArrayMin(inner, _)) => match inner.inner() {
+                        Ty::Array(e) => vec![(**e).clone()],
+                        _ => return,
+                    },
+                    ("Array" | "ReadonlyArray", Ty::OpenTuple(ot)) => match ot.array.inner() {
+                        Ty::Array(e) => vec![(**e).clone()],
+                        _ => return,
+                    },
                     ("Promise", Ty::Promise(e)) => vec![(**e).clone()],
                     ("Set" | "ReadonlySet", Ty::Set(e)) => vec![(**e).clone()],
                     ("Map" | "ReadonlyMap", Ty::Map(k, v)) => {
@@ -2247,7 +2328,40 @@ impl<'a> Infer<'a> {
             // instance per representation: a parameter that is a string by
             // its constraint takes `string`, rather than every route path
             // Hono writes making a `Context` and a `HonoBase` of its own.
+            // Keep the literal where the class declares a `readonly` field
+            // typed directly as the parameter (e.g. `declare readonly _tag: Tag`),
+            // which is a discriminant rather than a phantom/route parameter.
+            let names_param = |ty: &TSType<'_>| -> bool {
+                let mut cur = ty;
+                while let TSType::TSParenthesizedType(p) = cur {
+                    cur = &p.type_annotation;
+                }
+                matches!(
+                    cur,
+                    TSType::TSTypeReference(r)
+                        if r.type_arguments.is_none()
+                            && matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name.as_str() == p.name.as_str())
+                )
+            };
+            let is_readonly_tag = g.decl.body.body.iter().any(|el| match el {
+                ClassElement::PropertyDefinition(pd) if !pd.r#static && pd.readonly => {
+                    pd.type_annotation
+                        .as_ref()
+                        .is_some_and(|a| names_param(&a.type_annotation))
+                }
+                ClassElement::MethodDefinition(m) if m.kind == MethodDefinitionKind::Constructor => {
+                    m.value.params.items.iter().any(|param| {
+                        param.readonly
+                            && param
+                                .type_annotation
+                                .as_ref()
+                                .is_some_and(|a| names_param(&a.type_annotation))
+                    })
+                }
+                _ => false,
+            });
             if matches!(p.constraint, Some(TSType::TSStringKeyword(_)))
+                && !is_readonly_tag
                 && args.get(&p.name).is_some_and(|t| matches!(t, Ty::StrLit(_) | Ty::StrSet(_)))
             {
                 args.insert(p.name.clone(), Ty::Str);
@@ -2437,7 +2551,10 @@ impl<'a> Infer<'a> {
         });
         self.class_args.insert(name.clone(), args.clone());
         self.pending_classes.push((g.clone(), args, scope, name.clone()));
-        if self.initializers_ready { self.infer_members_of_class(&name); }
+        if self.initializers_ready {
+            self.bound_method_instances_for(&name);
+            self.infer_members_of_class(&name);
+        }
     }
 
     /// The generic class a name reaches, wherever it was declared.

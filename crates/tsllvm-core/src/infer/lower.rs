@@ -2460,6 +2460,33 @@ impl<'a> Infer<'a> {
                 let e = self.raise(e)?;
                 self.checked().checker.array_of(e)
             }
+            Ty::ArrayMin(inner, min) => {
+                if *min > 0
+                    && let Ty::Array(e) = inner.inner()
+                {
+                    let elem = self.raise(e)?;
+                    let elems = vec![(elem, false); *min];
+                    self.checked().checker.tuple_of(&elems)
+                } else {
+                    self.raise(inner)?
+                }
+            }
+            Ty::OpenTuple(ot) => {
+                let ot = Arc::clone(ot);
+                let mut elements = Vec::with_capacity(ot.head.len() + 1);
+                for (i, h) in ot.head.iter().enumerate() {
+                    elements.push((self.raise(h)?, ot.head.is_optional(i)));
+                }
+                if ot.rest != Ty::Never && !ot.head.iter().any(|h| h == &ot.rest) {
+                    elements.push((self.raise(&ot.rest)?, false));
+                }
+                if elements.is_empty() {
+                    let rest = self.raise(&ot.rest)?;
+                    self.checked().checker.array_of(rest)
+                } else {
+                    self.checked().checker.tuple_of(&elements)
+                }
+            }
             Ty::Dict(v) => {
                 let v = self.raise(v)?;
                 self.checked().checker.string_record_of(v)
@@ -2492,7 +2519,17 @@ impl<'a> Infer<'a> {
             }
             Ty::Gen(v, ..) => {
                 let v = self.raise(v)?;
-                self.checked().checker.global_type_of("Generator", vec![v])?
+                self.checked()
+                    .checker
+                    .global_type_of("Generator", vec![v])
+                    .or_else(|| self.checked().checker.global_type_of("Iterable", vec![v]))?
+            }
+            Ty::Iter(v) => {
+                let v = self.raise(v)?;
+                self.checked()
+                    .checker
+                    .global_type_of("IterableIterator", vec![v])
+                    .or_else(|| self.checked().checker.global_type_of("Iterable", vec![v]))?
             }
             Ty::AsyncGen(v) => {
                 let v = self.raise(v)?;

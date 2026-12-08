@@ -1284,10 +1284,15 @@ impl<'s> ArgumentTypes<'s> {
     pub fn argument_type(self, index: usize) -> Option<&'s Ty> {
         let fixed = self.fixed_count();
         if index < fixed { return self.params.get(index); }
-        match self.rest_type()?.inner() {
-            Ty::Array(element) => Some(element),
-            Ty::Tuple(parts) => parts.get(index - fixed),
-            _ => None,
+        let rest = self.rest_type()?;
+        match rest.peel_opt() {
+            Ty::OpenTuple(o) => o.head.get(index - fixed).or(Some(&o.rest)),
+            Ty::Any => Some(rest),
+            _ => match rest.inner() {
+                Ty::Array(element) => Some(element),
+                Ty::Tuple(parts) => parts.get(index - fixed),
+                _ => None,
+            },
         }
     }
 
@@ -1358,7 +1363,9 @@ impl FnTy {
     pub fn positional_count(&self) -> usize { self.arguments().positional_count() }
 
     pub fn unbounded_rest(&self) -> bool {
-        self.arguments().rest_type().is_some_and(|t| matches!(t.inner(), Ty::Array(_)))
+        self.arguments()
+            .rest_type()
+            .is_some_and(|t| matches!(t.peel_opt(), Ty::Any) || matches!(t.inner(), Ty::Array(_)))
     }
 
     pub fn required_count(&self) -> usize { self.arguments().required_count() }
