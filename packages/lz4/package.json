@@ -1,0 +1,11 @@
+{
+  "name": "@tsllvm/lz4",
+  "version": "1.10.0",
+  "private": true,
+  "description": "LZ4 v1.10.0 ultra-fast lossless compression packaged as a native tsllvm package.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./raw": "./src/raw.d.ts"
+  }
+}
