@@ -605,9 +605,41 @@ double ts_stream_wrap_write(TsStreamWrap *h, TsArray *bytes) {
   return sw_write(h, bytes->data, bytes->len, bytes, 1);
 }
 
+// Copy a short rope's bytes into a stack buffer without mutating or flattening
+// `s`, avoiding a heap allocation and release for transient HTTP writes.
+#define SW_ROPE_BUF 4096
+#define SW_ROPE_STACK 64
+
+static int sw_rope_copy(const TsString *s, char *out) {
+  const TsString *stack[SW_ROPE_STACK];
+  int sp = 0;
+  for (;;) {
+    while (!s->data) {
+      if (sp == SW_ROPE_STACK) return 0;
+      stack[sp++] = s->right;
+      s = s->left;
+    }
+    if (s->len) {
+      memcpy(out, s->data, (size_t)s->len);
+      out += s->len;
+    }
+    if (sp == 0) return 1;
+    s = stack[--sp];
+  }
+}
+
 // `writeUtf8String`, which is the string's own bytes with no `Buffer` between.
 double ts_stream_wrap_write_utf8(TsStreamWrap *h, TsString *s) {
   if (h->closed || h->fd < 0) return -EBADF;
+  if (s->data && s->u16len == s->len) return sw_write(h, s->data, s->len, NULL, 1);
+  if (!s->data && s->len <= SW_ROPE_BUF) {
+    char buf[SW_ROPE_BUF];
+    if (sw_rope_copy(s, buf)) {
+      if (s->u16len == s->len || !memchr(buf, 0xED, (size_t)s->len)) {
+        return sw_write(h, buf, s->len, NULL, 1);
+      }
+    }
+  }
   return sw_write(h, tsi_utf8(s), s->len, NULL, 1);
 }
 
@@ -615,7 +647,14 @@ double ts_stream_wrap_write_utf8(TsStreamWrap *h, TsString *s) {
 // HTTP head node writes, and anything else is converted first.
 double ts_stream_wrap_write_latin1(TsStreamWrap *h, TsString *s) {
   if (h->closed || h->fd < 0) return -EBADF;
-  if (s->u16len == s->len) return sw_write(h, tsi_utf8(s), s->len, NULL, 1);
+  if (s->u16len == s->len) {
+    if (s->data) return sw_write(h, s->data, s->len, NULL, 1);
+    if (s->len <= SW_ROPE_BUF) {
+      char buf[SW_ROPE_BUF];
+      if (sw_rope_copy(s, buf)) return sw_write(h, buf, s->len, NULL, 1);
+    }
+    return sw_write(h, tsi_bytes(s), s->len, NULL, 1);
+  }
   TsString *enc = ts_str_new_lit("latin1");
   TsArray *bytes = ts_buf_from_str(s, enc);
   ts_str_drop(enc);

@@ -75,6 +75,10 @@ struct Collector {
   // dropped for lack of room is a leak.
   TsCounted **roots;
   size_t roots_len, roots_cap;
+  // Buffered roots whose own release already reached zero (`TS_BLACK && rc == 0`)
+  // and missed `TS_RECLAIM_WINDOW`; compacted once enough accumulate so RSS
+  // stays flat without running a full cycle walk.
+  size_t dead_roots;
   //
   // The limit grows with the graph a collection had to walk. A root's trial
   // decrement reaches everything behind it, and behind one node of a syntax
@@ -489,6 +493,23 @@ static void free_block(TsCounted *h) {
 // comes back out and its block is freed now, rather than waiting for a
 // collection that had nothing to do but free a request's worth of them.
 #define TS_RECLAIM_WINDOW 4
+// Compact buffered roots whose own release already reached zero without
+// running a cycle walk.
+static void sweep_dead_roots(struct Collector *k) {
+  size_t kept = 0;
+  for (size_t i = 0; i < k->roots_len; i++) {
+    TsCounted *h = k->roots[i];
+    if (colour_of(h) == TS_BLACK && h->rc == 0) {
+      set_buffered(h, 0);
+      free_block(h);
+    } else {
+      k->roots[kept++] = h;
+    }
+  }
+  k->roots_len = kept;
+  k->dead_roots = 0;
+}
+
 // Reached only for a block the collector is holding, which a drop tests for
 // in line first, so it stays out of the drop's own code.
 void tsi_cycle_free(TsCounted *h) {
@@ -506,6 +527,10 @@ void tsi_cycle_free(TsCounted *h) {
     set_buffered(h, 0);
     free_block(h);
     return;
+  }
+  k->dead_roots++;
+  if (k->dead_roots >= 1024 && (k->dead_roots * 2 >= k->roots_len || k->dead_roots >= 4096)) {
+    sweep_dead_roots(k);
   }
 }
 
@@ -762,6 +787,7 @@ static void collect(int full) {
     }
   }
   k->roots_len = kept;
+  k->dead_roots = 0;
 
   // What the open groups hold that is alive is everything a member still
   // referenced from outside reaches: the trial decrement took every edge
@@ -872,6 +898,7 @@ void tsi_cycle_finish(void) {
   free(cc.roots);
   cc.roots = NULL;
   cc.roots_len = cc.roots_cap = 0;
+  cc.dead_roots = 0;
   free(cc.doomed);
   cc.doomed = NULL;
   cc.doomed_len = cc.doomed_cap = 0;

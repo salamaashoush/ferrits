@@ -191,7 +191,7 @@ interface HeaderState {
 }
 
 export class OutgoingMessage extends Stream {
-  outputData: Pending[] = [];
+  #outputData: Pending[] | null = null;
   outputSize = 0;
   #writable = true;
   #destroyed = false;
@@ -246,6 +246,17 @@ export class OutgoingMessage extends Stream {
     super();
     this.#highWaterMark = options?.highWaterMark ?? 16384;
     this.#rejectNonStandardBodyWrites = options?.rejectNonStandardBodyWrites ?? false;
+  }
+
+  get outputData(): Pending[] {
+    const out = this.#outputData;
+    if (out !== null) return out;
+    const fresh: Pending[] = [];
+    this.#outputData = fresh;
+    return fresh;
+  }
+  set outputData(value: Pending[]) {
+    this.#outputData = value;
   }
 
   get socket(): Socket | null {
@@ -413,7 +424,7 @@ export class OutgoingMessage extends Stream {
     const conn = this.#socket;
     if (conn?.destroyed) return false;
     if (conn && conn._httpMessage === this && conn.writable) {
-      if (this.outputData.length) this._flushOutput(conn);
+      if (this.#outputData !== null && this.#outputData.length) this._flushOutput(conn);
       return writeTo(conn, data, encoding, callback);
     }
     this.outputData.push({ data, encoding, callback });
@@ -808,7 +819,7 @@ export class OutgoingMessage extends Stream {
       && !this.destroyed
       && !this.strictContentLength
       && !this._headerSent
-      && this.outputData.length === 0
+      && (this.#outputData === null || this.#outputData.length === 0)
       && (this.#chunked === null || this.#chunked.length === 0)
       && socket !== null
       && socket._httpMessage === this
@@ -896,7 +907,7 @@ export class OutgoingMessage extends Stream {
     this.#corked = 1;
     this.uncork();
     this.finished = true;
-    if (this.outputData.length === 0 && this.#socket && this.#socket._httpMessage === this) this._finish();
+    if ((this.#outputData === null || this.#outputData.length === 0) && this.#socket && this.#socket._httpMessage === this) this._finish();
     return this;
   }
 
@@ -968,13 +979,13 @@ export class OutgoingMessage extends Stream {
   }
 
   _flushOutput(socket: Socket): boolean | undefined {
-    const output = this.outputData;
-    if (output.length <= 0) return undefined;
+    const output = this.#outputData;
+    if (output === null || output.length <= 0) return undefined;
     socket.cork();
     let ret: boolean | undefined;
     for (const p of output) ret = writeTo(socket, p.data, p.encoding, p.callback);
     socket.uncork();
-    this.outputData = [];
+    this.#outputData = null;
     this._onPendingData(-this.outputSize);
     this.outputSize = 0;
     return ret;

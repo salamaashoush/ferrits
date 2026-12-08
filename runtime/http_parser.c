@@ -262,53 +262,93 @@ static int hp_rows(TsHttpParser *p, size_t want) {
 }
 
 // Persistent literals for the most frequent HTTP tokens so the parser avoids
-// per-request string allocation and release on every request head.
+// per-request string allocation and release on every request head. Non-const
+// so `str_hash_fill` can atomically cache the hash on first lookup, matching
+// `empty_slice` and `tsi_ascii_strs`.
+#define HP_LIT(name, lit)                                                       \
+  static TsString name = {.rc = TS_RC_PERSISTENT,                               \
+                          .kind = TS_STR_FLAT,                                  \
+                          .len = (int64_t)(sizeof(lit) - 1),                    \
+                          .data = lit,                                          \
+                          .left = NULL,                                         \
+                          .right = NULL,                                        \
+                          .u16len = (int64_t)(sizeof(lit) - 1),                 \
+                          .hash = 0,                                            \
+                          .pad_ = 0}
+
+HP_LIT(hp_lit_empty, "");
+HP_LIT(hp_lit_slash, "/");
+HP_LIT(hp_lit_get, "GET");
+HP_LIT(hp_lit_put, "PUT");
+HP_LIT(hp_lit_any, "*/*");
+HP_LIT(hp_lit_host, "host");
+HP_LIT(hp_lit_Host, "Host");
+HP_LIT(hp_lit_post, "POST");
+HP_LIT(hp_lit_head, "HEAD");
+HP_LIT(hp_lit_close, "close");
+HP_LIT(hp_lit_patch, "PATCH");
+HP_LIT(hp_lit_accept, "accept");
+HP_LIT(hp_lit_Accept, "Accept");
+HP_LIT(hp_lit_delete, "DELETE");
+HP_LIT(hp_lit_options, "OPTIONS");
+HP_LIT(hp_lit_connection, "connection");
+HP_LIT(hp_lit_Connection, "Connection");
+HP_LIT(hp_lit_keep_alive, "keep-alive");
+HP_LIT(hp_lit_user_agent, "user-agent");
+HP_LIT(hp_lit_User_Agent, "User-Agent");
+HP_LIT(hp_lit_content_type, "content-type");
+HP_LIT(hp_lit_Content_Type, "Content-Type");
+HP_LIT(hp_lit_content_length, "content-length");
+HP_LIT(hp_lit_Content_Length, "Content-Length");
+HP_LIT(hp_lit_accept_encoding, "accept-encoding");
+HP_LIT(hp_lit_Accept_Encoding, "Accept-Encoding");
+
 static TsString *hp_intern_token(const char *s, size_t n) {
   switch (n) {
     case 1:
-      if (s[0] == '/') return ts_str_new_lit("/");
+      if (s[0] == '/') return &hp_lit_slash;
       break;
     case 3:
-      if (memcmp(s, "GET", 3) == 0) return ts_str_new_lit("GET");
-      if (memcmp(s, "PUT", 3) == 0) return ts_str_new_lit("PUT");
-      if (memcmp(s, "*/*", 3) == 0) return ts_str_new_lit("*/*");
+      if (memcmp(s, "GET", 3) == 0) return &hp_lit_get;
+      if (memcmp(s, "PUT", 3) == 0) return &hp_lit_put;
+      if (memcmp(s, "*/*", 3) == 0) return &hp_lit_any;
       break;
     case 4:
-      if (memcmp(s, "host", 4) == 0) return ts_str_new_lit("host");
-      if (memcmp(s, "Host", 4) == 0) return ts_str_new_lit("Host");
-      if (memcmp(s, "POST", 4) == 0) return ts_str_new_lit("POST");
-      if (memcmp(s, "HEAD", 4) == 0) return ts_str_new_lit("HEAD");
+      if (memcmp(s, "host", 4) == 0) return &hp_lit_host;
+      if (memcmp(s, "Host", 4) == 0) return &hp_lit_Host;
+      if (memcmp(s, "POST", 4) == 0) return &hp_lit_post;
+      if (memcmp(s, "HEAD", 4) == 0) return &hp_lit_head;
       break;
     case 5:
-      if (memcmp(s, "close", 5) == 0) return ts_str_new_lit("close");
-      if (memcmp(s, "PATCH", 5) == 0) return ts_str_new_lit("PATCH");
+      if (memcmp(s, "close", 5) == 0) return &hp_lit_close;
+      if (memcmp(s, "PATCH", 5) == 0) return &hp_lit_patch;
       break;
     case 6:
-      if (memcmp(s, "accept", 6) == 0) return ts_str_new_lit("accept");
-      if (memcmp(s, "Accept", 6) == 0) return ts_str_new_lit("Accept");
-      if (memcmp(s, "DELETE", 6) == 0) return ts_str_new_lit("DELETE");
+      if (memcmp(s, "accept", 6) == 0) return &hp_lit_accept;
+      if (memcmp(s, "Accept", 6) == 0) return &hp_lit_Accept;
+      if (memcmp(s, "DELETE", 6) == 0) return &hp_lit_delete;
       break;
     case 7:
-      if (memcmp(s, "OPTIONS", 7) == 0) return ts_str_new_lit("OPTIONS");
+      if (memcmp(s, "OPTIONS", 7) == 0) return &hp_lit_options;
       break;
     case 10:
-      if (memcmp(s, "connection", 10) == 0) return ts_str_new_lit("connection");
-      if (memcmp(s, "Connection", 10) == 0) return ts_str_new_lit("Connection");
-      if (memcmp(s, "keep-alive", 10) == 0) return ts_str_new_lit("keep-alive");
-      if (memcmp(s, "user-agent", 10) == 0) return ts_str_new_lit("user-agent");
-      if (memcmp(s, "User-Agent", 10) == 0) return ts_str_new_lit("User-Agent");
+      if (memcmp(s, "connection", 10) == 0) return &hp_lit_connection;
+      if (memcmp(s, "Connection", 10) == 0) return &hp_lit_Connection;
+      if (memcmp(s, "keep-alive", 10) == 0) return &hp_lit_keep_alive;
+      if (memcmp(s, "user-agent", 10) == 0) return &hp_lit_user_agent;
+      if (memcmp(s, "User-Agent", 10) == 0) return &hp_lit_User_Agent;
       break;
     case 12:
-      if (memcmp(s, "content-type", 12) == 0) return ts_str_new_lit("content-type");
-      if (memcmp(s, "Content-Type", 12) == 0) return ts_str_new_lit("Content-Type");
+      if (memcmp(s, "content-type", 12) == 0) return &hp_lit_content_type;
+      if (memcmp(s, "Content-Type", 12) == 0) return &hp_lit_Content_Type;
       break;
     case 14:
-      if (memcmp(s, "content-length", 14) == 0) return ts_str_new_lit("content-length");
-      if (memcmp(s, "Content-Length", 14) == 0) return ts_str_new_lit("Content-Length");
+      if (memcmp(s, "content-length", 14) == 0) return &hp_lit_content_length;
+      if (memcmp(s, "Content-Length", 14) == 0) return &hp_lit_Content_Length;
       break;
     case 15:
-      if (memcmp(s, "accept-encoding", 15) == 0) return ts_str_new_lit("accept-encoding");
-      if (memcmp(s, "Accept-Encoding", 15) == 0) return ts_str_new_lit("Accept-Encoding");
+      if (memcmp(s, "accept-encoding", 15) == 0) return &hp_lit_accept_encoding;
+      if (memcmp(s, "Accept-Encoding", 15) == 0) return &hp_lit_Accept_Encoding;
       break;
     default:
       break;
@@ -606,7 +646,7 @@ double ts_http_parser_header_flags(TsHttpParser *p) { return (double)p->header_f
 double ts_http_parser_consumed(TsHttpParser *p) { return p->consumed; }
 
 static TsString *hp_str_or_empty(TsString *s) {
-  if (!s) return ts_str_new_lit("");
+  if (!s) return &hp_lit_empty;
   ts_str_dup(s);
   return s;
 }

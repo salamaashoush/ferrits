@@ -846,7 +846,7 @@ export class ReadableStateBase {
   // `flowSync` writes past `emit` for.
   pipeOnData: ((chunk: any) => void) | null = null;
   pipePause: (() => void) | null = null;
-  pipes: Stream[] = [];
+  #pipes: Stream[] | null = null;
   awaitDrainWriters: Stream | Set<Stream> | null = null;
   // A duplex constructed with `readable: false` says so here, which is the
   // only place node keeps it.
@@ -988,8 +988,25 @@ export class ReadableStateBase {
     }
   }
 
+  get pipes(): Stream[] {
+    const pipes = this.#pipes;
+    if (pipes !== null) return pipes;
+    const fresh: Stream[] = [];
+    this.#pipes = fresh;
+    return fresh;
+  }
+  set pipes(value: Stream[]) {
+    this.#pipes = value;
+  }
+  pipesOrNull(): Stream[] | null {
+    return this.#pipes;
+  }
+  clearPipes(): void {
+    this.#pipes = null;
+  }
+
   get pipesCount(): number {
-    return this.pipes.length;
+    return this.#pipes !== null ? this.#pipes.length : 0;
   }
 
   get paused(): boolean {
@@ -1020,11 +1037,29 @@ export class ReadableStateBase {
 export type Chunk<T> = T | Buffer | string;
 
 export class ReadableState<T = any> extends ReadableStateBase {
-  buffer: (Chunk<T> | null)[] = [];
+  #buffer: (Chunk<T> | null)[] | null = null;
   bufferIndex = 0;
 
   constructor(options: StateOptions | undefined, isDuplex: boolean) {
     super(options, isDuplex);
+  }
+
+  get buffer(): (Chunk<T> | null)[] {
+    const buf = this.#buffer;
+    if (buf !== null) return buf;
+    const fresh: (Chunk<T> | null)[] = [];
+    this.#buffer = fresh;
+    return fresh;
+  }
+  set buffer(value: (Chunk<T> | null)[]) {
+    this.#buffer = value;
+  }
+  bufferOrNull(): (Chunk<T> | null)[] | null {
+    return this.#buffer;
+  }
+  clearBuffer(): void {
+    this.#buffer = null;
+    this.bufferIndex = 0;
   }
 }
 
@@ -1192,13 +1227,21 @@ export class Readable<T = any> extends Stream {
     state.encoding = decoder.encoding as BufferEncoding;
     // What is already buffered is decoded now, as one string.
     let content = "";
-    for (const data of state.buffer.slice(state.bufferIndex)) {
-      content += decoder.write(data as Buffer);
+    const existing = state.bufferOrNull();
+    if (existing !== null) {
+      for (const data of existing.slice(state.bufferIndex)) {
+        content += decoder.write(data as Buffer);
+      }
     }
     if ((state.bits & kEnded) !== 0) content += decoder.end();
-    state.buffer.length = 0;
-    state.bufferIndex = 0;
-    if (content !== "") state.buffer.push(content);
+    if (content !== "") {
+      const buf = state.buffer;
+      buf.length = 0;
+      state.bufferIndex = 0;
+      buf.push(content);
+    } else {
+      state.clearBuffer();
+    }
     state.length = content.length;
     return this;
   }
@@ -1291,25 +1334,25 @@ export class Readable<T = any> extends Stream {
   unpipe(dest?: Stream): this {
     const state = this._readableState!;
     const unpipeInfo: UnpipeInfo = { hasUnpiped: false };
-    if (state.pipes.length === 0) return this;
+    const pipes = state.pipesOrNull();
+    if (pipes === null || pipes.length === 0) return this;
     if (!dest) {
-      const dests = state.pipes;
-      state.pipes = [];
+      state.clearPipes();
       state.pipeOnData = null;
       state.pipePause = null;
       this.pause();
-      for (let i = 0; i < dests.length; i++) {
+      for (let i = 0; i < pipes.length; i++) {
         const info: UnpipeInfo = { hasUnpiped: false };
-        dests[i]!.emit("unpipe", this, info);
+        pipes[i]!.emit("unpipe", this, info);
       }
       return this;
     }
-    const index = state.pipes.indexOf(dest);
+    const index = pipes.indexOf(dest);
     if (index === -1) return this;
-    state.pipes.splice(index, 1);
+    pipes.splice(index, 1);
     state.pipeOnData = null;
     state.pipePause = null;
-    if (state.pipes.length === 0) this.pause();
+    if (pipes.length === 0) this.pause();
     dest.emit("unpipe", this, unpipeInfo);
     return this;
   }
@@ -1596,8 +1639,9 @@ export class Readable<T = any> extends Stream {
   get readableBuffer(): (Chunk<T> | null)[] {
     const state = this._readableState!;
     if (state.fastChunk == null) return state.buffer;
-    if (state.bufferIndex === state.buffer.length) return [state.fastChunk];
-    const out = state.buffer.slice(state.bufferIndex);
+    const buf = state.bufferOrNull();
+    if (buf === null || state.bufferIndex === buf.length) return [state.fastChunk];
+    const out = buf.slice(state.bufferIndex);
     out.push(state.fastChunk);
     return out;
   }
@@ -1871,11 +1915,12 @@ function addChunk<T>(stream: Readable<T>, state: ReadableState<T>, chunk: Chunk<
     stream.emit("data", chunk as T);
   } else {
     state.length += (state.bits & kObjectMode) !== 0 ? 1 : byteLength(chunk);
+    const buf = state.buffer;
     if (addToFront) {
-      if (state.bufferIndex > 0) state.buffer[--state.bufferIndex] = chunk;
-      else state.buffer.unshift(chunk);
+      if (state.bufferIndex > 0) buf[--state.bufferIndex] = chunk;
+      else buf.unshift(chunk);
     } else {
-      state.buffer.push(chunk);
+      buf.push(chunk);
     }
     if ((state.bits & kNeedReadable) !== 0) emitReadable(stream);
   }
@@ -1986,14 +2031,15 @@ function maybeReadMore_<T>(stream: Readable<T>, state: ReadableState<T>): void {
 
 function readablePipe<T, D extends Stream>(src: Readable<T>, dest: D, pipeOpts?: PipeOptions): D {
   const state = src._readableState!;
-  if (state.pipes.length === 1) {
+  const pipes = state.pipes;
+  if (pipes.length === 1) {
     if ((state.bits & kMultiAwaitDrain) === 0) {
       state.bits |= kMultiAwaitDrain;
       const one = state.awaitDrainWriters as Stream | null;
       state.awaitDrainWriters = new Set<Stream>(one ? [one] : []);
     }
   }
-  state.pipes.push(dest);
+  pipes.push(dest);
 
   const doEnd = (!pipeOpts || pipeOpts.end !== false) && !isStdio(dest);
 
@@ -2032,10 +2078,11 @@ function readablePipe<T, D extends Stream>(src: Readable<T>, dest: D, pipeOpts?:
     // An unpipe during `dest.write()` that also returned false would leave
     // the source paused for good, so the destination is asked about first.
     if (!cleanedUp) {
-      if (state.pipes.length === 1 && state.pipes[0] === dest) {
+      const curPipes = state.pipesOrNull();
+      if (curPipes !== null && curPipes.length === 1 && curPipes[0] === dest) {
         state.awaitDrainWriters = dest;
         state.bits &= ~kMultiAwaitDrain;
-      } else if (state.pipes.length > 1 && state.pipes.includes(dest)) {
+      } else if (curPipes !== null && curPipes.length > 1 && curPipes.includes(dest)) {
         (state.awaitDrainWriters as Set<Stream>).add(dest);
       }
       src.pause();
@@ -2087,7 +2134,7 @@ function readablePipe<T, D extends Stream>(src: Readable<T>, dest: D, pipeOpts?:
 
   // Only the one destination may skip `emit("data")`; a second one, or a
   // `data` listener of the program's, has to go through it.
-  if (state.pipes.length === 1) {
+  if (state.pipesCount === 1) {
     state.pipeOnData = ondata;
     state.pipePause = pause;
   } else {
@@ -2149,7 +2196,7 @@ const kFastFlowBlock = kObjectMode | kDecoder | kEnded | kDestroyed | kErrored |
 function deliverFlowChunk<T>(stream: Readable<T>, state: ReadableState<T>, chunk: Buffer): void {
   const pipeOnData = state.pipeOnData;
   if (pipeOnData !== null && stream.listenerCount("data") === 1 && stream.listenerCount("data", pipeOnData) === 1) {
-    const dest = state.pipes[0]!;
+    const dest = state.pipesOrNull()![0]!;
     let ret: boolean | undefined;
     try {
       ret = dest._writableState?.writeBuffer?.(chunk);
@@ -2175,11 +2222,11 @@ function flowSync<T>(stream: Readable<T>, state: ReadableState<T>): boolean {
     return false;
   }
   if (state.length !== 0) {
-    const buf = state.buffer;
+    const buf = state.bufferOrNull();
     const idx = state.bufferIndex;
-    const chunk = buf[idx];
+    const chunk = buf !== null ? buf[idx] : undefined;
     // Only the one chunk `read(0)` or the read before left behind.
-    if (buf.length !== idx + 1 || chunk == null || !(chunk instanceof Buffer) || chunk.length !== state.length) return false;
+    if (buf === null || buf.length !== idx + 1 || chunk == null || !(chunk instanceof Buffer) || chunk.length !== state.length) return false;
     buf.length = 0;
     state.bufferIndex = 0;
     state.fastChunk = chunk;
@@ -2219,8 +2266,9 @@ function materializeFastChunk<T>(state: ReadableState<T>): void {
   const chunk = state.fastChunk;
   if (chunk == null) return;
   state.fastChunk = null;
-  if (state.bufferIndex > 0) state.buffer[--state.bufferIndex] = chunk;
-  else state.buffer.unshift(chunk);
+  const buf = state.buffer;
+  if (state.bufferIndex > 0) buf[--state.bufferIndex] = chunk;
+  else buf.unshift(chunk);
 }
 
 // Take `n` bytes off the front of the buffered chunks, whose lengths sum to
@@ -2321,10 +2369,10 @@ function fromList<T>(n: number, state: ReadableState<T>): Chunk<T> | null {
     }
   }
   if (idx === len) {
-    state.buffer.length = 0;
+    buf.length = 0;
     state.bufferIndex = 0;
   } else if (idx > 1024) {
-    state.buffer.splice(0, idx);
+    buf.splice(0, idx);
     state.bufferIndex = 0;
   } else {
     state.bufferIndex = idx;

@@ -1236,9 +1236,48 @@ TsString *ts_num_to_radix(double value, double radix_arg) {
   if (radix == 10) return ts_num_to_str(value);
   if (isnan(value)) return ts_str_new_lit("NaN");
   if (isinf(value)) return ts_str_new_lit(value > 0 ? "Infinity" : "-Infinity");
-  if (value == 0) return ts_str_new_lit("0");
+  if (value == 0) return &tsi_ascii_strs['0'];
 
   static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+  // Fast path for non-negative safe integers: avoids the 2200-byte stack
+  // buffer, `nextafter`, `floor`, and repeated `fmod` calls (hot in HTTP
+  // chunked encoding's `len.toString(16)`).
+  if (value > 0.0 && value <= 9007199254740991.0) {
+    uint64_t v = (uint64_t)value;
+    if ((double)v == value) {
+      char buf[64];
+      char *end = buf + sizeof(buf);
+      char *p = end;
+      if (radix == 16) {
+        do {
+          *--p = digits[v & 15u];
+          v >>= 4;
+        } while (v);
+      } else {
+        uint64_t r = (uint64_t)radix;
+        do {
+          *--p = digits[v % r];
+          v /= r;
+        } while (v);
+      }
+      int64_t n = (int64_t)(end - p);
+      if (n == 1) return &tsi_ascii_strs[(unsigned char)*p];
+      if (n < TS_NUM_BUF) {
+        char *out;
+        TsString *s = tsi_str_inline(&out);
+        memcpy(out, p, (size_t)n);
+        out[n] = 0;
+        s->len = n;
+        s->u16len = n;
+        s->hash = 0;
+        return s;
+      }
+      char *out = tsi_bump_k((size_t)n + 1, TS_K_STR_DATA);
+      memcpy(out, p, (size_t)n);
+      out[n] = 0;
+      return tsi_str_known(out, n, n);
+    }
+  }
   // Grown from the middle: the integer part runs backwards from here and the
   // fraction forwards. A binary expansion of the smallest and largest doubles
   // is what decides the size.
