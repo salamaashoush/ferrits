@@ -13,6 +13,11 @@ pub(in crate::build) struct PackedArguments {
     pub count: Operand,
 }
 
+enum UnionCallable {
+    Method(Box<FnSig>),
+    Field(Arc<crate::ty::FnTy>, bool),
+}
+
 /// A call's argument slots, filled in source order. Tuple spreads contribute
 /// fixed slots; array spreads append to the rest array at the point they are
 /// evaluated. Calls and constructors use this same packing state.
@@ -1349,7 +1354,17 @@ impl<'a> Builder<'a> {
         ret: Ty,
         repr: Repr,
     ) -> R<(RValue, Ty, Repr)> {
-        let Some(want) = self.a.narrow_call.get(&(self.scope, c.node_id())).cloned() else {
+        self.narrowed_node(c.node_id(), rv, ret, repr)
+    }
+
+    fn narrowed_node(
+        &mut self,
+        node: NodeId,
+        rv: RValue,
+        ret: Ty,
+        repr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Some(want) = self.a.narrow_call.get(&(self.scope, node)).cloned() else {
             return Ok((rv, ret, repr));
         };
         if want == ret {
@@ -2032,30 +2047,10 @@ impl<'a> Builder<'a> {
                     if id.name == "String" && self.sym_of_ref(id).is_none()))
     }
 
-    /// A call into one of the `node:` modules. The table in `modules.rs` says
-    /// which helper it becomes and how the arguments line up, so nothing about
-    /// the shape of a built-in is written down twice.
-    pub(in crate::build) fn tagged(&mut self, t: &'a TaggedTemplateExpression<'a>) -> R<(RValue, Ty, Repr)> {
-        if self.is_string_raw(&t.tag) {
-            return self.template_text(&t.quasi, true);
-        }
-        let Expression::Identifier(id) = &t.tag else {
-            return err(self.file, t.span, "a template tag has to be a named function");
-        };
-        // `sql`SELECT ...``, which the checker has already typed and whose
-        // text it built the same way this does.
-        if matches!(
-            self.sym_of_ref(id).map(|s| self.var_ty(s)).as_ref().map(Ty::inner),
-            Some(&Ty::Sql | &Ty::SqlConn)
-        ) {
-            return crate::build::lower::pg::template(self, t);
-        }
-        let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else {
-            return err(self.file, t.span, format!("`{}` is not a function", id.name));
-        };
+    fn build_template_strings(&mut self, quasi: &'a TemplateLiteral<'a>) -> Operand {
         let mut items = Vec::new();
         let mut raw_items = Vec::new();
-        for q in &t.quasi.quasis {
+        for q in &quasi.quasis {
             match &q.value.cooked {
                 Some(c) => {
                     let i = self.intern(c.as_str());
@@ -2079,48 +2074,221 @@ impl<'a> Builder<'a> {
             arr_ty,
             Repr::F64,
         );
-        let first_ty = sig.params.first().cloned().unwrap_or(Ty::TemplateStrings);
-        let rv = self.rt_call("ts_template_strings_new", vec![cooked, raw], first_ty.clone(), Repr::F64);
-        let strings = self.materialise(rv, first_ty, Repr::F64);
-        let mut args = vec![strings];
+        let rv = self.rt_call(
+            "ts_template_strings_new",
+            vec![cooked, raw],
+            Ty::TemplateStrings,
+            Repr::F64,
+        );
+        self.materialise(rv, Ty::TemplateStrings, Repr::F64)
+    }
 
-        let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
-        let rest_elem = match sig.params.last() {
-            Some(Ty::Array(e)) if sig.rest => Some((**e).clone()),
-            _ => None,
+    /// A call into one of the `node:` modules. The table in `modules.rs` says
+    /// which helper it becomes and how the arguments line up, so nothing about
+    /// the shape of a built-in is written down twice.
+    pub(in crate::build) fn tagged(&mut self, t: &'a TaggedTemplateExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        if self.is_string_raw(&t.tag) {
+            return self.template_text(&t.quasi, true);
+        }
+        // `sql`SELECT ...``, which the checker has already typed and whose
+        // text it built the same way this does.
+        if let Expression::Identifier(id) = t.tag.without_parentheses()
+            && matches!(
+                self.sym_of_ref(id).map(|s| self.var_ty(s)).as_ref().map(Ty::inner),
+                Some(&Ty::Sql | &Ty::SqlConn)
+            )
+        {
+            return crate::build::lower::pg::template(self, t);
+        }
+        if let Expression::Identifier(id) = t.tag.without_parentheses()
+            && !self.sym_of_ref(id).is_some_and(|s| self.vars.contains_key(&s))
+            && let Some(sig) = self.fn_sig(id.name.as_str()).cloned()
+        {
+            let strings = self.build_template_strings(&t.quasi);
+            let first_ty = sig.params.first().cloned().unwrap_or(Ty::TemplateStrings);
+            let first_repr = sig.param_repr.first().copied().unwrap_or(Repr::F64);
+            let (srv, st, sr) = self.convert(
+                RValue::Use(strings),
+                Ty::TemplateStrings,
+                Repr::F64,
+                &first_ty,
+                first_repr,
+            );
+            let mut args = vec![self.materialise(srv, st, sr)];
+
+            let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
+            let rest_elem = match sig.params.last() {
+                Some(Ty::Array(e)) if sig.rest => Some((**e).clone()),
+                _ => None,
+            };
+            let mut packed = Vec::new();
+            for (i, e) in t.quasi.expressions.iter().enumerate() {
+                let slot = i + 1;
+                if slot < fixed {
+                    let want = sig.params[slot].clone();
+                    let wr = sig.param_repr.get(slot).copied().unwrap_or(Repr::F64);
+                    let (rv, ty, r) = self.expr_as(e, &want, wr)?;
+                    args.push(self.materialise(rv, ty, r));
+                } else {
+                    let Some(want) = rest_elem.clone() else {
+                        return err(
+                            self.file,
+                            t.span,
+                            "this template has more values than the tag takes",
+                        );
+                    };
+                    let er = self.elem_r(&want);
+                    let (rv, ty, r) = self.elem_as(e, &want, er)?;
+                    packed.push(self.materialise(rv, ty, r));
+                }
+            }
+            if let Some(elem) = rest_elem {
+                let elem_repr = self.elem_r(&elem);
+                let arr_ty = Ty::Array(Arc::new(elem.clone()));
+                let rest = self.into_temp(
+                    RValue::Array { elem, elem_repr, items: packed, on_stack: false },
+                    arr_ty,
+                    Repr::F64,
+                );
+                args.push(rest);
+            }
+            let node = t.node_id();
+            let ty = self.node_ty(node);
+            let repr = self.node_repr(node);
+            let rv = self.user_call(sig.ll_name, args, ty.clone(), repr);
+            return Ok((rv, ty, repr));
+        }
+        // Callable value tag (`const sql = ...; sql<Row>`...``, member, or expression).
+        let callee_node_ty = self.node_ty(t.tag.node_id());
+        let dynamic = callee_node_ty == Ty::Any
+            || (self.graph.unit(self.file).program.source_type.is_javascript()
+                && *callee_node_ty.inner() == Ty::Unknown);
+        let signature = if dynamic {
+            Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()))
+        } else {
+            callee_node_ty
         };
+        let Ty::Fn(f) = signature.inner().clone() else {
+            return err(self.file, t.span, "a template tag has to be a function");
+        };
+        let impure = self.rest_impure(t.quasi.expressions.iter().map(Some));
+        let (held, recv_pair) = if f.this_param.is_some()
+            && let Expression::StaticMemberExpression(m) = t.tag.without_parentheses()
+        {
+            let (orv, ot, or_) = self.expr(&m.object)?;
+            let obj = self.materialise(orv, ot.clone(), or_);
+            let obj = self.snapshot(obj, &ot, or_, impure);
+            let (mrv, mt, mr) = self.member_on(
+                (obj.clone(), ot.clone(), or_),
+                m.property.name.as_str(),
+                m.node_id(),
+                m.span,
+            )?;
+            let (mrv, mt, mr) = if dynamic || matches!(mt.inner(), Ty::Unknown | Ty::Sum(_)) {
+                self.checked_narrow(mrv, mt, mr, &signature)?
+            } else {
+                (mrv, mt, mr)
+            };
+            let held = self.materialise(mrv, mt.clone(), mr);
+            let held = self.snapshot(held, &mt, mr, impure);
+            (held, Some((obj, ot)))
+        } else {
+            let (rv, ct, cr) = self.expr(&t.tag)?;
+            let (rv, ct, cr) = if dynamic || matches!(ct.inner(), Ty::Unknown | Ty::Sum(_)) {
+                self.checked_narrow(rv, ct, cr, &signature)?
+            } else {
+                (rv, ct, cr)
+            };
+            let held = self.materialise(rv, ct.clone(), cr);
+            let held = self.snapshot(held, &ct, cr, impure);
+            (held, None)
+        };
+        let fixed = if f.rest { f.params.len().saturating_sub(1) } else { f.params.len() };
+        let rest_elem = if f.rest {
+            match f.params.last() {
+                Some(Ty::Array(e)) => Some((**e).clone()),
+                Some(Ty::Any | Ty::Unknown) => Some(Ty::Unknown),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let strings = self.build_template_strings(&t.quasi);
+        let mut args = Vec::new();
         let mut packed = Vec::new();
+        if fixed > 0 {
+            let want0 = f.params[0].clone();
+            let (srv, st, sr) = self.convert(
+                RValue::Use(strings),
+                Ty::TemplateStrings,
+                Repr::F64,
+                &want0,
+                Repr::F64,
+            );
+            args.push(self.materialise(srv, st, sr));
+        } else if let Some(elem) = &rest_elem {
+            let er = self.elem_r(elem);
+            let (srv, st, sr) =
+                self.convert(RValue::Use(strings), Ty::TemplateStrings, Repr::F64, elem, er);
+            packed.push(self.materialise(srv, st, sr));
+        }
         for (i, e) in t.quasi.expressions.iter().enumerate() {
             let slot = i + 1;
             if slot < fixed {
-                let want = sig.params[slot].clone();
-                let wr = sig.param_repr.get(slot).copied().unwrap_or(Repr::F64);
-                let (rv, ty, r) = self.expr_as(e, &want, wr)?;
-                args.push(self.materialise(rv, ty, r));
+                let want = f.params[slot].clone();
+                let (rv, et, er) = self.expr_as(e, &want, Repr::F64)?;
+                args.push(self.materialise(rv, et, er));
+            } else if let Some(elem) = &rest_elem {
+                let er = self.elem_r(elem);
+                let (rv, et, r) = self.elem_as(e, elem, er)?;
+                packed.push(self.materialise(rv, et, r));
             } else {
-                let Some(want) = rest_elem.clone() else {
-                    return err(self.file, t.span, "this template has more values than the tag takes");
-                };
-                let er = self.elem_r(&want);
-                let (rv, ty, r) = self.elem_as(e, &want, er)?;
-                packed.push(self.materialise(rv, ty, r));
+                let (rv, et, er) = self.expr(e)?;
+                let _ = self.materialise(rv, et, er);
             }
         }
         if let Some(elem) = rest_elem {
             let elem_repr = self.elem_r(&elem);
             let arr_ty = Ty::Array(Arc::new(elem.clone()));
-            let rest = self.into_temp(
+            let rest_op = self.into_temp(
                 RValue::Array { elem, elem_repr, items: packed, on_stack: false },
-                arr_ty,
+                arr_ty.clone(),
                 Repr::F64,
             );
-            args.push(rest);
+            let last_ty = f.params.last().cloned().unwrap_or_else(|| arr_ty.clone());
+            let (rrv, rt, rr) =
+                self.convert(RValue::Use(rest_op), arr_ty, Repr::F64, &last_ty, Repr::F64);
+            args.push(self.materialise(rrv, rt, rr));
         }
+        self.pad_closure_args(&mut args, &f.params);
+        let count = Operand::Const(Const::Int((1 + t.quasi.expressions.len()) as i64));
+        if let Some(this) = &f.this_param {
+            let undef = if **this == Ty::Any {
+                let (rv, _, _) = self.convert(
+                    RValue::Use(Operand::Const(Const::Undef)),
+                    Ty::Undef,
+                    Repr::F64,
+                    this,
+                    Repr::F64,
+                );
+                self.materialise(rv, (**this).clone(), Repr::F64)
+            } else {
+                Operand::Const(Const::Undef)
+            };
+            args.insert(0, undef);
+            if let Some((obj, ot)) = recv_pair {
+                self.with_receiver(&mut args, &f, obj, &ot);
+            }
+        }
+        let rv = self.closure_call_n(Callee::Closure(held), args, count, f.ret.clone(), Repr::F64);
         let node = t.node_id();
         let ty = self.node_ty(node);
         let repr = self.node_repr(node);
-        let rv = self.user_call(sig.ll_name, args, ty.clone(), repr);
-        Ok((rv, ty, repr))
+        if dynamic {
+            return Ok(self.convert(rv, Ty::Any, Repr::F64, &ty, repr));
+        }
+        let (rv, ret_ty, ret_repr) = self.narrowed_node(node, rv, f.ret.clone(), Repr::F64)?;
+        Ok(self.convert(rv, ret_ty, ret_repr, &ty, repr))
     }
 
     /// Pack closure arguments through the same value/count path as named
@@ -6324,6 +6492,100 @@ impl<'a> Builder<'a> {
         Ok(name)
     }
 
+    /// Class methods and callable fields reachable through every member of an
+    /// object union (`Ty::Union` or `Ty::Sum`), including mixed `Class | Shape`
+    /// and `Class | Iface` unions.
+    fn union_callables(&self, ty: &Ty, name: &str) -> Option<Vec<(Ty, UnionCallable)>> {
+        let members: Vec<Ty> = match ty.inner() {
+            Ty::Sum(i) => self.a.sums.get(*i as usize)?.members.clone(),
+            Ty::Union(i) => {
+                let info = self.a.unions.get(*i as usize)?;
+                if info.tag == name {
+                    return None;
+                }
+                info.members.iter().map(|(_, o)| self.a.member_ty(o)).collect()
+            }
+            _ => return None,
+        };
+        if members.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(members.len());
+        for member in members {
+            let entry = match member.inner() {
+                Ty::Class(class) => {
+                    if !self.a.class_member_visible(class, name) {
+                        return None;
+                    }
+                    let ci = self.a.classes.get(class)?;
+                    if let Some((_, f)) = ci.field(name)
+                        && let Ty::Fn(ft) = f.ty.inner()
+                    {
+                        UnionCallable::Field(Arc::clone(ft), f.ty.is_opt())
+                    } else if let Some(sig) = ci.methods.get(name) {
+                        UnionCallable::Method(Box::new(sig.clone()))
+                    } else if let Some((_, f)) = self.a.proto_slot(class, name)
+                        && let Ty::Fn(ft) = f.ty.inner()
+                    {
+                        UnionCallable::Field(Arc::clone(ft), f.ty.is_opt())
+                    } else {
+                        return None;
+                    }
+                }
+                Ty::Shape(i) | Ty::Iface(i) => {
+                    let f = self.a.shapes.get(*i as usize)?.field(name)?.1;
+                    let Ty::Fn(ft) = f.ty.inner() else { return None };
+                    UnionCallable::Field(Arc::clone(ft), f.ty.is_opt())
+                }
+                Ty::Fn(sig) => {
+                    let props = sig.properties?;
+                    let f = self.a.shapes.get(props as usize)?.field(name)?.1;
+                    let Ty::Fn(ft) = f.ty.inner() else { return None };
+                    UnionCallable::Field(Arc::clone(ft), f.ty.is_opt())
+                }
+                _ => return None,
+            };
+            out.push((member, entry));
+        }
+        // Let `call_field` handle homogeneous `Ty::Union` callable fields directly
+        // via a single `union_field` read + closure call.
+        if matches!(ty.inner(), Ty::Union(_)) {
+            let mut common: Option<Ty> = None;
+            let mut all_same_field = true;
+            for (member, entry) in &out {
+                let has_own_field = matches!(member, Ty::Shape(_))
+                    || matches!(
+                        member,
+                        Ty::Class(c) if self.a.classes.get(c).is_some_and(|ci| ci.field(name).is_some())
+                    );
+                match entry {
+                    UnionCallable::Field(ft, false) if has_own_field => {
+                        let fty = Ty::Fn(Arc::clone(ft));
+                        match &common {
+                            None => common = Some(fty),
+                            Some(t) if *t == fty => {}
+                            Some(t) => match crate::ty::same_but_receiver(t, &fty) {
+                                Some(c) => common = Some(c),
+                                None => {
+                                    all_same_field = false;
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                    _ => {
+                        all_same_field = false;
+                        break;
+                    }
+                }
+            }
+            if all_same_field {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
     /// Call a method on a receiver that has already been evaluated.
     pub(in crate::build) fn method_on(
         &mut self,
@@ -6381,12 +6643,110 @@ impl<'a> Builder<'a> {
                 b.method_on((value, member, Repr::F64), &prop, c, result.clone(), Repr::F64, span)
             });
         }
-        if let Some(methods) = self.a.union_methods(&base, &prop) {
+        if let Some(callables) = self.union_callables(&base, &prop) {
             return self.dispatch_members(recv, &base, ty, repr, span, |b, value, member| {
-                let sig = &methods.iter().find(|(t, _)| *t == member).expect("checked union member").1;
-                let result = sig.call_result();
-                let result_repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
-                b.method_on((value, member, Repr::F64), &prop, c, result, result_repr, span)
+                let (_, callable) = callables
+                    .iter()
+                    .find(|(t, _)| *t == member)
+                    .expect("checked union member");
+                match callable {
+                    UnionCallable::Method(sig) => {
+                        let result = sig.call_result();
+                        let result_repr =
+                            if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
+                        b.method_on((value, member, Repr::F64), &prop, c, result, result_repr, span)
+                    }
+                    UnionCallable::Field(ft, is_opt) => {
+                        let arm_ret = if *is_opt && c.optional {
+                            ft.ret.clone().opt()
+                        } else {
+                            b.a.narrow_call
+                                .get(&(b.scope, c.node_id()))
+                                .cloned()
+                                .unwrap_or_else(|| ft.ret.clone())
+                        };
+                        if *is_opt && c.optional {
+                            if let Ty::Iface(i) = member.inner().clone() {
+                                let here = b.view_member_present(value.clone(), i, &prop);
+                                let out = b.temp(arm_ret.clone(), Repr::F64);
+                                let (present, absent, join) = (b.fresh(), b.fresh(), b.fresh());
+                                b.terminate(Term::If { cond: here, then: present, else_: absent });
+                                b.start(present);
+                                let (rv, t, r) = b.method_on(
+                                    (value, member, Repr::F64),
+                                    &prop,
+                                    c,
+                                    ft.ret.clone(),
+                                    Repr::F64,
+                                    span,
+                                )?;
+                                let (rv, _, _) = b.convert(rv, t, r, &arm_ret, Repr::F64);
+                                b.emit(StmtKind::Assign(Place::Local(out), rv));
+                                b.terminate(Term::Goto(join));
+                                b.start(absent);
+                                let (rv, _, _) = b.convert(
+                                    RValue::Use(Operand::Const(Const::Undef)),
+                                    Ty::Undef,
+                                    Repr::F64,
+                                    &arm_ret,
+                                    Repr::F64,
+                                );
+                                b.emit(StmtKind::Assign(Place::Local(out), rv));
+                                b.terminate(Term::Goto(join));
+                                b.start(join);
+                                return Ok((
+                                    RValue::Use(Operand::Copy(Place::Local(out))),
+                                    arm_ret,
+                                    Repr::F64,
+                                ));
+                            }
+                            if let Some((fval, fty, frepr)) =
+                                b.named_field_value(&value, member.inner(), &prop, span)?
+                            {
+                                let held = b.materialise(fval, fty.clone(), frepr);
+                                let nullish = b.is_nullish(held.clone(), &fty);
+                                let out = b.temp(arm_ret.clone(), Repr::F64);
+                                let (absent, present, join) = (b.fresh(), b.fresh(), b.fresh());
+                                b.terminate(Term::If {
+                                    cond: nullish,
+                                    then: absent,
+                                    else_: present,
+                                });
+                                b.start(present);
+                                let (mut args, count) = b.closure_args(c, ft)?;
+                                b.with_receiver(&mut args, ft, value, &member);
+                                let rv = b.closure_call_n(
+                                    Callee::Closure(held),
+                                    args,
+                                    count,
+                                    ft.ret.clone(),
+                                    Repr::F64,
+                                );
+                                let (rv, _, _) =
+                                    b.convert(rv, ft.ret.clone(), Repr::F64, &arm_ret, Repr::F64);
+                                b.emit(StmtKind::Assign(Place::Local(out), rv));
+                                b.terminate(Term::Goto(join));
+                                b.start(absent);
+                                let (rv, _, _) = b.convert(
+                                    RValue::Use(Operand::Const(Const::Undef)),
+                                    Ty::Undef,
+                                    Repr::F64,
+                                    &arm_ret,
+                                    Repr::F64,
+                                );
+                                b.emit(StmtKind::Assign(Place::Local(out), rv));
+                                b.terminate(Term::Goto(join));
+                                b.start(join);
+                                return Ok((
+                                    RValue::Use(Operand::Copy(Place::Local(out))),
+                                    arm_ret,
+                                    Repr::F64,
+                                ));
+                            }
+                        }
+                        b.method_on((value, member, Repr::F64), &prop, c, arm_ret, Repr::F64, span)
+                    }
+                }
             });
         }
         // A method on an object the addon made, which is the same call its

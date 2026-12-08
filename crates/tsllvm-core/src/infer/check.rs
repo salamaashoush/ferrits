@@ -3578,6 +3578,11 @@ impl<'a> Infer<'a> {
             return None;
         };
         let held = &self.a.shapes.get(*gi as usize)?.fields;
+        let outer_key = (got.clone(), want.clone());
+        let inner_key = (got.inner().clone(), want.inner().clone());
+        let ins_outer = self.assuming.borrow_mut().insert(outer_key.clone());
+        let ins_inner = inner_key != outer_key && self.assuming.borrow_mut().insert(inner_key.clone());
+        let mut out = None;
         for member in &self.a.shapes.get(*wi as usize)?.fields {
             match held.iter().find(|h| h.name == member.name) {
                 Some(h) if !self.compatible(&h.ty, &member.ty) => {
@@ -3585,15 +3590,23 @@ impl<'a> Infer<'a> {
                     let why = self.why_not(&h.ty, &member.ty, &mut path, 1).unwrap_or_else(|| {
                         format!("is a `{}` where a `{}` is wanted", self.a.show(&h.ty), self.a.show(&member.ty))
                     });
-                    return Some(format!("{} {why}", path.join("")));
+                    out = Some(format!("{} {why}", path.join("")));
+                    break;
                 }
                 None if !member.may_be_absent() && !member.optional => {
-                    return Some(format!("`{}` is missing", member.name));
+                    out = Some(format!("`{}` is missing", member.name));
+                    break;
                 }
                 _ => {}
             }
         }
-        None
+        if ins_inner {
+            self.assuming.borrow_mut().remove(&inner_key);
+        }
+        if ins_outer {
+            self.assuming.borrow_mut().remove(&outer_key);
+        }
+        out
     }
 
     /// The field a member of one discriminated union holds at a type the
@@ -3822,14 +3835,19 @@ impl<'a> Infer<'a> {
             format!("is a `{a}` where a `{b}` is wanted")
         };
         match (got.inner(), want.inner()) {
-            (Ty::Shape(gi), Ty::Shape(wi)) => {
+            (Ty::Shape(gi) | Ty::Iface(gi), Ty::Shape(wi) | Ty::Iface(wi)) => {
                 let gf = self.a.shapes.get(*gi as usize)?.fields.clone();
                 let wf = self.a.shapes.get(*wi as usize)?.fields.clone();
+                let outer_key = (got.clone(), want.clone());
+                let inner_key = (got.inner().clone(), want.inner().clone());
+                let ins_outer = self.assuming.borrow_mut().insert(outer_key.clone());
+                let ins_inner = inner_key != outer_key && self.assuming.borrow_mut().insert(inner_key.clone());
+                let mut out = None;
                 for f in &wf {
                     match gf.iter().find(|h| h.name == f.name) {
                         Some(h) if !self.compatible(&h.ty, &f.ty) => {
                             path.push(format!(".{}", f.name));
-                            return Some(
+                            out = Some(
                                 self.why_not(&h.ty, &f.ty, path, d + 1)
                                     .unwrap_or_else(|| {
                                         let (a, b) =
@@ -3837,21 +3855,32 @@ impl<'a> Infer<'a> {
                                         format!("is a `{a}` where a `{b}` is wanted")
                                     }),
                             );
+                            break;
                         }
                         None if !f.ty.is_opt() => {
                             path.push(format!(".{}", f.name));
-                            return Some("is missing".to_string());
+                            out = Some("is missing".to_string());
+                            break;
                         }
                         _ => {}
                     }
                 }
-                for h in &gf {
-                    if !wf.iter().any(|f| f.name == h.name) {
-                        path.push(format!(".{}", h.name));
-                        return Some("is not a property there".to_string());
+                if out.is_none() && !matches!(want.inner(), Ty::Iface(_)) {
+                    for h in &gf {
+                        if !wf.iter().any(|f| f.name == h.name) {
+                            path.push(format!(".{}", h.name));
+                            out = Some("is not a property there".to_string());
+                            break;
+                        }
                     }
                 }
-                None
+                if ins_inner {
+                    self.assuming.borrow_mut().remove(&inner_key);
+                }
+                if ins_outer {
+                    self.assuming.borrow_mut().remove(&outer_key);
+                }
+                out
             }
             (Ty::Fn(a), Ty::Fn(b)) => {
                 for (i, (x, y)) in a.params.iter().zip(&b.params).enumerate() {

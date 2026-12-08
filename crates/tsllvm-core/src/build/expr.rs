@@ -687,15 +687,31 @@ impl<'a> Builder<'a> {
     /// `{ done?: false }` however alike the two are laid out, and which member
     /// a value converts to is what its discriminant says.
     pub(in crate::build) fn discriminants_agree(&self, m: &Ty, y: &Ty) -> bool {
-        let fields = |t: &Ty| match t {
-            Ty::Shape(i) => self.a.shapes.get(*i as usize).map(|s| s.fields.clone()),
+        let shape_of = |t: &Ty| match t.inner() {
+            Ty::Shape(i) | Ty::Iface(i) => Some(*i),
             _ => None,
         };
-        let (Some(from), Some(to)) = (fields(m), fields(y)) else { return true };
+        let (Some(mi), Some(yi)) = (shape_of(m), shape_of(y)) else { return true };
+        let (Some(from), Some(to)) = (
+            self.a.shapes.get(mi as usize).map(|s| &s.fields),
+            self.a.shapes.get(yi as usize).map(|s| &s.fields),
+        ) else {
+            return true;
+        };
         let literal = |t: &Ty| matches!(t.inner(), Ty::BoolLit(_) | Ty::StrLit(_)) || matches!(t.inner(), Ty::NumSet(v) if v.len() == 1);
         from.iter().all(|f| {
             let Some(g) = to.iter().find(|g| g.name == f.name) else { return true };
-            !(literal(&f.ty) && literal(&g.ty)) || f.ty.inner() == g.ty.inner()
+            if literal(&f.ty) && literal(&g.ty) && f.ty.inner() != g.ty.inner() {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (
+                self.a.shape_tags.get(&(mi, f.name.clone())),
+                self.a.shape_tags.get(&(yi, g.name.clone())),
+            ) && a != b
+            {
+                return false;
+            }
+            true
         })
     }
 
@@ -1202,12 +1218,13 @@ impl<'a> Builder<'a> {
             && !want.is_opt()
             && from != to
             && !self.same_array_repr(from, to)
-            && if matches!(to.inner(), Ty::Unknown | Ty::Any) {
-                !crate::ty::describable(from)
-                    || (crate::rt::any_kind(from, false) == 9 && !self.is_described_id(from.inner()))
-            } else {
-                self.graph.unit(self.file).program.source_type.is_javascript()
-            }
+            && (**from == Ty::Never
+                || if matches!(to.inner(), Ty::Unknown | Ty::Any) {
+                    !crate::ty::describable(from)
+                        || (crate::rt::any_kind(from, false) == 9 && !self.is_described_id(from.inner()))
+                } else {
+                    self.graph.unit(self.file).program.source_type.is_javascript()
+                })
         {
             let from = (**from).clone();
             let to = (**to).clone();
@@ -1298,6 +1315,8 @@ impl<'a> Builder<'a> {
             }
             g @ Ty::Sum(_) => {
                 (matches!(want.inner(), Ty::Shape(_))
+                    || (matches!(want.inner(), Ty::Union(_))
+                        && self.a.tagged_members(g).is_some_and(|ms| !ms.contains(&Ty::Described)))
                     || (self.graph.unit(self.file).program.source_type.is_javascript()
                         && matches!(want.inner(), Ty::Tuple(_))))
                     && self.a.tagged_members(g).is_some_and(|ms| !ms.contains(want.inner()))
@@ -1307,7 +1326,7 @@ impl<'a> Builder<'a> {
         if union_into && !ty.is_opt() && !want.is_opt() {
             let o = self.materialise(rv, ty.clone(), repr);
             let out = self.dispatch_members(o, &ty, want.clone(), wr, self.span, |b, value, member| {
-                if matches!(want.inner(), Ty::Shape(_))
+                if matches!(want.inner(), Ty::Shape(_) | Ty::Union(_))
                     && matches!(
                         member.inner(),
                         Ty::Bool
@@ -3590,7 +3609,7 @@ impl<'a> Builder<'a> {
                     Ty::Fn(_) => members.iter().find(|m| matches!(m, Ty::Fn(_)) && relation.compatible(ty, m)),
                     _ => None,
                 }
-                .or_else(|| members.iter().find(|m| relation.member_converts(ty, m)))
+                .or_else(|| members.iter().find(|m| self.discriminants_agree(ty, m) && relation.member_converts(ty, m)))
                     // And last the relation itself, which is the rule that
                     // let the assignment through and so the rule that says
                     // where the value goes: a tuple under the array a sum
@@ -3604,7 +3623,10 @@ impl<'a> Builder<'a> {
                     // count is the refusal below rather than a second value.
                     .or_else(|| {
                         let boxes = crate::ty::shape_tagged(of, &members) && crate::ty::boxable(ty.inner());
-                        members.iter().filter(|_| !boxes).find(|m| **m != Ty::Described && relation.compatible(ty, m))
+                        members
+                            .iter()
+                            .filter(|_| !boxes)
+                            .find(|m| **m != Ty::Described && self.discriminants_agree(ty, m) && relation.compatible(ty, m))
                     })
                     .or_else(|| {
                         let boxes = crate::ty::shape_tagged(of, &members) && crate::ty::boxable(ty.inner());
@@ -3623,7 +3645,11 @@ impl<'a> Builder<'a> {
                         };
                         members
                             .iter()
-                            .find(|m| **m != Ty::Described && (js_rel.compatible(ty, m) || matches!(m, Ty::Iface(b) if js_rel.satisfies_view(ty, *b))))
+                            .find(|m| {
+                                **m != Ty::Described
+                                    && self.discriminants_agree(ty, m)
+                                    && (js_rel.compatible(ty, m) || matches!(m, Ty::Iface(b) if js_rel.satisfies_view(ty, *b)))
+                            })
                             .or_else(|| {
                                 if ty.is_num() {
                                     members.iter().find(|m| m.is_bool())
@@ -3633,7 +3659,9 @@ impl<'a> Builder<'a> {
                             })
                             .or_else(|| {
                                 if matches!(ty.inner(), Ty::Shape(_)) {
-                                    members.iter().find(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_)))
+                                    members
+                                        .iter()
+                                        .find(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_)) && self.discriminants_agree(ty, m))
                                 } else {
                                     None
                                 }

@@ -787,16 +787,19 @@ impl<'a> Infer<'a> {
         let hits_before = self.lower_cycle_hits;
         let fallbacks_before = self.lower_fallback_hits;
         let errs_before = self.errors.len() as u64 + self.quiet_errors;
-        let unfilled_before = self.base_unfilled || self.key_unnamed;
+        let outer_unfilled = std::mem::take(&mut self.base_unfilled);
+        let outer_unnamed = std::mem::take(&mut self.key_unnamed);
         let res = self.lower_uncached(span, t);
+        let provisional = self.base_unfilled || self.key_unnamed;
+        self.base_unfilled = outer_unfilled || self.base_unfilled;
+        self.key_unnamed = outer_unnamed || self.key_unnamed;
         if can_cache
             && let Ok(ref ty) = res
             && !matches!(ty, Ty::Error)
             && self.lower_cycle_hits == hits_before
             && self.lower_fallback_hits == fallbacks_before
             && (self.errors.len() as u64 + self.quiet_errors) == errs_before
-            && !(self.base_unfilled || self.key_unnamed)
-            && !unfilled_before
+            && !provisional
         {
             self.lowered_types.insert(t, ty.clone());
         }
@@ -811,11 +814,48 @@ impl<'a> Infer<'a> {
         // holding itself.
         if let Some((name, file)) = self.checked().checker.plain_alias(t)
             && let Some(unit) = self.checked().unit_of.get(file as usize).copied().flatten()
-            && let Some((from, body)) = self.aliases[unit as usize].get(&name).copied()
-            && from == unit
-            && let Some(ty) = self.recursive_alias(from, &name, body, span)
         {
-            return Ok(ty);
+            let key = (unit, name.clone());
+            let alias_ty = if let Some(&i) = self.alias_unions.get(&key)
+                && (!self.a.unions[i as usize].members.is_empty()
+                    || self.deferred_unions.iter().any(|u| u.at == i))
+            {
+                Some(Ty::Union(i))
+            } else if let Some(&i) = self.plain_alias_sums.get(&key)
+                && !self.a.sums[i as usize].members.is_empty()
+            {
+                Some(Ty::Sum(i))
+            } else {
+                None
+            };
+            if let Some(ty) = alias_ty {
+                let mut nullish = crate::ty::Nullish::default();
+                if let checker::TypeView::Union(ms) = self.checked().checker.view(t) {
+                    for m in ms {
+                        match self.checked().checker.view(m) {
+                            checker::TypeView::Null => nullish.null = true,
+                            checker::TypeView::Undefined => nullish.undef = true,
+                            _ => {}
+                        }
+                    }
+                }
+                if let Ty::Sum(i) = ty {
+                    let members = &self.a.sums[i as usize].members;
+                    if members.contains(&Ty::Null) {
+                        nullish.null = false;
+                    }
+                    if members.contains(&Ty::Undef) {
+                        nullish.undef = false;
+                    }
+                }
+                return Ok(if nullish.null || nullish.undef { ty.opt_with(nullish) } else { ty });
+            }
+            if let Some((from, body)) = self.aliases[unit as usize].get(&name).copied()
+                && from == unit
+                && let Some(ty) = self.recursive_alias(from, &name, body, span)
+            {
+                return Ok(ty);
+            }
         }
         // An instance of one of the program's generic aliases is what the
         // alias written with those arguments is, so an `any` argument reads
@@ -1362,11 +1402,27 @@ impl<'a> Infer<'a> {
         let literals = match raised {
             Some(raised) if whole => {
                 let over = self.checked().checker.narrow_reference(file, node, raised);
+                let over_differs = !self.checked().checker.same_type(over, raised);
+                if over_differs {
+                    let narrowed = self.narrow_to(reference.span(), declared, over, true);
+                    if narrowed != *declared {
+                        return Some(narrowed);
+                    }
+                    // When synthetic raised objects lack symbol keys needed by a
+                    // type predicate (e.g. `Exit.isSuccess`), `over` may fail to
+                    // narrow `declared`; fall back to the check stage's own `n`
+                    // if the check stage narrowed the reference.
+                    let checker_narrowed = {
+                        let c = &mut self.checked().checker;
+                        c.declared_type_at(file, node).is_some_and(|d| !c.same_type(d, n))
+                    };
+                    if checker_narrowed {
+                        return Some(self.narrow_to(reference.span(), declared, n, true));
+                    }
+                    return Some(narrowed);
+                }
                 let c = &mut self.checked().checker;
-                if !c.same_type(over, raised) {
-                    n = over;
-                    true
-                } else if object_narrowed && !c.same_type(n, raised) {
+                if object_narrowed && !c.same_type(n, raised) {
                     true
                 } else if c.declared_type_at(file, node).is_some_and(|d| !c.same_type(d, n)) {
                     // A store the check stage reads in its own terms, a
@@ -2188,6 +2244,13 @@ impl<'a> Infer<'a> {
     }
 
     fn raise_uncached(&mut self, t: &Ty) -> Option<checker::TypeId> {
+        if let Ty::Sum(i) = t
+            && self.a.cell_sum == Some(*i)
+        {
+            let tid = self.checked().checker.json_cell_type();
+            self.checked().standing_for.insert(tid, Ty::Sum(*i));
+            return Some(tid);
+        }
         // A union that holds itself, `Json` as an array of `Json`, has no
         // type the check stage can be handed without an alias to name it.
         if matches!(t, Ty::Sum(_) | Ty::Union(_)) {
@@ -2343,6 +2406,13 @@ impl<'a> Infer<'a> {
                     Ty::Shape(i) | Ty::Iface(i) => *i,
                     _ => unreachable!(),
                 };
+                let pending = self.interface_pending(i)
+                    || self.active_generic_shapes.iter().any(|(_, _, idx)| *idx == i)
+                    || self.deferred_joins.iter().any(|j| j.at == i);
+                if pending {
+                    self.checked().transient = true;
+                    self.base_unfilled = true;
+                }
                 if let Some(s) = self.checked().standing.get(t) {
                     return Some(*s);
                 }
@@ -2410,6 +2480,9 @@ impl<'a> Infer<'a> {
                             || self.active_generic_shapes.iter().any(|(_, _, idx)| idx == i)
                             || self.deferred_joins.iter().any(|j| j.at == *i)
                 );
+                if pending {
+                    self.base_unfilled = true;
+                }
                 let checked = self.checked();
                 checked.opaque = true;
                 if pending {

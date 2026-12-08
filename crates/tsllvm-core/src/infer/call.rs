@@ -51,6 +51,11 @@ struct RetCtx<'x, 'a> {
     query_reads: Option<std::cell::Cell<bool>>,
 }
 
+enum UnionCallable {
+    Method(String, Box<FnSig>),
+    Field(Arc<crate::ty::FnTy>, bool),
+}
+
 impl RetCtx<'_, '_> {
     fn reads_call(&self) {
         if let Some(reads) = &self.query_reads { reads.set(true); }
@@ -5080,6 +5085,73 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Class methods and callable fields reachable through every member of an
+    /// object union (`Ty::Union` or `Ty::Sum`), including mixed `Class | Shape`
+    /// and `Class | Iface` unions.
+    fn union_callables(&mut self, ty: &Ty, name: &str) -> Option<Vec<(Ty, UnionCallable)>> {
+        let members: Vec<Ty> = match ty.inner() {
+            Ty::Sum(i) => self.a.sums.get(*i as usize)?.members.clone(),
+            Ty::Union(i) => {
+                let info = self.a.unions.get(*i as usize)?;
+                if info.tag == name {
+                    return None;
+                }
+                info.members.iter().map(|(_, o)| self.a.member_ty(o)).collect()
+            }
+            _ => return None,
+        };
+        if members.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(members.len());
+        for member in members {
+            let entry = match member.inner().clone() {
+                Ty::Class(class) => {
+                    if !self.a.class_member_visible(&class, name) {
+                        return None;
+                    }
+                    let field_ty = self
+                        .a
+                        .classes
+                        .get(&class)
+                        .and_then(|ci| ci.field(name).map(|(_, f)| f.ty.clone()))
+                        .map(|t| self.inferred_field_type(t));
+                    if let Some(t) = field_ty
+                        && let Ty::Fn(ft) = t.inner()
+                    {
+                        UnionCallable::Field(Arc::clone(ft), t.is_opt())
+                    } else if let Some(sig) =
+                        self.a.classes.get(&class).and_then(|ci| ci.methods.get(name)).cloned()
+                    {
+                        UnionCallable::Method(class, Box::new(sig))
+                    } else if let Some((_, f)) = self.a.proto_slot(&class, name) {
+                        let t = self.inferred_field_type(f.ty);
+                        let Ty::Fn(ft) = t.inner() else { return None };
+                        UnionCallable::Field(Arc::clone(ft), t.is_opt())
+                    } else {
+                        return None;
+                    }
+                }
+                Ty::Shape(i) | Ty::Iface(i) => {
+                    let f = self.a.shapes.get(i as usize)?.field(name)?.1.ty.clone();
+                    let t = self.inferred_field_type(f);
+                    let Ty::Fn(ft) = t.inner() else { return None };
+                    UnionCallable::Field(Arc::clone(ft), t.is_opt())
+                }
+                Ty::Fn(sig) => {
+                    let props = sig.properties?;
+                    let f = self.a.shapes.get(props as usize)?.field(name)?.1.ty.clone();
+                    let t = self.inferred_field_type(f);
+                    let Ty::Fn(ft) = t.inner() else { return None };
+                    UnionCallable::Field(Arc::clone(ft), t.is_opt())
+                }
+                _ => return None,
+            };
+            out.push((member, entry));
+        }
+        Some(out)
+    }
+
     /// The element a union of arrays is read at by a method that calls back
     /// per element: the union of its members' elements. A tabled method's
     /// callback is typed against the array as the table spells it, so one
@@ -6817,12 +6889,36 @@ impl<'a> Infer<'a> {
             self.a.union_calls.insert(c.node_id(), results);
             return self.assemble_union(c.span, parts);
         }
-        if let Some(methods) = self.a.union_methods(&recv, &prop) {
+        if let Some(callables) = self.union_callables(&recv, &prop) {
             let mut results = Vec::new();
-            for (member, sig) in &methods {
-                let Ty::Class(class) = member else { unreachable!("union_methods returns classes") };
-                self.check_overload_set(c, &prop, &format!("{class}.{prop}"));
-                results.push(self.tc_sig_call(c, sig, &prop));
+            let mut any_opt = false;
+            for (_, callable) in &callables {
+                match callable {
+                    UnionCallable::Method(class, sig) => {
+                        self.check_overload_set(c, &prop, &format!("{class}.{prop}"));
+                        results.push(self.tc_sig_call(c, sig, &prop));
+                    }
+                    UnionCallable::Field(ft, declared_opt) => {
+                        if ft.construct && !ft.callable_constructor {
+                            self.err(c.span, "a constructor must be invoked with `new`");
+                            results.push(Ty::Error);
+                            continue;
+                        }
+                        if *declared_opt {
+                            any_opt = true;
+                        }
+                        let what = format!("`{prop}`");
+                        self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, &what);
+                        let out = ft.ret.clone();
+                        results.push(if *declared_opt && c.optional { out.opt() } else { out });
+                    }
+                }
+            }
+            if any_opt
+                && !c.optional
+                && !self.graph.unit(self.file).program.source_type.is_javascript()
+            {
+                self.err(c.span, format!("`{prop}` may be undefined; call it with `?.()`"));
             }
             if let Some(first) = results.first()
                 && results.iter().all(|result| result == first)
@@ -6833,8 +6929,7 @@ impl<'a> Infer<'a> {
             for result in results {
                 self.collect_member(result, &mut returns);
             }
-            let out = self.assemble_union(c.span, returns);
-            return out;
+            return self.assemble_union(c.span, returns);
         }
         let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
         let js_sum_any = is_js

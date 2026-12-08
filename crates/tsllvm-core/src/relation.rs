@@ -541,9 +541,11 @@ impl TypeRelation<'_> {
                 info.members.iter().any(|(lit, o)| match o {
                     FieldOwner::Shape(b) if b == i => true,
                     // A layout narrowed out of another union with the same
-                    // discriminant that widens by prefix into this arm:
-                    // `Analysis::union_arms` already recovers its discriminant
-                    // from that union and dispatches its layout id cleanly.
+                    // discriminant (or a standalone layout whose discriminant
+                    // field holds that literal) that widens by prefix into
+                    // this arm: `Analysis::union_arms` recovers its
+                    // discriminant from that union or `Analysis::shape_tags`
+                    // and dispatches its layout id cleanly.
                     FieldOwner::Shape(b) => {
                         let layout = FieldOwner::Shape(*i);
                         let says = self
@@ -552,9 +554,33 @@ impl TypeRelation<'_> {
                             .iter()
                             .filter(|other| other.tag == info.tag && other.numeric == info.numeric)
                             .find_map(|other| {
-                                other.members.iter().find(|(_, mo)| *mo == layout).map(|(l, _)| l)
+                                other.members.iter().find(|(_, mo)| *mo == layout).map(|(l, _)| l.as_str())
                             });
-                        says == Some(lit) && self.widens(*i, *b)
+                        let matched = match says {
+                            Some(l) => l == lit.as_str(),
+                            None => self
+                                .a
+                                .shapes
+                                .get(*i as usize)
+                                .and_then(|sh| sh.field(&info.tag))
+                                .and_then(|(_, f)| crate::infer::tag_literal_matching(&f.ty, info.numeric))
+                                .as_deref()
+                                == Some(lit.as_str())
+                                || self
+                                    .a
+                                    .shape_tags
+                                    .get(&(*i, info.tag.clone()))
+                                    .is_some_and(|l| {
+                                        l == lit
+                                            && self
+                                                .a
+                                                .shapes
+                                                .get(*i as usize)
+                                                .and_then(|sh| sh.field(&info.tag))
+                                                .is_some_and(|(_, f)| info.numeric == matches!(f.ty, Ty::Num | Ty::NumSet(_)))
+                                    }),
+                        };
+                        matched && self.widens(*i, *b)
                     }
                     _ => false,
                 })
@@ -701,20 +727,52 @@ impl TypeRelation<'_> {
             },
             // One discriminated union into another told apart by the same
             // field: each member goes to the one its literal names there, as
-            // itself or by the prefix rule, `{ k: "a"; v: "x" }` into
-            // `{ k: "a"; v: string }`. The pointer is reused, so the prefix
-            // rule's same slots are what make it one; the target's dispatch
-            // answers the narrower layout as its member from then on, which
-            // `Analysis::union_arms` reads out of what this records.
+            // itself, by the prefix rule (`{ k: "a"; v: "x" }` into
+            // `{ k: "a"; v: string }`), or through a witness view when a field
+            // widens representation (in which case the target union demotes to
+            // a tagged `Sum` carrying that view in `apply_views`).
             (Ty::Union(u), Ty::Union(v)) if u != v => {
                 let (from, to) = (&self.a.unions[*u as usize], &self.a.unions[*v as usize]);
-                from.tag == to.tag
-                    && from.numeric == to.numeric
-                    && from.members.iter().all(|(lit, member)| match (member, to.member_of(lit)) {
-                        (_, Some(target)) if *member == target => true,
-                        (FieldOwner::Shape(a), Some(FieldOwner::Shape(b))) => self.widens(*a, b),
-                        _ => false,
-                    })
+                if from.tag != to.tag || from.numeric != to.numeric {
+                    return false;
+                }
+                let mut view_pairs: Vec<(u32, u32)> = Vec::new();
+                let ok = from.members.iter().all(|(lit, member)| match (member, to.member_of(lit)) {
+                    (_, Some(target)) if *member == target => true,
+                    (FieldOwner::Shape(a), Some(FieldOwner::Shape(b))) => {
+                        if self.widens(*a, b) {
+                            return true;
+                        }
+                        if self.no_views {
+                            return false;
+                        }
+                        let Some(sh) = self.a.shapes.get(b as usize) else {
+                            return false;
+                        };
+                        if sh.fields.is_empty()
+                            || sh.null_proto
+                            || (!sh.brands.is_empty() && !self.branded(*a, b))
+                            || sh.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
+                        {
+                            return false;
+                        }
+                        if self.satisfies_with(&Ty::Shape(*a), b, false) {
+                            view_pairs.push((*a, b));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                });
+                if ok && !view_pairs.is_empty() && !self.type_level {
+                    for (a, b) in view_pairs {
+                        self.viewed.borrow_mut().insert(b);
+                        self.a.view_sources.write().unwrap().insert((a, b));
+                        let _ = self.compatible(&Ty::Shape(a), &Ty::Unknown);
+                    }
+                }
+                ok
             }
             // A discriminated union into something that is not one: every
             // member has to go, each on its own terms, and the builder
@@ -724,11 +782,11 @@ impl TypeRelation<'_> {
                     self.a.unions[*u as usize].members.iter().map(|(_, o)| self.a.member_ty(o)).collect();
                 !members.is_empty() && members.iter().all(|m| self.compatible(m, w))
             }
-            // A sum of objects into one layout or class: every member goes,
-            // each on its own terms, as a discriminated union's do. An
-            // `instanceof` test over two subclasses narrows to the sum of
-            // them, and the base is what both are.
-            (Ty::Sum(_), Ty::Shape(_) | Ty::Class(_)) => self.a.tagged_members(got).is_some_and(|ms| {
+            // A sum of objects into one layout, class, or discriminated union:
+            // every member goes, each on its own terms, as a discriminated
+            // union's do. An `instanceof` test over two subclasses narrows to
+            // the sum of them, and the base is what both are.
+            (Ty::Sum(_), Ty::Shape(_) | Ty::Class(_) | Ty::Union(_)) => self.a.tagged_members(got).is_some_and(|ms| {
                 !ms.is_empty() && ms.iter().all(|m| self.compatible(m, want))
             }),
             // And a sum of things that are walked, into an `AsyncIterable`:
@@ -835,10 +893,10 @@ impl TypeRelation<'_> {
                 // array of one is the same bytes as an array of the other.
                 // Read as written: `inner` already answers `unknown` for both.
                 _ if matches!((&**a, &**b), (Ty::Any, Ty::Unknown) | (Ty::Unknown, Ty::Any)) => true,
-                // An empty `never[]` into `unknown[]` / `any[]` converts via
+                // An empty `never[]` converts into any `T[]` via
                 // `array_convert` in `build/expr.rs`, allocating an empty array
-                // with `unknown` element ops.
-                _ if **a == Ty::Never && matches!(**b, Ty::Unknown | Ty::Any) => true,
+                // with `T`'s element ops.
+                _ if **a == Ty::Never => true,
                 // In JS units, arrays with compatible elements (or `unknown[]`
                 // narrowed element-wise) convert via `array_convert` (or
                 // zero-copy when both sides share the same slot layout).
@@ -1703,7 +1761,7 @@ impl TypeRelation<'_> {
     }
 
     fn same_slot_in(&self, got: &Ty, want: &Ty, seen: &mut Seen) -> bool {
-        if got == want {
+        if got == want || matches!((got, want), (Ty::Any, Ty::Unknown) | (Ty::Unknown, Ty::Any)) {
             return true;
         }
         let (g, w) = (got.inner(), want.inner());
@@ -1737,6 +1795,40 @@ impl TypeRelation<'_> {
             // Effect's `Schema.ts`.
             (Ty::Shape(a) | Ty::Iface(a), Ty::Shape(b) | Ty::Iface(b)) => {
                 self.same_layout(*a, *b, seen)
+            }
+            // Two discriminated unions with the same tag field, numeric kind,
+            // and 1-to-1 matching members of identical layout share the same
+            // pointer slot and dispatch identically once each twin layout pair
+            // is registered in `widened` for Perceus release and tag dispatch.
+            (Ty::Union(u), Ty::Union(v)) => {
+                let (Some(from), Some(to)) = (self.a.unions.get(*u as usize), self.a.unions.get(*v as usize)) else {
+                    return false;
+                };
+                if from.tag != to.tag || from.numeric != to.numeric || from.members.len() != to.members.len() {
+                    return false;
+                }
+                let mut pairs: Vec<(u32, u32)> = Vec::new();
+                let ok = from.members.iter().all(|(lit, member)| match (member, to.member_of(lit)) {
+                    (_, Some(target)) if *member == target => true,
+                    (FieldOwner::Shape(a), Some(FieldOwner::Shape(b))) if self.same_layout(*a, b, seen) => {
+                        if *a != b
+                            && !self.a.shapes[*a as usize].iface
+                            && !self.a.shapes[b as usize].iface
+                        {
+                            pairs.push((*a, b));
+                        }
+                        true
+                    }
+                    _ => false,
+                });
+                if ok && !self.type_level && !pairs.is_empty() {
+                    let mut widened = self.widened.borrow_mut();
+                    for (a, b) in pairs {
+                        widened.insert((a, b));
+                        widened.insert((b, a));
+                    }
+                }
+                ok
             }
             (
                 Ty::Shape(_)

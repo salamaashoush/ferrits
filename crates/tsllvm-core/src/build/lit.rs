@@ -1831,6 +1831,9 @@ impl<'a> Builder<'a> {
             out_ty,
             Repr::F64,
         );
+        if *from == Ty::Never {
+            return Ok(out);
+        }
         self.each_index(array, |b, index| {
             let held = b.into_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), from.clone(), from_repr);
             let (rv, t, r) = if *from == Ty::Unknown && !matches!(to, Ty::Unknown | Ty::Any) {

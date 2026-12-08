@@ -68,6 +68,14 @@ pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, TO_PRIMITIVE, field_name, iter
 pub use call::shown_key;
 pub use expr::MATH_INTEGRAL;
 
+pub(crate) fn tag_literal_matching(ty: &Ty, numeric: bool) -> Option<String> {
+    match (numeric, ty) {
+        (true, Ty::NumSet(ns)) if ns.len() == 1 => Some(ns[0].to_string()),
+        (false, Ty::StrLit(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
 pub struct Error {
     pub file: FileId,
     pub span: Span,
@@ -1823,16 +1831,22 @@ impl Analysis {
         }
     }
 
-    /// Every type the analysis recorded, read with the views as views. The
-    /// members of a discriminated union stay layouts, a view carrying no
-    /// layout number for the tag to be; `views` never makes one of those.
+    /// Every type the analysis recorded, read with the views as views.
     pub fn apply_views(&mut self) {
-        if self.viewed.is_empty() {
+        self.apply_views_with(&HashMap::default());
+    }
+
+    /// Every type the analysis recorded, rewriting viewed layouts to `Ty::Iface`
+    /// and any discriminated union containing a viewed member to its demoted
+    /// tagged `Ty::Sum`.
+    pub(crate) fn apply_views_with(&mut self, demoted: &HashMap<u32, u32>) {
+        if self.viewed.is_empty() && demoted.is_empty() {
             return;
         }
-        fn contains_viewed(viewed: &HashSet<u32>, t: &Ty) -> bool {
+        fn contains_rewritten(viewed: &HashSet<u32>, demoted: &HashMap<u32, u32>, t: &Ty) -> bool {
             match t {
                 Ty::Shape(i) => viewed.contains(i),
+                Ty::Union(u) => demoted.contains_key(u),
                 Ty::Opt(inner, _)
                 | Ty::Array(inner)
                 | Ty::ArrayMin(inner, _)
@@ -1840,30 +1854,62 @@ impl Analysis {
                 | Ty::Set(inner)
                 | Ty::Promise(inner)
                 | Ty::Iter(inner)
-                | Ty::AsyncGen(inner) => contains_viewed(viewed, inner),
-                Ty::Indexed { object, value } => contains_viewed(viewed, object) || contains_viewed(viewed, value),
-                Ty::Gen(e, r, n) => contains_viewed(viewed, e) || contains_viewed(viewed, r) || contains_viewed(viewed, n),
-                Ty::Map(k, v) => contains_viewed(viewed, k) || contains_viewed(viewed, v),
-                Ty::Tuple(items) => items.as_slice().iter().any(|e| contains_viewed(viewed, e)),
+                | Ty::AsyncGen(inner)
+                | Ty::ReadableStream(inner)
+                | Ty::WritableStream(inner)
+                | Ty::StreamReader(inner)
+                | Ty::StreamWriter(inner)
+                | Ty::StreamController(inner)
+                | Ty::TransformController(inner)
+                | Ty::Group(inner)
+                | Ty::Awaitable(inner)
+                | Ty::AsyncLocalStorage(inner)
+                | Ty::PortEvent(inner)
+                | Ty::RowIter(inner)
+                | Ty::PgStatement(inner)
+                | Ty::Statement(inner) => contains_rewritten(viewed, demoted, inner),
+                Ty::TransformStream(i, o)
+                | Ty::Worker(i, o)
+                | Ty::MessagePort(i, o)
+                | Ty::MessageChannel(i, o) => {
+                    contains_rewritten(viewed, demoted, i) || contains_rewritten(viewed, demoted, o)
+                }
+                Ty::Indexed { object, value } => {
+                    contains_rewritten(viewed, demoted, object) || contains_rewritten(viewed, demoted, value)
+                }
+                Ty::Gen(e, r, n) => {
+                    contains_rewritten(viewed, demoted, e)
+                        || contains_rewritten(viewed, demoted, r)
+                        || contains_rewritten(viewed, demoted, n)
+                }
+                Ty::Map(k, v) => {
+                    contains_rewritten(viewed, demoted, k) || contains_rewritten(viewed, demoted, v)
+                }
+                Ty::Tuple(items) => items.as_slice().iter().any(|e| contains_rewritten(viewed, demoted, e)),
                 Ty::OpenTuple(o) => {
-                    contains_viewed(viewed, &o.array)
-                        || o.head.as_slice().iter().any(|e| contains_viewed(viewed, e))
-                        || contains_viewed(viewed, &o.rest)
+                    contains_rewritten(viewed, demoted, &o.array)
+                        || o.head.as_slice().iter().any(|e| contains_rewritten(viewed, demoted, e))
+                        || contains_rewritten(viewed, demoted, &o.rest)
                 }
                 Ty::Fn(f) => {
-                    f.params.iter().any(|p| contains_viewed(viewed, p))
-                        || contains_viewed(viewed, &f.ret)
-                        || f.this_param.as_ref().is_some_and(|tp| contains_viewed(viewed, tp))
+                    f.params.iter().any(|p| contains_rewritten(viewed, demoted, p))
+                        || contains_rewritten(viewed, demoted, &f.ret)
+                        || f.this_param.as_ref().is_some_and(|tp| contains_rewritten(viewed, demoted, tp))
                 }
                 _ => false,
             }
         }
-        fn rewrite(viewed: &HashSet<u32>, t: &mut Ty) {
-            if !contains_viewed(viewed, t) {
+        fn rewrite(viewed: &HashSet<u32>, demoted: &HashMap<u32, u32>, t: &mut Ty) {
+            if !contains_rewritten(viewed, demoted, t) {
                 return;
             }
             match t {
                 Ty::Shape(i) if viewed.contains(i) => *t = Ty::Iface(*i),
+                Ty::Union(u) => {
+                    if let Some(&sum_id) = demoted.get(u) {
+                        *t = Ty::Sum(sum_id);
+                    }
+                }
                 Ty::Opt(inner, _)
                 | Ty::Array(inner)
                 | Ty::ArrayMin(inner, _)
@@ -1871,203 +1917,291 @@ impl Analysis {
                 | Ty::Set(inner)
                 | Ty::Promise(inner)
                 | Ty::Iter(inner)
-                | Ty::AsyncGen(inner) => rewrite(viewed, Arc::make_mut(inner)),
+                | Ty::AsyncGen(inner)
+                | Ty::ReadableStream(inner)
+                | Ty::WritableStream(inner)
+                | Ty::StreamReader(inner)
+                | Ty::StreamWriter(inner)
+                | Ty::StreamController(inner)
+                | Ty::TransformController(inner)
+                | Ty::Group(inner)
+                | Ty::Awaitable(inner)
+                | Ty::AsyncLocalStorage(inner)
+                | Ty::PortEvent(inner)
+                | Ty::RowIter(inner)
+                | Ty::PgStatement(inner)
+                | Ty::Statement(inner) => rewrite(viewed, demoted, Arc::make_mut(inner)),
+                Ty::TransformStream(i, o)
+                | Ty::Worker(i, o)
+                | Ty::MessagePort(i, o)
+                | Ty::MessageChannel(i, o) => {
+                    rewrite(viewed, demoted, Arc::make_mut(i));
+                    rewrite(viewed, demoted, Arc::make_mut(o));
+                }
                 Ty::Indexed { object, value } => {
-                    rewrite(viewed, Arc::make_mut(object));
-                    rewrite(viewed, Arc::make_mut(value));
+                    rewrite(viewed, demoted, Arc::make_mut(object));
+                    rewrite(viewed, demoted, Arc::make_mut(value));
                 }
                 Ty::Gen(e, r, n) => {
-                    rewrite(viewed, Arc::make_mut(e));
-                    rewrite(viewed, Arc::make_mut(r));
-                    rewrite(viewed, Arc::make_mut(n));
+                    rewrite(viewed, demoted, Arc::make_mut(e));
+                    rewrite(viewed, demoted, Arc::make_mut(r));
+                    rewrite(viewed, demoted, Arc::make_mut(n));
                 }
                 Ty::Map(k, v) => {
-                    rewrite(viewed, Arc::make_mut(k));
-                    rewrite(viewed, Arc::make_mut(v));
+                    rewrite(viewed, demoted, Arc::make_mut(k));
+                    rewrite(viewed, demoted, Arc::make_mut(v));
                 }
                 Ty::Tuple(items) => {
                     let mut out = crate::ty::TupleTy::default();
                     let required = items.required_count();
                     for (i, e) in items.as_slice().iter().enumerate() {
                         let mut elem = e.clone();
-                        rewrite(viewed, &mut elem);
+                        rewrite(viewed, demoted, &mut elem);
                         out.push(elem, i >= required);
                     }
                     *items = out;
                 }
                 Ty::OpenTuple(o) => {
                     let o = Arc::make_mut(o);
-                    rewrite(viewed, &mut o.array);
-                    o.head.iter_mut().for_each(|e| rewrite(viewed, e));
-                    rewrite(viewed, &mut o.rest);
+                    rewrite(viewed, demoted, &mut o.array);
+                    o.head.iter_mut().for_each(|e| rewrite(viewed, demoted, e));
+                    rewrite(viewed, demoted, &mut o.rest);
                 }
                 Ty::Fn(f) => {
                     let g = Arc::make_mut(f);
                     for p in &mut g.params {
-                        rewrite(viewed, p);
+                        rewrite(viewed, demoted, p);
                     }
-                    rewrite(viewed, &mut g.ret);
+                    rewrite(viewed, demoted, &mut g.ret);
                     if let Some(tp) = &mut g.this_param {
-                        rewrite(viewed, Arc::make_mut(tp));
+                        rewrite(viewed, demoted, Arc::make_mut(tp));
                     }
                 }
                 _ => {}
             }
         }
+        fn rewrite_sig(viewed: &HashSet<u32>, demoted: &HashMap<u32, u32>, s: &mut FnSig) {
+            for p in &mut s.params {
+                rewrite(viewed, demoted, p);
+            }
+            rewrite(viewed, demoted, &mut s.ret);
+            rewrite(viewed, demoted, &mut s.yields);
+            rewrite(viewed, demoted, &mut s.sent);
+            if let Some(p) = &mut s.predicate {
+                rewrite(viewed, demoted, &mut p.ty);
+            }
+            if let Some(r) = &mut s.receiver {
+                rewrite(viewed, demoted, r);
+            }
+        }
         let viewed = std::mem::take(&mut self.viewed);
         for t in self.ty.values_mut() {
-            rewrite(&viewed, t);
+            rewrite(&viewed, demoted, t);
         }
         for t in self.scoped_ty.values_mut() {
-            rewrite(&viewed, t);
+            rewrite(&viewed, demoted, t);
         }
         for t in self.var_ty.values_mut() {
-            rewrite(&viewed, t);
+            rewrite(&viewed, demoted, t);
         }
         for t in self.scoped_var_ty.values_mut() {
-            rewrite(&viewed, t);
+            rewrite(&viewed, demoted, t);
+        }
+        for p in self.var_predicate.values_mut() {
+            rewrite(&viewed, demoted, &mut p.ty);
         }
         for t in self.narrow_call.values_mut() {
-            rewrite(&viewed, t);
+            rewrite(&viewed, demoted, t);
         }
         for t in self.implied_narrow.values_mut() {
-            rewrite(&viewed, t);
+            rewrite(&viewed, demoted, t);
         }
         for rests in self.rest_members.values_mut() {
             for (member, rest) in rests {
-                rewrite(&viewed, member);
-                rewrite(&viewed, rest);
+                rewrite(&viewed, demoted, member);
+                rewrite(&viewed, demoted, rest);
             }
         }
         for made in self.spread_members.values_mut() {
             for (member, layout, _) in made {
-                rewrite(&viewed, member);
-                rewrite(&viewed, layout);
+                rewrite(&viewed, demoted, member);
+                rewrite(&viewed, demoted, layout);
             }
         }
         for overrides in self.proto_method_overrides.values_mut() {
             for (_, _, t) in overrides {
-                rewrite(&viewed, t);
+                rewrite(&viewed, demoted, t);
             }
         }
         for s in self.fns.values_mut() {
-            for p in &mut s.params {
-                rewrite(&viewed, p);
-            }
-            rewrite(&viewed, &mut s.ret);
-            rewrite(&viewed, &mut s.yields);
+            rewrite_sig(&viewed, demoted, s);
         }
         for c in self.classes.values_mut() {
             for f in c.fields.iter_mut().chain(c.statics.iter_mut()) {
-                rewrite(&viewed, &mut f.ty);
+                rewrite(&viewed, demoted, &mut f.ty);
             }
             for s in c.methods.values_mut().chain(c.getters.values_mut()).chain(c.setters.values_mut()) {
-                for p in &mut s.params {
-                    rewrite(&viewed, p);
-                }
-                rewrite(&viewed, &mut s.ret);
-                rewrite(&viewed, &mut s.yields);
+                rewrite_sig(&viewed, demoted, s);
             }
             if let Some(ctor) = &mut c.ctor {
                 for p in ctor {
-                    rewrite(&viewed, p);
+                    rewrite(&viewed, demoted, p);
                 }
             }
             if let Some(surface) = &mut c.constructor_surface {
                 for p in &mut surface.params {
-                    rewrite(&viewed, p);
+                    rewrite(&viewed, demoted, p);
                 }
-                rewrite(&viewed, &mut surface.ret);
+                rewrite(&viewed, demoted, &mut surface.ret);
                 if let Some(tp) = &mut surface.this_param {
-                    rewrite(&viewed, Arc::make_mut(tp));
+                    rewrite(&viewed, demoted, Arc::make_mut(tp));
                 }
             }
         }
         for sh in &mut self.shapes {
             if let Some(v) = &mut sh.index_value {
-                rewrite(&viewed, v);
+                rewrite(&viewed, demoted, v);
             }
             for f in &mut sh.fields {
-                rewrite(&viewed, &mut f.ty);
+                rewrite(&viewed, demoted, &mut f.ty);
             }
         }
         for set in &mut self.fn_sets {
             for o in set {
                 for p in &mut o.params {
-                    rewrite(&viewed, p);
+                    rewrite(&viewed, demoted, p);
                 }
-                rewrite(&viewed, &mut o.ret);
+                rewrite(&viewed, demoted, &mut o.ret);
+                if let Some(p) = &mut o.predicate {
+                    rewrite(&viewed, demoted, &mut p.ty);
+                }
             }
         }
         for set in self.overloads.values_mut() {
             for o in set {
                 for p in &mut o.params {
-                    rewrite(&viewed, p);
+                    rewrite(&viewed, demoted, p);
                 }
-                rewrite(&viewed, &mut o.ret);
+                rewrite(&viewed, demoted, &mut o.ret);
+                if let Some(p) = &mut o.predicate {
+                    rewrite(&viewed, demoted, &mut p.ty);
+                }
             }
         }
         for l in self.lambdas.values_mut() {
             for p in &mut l.params {
-                rewrite(&viewed, p);
+                rewrite(&viewed, demoted, p);
             }
-            rewrite(&viewed, &mut l.ret);
+            rewrite(&viewed, demoted, &mut l.ret);
             if let Some(t) = &mut l.captures_this {
-                rewrite(&viewed, t);
+                rewrite(&viewed, demoted, t);
             }
             if let Some(t) = &mut l.this_param {
-                rewrite(&viewed, t);
+                rewrite(&viewed, demoted, t);
             }
         }
-        for s in &mut self.sums {
-            for m in &mut s.members {
-                rewrite(&viewed, m);
+        for lc in self.local_calls.values_mut() {
+            for p in &mut lc.sig.params {
+                rewrite(&viewed, demoted, p);
             }
+            rewrite(&viewed, demoted, &mut lc.sig.ret);
+            if let Some(tp) = &mut lc.sig.this_param {
+                rewrite(&viewed, demoted, Arc::make_mut(tp));
+            }
+        }
+        let sum_members: Vec<Vec<Ty>> = self.sums.iter().map(|s| s.members.clone()).collect();
+        for s in &mut self.sums {
+            let mut flattened = false;
+            let mut next = Vec::with_capacity(s.members.len());
+            for mut m in std::mem::take(&mut s.members) {
+                if let Ty::Union(v) = m
+                    && let Some(&sum_id) = demoted.get(&v)
+                {
+                    next.extend(sum_members[sum_id as usize].iter().cloned());
+                    flattened = true;
+                } else {
+                    rewrite(&viewed, demoted, &mut m);
+                    next.push(m);
+                }
+            }
+            if flattened {
+                next.sort();
+                next.dedup();
+            }
+            s.members = next;
         }
         for (p, q) in self.ports.values_mut() {
-            if let Some(t) = p { rewrite(&viewed, t); }
-            if let Some(t) = q { rewrite(&viewed, t); }
+            if let Some(t) = p { rewrite(&viewed, demoted, t); }
+            if let Some(t) = q { rewrite(&viewed, demoted, t); }
+        }
+        for t in self.worker_data.values_mut() {
+            rewrite(&viewed, demoted, t);
         }
         for (p, q) in self.channels.values_mut() {
-            if let Some(t) = p { rewrite(&viewed, t); }
-            if let Some(t) = q { rewrite(&viewed, t); }
+            if let Some(t) = p { rewrite(&viewed, demoted, t); }
+            if let Some(t) = q { rewrite(&viewed, demoted, t); }
         }
         for (p, q) in self.worklet_ports.values_mut() {
-            if let Some(t) = p { rewrite(&viewed, t); }
-            if let Some(t) = q { rewrite(&viewed, t); }
+            if let Some(t) = p { rewrite(&viewed, demoted, t); }
+            if let Some(t) = q { rewrite(&viewed, demoted, t); }
         }
         for t in self.worklet_port_types.values_mut() {
-            rewrite(&viewed, t);
+            rewrite(&viewed, demoted, t);
         }
         for t in self.spread_elems.values_mut() {
-            rewrite(&viewed, t);
+            rewrite(&viewed, demoted, t);
         }
         for t in self.tuple_receivers.values_mut() {
-            rewrite(&viewed, t);
+            rewrite(&viewed, demoted, t);
         }
         for g in self.ext_globals.values_mut() {
-            rewrite(&viewed, &mut g.ty);
+            rewrite(&viewed, demoted, &mut g.ty);
         }
         for e in &mut self.ext_bodies {
-            rewrite(&viewed, &mut e.recv);
+            rewrite(&viewed, demoted, &mut e.recv);
             for m in &mut e.margs {
-                rewrite(&viewed, m);
+                rewrite(&viewed, demoted, m);
             }
         }
         for s in self.class_base_signatures.values_mut() {
             for p in &mut s.params {
-                rewrite(&viewed, p);
+                rewrite(&viewed, demoted, p);
             }
-            rewrite(&viewed, &mut s.ret);
+            rewrite(&viewed, demoted, &mut s.ret);
             if let Some(tp) = &mut s.this_param {
-                rewrite(&viewed, Arc::make_mut(tp));
+                rewrite(&viewed, demoted, Arc::make_mut(tp));
             }
         }
+        for arms in self.union_calls.values_mut() {
+            for (member, ret) in arms {
+                rewrite(&viewed, demoted, member);
+                rewrite(&viewed, demoted, ret);
+            }
+        }
+        for (_, _, t) in self.keyed_calls.values_mut().flatten() {
+            rewrite(&viewed, demoted, t);
+        }
+        for (holder, ret) in self.described_calls.values_mut().flatten() {
+            if !matches!(holder, Ty::Shape(_) | Ty::Union(_)) {
+                rewrite(&viewed, demoted, holder);
+            }
+            if let Some(t) = ret {
+                rewrite(&viewed, demoted, t);
+            }
+        }
+        self.sequence_elements = std::mem::take(&mut self.sequence_elements)
+            .into_iter()
+            .map(|((mut held, at), mut t)| {
+                rewrite(&viewed, demoted, &mut held);
+                rewrite(&viewed, demoted, &mut t);
+                ((held, at), t)
+            })
+            .collect();
         self.tuple_shape = std::mem::take(&mut self.tuple_shape)
             .into_iter()
             .map(|(mut k, v)| {
                 for t in &mut k {
-                    rewrite(&viewed, t);
+                    rewrite(&viewed, demoted, t);
                 }
                 (k, v)
             })
@@ -2076,13 +2210,30 @@ impl Analysis {
         *value_views = std::mem::take(value_views)
             .into_iter()
             .map(|(producer, mut from, mut to)| {
-                rewrite(&viewed, &mut from);
-                rewrite(&viewed, &mut to);
+                rewrite(&viewed, demoted, &mut from);
+                rewrite(&viewed, demoted, &mut to);
                 (producer, from, to)
             })
             .collect();
+        let generator_views = self.generator_views.get_mut().unwrap();
+        *generator_views = std::mem::take(generator_views)
+            .into_iter()
+            .map(|(mut from, mut to)| {
+                rewrite(&viewed, demoted, &mut from);
+                rewrite(&viewed, demoted, &mut to);
+                (from, to)
+            })
+            .collect();
+        let published = self.published.get_mut().unwrap();
+        *published = std::mem::take(published)
+            .into_iter()
+            .map(|mut t| {
+                rewrite(&viewed, demoted, &mut t);
+                t
+            })
+            .collect();
         for answer in self.module_methods.get_mut().unwrap().values_mut() {
-            rewrite(&viewed, answer);
+            rewrite(&viewed, demoted, answer);
         }
         // Rewrite nested types inside `described` / `json_described` (e.g.
         // `Ty::Fn` parameter/return types, `Ty::Array` elements) to match the
@@ -2091,8 +2242,8 @@ impl Analysis {
         // underlying concrete layout.
         for list in [&mut self.described, &mut self.json_described] {
             for t in list.iter_mut() {
-                if !matches!(t, Ty::Shape(_)) {
-                    rewrite(&viewed, t);
+                if !matches!(t, Ty::Shape(_) | Ty::Union(_)) {
+                    rewrite(&viewed, demoted, t);
                 }
             }
             let mut seen = HashSet::default();
@@ -2540,11 +2691,19 @@ impl Analysis {
             for &wide in self.widened.get(m).into_iter().flatten() {
                 let layout = FieldOwner::Shape(wide);
                 // What the layout's discriminant says is the literal it has
-                // as a member of a union told apart by the same field, a
-                // layout's own field types being widened by now.
+                // as a member of a union told apart by the same field, or its
+                // own literal tag field recorded before erasure.
                 let says = self.unions.iter()
-                    .filter(|other| other.tag == info.tag)
-                    .find_map(|other| other.members.iter().find(|(_, o)| *o == layout).map(|(l, _)| l));
+                    .filter(|other| other.tag == info.tag && other.numeric == info.numeric)
+                    .find_map(|other| other.members.iter().find(|(_, o)| *o == layout).map(|(l, _)| l))
+                    .or_else(|| {
+                        self.shape_tags.get(&(wide, info.tag.clone())).filter(|_| {
+                            self.shapes
+                                .get(wide as usize)
+                                .and_then(|sh| sh.field(&info.tag))
+                                .is_some_and(|(_, f)| info.numeric == matches!(f.ty, Ty::Num | Ty::NumSet(_)))
+                        })
+                    });
                 if says == Some(lit) && !out.iter().any(|(_, l, _)| *l == layout) {
                     out.push((lit.clone(), layout, member.clone()));
                 }
@@ -2860,6 +3019,10 @@ pub struct Analysis {
     /// Every shape some union in `unions` has as a member. A union's members
     /// are only ever added or copied to another slot, so this only grows.
     pub union_shapes: HashSet<u32>,
+    /// Literal tag field values recorded per `(shape_id, field_name)` before
+    /// `erase_literal_types`, used by `union_arms` for standalone widened
+    /// shapes and by `discriminants_agree` for post-erasure `Sum` dispatch.
+    pub shape_tags: HashMap<(u32, String), String>,
     /// Every class that is a member of a discriminated union, sorted.
     ///
     /// A shape's layout number is its index, which the builder and the
@@ -6662,6 +6825,13 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     if inf.reads_described() {
         inf.a.described = inf.boxed_types();
     }
+    for (i, sh) in inf.a.shapes.iter().enumerate() {
+        for f in &sh.fields {
+            if let Some(lit) = decl::tag_literal(&f.ty) {
+                inf.a.shape_tags.insert((i as u32, f.name.clone()), lit);
+            }
+        }
+    }
     erase_literal_types(&mut inf.a);
 
     // Tuples borrow the structural-layout machinery, so every tuple type that
@@ -6684,14 +6854,86 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     // assignment holds for the whole program, and the builder reads the
     // types as if it always had.
     let viewed = inf.viewed_closed(&inf.a.widened);
-    // A member of a discriminated union is told apart by the layout number
-    // in its header, which a witness has not got, so a layout that is both
-    // is refused by name rather than read wrongly.
-    for i in &viewed {
-        let owner = crate::mir::FieldOwner::Shape(*i);
-        if let Some(u) = inf.a.unions.iter().find(|u| u.members.iter().any(|(_, m)| *m == owner)) {
-            let name = inf.a.show(&Ty::Shape(*i)).to_string();
-            let tag = u.tag.clone();
+    // A member of a discriminated union is told apart by the layout number in
+    // its header, which a witness has not got. Demote any discriminated union
+    // containing a viewed shape to a tagged `Ty::Sum` carrying `Ty::Iface` for
+    // its viewed members; if the union (or a `Sum` holding it) exceeds the
+    // seven tagged slots `Ty::Sum` can carry, keep the hard error by name.
+    let mut demoted_members: HashMap<u32, Vec<Ty>> = HashMap::default();
+    let mut union_errors: Vec<(u32, u32)> = Vec::new();
+    for (v, u) in inf.a.unions.iter().enumerate() {
+        let Some(viewed_shape) = u.members.iter().find_map(|(_, m)| match m {
+            crate::mir::FieldOwner::Shape(i) if viewed.contains(i) => Some(*i),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let mut members: Vec<Ty> = u
+            .members
+            .iter()
+            .map(|(_, m)| match m {
+                crate::mir::FieldOwner::Shape(i) if viewed.contains(i) => Ty::Iface(*i),
+                other => inf.a.member_ty(other),
+            })
+            .collect();
+        members.sort();
+        members.dedup();
+        if crate::ty::sum_slots(&members).is_none() {
+            union_errors.push((v as u32, viewed_shape));
+            continue;
+        }
+        demoted_members.insert(v as u32, members);
+    }
+    for (v, viewed_shape) in union_errors {
+        let name = inf.a.show(&Ty::Shape(viewed_shape)).to_string();
+        let tag = inf.a.unions[v as usize].tag.clone();
+        inf.err(
+            Span::default(),
+            format!(
+                "`{name}` is read through a view, a value of another layout having been \
+                 written into it, and it is also a member of a union tagged by `{tag}`; \
+                 a view carries no tag, so one type cannot be both yet"
+            ),
+        );
+    }
+    if !demoted_members.is_empty() {
+        let mut overflow_culprits: Vec<(u32, u32)> = Vec::new();
+        for s in &inf.a.sums {
+            if !s.members.iter().any(|m| matches!(m, Ty::Union(v) if demoted_members.contains_key(v))) {
+                continue;
+            }
+            let mut flat: Vec<Ty> = Vec::new();
+            let mut culprit: Option<u32> = None;
+            for m in &s.members {
+                match m {
+                    Ty::Union(v) if demoted_members.contains_key(v) => {
+                        culprit.get_or_insert(*v);
+                        flat.extend(demoted_members[v].iter().cloned());
+                    }
+                    Ty::Shape(i) if viewed.contains(i) => flat.push(Ty::Iface(*i)),
+                    other => flat.push(other.clone()),
+                }
+            }
+            flat.sort();
+            flat.dedup();
+            if crate::ty::sum_slots(&flat).is_none()
+                && let Some(v) = culprit
+            {
+                let u = &inf.a.unions[v as usize];
+                let viewed_shape = u
+                    .members
+                    .iter()
+                    .find_map(|(_, m)| match m {
+                        crate::mir::FieldOwner::Shape(i) if viewed.contains(i) => Some(*i),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                overflow_culprits.push((v, viewed_shape));
+            }
+        }
+        for (v, viewed_shape) in overflow_culprits {
+            let name = inf.a.show(&Ty::Shape(viewed_shape)).to_string();
+            let tag = inf.a.unions[v as usize].tag.clone();
             inf.err(
                 Span::default(),
                 format!(
@@ -6701,6 +6943,64 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
                 ),
             );
         }
+    }
+    let mut demoted_unions: HashMap<u32, u32> = HashMap::default();
+    let mut demoted_keys: Vec<u32> = demoted_members.keys().copied().collect();
+    demoted_keys.sort_unstable();
+    for v in demoted_keys {
+        let members = demoted_members.remove(&v).unwrap();
+        let sum_id = if let Some(pos) = inf.a.sums.iter().position(|s| s.members == members) {
+            pos as u32
+        } else {
+            let id = inf.a.sums.len() as u32;
+            inf.a.sums.push(SumInfo { members });
+            id
+        };
+        demoted_unions.insert(v, sum_id);
+    }
+    if !demoted_unions.is_empty()
+        && inf
+            .a
+            .described
+            .iter()
+            .any(|t| matches!(t, Ty::Union(v) if demoted_unions.contains_key(v)))
+    {
+        let view_sources = inf.a.view_sources.read().unwrap().clone();
+        let view_classes = inf.a.view_classes.read().unwrap().clone();
+        let mut expanded = Vec::with_capacity(inf.a.described.len());
+        for t in std::mem::take(&mut inf.a.described) {
+            if let Ty::Union(v) = t
+                && demoted_unions.contains_key(&v)
+            {
+                for (_, owner) in &inf.a.unions[v as usize].members {
+                    match owner {
+                        crate::mir::FieldOwner::Shape(i) => {
+                            if viewed.contains(i) {
+                                for &(from, to) in &view_sources {
+                                    if to == *i {
+                                        expanded.push(Ty::Shape(from));
+                                    }
+                                }
+                                for (cls, to) in &view_classes {
+                                    if *to == *i {
+                                        expanded.push(Ty::Class(cls.clone()));
+                                    }
+                                }
+                            } else {
+                                expanded.push(Ty::Shape(*i));
+                            }
+                        }
+                        crate::mir::FieldOwner::Class(c) => expanded.push(Ty::Class(c.clone())),
+                        _ => {}
+                    }
+                }
+            } else {
+                expanded.push(t);
+            }
+        }
+        expanded.sort();
+        expanded.dedup();
+        inf.a.described = expanded;
     }
     inf.settle_key_logs();
     // A box of a class may hold one derived from it, and the writer switches
@@ -6714,7 +7014,7 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
         return Err(inf.errors);
     }
     inf.a.viewed = viewed;
-    inf.a.apply_views();
+    inf.a.apply_views_with(&demoted_unions);
     // Every walk that names a class's methods or its constructor reads
     // `class_order`, which a class in a file nothing evaluates leaves: no
     // value of it exists to call anything on. Its layout is still a type's,

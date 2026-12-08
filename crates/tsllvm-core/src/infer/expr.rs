@@ -601,7 +601,9 @@ impl<'a> Infer<'a> {
     fn member_hint(&self, e: &Expression<'a>, hint: &Ty) -> Option<Ty> {
         let want: fn(&Ty) -> bool = match e {
             Expression::ArrayExpression(_) => |t| matches!(t, Ty::Array(_)),
-            Expression::ObjectExpression(_) => |t| matches!(t, Ty::Dict(_) | Ty::Shape(_)),
+            Expression::ObjectExpression(_) => {
+                |t| matches!(t, Ty::Dict(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Indexed { .. })
+            }
             _ => return None,
         };
         if !matches!(hint.inner(), Ty::Sum(_) | Ty::Unknown) {
@@ -631,14 +633,22 @@ impl<'a> Infer<'a> {
                     _ => None,
                 })
                 .collect();
-            let fields = |m: &Ty| match m {
-                Ty::Shape(i) => self.a.shapes.get(*i as usize),
-                _ => None,
-            };
+            fn shape_and_index<'s>(shapes: &'s [Shape], m: &'s Ty) -> Option<(&'s Shape, Option<&'s Ty>)> {
+                let shape = match m.inner() {
+                    Ty::Shape(i) | Ty::Iface(i) => shapes.get(*i as usize)?,
+                    _ => return None,
+                };
+                let index_val = match m.peel_opt() {
+                    Ty::Indexed { value, .. } => Some(value.as_ref()),
+                    _ => shape.index_value.as_ref(),
+                };
+                Some((shape, index_val))
+            }
+            let shapes = &self.a.shapes;
             // Literal property values rule out incompatible members before a
             // contextual type is chosen. Keys alone cannot distinguish two
             // variants that both declare `done` and `value`.
-            let fits = |shape: &Shape| {
+            let fits = |shape: &Shape, index_val: Option<&Ty>| {
                 if keys.len() == o.properties.len()
                     && shape.fields.iter().any(|f| {
                         !keys.contains(&f.name)
@@ -651,7 +661,13 @@ impl<'a> Infer<'a> {
                 o.properties.iter().all(|p| {
                     let ObjectPropertyKind::ObjectProperty(p) = p else { return true };
                     let Some(name) = crate::infer::decl::prop_name(&p.key) else { return true };
-                    let Some((_, field)) = shape.field(&name) else { return false };
+                    let target_ty = match shape.field(&name) {
+                        Some((_, field)) => &field.ty,
+                        None => match index_val {
+                            Some(iv) => iv,
+                            None => return false,
+                        },
+                    };
                     let literal = match p.value.without_parentheses() {
                         Expression::BooleanLiteral(b) => Ty::BoolLit(b.value),
                         Expression::StringLiteral(s) => Ty::StrLit(s.value.to_string()),
@@ -660,7 +676,7 @@ impl<'a> Infer<'a> {
                         Expression::NullLiteral(_) => Ty::Null,
                         _ => return true,
                     };
-                    self.compatible(&literal, &field.ty)
+                    self.compatible(&literal, target_ty)
                 })
             };
             let missing_required = |shape: &Shape| {
@@ -678,15 +694,16 @@ impl<'a> Infer<'a> {
             // failing that the one that has room for all of it (preferring
             // members with no unsatisfied required fields when spreads are present).
             let exact = members.iter().find(|m| {
-                fields(m).is_some_and(|s| {
-                    fits(s) && s.fields.len() == keys.len()
+                shape_and_index(shapes, m).is_some_and(|(s, idx)| {
+                    fits(s, idx)
+                        && s.fields.len() == keys.len()
                         && keys.iter().all(|k| s.field(k).is_some())
                 })
             });
             let covers_all_req = || {
                 members.iter().find(|m| {
-                    fields(m).is_some_and(|s| {
-                        fits(s)
+                    shape_and_index(shapes, m).is_some_and(|(s, idx)| {
+                        fits(s, idx)
                             && missing_required(s) == 0
                             && keys.iter().all(|k| s.field(k).is_some())
                     })
@@ -694,10 +711,33 @@ impl<'a> Infer<'a> {
             };
             let covers = || {
                 members.iter().find(|m| {
-                    fields(m).is_some_and(|s| fits(s) && keys.iter().all(|k| s.field(k).is_some()))
+                    shape_and_index(shapes, m)
+                        .is_some_and(|(s, idx)| fits(s, idx) && keys.iter().all(|k| s.field(k).is_some()))
                 })
             };
-            if let Some(m) = exact.or_else(covers_all_req).or_else(covers) {
+            let best_indexed = |require_all: bool| -> Option<&Ty> {
+                let mut best: Option<(&Ty, usize)> = None;
+                for m in &members {
+                    let Some((s, idx)) = shape_and_index(shapes, m) else { continue };
+                    if idx.is_none() || !fits(s, idx) {
+                        continue;
+                    }
+                    if require_all && missing_required(s) != 0 {
+                        continue;
+                    }
+                    let declared = keys.iter().filter(|k| s.field(k).is_some()).count();
+                    if best.is_none_or(|(_, score)| declared > score) {
+                        best = Some((m, declared));
+                    }
+                }
+                best.map(|(m, _)| m)
+            };
+            if let Some(m) = exact
+                .or_else(covers_all_req)
+                .or_else(covers)
+                .or_else(|| best_indexed(true))
+                .or_else(|| best_indexed(false))
+            {
                 return Some(m.clone());
             }
             // Several record members and one literal, where the layouts above
@@ -737,7 +777,7 @@ impl<'a> Infer<'a> {
                             | ("number", Ty::Num | Ty::NumSet(_))
                             | ("boolean", Ty::Bool | Ty::BoolLit(_))
                             | ("array", Ty::Array(_) | Ty::Tuple(_))
-                            | ("object", Ty::Dict(_) | Ty::Shape(_))
+                            | ("object", Ty::Dict(_) | Ty::Shape(_) | Ty::Iface(_))
                     )
                 };
                 // A record of a union holds each of its members: one of
@@ -851,6 +891,7 @@ impl<'a> Infer<'a> {
     /// the syntax: a string, number or boolean written out is that, and an
     /// array or object literal is its parts. Anything else could be anything.
     fn literal_fits(&self, e: &Expression<'a>, t: &Ty) -> bool {
+        let orig_t = t;
         let t = t.inner();
         if matches!(t, Ty::Unknown | Ty::Any) {
             return true;
@@ -887,8 +928,15 @@ impl<'a> Infer<'a> {
                 let Some(props) = props else { return true };
                 match t {
                     Ty::Dict(v) => props.iter().all(|(_, x)| self.literal_fits(x, v)),
-                    Ty::Shape(i) => self.a.shapes.get(*i as usize).is_some_and(|shape| {
-                        props.iter().all(|(k, x)| shape.field(k).is_some_and(|(_, f)| self.literal_fits(x, &f.ty)))
+                    Ty::Shape(i) | Ty::Iface(i) => self.a.shapes.get(*i as usize).is_some_and(|shape| {
+                        let index_val = match orig_t.peel_opt() {
+                            Ty::Indexed { value, .. } => Some(value.as_ref()),
+                            _ => shape.index_value.as_ref(),
+                        };
+                        props.iter().all(|(k, x)| match shape.field(k) {
+                            Some((_, f)) => self.literal_fits(x, &f.ty),
+                            None => index_val.is_some_and(|iv| self.literal_fits(x, iv)),
+                        })
                     }),
                     _ => false,
                 }
@@ -5342,64 +5390,216 @@ impl<'a> Infer<'a> {
             }
             return Ty::Str;
         }
-        let Expression::Identifier(id) = &t.tag else {
-            self.err(t.span, "a template tag has to be a named function");
-            return Ty::Str;
-        };
         // `sql`SELECT ...`` where `sql` is a connection, which is bun's own
         // spelling and is the reason the API is a template rather than a
         // string: the static strings are the statement and the substitutions
         // are the values, so neither can be mistaken for the other and the
         // whole query is a constant the compiler has.
-        if matches!(
-            self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner),
-            Some(Ty::Sql | Ty::SqlConn)
-        ) {
+        if let Expression::Identifier(id) = t.tag.without_parentheses()
+            && matches!(
+                self.sym_of(id).and_then(|s| self.var_ty_of(s)).map(Ty::inner),
+                Some(Ty::Sql | Ty::SqlConn)
+            )
+        {
             return self.tc_sql_template(t);
         }
-        let Some(sig) = self.fn_sig(id.name.as_str()).cloned() else {
-            self.err(t.span, format!("`{}` is not a function", id.name));
-            return Ty::Str;
-        };
-        let Some(first) = sig.params.first() else {
-            self.err(t.span, format!("`{}` takes no arguments, so it cannot tag a template", id.name));
+        if let Expression::Identifier(id) = t.tag.without_parentheses()
+            && !self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s))
+            && let Some(sig) = self.fn_sig(id.name.as_str()).cloned()
+        {
+            let Some(first) = sig.params.first() else {
+                self.err(
+                    t.span,
+                    format!("`{}` takes no arguments, so it cannot tag a template", id.name),
+                );
+                return sig.ret;
+            };
+            if !self.compatible(&Ty::TemplateStrings, first)
+                && *first != Ty::TemplateStrings
+                && *first != Ty::Array(Arc::new(Ty::Str))
+            {
+                self.err(
+                    t.span,
+                    format!("a template tag takes `TemplateStringsArray` first, not `{first}`"),
+                );
+            }
+            let rest_elem = match sig.params.last() {
+                Some(Ty::Array(e)) if sig.rest => Some((**e).clone()),
+                _ => None,
+            };
+            let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
+            let n = t.quasi.expressions.len();
+            if !sig.rest && n + 1 != sig.params.len() {
+                self.err(
+                    t.span,
+                    format!(
+                        "`{}` takes {} value(s), and this template has {n}",
+                        id.name,
+                        sig.params.len() - 1
+                    ),
+                );
+            }
+            for (i, e) in t.quasi.expressions.iter().enumerate() {
+                let want =
+                    if i + 1 < fixed { sig.params.get(i + 1).cloned() } else { rest_elem.clone() };
+                match want {
+                    Some(w) => {
+                        let got = self.tc_expr(e, Some(&w));
+                        self.check_assign(e.span(), &got, &w);
+                    }
+                    None => {
+                        self.tc_expr(e, None);
+                    }
+                }
+            }
             return sig.ret;
+        }
+        // Any callable value — local, imported `const`, parameter, member, or
+        // callable interface (`sql<Row>`SELECT ...``).
+        let callee = self.tc_expr(&t.tag, None);
+        if callee == Ty::Error {
+            for e in &t.quasi.expressions {
+                self.tc_expr(e, None);
+            }
+            return Ty::Error;
+        }
+        let dynamic = callee == Ty::Any
+            || (self.graph.unit(self.file).program.source_type.is_javascript()
+                && *callee.inner() == Ty::Unknown);
+        if dynamic {
+            let _ = self.compatible(&Ty::TemplateStrings, &Ty::Unknown);
+            for e in &t.quasi.expressions {
+                let got = self.tc_expr(e, None);
+                let _ = self.compatible(&got, &Ty::Unknown);
+            }
+            return Ty::Any;
+        }
+        let Ty::Fn(ft) = callee.inner().clone() else {
+            for e in &t.quasi.expressions {
+                self.tc_expr(e, None);
+            }
+            match t.tag.without_parentheses() {
+                Expression::Identifier(id) => {
+                    self.err(t.span, format!("`{}` is not a function", id.name));
+                }
+                _ => {
+                    self.err(t.span, format!("`{}` is not callable", self.a.show(&callee)));
+                }
+            }
+            return Ty::Error;
         };
-        if *first != Ty::TemplateStrings && *first != Ty::Array(Arc::new(Ty::Str)) {
+        if callee.is_opt() {
+            if self.graph.unit(self.file).program.source_type.is_javascript() {
+                self.a.implied_present.insert(t.tag.node_id());
+            } else {
+                self.err(t.span, "this value may be null; narrow it before calling");
+            }
+        }
+        if ft.construct && !ft.callable_constructor {
+            for e in &t.quasi.expressions {
+                self.tc_expr(e, None);
+            }
+            self.err(t.span, "a constructor must be invoked with `new`");
+            return Ty::Error;
+        }
+        let total = 1 + t.quasi.expressions.len();
+        let checked_ov = ft.overloads.and_then(|_| self.checked_overload(t.node_id()));
+        let matched_overload = ft.overloads.and_then(|set| {
+            let overloads = self.a.fn_sets.get(set as usize)?.clone();
+            let fits = |o: &crate::infer::Overload| {
+                o.takes(total)
+                    && o.argument_type(0)
+                        .is_some_and(|w| self.compatible(&Ty::TemplateStrings, &w))
+            };
+            checked_ov
+                .and_then(|i| overloads.get(i))
+                .filter(|o| fits(o))
+                .cloned()
+                .or_else(|| overloads.into_iter().find(|o| fits(o)))
+        });
+        let (check_params, check_min, check_rest, matched_ret) = match &matched_overload {
+            Some(o) => (
+                o.params.as_slice(),
+                o.min_args,
+                o.rest,
+                (o.ret != ft.ret).then(|| o.ret.clone()),
+            ),
+            None => (ft.params.as_slice(), ft.min_args, ft.rest, None),
+        };
+        let rest_elem_of = |params: &[Ty], rest: bool| -> Option<Ty> {
+            if !rest {
+                return None;
+            }
+            match params.last() {
+                Some(Ty::Array(e)) => Some((**e).clone()),
+                Some(Ty::Any | Ty::Unknown) => Some(Ty::Unknown),
+                _ => None,
+            }
+        };
+        let fixed = if check_rest { check_params.len().saturating_sub(1) } else { check_params.len() };
+        let rest_elem = rest_elem_of(check_params, check_rest);
+        let ft_fixed = if ft.rest { ft.params.len().saturating_sub(1) } else { ft.params.len() };
+        let ft_rest_elem = rest_elem_of(&ft.params, ft.rest);
+        if !ft.any {
+            if total < check_min {
+                self.err(
+                    t.span,
+                    format!(
+                        "expected at least {} value(s), found {}",
+                        check_min.saturating_sub(1),
+                        t.quasi.expressions.len()
+                    ),
+                );
+            } else if !check_rest && total > check_params.len() {
+                self.err(
+                    t.span,
+                    format!(
+                        "expected at most {} value(s), found {}",
+                        check_params.len().saturating_sub(1),
+                        t.quasi.expressions.len()
+                    ),
+                );
+            }
+        }
+        let want_first = if fixed > 0 { check_params.first().cloned() } else { rest_elem.clone() };
+        if let Some(first) = &want_first
+            && !self.compatible(&Ty::TemplateStrings, first)
+        {
             self.err(
                 t.span,
                 format!("a template tag takes `TemplateStringsArray` first, not `{first}`"),
             );
         }
-        let rest_elem = match sig.params.last() {
-            Some(Ty::Array(e)) if sig.rest => Some((**e).clone()),
-            _ => None,
-        };
-        let fixed = if sig.rest { sig.params.len() - 1 } else { sig.params.len() };
-        let n = t.quasi.expressions.len();
-        if !sig.rest && n + 1 != sig.params.len() {
-            self.err(
-                t.span,
-                format!(
-                    "`{}` takes {} value(s), and this template has {n}",
-                    id.name,
-                    sig.params.len() - 1
-                ),
-            );
+        let ft_first = if ft_fixed > 0 { ft.params.first() } else { ft_rest_elem.as_ref() };
+        if let Some(ff) = ft_first {
+            let _ = self.compatible(&Ty::TemplateStrings, ff);
         }
         for (i, e) in t.quasi.expressions.iter().enumerate() {
-            let want = if i + 1 < fixed { sig.params.get(i + 1).cloned() } else { rest_elem.clone() };
-            match want {
+            let slot = i + 1;
+            let want = if slot < fixed {
+                check_params.get(slot).cloned()
+            } else {
+                rest_elem.clone()
+            };
+            let got = match want {
                 Some(w) => {
-                    let got = self.tc_expr(e, Some(&w));
-                    self.check_assign(e.span(), &got, &w);
+                    let g = self.tc_expr(e, Some(&w));
+                    self.check_assign(e.span(), &g, &w);
+                    g
                 }
-                None => {
-                    self.tc_expr(e, None);
-                }
+                None => self.tc_expr(e, None),
+            };
+            let ft_want = if slot < ft_fixed { ft.params.get(slot) } else { ft_rest_elem.as_ref() };
+            if let Some(fw) = ft_want {
+                let _ = self.compatible(&got, fw);
             }
         }
-        sig.ret
+        let ret = ft.ret.clone();
+        if let Some(narrow) = matched_ret {
+            self.record_narrow_result(t.node_id(), t.span, &ret, &narrow);
+            return narrow;
+        }
+        ret
     }
 
     /// `sql`SELECT id, name FROM t WHERE id = ${x}``, which is one statement
@@ -7652,6 +7852,45 @@ impl<'a> Infer<'a> {
                     None => common = Some(f.ty.clone()),
                     Some(t) if *t == f.ty => {}
                     Some(t) => common = Some(crate::ty::same_but_receiver(t, &f.ty)?),
+                }
+            }
+            let ty = self.inferred_field_type(common?);
+            return match ty.inner() {
+                Ty::Fn(f) => Some((Arc::clone(f), ty.is_opt())),
+                _ => None,
+            };
+        }
+        if let Ty::Sum(s) = recv {
+            let members = self.a.sums.get(*s as usize)?.members.clone();
+            if members.is_empty() {
+                return None;
+            }
+            let mut common: Option<Ty> = None;
+            for member in &members {
+                let f = match member.inner() {
+                    Ty::Shape(i) | Ty::Iface(i) => {
+                        self.a.shapes.get(*i as usize)?.field(prop)?.1.ty.clone()
+                    }
+                    Ty::Fn(sig) => {
+                        self.a.shapes.get(sig.properties? as usize)?.field(prop)?.1.ty.clone()
+                    }
+                    Ty::Class(c) => {
+                        if !self.a.class_member_visible(c, prop) {
+                            return None;
+                        }
+                        self.a
+                            .classes
+                            .get(c)?
+                            .field(prop)
+                            .map(|(_, f)| f.ty.clone())
+                            .or_else(|| self.a.proto_slot(c, prop).map(|(_, f)| f.ty))?
+                    }
+                    _ => return None,
+                };
+                match &common {
+                    None => common = Some(f),
+                    Some(t) if *t == f => {}
+                    Some(t) => common = Some(crate::ty::same_but_receiver(t, &f)?),
                 }
             }
             let ty = self.inferred_field_type(common?);

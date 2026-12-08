@@ -166,6 +166,7 @@ pub struct Checker<'a> {
     pub(crate) signature_of: FxHashMap<Decl, SignatureId>,
     literals: FxHashMap<Literal, TypeId>,
     unions: FxHashMap<UnionKey, TypeId>,
+    json_cell: Option<TypeId>,
     intersections: FxHashMap<(Vec<TypeId>, Option<Alias>), TypeId>,
     pub(crate) references: FxHashMap<(TypeId, Vec<TypeId>), TypeId>,
     /// The deferred reference each array, tuple or reference node resolved
@@ -352,6 +353,7 @@ impl<'a> Checker<'a> {
             signature_of: FxHashMap::default(),
             literals: FxHashMap::default(),
             unions: FxHashMap::default(),
+            json_cell: None,
             intersections: FxHashMap::default(),
             references: FxHashMap::default(),
             deferred_references: FxHashMap::default(),
@@ -780,6 +782,35 @@ impl<'a> Checker<'a> {
         let id = self.add(t);
         self.unions.insert(key, id);
         id
+    }
+
+    /// Recursive JSON cell union (`string | number | boolean | null | Json[] | { [key: string]: Json }`).
+    /// Cached directly on `Checker` and intentionally not inserted into `self.unions`
+    /// so it never aliases a non-recursive union of similar constituents.
+    pub fn json_cell_type(&mut self) -> TypeId {
+        if let Some(id) = self.json_cell {
+            return id;
+        }
+        let u = self.add(Type::new(
+            TypeFlags::UNION,
+            TypeData::Union { types: Vec::new(), origin: None },
+        ));
+        self.json_cell = Some(u);
+        let arr = self.array_of(u);
+        let rec = self.string_record_of(u);
+        let (members, _) = self.add_types_to_union(&[
+            self.string,
+            self.number,
+            self.boolean,
+            self.null,
+            arr,
+            rec,
+        ]);
+        let propagated = self.propagating_flags(&members);
+        let ty = &mut self.types[u.0 as usize];
+        ty.data = TypeData::Union { types: members, origin: None };
+        ty.object_flags |= propagated;
+        u
     }
 
     fn propagating_flags(&self, types: &[TypeId]) -> ObjectFlags {
