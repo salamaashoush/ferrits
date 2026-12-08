@@ -2,13 +2,13 @@ import type {
   bool,
   f32,
   f32_slice,
+  f64_slice,
   i32,
+  i53,
   Readonly,
   Throws,
   ts_ext,
   ts_str,
-  u64,
-  u64_slice,
 } from "tsllvm:native";
 
 /* Diagnostics & version */
@@ -30,9 +30,9 @@ export declare function b2w_world_cast_ray_closest(
   tx: f32,
   ty: f32,
   out5: f32_slice,
-): Throws<u64>;
+): i53;
 
-/* Bodies */
+/* Bodies (unboxed i53 handles; nounwind fast-path getters for FatLTO inlining) */
 export declare function b2w_body_create(
   world: ts_ext,
   body_type: i32,
@@ -44,45 +44,46 @@ export declare function b2w_body_create(
   angular_damping: f32,
   gravity_scale: f32,
   is_bullet: bool,
-): Throws<u64>;
-export declare function b2w_body_destroy(body_id: u64): void;
-export declare function b2w_body_is_valid(body_id: u64): Readonly<bool>;
-export declare function b2w_body_is_awake(body_id: u64): Throws<bool>;
-export declare function b2w_body_set_awake(body_id: u64, awake: bool): Throws<void>;
-export declare function b2w_body_get_mass(body_id: u64): Throws<f32>;
-export declare function b2w_body_get_x(body_id: u64): Throws<f32>;
-export declare function b2w_body_get_y(body_id: u64): Throws<f32>;
-export declare function b2w_body_get_angle(body_id: u64): Throws<f32>;
-export declare function b2w_body_get_transform(body_id: u64, out3: f32_slice): Throws<void>;
-export declare function b2w_body_set_transform(body_id: u64, x: f32, y: f32, angle: f32): Throws<void>;
-export declare function b2w_body_get_linear_velocity(body_id: u64, out2: f32_slice): Throws<void>;
-export declare function b2w_body_set_linear_velocity(body_id: u64, vx: f32, vy: f32): Throws<void>;
-export declare function b2w_body_get_angular_velocity(body_id: u64): Throws<f32>;
-export declare function b2w_body_set_angular_velocity(body_id: u64, omega: f32): Throws<void>;
-export declare function b2w_body_apply_force_to_center(body_id: u64, fx: f32, fy: f32, wake: bool): Throws<void>;
-export declare function b2w_body_apply_linear_impulse_to_center(body_id: u64, ix: f32, iy: f32, wake: bool): Throws<void>;
+): Throws<i53>;
+export declare function b2w_body_destroy(body_id: i53): void;
+export declare function b2w_body_is_valid(body_id: i53): Readonly<bool>;
+export declare function b2w_body_is_awake(body_id: i53): Readonly<bool>;
+export declare function b2w_body_set_awake(body_id: i53, awake: bool): void;
+export declare function b2w_body_get_mass(body_id: i53): Readonly<f32>;
+export declare function b2w_body_get_x(body_id: i53): Readonly<f32>;
+export declare function b2w_body_get_y(body_id: i53): Readonly<f32>;
+export declare function b2w_body_get_angle(body_id: i53): Readonly<f32>;
+export declare function b2w_body_get_position(body_id: i53, out2: f32_slice): void;
+export declare function b2w_body_get_transform(body_id: i53, out3: f32_slice): void;
+export declare function b2w_body_set_transform(body_id: i53, x: f32, y: f32, angle: f32): void;
+export declare function b2w_body_get_linear_velocity(body_id: i53, out2: f32_slice): void;
+export declare function b2w_body_set_linear_velocity(body_id: i53, vx: f32, vy: f32): void;
+export declare function b2w_body_get_angular_velocity(body_id: i53): Readonly<f32>;
+export declare function b2w_body_set_angular_velocity(body_id: i53, omega: f32): void;
+export declare function b2w_body_apply_force_to_center(body_id: i53, fx: f32, fy: f32, wake: bool): void;
+export declare function b2w_body_apply_linear_impulse_to_center(body_id: i53, ix: f32, iy: f32, wake: bool): void;
 export declare function b2w_body_apply_linear_impulse(
-  body_id: u64,
+  body_id: i53,
   ix: f32,
   iy: f32,
   px: f32,
   py: f32,
   wake: bool,
-): Throws<void>;
-export declare function b2w_body_apply_torque(body_id: u64, torque: f32, wake: bool): Throws<void>;
+): void;
+export declare function b2w_body_apply_torque(body_id: i53, torque: f32, wake: bool): void;
 
 /* Shapes */
 export declare function b2w_shape_add_box(
-  body_id: u64,
+  body_id: i53,
   hx: f32,
   hy: f32,
   density: f32,
   friction: f32,
   restitution: f32,
   is_sensor: bool,
-): Throws<u64>;
+): Throws<i53>;
 export declare function b2w_shape_add_circle(
-  body_id: u64,
+  body_id: i53,
   cx: f32,
   cy: f32,
   radius: f32,
@@ -90,9 +91,9 @@ export declare function b2w_shape_add_circle(
   friction: f32,
   restitution: f32,
   is_sensor: bool,
-): Throws<u64>;
+): Throws<i53>;
 export declare function b2w_shape_add_capsule(
-  body_id: u64,
+  body_id: i53,
   c1x: f32,
   c1y: f32,
   c2x: f32,
@@ -102,14 +103,14 @@ export declare function b2w_shape_add_capsule(
   friction: f32,
   restitution: f32,
   is_sensor: bool,
-): Throws<u64>;
-export declare function b2w_shape_destroy(shape_id: u64, update_body_mass: bool): void;
+): Throws<i53>;
+export declare function b2w_shape_destroy(shape_id: i53, update_body_mass: bool): void;
 
 /* Joints */
 export declare function b2w_joint_create_distance(
   world: ts_ext,
-  body_a: u64,
-  body_b: u64,
+  body_a: i53,
+  body_b: i53,
   ax: f32,
   ay: f32,
   bx: f32,
@@ -119,11 +120,11 @@ export declare function b2w_joint_create_distance(
   hertz: f32,
   damping_ratio: f32,
   collide_connected: bool,
-): Throws<u64>;
+): Throws<i53>;
 export declare function b2w_joint_create_revolute(
   world: ts_ext,
-  body_a: u64,
-  body_b: u64,
+  body_a: i53,
+  body_b: i53,
   ax: f32,
   ay: f32,
   bx: f32,
@@ -135,8 +136,8 @@ export declare function b2w_joint_create_revolute(
   max_motor_torque: f32,
   motor_speed: f32,
   collide_connected: bool,
-): Throws<u64>;
-export declare function b2w_joint_destroy(joint_id: u64): void;
+): Throws<i53>;
+export declare function b2w_joint_destroy(joint_id: i53): void;
 
 /* Zero-copy batched transform readback */
-export declare function b2w_read_transforms(body_ids: u64_slice, out_xya: f32_slice): i32;
+export declare function b2w_read_transforms(body_ids: f64_slice, out_xya: f32_slice): i32;

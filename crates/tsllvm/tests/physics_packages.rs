@@ -164,7 +164,7 @@ const anchor = world.createBody({ type: BodyType.Static, x: 15, y: 10 });
 const bob = world.createBody({ type: BodyType.Dynamic, x: 18, y: 10 });
 bob.addCircle(0.4, 0, 0, { density: 1.0 });
 const distJoint = world.createDistanceJoint(anchor, bob, { length: 3.0 });
-assert(distJoint !== 0n, "distance joint id should be non-zero");
+assert(distJoint !== 0, "distance joint id should be non-zero");
 
 // Motorized revolute joint
 const hub = world.createBody({ type: BodyType.Static, x: -15, y: 8 });
@@ -175,7 +175,7 @@ const revJoint = world.createRevoluteJoint(hub, arm, {
   maxMotorTorque: 50.0,
   motorSpeed: 4.0,
 });
-assert(revJoint !== 0n, "revolute joint id should be non-zero");
+assert(revJoint !== 0, "revolute joint id should be non-zero");
 
 let sawBallBounceUp = false;
 let prevBallVy = 0;
@@ -216,8 +216,13 @@ assert(Math.abs(hit!.point.y - 2.0) < 0.08, "raycast should hit box top at y=2, 
 const miss = world.castRayClosest({ x: 0, y: 50 }, { x: 0, y: 10 });
 assert(miss === null, "upward ray from y=50 should miss");
 
+// Zero-alloc raycast variant
+const rayBuf = new Float32Array(5);
+const hitId = world.castRayClosestInto(0, 10, 0, -20, rayBuf);
+assert(hitId === box.id && Math.abs(rayBuf[1]! - 2.0) < 0.08, "castRayClosestInto mismatch");
+
 // Zero-copy batched transform readback
-const ids = new BigUint64Array([box.id, ball.id, bob.id]);
+const ids = new Float64Array([box.id, ball.id, bob.id]);
 const xfs = new Float32Array(ids.length * 3);
 const written = world.readTransforms(ids, xfs);
 assert(written === 3, "expected 3 batched transforms, got " + written);
@@ -328,7 +333,7 @@ const anchor = world.createBody({ type: BodyType.Static, position: { x: 15, y: 1
 const bob = world.createBody({ type: BodyType.Dynamic, position: { x: 18, y: 10, z: 0 } });
 bob.addSphere(0.4, 0, 0, 0, { density: 1.0 });
 const distJoint = world.createDistanceJoint(anchor, bob, { length: 3.0 });
-assert(distJoint !== 0n, "3D distance joint id should be non-zero");
+assert(distJoint !== 0, "3D distance joint id should be non-zero");
 
 // 3D Spherical joint
 const pivot = world.createBody({ type: BodyType.Static, position: { x: -15, y: 10, z: 0 } });
@@ -340,7 +345,7 @@ const sphJoint = world.createSphericalJoint(pivot, link, {
   enableConeLimit: true,
   coneAngle: 1.0,
 });
-assert(sphJoint !== 0n, "3D spherical joint id should be non-zero");
+assert(sphJoint !== 0, "3D spherical joint id should be non-zero");
 
 let sawSphereBounceUp = false;
 let prevSphereVy = 0;
@@ -380,8 +385,13 @@ assert(Math.abs(hit!.point.y - 2.0) < 0.1, "3D raycast should hit top at y=2, go
 const miss = world.castRayClosest({ x: 0, y: 50, z: 0 }, { x: 0, y: 10, z: 0 });
 assert(miss === null, "upward 3D ray should miss");
 
+// Zero-alloc 3D raycast variant
+const rayBuf = new Float32Array(7);
+const hitId = world.castRayClosestInto(0, 10, 0, 0, -20, 0, rayBuf);
+assert(hitId === box.id && Math.abs(rayBuf[1]! - 2.0) < 0.1, "3D castRayClosestInto mismatch");
+
 // Zero-copy batched 3D transform readback (7 floats per body)
-const ids = new BigUint64Array([box.id, sphere.id, pyramid.id]);
+const ids = new Float64Array([box.id, sphere.id, pyramid.id]);
 const xfs = new Float32Array(ids.length * 7);
 const written = world.readTransforms(ids, xfs);
 assert(written === 3, "expected 3 batched 3D transforms, got " + written);
@@ -444,8 +454,8 @@ const w3 = new World3D({ gravity: { x: 0, y: -9.81, z: 0 } });
 const g3 = w3.createBody({ type: BT3.Static, position: { x: 0, y: -1, z: 0 } });
 g3.addBox(100, 1, 100);
 
-const ids2 = new BigUint64Array(40);
-const ids3 = new BigUint64Array(40);
+const ids2 = new Float64Array(40);
+const ids3 = new Float64Array(40);
 for (let i = 0; i < 40; i++) {
   const b2 = w2.createBody({ type: BT2.Dynamic, x: (i % 8) * 1.5, y: 2 + Math.floor(i / 8) * 1.5 });
   b2.addBox(0.5, 0.5);

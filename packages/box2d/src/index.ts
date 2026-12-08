@@ -67,7 +67,7 @@ export interface RevoluteJointOptions {
 }
 
 export interface RaycastHit2D {
-  readonly bodyId: bigint;
+  readonly bodyId: number;
   readonly point: Vec2;
   readonly normal: Vec2;
   readonly fraction: number;
@@ -85,7 +85,7 @@ export function aliveWorlds(): number {
   return raw.b2w_alive_worlds();
 }
 
-export function readTransforms(bodyIds: BigUint64Array, outXya: Float32Array): number {
+export function readTransforms(bodyIds: Float64Array, outXya: Float32Array): number {
   return raw.b2w_read_transforms(bodyIds, outXya);
 }
 
@@ -94,10 +94,10 @@ const scratch3 = new Float32Array(3);
 const scratch5 = new Float32Array(5);
 
 export class Body {
-  readonly id: bigint;
+  readonly id: number;
   private readonly _world: NativeHandle;
 
-  constructor(id: bigint, worldHandle: NativeHandle) {
+  constructor(id: number, worldHandle: NativeHandle) {
     this.id = id;
     this._world = worldHandle;
   }
@@ -131,13 +131,21 @@ export class Body {
   }
 
   getPosition(): Vec2 {
-    raw.b2w_body_get_transform(this.id, scratch3);
-    return { x: scratch3[0]!, y: scratch3[1]! };
+    raw.b2w_body_get_position(this.id, scratch2);
+    return { x: scratch2[0]!, y: scratch2[1]! };
+  }
+
+  getPositionInto(outXy: Float32Array): void {
+    raw.b2w_body_get_position(this.id, outXy);
   }
 
   getTransform(): Transform2D {
     raw.b2w_body_get_transform(this.id, scratch3);
     return { x: scratch3[0]!, y: scratch3[1]!, angle: scratch3[2]! };
+  }
+
+  getTransformInto(outXya: Float32Array): void {
+    raw.b2w_body_get_transform(this.id, outXya);
   }
 
   setTransform(x: number, y: number, angle = 0): void {
@@ -147,6 +155,10 @@ export class Body {
   getLinearVelocity(): Vec2 {
     raw.b2w_body_get_linear_velocity(this.id, scratch2);
     return { x: scratch2[0]!, y: scratch2[1]! };
+  }
+
+  getLinearVelocityInto(outVxVy: Float32Array): void {
+    raw.b2w_body_get_linear_velocity(this.id, outVxVy);
   }
 
   setLinearVelocity(vx: number, vy: number): void {
@@ -177,7 +189,7 @@ export class Body {
     raw.b2w_body_apply_torque(this.id, torque, wake);
   }
 
-  addBox(halfWidth: number, halfHeight: number, opts?: ShapeOptions): bigint {
+  addBox(halfWidth: number, halfHeight: number, opts?: ShapeOptions): number {
     return raw.b2w_shape_add_box(
       this.id,
       halfWidth,
@@ -189,7 +201,7 @@ export class Body {
     );
   }
 
-  addCircle(radius: number, cx = 0, cy = 0, opts?: ShapeOptions): bigint {
+  addCircle(radius: number, cx = 0, cy = 0, opts?: ShapeOptions): number {
     return raw.b2w_shape_add_circle(
       this.id,
       cx,
@@ -209,7 +221,7 @@ export class Body {
     c2y: number,
     radius: number,
     opts?: ShapeOptions,
-  ): bigint {
+  ): number {
     return raw.b2w_shape_add_capsule(
       this.id,
       c1x,
@@ -276,7 +288,7 @@ export class World {
     return new Body(id, this.handle);
   }
 
-  createDistanceJoint(bodyA: Body, bodyB: Body, opts: DistanceJointOptions): bigint {
+  createDistanceJoint(bodyA: Body, bodyB: Body, opts: DistanceJointOptions): number {
     return raw.b2w_joint_create_distance(
       this.handle,
       bodyA.id,
@@ -293,7 +305,7 @@ export class World {
     );
   }
 
-  createRevoluteJoint(bodyA: Body, bodyB: Body, opts?: RevoluteJointOptions): bigint {
+  createRevoluteJoint(bodyA: Body, bodyB: Body, opts?: RevoluteJointOptions): number {
     return raw.b2w_joint_create_revolute(
       this.handle,
       bodyA.id,
@@ -312,8 +324,19 @@ export class World {
     );
   }
 
-  destroyJoint(jointId: bigint): void {
+  destroyJoint(jointId: number): void {
     raw.b2w_joint_destroy(jointId);
+  }
+
+  /** Zero-allocation raycast: returns hit body id (0 on miss) and writes [px, py, nx, ny, fraction] into `out5`. */
+  castRayClosestInto(
+    ox: number,
+    oy: number,
+    tx: number,
+    ty: number,
+    out5: Float32Array,
+  ): number {
+    return raw.b2w_world_cast_ray_closest(this.handle, ox, oy, tx, ty, out5);
   }
 
   castRayClosest(origin: Vec2, translation: Vec2): RaycastHit2D | null {
@@ -325,7 +348,7 @@ export class World {
       translation.y,
       scratch5,
     );
-    if (bodyId === 0n) {
+    if (bodyId === 0) {
       return null;
     }
     return {
@@ -336,7 +359,7 @@ export class World {
     };
   }
 
-  readTransforms(bodyIds: BigUint64Array, outXya: Float32Array): number {
+  readTransforms(bodyIds: Float64Array, outXya: Float32Array): number {
     return raw.b2w_read_transforms(bodyIds, outXya);
   }
 }

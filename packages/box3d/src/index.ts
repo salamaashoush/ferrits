@@ -69,7 +69,7 @@ export interface SphericalJoint3DOptions {
 }
 
 export interface RaycastHit3D {
-  readonly bodyId: bigint;
+  readonly bodyId: number;
   readonly point: Vec3;
   readonly normal: Vec3;
   readonly fraction: number;
@@ -87,7 +87,7 @@ export function aliveWorlds(): number {
   return raw.b3w_alive_worlds();
 }
 
-export function readTransforms(bodyIds: BigUint64Array, outPosQuat: Float32Array): number {
+export function readTransforms(bodyIds: Float64Array, outPosQuat: Float32Array): number {
   return raw.b3w_read_transforms(bodyIds, outPosQuat);
 }
 
@@ -95,10 +95,10 @@ const scratch3 = new Float32Array(3);
 const scratch7 = new Float32Array(7);
 
 export class Body3D {
-  readonly id: bigint;
+  readonly id: number;
   private readonly _world: NativeHandle;
 
-  constructor(id: bigint, worldHandle: NativeHandle) {
+  constructor(id: number, worldHandle: NativeHandle) {
     this.id = id;
     this._world = worldHandle;
   }
@@ -132,8 +132,12 @@ export class Body3D {
   }
 
   getPosition(): Vec3 {
-    raw.b3w_body_get_transform(this.id, scratch7);
-    return { x: scratch7[0]!, y: scratch7[1]!, z: scratch7[2]! };
+    raw.b3w_body_get_position(this.id, scratch3);
+    return { x: scratch3[0]!, y: scratch3[1]!, z: scratch3[2]! };
+  }
+
+  getPositionInto(outXyz: Float32Array): void {
+    raw.b3w_body_get_position(this.id, outXyz);
   }
 
   getTransform(): Transform3D {
@@ -142,6 +146,10 @@ export class Body3D {
       position: { x: scratch7[0]!, y: scratch7[1]!, z: scratch7[2]! },
       rotation: { x: scratch7[3]!, y: scratch7[4]!, z: scratch7[5]!, w: scratch7[6]! },
     };
+  }
+
+  getTransformInto(outPosQuat7: Float32Array): void {
+    raw.b3w_body_get_transform(this.id, outPosQuat7);
   }
 
   setTransform(pos: Vec3, rot?: Quat): void {
@@ -162,6 +170,10 @@ export class Body3D {
     return { x: scratch3[0]!, y: scratch3[1]!, z: scratch3[2]! };
   }
 
+  getLinearVelocityInto(outVxyz: Float32Array): void {
+    raw.b3w_body_get_linear_velocity(this.id, outVxyz);
+  }
+
   setLinearVelocity(vx: number, vy: number, vz: number): void {
     raw.b3w_body_set_linear_velocity(this.id, vx, vy, vz);
   }
@@ -169,6 +181,10 @@ export class Body3D {
   getAngularVelocity(): Vec3 {
     raw.b3w_body_get_angular_velocity(this.id, scratch3);
     return { x: scratch3[0]!, y: scratch3[1]!, z: scratch3[2]! };
+  }
+
+  getAngularVelocityInto(outWxyz: Float32Array): void {
+    raw.b3w_body_get_angular_velocity(this.id, outWxyz);
   }
 
   setAngularVelocity(wx: number, wy: number, wz: number): void {
@@ -199,7 +215,7 @@ export class Body3D {
     raw.b3w_body_apply_torque(this.id, tx, ty, tz, wake);
   }
 
-  addBox(hx: number, hy: number, hz: number, opts?: Shape3DOptions): bigint {
+  addBox(hx: number, hy: number, hz: number, opts?: Shape3DOptions): number {
     return raw.b3w_shape_add_box(
       this.id,
       hx,
@@ -212,7 +228,7 @@ export class Body3D {
     );
   }
 
-  addSphere(radius: number, cx = 0, cy = 0, cz = 0, opts?: Shape3DOptions): bigint {
+  addSphere(radius: number, cx = 0, cy = 0, cz = 0, opts?: Shape3DOptions): number {
     return raw.b3w_shape_add_sphere(
       this.id,
       cx,
@@ -231,7 +247,7 @@ export class Body3D {
     c2: Vec3,
     radius: number,
     opts?: Shape3DOptions,
-  ): bigint {
+  ): number {
     return raw.b3w_shape_add_capsule(
       this.id,
       c1.x,
@@ -248,7 +264,7 @@ export class Body3D {
     );
   }
 
-  addConvexHull(pointsXyz: Float32Array, maxVertices = 0, opts?: Shape3DOptions): bigint {
+  addConvexHull(pointsXyz: Float32Array, maxVertices = 0, opts?: Shape3DOptions): number {
     return raw.b3w_shape_add_convex_hull(
       this.id,
       pointsXyz,
@@ -317,7 +333,7 @@ export class World3D {
     return new Body3D(id, this.handle);
   }
 
-  createDistanceJoint(bodyA: Body3D, bodyB: Body3D, opts: DistanceJoint3DOptions): bigint {
+  createDistanceJoint(bodyA: Body3D, bodyB: Body3D, opts: DistanceJoint3DOptions): number {
     return raw.b3w_joint_create_distance(
       this.handle,
       bodyA.id,
@@ -336,7 +352,7 @@ export class World3D {
     );
   }
 
-  createSphericalJoint(bodyA: Body3D, bodyB: Body3D, opts?: SphericalJoint3DOptions): bigint {
+  createSphericalJoint(bodyA: Body3D, bodyB: Body3D, opts?: SphericalJoint3DOptions): number {
     return raw.b3w_joint_create_spherical(
       this.handle,
       bodyA.id,
@@ -353,8 +369,21 @@ export class World3D {
     );
   }
 
-  destroyJoint(jointId: bigint, wakeAttached = true): void {
+  destroyJoint(jointId: number, wakeAttached = true): void {
     raw.b3w_joint_destroy(jointId, wakeAttached);
+  }
+
+  /** Zero-allocation 3D raycast: returns hit body id (0 on miss) and writes [px, py, pz, nx, ny, nz, fraction] into `out7`. */
+  castRayClosestInto(
+    ox: number,
+    oy: number,
+    oz: number,
+    tx: number,
+    ty: number,
+    tz: number,
+    out7: Float32Array,
+  ): number {
+    return raw.b3w_world_cast_ray_closest(this.handle, ox, oy, oz, tx, ty, tz, out7);
   }
 
   castRayClosest(origin: Vec3, translation: Vec3): RaycastHit3D | null {
@@ -368,7 +397,7 @@ export class World3D {
       translation.z,
       scratch7,
     );
-    if (bodyId === 0n) {
+    if (bodyId === 0) {
       return null;
     }
     return {
@@ -379,7 +408,7 @@ export class World3D {
     };
   }
 
-  readTransforms(bodyIds: BigUint64Array, outPosQuat: Float32Array): number {
+  readTransforms(bodyIds: Float64Array, outPosQuat: Float32Array): number {
     return raw.b3w_read_transforms(bodyIds, outPosQuat);
   }
 }

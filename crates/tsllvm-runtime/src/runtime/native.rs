@@ -820,6 +820,13 @@ fn common_preprocessor_flags(
             DefineVal::Disabled => {}
         }
     }
+    if matches!(opts.opt, "-O2" | "-O3" | "-Os" | "-Oz")
+        && !group.defines.contains_key("NDEBUG")
+        && !group.cflags.iter().any(|f| f == "-UNDEBUG")
+        && !group.cxxflags.iter().any(|f| f == "-UNDEBUG")
+    {
+        flags.push("-DNDEBUG".into());
+    }
     if opts.rc_check {
         flags.push("-DTS_RC_CHECK".into());
     }

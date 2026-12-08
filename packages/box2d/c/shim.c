@@ -6,6 +6,8 @@
 #include <stdatomic.h>
 #include <stdio.h>
 
+_Static_assert(B2_MAX_WORLDS <= 128, "world0 must fit in 7 bits for lossless i53 packing");
+
 /* Declared in vendor/src/simd.c */
 extern int b2GetSIMDWidth(void);
 
@@ -16,6 +18,55 @@ typedef struct {
 
 static const tsllvm_type_tag B2W_WORLD_TAG = { "box2d.World" };
 static _Atomic int32_t       b2w_live_worlds = 0;
+
+/* Lossless 53-bit handle packing: [30-bit index1 | 7-bit world0 | 16-bit generation]. */
+static inline int64_t b2w_pack_body(b2BodyId id) {
+  return ((int64_t)(uint32_t)id.index1 << 23)
+       | ((int64_t)(id.world0 & 0x7Fu) << 16)
+       | (int64_t)id.generation;
+}
+
+static inline b2BodyId b2w_unpack_body(int64_t packed) {
+  uint64_t u = (uint64_t)packed;
+  b2BodyId id = {
+    .index1     = (int32_t)(u >> 23),
+    .world0     = (uint16_t)((u >> 16) & 0x7Fu),
+    .generation = (uint16_t)(u & 0xFFFFu),
+  };
+  return id;
+}
+
+static inline int64_t b2w_pack_shape(b2ShapeId id) {
+  return ((int64_t)(uint32_t)id.index1 << 23)
+       | ((int64_t)(id.world0 & 0x7Fu) << 16)
+       | (int64_t)id.generation;
+}
+
+static inline b2ShapeId b2w_unpack_shape(int64_t packed) {
+  uint64_t u = (uint64_t)packed;
+  b2ShapeId id = {
+    .index1     = (int32_t)(u >> 23),
+    .world0     = (uint16_t)((u >> 16) & 0x7Fu),
+    .generation = (uint16_t)(u & 0xFFFFu),
+  };
+  return id;
+}
+
+static inline int64_t b2w_pack_joint(b2JointId id) {
+  return ((int64_t)(uint32_t)id.index1 << 23)
+       | ((int64_t)(id.world0 & 0x7Fu) << 16)
+       | (int64_t)id.generation;
+}
+
+static inline b2JointId b2w_unpack_joint(int64_t packed) {
+  uint64_t u = (uint64_t)packed;
+  b2JointId id = {
+    .index1     = (int32_t)(u >> 23),
+    .world0     = (uint16_t)((u >> 16) & 0x7Fu),
+    .generation = (uint16_t)(u & 0xFFFFu),
+  };
+  return id;
+}
 
 static void b2w_world_finalize(void *ptr, void *hint) {
   (void)hint;
@@ -37,8 +88,8 @@ static b2w_world *b2w_require_world(tsllvm_ext handle) {
   return w;
 }
 
-static b2BodyId b2w_require_body(uint64_t raw_id) {
-  b2BodyId id = b2LoadBodyId(raw_id);
+static b2BodyId b2w_require_body(int64_t raw_id) {
+  b2BodyId id = b2w_unpack_body(raw_id);
   if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) {
     tsllvm_throw_error("box2d: invalid or destroyed body handle");
   }
@@ -130,13 +181,13 @@ void b2w_world_get_gravity(tsllvm_ext world, float *out_xy, size_t out_xy_len) {
   out_xy[1] = g.y;
 }
 
-uint64_t b2w_world_cast_ray_closest(tsllvm_ext world,
-                                    float ox, float oy,
-                                    float tx, float ty,
-                                    float *out5, size_t out5_len) {
-  b2w_world *w = b2w_require_world(world);
-  if (TSLLVM_UNLIKELY(out5_len < 5 || out5 == NULL)) {
-    tsllvm_throw_range_error("box2d: castRayClosest output slice requires length >= 5");
+int64_t b2w_world_cast_ray_closest(tsllvm_ext world,
+                                   float ox, float oy,
+                                   float tx, float ty,
+                                   float *out5, size_t out5_len) {
+  b2w_world *w = (b2w_world *)tsllvm_ext_get(world, &B2W_WORLD_TAG);
+  if (TSLLVM_UNLIKELY(w == NULL || w->destroyed || out5_len < 5 || out5 == NULL)) {
+    return 0;
   }
   b2QueryFilter filter = b2DefaultQueryFilter();
   b2RayResult res = b2World_CastRayClosest(
@@ -150,19 +201,19 @@ uint64_t b2w_world_cast_ray_closest(tsllvm_ext world,
   out5[3] = res.normal.y;
   out5[4] = res.fraction;
   b2BodyId hit_body = b2Shape_GetBody(res.shapeId);
-  return b2StoreBodyId(hit_body);
+  return b2w_pack_body(hit_body);
 }
 
 /* ------------------------------------------------------------------- Bodies */
 
-uint64_t b2w_body_create(tsllvm_ext world,
-                         int32_t body_type,
-                         float x, float y, float angle,
-                         bool fixed_rotation,
-                         float linear_damping,
-                         float angular_damping,
-                         float gravity_scale,
-                         bool is_bullet) {
+int64_t b2w_body_create(tsllvm_ext world,
+                        int32_t body_type,
+                        float x, float y, float angle,
+                        bool fixed_rotation,
+                        float linear_damping,
+                        float angular_damping,
+                        float gravity_scale,
+                        bool is_bullet) {
   b2w_world *w = b2w_require_world(world);
   if (TSLLVM_UNLIKELY(body_type < 0 || body_type >= b2_bodyTypeCount)) {
     tsllvm_throw_range_error("box2d: invalid BodyType");
@@ -177,134 +228,175 @@ uint64_t b2w_body_create(tsllvm_ext world,
   def.gravityScale = gravity_scale;
   def.isBullet = is_bullet;
   b2BodyId id = b2CreateBody(w->id, &def);
-  return b2StoreBodyId(id);
+  return b2w_pack_body(id);
 }
 
-void b2w_body_destroy(uint64_t body_id) {
-  b2BodyId id = b2LoadBodyId(body_id);
+void b2w_body_destroy(int64_t body_id) {
+  b2BodyId id = b2w_unpack_body(body_id);
   if (b2Body_IsValid(id)) {
     b2DestroyBody(id);
   }
 }
 
-bool b2w_body_is_valid(uint64_t body_id) {
-  return b2Body_IsValid(b2LoadBodyId(body_id));
+bool b2w_body_is_valid(int64_t body_id) {
+  return b2Body_IsValid(b2w_unpack_body(body_id));
 }
 
-bool b2w_body_is_awake(uint64_t body_id) {
-  return b2Body_IsAwake(b2w_require_body(body_id));
+bool b2w_body_is_awake(int64_t body_id) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) return false;
+  return b2Body_IsAwake(id);
 }
 
-void b2w_body_set_awake(uint64_t body_id, bool awake) {
-  b2Body_SetAwake(b2w_require_body(body_id), awake);
-}
-
-float b2w_body_get_mass(uint64_t body_id) {
-  return b2Body_GetMass(b2w_require_body(body_id));
-}
-
-float b2w_body_get_x(uint64_t body_id) {
-  return (float)b2Body_GetPosition(b2w_require_body(body_id)).x;
-}
-
-float b2w_body_get_y(uint64_t body_id) {
-  return (float)b2Body_GetPosition(b2w_require_body(body_id)).y;
-}
-
-float b2w_body_get_angle(uint64_t body_id) {
-  return b2Rot_GetAngle(b2Body_GetRotation(b2w_require_body(body_id)));
-}
-
-void b2w_body_get_transform(uint64_t body_id, float *out3, size_t out3_len) {
-  if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL)) {
-    tsllvm_throw_range_error("box2d: getTransform output slice requires length >= 3");
+void b2w_body_set_awake(int64_t body_id, bool awake) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_LIKELY(b2Body_IsValid(id))) {
+    b2Body_SetAwake(id, awake);
   }
-  b2WorldTransform xf = b2Body_GetTransform(b2w_require_body(body_id));
+}
+
+float b2w_body_get_mass(int64_t body_id) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) return 0.0f;
+  return b2Body_GetMass(id);
+}
+
+float b2w_body_get_x(int64_t body_id) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) return 0.0f;
+  return (float)b2Body_GetPosition(id).x;
+}
+
+float b2w_body_get_y(int64_t body_id) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) return 0.0f;
+  return (float)b2Body_GetPosition(id).y;
+}
+
+float b2w_body_get_angle(int64_t body_id) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) return 0.0f;
+  return b2Rot_GetAngle(b2Body_GetRotation(id));
+}
+
+void b2w_body_get_position(int64_t body_id, float *out2, size_t out2_len) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_UNLIKELY(out2_len < 2 || out2 == NULL || !b2Body_IsValid(id))) return;
+  b2Pos p = b2Body_GetPosition(id);
+  out2[0] = (float)p.x;
+  out2[1] = (float)p.y;
+}
+
+void b2w_body_get_transform(int64_t body_id, float *out3, size_t out3_len) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL || !b2Body_IsValid(id))) return;
+  b2WorldTransform xf = b2Body_GetTransform(id);
   out3[0] = (float)xf.p.x;
   out3[1] = (float)xf.p.y;
   out3[2] = b2Rot_GetAngle(xf.q);
 }
 
-void b2w_body_set_transform(uint64_t body_id, float x, float y, float angle) {
-  b2Body_SetTransform(b2w_require_body(body_id), (b2Pos){ x, y }, b2MakeRot(angle));
+void b2w_body_set_transform(int64_t body_id, float x, float y, float angle) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_LIKELY(b2Body_IsValid(id))) {
+    b2Body_SetTransform(id, (b2Pos){ x, y }, b2MakeRot(angle));
+  }
 }
 
-void b2w_body_get_linear_velocity(uint64_t body_id, float *out2, size_t out2_len) {
-  if (TSLLVM_UNLIKELY(out2_len < 2 || out2 == NULL)) {
-    tsllvm_throw_range_error("box2d: getLinearVelocity output slice requires length >= 2");
-  }
-  b2Vec2 v = b2Body_GetLinearVelocity(b2w_require_body(body_id));
+void b2w_body_get_linear_velocity(int64_t body_id, float *out2, size_t out2_len) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_UNLIKELY(out2_len < 2 || out2 == NULL || !b2Body_IsValid(id))) return;
+  b2Vec2 v = b2Body_GetLinearVelocity(id);
   out2[0] = v.x;
   out2[1] = v.y;
 }
 
-void b2w_body_set_linear_velocity(uint64_t body_id, float vx, float vy) {
-  b2Body_SetLinearVelocity(b2w_require_body(body_id), (b2Vec2){ vx, vy });
+void b2w_body_set_linear_velocity(int64_t body_id, float vx, float vy) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_LIKELY(b2Body_IsValid(id))) {
+    b2Body_SetLinearVelocity(id, (b2Vec2){ vx, vy });
+  }
 }
 
-float b2w_body_get_angular_velocity(uint64_t body_id) {
-  return b2Body_GetAngularVelocity(b2w_require_body(body_id));
+float b2w_body_get_angular_velocity(int64_t body_id) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) return 0.0f;
+  return b2Body_GetAngularVelocity(id);
 }
 
-void b2w_body_set_angular_velocity(uint64_t body_id, float omega) {
-  b2Body_SetAngularVelocity(b2w_require_body(body_id), omega);
+void b2w_body_set_angular_velocity(int64_t body_id, float omega) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_LIKELY(b2Body_IsValid(id))) {
+    b2Body_SetAngularVelocity(id, omega);
+  }
 }
 
-void b2w_body_apply_force_to_center(uint64_t body_id, float fx, float fy, bool wake) {
-  b2Body_ApplyForceToCenter(b2w_require_body(body_id), (b2Vec2){ fx, fy }, wake);
+void b2w_body_apply_force_to_center(int64_t body_id, float fx, float fy, bool wake) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_LIKELY(b2Body_IsValid(id))) {
+    b2Body_ApplyForceToCenter(id, (b2Vec2){ fx, fy }, wake);
+  }
 }
 
-void b2w_body_apply_linear_impulse_to_center(uint64_t body_id, float ix, float iy, bool wake) {
-  b2Body_ApplyLinearImpulseToCenter(b2w_require_body(body_id), (b2Vec2){ ix, iy }, wake);
+void b2w_body_apply_linear_impulse_to_center(int64_t body_id, float ix, float iy, bool wake) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_LIKELY(b2Body_IsValid(id))) {
+    b2Body_ApplyLinearImpulseToCenter(id, (b2Vec2){ ix, iy }, wake);
+  }
 }
 
-void b2w_body_apply_linear_impulse(uint64_t body_id, float ix, float iy,
+void b2w_body_apply_linear_impulse(int64_t body_id, float ix, float iy,
                                    float px, float py, bool wake) {
-  b2Body_ApplyLinearImpulse(b2w_require_body(body_id),
-                            (b2Vec2){ ix, iy }, (b2Pos){ px, py }, wake);
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_LIKELY(b2Body_IsValid(id))) {
+    b2Body_ApplyLinearImpulse(id, (b2Vec2){ ix, iy }, (b2Pos){ px, py }, wake);
+  }
 }
 
-void b2w_body_apply_torque(uint64_t body_id, float torque, bool wake) {
-  b2Body_ApplyTorque(b2w_require_body(body_id), torque, wake);
+void b2w_body_apply_torque(int64_t body_id, float torque, bool wake) {
+  b2BodyId id = b2w_unpack_body(body_id);
+  if (TSLLVM_LIKELY(b2Body_IsValid(id))) {
+    b2Body_ApplyTorque(id, torque, wake);
+  }
 }
 
 /* ------------------------------------------------------------------- Shapes */
 
-uint64_t b2w_shape_add_box(uint64_t body_id,
-                           float hx, float hy,
-                           float density, float friction, float restitution,
-                           bool is_sensor) {
+int64_t b2w_shape_add_box(int64_t body_id,
+                          float hx, float hy,
+                          float density, float friction, float restitution,
+                          bool is_sensor) {
   b2BodyId bid = b2w_require_body(body_id);
   b2ShapeDef def = b2w_make_shape_def(density, friction, restitution, is_sensor);
   b2Polygon poly = b2MakeBox(hx, hy);
   b2ShapeId sid = b2CreatePolygonShape(bid, &def, &poly);
-  return b2StoreShapeId(sid);
+  return b2w_pack_shape(sid);
 }
 
-uint64_t b2w_shape_add_circle(uint64_t body_id,
-                              float cx, float cy, float radius,
-                              float density, float friction, float restitution,
-                              bool is_sensor) {
+int64_t b2w_shape_add_circle(int64_t body_id,
+                             float cx, float cy, float radius,
+                             float density, float friction, float restitution,
+                             bool is_sensor) {
   b2BodyId bid = b2w_require_body(body_id);
   b2ShapeDef def = b2w_make_shape_def(density, friction, restitution, is_sensor);
   b2Circle circle = { .center = { cx, cy }, .radius = radius };
   b2ShapeId sid = b2CreateCircleShape(bid, &def, &circle);
-  return b2StoreShapeId(sid);
+  return b2w_pack_shape(sid);
 }
 
-uint64_t b2w_shape_add_capsule(uint64_t body_id,
-                               float c1x, float c1y, float c2x, float c2y, float radius,
-                               float density, float friction, float restitution,
-                               bool is_sensor) {
+int64_t b2w_shape_add_capsule(int64_t body_id,
+                              float c1x, float c1y, float c2x, float c2y, float radius,
+                              float density, float friction, float restitution,
+                              bool is_sensor) {
   b2BodyId bid = b2w_require_body(body_id);
   b2ShapeDef def = b2w_make_shape_def(density, friction, restitution, is_sensor);
   b2Capsule capsule = { .center1 = { c1x, c1y }, .center2 = { c2x, c2y }, .radius = radius };
   b2ShapeId sid = b2CreateCapsuleShape(bid, &def, &capsule);
-  return b2StoreShapeId(sid);
+  return b2w_pack_shape(sid);
 }
 
-void b2w_shape_destroy(uint64_t shape_id, bool update_body_mass) {
-  b2ShapeId sid = b2LoadShapeId(shape_id);
+void b2w_shape_destroy(int64_t shape_id, bool update_body_mass) {
+  b2ShapeId sid = b2w_unpack_shape(shape_id);
   if (b2Shape_IsValid(sid)) {
     b2DestroyShape(sid, update_body_mass);
   }
@@ -312,12 +404,12 @@ void b2w_shape_destroy(uint64_t shape_id, bool update_body_mass) {
 
 /* ------------------------------------------------------------------- Joints */
 
-uint64_t b2w_joint_create_distance(tsllvm_ext world,
-                                   uint64_t body_a, uint64_t body_b,
-                                   float ax, float ay, float bx, float by,
-                                   float length,
-                                   bool enable_spring, float hertz, float damping_ratio,
-                                   bool collide_connected) {
+int64_t b2w_joint_create_distance(tsllvm_ext world,
+                                  int64_t body_a, int64_t body_b,
+                                  float ax, float ay, float bx, float by,
+                                  float length,
+                                  bool enable_spring, float hertz, float damping_ratio,
+                                  bool collide_connected) {
   b2w_world *w = b2w_require_world(world);
   b2DistanceJointDef def = b2DefaultDistanceJointDef();
   def.base.bodyIdA = b2w_require_body(body_a);
@@ -330,15 +422,15 @@ uint64_t b2w_joint_create_distance(tsllvm_ext world,
   def.hertz = hertz;
   def.dampingRatio = damping_ratio;
   b2JointId jid = b2CreateDistanceJoint(w->id, &def);
-  return b2StoreJointId(jid);
+  return b2w_pack_joint(jid);
 }
 
-uint64_t b2w_joint_create_revolute(tsllvm_ext world,
-                                   uint64_t body_a, uint64_t body_b,
-                                   float ax, float ay, float bx, float by,
-                                   bool enable_limit, float lower_angle, float upper_angle,
-                                   bool enable_motor, float max_motor_torque, float motor_speed,
-                                   bool collide_connected) {
+int64_t b2w_joint_create_revolute(tsllvm_ext world,
+                                  int64_t body_a, int64_t body_b,
+                                  float ax, float ay, float bx, float by,
+                                  bool enable_limit, float lower_angle, float upper_angle,
+                                  bool enable_motor, float max_motor_torque, float motor_speed,
+                                  bool collide_connected) {
   b2w_world *w = b2w_require_world(world);
   b2RevoluteJointDef def = b2DefaultRevoluteJointDef();
   def.base.bodyIdA = b2w_require_body(body_a);
@@ -353,11 +445,11 @@ uint64_t b2w_joint_create_revolute(tsllvm_ext world,
   def.maxMotorTorque = max_motor_torque;
   def.motorSpeed = motor_speed;
   b2JointId jid = b2CreateRevoluteJoint(w->id, &def);
-  return b2StoreJointId(jid);
+  return b2w_pack_joint(jid);
 }
 
-void b2w_joint_destroy(uint64_t joint_id) {
-  b2JointId jid = b2LoadJointId(joint_id);
+void b2w_joint_destroy(int64_t joint_id) {
+  b2JointId jid = b2w_unpack_joint(joint_id);
   if (b2Joint_IsValid(jid)) {
     b2DestroyJoint(jid);
   }
@@ -365,7 +457,7 @@ void b2w_joint_destroy(uint64_t joint_id) {
 
 /* ------------------------------------------------------- Batched transforms */
 
-int32_t b2w_read_transforms(const uint64_t *body_ids, size_t body_ids_len,
+int32_t b2w_read_transforms(const double *body_ids, size_t body_ids_len,
                             float *out_xya, size_t out_xya_len) {
   size_t count = body_ids_len;
   size_t cap = out_xya_len / 3;
@@ -377,8 +469,8 @@ int32_t b2w_read_transforms(const uint64_t *body_ids, size_t body_ids_len,
   }
   int32_t written = 0;
   for (size_t i = 0; i < count; ++i) {
-    b2BodyId id = b2LoadBodyId(body_ids[i]);
-    if (!b2Body_IsValid(id)) {
+    b2BodyId id = b2w_unpack_body((int64_t)body_ids[i]);
+    if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) {
       continue;
     }
     b2WorldTransform xf = b2Body_GetTransform(id);
