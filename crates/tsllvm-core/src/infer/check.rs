@@ -402,6 +402,9 @@ impl<'a> Infer<'a> {
             .filter(|key| self.class_sources.contains_key(*key)).cloned().collect();
         for key in classes {
             let (file, scope, class) = self.class_sources[&key];
+            if !self.evaluated.contains(&file) {
+                continue;
+            }
             for element in &class.body.body {
                 let ClassElement::MethodDefinition(method) = element else { continue };
                 let f = &method.value;
@@ -1183,6 +1186,9 @@ impl<'a> Infer<'a> {
             for key in classes {
                 seen.insert(key.clone());
                 let (file, scope, class) = self.class_sources[&key];
+                if !self.evaluated.contains(&file) {
+                    continue;
+                }
                 self.file = file;
                 self.scope = scope;
                 self.type_params.clear();
@@ -1343,6 +1349,9 @@ impl<'a> Infer<'a> {
                 seen.insert(key.clone());
                 let es5 = self.a.es5_classes[&key].clone();
                 let file = es5.file;
+                if !self.evaluated.contains(&file) {
+                    continue;
+                }
                 self.file = file;
                 self.scope = 0;
                 self.type_params.clear();
@@ -1438,9 +1447,17 @@ impl<'a> Infer<'a> {
             };
             for key in mixin_keys {
                 seen_mixins.insert(key.clone());
+                if self.class_sources.get(&key).is_some_and(|(file, _, _)| !self.evaluated.contains(file))
+                    || self.a.es5_classes.get(&key).is_some_and(|es5| !self.evaluated.contains(&es5.file))
+                {
+                    continue;
+                }
                 let Some(info) = self.a.classes.get(&key).cloned() else { continue };
                 let mixins = self.a.class_mixins[&key].clone();
                 for m in mixins {
+                    if !self.evaluated.contains(&m.file) {
+                        continue;
+                    }
                     let is_get = match m.kind {
                         crate::infer::MixinMemberKind::Method => false,
                         crate::infer::MixinMemberKind::Get => true,

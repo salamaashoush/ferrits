@@ -85,6 +85,10 @@ impl<'a> Builder<'a> {
         first: Option<&'a Expression<'a>>,
         this: &Ty,
     ) -> R<(Operand, Ty)> {
+        let first = first.filter(|expr| {
+            !(self.this_local.is_none()
+                && matches!(expr.without_parentheses(), Expression::ThisExpression(_)))
+        });
         let Some(first) = first else {
             if *this == Ty::Any {
                 let (rv, _, _) = self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, this, Repr::F64);

@@ -10970,7 +10970,7 @@ impl<'a> Infer<'a> {
         // declares is one the class has as a method, `read()` on a
         // `Readable` the factory's class implements, and a field beside it
         // would be a second slot for the name.
-        if let (Some(base), Ty::Shape(idx)) = (&found, &ret) {
+        if let (Some(base), Ty::Shape(idx) | Ty::Iface(idx)) = (&found, &ret) {
             let declared = self.a.shapes[*idx as usize].fields.clone();
             let extras: Vec<Field> = declared
                 .into_iter()
@@ -11103,6 +11103,9 @@ impl<'a> Infer<'a> {
     pub(super) fn resolve_deferred_sigs(&mut self) {
         let saved_file = self.file;
         for (which, file, f) in std::mem::take(&mut self.deferred_sigs) {
+            if !self.evaluated.contains(&file) {
+                continue;
+            }
             self.file = file;
             let params = self.param_types(&f.params);
             let declared = match &f.return_type {

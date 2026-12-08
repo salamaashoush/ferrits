@@ -6622,6 +6622,9 @@ fn typed<'a>(
     // A getter whose body settled nothing still has none. Reported here rather
     // than where the class was declared, which is before any body is typed.
     for (class, field, is_static, file, span) in std::mem::take(&mut inf.pending_fields) {
+        if !inf.evaluated.contains(&file) {
+            continue;
+        }
         inf.file = file;
         if !inf.a.field_settled(&class, &field, is_static) {
             inf.err(
@@ -6632,6 +6635,9 @@ fn typed<'a>(
         }
     }
     for (class, prop, file, span) in std::mem::take(&mut inf.pending_getters) {
+        if !inf.evaluated.contains(&file) {
+            continue;
+        }
         inf.file = file;
         let said = inf
             .a

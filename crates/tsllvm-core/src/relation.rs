@@ -647,7 +647,11 @@ impl TypeRelation<'_> {
             // object goes in: the array's operations then carry the id.
             (Ty::Array(e), Ty::Unknown) if **e == Ty::Never => true,
             (Ty::Array(e), Ty::Unknown) if crate::ty::widens_by_copy(e) => {
-                self.a.tagged_members(e).is_some_and(|members| members.iter().all(|m| self.compatible(m, &Ty::Unknown)))
+                if matches!(e.inner(), Ty::Iface(_)) {
+                    self.compatible(e, &Ty::Unknown)
+                } else {
+                    self.a.tagged_members(e).is_some_and(|members| members.iter().all(|m| self.compatible(m, &Ty::Unknown)))
+                }
             }
             (Ty::Array(e), Ty::Unknown) => crate::ty::describable(e) && self.describes_slots(e),
             (Ty::Dict(e), Ty::Unknown) => self.compatible(e, &Ty::Unknown),

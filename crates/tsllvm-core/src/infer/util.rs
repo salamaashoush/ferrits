@@ -79,7 +79,7 @@ impl<'a> Infer<'a> {
     /// declaration it is about without anyone having to.
     fn declaration_around(&self, span: Span) -> Option<(FileId, String)> {
         let unit = self.graph.unit(self.file);
-        if !unit.declaration {
+        if !unit.declaration && self.evaluated.contains(&self.file) {
             return None;
         }
         Some((self.file, declared_around(&unit.program.body, span)?))
@@ -108,8 +108,8 @@ impl<'a> Infer<'a> {
     /// wrap are long and use `continue`: each iteration replaces it and the
     /// walk clears it when it is finished.
     pub(super) fn defer_to(&mut self, name: &str) {
-        self.deferring_at =
-            self.graph.unit(self.file).declaration.then(|| (self.file, name.to_string()));
+        let defer = self.graph.unit(self.file).declaration || !self.evaluated.contains(&self.file);
+        self.deferring_at = defer.then(|| (self.file, name.to_string()));
     }
 
     pub(super) fn defer_done(&mut self) {

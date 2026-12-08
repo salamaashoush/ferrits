@@ -2551,7 +2551,20 @@ impl<'a> Builder<'a> {
                         raw
                     }
                 }
-                None => Operand::Const(Const::Undef),
+                None => {
+                    if **src_this == Ty::Any {
+                        let (rv, _, _) = self.convert(
+                            RValue::Use(Operand::Const(Const::Undef)),
+                            Ty::Undef,
+                            Repr::F64,
+                            src_this,
+                            Repr::F64,
+                        );
+                        self.materialise(rv, (**src_this).clone(), Repr::F64)
+                    } else {
+                        Operand::Const(Const::Undef)
+                    }
+                }
             };
             given.insert(0, recv);
         }
