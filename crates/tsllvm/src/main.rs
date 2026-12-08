@@ -700,9 +700,16 @@ impl Run for Configuration {
         let native: Vec<_> = graph.native_groups.iter().map(|g| serde_json::json!({
             "package": g.package_name,
             "name": g.name,
+            "links": g.links,
             "root": g.package_root,
             "sources": g.sources,
             "bindings": g.bindings,
+            "cStd": g.c_std,
+            "cxxStd": g.cxx_std,
+            "unwind": g.unwind,
+            "lto": g.lto,
+            "libs": g.libs,
+            "frameworks": g.frameworks,
             "capabilities": g.capabilities,
             "abiHeaders": g.abi_headers,
             "browserHosts": g.browser_hosts.iter().map(|b| serde_json::json!({

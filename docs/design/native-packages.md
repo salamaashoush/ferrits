@@ -93,6 +93,38 @@ The keys a group accepts:
 | `unsupported` | Refuses compilation on matching targets with the given diagnostic message. |
 | `[[native.override]]` | Additive target- or feature-conditional overrides, each requiring a `when` table. |
 
+**Manifest validation (`native_config.rs`).** `crates/tsllvm-support/src/native_config.rs`
+validates every `tsllvm.toml` `[native]` / `[[native]]` section at load time
+before invoking clang, failing with file- and key-qualified diagnostics on:
+
+- **Group structure and identifiers:** duplicate `name` across `[[native]]`
+  groups; empty groups declaring no `sources`, `bindings`, link flags,
+  `capabilities`, `browser-hosts`, `unsupported`, or `override` entries
+  (suppressed when an earlier key in the same group already errored); and empty
+  or whitespace-containing `name`, `links`, or `symbol-prefix` values.
+- **Language standards and macros:** empty, whitespace-containing, or
+  `-std=`-prefixed `c-std` / `cxx-std` strings; C++ standards (e.g. `"c++20"`)
+  mistakenly placed in `c-std`; invalid or `-D`-prefixed C macro identifiers in
+  `defines`; and `-l`-prefixed or malformed library names in `libs`.
+- **Paths and globs:** empty paths, absolute paths, `..` escapes outside the
+  package root, recursive `**` or multi-`*` wildcards, unmatched globs, missing
+  `sources` / `bindings` / `abi-headers` / `browser-hosts.file` files, and
+  missing or non-directory `includes` / `system-includes` / `lib-dirs`.
+- **Target predicates and metadata:** missing `when` on `[[native.override]]`,
+  unknown `when.environment` / `when.os` / `when.arch` values, `visibility`
+  other than `"hidden"` or `"default"`, unknown `capabilities` (supported:
+  `window`), and empty or whitespace-containing `browser-hosts.wasm-modules`.
+
+**Inspecting resolved manifests (`tsllvm config`).** Running
+`tsllvm config [--target=...] [--features=...] <entry.ts>` evaluates every
+reachable package's `[native]` / `[[native]]` groups and `[[native.override]]`
+rules for the selected target and prints a `"native"` array alongside
+`"target"`, `"debug"`, and `"packages"`. Each entry reports `package`, `name`,
+`links`, `root`, `sources`, `bindings`, `cStd`, `cxxStd`, `unwind`, `lto`,
+`libs`, `frameworks`, `capabilities`, `abiHeaders`, and `browserHosts` —
+making cross-target overrides and active ABI headers inspectable without
+compiling.
+
 **Caching and invalidation.** Every compiled object is cached under
 `<cache>/native/units/` keyed by the toolchain, target flags, normalized `-I`
 paths, source bytes, and every header recorded in the unit's `clang -MD -MF`
@@ -240,6 +272,52 @@ under `--release` against direct `clang -O3 -flto` C on the same scenes:
 | Box2D 20k raycasts | 1.55 ms | 1.52 ms | Unboxed `i53` handle + `f32_slice` out |
 | 500k `getPositionInto` (Box2D) | 0.85 ms | — | Full generational + bounds checks every call |
 | 500k `getPositionInto` (Box3D) | 1.02 ms | — | Full generational + bounds checks every call |
+
+## First-class native packages
+
+Five first-class native packages live under [`packages/`](../../packages/README.md)
+and exercise the full matrix of desktop, WASI, and browser targets:
+
+- **`@tsllvm/raylib`** (raylib 6.1-dev + raygui 5.0): 2D/3D graphics, input,
+  audio, and immediate-mode GUI using two `[[native]]` groups (`raylib-shims`
+  with `unwind = true` + `abi-headers`, and `raylib-vendor` with `-w`),
+  requesting `capabilities = ["window"]` on desktop Linux/macOS, registering
+  `browser/raylib-host.js` on `wasm32-browser`, and refusing `wasm32-wasip1`
+  via `unsupported`.
+- **`@tsllvm/box2d`** (Box2D v3.3.0) and **`@tsllvm/box3d`** (Box3D v0.2.0):
+  2D and 3D rigid-body physics pairing RC-managed `World` handles with unboxed
+  `i53` generational handles and `f32_slice` out-buffers; OS-specific `libs`
+  (`m`, `pthread`) are gated inside `[[native.override]]` so the same packages
+  build for native FatLTO and `wasm32`.
+- **`@tsllvm/lz4`** (LZ4 v1.10.0): ultra-fast lossless block and framed
+  compression over pure C11 (`c-std = "c11"`, `defines = { LZ4_FREESTANDING = "0" }`)
+  with zero OS syscalls and zero C-side heap allocation. The hot path uses the
+  **zero-alloc slice-to-slice pattern** — `compressInto(src, dst, acceleration?)`,
+  `decompressInto(src, dst)`, and `decompressPartialInto(src, dst, targetSize)`
+  operate directly on caller-owned `Uint8Array` slices (`Readonly<u8_slice>` +
+  `u8_slice`) with `restrict` pointers and `TSLLVM_UNLIKELY` bounds guards in
+  C, while `compress`, `decompress`, `compressFrame`, and `decompressFrame`
+  provide allocating convenience wrappers on top. Because `lz4.c` with
+  `LZ4_FREESTANDING = "0"` relies only on standard C freestanding/libc memory
+  primitives and no OS headers, the exact same manifest builds unmodified on
+  Linux, macOS, `wasm32-wasip1`, and `wasm32-browser` under FatLTO.
+- **`@tsllvm/stb_image`** (`nothings/stb` — `stb_image` v2.34,
+  `stb_image_write` v1.19, `stb_image_resize2` v2.51): zero-OS-dependency
+  PNG/JPEG/BMP/TGA decode, PNG/BMP/TGA/JPEG encode, and RGBA image resizing.
+  It follows the same **zero-alloc slice-to-slice pattern** on hot pixel
+  buffers (`decodeRGBAInto`, `resizeRGBAInto`, alongside `encodePNG` and
+  allocating decode helpers) so callers can reuse `Uint8Array` framebuffers
+  across decode/resize passes without per-frame allocations. Compiling with
+  `STBI_NO_STDIO` and `STBI_WRITE_NO_STDIO` (plus `STBI_NO_THREAD_LOCALS` on
+  `__wasm__` and callback-based in-memory encoding) removes all `FILE *` / OS
+  filesystem dependencies, while `STB_IMAGE_STATIC`, `STB_IMAGE_WRITE_STATIC`,
+  and `STB_IMAGE_RESIZE_STATIC` keep `stbi_*` / `stbir_*` symbols TU-local so
+  `@tsllvm/stb_image` links alongside `@tsllvm/raylib` without symbol
+  collisions and builds identically for native FatLTO, `wasm32-wasip1`, and
+  `wasm32-browser`.
+
+See [`packages/README.md`](../../packages/README.md) for the full package
+comparison table, usage examples, and integration test commands.
 
 ## Authoring a new native package
 
