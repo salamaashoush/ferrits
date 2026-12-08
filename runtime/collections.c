@@ -3285,6 +3285,7 @@ __attribute__((noinline, cold)) static TsArray *record_order_slow(TsMap *m) {
 }
 
 TsArray *tsi_record_order(TsMap *m) {
+  if (m->used <= 1) return NULL;
   uint32_t flags = __atomic_load_n(&m->flags, __ATOMIC_RELAXED);
   if ((int64_t)(flags >> 1) == m->used) return NULL;
   return record_order_slow(m);
@@ -3294,6 +3295,7 @@ static TsArray *record_snapshot(TsMap *m, int values, int all) {
   const TsElemOps *ops = values ? m->vops : &ts_elem_str;
   int64_t width = tsi_elem_width(ops);
   TsArray *a = ts_array_new(width, 0, ops);
+  if (m->len > 0) tsi_array_reserve(a, m->len);
   TsArray *order = tsi_record_order(m);
   int64_t len = order ? order->len : m->used;
   for (int64_t i = 0; i < len; i++) {

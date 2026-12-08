@@ -71,6 +71,12 @@ typedef struct TsHttpParser {
   const char *error_code;
   const char *error_reason;
   double consumed;
+  // Small per-connection ring cache for short ASCII header values/tokens
+  // reused across keep-alive requests (e.g. `Host`, `User-Agent`). Kept
+  // across `ts_http_parser_initialize`, released in `ts_http_parser_drop`.
+  TsString *val_cache[8];
+  uint8_t val_cache_len;
+  uint8_t val_cache_next;
 } TsHttpParser;
 
 static void hp_str_drop(TsString **s) {
@@ -101,6 +107,11 @@ void ts_http_parser_drop(void *v) {
   if (!p || p->rc == TS_RC_PERSISTENT) return;
   if (--p->rc > 0) return;
   hp_message_clear(p);
+  for (uint8_t i = 0; i < p->val_cache_len; i++) {
+    hp_str_drop(&p->val_cache[i]);
+  }
+  p->val_cache_len = 0;
+  p->val_cache_next = 0;
   free(p->held);
   free(p->rows);
   free(p->scratch);
@@ -303,8 +314,10 @@ HP_LIT(hp_lit_Content_Length, "Content-Length");
 HP_LIT(hp_lit_accept_encoding, "accept-encoding");
 HP_LIT(hp_lit_Accept_Encoding, "Accept-Encoding");
 
-static TsString *hp_intern_token(const char *s, size_t n) {
+static TsString *hp_intern_token(TsHttpParser *p, const char *s, size_t n) {
   switch (n) {
+    case 0:
+      return &hp_lit_empty;
     case 1:
       if (s[0] == '/') return &hp_lit_slash;
       break;
@@ -353,7 +366,29 @@ static TsString *hp_intern_token(const char *s, size_t n) {
     default:
       break;
   }
-  return tsi_latin1_str((const uint8_t *)s, n);
+  if (p && n <= 64) {
+    for (uint8_t i = 0; i < p->val_cache_len; i++) {
+      TsString *c = p->val_cache[i];
+      if ((size_t)c->len == n && tsi_bytes_eq(c->data, s, n)) {
+        ts_str_dup(c);
+        return c;
+      }
+    }
+  }
+  TsString *res = tsi_latin1_str((const uint8_t *)s, n);
+  if (p && n <= 64 && res && res->data && res->u16len == res->len
+      && tsi_rc_read(&res->rc) != TS_RC_PERSISTENT) {
+    uint8_t slot = (uint8_t)(p->val_cache_next & 7u);
+    p->val_cache_next = (uint8_t)(p->val_cache_next + 1u);
+    if (slot < p->val_cache_len) {
+      ts_str_drop(p->val_cache[slot]);
+    } else {
+      p->val_cache_len = (uint8_t)(slot + 1u);
+    }
+    ts_str_dup(res);
+    p->val_cache[slot] = res;
+  }
+  return res;
 }
 
 // The head is whole: its fields, its framing, and what keeps the connection.
@@ -368,8 +403,8 @@ static int hp_head(TsHttpParser *p, void *on_headers, size_t rows) {
   for (size_t i = 0; i < rows; i++) {
     struct phr_header *h = &p->rows[i];
     if (!h->name) continue;
-    hp_push(p->headers, hp_intern_token(h->name, h->name_len));
-    hp_push(p->headers, hp_intern_token(h->value, h->value_len));
+    hp_push(p->headers, hp_intern_token(p, h->name, h->name_len));
+    hp_push(p->headers, hp_intern_token(p, h->value, h->value_len));
     switch (h->name_len) {
       case 4:
         if (hp_ieq(h->name, 4, "host")) header_flags |= 1;
@@ -463,8 +498,8 @@ static int hp_parse_head(TsHttpParser *p, void *on_headers, const char *b, size_
       r = phr_parse_request(b, n, &m, &m_len, &path, &path_len, &minor, p->rows, &rows, 0);
       if (r > 0) {
         hp_message_clear(p);
-        p->method = hp_intern_token(m, m_len);
-        p->url = hp_intern_token(path, path_len);
+        p->method = hp_intern_token(p, m, m_len);
+        p->url = hp_intern_token(p, path, path_len);
         p->status = 0;
         p->status_message = NULL;
       }
@@ -699,10 +734,21 @@ int32_t ts_http_is_token(TsString *s) {
 
 int32_t ts_http_invalid_header_char(TsString *s, int32_t lenient) {
   if (!s || s->len == 0) return 0;
-  const uint8_t *p = (const uint8_t *)ts_str_flatten(s);
+  const uint8_t *p = (const uint8_t *)tsi_bytes(s);
   const int64_t n = s->len;
+  // SWAR fast-skip: every printable ASCII byte in [0x20, 0x7E] is valid in
+  // both strict and lenient modes and never starts a multi-byte sequence.
+  int64_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    uint64_t bad = (w & 0x8080808080808080ULL)
+                 | ((w + 0x0101010101010101ULL) & 0x8080808080808080ULL)
+                 | (~(w + 0x6060606060606060ULL) & 0x8080808080808080ULL);
+    if (bad) break;
+  }
   if (!lenient) {
-    for (int64_t i = 0; i < n; i++) {
+    for (; i < n; i++) {
       uint8_t c = p[i];
       if (c >= 32 && c <= 126) continue;
       if (c == 9) continue;
@@ -716,7 +762,7 @@ int32_t ts_http_invalid_header_char(TsString *s, int32_t lenient) {
     }
     return 0;
   }
-  for (int64_t i = 0; i < n; i++) {
+  for (; i < n; i++) {
     uint8_t c = p[i];
     if (c < 0x80) {
       if (c == 0 || c == 10 || c == 13) return 1;

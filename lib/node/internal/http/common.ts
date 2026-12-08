@@ -7,7 +7,6 @@
 // function and the socket that owns a parser is no cycle through C.
 import * as binding from "tsllvm:internal/http_parser";
 import type { Socket } from "../../net.ts";
-import type { ReadableOptions } from "../../stream.ts";
 import { IncomingMessage, readStart, readStop } from "./incoming.ts";
 import type { OutgoingMessage } from "./outgoing.ts";
 
@@ -43,8 +42,6 @@ export class HTTPParser {
   #onHeaders: () => number;
   #onBody: (chunk: Buffer) => void;
   #onComplete: () => void;
-  #incomingOpts: ReadableOptions | null = null;
-  #incomingHwm = -1;
 
   constructor(type: number, maxHeaderSize: number, lenient: boolean) {
     this.type = type;
@@ -77,16 +74,7 @@ export class HTTPParser {
   #headersComplete(): number {
     const h = this.handle;
     const sock = this.socket;
-    let opts: ReadableOptions | undefined = undefined;
-    if (sock !== null) {
-      const hwm = sock.readableHighWaterMark;
-      if (this.#incomingOpts === null || this.#incomingHwm !== hwm) {
-        this.#incomingOpts = { highWaterMark: hwm };
-        this.#incomingHwm = hwm;
-      }
-      opts = this.#incomingOpts;
-    }
-    const incoming = new IncomingMessage(sock, opts);
+    const incoming = new IncomingMessage(sock);
     this.incoming = incoming;
     const major = h.versionMajor;
     const minor = h.versionMinor;
@@ -129,9 +117,16 @@ export class HTTPParser {
         const trailers = this.handle.trailers;
         if (trailers.length) stream._addHeaderLines(trailers, trailers.length, true);
       }
-      if (stream._dumped && !stream._hasAnyListeners() && stream._readableState.length === 0) {
-        stream._readableState._markDumpedEnded();
-        if (stream._clearParserOnEnd && this.incoming === stream) this.incoming = null;
+      if (!stream._hasAnyListeners()) {
+        const rs = stream._readableState;
+        if (stream._dumped && rs.length === 0) {
+          rs._markDumpedEnded();
+          if (stream._clearParserOnEnd && this.incoming === stream) this.incoming = null;
+        } else if (!stream._dumped && rs._tryMarkSyncEof()) {
+          // Bodyless request with no listeners: EOF bits updated in place.
+        } else {
+          stream.push(null);
+        }
       } else {
         stream.push(null);
       }

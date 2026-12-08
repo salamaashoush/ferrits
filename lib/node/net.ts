@@ -18,7 +18,7 @@ import * as tcp from "tsllvm:internal/tcp_wrap";
 import { canonical, isIP, isIPv4, isIPv6 } from "tsllvm:internal/net";
 import * as dns from "node:dns";
 import { EventEmitter } from "./events.ts";
-import { Duplex, getDefaultHighWaterMark } from "./stream.ts";
+import { Duplex, _finishPushReadBuffer, _pushReadBuffer, getDefaultHighWaterMark } from "./stream.ts";
 import type { WriteChunk } from "./stream.ts";
 import type { HTTPParser } from "./internal/http/common.ts";
 import type { OutgoingMessage } from "./internal/http/outgoing.ts";
@@ -502,10 +502,11 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
 
   // `_unrefTimer`: every read and write puts the idle clock back to zero.
   _unrefTimer(): void {
+    if (!this.#timerActive && this._parent === null) return;
     for (let s: Socket | null = this; s !== null; s = s._parent) {
       if (s.#timer && s.#timerActive) {
         if (s.#timerDelay >= 1000) {
-          const now = Date.now();
+          const now = uv.now();
           if (now - s.#timerAt < 250) continue;
           s.#timerAt = now;
         }
@@ -532,7 +533,7 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
     } else {
       if (this.#timer && msecs >= 1000 && this.#timerDelay === msecs) {
         this.#timerActive = true;
-        const now = Date.now();
+        const now = uv.now();
         if (now - this.#timerAt >= 250) {
           this.#timer.refresh();
           this.#timerAt = now;
@@ -541,13 +542,46 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
         if (this.#timer) clearTimeout(this.#timer);
         this.#timerDelay = msecs;
         this.#timerActive = true;
-        this.#timerAt = Date.now();
+        this.#timerAt = msecs >= 1000 ? uv.now() : Date.now();
         this.#timer = setTimeout(() => this._onTimeout(), msecs);
         this.#timer.unref();
       }
       if (callback !== undefined) this.once("timeout", callback);
     }
     return this;
+  }
+
+  /// Fast internal helpers for `node:http` keep-alive idle timeouts, skipping
+  /// `typeof`/`isFinite`/callback checks while preserving exact timer behavior.
+  _clearKeepAliveTimeout(): void {
+    if (this.destroyed) return;
+    this.timeout = 0;
+    this.#timerActive = false;
+    if (this.#timer && this.#timerDelay < 1000) {
+      clearTimeout(this.#timer);
+      this.#timer = null;
+      this.#timerDelay = 0;
+    }
+  }
+
+  _setKeepAliveTimeout(msecs: number): void {
+    if (this.destroyed) return;
+    this.timeout = msecs;
+    if (this.#timer && msecs >= 1000 && this.#timerDelay === msecs) {
+      this.#timerActive = true;
+      const now = uv.now();
+      if (now - this.#timerAt >= 250) {
+        this.#timer.refresh();
+        this.#timerAt = now;
+      }
+    } else {
+      if (this.#timer) clearTimeout(this.#timer);
+      this.#timerDelay = msecs;
+      this.#timerActive = true;
+      this.#timerAt = msecs >= 1000 ? uv.now() : Date.now();
+      this.#timer = setTimeout(() => this._onTimeout(), msecs);
+      this.#timer.unref();
+    }
   }
 
   _onTimeout(): void {
@@ -656,7 +690,9 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
   #onRead(nread: number, buffer: Buffer): void {
     this._unrefTimer();
     if (nread > 0 && !this.destroyed) {
-      if (!this.push(buffer)) {
+      const pr = _pushReadBuffer(this, buffer);
+      const keep = pr === 2 ? _finishPushReadBuffer(this, this.#reading && !this.connecting && this.#handle !== null) : pr === 1;
+      if (!keep) {
         this.#reading = false;
         const handle = this.#handle;
         if (handle && !this.destroyed) {
@@ -777,6 +813,26 @@ export class Socket extends Duplex<string | Buffer, Buffer> {
     if (ws.length !== 0 || ws.writing || ws.corked || ws.ending || ws.needDrain) return 1;
     this._unrefTimer();
     const ret = isLatin1 ? handle.writeLatin1String(data) : handle.writeUtf8String(data);
+    if (ret === 0) return 0;
+    if (ret < 0) return ret;
+    this.cork();
+    this.#lastWriteQueueSize = handle.writeQueueSize;
+    return 2;
+  }
+
+  // Fused HTTP response direct write: combines ASCII header + ASCII body
+  // (optionally chunked, no trailers) in C without JS string concatenation.
+  // Returns `0` = fully written, `2` = partial write queued (socket corked),
+  // `< 0` = errno, `1` = not eligible or C fallback (`3`) — nothing written.
+  _writeHttpDirectSync(header: string, body: string, chunked: boolean, isLatin1: boolean): number {
+    if (this.connecting || this.destroyed || this.#peerEnded || this.writableEnded) return 1;
+    const handle = this.#handle;
+    if (!handle || this.#writing !== null) return 1;
+    const ws = this._writableState;
+    if (ws.length !== 0 || ws.writing || ws.corked || ws.ending || ws.needDrain) return 1;
+    const ret = handle.writeHttp(header, body, chunked, isLatin1);
+    if (ret === 3) return 1;
+    this._unrefTimer();
     if (ret === 0) return 0;
     if (ret < 0) return ret;
     this.cork();

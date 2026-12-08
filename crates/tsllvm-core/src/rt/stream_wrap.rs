@@ -18,6 +18,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_stream_wrap_write", "double", &["ptr", "ptr"], L),
     rt("ts_stream_wrap_write_utf8", "double", &["ptr", "ptr"], L),
     rt("ts_stream_wrap_write_latin1", "double", &["ptr", "ptr"], L),
+    rt("ts_stream_wrap_write_http", "double", &["ptr", "ptr", "ptr", "i32", "i32"], L),
     rt("ts_stream_wrap_writev", "double", &["ptr", "ptr"], L),
     rt("ts_stream_wrap_shutdown", "double", &["ptr", "ptr"], L),
     rt("ts_stream_wrap_close", "void", &["ptr", "ptr"], L),

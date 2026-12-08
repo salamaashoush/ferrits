@@ -318,11 +318,7 @@ class EventEmitterBase {
   /// Fast check for whether any listener is currently registered.
   _hasAnyListeners(): boolean {
     const slots = this.#slots;
-    if (slots === null || slots.size === 0) return false;
-    for (const slot of slots.values()) {
-      if (slot.count > 0) return true;
-    }
-    return false;
+    return slots !== null && slots.size > this.#empty;
   }
 
   /// The slot under a name where it holds a listener.
@@ -508,11 +504,16 @@ class EventEmitterBase {
   }
 
   protected _emitSlot<A extends unknown[]>(name: string | symbol, args: A): boolean {
+    const slots = this.#slots;
+    if (slots === null) {
+      if (name === "error") this.#erroring(undefined, args);
+      return false;
+    }
     let base: SlotBase | undefined;
     if (name === this.#lastName) {
       base = this.#lastSlot;
     } else {
-      base = this.#slots?.get(name);
+      base = slots.get(name);
       this.#lastName = name;
       this.#lastSlot = base;
     }

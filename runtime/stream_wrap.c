@@ -40,7 +40,6 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -331,10 +330,9 @@ static void sw_end(TsStreamWrap *h, double why) {
 // Reads until the descriptor has nothing more or the reader stops: `onread`
 // is where a socket pushes, and a push past its mark is a `readStop`.
 //
-// The buffer handed over is the one read into, sized by what the kernel says
-// is waiting, so a chunk is never copied on its way to the program. Where it
-// says nothing, at the end or for a descriptor `FIONREAD` does not answer,
-// the read goes through a buffer on the stack instead.
+// Reads go directly into a 16 KB stack buffer and copy out into an exact-sized
+// `TsArray`, avoiding an extra `ioctl(FIONREAD)` syscall per read and avoiding
+// heap allocation on EOF or `EAGAIN`.
 static void sw_tls_step(TsStreamWrap *h);
 static void sw_tls_fail(TsStreamWrap *h, const char *msg);
 
@@ -390,33 +388,20 @@ static void sw_readable(TsStreamWrap *h) {
     sw_tls_readable(h);
     return;
   }
+  uint8_t stack_buf[16384];
   while (h->reading && !h->closed && h->fd >= 0 && h->onread) {
-    int waiting = 0;
-    ssize_t n;
-    TsArray *a = NULL;
-    if (ioctl(h->fd, FIONREAD, &waiting) == 0 && waiting > 0) {
-      int64_t want = waiting < SW_READ ? waiting : SW_READ;
-      a = ts_array_new(1, want, NULL);
-      n = read(h->fd, a->data, (size_t)want);
-      if (n > 0) a->len = n;
-    } else {
-      char buf[SW_READ];
-      n = read(h->fd, buf, sizeof buf);
-      if (n > 0) {
-        a = ts_array_new(1, (int64_t)n, NULL);
-        memcpy(a->data, buf, (size_t)n);
-      }
-    }
+    ssize_t n = read(h->fd, stack_buf, sizeof stack_buf);
     if (n > 0) {
+      TsArray *a = ts_array_new(1, (int64_t)n, NULL);
+      memcpy(a->data, stack_buf, (size_t)n);
       h->bytes_read += (double)n;
       sw_call_read(h->onread, (double)n, a);
       ts_array_drop(a);
       // Less than the most one read takes is the kernel saying that was all
       // of it for now.
-      if (n < SW_READ) break;
+      if ((size_t)n < sizeof stack_buf) break;
       continue;
     }
-    if (a) ts_array_drop(a);
     if (n == 0) {
       sw_end(h, SW_EOF);
       break;
@@ -661,6 +646,86 @@ double ts_stream_wrap_write_latin1(TsStreamWrap *h, TsString *s) {
   double r = sw_write(h, bytes->data, bytes->len, bytes, 1);
   ts_array_drop(bytes);
   return r;
+}
+
+// Fused HTTP response fast-path: combines an ASCII header and ASCII body
+// (optionally with chunked framing and no trailers) directly into a stack
+// buffer and writes in one `sw_write` call without allocating a concatenated
+// string. Answers 3.0 when the caller must fall back to the full path.
+double ts_stream_wrap_write_http(TsStreamWrap *h, TsString *header, TsString *body,
+                                 int32_t chunked, int32_t is_latin1) {
+  (void)is_latin1;
+  if (h->closed || h->fd < 0) return -EBADF;
+  if (!header || !body || header->u16len != header->len || body->u16len != body->len) {
+    return 3.0;
+  }
+  if (header->len < 0 || body->len < 0) return 3.0;
+  size_t hlen = (size_t)header->len;
+  size_t blen = (size_t)body->len;
+  if (hlen > SW_ROPE_BUF || blen > SW_ROPE_BUF) return 3.0;
+
+  char hex[20];
+  size_t hex_len = 0;
+  size_t total;
+  if (chunked) {
+    if (blen > 0) {
+      static const char hex_digits[] = "0123456789abcdef";
+      char tmp[20];
+      size_t v = blen;
+      size_t n = 0;
+      while (v > 0) {
+        tmp[n++] = hex_digits[v & 15u];
+        v >>= 4;
+      }
+      for (size_t i = 0; i < n; i++) hex[i] = tmp[n - 1 - i];
+      hex_len = n;
+      total = hlen + hex_len + 2 + blen + 7;
+    } else {
+      total = hlen + 5;
+    }
+  } else {
+    total = hlen + blen;
+  }
+  if (total > SW_ROPE_BUF) return 3.0;
+
+  char buf[SW_ROPE_BUF];
+  char *dst = buf;
+  if (hlen > 0) {
+    if (header->data) {
+      memcpy(dst, header->data, hlen);
+    } else if (!sw_rope_copy(header, dst)) {
+      return 3.0;
+    }
+    dst += hlen;
+  }
+  if (chunked) {
+    if (blen > 0) {
+      memcpy(dst, hex, hex_len);
+      dst += hex_len;
+      dst[0] = '\r';
+      dst[1] = '\n';
+      dst += 2;
+      if (body->data) {
+        memcpy(dst, body->data, blen);
+      } else if (!sw_rope_copy(body, dst)) {
+        return 3.0;
+      }
+      dst += blen;
+      memcpy(dst, "\r\n0\r\n\r\n", 7);
+      dst += 7;
+    } else {
+      memcpy(dst, "0\r\n\r\n", 5);
+      dst += 5;
+    }
+  } else if (blen > 0) {
+    if (body->data) {
+      memcpy(dst, body->data, blen);
+    } else if (!sw_rope_copy(body, dst)) {
+      return 3.0;
+    }
+    dst += blen;
+  }
+  return sw_write(h, buf, (int64_t)(dst - buf), NULL, 1);
 }
 
 static TsArray *sw_buffer_at(TsArray *list, int64_t i) {

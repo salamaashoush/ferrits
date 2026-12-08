@@ -20,5 +20,7 @@ members! {
         // `spawnargs` on it.
         fn spawnException(Num, Str, [Str]) -> Error =
             Lower::Rt("ts_uv_spawn_exception", &[At(0), At(1), At(2)]);
+        // Coarse monotonic loop-turn clock in milliseconds (`uv_now`).
+        fn now() -> Num = Lower::Rt("ts_uv_now", &[]);
     }
 }

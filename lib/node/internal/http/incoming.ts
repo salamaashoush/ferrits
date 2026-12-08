@@ -137,7 +137,10 @@ export class IncomingMessage extends Readable<Buffer> {
   #abortController: AbortController | null = null;
 
   constructor(socket: Socket | null, streamOpts?: ReadableOptions) {
-    super(streamOpts ?? (socket ? { highWaterMark: socket.readableHighWaterMark } : undefined));
+    super(streamOpts);
+    if (streamOpts === undefined && socket !== null) {
+      this._readableState.highWaterMark = socket.readableHighWaterMark;
+    }
     this._readableState.readingMore = true;
     this.#socket = socket;
   }

@@ -5,6 +5,7 @@
 // pipelining needs: a response made while another is still being written
 // waits for the socket, and a socket whose answers have backed up past its
 // high-water mark stops being read until they drain.
+import * as uv from "tsllvm:internal/uv";
 import * as net from "../../net.ts";
 import type { Socket } from "../../net.ts";
 import { NodeError, NodeRangeError, NodeTypeError, invalidArgType, invalidArgValue } from "../errors.ts";
@@ -61,7 +62,7 @@ export class ServerResponse extends OutgoingMessage {
   override _emitClose(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.emit("close");
+    if (this._hasAnyListeners()) this.emit("close");
   }
 
   override get closed(): boolean {
@@ -74,8 +75,8 @@ export class ServerResponse extends OutgoingMessage {
     if (socket._httpMessage) throw new NodeError("ERR_HTTP_SOCKET_ASSIGNED", "ServerResponse has an already assigned socket");
     socket._httpMessage = this;
     this.socket = socket;
-    this.emit("socket", socket);
-    this._flush();
+    if (this._hasAnyListeners()) this.emit("socket", socket);
+    if (this.outputSize !== 0 || this.finished || this.writableNeedDrain) this._flush();
   }
 
   assignSocket(socket: Socket): void {
@@ -85,7 +86,7 @@ export class ServerResponse extends OutgoingMessage {
     this.#onSocketClose = onClose;
     socket.on("close", onClose);
     this.socket = socket;
-    this.emit("socket", socket);
+    if (this._hasAnyListeners()) this.emit("socket", socket);
     this._flush();
   }
 
@@ -153,10 +154,14 @@ export class ServerResponse extends OutgoingMessage {
       throw new NodeRangeError("ERR_HTTP_INVALID_STATUS_CODE", `Invalid status code: ${original}`);
     }
     let headers: OutgoingHttpHeaders | OutgoingHttpHeader[] | undefined = obj;
+    let checkStatusMsg = true;
     if (typeof reason === "string") {
       this.statusMessage = reason;
     } else {
-      this.statusMessage ||= statusCode === 200 ? "OK" : (STATUS_CODES[statusCode] || "unknown");
+      if (!this.statusMessage) {
+        this.statusMessage = statusCode === 200 ? "OK" : (STATUS_CODES[statusCode] || "unknown");
+        checkStatusMsg = false;
+      }
       headers ??= reason;
     }
     this.statusCode = statusCode;
@@ -177,7 +182,7 @@ export class ServerResponse extends OutgoingMessage {
     } else {
       toStore = null;
     }
-    if (checkInvalidHeaderChar(this.statusMessage)) throw new NodeTypeError("ERR_INVALID_CHAR", "Invalid character in statusMessage");
+    if (checkStatusMsg && checkInvalidHeaderChar(this.statusMessage)) throw new NodeTypeError("ERR_INVALID_CHAR", "Invalid character in statusMessage");
     const statusLine = statusCode === 200 && this.statusMessage === "OK"
       ? "HTTP/1.1 200 OK\r\n"
       : `HTTP/1.1 ${statusCode} ${this.statusMessage}\r\n`;
@@ -226,7 +231,6 @@ interface ConnectionState {
   onDrain: () => void;
   onPendingData: (delta: number) => void;
   onResFinish: (msg: OutgoingMessage) => void;
-  responseOptions: { highWaterMark: number; rejectNonStandardBodyWrites: boolean };
   // When this connection's current request began, which the headers and
   // request timeouts are measured from; zero while it is idle.
   headersStarted: number;
@@ -365,7 +369,7 @@ export class HttpServerCore {
     const headersTimeout = Number.isFinite(s.headersTimeout) && s.headersTimeout >= 0 ? s.headersTimeout : 0;
     const requestTimeout = Number.isFinite(s.requestTimeout) && s.requestTimeout >= 0 ? s.requestTimeout : 0;
     if (headersTimeout === 0 && requestTimeout === 0) return;
-    const now = Date.now();
+    const now = uv.now();
     for (const [socket, state] of this.#states) {
       if (!state.headersStarted) continue;
       const elapsed = now - state.headersStarted;
@@ -402,10 +406,6 @@ export class HttpServerCore {
         socketOnDrain(socket, state);
       },
       onResFinish: (msg: OutgoingMessage) => this.#resOnFinish(msg as ServerResponse, socket, state),
-      responseOptions: {
-        highWaterMark: socket.writableHighWaterMark,
-        rejectNonStandardBodyWrites: s.rejectNonStandardBodyWrites,
-      },
       headersStarted: 0,
       headersDone: false,
     };
@@ -422,7 +422,7 @@ export class HttpServerCore {
 
   #socketOnData(socket: Socket, parser: HTTPParser, state: ConnectionState, d: Buffer): void {
     if (!state.headersStarted) {
-      state.headersStarted = Date.now();
+      state.headersStarted = uv.now();
       state.headersDone = false;
     }
     const ret = parser.execute(d);
@@ -509,14 +509,15 @@ export class HttpServerCore {
   }
 
   #parserOnIncoming(socket: Socket, state: ConnectionState, req: IncomingMessage, keepAlive: boolean): number {
+    const s = this.#settings;
     state.headersDone = true;
     if (state.keepAliveTimeoutSet) {
-      socket.setTimeout(0);
-      if (this.#settings.timeout) socket.setTimeout(this.#settings.timeout);
+      socket._clearKeepAliveTimeout();
+      if (s.timeout) socket.setTimeout(s.timeout);
       state.keepAliveTimeoutSet = false;
     }
     if (req.upgrade) {
-      req.upgrade = req.method === "CONNECT" || !!this.#settings.shouldUpgradeCallback(req);
+      req.upgrade = req.method === "CONNECT" || !!s.shouldUpgradeCallback(req);
       if (req.upgrade) return 2;
     }
     state.incoming.push(req);
@@ -526,9 +527,10 @@ export class HttpServerCore {
         socket.pause();
       }
     }
-    const res = new ServerResponse(req, state.responseOptions);
-    res._keepAliveTimeout = this.#settings.keepAliveTimeout;
-    res._maxRequestsPerSocket = this.#settings.maxRequestsPerSocket;
+    const res = new ServerResponse(req);
+    res._setServerOptions(socket.writableHighWaterMark, s.rejectNonStandardBodyWrites);
+    res._keepAliveTimeout = s.keepAliveTimeout;
+    res._maxRequestsPerSocket = s.maxRequestsPerSocket;
     res._onPendingData = state.onPendingData;
     res.shouldKeepAlive = keepAlive;
     res._setUniqueHeaders(this.#uniqueHeaders);
@@ -537,17 +539,17 @@ export class HttpServerCore {
     res._onServerFinish = state.onResFinish;
     let handled = false;
     if (req.httpVersionMajor === 1 && req.httpVersionMinor === 1) {
-      if (this.#settings.requireHostHeader && !req._hasHeader("host")) {
+      if (s.requireHostHeader && !req._hasHeader("host")) {
         res.writeHead(400, ["Connection", "close"]);
         res.end();
         return 0;
       }
-      const limited = typeof this.#settings.maxRequestsPerSocket === "number" && this.#settings.maxRequestsPerSocket > 0;
+      const limited = typeof s.maxRequestsPerSocket === "number" && s.maxRequestsPerSocket > 0;
       if (limited) {
         state.requestsCount++;
-        res.maxRequestsOnConnectionReached = this.#settings.maxRequestsPerSocket <= state.requestsCount;
+        res.maxRequestsOnConnectionReached = s.maxRequestsPerSocket <= state.requestsCount;
       }
-      if (limited && this.#settings.maxRequestsPerSocket < state.requestsCount) {
+      if (limited && s.maxRequestsPerSocket < state.requestsCount) {
         handled = true;
         this.#server.emit("dropRequest", req, socket);
         res.writeHead(503);
@@ -585,10 +587,11 @@ export class HttpServerCore {
     if (res._last) {
       socket.destroySoon();
     } else if (state.outgoing.length === 0) {
-      const keepAliveTimeout = Number.isFinite(this.#settings.keepAliveTimeout) && this.#settings.keepAliveTimeout >= 0 ? this.#settings.keepAliveTimeout : 0;
-      const buffer = Number.isFinite(this.#settings.keepAliveTimeoutBuffer) && this.#settings.keepAliveTimeoutBuffer >= 0 ? this.#settings.keepAliveTimeoutBuffer : 1e3;
+      const s = this.#settings;
+      const keepAliveTimeout = Number.isFinite(s.keepAliveTimeout) && s.keepAliveTimeout >= 0 ? s.keepAliveTimeout : 0;
+      const buffer = Number.isFinite(s.keepAliveTimeoutBuffer) && s.keepAliveTimeoutBuffer >= 0 ? s.keepAliveTimeoutBuffer : 1e3;
       if (keepAliveTimeout) {
-        socket.setTimeout(keepAliveTimeout + buffer);
+        socket._setKeepAliveTimeout(keepAliveTimeout + buffer);
         state.keepAliveTimeoutSet = true;
       }
     } else {

@@ -230,22 +230,32 @@ export class OutgoingMessage extends Stream {
   #uniqueHeaders: Set<string> | null = null;
   #rejectNonStandardBodyWrites = false;
   // What the server's request accounting hears as data waits on a socket.
-  _onPendingData: (n: number) => void = nop;
+  _onPendingData: ((n: number) => void) | null = null;
   // Server finish hook invoked before emitting `"finish"`, avoiding a per-request
   // EventEmitter Map/Slot allocation and `res -> listener -> res` self-cycle.
   _onServerFinish: ((msg: OutgoingMessage) => void) | null = null;
 
   _resetServerHooks(): void {
-    this._onPendingData = nop;
+    this._onPendingData = null;
     this._onServerFinish = null;
+  }
+
+  _setServerOptions(highWaterMark: number, rejectNonStandardBodyWrites: boolean): void {
+    this.#highWaterMark = highWaterMark;
+    this.#rejectNonStandardBodyWrites = rejectNonStandardBodyWrites;
   }
 
   _emitClose(): void {}
 
   constructor(options?: { highWaterMark?: number; rejectNonStandardBodyWrites?: boolean }) {
     super();
-    this.#highWaterMark = options?.highWaterMark ?? 16384;
-    this.#rejectNonStandardBodyWrites = options?.rejectNonStandardBodyWrites ?? false;
+    if (options !== undefined) {
+      this.#highWaterMark = options.highWaterMark ?? 16384;
+      this.#rejectNonStandardBodyWrites = options.rejectNonStandardBodyWrites ?? false;
+    } else {
+      this.#highWaterMark = 16384;
+      this.#rejectNonStandardBodyWrites = false;
+    }
   }
 
   get outputData(): Pending[] {
@@ -369,7 +379,7 @@ export class OutgoingMessage extends Stream {
     socket?.uncork();
     if (this.#needDrain && this.writableLength === 0) {
       this.#needDrain = false;
-      this.emit("drain");
+      if (this._hasAnyListeners()) this.emit("drain");
     }
   }
 
@@ -397,7 +407,7 @@ export class OutgoingMessage extends Stream {
     } else {
       process.nextTick(() => {
         if (error) this.emit("error", error);
-        this.emit("close");
+        if (this._hasAnyListeners()) this.emit("close");
       });
     }
     return this;
@@ -413,7 +423,7 @@ export class OutgoingMessage extends Stream {
       } else {
         this.outputData.unshift({ data: header, encoding: "latin1", callback: null });
         this.outputSize += header.length;
-        this._onPendingData(header.length);
+        if (this._onPendingData !== null) this._onPendingData(header.length);
       }
       this._headerSent = true;
     }
@@ -429,7 +439,7 @@ export class OutgoingMessage extends Stream {
     }
     this.outputData.push({ data, encoding, callback });
     this.outputSize += data.length;
-    this._onPendingData(data.length);
+    if (this._onPendingData !== null) this._onPendingData(data.length);
     return this.outputSize < this.#highWaterMark;
   }
 
@@ -554,7 +564,9 @@ export class OutgoingMessage extends Stream {
   }
 
   #storeHeader(state: HeaderState, key: string, value: string, validate: boolean): void {
-    if (validate) validateHeaderValue(key, value);
+    if (validate && checkInvalidHeaderChar(value)) {
+      throw new NodeTypeError("ERR_INVALID_CHAR", `Invalid character in header content ["${key}"]`);
+    }
     state.header = `${state.header}${key}: ${value}\r\n`;
     const len = key.length;
     if (len !== 4 && len !== 6 && len !== 7 && len !== 10 && len !== 14 && len !== 17) return;
@@ -828,35 +840,57 @@ export class OutgoingMessage extends Stream {
       const isLatin1 = enc === "latin1" || enc === "binary";
       const isUtf8 = !enc || enc === "utf8" || enc === "utf-8";
       if (isLatin1 || isUtf8) {
-        const len = isLatin1 ? data.length : byteLength(data, enc);
-        if (!this._header) {
+        let len = -1;
+        if (this._header === null) {
+          len = isLatin1 ? data.length : byteLength(data, enc);
           this._contentLength = len;
           this._implicitHeader();
         }
-        if (this._header !== null && this._hasBody && (isLatin1 || len === data.length)) {
-          const payload = this.chunkedEncoding
-            ? (len > 0
-                ? (this._trailer === ""
-                    ? `${this._header}${len.toString(16)}\r\n${data}\r\n0\r\n\r\n`
-                    : `${this._header}${len.toString(16)}\r\n${data}\r\n0\r\n${this._trailer}\r\n`)
-                : `${this._header}0\r\n${this._trailer}\r\n`)
-            : this._header + data;
-          if (callback) this.#queueEndCallback(callback);
-          this._headerSent = true;
-          this.#bytesWritten += len;
-          this.finished = true;
-          const status = socket._writeDirectSync(payload, true);
-          if (status === 0) {
-            scheduleOutgoingFinish(this);
-          } else if (status === 2) {
-            socket._attachDirectPending((err) => this._completeFinish(err));
-          } else if (status < 0) {
-            socket._failDirect(status, (err) => this._completeFinish(err));
-          } else {
-            writeTo(socket, payload, "latin1", (err) => this._completeFinish(err));
+        if (this._header !== null && this._hasBody) {
+          if (this._trailer === "" && (len < 0 || isLatin1 || len === data.length)) {
+            const status = socket._writeHttpDirectSync(this._header, data, this.chunkedEncoding, isLatin1);
+            if (status !== 1) {
+              if (callback) this.#queueEndCallback(callback);
+              this._headerSent = true;
+              this.#bytesWritten += data.length;
+              this.finished = true;
+              if (status === 0) {
+                scheduleOutgoingFinish(this);
+              } else if (status === 2) {
+                socket._attachDirectPending((err) => this._completeFinish(err));
+              } else {
+                socket._failDirect(status, (err) => this._completeFinish(err));
+              }
+              this._finish();
+              return this;
+            }
           }
-          this._finish();
-          return this;
+          if (len < 0) len = isLatin1 ? data.length : byteLength(data, enc);
+          if (isLatin1 || len === data.length) {
+            const payload = this.chunkedEncoding
+              ? (len > 0
+                  ? (this._trailer === ""
+                      ? `${this._header}${len.toString(16)}\r\n${data}\r\n0\r\n\r\n`
+                      : `${this._header}${len.toString(16)}\r\n${data}\r\n0\r\n${this._trailer}\r\n`)
+                  : `${this._header}0\r\n${this._trailer}\r\n`)
+              : this._header + data;
+            if (callback) this.#queueEndCallback(callback);
+            this._headerSent = true;
+            this.#bytesWritten += len;
+            this.finished = true;
+            const status = socket._writeDirectSync(payload, true);
+            if (status === 0) {
+              scheduleOutgoingFinish(this);
+            } else if (status === 2) {
+              socket._attachDirectPending((err) => this._completeFinish(err));
+            } else if (status < 0) {
+              socket._failDirect(status, (err) => this._completeFinish(err));
+            } else {
+              writeTo(socket, payload, "latin1", (err) => this._completeFinish(err));
+            }
+            this._finish();
+            return this;
+          }
         }
       }
     }
@@ -951,7 +985,7 @@ export class OutgoingMessage extends Stream {
       this._onServerFinish = null;
       hook(this);
     }
-    this.emit("finish");
+    if (this._hasAnyListeners()) this.emit("finish");
   }
 
   #flushEndCallbacks(err: Error | null): void {
@@ -962,7 +996,7 @@ export class OutgoingMessage extends Stream {
   }
 
   _finish(): void {
-    this.emit("prefinish");
+    if (this._hasAnyListeners()) this.emit("prefinish");
   }
 
   // What waited for a socket goes out once it has one.
@@ -973,7 +1007,7 @@ export class OutgoingMessage extends Stream {
       if (this.finished) this._finish();
       else if (this.#needDrain && ret !== false) {
         this.#needDrain = false;
-        this.emit("drain");
+        if (this._hasAnyListeners()) this.emit("drain");
       }
     }
   }
@@ -986,7 +1020,7 @@ export class OutgoingMessage extends Stream {
     for (const p of output) ret = writeTo(socket, p.data, p.encoding, p.callback);
     socket.uncork();
     this.#outputData = null;
-    this._onPendingData(-this.outputSize);
+    if (this._onPendingData !== null) this._onPendingData(-this.outputSize);
     this.outputSize = 0;
     return ret;
   }

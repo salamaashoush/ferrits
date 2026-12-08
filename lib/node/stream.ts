@@ -1028,7 +1028,21 @@ export class ReadableStateBase {
 
   /// Mark a listener-free, buffer-empty dumped stream as ended and closed.
   _markDumpedEnded(): void {
-    this.bits = (this.bits | kEnded | kEndEmitted | kDestroyed | kClosed | kCloseEmitted | kHasFlowing | kFlowing) & ~kReading;
+    this.bits = (this.bits | kEnded | kEndEmitted | kDestroyed | kClosed | kCloseEmitted | kHasFlowing | kFlowing) & ~(kReading | kEofReadablePending);
+  }
+
+  /// Fast EOF transition for a listener-free, buffer-empty sync stream (e.g.
+  /// bodyless HTTP GET in `parserOnMessageComplete`), equivalent to
+  /// `push(null)` -> `onEofChunk`. Returns `true` if handled in place.
+  _tryMarkSyncEof(): boolean {
+    if (
+      this.length === 0 &&
+      (this.bits & (kFastPush | kObjectMode | kEnded | kDecoder | kFlowing | kNeedReadable | kSync)) === kSync
+    ) {
+      this.bits = (this.bits & ~kReading) | kEnded | kEofReadablePending;
+      return true;
+    }
+    return false;
   }
 }
 
@@ -1906,6 +1920,43 @@ function byteLength<T>(chunk: Chunk<T>): number {
   return (chunk as Buffer | string).length;
 }
 
+export function _pushReadBuffer(stream: Readable<string | Buffer>, chunk: Buffer): number {
+  const state = stream._readableState!;
+  if ((state.bits & (kFastPush | kObjectMode | kEnded | kDestroyed | kErrored | kDecoder)) !== 0 || chunk.length <= 0) {
+    return stream.push(chunk) ? 1 : 0;
+  }
+  state.bits &= ~kReading;
+  if ((state.bits & (kFlowing | kSync | kDataListening)) === (kFlowing | kDataListening) && state.length === 0) {
+    if ((state.bits & kMultiAwaitDrain) !== 0) (state.awaitDrainWriters as Set<Stream>).clear();
+    else state.awaitDrainWriters = null;
+    state.bits |= kDataEmitted;
+    stream.emit("data", chunk);
+    if (
+      (state.bits & (kFlowing | kEnded | kDestroyed | kErrored | kConstructed | kReading)) === (kFlowing | kConstructed) &&
+      state.length === 0
+    ) {
+      return 2;
+    }
+    maybeReadMore(stream, state);
+    return canPushMore(state) ? 1 : 0;
+  }
+  state.length += chunk.length;
+  state.buffer.push(chunk);
+  if ((state.bits & kNeedReadable) !== 0) emitReadable(stream);
+  maybeReadMore(stream, state);
+  return canPushMore(state) ? 1 : 0;
+}
+
+export function _finishPushReadBuffer(stream: Readable<string | Buffer>, readerActive: boolean): boolean {
+  const state = stream._readableState!;
+  if (readerActive) {
+    state.bits |= kReading | kNeedReadable;
+    return true;
+  }
+  maybeReadMore(stream, state);
+  return canPushMore(state);
+}
+
 function addChunk<T>(stream: Readable<T>, state: ReadableState<T>, chunk: Chunk<T>, addToFront: boolean): void {
   if ((state.bits & (kFlowing | kSync | kDataListening)) === (kFlowing | kDataListening) && state.length === 0) {
     // Cleared rather than remade, so several pipes do not make a set a chunk.
@@ -2009,24 +2060,65 @@ function emitReadable_<T>(stream: Readable<T>): void {
   flow(stream);
 }
 
-function maybeReadMore<T>(stream: Readable<T>, state: ReadableState<T>): void {
-  if ((state.bits & (kReadingMore | kReading | kConstructed)) === kConstructed) {
-    state.bits |= kReadingMore;
-    process.nextTick(() => maybeReadMore_(stream, state));
+const pendingReadMoreStreams: (Stream | null)[] = [];
+let pendingReadMoreHead = 0;
+let pendingReadMoreScheduled = false;
+
+function flushReadMore(): void {
+  pendingReadMoreScheduled = false;
+  try {
+    while (pendingReadMoreHead < pendingReadMoreStreams.length) {
+      const idx = pendingReadMoreHead++;
+      const stream = pendingReadMoreStreams[idx];
+      if (pendingReadMoreHead === pendingReadMoreStreams.length) {
+        pendingReadMoreStreams.length = 0;
+        pendingReadMoreHead = 0;
+      } else {
+        pendingReadMoreStreams[idx] = null;
+      }
+      if (stream != null) {
+        const state = stream._readableState;
+        if (state) maybeReadMore_(stream, state);
+      }
+    }
+  } finally {
+    if (pendingReadMoreHead < pendingReadMoreStreams.length) {
+      if (!pendingReadMoreScheduled) {
+        pendingReadMoreScheduled = true;
+        process.nextTick(flushReadMore);
+      }
+    } else if (pendingReadMoreStreams.length !== 0) {
+      pendingReadMoreStreams.length = 0;
+      pendingReadMoreHead = 0;
+    }
   }
 }
 
-function maybeReadMore_<T>(stream: Readable<T>, state: ReadableState<T>): void {
-  // Read ahead while the buffer is under its mark, or while flowing with
-  // nothing buffered, which nothing else would restart; not once ended or
-  // while a `_read` is still out.
-  while ((state.bits & (kReading | kEnded)) === 0 &&
-         (state.length < state.highWaterMark || ((state.bits & kFlowing) !== 0 && state.length === 0))) {
-    const len = state.length;
-    stream.read(0);
-    if (len === state.length) break;
+function maybeReadMore(stream: Stream, state: ReadableStateBase): void {
+  if ((state.bits & (kReadingMore | kReading | kConstructed)) === kConstructed) {
+    state.bits |= kReadingMore;
+    pendingReadMoreStreams.push(stream);
+    if (!pendingReadMoreScheduled) {
+      pendingReadMoreScheduled = true;
+      process.nextTick(flushReadMore);
+    }
   }
-  state.bits &= ~kReadingMore;
+}
+
+function maybeReadMore_(stream: Stream, state: ReadableStateBase): void {
+  try {
+    // Read ahead while the buffer is under its mark, or while flowing with
+    // nothing buffered, which nothing else would restart; not once ended or
+    // while a `_read` is still out.
+    while ((state.bits & (kReading | kEnded)) === 0 &&
+           (state.length < state.highWaterMark || ((state.bits & kFlowing) !== 0 && state.length === 0))) {
+      const len = state.length;
+      stream.read!(0);
+      if (len === state.length) break;
+    }
+  } finally {
+    state.bits &= ~kReadingMore;
+  }
 }
 
 function readablePipe<T, D extends Stream>(src: Readable<T>, dest: D, pipeOpts?: PipeOptions): D {

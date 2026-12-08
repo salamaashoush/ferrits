@@ -555,6 +555,9 @@ typedef struct TsLoop {
   // a frame loop look busy for the time it spent asleep.
   double idle_ms;
   double loop_start_ms;
+  // Coarse monotonic timestamp (ms) cached per poll turn, mirroring libuv's
+  // `uv_now(loop)` so timeout bookkeeping avoids per-request `clock_gettime`.
+  double now_ms;
   // Whether the microtask queue is part-way through a drain. Node's shape is
   // `do { drain the tick queue; runMicrotasks(); } while (ticks)`, so ticks go
   // first at a turn boundary and not between two microtasks: one queued from
@@ -2292,7 +2295,11 @@ static int finish_source_turn(TsLoop *lp) {
 // anything reported a loop that had never run. Node's `loopStart` is its own
 // first iteration for the same reason.
 static void loop_started(TsLoop *lp) {
-  if (lp->loop_start_ms == 0.0) lp->loop_start_ms = now_ms_f();
+  if (lp->loop_start_ms == 0.0) {
+    double now = now_ms_f();
+    lp->loop_start_ms = now;
+    lp->now_ms = now;
+  }
 }
 
 double tsi_loop_idle_ms(void) { return cur_loop()->idle_ms; }
@@ -2308,6 +2315,14 @@ double tsi_loop_elapsed_ms(void) {
   TsLoop *lp = cur_loop();
   if (lp->loop_start_ms == 0.0) return 0.0;
   return now_ms_f() - lp->loop_start_ms;
+}
+
+double ts_uv_now(void) {
+  TsLoop *lp = cur_loop();
+  if (lp->now_ms > 0.0) return lp->now_ms;
+  double now = now_ms_f();
+  lp->now_ms = now;
+  return now;
 }
 
 // Every completion the pool had posted when this was called, and whether
@@ -2442,8 +2457,13 @@ static void pump_once(int block) {
   // wrote its requests in one go and read the answers back without a timer in
   // between.
   timer_prune(lp);
-  double wait = lp->ntimers ? lp->timers[0]->due_ms - now_ms_f() : -1;
-  if (wait < 0 && lp->ntimers) wait = 0;
+  double wait = -1;
+  if (lp->ntimers) {
+    double now = now_ms_f();
+    lp->now_ms = now;
+    wait = lp->timers[0]->due_ms - now;
+    if (wait < 0) wait = 0;
+  }
   double external = source_delay(lp);
   if (external >= 0 && (wait < 0 || external < wait)) wait = external;
   // Never asleep with one queued. Node's poll phase takes a zero timeout when
@@ -2502,7 +2522,9 @@ static void pump_once(int block) {
     TsPollEvent evs[32];
     double waited = now_ms_f();
     int n = tsi_poll_wait(&lp->poll, wait, evs, 32);
-    lp->idle_ms += now_ms_f() - waited;
+    double after = now_ms_f();
+    lp->now_ms = after;
+    lp->idle_ms += after - waited;
     poll_deliver(lp, evs, n);
   }
   // After the poll, which is where node's check phase is, and before the
@@ -2600,7 +2622,9 @@ static void loop_pump(void *arg) {
       TsPollEvent evs[32];
       double waited = now_ms_f();
       int n = tsi_poll_wait(&lp->poll, left - 1.0, evs, 32);
-      lp->idle_ms += now_ms_f() - waited;
+      double after = now_ms_f();
+      lp->now_ms = after;
+      lp->idle_ms += after - waited;
       poll_deliver(lp, evs, n);
       continue;
     }
@@ -2625,7 +2649,9 @@ static void loop_pump(void *arg) {
       ts.tv_nsec = (long)((nap - (double)ts.tv_sec * 1000.0) * 1e6);
       double slept = now_ms_f();
       nanosleep(&ts, NULL);
-      lp->idle_ms += now_ms_f() - slept;
+      double after = now_ms_f();
+      lp->now_ms = after;
+      lp->idle_ms += after - slept;
       continue;
     }
     double spun = now_ms_f();

@@ -88,6 +88,8 @@ members! {
         fn writeBuffer(Bytes) -> Num = Lower::Rt("ts_stream_wrap_write", &[Recv, At(0)]);
         fn writeUtf8String(Str) -> Num = Lower::Rt("ts_stream_wrap_write_utf8", &[Recv, At(0)]);
         fn writeLatin1String(Str) -> Num = Lower::Rt("ts_stream_wrap_write_latin1", &[Recv, At(0)]);
+        fn writeHttp(Str, Str, Bool, Bool) -> Num =
+            Lower::Rt("ts_stream_wrap_write_http", &[Recv, At(0), At(1), At(2), At(3)]);
         fn writev([Bytes]) -> Num = Lower::Rt("ts_stream_wrap_writev", &[Recv, At(0)]);
         // Ends the write side once what waits has gone, answering on a later
         // turn.
