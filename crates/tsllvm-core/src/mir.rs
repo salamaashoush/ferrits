@@ -397,6 +397,7 @@ impl Body {
             borrowed: false,
             nonnull_elems: false,
             frozen_of: None,
+            cached_view: false,
             cell: false,
             pinned: false,
             drop_flag: None,
@@ -424,6 +425,7 @@ impl Body {
             borrowed: false,
             nonnull_elems: false,
             frozen_of: None,
+            cached_view: false,
             cell: false,
             pinned: false,
             drop_flag: None,
@@ -2590,6 +2592,12 @@ pub struct LocalDecl {
     /// `facts::apply_frozen_facts` sets it, and only where `facts::hoist_stable_loads`
     /// put the read at entry.
     pub frozen_of: Option<String>,
+    /// A `TypedArray` alias whose `len` and `data` header fields are cached in
+    /// dedicated stack slots (`%ta.len.<id>`, `%ta.data.<id>`) on assignment
+    /// and read from those slots by `RValue::Len`, `Place::Index`, and native
+    /// `Slice` arguments. Set only by `facts::hoist_view_headers` across
+    /// regions proven free of `Effect::ViewHeaders`.
+    pub cached_view: bool,
     /// The local holds a heap cell: a variable a closure captured and something
     /// assigns to, so the frame and every closure share one location. `boxed`
     /// alone does not say this, because a slot a runtime helper handed back is
@@ -4451,6 +4459,132 @@ pub fn dominates(idom: &[Option<BlockId>], a: BlockId, mut b: BlockId) -> bool {
     }
 }
 
+/// Natural loops in `body`, merged by header and sorted outermost-first
+/// (descending block count, tie-breaking by ascending header `BlockId`).
+pub(crate) fn natural_loops(body: &Body) -> Vec<(BlockId, HashSet<BlockId>)> {
+    if body.blocks.is_empty() {
+        return Vec::new();
+    }
+    let idom = immediate_dominators(body);
+    let preds = body.predecessors();
+    let reachable: HashSet<BlockId> = body.rpo().into_iter().collect();
+    let mut by_header: HashMap<BlockId, HashSet<BlockId>> = HashMap::default();
+    for &n in &reachable {
+        for h in body.successors(n) {
+            if !dominates(&idom, h, n) {
+                continue;
+            }
+            let members = by_header.entry(h).or_default();
+            members.insert(h);
+            if members.insert(n) {
+                let mut work = vec![n];
+                while let Some(cur) = work.pop() {
+                    if let Some(ps) = preds.get(&cur) {
+                        for &p in ps {
+                            if reachable.contains(&p) && members.insert(p) {
+                                work.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut loops: Vec<(BlockId, HashSet<BlockId>)> = by_header.into_iter().collect();
+    loops.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    loops
+}
+
+fn redirect_normal(t: &mut Term, from: BlockId, to: BlockId) {
+    let swap = |b: &mut BlockId| {
+        if *b == from {
+            *b = to;
+        }
+    };
+    match t {
+        Term::Goto(b) => swap(b),
+        Term::If { then, else_, .. } => {
+            swap(then);
+            swap(else_);
+        }
+        Term::Switch { arms, default, .. } => {
+            for (_, b) in arms {
+                swap(b);
+            }
+            swap(default);
+        }
+        Term::Call { ret, .. } | Term::Await { ret, .. } | Term::Yield { ret, .. } => swap(ret),
+        Term::Throw { .. }
+        | Term::Return(_)
+        | Term::Resume
+        | Term::Park
+        | Term::Unreachable => {}
+    }
+}
+
+/// Ensures a preheader block exists for the natural loop headed at `header`.
+///
+/// Returns `None` if `header` is `ENTRY`, is a landing pad, is unreachable, has
+/// no reachable non-loop predecessors, or is entered via any unwind edge.
+/// Reuses a unique reachable non-loop predecessor when it ends in
+/// `Term::Goto(header)` and is not a landing pad; otherwise creates a fresh
+/// block ending in `Term::Goto(header)` and redirects all reachable non-loop
+/// normal edges targeting `header` to it.
+pub(crate) fn ensure_preheader(
+    body: &mut Body,
+    header: BlockId,
+    loop_blocks: &HashSet<BlockId>,
+    pads: &HashSet<BlockId>,
+) -> Option<BlockId> {
+    if header == ENTRY || pads.contains(&header) {
+        return None;
+    }
+    let reachable: HashSet<BlockId> = body.rpo().into_iter().collect();
+    if !reachable.contains(&header) {
+        return None;
+    }
+    let mut outside_preds: Vec<BlockId> = Vec::new();
+    for (i, blk) in body.blocks.iter().enumerate() {
+        let b = i as BlockId;
+        if !reachable.contains(&b) || loop_blocks.contains(&b) {
+            continue;
+        }
+        if !blk.term.successors().contains(&header) {
+            continue;
+        }
+        let unwinds_to_header = matches!(
+            &blk.term,
+            Term::Call { unwind: Some(u), .. }
+            | Term::Await { unwind: Some(u), .. }
+            | Term::Throw { unwind: Some(u), .. }
+                if *u == header
+        );
+        if unwinds_to_header {
+            return None;
+        }
+        outside_preds.push(b);
+    }
+    if outside_preds.is_empty() {
+        return None;
+    }
+    if outside_preds.len() == 1 {
+        let p = outside_preds[0];
+        if matches!(body.blocks[p as usize].term, Term::Goto(t) if t == header)
+            && !pads.contains(&p)
+        {
+            return Some(p);
+        }
+    }
+    let span = body.blocks[header as usize].span;
+    let pre = body.new_block();
+    body.blocks[pre as usize].term = Term::Goto(header);
+    body.blocks[pre as usize].span = span;
+    for p in outside_preds {
+        redirect_normal(&mut body.blocks[p as usize].term, header, pre);
+    }
+    Some(pre)
+}
+
 /// Every operand an rvalue reads, to rewrite. The mirror of `rvalue_reads`,
 /// with a place an rvalue loads from handed over as the operand naming it.
 pub(crate) fn rvalue_operands_mut(rv: &mut RValue, op: &mut impl FnMut(&mut Operand)) {
@@ -4652,6 +4786,7 @@ pub(crate) fn push_param(body: &mut Body, ty: Ty, repr: Repr, name: &str) -> Loc
         borrowed: false,
         nonnull_elems: false,
         frozen_of: None,
+        cached_view: false,
         cell: false,
         pinned: false,
         drop_flag: None,

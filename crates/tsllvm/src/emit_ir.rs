@@ -102,9 +102,10 @@ pub fn can_emit_direct(input: &DirectInput<'_>) -> bool {
         }
         for (li, d) in b.locals.iter().enumerate() {
             if d.frozen_of.is_some()
+                || d.cached_view
                 || !ty_supported(input.analysis, &d.ty)
             {
-                if why { eprintln!("direct_ir: body {} local _{li} boxed={} cell={} region={:?} drop_flag={:?} frozen={:?} ty={:?}", b.name, d.boxed, d.cell, d.region, d.drop_flag, d.frozen_of, d.ty); }
+                if why { eprintln!("direct_ir: body {} local _{li} boxed={} cell={} region={:?} drop_flag={:?} frozen={:?} cached_view={} ty={:?}", b.name, d.boxed, d.cell, d.region, d.drop_flag, d.frozen_of, d.cached_view, d.ty); }
                 return false;
             }
         }

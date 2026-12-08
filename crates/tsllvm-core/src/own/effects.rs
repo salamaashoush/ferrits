@@ -34,6 +34,9 @@ pub enum Effect {
     /// A value replaced in, or removed from, a `Map` holding values of this
     /// kind, keyed the way an array's elements are.
     MapValues(ElemKey),
+    /// A `TypedArray` header's `len` or `data` pointer may be mutated (buffer
+    /// detach, transfer, resize, grow, truncate, or an unverified call).
+    ViewHeaders,
 }
 
 /// An array's element as the summaries tell arrays apart: a class by the
@@ -120,6 +123,41 @@ pub struct Effects {
 /// which read a string. A thunk is the function it wraps, found by name.
 fn emitted_alone(name: &str) -> bool {
     name.ends_with(".ctor") || name.starts_with("ts.re.") || name.starts_with("ts.str.index.")
+}
+
+/// Strict allowlist of runtime helpers proven never to mutate any `TypedArray`
+/// header (`len` or `data` pointer). Everything not listed here defaults to
+/// carrying `Effect::ViewHeaders`.
+fn runtime_preserves_view_headers(name: &str, r: &crate::rt::Rt) -> bool {
+    if r.flags.has(crate::rt::Flag::PURE)
+        || r.flags.has(crate::rt::Flag::READONLY)
+        || r.flags.has(crate::rt::Flag::NORETURN)
+    {
+        return true;
+    }
+    matches!(
+        name,
+        "ts_array_new"
+            | "ts_bytes_new"
+            | "ts_obj_new"
+            | "ts_array_push_slot"
+            | "ts_array_dup"
+            | "ts_array_drop"
+            | "ts_str_dup"
+            | "ts_str_drop"
+            | "ts_obj_dup"
+            | "ts_obj_drop"
+            | "ts_f64_wrap_i64"
+            | "ts_str_from_num"
+            | "ts_str_from_int"
+            | "ts_num_to_str"
+            | "ts_int_to_str"
+            | "ts_str_concat"
+            | "ts_str_concat_n"
+            | "ts_str_append_n"
+            | "ts_perf_now"
+            | "ts_date_now"
+    )
 }
 
 /// Where a local's value came from, as far as whether this call made it.
@@ -413,7 +451,11 @@ impl Effects {
                 } else if sig.flags.has(crate::ty::NativeFlags::NO_CALLBACKS) {
                     Cow::Owned(self.runtime_args(body, Contents::ByType, args))
                 } else {
-                    Cow::Borrowed(&self.universe)
+                    let mut s = self.universe.clone();
+                    if !s.all {
+                        s.effects.insert(Effect::ViewHeaders);
+                    }
+                    Cow::Owned(s)
                 }
             }
             Callee::Intrinsic(..) => Cow::Owned(Summary::default()),
@@ -461,6 +503,9 @@ impl Effects {
                     own.join(&self.runtime_args(body, Contents::ByType, args));
                 } else {
                     reaches_any = true;
+                    if !own.all {
+                        own.effects.insert(Effect::ViewHeaders);
+                    }
                 }
             }
             Callee::Intrinsic(..) => {}
@@ -496,12 +541,32 @@ impl Effects {
                             }
                             _ => {}
                         }
-                        if let RValue::Call { func, args } = rv {
-                            call(&mut own, func, args);
+                        match rv {
+                            RValue::Call { func, args } => call(&mut own, func, args),
+                            RValue::NapiCall(_)
+                            | RValue::NapiNew(_)
+                            | RValue::NapiFrom(_)
+                            | RValue::NapiInto(_)
+                                if !own.all =>
+                            {
+                                own.effects.insert(Effect::ViewHeaders);
+                            }
+                            _ => {}
                         }
                     }
-                    StmtKind::Eval(RValue::Call { func, args }) => call(&mut own, func, args),
-                    StmtKind::Eval(_) | StmtKind::Dup(_) | StmtKind::Drop(_) | StmtKind::StorageLive(_)
+                    StmtKind::Eval(rv) => match rv {
+                        RValue::Call { func, args } => call(&mut own, func, args),
+                        RValue::NapiCall(_)
+                        | RValue::NapiNew(_)
+                        | RValue::NapiFrom(_)
+                        | RValue::NapiInto(_)
+                            if !own.all =>
+                        {
+                            own.effects.insert(Effect::ViewHeaders);
+                        }
+                        _ => {}
+                    },
+                    StmtKind::Dup(_) | StmtKind::Drop(_) | StmtKind::StorageLive(_)
                     | StmtKind::StorageDead(_) => {}
                 }
             }
@@ -526,29 +591,36 @@ impl Effects {
     /// helper's: a caller joins `universe` for it.
     fn runtime(&self, body: &Body, name: &str, args: &[Operand]) -> (Summary, bool) {
         let Some(r) = crate::rt::find(name) else { return (Summary::everything(), false) };
-        if r.flags.has(crate::rt::Flag::PURE) || r.flags.has(crate::rt::Flag::READONLY) {
-            return (Summary::default(), false);
-        }
-        match r.own.contents {
-            Contents::Untouched => return (Summary::default(), false),
-            Contents::Runs => return (Summary::default(), true),
-            Contents::SortsBy => {
-                let mut s = Summary::default();
-                for arg in args {
-                    if let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = arg
-                        && let Ty::Array(e) = body.ty_of(*l).inner()
-                    {
-                        s.effects.insert(Effect::Elements(self.elem_key(e)));
+        let (mut s, runs) = if r.flags.has(crate::rt::Flag::PURE) || r.flags.has(crate::rt::Flag::READONLY) {
+            (Summary::default(), false)
+        } else {
+            match r.own.contents {
+                Contents::Untouched => (Summary::default(), false),
+                Contents::Runs => (Summary::default(), true),
+                Contents::SortsBy => {
+                    let mut s = Summary::default();
+                    for arg in args {
+                        if let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = arg
+                            && let Ty::Array(e) = body.ty_of(*l).inner()
+                        {
+                            s.effects.insert(Effect::Elements(self.elem_key(e)));
+                        }
+                    }
+                    (s, true)
+                }
+                Contents::ByType | Contents::AddsElements | Contents::AddsValues | Contents::WritesValues => {
+                    if !crate::rt::holds_no_program_code(name) {
+                        (Summary::everything(), false)
+                    } else {
+                        (self.runtime_args(body, r.own.contents, args), false)
                     }
                 }
-                return (s, true);
             }
-            Contents::ByType | Contents::AddsElements | Contents::AddsValues | Contents::WritesValues => {}
+        };
+        if !s.all && !runtime_preserves_view_headers(name, r) {
+            s.effects.insert(Effect::ViewHeaders);
         }
-        if !crate::rt::holds_no_program_code(name) {
-            return (Summary::everything(), false);
-        }
-        (self.runtime_args(body, r.own.contents, args), false)
+        (s, runs)
     }
 
     fn runtime_args(&self, body: &Body, contents: Contents, args: &[Operand]) -> Summary {

@@ -8,7 +8,8 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::mir::*;
-use crate::ty::{Repr, Ty};
+use crate::own::effects::{Effect, Effects};
+use crate::ty::{NativeType, Repr, Ty};
 
 /// The whole-program answers, computed once and read by every body.
 #[derive(Default)]
@@ -510,6 +511,14 @@ fn loads_globals_once(body: &Body) -> bool {
 /// turn of seventeen instructions.
 pub fn hoist_stable_loads(body: &mut Body, facts: &Facts) -> usize {
     if !loads_globals_once(body) {
+        if (body.is_entry || body.is_worker)
+            && !body.is_teardown
+            && !body.is_async
+            && !body.is_generator
+            && body.coroutine.is_none()
+        {
+            return hoist_stable_loads_in_loops(body, facts);
+        }
         return 0;
     }
     // Which bindings are read, and the type and representation the first
@@ -558,6 +567,129 @@ pub fn hoist_stable_loads(body: &mut Body, facts: &Facts) -> usize {
     let span = entry.stmts.first().map(|st| st.span).unwrap_or_default();
     for (i, (g, h)) in at_entry.into_iter().enumerate() {
         entry.stmts.insert(i, Stmt::new(StmtKind::Assign(Place::Local(h), RValue::Load(Place::Global(g))), span));
+    }
+    replaced
+}
+
+enum GlobalWrite {
+    Stmt(BlockId),
+    Call { block: BlockId, ret: BlockId, has_unwind: bool },
+}
+
+fn global_write_dominates_header(
+    w: &GlobalWrite,
+    header: BlockId,
+    loop_blocks: &HashSet<BlockId>,
+    idom: &[Option<BlockId>],
+) -> bool {
+    match *w {
+        GlobalWrite::Stmt(wb) => {
+            wb != header && !loop_blocks.contains(&wb) && dominates(idom, wb, header)
+        }
+        GlobalWrite::Call { block: wb, ret, has_unwind } => {
+            wb != header
+                && !loop_blocks.contains(&wb)
+                && dominates(idom, wb, header)
+                && (!has_unwind || (ret != header && dominates(idom, ret, header)))
+        }
+    }
+}
+
+/// Hoists reads of stable module globals out of natural loops inside `main` or
+/// a worker top-level body when the global's single initialisation strictly
+/// dominates the loop header and lies outside the loop.
+fn hoist_stable_loads_in_loops(body: &mut Body, facts: &Facts) -> usize {
+    let loops = natural_loops(body);
+    if loops.is_empty() {
+        return 0;
+    }
+    let idom = immediate_dominators(body);
+    let pads: HashSet<BlockId> = pad_blocks(body).into_iter().collect();
+    let mut writes: HashMap<String, Vec<GlobalWrite>> = HashMap::default();
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        let b = bi as BlockId;
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Global(g), _) = &st.kind {
+                writes.entry(g.clone()).or_default().push(GlobalWrite::Stmt(b));
+            }
+        }
+        if let Term::Call { dest: Some(Place::Global(g)), ret, unwind, .. }
+        | Term::Await { dest: Some(Place::Global(g)), ret, unwind, .. } = &blk.term
+        {
+            writes.entry(g.clone()).or_default().push(GlobalWrite::Call {
+                block: b,
+                ret: *ret,
+                has_unwind: unwind.is_some(),
+            });
+        }
+    }
+    if writes.is_empty() {
+        return 0;
+    }
+    let mut replaced = 0;
+    for (header, loop_blocks) in loops {
+        let mut sorted_blocks: Vec<BlockId> = loop_blocks.iter().copied().collect();
+        sorted_blocks.sort_unstable();
+        let mut hoisted: Vec<(String, LocalId)> = Vec::new();
+        let mut by_name: HashMap<String, LocalId> = HashMap::default();
+        for &b in &sorted_blocks {
+            for st in &body.blocks[b as usize].stmts {
+                let StmtKind::Assign(Place::Local(l), RValue::Load(Place::Global(g))) = &st.kind
+                else {
+                    continue;
+                };
+                let d = &body.locals[*l as usize];
+                if d.boxed || d.cell || by_name.contains_key(g) || !facts.stable_global(g) {
+                    continue;
+                }
+                let Some(ws) = writes.get(g) else { continue };
+                if ws.len() != 1
+                    || !global_write_dominates_header(&ws[0], header, &loop_blocks, &idom)
+                {
+                    continue;
+                }
+                hoisted.push((g.clone(), *l));
+                by_name.insert(g.clone(), *l);
+            }
+        }
+        if hoisted.is_empty() {
+            continue;
+        }
+        let Some(pre) = ensure_preheader(body, header, &loop_blocks, &pads) else {
+            continue;
+        };
+        let mut at_pre = Vec::with_capacity(hoisted.len());
+        for (g, like) in &hoisted {
+            let ty = body.locals[*like as usize].ty.clone();
+            let repr = body.locals[*like as usize].repr;
+            let h = body.new_temp(ty, repr);
+            by_name.insert(g.clone(), h);
+            at_pre.push((g.clone(), h));
+        }
+        for &b in &sorted_blocks {
+            for st in &mut body.blocks[b as usize].stmts {
+                let StmtKind::Assign(Place::Local(l), RValue::Load(Place::Global(g))) = &st.kind
+                else {
+                    continue;
+                };
+                let d = &body.locals[*l as usize];
+                if d.boxed || d.cell {
+                    continue;
+                }
+                let Some(&h) = by_name.get(g) else { continue };
+                st.kind =
+                    StmtKind::Assign(Place::Local(*l), RValue::Use(Operand::Copy(Place::Local(h))));
+                replaced += 1;
+            }
+        }
+        let span = body.blocks[header as usize].span;
+        let pre_blk = &mut body.blocks[pre as usize];
+        for (g, h) in at_pre {
+            pre_blk.stmts.push(Stmt::new(
+                StmtKind::Assign(Place::Local(h), RValue::Load(Place::Global(g))),
+                span,
+            ));
+        }
     }
     replaced
 }
@@ -633,4 +765,1014 @@ pub fn apply_frozen_facts(body: &mut Body, facts: &Facts) -> usize {
         }
     }
     done
+}
+
+/// Returns `true` when any reachable code in the program could concurrently
+/// grow a `SharedArrayBuffer` or mutate a `TypedArray` header from another
+/// thread via an unseen static, foreign, or Node-API call.
+pub fn program_can_grow_shared(bodies: &[Body]) -> bool {
+    let has_worker = bodies.iter().any(|b| b.is_worker);
+    let names: HashSet<&str> = bodies.iter().map(|b| b.name.trim_start_matches('@')).collect();
+    let is_unseen = |n: &str| {
+        let n = n.trim_start_matches('@');
+        !names.contains(n)
+            && !n.strip_suffix(".thunk").is_some_and(|f| names.contains(f))
+            && !n.ends_with(".ctor")
+            && !n.starts_with("ts.re.")
+            && !n.starts_with("ts.str.index.")
+    };
+    let callee_bad = |func: &Callee| match func {
+        Callee::Runtime("ts_buffer_grow") => true,
+        Callee::Static(n) | Callee::Lambda { func: n, .. } if has_worker => is_unseen(n),
+        Callee::Foreign { .. } if has_worker => true,
+        _ => false,
+    };
+    for body in bodies {
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let rv = match &st.kind {
+                    StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+                    _ => continue,
+                };
+                match rv {
+                    RValue::Call { func, .. } if callee_bad(func) => return true,
+                    RValue::NapiCall(_)
+                    | RValue::NapiNew(_)
+                    | RValue::NapiFrom(_)
+                    | RValue::NapiInto(_)
+                        if has_worker =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Term::Call { func, .. } = &blk.term
+                && callee_bad(func)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ViewDefPos {
+    Param,
+    Stmt(BlockId, usize),
+    Term { block: BlockId, ret: BlockId, has_unwind: bool },
+}
+
+#[derive(Clone, Debug)]
+enum ViewDefSource {
+    Param,
+    NonNullAlloc,
+    Global(String),
+    Copy(LocalId),
+    Other,
+}
+
+fn is_typed_array_local(locals: &[LocalDecl], l: LocalId) -> bool {
+    locals.get(l as usize).is_some_and(|d| {
+        matches!(d.ty, Ty::TypedArray(_)) && !d.boxed && !d.cell && !d.cached_view
+    })
+}
+
+fn is_nonnull_ta_runtime(name: &str) -> bool {
+    matches!(
+        name,
+        "ts_bytes_new"
+            | "ts_bytes_from_typed"
+            | "ts_bytes_from_array"
+            | "ts_bytes_slice"
+            | "ts_bytes_subarray"
+            | "ts_bytes_to_reversed"
+            | "ts_bytes_to_sorted"
+            | "ts_bytes_to_sorted_big"
+            | "ts_bytes_with"
+            | "ts_bytes_with_big"
+            | "ts_bytes_from_hex"
+            | "ts_bytes_from_base64"
+            | "ts_buffer_view"
+            | "ts_array_new"
+            | "ts_array_new_in"
+    )
+}
+
+fn rvalue_may_mutate_views(body: &Body, rv: &RValue, effects: &Effects) -> bool {
+    match rv {
+        RValue::Call { func, args } => effects.of_call(body, func, args).may(&Effect::ViewHeaders),
+        RValue::NapiCall(_) | RValue::NapiNew(_) | RValue::NapiFrom(_) | RValue::NapiInto(_) => {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn stmt_may_mutate_views(body: &Body, st: &Stmt, effects: &Effects) -> bool {
+    match &st.kind {
+        StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rvalue_may_mutate_views(body, rv, effects),
+        StmtKind::Dup(_)
+        | StmtKind::Drop(_)
+        | StmtKind::StorageLive(_)
+        | StmtKind::StorageDead(_) => false,
+    }
+}
+
+fn term_may_mutate_views(body: &Body, term: &Term, effects: &Effects) -> bool {
+    match term {
+        Term::Call { func, args, .. } => effects.of_call(body, func, args).may(&Effect::ViewHeaders),
+        Term::Await { .. } | Term::Yield { .. } | Term::Park => true,
+        _ => false,
+    }
+}
+
+fn stmt_writes_local(st: &Stmt, v: LocalId) -> bool {
+    matches!(&st.kind, StmtKind::Assign(Place::Local(l), _) if *l == v)
+}
+
+fn is_drop_of(st: &Stmt, v: LocalId) -> bool {
+    matches!(&st.kind, StmtKind::Drop(o) if o.local() == Some(v))
+}
+
+fn call_def_dominates_block(
+    block: BlockId,
+    ret: BlockId,
+    has_unwind: bool,
+    target: BlockId,
+    idom: &[Option<BlockId>],
+    preds: &HashMap<BlockId, Vec<BlockId>>,
+) -> bool {
+    if block == target || !dominates(idom, block, target) {
+        return false;
+    }
+    if !has_unwind {
+        return true;
+    }
+    if !dominates(idom, ret, target) {
+        return false;
+    }
+    if ret != target {
+        return true;
+    }
+    preds.get(&target).is_some_and(|ps| ps.iter().all(|&p| p == block || dominates(idom, target, p)))
+}
+
+fn def_precedes_pos(
+    a: ViewDefPos,
+    b: ViewDefPos,
+    idom: &[Option<BlockId>],
+    preds: &HashMap<BlockId, Vec<BlockId>>,
+) -> bool {
+    match (a, b) {
+        (ViewDefPos::Param, ViewDefPos::Param) => false,
+        (ViewDefPos::Param, _) => true,
+        (_, ViewDefPos::Param) => false,
+        (ViewDefPos::Stmt(ba, ia), ViewDefPos::Stmt(bb, ib)) => {
+            (ba == bb && ia < ib) || (ba != bb && dominates(idom, ba, bb))
+        }
+        (ViewDefPos::Stmt(ba, _), ViewDefPos::Term { block: bb, .. }) => {
+            ba == bb || dominates(idom, ba, bb)
+        }
+        (
+            ViewDefPos::Term { block: ba, ret, has_unwind },
+            ViewDefPos::Stmt(bb, _) | ViewDefPos::Term { block: bb, .. },
+        ) => call_def_dominates_block(ba, ret, has_unwind, bb, idom, preds),
+    }
+}
+
+fn def_strictly_dominates(
+    a: ViewDefPos,
+    target: BlockId,
+    idom: &[Option<BlockId>],
+    preds: &HashMap<BlockId, Vec<BlockId>>,
+) -> bool {
+    if target == ENTRY {
+        return false;
+    }
+    match a {
+        ViewDefPos::Param => true,
+        ViewDefPos::Stmt(ba, _) => ba != target && dominates(idom, ba, target),
+        ViewDefPos::Term { block: ba, ret, has_unwind } => {
+            call_def_dominates_block(ba, ret, has_unwind, target, idom, preds)
+        }
+    }
+}
+
+type ViewDefList = Vec<Vec<(ViewDefPos, ViewDefSource)>>;
+type GlobalWriteMap = HashMap<String, Vec<ViewDefPos>>;
+
+fn collect_view_defs(body: &Body) -> (ViewDefList, GlobalWriteMap) {
+    let mut defs: Vec<Vec<(ViewDefPos, ViewDefSource)>> = vec![Vec::new(); body.locals.len()];
+    let mut global_writes: HashMap<String, Vec<ViewDefPos>> = HashMap::default();
+    for &p in &body.params {
+        defs[p as usize].push((ViewDefPos::Param, ViewDefSource::Param));
+    }
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        let b = bi as BlockId;
+        for (si, st) in blk.stmts.iter().enumerate() {
+            match &st.kind {
+                StmtKind::Assign(Place::Local(l), rv) => {
+                    let src = match rv {
+                        RValue::Call { func: Callee::Runtime(name), .. }
+                            if is_nonnull_ta_runtime(name) =>
+                        {
+                            ViewDefSource::NonNullAlloc
+                        }
+                        RValue::Load(Place::Global(g)) => ViewDefSource::Global(g.clone()),
+                        RValue::Use(Operand::Copy(Place::Local(m)) | Operand::Move(Place::Local(m))) => {
+                            ViewDefSource::Copy(*m)
+                        }
+                        _ => ViewDefSource::Other,
+                    };
+                    defs[*l as usize].push((ViewDefPos::Stmt(b, si), src));
+                }
+                StmtKind::Assign(Place::Global(g), _) => {
+                    global_writes.entry(g.clone()).or_default().push(ViewDefPos::Stmt(b, si));
+                }
+                _ => {}
+            }
+        }
+        match &blk.term {
+            Term::Call { dest: Some(Place::Local(l)), func, ret, unwind, .. } => {
+                let src = match func {
+                    Callee::Runtime(name) if is_nonnull_ta_runtime(name) => {
+                        ViewDefSource::NonNullAlloc
+                    }
+                    _ => ViewDefSource::Other,
+                };
+                defs[*l as usize].push((
+                    ViewDefPos::Term { block: b, ret: *ret, has_unwind: unwind.is_some() },
+                    src,
+                ));
+            }
+            Term::Call { dest: Some(Place::Global(g)), ret, unwind, .. }
+            | Term::Await { dest: Some(Place::Global(g)), ret, unwind, .. } => {
+                global_writes.entry(g.clone()).or_default().push(ViewDefPos::Term {
+                    block: b,
+                    ret: *ret,
+                    has_unwind: unwind.is_some(),
+                });
+            }
+            Term::Await { dest: Some(Place::Local(l)), ret, unwind, .. } => {
+                defs[*l as usize].push((
+                    ViewDefPos::Term { block: b, ret: *ret, has_unwind: unwind.is_some() },
+                    ViewDefSource::Other,
+                ));
+            }
+            _ => {}
+        }
+    }
+    (defs, global_writes)
+}
+
+fn compute_copy_roots(
+    body: &Body,
+    defs: &[Vec<(ViewDefPos, ViewDefSource)>],
+    idom: &[Option<BlockId>],
+    preds: &HashMap<BlockId, Vec<BlockId>>,
+) -> Vec<LocalId> {
+    let n = body.locals.len();
+    let mut roots: Vec<LocalId> = (0..n as LocalId).collect();
+    for l in 0..n as LocalId {
+        if !is_typed_array_local(&body.locals, l) {
+            continue;
+        }
+        let mut cur = l;
+        let mut seen: HashSet<LocalId> = HashSet::default();
+        seen.insert(cur);
+        while defs[cur as usize].len() == 1 {
+            let (cur_pos, ViewDefSource::Copy(m)) = &defs[cur as usize][0] else {
+                break;
+            };
+            let m = *m;
+            if !is_typed_array_local(&body.locals, m)
+                || defs[m as usize].len() != 1
+                || !def_precedes_pos(defs[m as usize][0].0, *cur_pos, idom, preds)
+                || !seen.insert(m)
+            {
+                break;
+            }
+            cur = m;
+        }
+        roots[l as usize] = cur;
+    }
+    roots
+}
+
+fn stmt_header_uses(locals: &[LocalDecl], st: &Stmt, out: &mut Vec<LocalId>) {
+    if let StmtKind::Assign(Place::Index { base, .. }, _) = &st.kind
+        && is_typed_array_local(locals, *base)
+    {
+        out.push(*base);
+    }
+    let rv = match &st.kind {
+        StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+        _ => return,
+    };
+    match rv {
+        RValue::Len(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)))
+            if is_typed_array_local(locals, *l) =>
+        {
+            out.push(*l);
+        }
+        RValue::Load(Place::Index { base, .. }) if is_typed_array_local(locals, *base) => {
+            out.push(*base);
+        }
+        RValue::Call { func: Callee::Native(sig), args } => {
+            for (arg, param) in args.iter().zip(&sig.params) {
+                if matches!(param.ty, NativeType::Slice(_))
+                    && let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = arg
+                    && is_typed_array_local(locals, *l)
+                {
+                    out.push(*l);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn term_arg_header_uses(locals: &[LocalDecl], term: &Term, out: &mut Vec<LocalId>) {
+    if let Term::Call { func: Callee::Native(sig), args, .. } = term {
+        for (arg, param) in args.iter().zip(&sig.params) {
+            if matches!(param.ty, NativeType::Slice(_))
+                && let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = arg
+                && is_typed_array_local(locals, *l)
+            {
+                out.push(*l);
+            }
+        }
+    }
+}
+
+fn term_dest_header_uses(locals: &[LocalDecl], term: &Term, out: &mut Vec<LocalId>) {
+    if let Term::Call { dest: Some(Place::Index { base, .. }), .. } = term
+        && is_typed_array_local(locals, *base)
+    {
+        out.push(*base);
+    }
+}
+
+fn count_stmt_header_uses(
+    locals: &[LocalDecl],
+    st: &Stmt,
+    root_of: &[LocalId],
+    target_root: LocalId,
+) -> usize {
+    let mut uses = Vec::new();
+    stmt_header_uses(locals, st, &mut uses);
+    uses.into_iter().filter(|&l| root_of[l as usize] == target_root).count()
+}
+
+fn count_term_arg_header_uses(
+    locals: &[LocalDecl],
+    term: &Term,
+    root_of: &[LocalId],
+    target_root: LocalId,
+) -> usize {
+    let mut uses = Vec::new();
+    term_arg_header_uses(locals, term, &mut uses);
+    uses.into_iter().filter(|&l| root_of[l as usize] == target_root).count()
+}
+
+fn count_term_dest_header_uses(
+    locals: &[LocalDecl],
+    term: &Term,
+    root_of: &[LocalId],
+    target_root: LocalId,
+) -> usize {
+    let mut uses = Vec::new();
+    term_dest_header_uses(locals, term, &mut uses);
+    uses.into_iter().filter(|&l| root_of[l as usize] == target_root).count()
+}
+
+fn rewrite_stmt_header_uses(
+    locals: &[LocalDecl],
+    st: &mut Stmt,
+    root_of: &[LocalId],
+    target_root: LocalId,
+    cached: LocalId,
+) -> usize {
+    let matches_target = |l: LocalId| {
+        is_typed_array_local(locals, l) && root_of[l as usize] == target_root
+    };
+    let mut count = 0;
+    if let StmtKind::Assign(Place::Index { base, .. }, _) = &mut st.kind
+        && matches_target(*base)
+    {
+        *base = cached;
+        count += 1;
+    }
+    let rv = match &mut st.kind {
+        StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+        _ => return count,
+    };
+    match rv {
+        RValue::Len(op) => {
+            if let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = op
+                && matches_target(*l)
+            {
+                *op = Operand::Copy(Place::Local(cached));
+                count += 1;
+            }
+        }
+        RValue::Load(Place::Index { base, .. }) if matches_target(*base) => {
+            *base = cached;
+            count += 1;
+        }
+        RValue::Call { func: Callee::Native(sig), args } => {
+            for (arg, param) in args.iter_mut().zip(&sig.params) {
+                if matches!(param.ty, NativeType::Slice(_))
+                    && let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = arg
+                    && matches_target(*l)
+                {
+                    *arg = Operand::Copy(Place::Local(cached));
+                    count += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    count
+}
+
+fn rewrite_term_header_uses(
+    locals: &[LocalDecl],
+    term: &mut Term,
+    root_of: &[LocalId],
+    target_root: LocalId,
+    cached: LocalId,
+    rewrite_args: bool,
+    rewrite_dest: bool,
+) -> usize {
+    let matches_target = |l: LocalId| {
+        is_typed_array_local(locals, l) && root_of[l as usize] == target_root
+    };
+    let mut count = 0;
+    if let Term::Call { func, args, dest, .. } = term {
+        if rewrite_args
+            && let Callee::Native(sig) = func
+        {
+            for (arg, param) in args.iter_mut().zip(&sig.params) {
+                if matches!(param.ty, NativeType::Slice(_))
+                    && let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = arg
+                    && matches_target(*l)
+                {
+                    *arg = Operand::Copy(Place::Local(cached));
+                    count += 1;
+                }
+            }
+        }
+        if rewrite_dest
+            && let Some(Place::Index { base, .. }) = dest
+            && matches_target(*base)
+        {
+            *base = cached;
+            count += 1;
+        }
+    }
+    count
+}
+
+struct NonNullCtx<'a> {
+    body: &'a Body,
+    defs: &'a [Vec<(ViewDefPos, ViewDefSource)>],
+    global_writes: &'a HashMap<String, Vec<ViewDefPos>>,
+    idom: &'a [Option<BlockId>],
+    preds: &'a HashMap<BlockId, Vec<BlockId>>,
+    root_of: &'a [LocalId],
+}
+
+impl NonNullCtx<'_> {
+    fn proven_nonnull_source(
+        &self,
+        v: LocalId,
+        header: BlockId,
+        seen: &mut HashSet<LocalId>,
+    ) -> bool {
+        if !is_typed_array_local(&self.body.locals, v) || !seen.insert(v) {
+            return false;
+        }
+        let ds = &self.defs[v as usize];
+        if ds.is_empty() {
+            return false;
+        }
+        let has_dom = ds
+            .iter()
+            .any(|(pos, _)| def_strictly_dominates(*pos, header, self.idom, self.preds));
+        if !has_dom {
+            return false;
+        }
+        ds.iter().all(|(pos, src)| match src {
+            ViewDefSource::Param | ViewDefSource::NonNullAlloc => true,
+            ViewDefSource::Global(g) => {
+                if loads_globals_once(self.body) {
+                    true
+                } else if self.body.is_entry || self.body.is_worker {
+                    self.global_writes.get(g).is_some_and(|ws| {
+                        ws.iter().any(|&wpos| def_precedes_pos(wpos, *pos, self.idom, self.preds))
+                    })
+                } else {
+                    false
+                }
+            }
+            ViewDefSource::Copy(m) => self.proven_nonnull_source(*m, header, seen),
+            ViewDefSource::Other => false,
+        })
+    }
+
+    fn already_dereferenced_at_or_before(&self, v: LocalId, header: BlockId) -> bool {
+        let ds = &self.defs[v as usize];
+        if ds.len() != 1 || !def_strictly_dominates(ds[0].0, header, self.idom, self.preds) {
+            return false;
+        }
+        // Check unconditional dereference in `header` itself before any call.
+        let h_blk = &self.body.blocks[header as usize];
+        let mut saw_call = false;
+        for st in &h_blk.stmts {
+            if matches!(
+                &st.kind,
+                StmtKind::Assign(
+                    _,
+                    RValue::Call { .. }
+                        | RValue::NapiCall(_)
+                        | RValue::NapiNew(_)
+                        | RValue::NapiFrom(_)
+                        | RValue::NapiInto(_)
+                ) | StmtKind::Eval(
+                    RValue::Call { .. }
+                        | RValue::NapiCall(_)
+                        | RValue::NapiNew(_)
+                        | RValue::NapiFrom(_)
+                        | RValue::NapiInto(_)
+                )
+            ) {
+                saw_call = true;
+                break;
+            }
+            if count_stmt_header_uses(&self.body.locals, st, self.root_of, v) > 0 {
+                return true;
+            }
+        }
+        if !saw_call && count_term_arg_header_uses(&self.body.locals, &h_blk.term, self.root_of, v) > 0
+        {
+            return true;
+        }
+        // Check dereference in any block strictly dominating `header`.
+        let mut cur = self.idom[header as usize];
+        while let Some(b) = cur {
+            let blk = &self.body.blocks[b as usize];
+            if blk
+                .stmts
+                .iter()
+                .any(|st| count_stmt_header_uses(&self.body.locals, st, self.root_of, v) > 0)
+                || count_term_arg_header_uses(&self.body.locals, &blk.term, self.root_of, v) > 0
+                || count_term_dest_header_uses(&self.body.locals, &blk.term, self.root_of, v) > 0
+            {
+                return true;
+            }
+            cur = self.idom[b as usize];
+        }
+        false
+    }
+
+    fn proven_nonnull(&self, v: LocalId, header: BlockId) -> bool {
+        let mut seen = HashSet::default();
+        self.proven_nonnull_source(v, header, &mut seen)
+            || self.already_dereferenced_at_or_before(v, header)
+    }
+}
+
+struct DedupCtx<'a> {
+    effects: &'a Effects,
+    rpo: &'a [BlockId],
+    rpo_rank: &'a [usize],
+    idom: &'a [Option<BlockId>],
+    preds: &'a HashMap<BlockId, Vec<BlockId>>,
+    pads: &'a HashSet<BlockId>,
+    reachable: &'a HashSet<BlockId>,
+}
+
+fn try_dedup_from(
+    body: &mut Body,
+    ctx: &DedupCtx<'_>,
+    root_of: &mut Vec<LocalId>,
+    start_rank: usize,
+    start_b: BlockId,
+    start_stmt: Option<usize>,
+    v: LocalId,
+) -> bool {
+    let mut total_uses: usize = 0;
+    let mut start_stmt_end: usize = body.blocks[start_b as usize].stmts.len();
+    let mut rewrite_start_term_args = false;
+    let mut rewrite_start_term_dest = false;
+    let mut start_clean_out = false;
+
+    {
+        let blk = &body.blocks[start_b as usize];
+        if let Some(si) = start_stmt {
+            let mut reached_term = true;
+            for (j, st) in blk.stmts.iter().enumerate().skip(si) {
+                if j > si && (stmt_may_mutate_views(body, st, ctx.effects) || is_drop_of(st, v)) {
+                    start_stmt_end = j;
+                    reached_term = false;
+                    break;
+                }
+                let writes_v = stmt_writes_local(st, v);
+                total_uses += count_stmt_header_uses(&body.locals, st, root_of, v);
+                if writes_v {
+                    start_stmt_end = j + 1;
+                    reached_term = false;
+                    break;
+                }
+            }
+            if reached_term {
+                let a = count_term_arg_header_uses(&body.locals, &blk.term, root_of, v);
+                if a > 0 {
+                    total_uses += a;
+                    rewrite_start_term_args = true;
+                }
+                if !term_may_mutate_views(body, &blk.term, ctx.effects) {
+                    let d = count_term_dest_header_uses(&body.locals, &blk.term, root_of, v);
+                    if d > 0 {
+                        total_uses += d;
+                        rewrite_start_term_dest = true;
+                    }
+                    if terminator_writes(&blk.term) != Some(v) {
+                        start_clean_out = true;
+                    }
+                }
+            }
+        } else {
+            let a = count_term_arg_header_uses(&body.locals, &blk.term, root_of, v);
+            if a > 0 {
+                total_uses += a;
+                rewrite_start_term_args = true;
+            }
+            if !term_may_mutate_views(body, &blk.term, ctx.effects) {
+                let d = count_term_dest_header_uses(&body.locals, &blk.term, root_of, v);
+                if d > 0 {
+                    total_uses += d;
+                    rewrite_start_term_dest = true;
+                }
+                if terminator_writes(&blk.term) != Some(v) {
+                    start_clean_out = true;
+                }
+            }
+        }
+    }
+
+    let mut dom_plan: Vec<(BlockId, usize, bool, bool)> = Vec::new();
+    if start_clean_out {
+        let mut clean_out: HashSet<BlockId> = HashSet::default();
+        clean_out.insert(start_b);
+        for (rank, &b) in ctx.rpo.iter().enumerate().skip(start_rank + 1) {
+            if ctx.pads.contains(&b) || !dominates(ctx.idom, start_b, b) {
+                continue;
+            }
+            let Some(ps) = ctx.preds.get(&b) else { continue };
+            let mut any_reach = false;
+            let mut all_clean = true;
+            for &p in ps {
+                if !ctx.reachable.contains(&p) {
+                    continue;
+                }
+                any_reach = true;
+                if ctx.rpo_rank[p as usize] >= rank || !clean_out.contains(&p) {
+                    all_clean = false;
+                    break;
+                }
+            }
+            if !any_reach || !all_clean {
+                continue;
+            }
+            let blk = &body.blocks[b as usize];
+            let mut b_uses = 0usize;
+            let mut b_stmt_end = blk.stmts.len();
+            let mut reached_term = true;
+            for (j, st) in blk.stmts.iter().enumerate() {
+                if stmt_may_mutate_views(body, st, ctx.effects) || is_drop_of(st, v) {
+                    b_stmt_end = j;
+                    reached_term = false;
+                    break;
+                }
+                let writes_v = stmt_writes_local(st, v);
+                b_uses += count_stmt_header_uses(&body.locals, st, root_of, v);
+                if writes_v {
+                    b_stmt_end = j + 1;
+                    reached_term = false;
+                    break;
+                }
+            }
+            let mut b_term_args = false;
+            let mut b_term_dest = false;
+            if reached_term {
+                let a = count_term_arg_header_uses(&body.locals, &blk.term, root_of, v);
+                if a > 0 {
+                    b_uses += a;
+                    b_term_args = true;
+                }
+                if !term_may_mutate_views(body, &blk.term, ctx.effects) {
+                    let d = count_term_dest_header_uses(&body.locals, &blk.term, root_of, v);
+                    if d > 0 {
+                        b_uses += d;
+                        b_term_dest = true;
+                    }
+                    if terminator_writes(&blk.term) != Some(v) {
+                        clean_out.insert(b);
+                    }
+                }
+            }
+            if b_uses > 0 {
+                total_uses += b_uses;
+                dom_plan.push((b, b_stmt_end, b_term_args, b_term_dest));
+            }
+        }
+    }
+
+    if total_uses < 2 {
+        return false;
+    }
+
+    let ty = body.locals[v as usize].ty.clone();
+    let repr = body.locals[v as usize].repr;
+    let c = body.new_temp(ty, repr);
+    body.locals[c as usize].cached_view = true;
+    root_of.push(c);
+
+    let span = match start_stmt {
+        Some(si) => body.blocks[start_b as usize].stmts[si].span,
+        None => body.blocks[start_b as usize].span,
+    };
+    let assign = Stmt::new(
+        StmtKind::Assign(Place::Local(c), RValue::Use(Operand::Copy(Place::Local(v)))),
+        span,
+    );
+    match start_stmt {
+        Some(si) => {
+            body.blocks[start_b as usize].stmts.insert(si, assign);
+            let locals = &body.locals;
+            let blk = &mut body.blocks[start_b as usize];
+            for st in &mut blk.stmts[(si + 1)..(start_stmt_end + 1)] {
+                rewrite_stmt_header_uses(locals, st, root_of, v, c);
+            }
+            if rewrite_start_term_args || rewrite_start_term_dest {
+                rewrite_term_header_uses(
+                    locals,
+                    &mut blk.term,
+                    root_of,
+                    v,
+                    c,
+                    rewrite_start_term_args,
+                    rewrite_start_term_dest,
+                );
+            }
+        }
+        None => {
+            body.blocks[start_b as usize].stmts.push(assign);
+            let locals = &body.locals;
+            let blk = &mut body.blocks[start_b as usize];
+            rewrite_term_header_uses(
+                locals,
+                &mut blk.term,
+                root_of,
+                v,
+                c,
+                rewrite_start_term_args,
+                rewrite_start_term_dest,
+            );
+        }
+    }
+    let locals = &body.locals;
+    for (b, b_stmt_end, b_term_args, b_term_dest) in dom_plan {
+        let blk = &mut body.blocks[b as usize];
+        for st in &mut blk.stmts[..b_stmt_end] {
+            rewrite_stmt_header_uses(locals, st, root_of, v, c);
+        }
+        if b_term_args || b_term_dest {
+            rewrite_term_header_uses(
+                locals,
+                &mut blk.term,
+                root_of,
+                v,
+                c,
+                b_term_args,
+                b_term_dest,
+            );
+        }
+    }
+    true
+}
+
+/// Hoists `TypedArray` header (`len`, `data`) loads into `cached_view` aliases
+/// across regions proven free of `Effect::ViewHeaders`:
+///
+/// 1. Out of natural loops into loop preheaders (for proven non-null views with
+///    no loop-internal defs, drops, or `ViewHeaders` mutations).
+/// 2. Across straight-line and strictly-dominated acyclic regions (deduplicating
+///    2+ header reads such as a native `Slice` call followed by bounds-checked
+///    element accesses).
+pub fn hoist_view_headers(body: &mut Body, effects: &Effects, allow_hoist: bool) -> usize {
+    if !allow_hoist || body.blocks.is_empty() {
+        return 0;
+    }
+    let has_ta = body.locals.iter().any(|d| matches!(d.ty, Ty::TypedArray(_)));
+    if !has_ta {
+        return 0;
+    }
+
+    let mut hoisted = 0usize;
+
+    // Part 1: Natural-loop preheader hoisting (outermost-first).
+    let loops = natural_loops(body);
+    if !loops.is_empty() {
+        let idom = immediate_dominators(body);
+        let preds = body.predecessors();
+        let pads: HashSet<BlockId> = pad_blocks(body).into_iter().collect();
+        let (defs, global_writes) = collect_view_defs(body);
+        let mut root_of = compute_copy_roots(body, &defs, &idom, &preds);
+
+        for (header, loop_blocks) in loops {
+            if header == ENTRY || pads.contains(&header) {
+                continue;
+            }
+            let mut sorted_blocks: Vec<BlockId> = loop_blocks.iter().copied().collect();
+            sorted_blocks.sort_unstable();
+
+            // Skip the loop if any statement or terminator inside it may mutate
+            // a TypedArray header (including Await / Yield / Park).
+            let has_barrier = sorted_blocks.iter().any(|&b| {
+                let blk = &body.blocks[b as usize];
+                blk.stmts.iter().any(|st| stmt_may_mutate_views(body, st, effects))
+                    || term_may_mutate_views(body, &blk.term, effects)
+            });
+            if has_barrier {
+                continue;
+            }
+
+            // Collect all locals defined or dropped inside the loop, and all
+            // candidate TypedArray copy roots read by header operations in it.
+            let mut defs_in_loop: HashSet<LocalId> = HashSet::default();
+            let mut drops_in_loop: HashSet<LocalId> = HashSet::default();
+            let mut cand_roots: Vec<LocalId> = Vec::new();
+            let mut seen_cands: HashSet<LocalId> = HashSet::default();
+            let mut tmp_uses: Vec<LocalId> = Vec::new();
+
+            for &b in &sorted_blocks {
+                let blk = &body.blocks[b as usize];
+                for st in &blk.stmts {
+                    match &st.kind {
+                        StmtKind::Assign(Place::Local(l), _) => {
+                            defs_in_loop.insert(*l);
+                        }
+                        StmtKind::Drop(o) => {
+                            if let Some(l) = o.local() {
+                                drops_in_loop.insert(l);
+                            }
+                        }
+                        _ => {}
+                    }
+                    tmp_uses.clear();
+                    stmt_header_uses(&body.locals, st, &mut tmp_uses);
+                    for &u in &tmp_uses {
+                        let r = root_of[u as usize];
+                        if is_typed_array_local(&body.locals, r) && seen_cands.insert(r) {
+                            cand_roots.push(r);
+                        }
+                    }
+                }
+                if let Some(l) = terminator_writes(&blk.term) {
+                    defs_in_loop.insert(l);
+                }
+                tmp_uses.clear();
+                term_arg_header_uses(&body.locals, &blk.term, &mut tmp_uses);
+                term_dest_header_uses(&body.locals, &blk.term, &mut tmp_uses);
+                for &u in &tmp_uses {
+                    let r = root_of[u as usize];
+                    if is_typed_array_local(&body.locals, r) && seen_cands.insert(r) {
+                        cand_roots.push(r);
+                    }
+                }
+            }
+
+            let nonnull = NonNullCtx {
+                body,
+                defs: &defs,
+                global_writes: &global_writes,
+                idom: &idom,
+                preds: &preds,
+                root_of: &root_of,
+            };
+            cand_roots.retain(|&v| {
+                !defs_in_loop.contains(&v)
+                    && !drops_in_loop.contains(&v)
+                    && nonnull.proven_nonnull(v, header)
+            });
+            if cand_roots.is_empty() {
+                continue;
+            }
+            cand_roots.sort_unstable();
+
+            let Some(pre) = ensure_preheader(body, header, &loop_blocks, &pads) else {
+                continue;
+            };
+            let span = body.blocks[header as usize].span;
+            for v in cand_roots {
+                let ty = body.locals[v as usize].ty.clone();
+                let repr = body.locals[v as usize].repr;
+                let c = body.new_temp(ty, repr);
+                body.locals[c as usize].cached_view = true;
+                root_of.push(c);
+                body.blocks[pre as usize].stmts.push(Stmt::new(
+                    StmtKind::Assign(Place::Local(c), RValue::Use(Operand::Copy(Place::Local(v)))),
+                    span,
+                ));
+                let locals = &body.locals;
+                for &b in &sorted_blocks {
+                    let blk = &mut body.blocks[b as usize];
+                    for st in &mut blk.stmts {
+                        rewrite_stmt_header_uses(locals, st, &root_of, v, c);
+                    }
+                    rewrite_term_header_uses(locals, &mut blk.term, &root_of, v, c, true, true);
+                }
+                hoisted += 1;
+            }
+        }
+    }
+
+    // Part 2: Straight-line and strictly-dominated acyclic deduplication.
+    let rpo = body.rpo();
+    let idom = immediate_dominators(body);
+    let preds = body.predecessors();
+    let pads: HashSet<BlockId> = pad_blocks(body).into_iter().collect();
+    let reachable: HashSet<BlockId> = rpo.iter().copied().collect();
+    let mut rpo_rank = vec![usize::MAX; body.blocks.len()];
+    for (rank, &b) in rpo.iter().enumerate() {
+        rpo_rank[b as usize] = rank;
+    }
+    let (defs, _) = collect_view_defs(body);
+    let mut root_of = compute_copy_roots(body, &defs, &idom, &preds);
+    let ctx = DedupCtx {
+        effects,
+        rpo: &rpo,
+        rpo_rank: &rpo_rank,
+        idom: &idom,
+        preds: &preds,
+        pads: &pads,
+        reachable: &reachable,
+    };
+
+    for (start_rank, &start_b) in rpo.iter().enumerate() {
+        if pads.contains(&start_b) {
+            continue;
+        }
+        let mut si = 0usize;
+        while si < body.blocks[start_b as usize].stmts.len() {
+            if stmt_may_mutate_views(body, &body.blocks[start_b as usize].stmts[si], effects) {
+                si += 1;
+                continue;
+            }
+            let mut uses = Vec::new();
+            stmt_header_uses(&body.locals, &body.blocks[start_b as usize].stmts[si], &mut uses);
+            let mut roots = Vec::new();
+            for u in uses {
+                let r = root_of[u as usize];
+                if is_typed_array_local(&body.locals, r) && !roots.contains(&r) {
+                    roots.push(r);
+                }
+            }
+            for v in roots {
+                if try_dedup_from(body, &ctx, &mut root_of, start_rank, start_b, Some(si), v) {
+                    hoisted += 1;
+                    break;
+                }
+            }
+            si += 1;
+        }
+        let mut term_uses = Vec::new();
+        term_arg_header_uses(&body.locals, &body.blocks[start_b as usize].term, &mut term_uses);
+        if !term_may_mutate_views(body, &body.blocks[start_b as usize].term, effects) {
+            term_dest_header_uses(
+                &body.locals,
+                &body.blocks[start_b as usize].term,
+                &mut term_uses,
+            );
+        }
+        let mut roots = Vec::new();
+        for u in term_uses {
+            let r = root_of[u as usize];
+            if is_typed_array_local(&body.locals, r) && !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        for v in roots {
+            if try_dedup_from(body, &ctx, &mut root_of, start_rank, start_b, None, v) {
+                hoisted += 1;
+            }
+        }
+    }
+
+    hoisted
 }

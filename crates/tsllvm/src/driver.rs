@@ -186,6 +186,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     program.infer_answers(&all, &crate::own::count::indirect_entries(analysis, &all, &b.witnesses));
     let unwinding = may_unwind(analysis, &all);
     let unwinds = |c: &Callee| unwinding.may_unwind(c);
+    let allow_view_hoist = !crate::facts::program_can_grow_shared(&all);
     let mut broke_trust = false;
     for body in &mut all {
         crate::facts::hoist_stable_loads(body, &program.facts);
@@ -194,6 +195,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
         broke_trust |= crate::own::count::count(body, &program).broke_trust;
         crate::own::unwind::finish_unwind_edges(body);
         crate::own::unwind::pin_handler_doubles(body, &unwinds);
+        crate::facts::hoist_view_headers(body, &program.effects, allow_view_hoist);
     }
     if broke_trust {
         crate::own::frames::unseal(&mut all);
@@ -2423,6 +2425,7 @@ fn finish_mir_and_emit(
     let t_inter = tr_inter.elapsed().as_millis();
 
     let tr_cnt = std::time::Instant::now();
+    let allow_view_hoist = !crate::facts::program_can_grow_shared(&bodies);
     let rc_stats = std::env::var_os("TSLLVM_RC_STATS").is_some();
     if rc_stats {
         let unwinds = |c: &Callee| unwinding.may_unwind(c);
@@ -2432,6 +2435,7 @@ fn finish_mir_and_emit(
             broke_trust |= r.broke_trust;
             crate::own::unwind::finish_unwind_edges(body);
             crate::own::unwind::pin_handler_doubles(body, &unwinds);
+            crate::facts::hoist_view_headers(body, &program.effects, allow_view_hoist);
             eprintln!(
                 "rc {}: {} dup, {} drop, {} cancelled, {} devirtualised",
                 body.name, r.dups, r.drops, r.cancelled, direct.get(i).copied().unwrap_or(0)
@@ -2451,6 +2455,7 @@ fn finish_mir_and_emit(
                 let r = crate::own::count::count_prepared(body, &program);
                 crate::own::unwind::finish_unwind_edges(body);
                 crate::own::unwind::pin_handler_doubles(body, &unwinds);
+                crate::facts::hoist_view_headers(body, &program.effects, allow_view_hoist);
                 if let Err(problems) = verify::verify(body) {
                     return (r.broke_trust, Some(problems));
                 }

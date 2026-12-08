@@ -15,7 +15,7 @@ fn eligible(body: &Body) -> bool {
         && body.params.iter().all(|&p| {
             let l = &body.locals[p as usize];
             !l.boxed && !l.cell && l.borrows.is_none() && !l.on_stack
-                && !l.borrowed && !l.nonnull_elems && l.frozen_of.is_none()
+                && !l.borrowed && !l.nonnull_elems && l.frozen_of.is_none() && !l.cached_view
         })
         && body.blocks.iter().all(|b| !matches!(b.term, Term::Await { .. } | Term::Yield { .. } | Term::Park))
 }
