@@ -109,7 +109,7 @@ members! {
         fn seal(Str) -> Str = Lower::Refused(SEAL);
         fn isSealed(Str) -> Bool = Lower::Refused(SEAL);
         fn preventExtensions(Str) -> Str = Lower::Refused(SEAL);
-        fn isExtensible(Str) -> Bool = Lower::Refused(SEAL);
+        fn isExtensible(_) -> Bool = Lower::Custom(crate::build::lower::object::is_extensible);
         // The same flag, and one more thing it decides: a write to a frozen
         // property throws in a module, and a write here is a store the
         // emitter has already chosen. Making it conditional would be a branch
@@ -166,11 +166,15 @@ const DESCRIPTOR: &str = "every property of a layout here is a writable, \
                           descriptor has nothing to say and nothing to change";
 
 fn descriptor_shape(r: &mut dyn Ret) -> Ty {
+    let getter = Ty::Fn(Arc::new(crate::ty::FnTy::new(Vec::new(), Ty::Unknown))).opt();
+    let setter = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void))).opt();
     let fields = vec![
         crate::infer::Field { name: "value".into(), ty: Ty::Any, repr: crate::ty::Repr::F64, optional: false },
         crate::infer::Field { name: "writable".into(), ty: Ty::Bool, repr: crate::ty::Repr::Int, optional: false },
         crate::infer::Field { name: "enumerable".into(), ty: Ty::Bool, repr: crate::ty::Repr::Int, optional: false },
         crate::infer::Field { name: "configurable".into(), ty: Ty::Bool, repr: crate::ty::Repr::Int, optional: false },
+        crate::infer::Field { name: "get".into(), ty: getter, repr: crate::ty::Repr::F64, optional: true },
+        crate::infer::Field { name: "set".into(), ty: setter, repr: crate::ty::Repr::F64, optional: true },
     ];
     Ty::Shape(r.intern_shape(fields))
 }
@@ -274,14 +278,18 @@ pub(super) fn set_prototype_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 /// what a table of lazily loaded modules is. Any other property is one a
 /// layout cannot make an accessor of.
 pub(super) fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    let [target, _, descriptor] = r.args() else {
+    let [target, key_ty, descriptor] = r.args() else {
         return Err("`Object.defineProperty` takes an object, a key and a descriptor".into());
     };
-    let (target, descriptor) = (target.clone(), descriptor.clone());
+    let (target, key_ty, descriptor) = (target.clone(), key_ty.clone(), descriptor.clone());
+    let key_name = r.written_name(1).or_else(|| match key_ty.inner() {
+        Ty::StrLit(s) => Some(s.clone()),
+        _ => None,
+    });
     // A getter on a function, where a property is the entry of a table and
     // not a slot: the entry holds the getter and a read of the name calls it,
     // so the function's type gains an accessor of that name.
-    if let (Ty::Fn(signature), Ty::Shape(d), Some(key)) = (target.inner(), descriptor.inner(), r.written_name(1)) {
+    if let (Ty::Fn(signature), Ty::Shape(d), Some(key)) = (target.inner(), descriptor.inner(), key_name.clone()) {
         let described = r.fields_of(*d);
         let getter = described.iter().find_map(|f| match (f.name.as_str(), f.ty.inner()) {
             ("get", Ty::Fn(g)) if g.params.is_empty() => Some(f.ty.clone()),
@@ -300,11 +308,41 @@ pub(super) fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             return Ok(Ty::Fn(signature));
         }
     }
+    // A plain data descriptor `{ value, writable: true, enumerable: true,
+    // configurable: true }` on a record is an ordinary entry write.
+    if let (Ty::Dict(v), Ty::Shape(d)) = (target.inner(), descriptor.inner()) {
+        let described = r.fields_of(*d);
+        let value = described.iter().find(|f| f.name == "value").map(|f| f.ty.clone());
+        let plain = described.iter().all(|f| matches!(f.name.as_str(), "value" | "writable" | "enumerable" | "configurable"));
+        let all_true = {
+            let flag_true = |name: &str| {
+                r.written_opt(2, name).as_deref() == Some("true")
+                    || described.iter().any(|f| f.name == name && f.ty == Ty::BoolLit(true))
+            };
+            flag_true("writable") && flag_true("enumerable") && flag_true("configurable")
+        };
+        if let (Some(val_ty), true, true) = (value, plain, all_true) {
+            if !crate::ty::record_key(key_ty.inner()) {
+                return Err(format!(
+                    "`Object.defineProperty` on a record needs a string or number key, found `{}`",
+                    r.show(&key_ty)
+                ));
+            }
+            if !r.compatible(&val_ty, v) {
+                return Err(format!(
+                    "record holds `{}`, and the descriptor defines it as `{}`",
+                    r.show(v),
+                    r.show(&val_ty)
+                ));
+            }
+            return Ok(target);
+        }
+    }
     let fields = match target.inner() {
         Ty::Shape(i) | Ty::Iface(i) => r.fields_of(*i),
         _ => return Err(format!("`Object.defineProperty` is declared and not built: {DESCRIPTOR}")),
     };
-    let named: Vec<crate::infer::Field> = match r.written_name(1) {
+    let named: Vec<crate::infer::Field> = match key_name {
         Some(key) => fields.into_iter().filter(|f| f.name == key).collect(),
         None => fields,
     };

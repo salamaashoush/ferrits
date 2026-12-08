@@ -12,7 +12,7 @@ use oxc_span::Span;
 use oxc_syntax::node::NodeId;
 
 use crate::loader::{Dep, FileId, Graph};
-use crate::ty::{FnTy, Nullish, Repr, TupleTy, Ty};
+use crate::ty::{FnTy, Nullish, Repr, Ty};
 
 use super::{Field, Infer, UnionParts};
 
@@ -981,19 +981,17 @@ impl<'a> Infer<'a> {
             // are the one rule for a rest, a spread and the array a rest
             // last leaves.
             V::Tuple { elements, .. } => {
-                let mut tuple = TupleTy::default();
-                let mut open = None;
-                let last = elements.len().saturating_sub(1);
-                for (i, e) in elements.iter().enumerate() {
+                let mut builder = super::decl::TupleBuilder::default();
+                for e in elements {
                     let lowered = self.lower(span, e.t)?;
                     if e.rest || e.variadic {
                         let spread = if e.rest { Ty::Array(Arc::new(lowered)) } else { lowered };
-                        self.spread_into_tuple(&mut tuple, &mut open, &spread, i == last)?;
+                        self.spread_into_tuple(&mut builder, &spread)?;
                     } else {
-                        tuple.push(if e.optional { lowered.opt() } else { lowered }, e.optional);
+                        builder.push(if e.optional { lowered.opt() } else { lowered }, e.optional);
                     }
                 }
-                self.close_tuple(tuple, open).map_err(|(message, _)| message)?
+                self.close_tuple(builder).map_err(|(message, _)| message)?
             }
             V::Reference { name, from_lib: true, args, .. } => {
                 let mut lowered = Vec::with_capacity(args.len());
@@ -1439,8 +1437,21 @@ impl<'a> Infer<'a> {
                 let vague = says_nothing(&mut self.checked().checker, n) || declared_checked.is_some_and(|d| says_nothing(&mut self.checked().checker, d));
                 match raised {
                     Some(raised) if vague => {
-                        n = self.checked().checker.narrow_reference(file, node, raised);
-                        !self.checked().checker.same_type(n, raised)
+                        let over = self.checked().checker.narrow_reference(file, node, raised);
+                        if !self.checked().checker.same_type(over, raised) {
+                            let narrowed = self.narrow_to(reference.span(), declared, over, true);
+                            if narrowed != *declared || says_nothing(&mut self.checked().checker, n) {
+                                return Some(narrowed);
+                            }
+                            true
+                        } else if !says_nothing(&mut self.checked().checker, n) {
+                            // Do not overwrite a concrete checker-narrowed `n`
+                            // with an unnarrowed synthetic `raised` type.
+                            true
+                        } else {
+                            n = over;
+                            false
+                        }
                     }
                     _ => {
                         // Nothing narrowed, and the check stage's own type
@@ -1735,16 +1746,19 @@ impl<'a> Infer<'a> {
                 }
                 // An array is one of the declared arrays, whatever the test
                 // said its elements are: `Array.isArray` answers `any[]`.
+                // A tuple stays distinct from an array so length/element guards
+                // narrow a union of tuples (`[A] | [B, C]`) by arity and slots.
                 // A record is one of the declared records the same way.
-                let (array, record) = {
+                let (array, tuple, record) = {
                     let c = &mut self.checked().checker;
                     match c.view(o) {
-                        checker::TypeView::Array { .. } | checker::TypeView::Tuple { .. } => (true, false),
+                        checker::TypeView::Array { .. } => (true, false, false),
+                        checker::TypeView::Tuple { .. } => (false, true, false),
                         checker::TypeView::Object(_) | checker::TypeView::Reference { .. } => {
                             let v = c.object_view(o);
-                            (false, v.properties.is_empty() && v.calls.is_empty() && v.constructs.is_empty() && v.string_index.is_some())
+                            (false, false, v.properties.is_empty() && v.calls.is_empty() && v.constructs.is_empty() && v.string_index.is_some())
                         }
-                        _ => (false, false),
+                        _ => (false, false, false),
                     }
                 };
                 // A type predicate or length guard narrowing an array to a
@@ -1775,7 +1789,7 @@ impl<'a> Infer<'a> {
                 // An array of `unknown`s a guard says more about, `tuple is
                 // BunTuple`, is read as what it said: its cells answer any
                 // type, tested where they are read.
-                if array
+                if (array || tuple)
                     && objects.iter().any(|m| *m.inner() == Ty::Array(Arc::new(Ty::Unknown)))
                     && let Ok(t) = self.lower(span, o)
                     && matches!(t.inner(), Ty::Tuple(_) | Ty::Array(_))
@@ -1787,6 +1801,73 @@ impl<'a> Infer<'a> {
                 }
                 let laid: Vec<usize> = if array {
                     (0..objects.len()).filter(|i| matches!(objects[*i].inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_))).collect()
+                } else if tuple {
+                    match self.lower(span, o) {
+                        Ok(t) => match t.peel_opt() {
+                            Ty::Tuple(narrow_items) => {
+                                let elem_ok = |me: &Self, a: &Ty, b: &Ty| {
+                                    matches!(a.inner(), Ty::Any | Ty::Unknown)
+                                        || matches!(b.inner(), Ty::Any | Ty::Unknown)
+                                        || me.extends_type(a, b)
+                                        || me.extends_type(b, a)
+                                };
+                                (0..objects.len())
+                                    .filter(|i| match objects[*i].peel_opt() {
+                                        Ty::Tuple(decl_items) => {
+                                            narrow_items.len() >= decl_items.required_count()
+                                                && decl_items.len() >= narrow_items.required_count()
+                                                && narrow_items
+                                                    .iter()
+                                                    .zip(decl_items.iter())
+                                                    .all(|(n_el, d_el)| elem_ok(self, n_el, d_el))
+                                        }
+                                        Ty::OpenTuple(ot) => {
+                                            narrow_items.len() >= ot.min_len
+                                                && narrow_items.iter().enumerate().all(|(pos, n_el)| {
+                                                    let d_el = ot.head.get(pos).unwrap_or(&ot.rest);
+                                                    elem_ok(self, n_el, d_el)
+                                                })
+                                        }
+                                        Ty::ArrayMin(arr, min) => {
+                                            narrow_items.len() >= *min
+                                                && match arr.inner() {
+                                                    Ty::Array(d_el) => narrow_items.iter().all(|n_el| elem_ok(self, n_el, d_el.as_ref())),
+                                                    _ => true,
+                                                }
+                                        }
+                                        Ty::Array(d_el) => narrow_items.iter().all(|n_el| elem_ok(self, n_el, d_el.as_ref())),
+                                        _ => false,
+                                    })
+                                    .collect()
+                            }
+                            Ty::ArrayMin(_, min) => {
+                                let min = *min;
+                                (0..objects.len())
+                                    .filter(|i| match objects[*i].peel_opt() {
+                                        Ty::Tuple(decl_items) => decl_items.len() >= min,
+                                        Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) => true,
+                                        _ => false,
+                                    })
+                                    .collect()
+                            }
+                            Ty::OpenTuple(ot) => {
+                                let min = ot.min_len;
+                                (0..objects.len())
+                                    .filter(|i| match objects[*i].peel_opt() {
+                                        Ty::Tuple(decl_items) => decl_items.len() >= min,
+                                        Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) => true,
+                                        _ => false,
+                                    })
+                                    .collect()
+                            }
+                            _ => (0..objects.len())
+                                .filter(|i| matches!(objects[*i].inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_)))
+                                .collect(),
+                        },
+                        Err(_) => (0..objects.len())
+                            .filter(|i| matches!(objects[*i].inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_)))
+                            .collect(),
+                    }
                 } else if record && objects.iter().any(|m| matches!(m.inner(), Ty::Dict(_))) {
                     (0..objects.len()).filter(|i| matches!(objects[*i].inner(), Ty::Dict(_))).collect()
                 } else {
@@ -1810,6 +1891,9 @@ impl<'a> Infer<'a> {
                 }
                 let fits: Vec<usize> = (0..objects.len()).filter(|i| self.extends_type(&l, &objects[*i])).collect();
                 let nominal = !matches!(l.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Dict(_) | Ty::Array(_) | Ty::Tuple(_) | Ty::Fn(_) | Ty::Sum(_) | Ty::Union(_));
+                let shape_sub = matches!(l.inner(), Ty::Shape(_) | Ty::Iface(_))
+                    && (!declared.is_opt() || matches!(l.inner(), Ty::Shape(_)))
+                    && objects.iter().filter(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_))).count() == 1;
                 match fits.as_slice() {
                     // A layout an interface declares is what a class's
                     // instance is erased into, and `instanceof` takes the
@@ -1825,6 +1909,17 @@ impl<'a> Infer<'a> {
                     }
                     [] => opaque = true,
                     fs if nominal && !fs.is_empty() && fs.iter().all(|&i| !self.extends_type(&objects[i], &l)) => proved.push(l),
+                    fs if shape_sub
+                        && !fs.is_empty()
+                        && fs.iter().all(|&i| matches!(objects[i].inner(), Ty::Shape(_) | Ty::Iface(_)) && !self.extends_type(&objects[i], &l)) =>
+                    {
+                        for &i in fs {
+                            if let Ty::Shape(si) | Ty::Iface(si) = objects[i].inner() {
+                                self.viewed.borrow_mut().insert(*si);
+                            }
+                        }
+                        proved.push(l);
+                    }
                     _ => fits.iter().for_each(|i| kept[*i] = true),
                 }
             }
@@ -1882,6 +1977,8 @@ impl<'a> Infer<'a> {
                 }
             }
         }
+        let d_had_lits = !d.lits.is_empty();
+        let d_had_nums = !d.nums.is_empty();
         for lit in d.lits {
             if left.kinds & (1 << 1) != 0 || left.strs.contains(&lit) {
                 out.lits.push(lit);
@@ -1915,7 +2012,18 @@ impl<'a> Infer<'a> {
         let r = self.assemble_union(span, out);
         // Where the check stage holds a value infer's declared type has no
         // part for, it typed something infer did not; nothing is proved.
-        if r == Ty::Never && !impossible {
+        // A primitive narrowing (`typeof x === "number"`) over a type with no
+        // matching primitive member (e.g. a generic `switch (typeof x)` on an
+        // object union or another primitive) proves the branch is unreachable.
+        let primitive_disjoint = left.objects.is_empty()
+            && instance_objects.is_empty()
+            && !left.null
+            && !left.undef
+            && (left.kinds != 0
+                || !left.bools.is_empty()
+                || (!left.strs.is_empty() && !d_had_lits)
+                || (!left.nums.is_empty() && !d_had_nums));
+        if r == Ty::Never && !impossible && !primitive_disjoint {
             return declared.clone();
         }
         r

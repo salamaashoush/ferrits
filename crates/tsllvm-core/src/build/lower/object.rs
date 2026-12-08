@@ -46,12 +46,107 @@ pub fn create<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok((RValue::Use(made), cx.ty, Repr::F64))
 }
 
+/// Lower `Object.isExtensible(v)`.
+///
+/// Answers `false` for primitives and `null`/`undefined`, `true` for
+/// objects/functions/builtins (since `seal`/`freeze`/`preventExtensions` are
+/// compile-time refused here), and a runtime tag check for `unknown`/`any`/`Sum`.
+pub fn is_extensible<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(arg) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return Ok(b.convert(RValue::Use(Operand::Const(Const::Bool(false))), Ty::Bool, Repr::Int, &cx.ty, cx.repr));
+    };
+    let (rv, ty, repr) = b.expr(arg)?;
+    let val = b.materialise(rv, ty.clone(), repr);
+    let is_prim = |t: &Ty| {
+        matches!(
+            t,
+            Ty::Num
+                | Ty::NumSet(_)
+                | Ty::Str
+                | Ty::StrLit(_)
+                | Ty::StrSet(_)
+                | Ty::Bool
+                | Ty::BoolLit(_)
+                | Ty::BigInt
+                | Ty::Symbol
+                | Ty::UniqueSym(_)
+                | Ty::Null
+                | Ty::Undef
+                | Ty::Void
+                | Ty::Never
+        )
+    };
+    let res = if is_prim(ty.inner()) {
+        Operand::Const(Const::Bool(false))
+    } else if matches!(ty.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_)) {
+        let all_prim = match ty.inner() {
+            Ty::Sum(u) => b.a.sums[*u as usize].members.iter().all(is_prim),
+            _ => false,
+        };
+        let all_obj = !ty.is_opt()
+            && match ty.inner() {
+                Ty::Sum(u) => b.a.sums[*u as usize].members.iter().all(|m| !is_prim(m)),
+                _ => false,
+            };
+        if all_prim {
+            Operand::Const(Const::Bool(false))
+        } else if all_obj {
+            Operand::Const(Const::Bool(true))
+        } else {
+            let out = b.temp(Ty::Bool, Repr::Int);
+            let join = b.fresh();
+            let absent = b.is_nullish(val.clone(), &ty);
+            let (nullish_bb, tagged_bb) = (b.fresh(), b.fresh());
+            b.terminate(Term::If { cond: absent, then: nullish_bb, else_: tagged_bb });
+            b.start(nullish_bb);
+            b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+            b.terminate(Term::Goto(join));
+            b.start(tagged_bb);
+            let inner = if *ty.inner() == Ty::Any { Ty::Unknown } else { ty.inner().clone() };
+            let prim_tags: Vec<i64> = b
+                .a
+                .tagged_slots(&inner)
+                .into_iter()
+                .flatten()
+                .filter(|(member, _, _)| is_prim(member))
+                .map(|(_, _, slot_tag)| i64::from(slot_tag))
+                .collect();
+            if prim_tags.is_empty() {
+                b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                b.terminate(Term::Goto(join));
+            } else {
+                let tag = b.into_temp(RValue::SumTag(val), Ty::Num, Repr::Int);
+                let (prim_bb, obj_bb) = (b.fresh(), b.fresh());
+                let arms = prim_tags.into_iter().map(|t| (Const::Int(t), prim_bb)).collect();
+                b.terminate(Term::Switch { scrutinee: tag, arms, default: obj_bb });
+                b.start(prim_bb);
+                b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+                b.terminate(Term::Goto(join));
+                b.start(obj_bb);
+                b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                b.terminate(Term::Goto(join));
+            }
+            b.start(join);
+            Operand::Copy(Place::Local(out))
+        }
+    } else if ty.is_opt() {
+        let absent = b.is_nullish(val, &ty);
+        b.into_temp(RValue::Unary(UnOp::Not, absent), Ty::Bool, Repr::Int)
+    } else {
+        Operand::Const(Const::Bool(true))
+    };
+    Ok(b.convert(RValue::Use(res), Ty::Bool, Repr::Int, &cx.ty, cx.repr))
+}
+
 /// `Object.defineProperty` over properties whose type names one value.
 ///
 /// The arguments are evaluated for what they do and the object is answered,
 /// the property already holding what any descriptor could define it as.
 pub fn define_property<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     if let Some(defined) = define_function_getter(b, &cx)? {
+        return Ok(defined);
+    }
+    if let Some(defined) = define_dict_property(b, &cx)? {
         return Ok(defined);
     }
     let mut target = None;
@@ -71,6 +166,39 @@ pub fn define_property<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Re
     Ok((RValue::Use(v), ty, repr))
 }
 
+/// `Object.defineProperty(dict, key, { value, writable: true, enumerable: true,
+/// configurable: true })` over a record lowers to a plain `dict_set`.
+fn define_dict_property<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RValue, Ty, Repr)>> {
+    let [Some(target_expr), Some(key_expr), Some(desc_expr)] =
+        [0, 1, 2].map(|i| cx.call.arguments.get(i).and_then(|a| a.as_expression()))
+    else {
+        return Ok(None);
+    };
+    let target_ty = b.node_ty(target_expr.node_id());
+    let Ty::Dict(val_ty) = target_ty.inner().clone() else {
+        return Ok(None);
+    };
+    let (rv, ty, repr) = b.expr(target_expr)?;
+    let target = b.materialise(rv, ty.clone(), repr);
+    let target = b.snapshot(
+        target,
+        &ty,
+        repr,
+        b.rest_impure([Some(key_expr), Some(desc_expr)].into_iter()),
+    );
+    let key = b.record_key(key_expr)?;
+    let key = b.snapshot(key, &Ty::Str, Repr::F64, b.rest_impure(std::iter::once(Some(desc_expr))));
+    let (rv, dt, dr) = b.expr(desc_expr)?;
+    let described = b.materialise(rv, dt.clone(), dr);
+    let Some((val_rv, vt, vr)) = b.named_field_value(&described, &dt, "value", cx.span)? else {
+        return err(b.file, cx.span, "`Object.defineProperty` on a record needs a `value` descriptor");
+    };
+    let (val_rv, vt, vr) = b.convert(val_rv, vt, vr, &val_ty, Repr::F64);
+    let val = b.materialise(val_rv, vt, vr);
+    b.dict_set(target.clone(), key, val);
+    Ok(Some(b.convert(RValue::Use(target), ty, repr, &cx.ty, cx.repr)))
+}
+
 /// A getter defined on a function: the getter goes into the function's
 /// table under the accessor's name, where a read of the property finds it
 /// and calls it.
@@ -83,7 +211,18 @@ fn define_function_getter<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RVa
     if !matches!(b.node_ty(function.node_id()).inner(), Ty::Fn(_)) {
         return Ok(None);
     }
-    let Some(name) = crate::infer::written_name(key) else { return Ok(None) };
+    let Some(name) = crate::infer::written_name(key)
+        .or_else(|| match b.a.index_plan(b.scope, key.node_id()) {
+            Some(crate::infer::IndexKey::Named(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .or_else(|| match b.node_ty(key.node_id()).inner() {
+            Ty::StrLit(s) => Some(s.clone()),
+            _ => None,
+        })
+    else {
+        return Ok(None);
+    };
     let accessor = crate::infer::accessor_field(true, &name);
     let Ty::Fn(defined) = cx.ty.inner() else { return Ok(None) };
     let holds = defined.properties.is_some_and(|p| b.a.shapes[p as usize].field(&accessor).is_some());
@@ -92,6 +231,8 @@ fn define_function_getter<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RVa
     }
     let (rv, ty, repr) = b.expr(function)?;
     let target = b.materialise(rv, ty, repr);
+    let (krv, kt, kr) = b.expr(key)?;
+    b.materialise(krv, kt, kr);
     let (rv, dt, dr) = b.expr(descriptor)?;
     let described = b.materialise(rv, dt.clone(), dr);
     let Some((getter, gt, gr)) = b.named_field_value(&described, &dt, "get", cx.span)? else {
@@ -3613,21 +3754,36 @@ impl<'a> Builder<'a> {
         enumerable: Operand,
         configurable: bool,
     ) -> RValue {
+        let mut present = crate::mir::Presence::default();
         let fields = self.a.shapes[shape as usize]
             .fields
             .iter()
-            .map(|f| match f.name.as_str() {
-                "value" => value.clone(),
-                "writable" => Operand::Const(Const::Bool(writable)),
-                "enumerable" => enumerable.clone(),
-                "configurable" => Operand::Const(Const::Bool(configurable)),
+            .enumerate()
+            .map(|(i, f)| match f.name.as_str() {
+                "value" => {
+                    present.set(i);
+                    value.clone()
+                }
+                "writable" => {
+                    present.set(i);
+                    Operand::Const(Const::Bool(writable))
+                }
+                "enumerable" => {
+                    present.set(i);
+                    enumerable.clone()
+                }
+                "configurable" => {
+                    present.set(i);
+                    Operand::Const(Const::Bool(configurable))
+                }
+                "get" | "set" => Operand::Const(Const::Undef),
                 _ => zero_of(&f.ty, f.repr),
             })
             .collect();
         RValue::Object {
             shape,
             fields,
-            present: crate::mir::Presence::all(),
+            present,
             spread: Vec::new(),
             on_stack: false,
         }

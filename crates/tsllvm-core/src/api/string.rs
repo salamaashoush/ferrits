@@ -146,7 +146,7 @@ members! {
         // ICU's normaliser under the four names the standard gives it,
         // which is `runtime/intl.c` because that is the file that has ICU.
         // Outside those four is the `RangeError` node throws.
-        opt0 normalize(Str) -> Str = Lower::Custom(crate::build::lower::string::normalize);
+        opt0 normalize((Opt<Str>)) -> Str = Lower::Custom(crate::build::lower::string::normalize);
     }
 
     "TemplateStringsArray.prototype" {

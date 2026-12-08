@@ -1122,6 +1122,12 @@ impl<'a> Builder<'a> {
         {
             return self.module_property(Dep::Builtin(surface), prop, m.span, m.node_id());
         }
+        if prop == "prototype"
+            && let Some(global) = self.global_name(&m.object)
+            && let Some(surface) = crate::api::surface_name(&format!("{global}.prototype"))
+        {
+            return Ok(self.module_word(Dep::Builtin(surface)));
+        }
         // Math.PI and friends are constants read as properties, not calls.
         if let Some(global) = self.global_name(&m.object)
             && let Some(k) = numeric_constant(&global, prop)
@@ -1998,6 +2004,19 @@ impl<'a> Builder<'a> {
         // untagged to. What comes out is one type, which is what checking
         // established before it got here.
         if matches!(base, Ty::Sum(_)) {
+            if node.is_some_and(|n| self.a.described_reads.contains(&n)) {
+                let (brv, bt, br) = self.convert(RValue::Use(o), ot, _or, &Ty::Unknown, Repr::F64);
+                let boxed = self.materialise(brv, bt, br);
+                let key = Operand::Const(Const::Str(self.intern(prop)));
+                let getter = self.property_getter(&Ty::Unknown)?;
+                let rv = self.user_call(
+                    getter,
+                    vec![boxed, key, Operand::Const(Const::Int(1))],
+                    Ty::Unknown,
+                    Repr::F64,
+                );
+                return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
+            }
             let want = ty.clone();
             let subject = o.clone();
             return self.dispatch_members(o, &base, ty, repr, span, |b, value, member| {
@@ -2779,15 +2798,24 @@ impl<'a> Builder<'a> {
                 self.start(join);
                 return Ok((RValue::Use(Operand::Copy(Place::Local(output))), ty, repr));
             }
+            if let Some(name) = self.evaluated_index_key(index)? {
+                return self.member_on((o, ot, _or), &name, node, span);
+            }
             if let Ty::Iface(view) = ot.inner()
                 && self.a.cast_reads.contains(&node)
             {
-                let key = self.record_key(index)?;
+                let (krv, kt, kr) = self.expr(index)?;
+                let key = self.materialise(krv, kt.clone(), kr);
+                if matches!(kt.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
+                    return Ok(self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr));
+                }
+                let key = if kt.is_str() && !kt.is_opt() {
+                    key
+                } else {
+                    self.to_string_op(key, &kt, kr, index.span())?
+                };
                 let rv = self.view_index_get(o, *view, key);
                 return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
-            }
-            if let Some(name) = self.evaluated_index_key(index)? {
-                return self.member_on((o, ot, _or), &name, node, span);
             }
             if let Ty::Class(cname) = ot.inner()
                 && self.a.classes.get(cname).is_some_and(|ci| ci.open)
@@ -2832,10 +2860,43 @@ impl<'a> Builder<'a> {
                 RValue::Call { func: Callee::Static(which.to_string()), args: vec![o, i] };
             return Ok((rv, ty, repr));
         }
+        if matches!(ot.inner(), Ty::Union(_) | Ty::Sum(_))
+            && !self.a.described_reads.contains(&node)
+            && let Some(name) = self.evaluated_index_key(index)?
+        {
+            return self.member_on((o, ot, _or), &name, node, span);
+        }
         if matches!(ot.inner(), Ty::Sum(_)) && self.a.described_reads.contains(&node) {
-            let key = self.record_key(index)?;
+            let (krv, kt, kr) = self.expr(index)?;
+            let key = self.materialise(krv, kt.clone(), kr);
             let (brv, bt, br) = self.convert(RValue::Use(o), ot, _or, &Ty::Unknown, Repr::F64);
             let boxed = self.materialise(brv, bt, br);
+            if matches!(kt.inner(), Ty::Symbol | Ty::UniqueSym(_)) {
+                let absent = self.into_temp(
+                    RValue::Binary(BinOp::Eq, boxed, Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (bad, ok) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: absent, then: bad, else_: ok });
+                self.start(bad);
+                let sym = self.intern("Symbol");
+                let throws = self.rt_call(
+                    "ts_null_read",
+                    vec![Operand::Const(Const::Int(0)), Operand::Const(Const::Str(sym))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(throws));
+                self.terminate(Term::Unreachable);
+                self.start(ok);
+                return Ok(self.convert(RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64, &ty, repr));
+            }
+            let key = if kt.is_str() && !kt.is_opt() {
+                key
+            } else {
+                self.to_string_op(key, &kt, kr, index.span())?
+            };
             let getter = self.property_getter(&Ty::Unknown)?;
             let rv = self.user_call(
                 getter,

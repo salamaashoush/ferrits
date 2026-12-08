@@ -216,6 +216,7 @@ members! {
         // than a function that answers false, which is why `connected` says
         // `_` here: `boolean | undefined` is what it would have to be.
         prop connected() -> (Opt<Bool>) = Lower::Const(U);
+        prop isBun() -> (Opt<Bool>) = Lower::Const(U);
         fn disconnect() -> Void = Lower::Todo;
         fn send(Str) -> Bool = Lower::Todo;
         // Node's own `.env` parser, which is neither dotenv's nor a line

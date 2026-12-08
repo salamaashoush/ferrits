@@ -4644,7 +4644,17 @@ impl<'a> Infer<'a> {
             .arguments
             .iter()
             .filter_map(|a| a.as_expression())
-            .map(|e| written_name(settled(self.sem(), e)))
+            .enumerate()
+            .map(|(i, e)| {
+                if let Some(name) = written_name(settled(self.sem(), e)) {
+                    return Some(name);
+                }
+                if let Some(Ty::StrLit(s)) = args.get(i).map(Ty::inner) {
+                    self.set_index_key(e.node_id(), s.clone());
+                    return Some(s.clone());
+                }
+                None
+            })
             .collect();
         let opts: Vec<Vec<(String, String)>> = c
             .arguments
@@ -8875,7 +8885,7 @@ impl<'a> Infer<'a> {
                             self.tc_expr(e, None);
                         }
                     }
-                    return ft.ret.clone();
+                    return Ty::Error;
                 }
                 Ok(Some((i, Some(inst)))) => {
                     matched = Some(inst.ret.clone()).filter(|r| *r != ft.ret);

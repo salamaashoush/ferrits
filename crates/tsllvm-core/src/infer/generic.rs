@@ -1853,10 +1853,17 @@ impl<'a> Infer<'a> {
     pub(super) fn instantiate_fn(
         &mut self,
         g: &GenericFn<'a>,
-        args: HashMap<String, Ty>,
+        mut args: HashMap<String, Ty>,
         over: &[(usize, Ty)],
     ) -> Option<String> {
         if self.member_read_pending { return None; }
+        for p in &g.params {
+            if let Some(t) = args.get(&p.name).cloned() {
+                let settled = args.clone();
+                let t = self.unknown_at_constraint(p, g.file, &settled, t);
+                args.insert(p.name.clone(), t);
+            }
+        }
         // The layout a parameter was handed is part of what picks a body, the
         // same way a type argument is: two call sites passing different
         // layouts to one structural parameter need two bodies.

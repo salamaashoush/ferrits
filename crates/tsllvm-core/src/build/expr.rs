@@ -1136,6 +1136,38 @@ impl<'a> Builder<'a> {
         if let (Ty::Tuple(from), Ty::Tuple(to)) = (&ty, want)
             && from.as_slice() != to.as_slice()
         {
+            if let (Some(&source), Some(&shape)) = (
+                self.a.tuple_shape.get(from.as_slice()),
+                self.a.tuple_shape.get(to.as_slice()),
+            ) && from.len() <= to.len()
+                && from.required_count() >= to.required_count()
+            {
+                let from = from.clone();
+                let to = to.clone();
+                let src_op = self.materialise(rv, ty.clone(), repr);
+                let Some(base) = src_op.local() else {
+                    self.refuse("tuple views with different element storage need read and write adapters");
+                    return (RValue::Use(src_op), ty, repr);
+                };
+                let length = self.tuple_length(&src_op, &from);
+                let mut fields = Vec::with_capacity(to.len());
+                for (index, to_ty) in to.iter().enumerate() {
+                    if let Some(held_ty) = from.get(index) {
+                        let load = RValue::Load(Place::Field {
+                            base,
+                            index: index as u32,
+                            owner: FieldOwner::Tuple(source),
+                        });
+                        let held = self.into_temp(load, held_ty.clone(), Repr::F64);
+                        let (crv, ct, cr) = self.convert(RValue::Use(held), held_ty.clone(), Repr::F64, to_ty, Repr::F64);
+                        fields.push(self.materialise(crv, ct, cr));
+                    } else {
+                        fields.push(zero_of(to_ty, Repr::F64));
+                    }
+                }
+                let tuple = RValue::Tuple { shape, items: fields, length, on_stack: false };
+                return (tuple, want.clone(), wr);
+            }
             self.refuse("tuple views with different element storage need read and write adapters");
             return (rv, ty, repr);
         }
@@ -1223,7 +1255,7 @@ impl<'a> Builder<'a> {
                     !crate::ty::describable(from)
                         || (crate::rt::any_kind(from, false) == 9 && !self.is_described_id(from.inner()))
                 } else {
-                    self.graph.unit(self.file).program.source_type.is_javascript()
+                    true
                 })
         {
             let from = (**from).clone();
@@ -1236,6 +1268,56 @@ impl<'a> Builder<'a> {
                     (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                 }
             };
+        }
+        // An empty `Map<never, _>` or `Set<never>` rebuilt with the target's
+        // key kind and element ops, or a `Map<K, never>` adopting value ops.
+        if !ty.is_opt() && !want.is_opt() {
+            match (ty.inner(), want.inner()) {
+                (Ty::Map(ak, _), Ty::Map(bk, bv)) if **ak == Ty::Never && **bk != Ty::Never => {
+                    let _ = self.materialise(rv, ty.clone(), repr);
+                    let kind = crate::build::lower::collection::key_kind(bk);
+                    let kops = if kind == 2 || bk.is_bool() {
+                        super::elem_ops_operand(bk)
+                    } else {
+                        Operand::Const(Const::Undef)
+                    };
+                    let made = self.rt_call(
+                        "ts_map_new",
+                        vec![Operand::Const(Const::Int(kind)), kops, super::elem_ops_operand(bv)],
+                        want.clone(),
+                        Repr::F64,
+                    );
+                    return (made, want.clone(), wr);
+                }
+                (Ty::Map(_, av), Ty::Map(_, bv)) if **av == Ty::Never && **bv != Ty::Never => {
+                    let value = self.materialise(rv, ty.clone(), repr);
+                    let adopt = self.rt_call(
+                        "ts_map_adopt_values",
+                        vec![value.clone(), super::elem_ops_operand(bv)],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(adopt));
+                    return (RValue::Use(value), want.clone(), wr);
+                }
+                (Ty::Set(a), Ty::Set(b)) if **a == Ty::Never && **b != Ty::Never => {
+                    let _ = self.materialise(rv, ty.clone(), repr);
+                    let kind = crate::build::lower::collection::key_kind(b);
+                    let kops = if kind == 2 || b.is_bool() {
+                        super::elem_ops_operand(b)
+                    } else {
+                        Operand::Const(Const::Undef)
+                    };
+                    let made = self.rt_call(
+                        "ts_map_new",
+                        vec![Operand::Const(Const::Int(kind)), kops, super::elem_ops_operand(&Ty::Void)],
+                        want.clone(),
+                        Repr::F64,
+                    );
+                    return (made, want.clone(), wr);
+                }
+                _ => {}
+            }
         }
         // In JS units, a record whose value type differs in representation
         // from a typed target record converts each entry via `record_convert`.
@@ -1416,7 +1498,11 @@ impl<'a> Builder<'a> {
                             let target = self.a.target;
                             let direct = to.contains(m)
                                 || crate::ty::shape_tagged(&w, &to).then(|| crate::ty::unknown_member_for(m)).flatten().is_some_and(|u| to.contains(&u))
-                                || to.iter().any(|y| m.assignable_to(y) && crate::ty::member_word_same(m, y, target));
+                                || to.iter().any(|y| {
+                                    (m.assignable_to(y)
+                                        || matches!((m, y), (Ty::Fn(_), Ty::Fn(_)) if relation.compatible(m, y)))
+                                        && crate::ty::member_word_same(m, y, target)
+                                });
                             let via = (!direct)
                                 .then(|| to.iter().find(|y| self.discriminants_agree(m, y) && relation.member_converts(m, y)).cloned())
                                 .flatten();
@@ -1515,8 +1601,23 @@ impl<'a> Builder<'a> {
                             // both sound, so it is compared here too rather
                             // than assumed from the assignability.
                             let by_width = || {
+                                let boxed = std::cell::RefCell::default();
+                                let assuming = std::cell::RefCell::default();
+                                let widened = std::cell::RefCell::default();
+                                let viewed = std::cell::RefCell::default();
+                                let relation = crate::relation::TypeRelation {
+                                    a: self.a,
+                                    boxed: &boxed,
+                                    assuming: &assuming,
+                                    widened: &widened,
+                                    viewed: &viewed,
+                                    no_views: true,
+                                    type_level: false,
+                                    js_erased: false,
+                                };
                                 t.iter().find(|(n, s, _)| {
-                                    m.assignable_to(n)
+                                    (m.assignable_to(n)
+                                        || matches!((m, n), (Ty::Fn(_), Ty::Fn(_)) if relation.compatible(m, n)))
                                         && s == ms
                                         && self.discriminants_agree(m, n)
                                         && crate::ty::member_word_same(m, n, self.a.target)
@@ -1770,6 +1871,55 @@ impl<'a> Builder<'a> {
                     (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                 });
             }
+            // A sum of sync iterables where an `Iterable<T>` (`Ty::Gen`) is
+            // wanted: dispatch each member through `convert` (generators as
+            // themselves, arrays/sets/maps/strings/iterators wrapped in
+            // `ts_gen_over_iter`).
+            if let (Ty::Sum(_), Ty::Gen(..)) = (&g, want)
+                && !ty.is_opt()
+                && !self.guarded
+                && self.a.tagged_members(&g).is_some_and(|members| {
+                    let boxed = std::cell::RefCell::default();
+                    let assuming = std::cell::RefCell::default();
+                    let widened = std::cell::RefCell::default();
+                    let viewed = std::cell::RefCell::default();
+                    let relation = crate::relation::TypeRelation {
+                        a: self.a,
+                        boxed: &boxed,
+                        assuming: &assuming,
+                        widened: &widened,
+                        viewed: &viewed,
+                        no_views: true,
+                        type_level: false,
+                        js_erased: false,
+                    };
+                    !members.is_empty()
+                        && members.iter().all(|m| {
+                            matches!(
+                                m,
+                                Ty::Gen(..)
+                                    | Ty::Array(_)
+                                    | Ty::ArrayMin(..)
+                                    | Ty::OpenTuple(_)
+                                    | Ty::Set(_)
+                                    | Ty::Map(..)
+                                    | Ty::Iter(_)
+                                    | Ty::Str
+                            ) && relation.compatible(m, want)
+                        })
+                })
+            {
+                let value = self.materialise(rv, ty.clone(), repr);
+                let walked = want.clone();
+                let span = self.span;
+                let read = self.dispatch_members(value, &g, walked.clone(), wr, span, |b, held, member| {
+                    Ok(b.convert(RValue::Use(held), member, Repr::F64, &walked, wr))
+                });
+                return read.unwrap_or_else(|e| {
+                    self.record(e);
+                    (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
+                });
+            }
             // A value that is what a promise settles with on one path and a
             // promise of it on another, where the promise is wanted: the
             // promise as it is, and the value settled into one. Only a
@@ -2010,22 +2160,45 @@ impl<'a> Builder<'a> {
             // where an `Iterable<T>` is declared: a generator stepping the
             // value's own cursor, so the walk sees what the collection holds
             // as it goes.
-            (Ty::Gen(..), Ty::Array(_) | Ty::Set(_) | Ty::Map(..) | Ty::Iter(_) | Ty::Str) => {
+            (
+                Ty::Gen(..),
+                Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) | Ty::Set(_) | Ty::Map(..) | Ty::Iter(_) | Ty::Str,
+            ) => {
                 let source = self.materialise(rv, ty.clone(), repr);
-                let (cursor, elem) = match ty.inner() {
-                    Ty::Array(e) => (self.rt_call("ts_iter_new", vec![source], Ty::Iter(Arc::clone(e)), Repr::F64), (**e).clone()),
+                let (cursor, elem, from_array) = match ty.inner() {
+                    Ty::Array(e) => (
+                        self.rt_call("ts_iter_new", vec![source], Ty::Iter(Arc::clone(e)), Repr::F64),
+                        (**e).clone(),
+                        true,
+                    ),
+                    Ty::ArrayMin(arr, _) => match arr.inner() {
+                        Ty::Array(e) => (
+                            self.rt_call("ts_iter_new", vec![source], Ty::Iter(Arc::clone(e)), Repr::F64),
+                            (**e).clone(),
+                            true,
+                        ),
+                        _ => unreachable!("`ArrayMin` wraps an array"),
+                    },
+                    Ty::OpenTuple(o) => match o.array.inner() {
+                        Ty::Array(e) => (
+                            self.rt_call("ts_iter_new", vec![source], Ty::Iter(Arc::clone(e)), Repr::F64),
+                            (**e).clone(),
+                            true,
+                        ),
+                        _ => unreachable!("`OpenTuple` carries an array"),
+                    },
                     Ty::Str => {
                         let points = self.rt_call("ts_str_chars", vec![source], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
                         let points = self.materialise(points, Ty::Array(Arc::new(Ty::Str)), Repr::F64);
-                        (self.rt_call("ts_iter_new", vec![points], Ty::Iter(Arc::new(Ty::Str)), Repr::F64), Ty::Str)
+                        (self.rt_call("ts_iter_new", vec![points], Ty::Iter(Arc::new(Ty::Str)), Repr::F64), Ty::Str, false)
                     }
-                    Ty::Iter(e) => (RValue::Use(source), (**e).clone()),
+                    Ty::Iter(e) => (RValue::Use(source), (**e).clone(), false),
                     collection => {
                         use crate::build::lower::collection::Walk;
                         let walk = if matches!(collection, Ty::Map(..)) { Walk::Entries } else { Walk::Values };
                         match self.map_view_iterator(source, &ty, walk, self.span) {
                             Ok((rv, out)) => match out.inner().clone() {
-                                Ty::Iter(e) => (rv, Arc::unwrap_or_clone(e)),
+                                Ty::Iter(e) => (rv, Arc::unwrap_or_clone(e), false),
                                 _ => unreachable!("a table's cursor is an iterator"),
                             },
                             Err(e) => {
@@ -2036,14 +2209,93 @@ impl<'a> Builder<'a> {
                     }
                 };
                 let cursor = self.materialise(cursor, Ty::Iter(Arc::new(elem.clone())), Repr::F64);
-                let widen = elem.is_num() && self.elem_r(&elem) == Repr::Int && matches!(ty.inner(), Ty::Array(_));
+                let widen = elem.is_num() && self.elem_r(&elem) == Repr::Int && from_array;
                 let walked = self.rt_call(
                     "ts_gen_over_iter",
-                    vec![cursor, Operand::Const(Const::ElemOps(elem)), Operand::Const(Const::Int(i64::from(widen)))],
+                    vec![cursor, Operand::Const(Const::ValueOps(elem)), Operand::Const(Const::Int(i64::from(widen)))],
                     want.clone(),
                     Repr::F64,
                 );
                 (walked, want.clone(), Repr::F64)
+            }
+            // A stateless compiled pattern literal (`Ty::Regex`, held as an
+            // interned `"/source/flags"` string) where a `RegExp` object is
+            // expected: use the compiled matcher when known, or construct via
+            // `ts_regexp_new`.
+            (Ty::RegExp, Ty::Regex) => {
+                if let RValue::Use(Operand::Const(Const::Str(idx))) = &rv {
+                    let text = self.strings[*idx as usize].clone();
+                    if let Some(rest) = text.strip_prefix('/')
+                        && let Some((src, flags)) = rest.rsplit_once('/')
+                    {
+                        if let Some(i) = self
+                            .a
+                            .regexes
+                            .iter()
+                            .position(|re| re.source == src && re.flags.text() == flags)
+                        {
+                            return self.compiled_regexp(i as u32);
+                        }
+                        let pat = self.intern(src);
+                        let flg = self.intern(flags);
+                        let made = self.rt_call(
+                            "ts_regexp_new",
+                            vec![Operand::Const(Const::Str(pat)), Operand::Const(Const::Str(flg))],
+                            Ty::RegExp,
+                            Repr::F64,
+                        );
+                        return (made, Ty::RegExp, Repr::F64);
+                    }
+                }
+                let s = self.materialise(rv, Ty::Regex, repr);
+                let slash_str = self.intern("/");
+                let slash_i = self.rt_call(
+                    "ts_str_last_index_of",
+                    vec![
+                        s.clone(),
+                        Operand::Const(Const::Str(slash_str)),
+                        Operand::Const(Const::F64(f64::NAN.to_bits())),
+                    ],
+                    Ty::Num,
+                    Repr::Int,
+                );
+                let slash_i = self.into_temp(slash_i, Ty::Num, Repr::Int);
+                let slash_f = self.into_temp(
+                    RValue::Cast { op: CastOp::IntToF64, val: slash_i },
+                    Ty::Num,
+                    Repr::F64,
+                );
+                let after_slash = self.into_temp(
+                    RValue::Binary(BinOp::Add, slash_f.clone(), Operand::Const(Const::F64(1.0f64.to_bits()))),
+                    Ty::Num,
+                    Repr::F64,
+                );
+                let pat = self.rt_call(
+                    "ts_str_slice",
+                    vec![
+                        s.clone(),
+                        Operand::Const(Const::F64(1.0f64.to_bits())),
+                        slash_f,
+                        Operand::Const(Const::Int(1)),
+                    ],
+                    Ty::Str,
+                    Repr::F64,
+                );
+                let pat = self.into_temp(pat, Ty::Str, Repr::F64);
+                let flags = self.rt_call(
+                    "ts_str_slice",
+                    vec![
+                        s,
+                        after_slash,
+                        Operand::Const(Const::F64(0.0f64.to_bits())),
+                        Operand::Const(Const::Int(0)),
+                    ],
+                    Ty::Str,
+                    Repr::F64,
+                );
+                let flags = self.into_temp(flags, Ty::Str, Repr::F64);
+                let made = self.rt_call("ts_regexp_new", vec![pat, flags], Ty::RegExp, Repr::F64);
+                (made, Ty::RegExp, Repr::F64)
             }
             // A stream where an `AsyncIterable` is wanted: an async generator
             // whose step is the stream's own read, so the loop over it is the
@@ -2242,7 +2494,10 @@ impl<'a> Builder<'a> {
                 .unwrap_or_else(|_| unreachable!("a layout the analysis holds has an order to walk"));
                 (RValue::Use(d), want.clone(), Repr::F64)
             }
-            (Ty::Class(_), Ty::Class(_)) => (rv, want.clone(), wr),
+            (Ty::Class(_), Ty::Class(_))
+            | (Ty::Array(_), Ty::Array(_))
+            | (Ty::Map(..), Ty::Map(..))
+            | (Ty::Set(_), Ty::Set(_)) => (rv, want.clone(), wr),
             // A union and one of its members are the same pointer. Narrowing
             // has decided which layout it is and widening back forgets it
             // again; neither moves anything. Falling through instead kept the
@@ -3472,8 +3727,20 @@ impl<'a> Builder<'a> {
             (Ty::Str | Ty::StrLit(_) | Ty::StrSet(_), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) => true,
             (Ty::Num | Ty::NumSet(_), Ty::Num | Ty::NumSet(_)) => true,
             (Ty::Bool | Ty::BoolLit(_), Ty::Bool | Ty::BoolLit(_)) => true,
-            (Ty::Class(a), Ty::Class(b)) if a == b || self.a.descends(a, b) || self.a.descends(b, a) => true,
-            (Ty::Shape(a), Ty::Shape(b)) => crate::relation::shapes_same_layout(self.a, *a, *b),
+            (Ty::Class(a), Ty::Class(b))
+                if a == b || self.a.descends(a, b) || self.a.descends(b, a) || self.same_word(from, to) =>
+            {
+                true
+            }
+            (Ty::Shape(a), Ty::Shape(b)) => {
+                crate::relation::shapes_same_layout(self.a, *a, *b)
+                    || self.a.widened.get(b).is_some_and(|w| w.contains(a))
+            }
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                a.len() == b.len()
+                    && a.required_count() == b.required_count()
+                    && a.iter().zip(b.iter()).all(|(x, y)| self.same_array_repr(x, y))
+            }
             _ => false,
         }
     }
@@ -3607,6 +3874,10 @@ impl<'a> Builder<'a> {
                 // not a view of the function as an options object.
                 match ty.inner() {
                     Ty::Fn(_) => members.iter().find(|m| matches!(m, Ty::Fn(_)) && relation.compatible(ty, m)),
+                    Ty::Class(c) => members.iter().find(|m| {
+                        matches!(m, Ty::Iface(b) if self.a.view_classes.read().unwrap().contains(&(c.clone(), *b)))
+                            && relation.member_converts(ty, m)
+                    }),
                     _ => None,
                 }
                 .or_else(|| members.iter().find(|m| self.discriminants_agree(ty, m) && relation.member_converts(ty, m)))

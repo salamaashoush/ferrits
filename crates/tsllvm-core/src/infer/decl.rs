@@ -11,6 +11,28 @@ use super::*;
 use super::ALIAS_DEPTH;
 
 #[derive(Default)]
+pub(super) struct TupleBuilder {
+    pub(super) head: crate::ty::TupleTy,
+    pub(super) variadic_elems: Vec<Ty>,
+    pub(super) tail: Vec<(Ty, bool)>,
+    pub(super) min_len: usize,
+    pub(super) open: bool,
+}
+
+impl TupleBuilder {
+    pub(super) fn push(&mut self, ty: Ty, optional: bool) {
+        if self.open {
+            if !optional {
+                self.min_len += 1;
+            }
+            self.tail.push((ty, optional));
+        } else {
+            self.head.push(ty, optional);
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct LayoutOptions {
     pub(super) iface: bool,
     pub(super) null_proto: bool,
@@ -1072,11 +1094,12 @@ impl<'a> Infer<'a> {
                 .or_else(|| crate::api::find(m, prop).and_then(|member| self.api_value_type(member, span)))
                 // A namespace inside the module, held as a value the way the
                 // module itself is: `process.report` tested before it is
-                // called, or bound to a name. Only where the table has nothing
-                // at the name, `process.memoryUsage` being a function with a
-                // surface under it and not an object.
+                // called, or bound to a name, and `process.hrtime` whose
+                // callable lowering has no value form while carrying the
+                // `process.hrtime` nested surface (`bigint`). `process.memoryUsage`
+                // still answers its `Fn` type from `api_value_type` above.
                 .or_else(|| {
-                    crate::api::find(m, prop).is_none().then(|| crate::api::nested_surface(m, prop)).flatten()
+                    crate::api::nested_surface(m, prop)
                         .map(|ns| Ty::Module(Dep::Builtin(ns)))
                 })
             {
@@ -3608,11 +3631,21 @@ impl<'a> Infer<'a> {
         let joined = self.assemble_union(Span::default(), u);
         // A union with no cell to hold it is not a type a parameter can have,
         // and `sum_slots` is what says so: seven tags, and a member that is
-        // neither a pointer nor a number has no slot at all.
+        // neither a pointer nor a number has no slot at all. Where every
+        // member boxes into `unknown`, widen to `unknown` as `assemble_union`
+        // does for oversized unions.
         match joined.inner() {
             Ty::Sum(i) => {
                 let ms = self.a.sums[*i as usize].members.clone();
-                crate::ty::sum_slots(&ms).map(|_| joined.clone())
+                if crate::ty::sum_slots(&ms).is_some() {
+                    Some(joined.clone())
+                } else if ms.iter().all(|m| {
+                    *m == Ty::Unknown || *m == Ty::Described || self.compatible(m, &Ty::Unknown)
+                }) {
+                    Some(Ty::Unknown)
+                } else {
+                    None
+                }
             }
             _ => Some(joined),
         }
@@ -3829,7 +3862,7 @@ impl<'a> Infer<'a> {
 
     /// Containers give recursion a finite representation: their element type
     /// can refer to a reserved union without embedding that union's layout.
-    fn in_type_container(&mut self, resolve: impl FnOnce(&mut Self) -> Ty) -> Ty {
+    fn in_type_container<R>(&mut self, resolve: impl FnOnce(&mut Self) -> R) -> R {
         self.type_container_depth += 1;
         let ty = resolve(self);
         self.type_container_depth -= 1;
@@ -5111,13 +5144,21 @@ impl<'a> Infer<'a> {
             let t = self.resolve(g.body);
             self.type_params.pop();
             self.file = save;
-            let provisional = self.base_unfilled || self.key_unnamed;
+            let key_unnamed = self.key_unnamed;
+            let provisional = self.base_unfilled || key_unnamed;
             self.base_unfilled = outer_unfilled || self.base_unfilled;
             self.key_unnamed = outer_unnamed || self.key_unnamed;
             let reserved = if outermost { self.instances_open.remove(&id).flatten() } else { None };
             let held = if outermost { self.instances_held.remove(&id).and_then(|(_, sum)| sum) } else { None };
             if let Some(index) = held {
-                let mut members = self.a.tagged_members(t.inner()).unwrap_or_else(|| vec![t.inner().clone()]);
+                let mut members = match t.inner() {
+                    Ty::Union(u) => self.a.unions[*u as usize]
+                        .members
+                        .iter()
+                        .map(|(_, o)| self.a.member_ty(o))
+                        .collect(),
+                    inner => self.a.tagged_members(inner).unwrap_or_else(|| vec![inner.clone()]),
+                };
                 if let Ty::Opt(_, nullish) = &t {
                     if nullish.null { members.push(Ty::Null); }
                     if nullish.undef { members.push(Ty::Undef); }
@@ -5129,10 +5170,16 @@ impl<'a> Infer<'a> {
                 // A sum is the reservation itself, so the two are one type;
                 // anything else is what the reservation holds one of.
                 let answer = if matches!(t.inner(), Ty::Sum(_)) && !t.is_opt() { Ty::Sum(index) } else { t };
-                if let Some(log) = &mut self.fresh_instances {
-                    log.push(id.clone());
+                if !key_unnamed
+                    && !self.member_read_pending
+                    && self.errors.len() == errs_before
+                    && answer != Ty::Error
+                {
+                    if let Some(log) = &mut self.fresh_instances {
+                        log.push(id.clone());
+                    }
+                    self.alias_sums.insert(id, (answer.clone(), None));
                 }
-                self.alias_sums.insert(id, (answer.clone(), None));
                 return answer;
             }
             let can_cache = outermost
@@ -5239,7 +5286,7 @@ impl<'a> Infer<'a> {
             // the flag made `Mapper<number>` a layout, and no class was one.
             self.a.shapes.push(Shape {
                 name: Some(name.to_string()),
-                iface: true,
+                iface: Self::all_methods(&d.body.body),
                 ..Default::default()
             });
             idx
@@ -5342,7 +5389,7 @@ impl<'a> Infer<'a> {
                 let own_index = self.signature_index(&d.body.body);
                 let index_value = self.merge_index_value(own_index, inherited_index, d.span);
                 self.a.shapes[idx as usize].index_value = index_value.clone();
-                let own = self.signature_fields(&d.body.body);
+                let own = self.in_type_container(|this| this.signature_fields(&d.body.body));
                 let brands = self.brands_of(&d.body.body);
                 self.cur_shape = outer;
                 // The base first, which is the order the declaration reads in
@@ -5506,7 +5553,7 @@ impl<'a> Infer<'a> {
         settled: &HashMap<String, Ty>,
         t: Ty,
     ) -> Ty {
-        if t != Ty::Unknown {
+        if !matches!(t, Ty::Unknown | Ty::Any) {
             return t;
         }
         let Some(c) = p.constraint else { return t };
@@ -5662,67 +5709,141 @@ impl<'a> Infer<'a> {
         Some(out)
     }
 
-    /// A spread in a tuple, `...T`: a tuple's elements are spliced in, and
-    /// an array last leaves the tuple open over its element, at the minimum
-    /// it holds. Anything else has no length to put later positions at.
+    /// A spread in a tuple, `...T`: fixed tuples splice directly before any
+    /// variadic spread, and variadic spreads (`T[]`, `ArrayMin`, `OpenTuple`)
+    /// are accepted at any position (leading, middle, or trailing).
     pub(super) fn spread_into_tuple(
         &self,
-        elems: &mut crate::ty::TupleTy,
-        open: &mut Option<(Ty, usize)>,
+        builder: &mut TupleBuilder,
         spread: &Ty,
-        last: bool,
     ) -> Result<(), String> {
-        match spread.inner() {
+        match spread.peel_opt() {
             Ty::Tuple(items) => {
-                elems.extend(items);
+                if builder.open {
+                    for (idx, item) in items.iter().enumerate() {
+                        builder.tail.push((item.clone(), items.is_optional(idx)));
+                    }
+                    builder.min_len += items.required_count();
+                } else {
+                    builder.head.extend(items);
+                }
                 Ok(())
             }
-            // `never[]` is always empty, so spreading it into a tuple adds zero
-            // elements regardless of position.
-            Ty::Array(elem) if **elem == Ty::Never => Ok(()),
-            Ty::Array(elem) if last => {
-                *open = Some(((**elem).clone(), spread.minimum_len()));
+            Ty::OpenTuple(o) => {
+                if builder.open {
+                    for item in o.head.iter() {
+                        builder.variadic_elems.push(item.clone());
+                    }
+                    builder.variadic_elems.push(o.rest.clone());
+                    builder.min_len += o.min_len;
+                } else {
+                    builder.head.extend(&o.head);
+                    builder.variadic_elems.push(o.rest.clone());
+                    builder.min_len += o.min_len.saturating_sub(o.head.required_count());
+                    builder.open = true;
+                }
                 Ok(())
             }
-            other => Err(format!(
-                "a tuple spread needs a tuple; `{}` has no length, so the elements after it are at no fixed offset",
-                self.a.show(other)
-            )),
+            _ => match spread.inner() {
+                // `never[]` is always empty, so spreading it into a tuple adds
+                // zero elements regardless of position.
+                Ty::Array(elem) if **elem == Ty::Never => Ok(()),
+                Ty::Array(elem) => {
+                    builder.open = true;
+                    builder.variadic_elems.push((**elem).clone());
+                    builder.min_len += spread.minimum_len();
+                    Ok(())
+                }
+                other => Err(format!(
+                    "a tuple spread needs a tuple; `{}` has no length, so the elements after it are at no fixed offset",
+                    self.a.show(other)
+                )),
+            },
         }
     }
 
-    /// A tuple once its elements are read. One left open by an array last is
-    /// that array where every fixed position holds its element: the same
-    /// array at run time, with a minimum length an `A[]` does not have.
+    /// A tuple once its elements are read. One left open by a variadic spread
+    /// collapses to `Array`/`ArrayMin` when homogeneous (or when `head` is
+    /// empty), and otherwise to `OpenTupleTy` keeping per-position `head`
+    /// types and the joined rest/tail type.
     pub(super) fn close_tuple(
         &mut self,
-        elems: crate::ty::TupleTy,
-        open: Option<(Ty, usize)>,
+        builder: TupleBuilder,
     ) -> Result<Ty, (String, crate::ty::TupleTy)> {
-        let Some((elem, rest_minimum)) = open else { return Ok(Ty::Tuple(elems)) };
-        let array = Ty::Array(Arc::new(elem.clone()));
-        let minimum = elems.required_count() + rest_minimum;
-        if elems.iter().all(|e| *e == elem) {
+        if !builder.open {
+            return Ok(Ty::Tuple(builder.head));
+        }
+        let minimum = builder.head.required_count() + builder.min_len;
+        let mut rest_members: Vec<Ty> = Vec::with_capacity(builder.variadic_elems.len() + builder.tail.len());
+        rest_members.extend(builder.variadic_elems.iter().cloned());
+        rest_members.extend(builder.tail.iter().map(|(e, _)| e.clone()));
+        let first = rest_members[0].clone();
+        let rest_homogeneous = rest_members.iter().all(|e| *e == first);
+        let rest_ty = if rest_homogeneous {
+            first
+        } else {
+            let mut parts = UnionParts::default();
+            for e in &rest_members {
+                self.collect_member(e.clone(), &mut parts);
+            }
+            let assembled = self.assemble_union(Span::default(), parts);
+            let joined = match assembled.inner() {
+                Ty::Sum(i) => {
+                    let ms = self.a.sums[*i as usize].members.clone();
+                    if crate::ty::sum_slots(&ms).is_none()
+                        && ms.iter().all(|m| {
+                            *m == Ty::Unknown || *m == Ty::Described || self.compatible(m, &Ty::Unknown)
+                        })
+                    {
+                        Ty::Unknown
+                    } else {
+                        assembled
+                    }
+                }
+                _ => assembled,
+            };
+            for e in &rest_members {
+                let _ = self.compatible(e, &joined);
+            }
+            joined
+        };
+        if builder.head.iter().all(|e| *e == rest_ty) {
+            let array = Ty::Array(Arc::new(rest_ty));
             return Ok(if minimum == 0 { array } else { Ty::ArrayMin(Arc::new(array), minimum) });
         }
         // Variadic heterogeneous tuple `[T0, T1, ...U[]]`: stored at runtime as
         // `Array<union(T0, T1, U)>` while retaining per-position head types and
         // trailing rest type for indexing and destructuring.
         let mut parts = UnionParts::default();
-        for e in elems.iter() {
+        for e in builder.head.iter() {
             self.collect_member(e.clone(), &mut parts);
         }
-        self.collect_member(elem.clone(), &mut parts);
-        let joined = self.assemble_union(Span::default(), parts);
-        for e in elems.iter() {
+        self.collect_member(rest_ty.clone(), &mut parts);
+        let assembled = self.assemble_union(Span::default(), parts);
+        let joined = match assembled.inner() {
+            Ty::Sum(i) => {
+                let ms = self.a.sums[*i as usize].members.clone();
+                if crate::ty::sum_slots(&ms).is_none()
+                    && ms.iter().all(|m| {
+                        *m == Ty::Unknown || *m == Ty::Described || self.compatible(m, &Ty::Unknown)
+                    })
+                {
+                    Ty::Unknown
+                } else {
+                    assembled
+                }
+            }
+            _ => assembled,
+        };
+        for e in builder.head.iter() {
             let _ = self.compatible(e, &joined);
         }
-        let _ = self.compatible(&elem, &joined);
+        let _ = self.compatible(&rest_ty, &joined);
         let joined_array = Ty::Array(Arc::new(joined));
         Ok(Ty::OpenTuple(Arc::new(crate::ty::OpenTupleTy {
             array: joined_array,
-            head: elems,
-            rest: elem,
+            head: builder.head,
+            rest: rest_ty,
             min_len: minimum,
         })))
     }
@@ -6356,6 +6477,25 @@ impl<'a> Infer<'a> {
     /// members of a sum, which are the things here that are a set.
     fn set_difference(&mut self, span: Span, name: &str, a: Ty, b: Ty) -> Ty {
         let keep = name == "Extract";
+        if let Ty::Opt(inner, n) = a {
+            let keep_null = n.null && (self.extends(&Ty::Null, &b) == keep);
+            let keep_undef = n.undef && (self.extends(&Ty::Undef, &b) == keep);
+            let inner_ty = Arc::unwrap_or_clone(inner);
+            let inner_left = if matches!(inner_ty, Ty::Null | Ty::Undef) {
+                Ty::Never
+            } else {
+                self.set_difference(span, name, inner_ty, b)
+            };
+            let rest_n = Nullish { null: keep_null, undef: keep_undef };
+            return match (inner_left, rest_n.null, rest_n.undef) {
+                (Ty::Never, false, false) => Ty::Never,
+                (Ty::Never, true, false) => Ty::Null,
+                (Ty::Never, false, true) => Ty::Undef,
+                (Ty::Never, true, true) => Ty::Null.opt_with(rest_n),
+                (t, false, false) => t,
+                (t, _, _) => t.opt_with(rest_n),
+            };
+        }
         if let (Some(xs), Some(ys)) = (a.string_literals(), b.string_literals()) {
             let mut left: Vec<String> =
                 xs.iter().filter(|x| ys.contains(x) == keep).cloned().collect();
@@ -6384,12 +6524,10 @@ impl<'a> Infer<'a> {
         }
         if let Ty::Sum(u) = a.inner() {
             let members = self.a.sums[*u as usize].members.clone();
-            let drop: Vec<Ty> = match b.inner() {
-                Ty::Sum(v) => self.a.sums[*v as usize].members.clone(),
-                other => vec![other.clone()],
-            };
-            let left: Vec<Ty> =
-                members.into_iter().filter(|m| drop.contains(m) == keep).collect();
+            let left: Vec<Ty> = members
+                .into_iter()
+                .filter(|m| self.extends(m, &b) == keep)
+                .collect();
             return match left.len() {
                 0 => Ty::Never,
                 1 => left.into_iter().next().expect("one member"),
@@ -6426,12 +6564,19 @@ impl<'a> Infer<'a> {
             // that is a number, which is `tsc`'s own reading, a member being
             // kept where it is assignable to the filter.
             let fits = |me: &Self, owner: &FieldOwner| -> Option<bool> {
-                let Ty::Shape(i) = b.inner() else { return None };
-                let asked = me.a.shapes.get(*i as usize)?.fields.clone();
-                let has = me.a.member_fields(owner);
-                Some(asked.iter().all(|w| {
-                    has.iter().any(|f| f.name == w.name && me.compatible(&f.ty, &w.ty)) || w.may_be_absent()
-                }))
+                match b.inner() {
+                    Ty::Shape(i) => {
+                        let asked = me.a.shapes.get(*i as usize)?.fields.clone();
+                        let has = me.a.member_fields(owner);
+                        Some(asked.iter().all(|w| {
+                            has.iter().any(|f| f.name == w.name && me.compatible(&f.ty, &w.ty)) || w.may_be_absent()
+                        }))
+                    }
+                    _ => {
+                        let member = me.a.member_ty(owner);
+                        Some(me.extends_type(&member, &b))
+                    }
+                }
             };
             if want.is_empty() {
                 let kept: Option<Vec<(String, FieldOwner)>> = info.members.iter()
@@ -6453,6 +6598,7 @@ impl<'a> Infer<'a> {
                 return match left.len() {
                     0 => Ty::Never,
                     1 => self.a.member_ty(&left[0].1),
+                    n if n == info.members.len() => a,
                     _ => self.union_of(&info.tag, left).unwrap_or_else(|| a.clone()),
                 };
             }
@@ -6465,6 +6611,7 @@ impl<'a> Infer<'a> {
             return match left.len() {
                 0 => Ty::Never,
                 1 => self.a.member_ty(&left[0].1),
+                n if n == info.members.len() => a,
                 _ => self.union_of(&info.tag, left).unwrap_or_else(|| a.clone()),
             };
         }
@@ -8028,57 +8175,34 @@ impl<'a> Infer<'a> {
             }
             TSType::TSParenthesizedType(p) => self.resolve(&p.type_annotation),
             TSType::TSTupleType(t) => {
-                let mut elems = crate::ty::TupleTy::default();
-                let last = t.element_types.len().saturating_sub(1);
-                // Set where a rest last is an array, and read after the loop.
-                let mut open: Option<(Ty, usize)> = None;
-                for (i, m) in t.element_types.iter().enumerate() {
+                let mut builder = TupleBuilder::default();
+                for m in &t.element_types {
                     match m {
                         TSTupleElement::TSOptionalType(o) => {
                             let e = self.resolve(&o.type_annotation);
-                            elems.push(e.opt(), true);
+                            builder.push(e.opt(), true);
                         }
-                        // `[...T, V]`, which is how a tuple is extended
-                        // without writing its elements again. Spliced here, so
-                        // the result is an ordinary fixed-length tuple with an
-                        // ordinary layout and nothing downstream knows a rest
-                        // was written.
-                        //
-                        // The spliced type has to be a tuple: a rest over an
-                        // array has no length, and a tuple whose length is not
-                        // known has no offsets to read its elements at.
-                        //
-                        // A rest last has nothing after it to be at an
-                        // offset, and where the fixed positions hold the
-                        // array's own element type the whole thing is
-                        // `Ty::ArrayMin` over that array: the same array at
-                        // run time, and a type an `A[]` is not assignable to,
-                        // which is the `Source has 0 element(s) but target
-                        // requires 1` that answering the array outright took.
-                        // Effect writes `[A, ...Array<A>]` eighteen times and
-                        // `SchemaAST`'s `Encoding` and `Checks` are two of
-                        // them, which is why `Schema.ts` cascades off it.
-                        //
-                        // A rest of another element type is a tuple whose
-                        // positions read as a union, which is wider than what
-                        // `tsc` gives position zero, and one with elements
-                        // after it has no offsets at all. Both stay refused.
+                        // `[...T, V]`, `[A, ...T]`, `[...T1, ...T2]`: fixed
+                        // tuples splice directly, while variadic spreads
+                        // (`Array`, `ArrayMin`, `OpenTuple`) at any position
+                        // collapse to `Array`/`ArrayMin` when homogeneous (or
+                        // when `head` is empty) and to `OpenTuple` otherwise.
                         TSTupleElement::TSRestType(r) => {
                             let e = self.resolve(&r.type_annotation);
-                            if let Err(message) = self.spread_into_tuple(&mut elems, &mut open, &e, i == last) {
+                            if let Err(message) = self.spread_into_tuple(&mut builder, &e) {
                                 self.err(r.span, message);
                             }
                         }
                         other => match other.as_ts_type() {
                             Some(x) => {
                                 let e = self.resolve(x);
-                                elems.push(e, matches!(x, TSType::TSNamedTupleMember(m) if m.optional));
+                                builder.push(e, matches!(x, TSType::TSNamedTupleMember(m) if m.optional));
                             }
                             None => self.err(t.span, "unsupported tuple element"),
                         },
                     }
                 }
-                match self.close_tuple(elems, open) {
+                match self.close_tuple(builder) {
                     Ok(t) => t,
                     Err((message, elems)) => {
                         self.err(t.span, message);

@@ -3685,7 +3685,8 @@ pub fn describable(elem: &Ty) -> bool {
 /// say, so the array is rebuilt of `unknown`s. A record or a class read at
 /// another type is the same kind of copy, named in `contract.md`.
 pub fn widens_by_copy(elem: &Ty) -> bool {
-    matches!(elem.inner(), Ty::Iface(_)) || (matches!(elem, Ty::Sum(_)) && !describable(elem))
+    matches!(elem.inner(), Ty::Iface(_) | Ty::Tuple(_) | Ty::RegExp)
+        || (matches!(elem, Ty::Sum(_)) && !describable(elem))
 }
 
 /// Whether a value of this type is an object, which has a `constructor`.

@@ -4574,6 +4574,11 @@ impl<'a> Builder<'a> {
             return err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
         };
         if m.has_value() { return self.api_as_value(m, span); }
+        if !m.is_property
+            && let Some(ns) = crate::api::nested_surface(module, name)
+        {
+            return Ok(self.module_word(Dep::Builtin(ns)));
+        }
         // The one property whose type is the asking file's rather than the
         // table's, through the same helper the checker asks.
         let ret = crate::infer::port_property(self.a, self.file, module, name)

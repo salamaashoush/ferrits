@@ -136,6 +136,51 @@ impl TypeRelation<'_> {
                 }
                 (ValueProducer::Generator, from, to)
             }
+            (Ty::Array(from) | Ty::Set(from) | Ty::Iter(from), Ty::Gen(to, to_ret, _)) => {
+                if **to_ret != Ty::Undef {
+                    self.a.value_views.write().unwrap().insert((ValueProducer::Generator, Ty::Undef, (**to_ret).clone()));
+                }
+                (ValueProducer::Generator, from, to)
+            }
+            (Ty::ArrayMin(arr, _), Ty::Gen(to, to_ret, _)) => match arr.inner() {
+                Ty::Array(from) => {
+                    if **to_ret != Ty::Undef {
+                        self.a.value_views.write().unwrap().insert((ValueProducer::Generator, Ty::Undef, (**to_ret).clone()));
+                    }
+                    (ValueProducer::Generator, from, to)
+                }
+                _ => return,
+            },
+            (Ty::OpenTuple(o), Ty::Gen(to, to_ret, _)) => match o.array.inner() {
+                Ty::Array(from) => {
+                    if **to_ret != Ty::Undef {
+                        self.a.value_views.write().unwrap().insert((ValueProducer::Generator, Ty::Undef, (**to_ret).clone()));
+                    }
+                    (ValueProducer::Generator, from, to)
+                }
+                _ => return,
+            },
+            (Ty::Str, Ty::Gen(to, to_ret, _)) => {
+                if **to_ret != Ty::Undef {
+                    self.a.value_views.write().unwrap().insert((ValueProducer::Generator, Ty::Undef, (**to_ret).clone()));
+                }
+                if **to != Ty::Str {
+                    self.a.value_views.write().unwrap().insert((ValueProducer::Generator, Ty::Str, (**to).clone()));
+                    self.compatible(&Ty::Str, &Ty::Unknown);
+                }
+                return;
+            }
+            (Ty::Map(k, v), Ty::Gen(to, to_ret, _)) => {
+                if **to_ret != Ty::Undef {
+                    self.a.value_views.write().unwrap().insert((ValueProducer::Generator, Ty::Undef, (**to_ret).clone()));
+                }
+                let pair = Ty::tuple(vec![(**k).clone(), (**v).clone()]);
+                if pair != **to {
+                    self.a.value_views.write().unwrap().insert((ValueProducer::Generator, pair.clone(), (**to).clone()));
+                    self.compatible(&pair, &Ty::Unknown);
+                }
+                return;
+            }
             _ => return,
         };
         if from != to && **from != Ty::Never {
@@ -342,8 +387,11 @@ impl TypeRelation<'_> {
         let Some((_, ms, _)) = f.iter().find(|(n, _, _)| n == m) else {
             return false;
         };
-        ys.iter()
-            .any(|y| m.assignable_to(y) && t.iter().any(|(n, s, _)| n == y && s == ms))
+        ys.iter().any(|y| {
+            (m.assignable_to(y)
+                || matches!((m, y), (Ty::Fn(f), Ty::Fn(g)) if crate::ty::fn_abi_same(f, g, self.a.target) && self.compatible(m, y)))
+                && t.iter().any(|(n, s, _)| n == y && s == ms)
+        })
             || ys.iter().any(|y| self.member_converts(m, y) && t.iter().any(|(n, s, _)| n == y && s == ms))
     }
 
@@ -472,16 +520,44 @@ impl TypeRelation<'_> {
             }
             // An array, a `Set`, a `Map`, a string or a builtin's iterator
             // where an `Iterable<T>` or an `Iterator<T>` is declared, which is a
-            // generator here: the builder wraps the value's own cursor in one.
-            // At exactly the element it walks, since the wrapper hands each
-            // slot on as it stands, and only where the end may carry nothing.
+            // generator here: the builder wraps the value's own cursor in one
+            // and `value_view` records any element widening for `unpack_tagged`.
             (Ty::Array(e) | Ty::Set(e) | Ty::Iter(e), Ty::Gen(y, r, _)) if !self.type_level => {
-                **e == **y && self.compatible(&Ty::Undef, r)
+                self.compatible(e, y) && self.compatible(&Ty::Undef, r)
             }
-            (Ty::Str, Ty::Gen(y, r, _)) if !self.type_level => **y == Ty::Str && self.compatible(&Ty::Undef, r),
+            (Ty::ArrayMin(arr, _), Ty::Gen(y, r, _)) if !self.type_level => {
+                matches!(arr.inner(), Ty::Array(e) if self.compatible(e, y)) && self.compatible(&Ty::Undef, r)
+            }
+            (Ty::OpenTuple(o), Ty::Gen(y, r, _)) if !self.type_level => {
+                matches!(o.array.inner(), Ty::Array(e) if self.compatible(e, y)) && self.compatible(&Ty::Undef, r)
+            }
+            (Ty::Str, Ty::Gen(y, r, _)) if !self.type_level => {
+                self.compatible(&Ty::Str, y) && self.compatible(&Ty::Undef, r)
+            }
             (Ty::Map(k, v), Ty::Gen(y, r, _)) if !self.type_level => {
-                Ty::tuple(vec![(**k).clone(), (**v).clone()]) == **y && self.compatible(&Ty::Undef, r)
+                let pair = Ty::tuple(vec![(**k).clone(), (**v).clone()]);
+                (!matches!(y.inner(), Ty::Tuple(_)) || pair == **y)
+                    && self.compatible(&pair, y)
+                    && self.compatible(&Ty::Undef, r)
             }
+            // A `Map` or `Set` whose keys and values share identical runtime
+            // storage (or empty `never` maps/sets rebuilt for the target ops).
+            (Ty::Map(ak, av), Ty::Map(bk, bv)) => {
+                if **ak == Ty::Never {
+                    **av == Ty::Never || self.compatible(av, bv)
+                } else {
+                    self.compatible(ak, bk)
+                        && self.held_alike(ak, bk, &mut Seen::default())
+                        && (**av == Ty::Never
+                            || (self.compatible(av, bv) && self.held_alike(av, bv, &mut Seen::default())))
+                }
+            }
+            (Ty::Set(a), Ty::Set(b)) => {
+                **a == Ty::Never || (self.compatible(a, b) && self.held_alike(a, b, &mut Seen::default()))
+            }
+            // A stateless compiled pattern literal where a `RegExp` object is
+            // expected: `build/expr.rs` materialises the `TsRegExp*`.
+            (Ty::Regex, Ty::RegExp) => true,
             // A stream held at a wider chunk type is the same stream: each
             // read is a promise made with the ops its chunks were written
             // with, so the read converts from the type that wrote it, as a
@@ -587,13 +663,32 @@ impl TypeRelation<'_> {
             }
             // A class is a member the same way a shape is, which is what
             // `type AST = Declaration | Null | ...` needs of every arm.
-            (Ty::Class(c), Ty::Union(u)) => self.a.unions[*u as usize]
-                .members
-                .iter()
-                .any(|(_, o)| match o {
+            // A class that satisfies a shape arm of a demotable union marks
+            // that shape viewed so the union demotes to a tagged `Sum` carrying
+            // `Iface(b)` for it.
+            (Ty::Class(c), Ty::Union(u)) => {
+                let info = &self.a.unions[*u as usize];
+                if info.members.iter().any(|(_, o)| match o {
                     FieldOwner::Class(d) => d == c || (self.js_erased && self.a.descends(d, c)),
                     _ => false,
-                }),
+                }) {
+                    return true;
+                }
+                let tag_field = info.tag.clone();
+                let numeric = info.numeric;
+                let class_tag = self
+                    .a
+                    .data_member(got, &tag_field)
+                    .and_then(|t| crate::infer::tag_literal_matching(&t, numeric));
+                let members = info.members.clone();
+                members.iter().any(|(lit, o)| match o {
+                    FieldOwner::Shape(b) => {
+                        class_tag.as_deref().is_none_or(|t| t == lit.as_str())
+                            && self.views(got, *b, false)
+                    }
+                    _ => false,
+                })
+            }
             // Every member of one sum has to be a member of the other, and
             // then the value needs no work at all: the tag in its cell is the
             // member's own and means the same thing in both.
@@ -647,10 +742,10 @@ impl TypeRelation<'_> {
             // object goes in: the array's operations then carry the id.
             (Ty::Array(e), Ty::Unknown) if **e == Ty::Never => true,
             (Ty::Array(e), Ty::Unknown) if crate::ty::widens_by_copy(e) => {
-                if matches!(e.inner(), Ty::Iface(_)) {
-                    self.compatible(e, &Ty::Unknown)
-                } else {
+                if matches!(e.inner(), Ty::Sum(_)) {
                     self.a.tagged_members(e).is_some_and(|members| members.iter().all(|m| self.compatible(m, &Ty::Unknown)))
+                } else {
+                    self.compatible(e, &Ty::Unknown)
                 }
             }
             (Ty::Array(e), Ty::Unknown) => crate::ty::describable(e) && self.describes_slots(e),
@@ -793,9 +888,10 @@ impl TypeRelation<'_> {
             (Ty::Sum(_), Ty::Shape(_) | Ty::Class(_) | Ty::Union(_)) => self.a.tagged_members(got).is_some_and(|ms| {
                 !ms.is_empty() && ms.iter().all(|m| self.compatible(m, want))
             }),
-            // And a sum of things that are walked, into an `AsyncIterable`:
-            // a generator as it is and a stream as the walk over it.
-            (Ty::Sum(_), Ty::AsyncGen(_)) => self.a.tagged_members(got).is_some_and(|ms| {
+            // And a sum of things that are walked, into an `AsyncIterable` or
+            // `Iterable`: a generator as it is and a stream or collection as
+            // the walk over it.
+            (Ty::Sum(_), Ty::AsyncGen(_) | Ty::Gen(..)) => self.a.tagged_members(got).is_some_and(|ms| {
                 !ms.is_empty() && ms.iter().all(|m| self.compatible(m, want))
             }),
             (g, Ty::Sum(_) | Ty::Unknown) => match self.a.tagged_members(want) {
@@ -874,11 +970,12 @@ impl TypeRelation<'_> {
             // `{ model: string, speed: number, ... }[]` without this. A brand
             // on the target is the one thing a layout may not walk into.
             (Ty::Array(a), Ty::Array(b)) => match (a.inner(), b.inner()) {
-                (Ty::Shape(x), Ty::Shape(y)) => {
-                    (a.is_opt() == b.is_opt()
+                (Ty::Shape(x), Ty::Shape(y))
+                    if a.is_opt() == b.is_opt()
                         && self.a.shapes[*y as usize].brands.is_empty()
-                        && self.same_layout(*x, *y, &mut Seen::default()))
-                        || (self.js_erased && self.compatible(a, b))
+                        && self.same_layout(*x, *y, &mut Seen::default()) =>
+                {
+                    true
                 }
                 // An array of a subclass where an array of its base is wanted,
                 // which `tsc` takes because arrays are covariant there. The
@@ -901,15 +998,14 @@ impl TypeRelation<'_> {
                 // `array_convert` in `build/expr.rs`, allocating an empty array
                 // with `T`'s element ops.
                 _ if **a == Ty::Never => true,
-                // In JS units, arrays with compatible elements (or `unknown[]`
-                // narrowed element-wise) convert via `array_convert` (or
-                // zero-copy when both sides share the same slot layout).
-                _ if self.js_erased
-                    && (self.compatible(a, b)
-                        || (**a == Ty::Unknown && self.compatible(b, &Ty::Unknown))) =>
-                {
-                    true
-                }
+                // Arrays with compatible element types cross zero-copy when
+                // they share representation (or when widening describable
+                // elements to `unknown[]` via `arrays_widened`), and convert
+                // element-by-element via `array_convert` otherwise.
+                _ if self.compatible(a, b) => true,
+                // In JS units, `unknown[]` narrowed element-wise converts via
+                // `array_convert` with checked narrowing per element.
+                _ if self.js_erased && **a == Ty::Unknown && self.compatible(b, &Ty::Unknown) => true,
                 _ => false,
             },
             // A class or a witness into a layout of data members: never a
@@ -1257,10 +1353,10 @@ impl TypeRelation<'_> {
             return false;
         }
         // A member of a discriminated union is told apart by the layout
-        // number in its header, which a witness has not got. A sum is not
-        // that: its tag is the member's position, and a witness is a
-        // pointer like the layout was.
-        if self.a.union_shapes.contains(&b) {
+        // number in its header, which a witness has not got. Allow viewing `b`
+        // only when every union holding `b` (and every `Sum` containing one of
+        // those unions) can safely demote to a tagged `Sum` in `apply_views_with`.
+        if self.a.union_shapes.contains(&b) && !self.can_demote_union_shape(b) {
             return false;
         }
         if !self.satisfies_with(got, b, narrowing) {
@@ -1275,6 +1371,79 @@ impl TypeRelation<'_> {
                 self.a.view_classes.write().unwrap().insert((class.clone(), b));
             }
             _ => {}
+        }
+        true
+    }
+
+    /// Whether marking union-member shape `b` as viewed allows every
+    /// discriminated union containing `b` (and every `Sum` holding such a
+    /// union) to demote to a tagged `Ty::Sum` within the seven-slot limit.
+    fn can_demote_union_shape(&self, b: u32) -> bool {
+        let already = self.viewed.borrow();
+        let mut demoted: Vec<(u32, Vec<Ty>)> = Vec::new();
+        let mut contains_b = false;
+        for (v, u) in self.a.unions.iter().enumerate() {
+            let has_b = u.members.iter().any(|(_, m)| *m == FieldOwner::Shape(b));
+            let has_viewed = has_b
+                || u.members
+                    .iter()
+                    .any(|(_, m)| matches!(m, FieldOwner::Shape(i) if already.contains(i)));
+            if !has_viewed {
+                continue;
+            }
+            if has_b {
+                contains_b = true;
+            }
+            let mut members: Vec<Ty> = u
+                .members
+                .iter()
+                .map(|(_, m)| match m {
+                    FieldOwner::Shape(i) if *i == b || already.contains(i) => Ty::Iface(*i),
+                    other => self.a.member_ty(other),
+                })
+                .collect();
+            members.sort();
+            members.dedup();
+            if crate::ty::sum_slots(&members).is_none() {
+                if has_b {
+                    return false;
+                }
+                continue;
+            }
+            demoted.push((v as u32, members));
+        }
+        if !contains_b {
+            return true;
+        }
+        let touches_b = |v: u32| {
+            self.a.unions[v as usize]
+                .members
+                .iter()
+                .any(|(_, m)| *m == FieldOwner::Shape(b))
+        };
+        for s in &self.a.sums {
+            if !s.members.iter().any(|m| matches!(m, Ty::Union(v) if touches_b(*v))) {
+                continue;
+            }
+            let mut flat: Vec<Ty> = Vec::new();
+            for m in &s.members {
+                match m {
+                    Ty::Union(v) => {
+                        if let Some((_, members)) = demoted.iter().find(|(id, _)| id == v) {
+                            flat.extend(members.iter().cloned());
+                        } else {
+                            flat.push(m.clone());
+                        }
+                    }
+                    Ty::Shape(i) if *i == b || already.contains(i) => flat.push(Ty::Iface(*i)),
+                    other => flat.push(other.clone()),
+                }
+            }
+            flat.sort();
+            flat.dedup();
+            if crate::ty::sum_slots(&flat).is_none() {
+                return false;
+            }
         }
         true
     }
@@ -1532,6 +1701,30 @@ impl TypeRelation<'_> {
                 if self.narrowing_view(got, want) =>
             {
                 Some(Asserted::Widened)
+            }
+            // A view (or layout promoted to one) downcast to a sub-interface or
+            // narrower layout whose values flow into it: erase to `unknown` and
+            // read the concrete object behind the view at `want`.
+            (Ty::Iface(_) | Ty::Shape(_), Ty::Shape(_) | Ty::Iface(_))
+                if !self.rebrand(got, want) && self.compatible(want, got) =>
+            {
+                if let Ty::Shape(v) = got {
+                    if self.no_views
+                        || (self.a.union_shapes.contains(v) && !self.can_demote_union_shape(*v))
+                        || self.a.shapes.get(*v as usize).is_none_or(|sh| {
+                            sh.fields.is_empty()
+                                || sh.null_proto
+                                || sh.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
+                        })
+                    {
+                        return None;
+                    }
+                    self.viewed.borrow_mut().insert(*v);
+                }
+                if !self.compatible(got, &Ty::Unknown) {
+                    return None;
+                }
+                self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
             }
             _ => None,
         }
@@ -1961,8 +2154,14 @@ impl TypeRelation<'_> {
     /// a slot written as one is read as the other: stricter than
     /// `same_slot`, which asks only how a slot is released.
     fn held_alike(&self, x: &Ty, y: &Ty, seen: &mut Seen) -> bool {
-        if x == y {
+        if x == y || matches!((x, y), (Ty::Any, Ty::Unknown) | (Ty::Unknown, Ty::Any)) {
             return true;
+        }
+        // `never` shares any pointer-shaped slot, because nothing is ever
+        // stored in one and zero-initialized `null` is a valid no-op for RC
+        // release: `FiberImpl<unknown, never>` into `FiberImpl<unknown, unknown>`.
+        if *x == Ty::Never {
+            return y.ll_held(crate::ty::Repr::F64) == "ptr";
         }
         if x.nullish() != y.nullish() {
             return false;
@@ -1974,11 +2173,17 @@ impl TypeRelation<'_> {
                 matches!(x.inner(), Ty::Iface(_)) == matches!(y.inner(), Ty::Iface(_))
                     && self.same_layout(*a, *b, seen)
             }
+            (Ty::Union(_), Ty::Union(_)) => self.same_slot_in(x.inner(), y.inner(), seen),
             (Ty::Array(a), Ty::Array(b))
             | (Ty::Dict(a), Ty::Dict(b))
-            | (Ty::Set(a), Ty::Set(b))
-            | (Ty::Promise(a), Ty::Promise(b)) => self.held_alike(a, b, seen),
-            (Ty::Map(ak, av), Ty::Map(bk, bv)) => self.held_alike(ak, bk, seen) && self.held_alike(av, bv, seen),
+            | (Ty::Set(a), Ty::Set(b)) => **a != Ty::Never && self.held_alike(a, b, seen),
+            (Ty::Promise(a), Ty::Promise(b)) => self.held_alike(a, b, seen),
+            (Ty::Map(ak, av), Ty::Map(bk, bv)) => {
+                **ak != Ty::Never
+                    && **av != Ty::Never
+                    && self.held_alike(ak, bk, seen)
+                    && self.held_alike(av, bv, seen)
+            }
             (Ty::Fn(f), Ty::Fn(g)) => {
                 f.params.len() == g.params.len()
                     && crate::ty::fn_abi_same(f, g, self.a.target)

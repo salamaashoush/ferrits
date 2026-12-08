@@ -1049,13 +1049,64 @@ impl<'a> Infer<'a> {
                 // does and what `String(x)` here now answers; a type with
                 // neither is named where the conversion is built rather than
                 // here, so the two spellings cannot disagree.
-                for x in &t.expressions {
+                let fold = self.const_ctx || self.wants_str_lit(hint);
+                if fold && t.expressions.is_empty() {
+                    let quasi = t.quasis.first().map_or_else(String::new, |q| {
+                        q.value
+                            .cooked
+                            .as_ref()
+                            .map_or_else(|| q.value.raw.to_string(), |c| c.to_string())
+                    });
+                    return Ty::StrLit(quasi);
+                }
+                let mut folded = fold.then(|| {
+                    t.quasis.first().map_or_else(String::new, |q| {
+                        q.value
+                            .cooked
+                            .as_ref()
+                            .map_or_else(|| q.value.raw.to_string(), |c| c.to_string())
+                    })
+                });
+                for (i, x) in t.expressions.iter().enumerate() {
                     let ty = self.tc_expr(x, None);
                     if matches!(ty, Ty::Void) {
                         self.err(x.span(), format!("cannot interpolate a `{}`", self.a.show(&ty)));
                     }
+                    if let Some(buf) = &mut folded {
+                        let part = match (&ty, x.without_parentheses()) {
+                            (Ty::StrLit(s), _) => Some(s.clone()),
+                            (Ty::NumSet(ns), _) if ns.len() == 1 => Some(ns[0].to_string()),
+                            (Ty::BoolLit(b), _) => Some(if *b { "true" } else { "false" }.into()),
+                            (Ty::Null, _) => Some("null".into()),
+                            (Ty::Undef, _) => Some("undefined".into()),
+                            (Ty::Str, Expression::StringLiteral(sl)) => Some(sl.value.as_str().to_string()),
+                            (Ty::Num, Expression::NumericLiteral(nl)) => {
+                                crate::infer::decl::whole(nl.value).map(|v| v.to_string())
+                            }
+                            (Ty::Bool, Expression::BooleanLiteral(bl)) => {
+                                Some(if bl.value { "true" } else { "false" }.into())
+                            }
+                            _ => None,
+                        };
+                        if let Some(part) = part {
+                            buf.push_str(&part);
+                            if let Some(q) = t.quasis.get(i + 1) {
+                                if let Some(cooked) = &q.value.cooked {
+                                    buf.push_str(cooked.as_str());
+                                } else {
+                                    buf.push_str(q.value.raw.as_str());
+                                }
+                            }
+                        } else {
+                            folded = None;
+                        }
+                    }
                 }
-                Ty::Str
+                if let Some(s) = folded {
+                    Ty::StrLit(s)
+                } else {
+                    Ty::Str
+                }
             }
             Expression::ParenthesizedExpression(p) => self.tc_expr(&p.expression, hint),
             Expression::TSNonNullExpression(p) => {
@@ -1133,14 +1184,20 @@ impl<'a> Infer<'a> {
                     return t;
                 }
                 let want = self.resolve(&a.type_annotation);
-                // `never` is the bottom type, so nothing is one and the
-                // assertion cannot be checked. What it can be is the identity:
-                // the expression keeps its value and its type, and whatever
-                // position it is going into has to accept that type on its own
-                // terms. That is the only reading with no reinterpretation in
-                // it, and it is what `styleText(codes as never, text)` means.
+                // `never` is the bottom type. When the position already accepts
+                // the underlying value's type (such as `styleText(5 as never, x)`
+                // where the parameter is `unknown`), keep `got` so boxing and
+                // array widening see the real runtime value; otherwise answer
+                // `never` so `x as never` satisfies any expected type as in `tsc`.
                 if want == Ty::Never {
-                    return self.tc_expr(&a.expression, hint);
+                    let got = self.tc_expr(&a.expression, hint);
+                    if let Some(h) = hint
+                        && *h != Ty::Never
+                        && self.compatible(&got, h)
+                    {
+                        return got;
+                    }
+                    return Ty::Never;
                 }
                 let asserted = match a.expression.without_parentheses() {
                     Expression::ObjectExpression(o) => Some(o.node_id()),
@@ -1243,13 +1300,13 @@ impl<'a> Infer<'a> {
                     // `parts as [Bin, Bin, ...Bin[]]`: the same array, its
                     // length tested where the assertion is written.
                     && !matches!((&got, &want), (g @ Ty::Array(_), Ty::ArrayMin(w, _)) if crate::relation::literal_narrowing(g, w))
-                    && !(matches!(got.inner(), Ty::Iface(_)) && self.compatible(&want, &got))
                     && !self.rebrand(&got, &want)
                     && !self.narrows_from_any(&got, &want)
+                    && !self.asserted_layout(&got, &want)
+                    && !(matches!(got.inner(), Ty::Iface(_) | Ty::Shape(_)) && self.compatible(&want, &got))
                     // Everything else an assertion reads is one rule, which
                     // the builder asks again to make the reading.
                     && self.type_relation().asserted(&got, &want).is_none()
-                    && !self.asserted_layout(&got, &want)
                 {
                     let (g, w) = (self.a.show(&got), self.a.show(&want));
                     self.err(a.span, format!("cannot reinterpret `{g}` as `{w}`"));
@@ -2628,8 +2685,15 @@ impl<'a> Infer<'a> {
                     // `Promise<never>` of `Promise.reject(e)`, says nothing
                     // about the next: it takes whatever that one is.
                     let empty_so_far = !annotated && inferred.as_ref().is_some_and(holds_never);
+                    let as_never_in_unknown = !annotated
+                        && hint.is_some_and(|h| matches!(h.inner(), Ty::Unknown | Ty::Any))
+                        && matches!(
+                            x.without_parentheses(),
+                            Expression::TSAsExpression(a) if matches!(a.type_annotation, TSType::TSNeverKeyword(_))
+                        );
                     let t = match own {
                         Some(own) => own,
+                        None if as_never_in_unknown => self.tc_expr(x, hint),
                         None if alone || empty_so_far => self.tc_expr(x, None),
                         None => self.tc_expr(x, inferred.as_ref()),
                     };
@@ -6277,6 +6341,11 @@ impl<'a> Infer<'a> {
             if let Some(ty) = crate::api::find(&g, &prop).and_then(|member| self.api_value_type(member, m.span)) {
                 return ty;
             }
+            if prop == "prototype"
+                && let Some(s) = crate::api::surface_name(&format!("{g}.prototype"))
+            {
+                return Ty::Module(Dep::Builtin(s));
+            }
             if g == "Math" || g == "Number" {
                 if crate::api::numeric_constant(&g, &prop).is_some() { return Ty::Num; }
                 self.err(m.span, format!("`{g}.{prop}` is not supported"));
@@ -6362,7 +6431,7 @@ impl<'a> Infer<'a> {
         // What the member is where the chain reaches it, on the value that
         // is there; the chain's own `undefined` is added once, at its root.
         let mark = self.error_mark();
-        let t = self.tc_member_of(obj.inner().clone(), &prop, m.span);
+        let t = self.tc_member_at(obj.inner().clone(), &prop, m.span, Some((m.node_id(), m.object.node_id(), None)));
         // A name a record's interface declares narrower than the record's
         // values, `req.headers.host` among `IncomingHttpHeaders`' strings and
         // arrays, reads as what the name declares.
@@ -6643,6 +6712,20 @@ impl<'a> Infer<'a> {
         {
             let members = self.a.sums[*u as usize].members.clone();
             let (k, named) = self.keyed_name(&m.expression);
+            if let Some(name) = &named
+                && !members.iter().any(|mem| matches!(mem, Ty::Dict(_)))
+                && !matches!(
+                    m.expression.without_parentheses(),
+                    Expression::TSAsExpression(a) if !is_const_assertion(&a.type_annotation)
+                )
+            {
+                return self.tc_member_at(
+                    obj.inner().clone(),
+                    name,
+                    m.span,
+                    Some((m.node_id(), m.object.node_id(), Some(m.expression.node_id()))),
+                );
+            }
             let names: Vec<String> = match (named, k.inner()) {
                 (Some(name), _) => vec![name],
                 (None, Ty::StrSet(names)) => names.clone(),
@@ -6699,6 +6782,19 @@ impl<'a> Infer<'a> {
                 return Ty::Any;
             }
         }
+        // `hasProperty(u, k)` / `k in u` / `Record` over `{}` (`non_nullish_members`
+        // or `object_members`): when `crates/checker`'s narrowed type for `m.object`
+        // permits indexing by `m.expression`, box to `unknown` and dispatch through
+        // `property_getter`.
+        if let Ty::Sum(u) = obj.inner()
+            && self.a.sums[*u as usize].members.contains(&Ty::Described)
+            && self.checked_permits_index(m.object.node_id(), m.expression.node_id())
+            && self.compatible(&obj, &Ty::Unknown)
+        {
+            let _ = self.tc_expr(&m.expression, None);
+            self.a.described_reads.insert(m.node_id());
+            return Ty::Unknown;
+        }
         // `process[to]` with `to: "stdout" | "stderr"`: each member the key
         // may name, which the builder reads by comparing the key.
         if let Ty::Module(dep) = obj.inner().clone() {
@@ -6718,13 +6814,33 @@ impl<'a> Infer<'a> {
             self.err(m.span, format!("indexing `{}` needs a key known here, found `{}`", self.a.show(&obj), self.a.show(&k)));
             return Ty::Error;
         }
+        // Literal-keyed computed reads on a `Ty::Sum` (e.g. `this[args]` where
+        // `args` is a `StrLit` or `UniqueSym`): route to `tc_member_at` without
+        // disturbing numeric sequence-union indexing.
+        if matches!(obj.inner(), Ty::Sum(_)) {
+            let written = string_literal(&m.expression);
+            let k = self.tc_expr(&m.expression, None);
+            let named = written.or_else(|| match k.inner() {
+                Ty::StrLit(s) | Ty::UniqueSym(s) => Some(s.clone()),
+                _ => None,
+            });
+            if let Some(name) = named {
+                self.set_index_key(m.expression.node_id(), name.clone());
+                return self.tc_member_at(
+                    obj.inner().clone(),
+                    &name,
+                    m.span,
+                    Some((m.node_id(), m.object.node_id(), Some(m.expression.node_id()))),
+                );
+            }
+        }
         // `o[k]` where `k` is a key known at compile time: the same field a
         // dot would have named. This is what makes
         // `get<T, K extends keyof T>(o: T, k: K): T[K]` answer one field's
         // type rather than failing to index the layout, and the key stays a
         // literal to be read here because `literal_constraint` declined to
         // widen it at the call site.
-        if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_)) {
+        if matches!(obj.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Fn(_) | Ty::Union(_)) {
             // The key comes from the syntax where it is written as one and
             // from the index's type otherwise. Both are needed: a string
             // literal expression widens to `string` on its own, so the syntax
@@ -6748,7 +6864,12 @@ impl<'a> Infer<'a> {
                 }
             }
             if let Some(name) = named {
-                return self.tc_member_of(obj.inner().clone(), &name, m.span);
+                return self.tc_member_at(
+                    obj.inner().clone(),
+                    &name,
+                    m.span,
+                    Some((m.node_id(), m.object.node_id(), Some(m.expression.node_id()))),
+                );
             }
             // In JS units, indexing a class instance by a dynamic string/any key
             // (e.g. `this[name]` in `AbstractRenderer._addSystem` or
@@ -6872,6 +6993,19 @@ impl<'a> Infer<'a> {
                 }
                 return out;
             }
+            // In TS, when `crates/checker` proves a dynamic key exists on a
+            // shape/interface (e.g. `hasProperty(ref, k)` or `k in ref`),
+            // promote to a witness view and dispatch via `view_index_get`.
+            if let Ty::Shape(si) | Ty::Iface(si) = obj.inner()
+                && (matches!(obj.inner(), Ty::Iface(_))
+                    || (!self.a.union_shapes.contains(si) && !self.a.shapes[*si as usize].null_proto))
+                && self.checked_permits_index(m.object.node_id(), m.expression.node_id())
+            {
+                self.viewed.borrow_mut().insert(*si);
+                self.boxed.borrow_mut().insert(Ty::Iface(*si));
+                self.a.cast_reads.insert(m.node_id());
+                return Ty::Unknown;
+            }
             if let Ty::Class(c) = obj.inner().clone()
                 && (matches!(k.inner(), Ty::Str | Ty::StrLit(_) | Ty::Unknown) || k.is_num())
             {
@@ -6945,12 +7079,6 @@ impl<'a> Infer<'a> {
         let keyed = (matches!(idx.inner(), Ty::Any | Ty::Unknown)
             || (is_js && matches!(idx.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))))
             && matches!(obj.inner(), Ty::Array(_));
-        if !idx.is_num() && !keyed {
-            self.err(
-                m.expression.span(),
-                format!("array index must be a number, found `{idx}`"),
-            );
-        }
         let at = match m.expression.without_parentheses() {
             Expression::NumericLiteral(n) if n.value >= 0.0 && n.value.fract() == 0.0 => {
                 super::element::At::Literal(n.value as usize)
@@ -6967,6 +7095,12 @@ impl<'a> Infer<'a> {
         }
         match obj.inner() {
             Ty::Tuple(_) | Ty::OpenTuple(_) | Ty::MatchResult | Ty::TemplateStrings | Ty::Arguments | Ty::Array(_) | Ty::TypedArray(_) => {
+                if !idx.is_num() && !keyed {
+                    self.err(
+                        m.expression.span(),
+                        format!("array index must be a number, found `{idx}`"),
+                    );
+                }
                 match self.element_type(&obj, at, proven) {
                     Ok(t) => t,
                     Err(msg) => {
@@ -6992,6 +7126,12 @@ impl<'a> Infer<'a> {
                     || crate::ty::typed_array_union_elem(&self.a.sums[*u as usize].members).is_some())
                     && crate::ty::sequence_union(&self.a.sums[*u as usize].members) =>
             {
+                if !idx.is_num() && !keyed {
+                    self.err(
+                        m.expression.span(),
+                        format!("array index must be a number, found `{idx}`"),
+                    );
+                }
                 let members = self.a.sums[*u as usize].members.clone();
                 let mut parts = UnionParts::default();
                 for member in &members {
@@ -7033,7 +7173,15 @@ impl<'a> Infer<'a> {
                     })
                     .unwrap_or_default();
                 match elems.first() {
-                    Some(first) if elems.iter().all(|e| e == first) => first.clone(),
+                    Some(first) if elems.iter().all(|e| e == first) => {
+                        if !idx.is_num() && !keyed {
+                            self.err(
+                                m.expression.span(),
+                                format!("array index must be a number, found `{idx}`"),
+                            );
+                        }
+                        first.clone()
+                    }
                     _ => {
                         self.err(
                             m.span,
@@ -7134,7 +7282,116 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Whether `crates/checker`'s narrowed type for `obj_node` proves that
+    /// property `prop` exists on it (e.g. via `"prop" in u`, `hasProperty(u, "prop")`,
+    /// or a string index signature).
+    fn checked_has_property(&mut self, obj_node: NodeId, prop: &str) -> bool {
+        let Some(t) = self.checked_type(obj_node) else { return false };
+        let Some(checked) = self.checked.as_deref_mut() else { return false };
+        let c = &mut checked.checker;
+        let t = c.get_non_nullable_type(t);
+        fn has_prop(c: &mut checker::Checker<'_>, t: checker::TypeId, prop: &str) -> bool {
+            match c.view(t) {
+                checker::TypeView::Any | checker::TypeView::Unknown | checker::TypeView::Never => false,
+                checker::TypeView::Object(ov) => {
+                    ov.properties.iter().any(|p| p.name == prop)
+                }
+                checker::TypeView::Intersection(parts) => {
+                    parts.into_iter().any(|p| has_prop(c, p, prop))
+                }
+                checker::TypeView::Union(parts) => {
+                    !parts.is_empty() && parts.into_iter().all(|p| has_prop(c, p, prop))
+                }
+                _ => c.get_property_of_type(t, prop).is_some(),
+            }
+        }
+        has_prop(c, t, prop)
+    }
+
+    /// Whether `crates/checker`'s narrowed type for `obj_node` permits indexing
+    /// by the expression at `key_node` (e.g. `hasProperty(u, k)`, `k in u`,
+    /// `Record<K, V>`, or a string/number index signature).
+    fn checked_permits_index(&mut self, obj_node: NodeId, key_node: NodeId) -> bool {
+        let Some(obj_t) = self.checked_type(obj_node) else { return false };
+        let Some(key_t) = self.checked_type(key_node) else { return false };
+        let Some(checked) = self.checked.as_deref_mut() else { return false };
+        let c = &mut checked.checker;
+        let obj_t = c.get_non_nullable_type(obj_t);
+        if matches!(
+            c.view(obj_t),
+            checker::TypeView::Any | checker::TypeView::Unknown | checker::TypeView::Never
+        ) {
+            return false;
+        }
+        let key_view = c.view(key_t);
+        if matches!(
+            key_view,
+            checker::TypeView::Any | checker::TypeView::Unknown | checker::TypeView::Never
+        ) {
+            return false;
+        }
+        fn permits(
+            c: &mut checker::Checker<'_>,
+            obj_t: checker::TypeId,
+            key_t: checker::TypeId,
+            key_view: &checker::TypeView,
+        ) -> bool {
+            match c.view(obj_t) {
+                checker::TypeView::Any | checker::TypeView::Unknown | checker::TypeView::Never => false,
+                checker::TypeView::Intersection(parts) => {
+                    parts.into_iter().any(|p| permits(c, p, key_t, key_view))
+                }
+                checker::TypeView::Union(parts) => {
+                    !parts.is_empty() && parts.into_iter().all(|p| permits(c, p, key_t, key_view))
+                }
+                checker::TypeView::Object(ov) => {
+                    if ov.string_index.is_some()
+                        && matches!(
+                            key_view,
+                            checker::TypeView::String
+                                | checker::TypeView::StringLiteral(_)
+                                | checker::TypeView::StringPattern
+                                | checker::TypeView::Number
+                                | checker::TypeView::NumberLiteral(_)
+                        )
+                    {
+                        return true;
+                    }
+                    if ov.number_index.is_some()
+                        && matches!(key_view, checker::TypeView::Number | checker::TypeView::NumberLiteral(_))
+                    {
+                        return true;
+                    }
+                    if let checker::TypeView::StringLiteral(name) | checker::TypeView::UniqueSymbol(name, _) = key_view
+                        && ov.properties.iter().any(|p| p.name == *name)
+                    {
+                        return true;
+                    }
+                    let keyof = c.get_index_type(obj_t);
+                    !matches!(c.view(keyof), checker::TypeView::Never)
+                        && c.is_type_assignable_to(key_t, keyof)
+                }
+                _ => {
+                    let keyof = c.get_index_type(obj_t);
+                    !matches!(c.view(keyof), checker::TypeView::Never)
+                        && c.is_type_assignable_to(key_t, keyof)
+                }
+            }
+        }
+        permits(c, obj_t, key_t, &key_view)
+    }
+
     pub(super) fn tc_member_of(&mut self, obj: Ty, prop: &str, span: Span) -> Ty {
+        self.tc_member_at(obj, prop, span, None)
+    }
+
+    fn tc_member_at(
+        &mut self,
+        obj: Ty,
+        prop: &str,
+        span: Span,
+        site: Option<(NodeId, NodeId, Option<NodeId>)>,
+    ) -> Ty {
         let m_span = span;
         // `x.constructor`, which every object has and none declares: the
         // function that made it, at the type `tsc` gives it, `Function`.
@@ -7256,19 +7513,35 @@ impl<'a> Infer<'a> {
             // offset, and the member's type is the same either way.
             (Ty::Shape(i) | Ty::Iface(i), _) => {
                 let sh = &self.a.shapes[*i as usize];
-                match sh.field(prop) {
-                    Some((_, f)) => f.ty.clone(),
+                let field_ty = sh.field(prop).map(|(_, f)| f.ty.clone());
+                let null_proto = sh.null_proto;
+                let shape_name = sh.name.clone();
+                let is_iface = matches!(obj.inner(), Ty::Iface(_));
+                match field_ty {
+                    Some(t) => t,
                     None if self.graph.unit(self.file).program.source_type.is_javascript()
                         && !self.a.union_shapes.contains(i)
-                        && !sh.null_proto =>
+                        && !null_proto =>
                     {
                         self.viewed.borrow_mut().insert(*i);
                         Ty::Any
                     }
                     None => {
-                        let n = sh.name.clone().unwrap_or_else(|| "object".into());
-                        self.err(m_span, format!("`{n}` has no property `{prop}`"));
-                        Ty::Error
+                        if let Some((read_node, obj_node, key_node)) = site
+                            && (self.checked_has_property(obj_node, prop)
+                                || key_node.is_some_and(|kn| self.checked_permits_index(obj_node, kn)))
+                        {
+                            if is_iface || (!self.a.union_shapes.contains(i) && !null_proto) {
+                                self.viewed.borrow_mut().insert(*i);
+                                self.boxed.borrow_mut().insert(Ty::Iface(*i));
+                            }
+                            self.a.cast_reads.insert(read_node);
+                            Ty::Unknown
+                        } else {
+                            let n = shape_name.unwrap_or_else(|| "object".into());
+                            self.err(m_span, format!("`{n}` has no property `{prop}`"));
+                            Ty::Error
+                        }
                     }
                 }
             }
@@ -7478,6 +7751,16 @@ impl<'a> Infer<'a> {
             // The result is the union of the types each arm returns.
             (Ty::Sum(u), _) => {
                 let members = self.a.sums[*u as usize].members.clone();
+                if members.contains(&Ty::Described)
+                    && let Some((read_node, obj_node, key_node)) = site
+                    && (self.checked_has_property(obj_node, prop)
+                        || key_node.is_some_and(|kn| self.checked_permits_index(obj_node, kn)))
+                    && self.compatible(&obj, &Ty::Unknown)
+                {
+                    self.a.described_reads.insert(read_node);
+                    self.box_described_method(prop);
+                    return Ty::Unknown;
+                }
                 // In JS units, reading or destructuring a property present on
                 // some union members and absent on others (e.g.
                 // `const { groups, resources } = options` on a descriptor union)
