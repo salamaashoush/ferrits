@@ -28,14 +28,14 @@ compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    841        29          16        7          0       59    952
-Web APIs                      342         7          66       74          0       95    584
-node modules and globals     2507        49         255       11        153      160   3135
+Web APIs                      393         7          15       74          0       95    584
+node modules and globals     2575        67         170       11        153      159   3135
 tsllvm: modules              2590       892           0        0          0        0   3482
 
-wasm32-wasip1               3271 of 3630 built members compile, 359 refused by name, 0 failed
-wasm32-wasip2               3581 of 3630 built members compile, 49 refused by name, 0 failed
-wasm32-wasip3               3581 of 3630 built members compile, 49 refused by name, 0 failed
-wasm32-wasip1-threads       3293 of 3630 built members compile, 337 refused by name, 0 failed
+wasm32-wasip1               3390 of 3749 built members compile, 359 refused by name, 0 failed
+wasm32-wasip2               3700 of 3749 built members compile, 49 refused by name, 0 failed
+wasm32-wasip3               3700 of 3749 built members compile, 49 refused by name, 0 failed
+wasm32-wasip1-threads       3412 of 3749 built members compile, 337 refused by name, 0 failed
 
 ES2015                    24 of 25 built
 ES2016                     1 of 1 built
@@ -60,7 +60,7 @@ node:buffer                  119 of 122 built
 node:child_process            10 of 13 built
 node:cluster                   0 of 19 built
 node:console                  42 of 46 built
-node:crypto                  190 of 212 built
+node:crypto                  194 of 212 built
 node:dgram                    29 of 30 built
 node:diagnostics_channel      21 of 22 built
 node:dns                      65 of 65 built
@@ -100,12 +100,12 @@ node:tls                      43 of 44 built
 node:trace_events              0 of 2 built
 node:tty                      12 of 12 built
 node:url                      19 of 19 built
-node:util                     90 of 93 built
+node:util                     91 of 93 built
 node:v8                        0 of 51 built
 node:vm                        0 of 14 built
 node:wasi                      3 of 5 built
 node:worker_threads           20 of 37 built
-node:zlib                    252 of 358 built
+node:zlib                    315 of 358 built
 
 tsllvm:audio                  37 of 37 built
 tsllvm:audio/raw             107 of 107 built

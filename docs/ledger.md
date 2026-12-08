@@ -9,12 +9,12 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **6280** built
-- **977** declared and refused by name
-- **337** refused, and not in the API table at all
+- **6399** built
+- **995** declared and refused by name
+- **201** refused, and not in the API table at all
 - **92** on a type that does not exist here
 - **153** on a module this compiler does not implement
-- **314** known to the checker, no probe could call them
+- **313** known to the checker, no probe could call them
 - 8153 members in all
 
 Every bucket but the first is a compile error naming the member, so the
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 3271 of 3630 built members compile, 359 refused by name
+### `wasm32-wasip1`: 3390 of 3749 built members compile, 359 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -52,7 +52,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 3581 of 3630 built members compile, 49 refused by name
+### `wasm32-wasip2`: 3700 of 3749 built members compile, 49 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
@@ -64,7 +64,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 3581 of 3630 built members compile, 49 refused by name
+### `wasm32-wasip3`: 3700 of 3749 built members compile, 49 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
@@ -76,7 +76,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 3293 of 3630 built members compile, 337 refused by name
+### `wasm32-wasip1-threads`: 3412 of 3749 built members compile, 337 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -480,59 +480,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `CustomEvent.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `DOMException`: 2 of 53 built
+### `DOMException`: 53 of 53 built
 
-- `ABORT_ERR` undeclared: `DOMException` has no static `ABORT_ERR`
-- `DATA_CLONE_ERR` undeclared: `DOMException` has no static `DATA_CLONE_ERR`
-- `DOMSTRING_SIZE_ERR` undeclared: `DOMException` has no static `DOMSTRING_SIZE_ERR`
-- `HIERARCHY_REQUEST_ERR` undeclared: `DOMException` has no static `HIERARCHY_REQUEST_ERR`
-- `INDEX_SIZE_ERR` undeclared: `DOMException` has no static `INDEX_SIZE_ERR`
-- `INUSE_ATTRIBUTE_ERR` undeclared: `DOMException` has no static `INUSE_ATTRIBUTE_ERR`
-- `INVALID_ACCESS_ERR` undeclared: `DOMException` has no static `INVALID_ACCESS_ERR`
-- `INVALID_CHARACTER_ERR` undeclared: `DOMException` has no static `INVALID_CHARACTER_ERR`
-- `INVALID_MODIFICATION_ERR` undeclared: `DOMException` has no static `INVALID_MODIFICATION_ERR`
-- `INVALID_NODE_TYPE_ERR` undeclared: `DOMException` has no static `INVALID_NODE_TYPE_ERR`
-- `INVALID_STATE_ERR` undeclared: `DOMException` has no static `INVALID_STATE_ERR`
-- `NAMESPACE_ERR` undeclared: `DOMException` has no static `NAMESPACE_ERR`
-- `NETWORK_ERR` undeclared: `DOMException` has no static `NETWORK_ERR`
-- `NOT_FOUND_ERR` undeclared: `DOMException` has no static `NOT_FOUND_ERR`
-- `NOT_SUPPORTED_ERR` undeclared: `DOMException` has no static `NOT_SUPPORTED_ERR`
-- `NO_DATA_ALLOWED_ERR` undeclared: `DOMException` has no static `NO_DATA_ALLOWED_ERR`
-- `NO_MODIFICATION_ALLOWED_ERR` undeclared: `DOMException` has no static `NO_MODIFICATION_ALLOWED_ERR`
-- `QUOTA_EXCEEDED_ERR` undeclared: `DOMException` has no static `QUOTA_EXCEEDED_ERR`
-- `SECURITY_ERR` undeclared: `DOMException` has no static `SECURITY_ERR`
-- `SYNTAX_ERR` undeclared: `DOMException` has no static `SYNTAX_ERR`
-- `TIMEOUT_ERR` undeclared: `DOMException` has no static `TIMEOUT_ERR`
-- `TYPE_MISMATCH_ERR` undeclared: `DOMException` has no static `TYPE_MISMATCH_ERR`
-- `URL_MISMATCH_ERR` undeclared: `DOMException` has no static `URL_MISMATCH_ERR`
-- `VALIDATION_ERR` undeclared: `DOMException` has no static `VALIDATION_ERR`
-- `WRONG_DOCUMENT_ERR` undeclared: `DOMException` has no static `WRONG_DOCUMENT_ERR`
-- `DOMException.prototype.ABORT_ERR` undeclared: `DOMException` has no property `ABORT_ERR`
-- `DOMException.prototype.DATA_CLONE_ERR` undeclared: `DOMException` has no property `DATA_CLONE_ERR`
-- `DOMException.prototype.DOMSTRING_SIZE_ERR` undeclared: `DOMException` has no property `DOMSTRING_SIZE_ERR`
-- `DOMException.prototype.HIERARCHY_REQUEST_ERR` undeclared: `DOMException` has no property `HIERARCHY_REQUEST_ERR`
-- `DOMException.prototype.INDEX_SIZE_ERR` undeclared: `DOMException` has no property `INDEX_SIZE_ERR`
-- `DOMException.prototype.INUSE_ATTRIBUTE_ERR` undeclared: `DOMException` has no property `INUSE_ATTRIBUTE_ERR`
-- `DOMException.prototype.INVALID_ACCESS_ERR` undeclared: `DOMException` has no property `INVALID_ACCESS_ERR`
-- `DOMException.prototype.INVALID_CHARACTER_ERR` undeclared: `DOMException` has no property `INVALID_CHARACTER_ERR`
-- `DOMException.prototype.INVALID_MODIFICATION_ERR` undeclared: `DOMException` has no property `INVALID_MODIFICATION_ERR`
-- `DOMException.prototype.INVALID_NODE_TYPE_ERR` undeclared: `DOMException` has no property `INVALID_NODE_TYPE_ERR`
-- `DOMException.prototype.INVALID_STATE_ERR` undeclared: `DOMException` has no property `INVALID_STATE_ERR`
-- `DOMException.prototype.NAMESPACE_ERR` undeclared: `DOMException` has no property `NAMESPACE_ERR`
-- `DOMException.prototype.NETWORK_ERR` undeclared: `DOMException` has no property `NETWORK_ERR`
-- `DOMException.prototype.NOT_FOUND_ERR` undeclared: `DOMException` has no property `NOT_FOUND_ERR`
-- `DOMException.prototype.NOT_SUPPORTED_ERR` undeclared: `DOMException` has no property `NOT_SUPPORTED_ERR`
-- `DOMException.prototype.NO_DATA_ALLOWED_ERR` undeclared: `DOMException` has no property `NO_DATA_ALLOWED_ERR`
-- `DOMException.prototype.NO_MODIFICATION_ALLOWED_ERR` undeclared: `DOMException` has no property `NO_MODIFICATION_ALLOWED_ERR`
-- `DOMException.prototype.QUOTA_EXCEEDED_ERR` undeclared: `DOMException` has no property `QUOTA_EXCEEDED_ERR`
-- `DOMException.prototype.SECURITY_ERR` undeclared: `DOMException` has no property `SECURITY_ERR`
-- `DOMException.prototype.SYNTAX_ERR` undeclared: `DOMException` has no property `SYNTAX_ERR`
-- `DOMException.prototype.Symbol(Symbol.toStringTag)` undeclared: `DOMException` has no property `@@toStringTag`
-- `DOMException.prototype.TIMEOUT_ERR` undeclared: `DOMException` has no property `TIMEOUT_ERR`
-- `DOMException.prototype.TYPE_MISMATCH_ERR` undeclared: `DOMException` has no property `TYPE_MISMATCH_ERR`
-- `DOMException.prototype.URL_MISMATCH_ERR` undeclared: `DOMException` has no property `URL_MISMATCH_ERR`
-- `DOMException.prototype.VALIDATION_ERR` undeclared: `DOMException` has no property `VALIDATION_ERR`
-- `DOMException.prototype.WRONG_DOCUMENT_ERR` undeclared: `DOMException` has no property `WRONG_DOCUMENT_ERR`
 
 ### `DecompressionStream`: 2 of 3 built
 
@@ -835,23 +784,19 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:console.Console.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
 - `node:console.Console.prototype.trace` declared: `Console.prototype.trace` is declared and not built yet
 
-### `node:crypto`: 190 of 212 built
+### `node:crypto`: 194 of 212 built
 
 - `Certificate` undeclared: `Certificate` is not a class
-- `argon2` undeclared: `crypto.argon2` is not supported
-- `argon2Sync` undeclared: `crypto.argon2Sync` is not supported
-- `createMac` undeclared: `crypto.createMac` is not supported
-- `decapsulate` undeclared: `crypto.decapsulate` is not supported
-- `encapsulate` undeclared: `crypto.encapsulate` is not supported
-- `generateKeyPair` undeclared: `crypto.generateKeyPair` is not supported
+- `argon2` declared: `crypto.argon2` is declared and not built yet
+- `argon2Sync` declared: `crypto.argon2Sync` is declared and not built yet
+- `decapsulate` declared: `crypto.decapsulate` is declared and not built yet
+- `encapsulate` declared: `crypto.encapsulate` is declared and not built yet
 - `parsePKCS12` declared: `crypto.parsePKCS12` is declared and not built yet
-- `privateDecrypt` undeclared: `crypto.privateDecrypt` is not supported
-- `privateEncrypt` undeclared: `crypto.privateEncrypt` is not supported
-- `publicDecrypt` undeclared: `crypto.publicDecrypt` is not supported
-- `publicEncrypt` undeclared: `crypto.publicEncrypt` is not supported
-- `secureHeapUsed` undeclared: `crypto.secureHeapUsed` is not supported
-- `setEngine` undeclared: `crypto.setEngine` is not supported
-- `setFips` undeclared: `crypto.setFips` is not supported
+- `privateDecrypt` declared: `crypto.privateDecrypt` is declared and not built yet
+- `privateEncrypt` declared: `crypto.privateEncrypt` is declared and not built yet
+- `publicDecrypt` declared: `crypto.publicDecrypt` is declared and not built yet
+- `publicEncrypt` declared: `crypto.publicEncrypt` is declared and not built yet
+- `setEngine` declared: `crypto.setEngine` is declared and not built: BoringSSL has no OpenSSL ENGINE loader
 - `node:crypto.Certificate.exportChallenge` undeclared: `Certificate` is not exported by `node:crypto`
 - `node:crypto.Certificate.exportPublicKey` undeclared: `Certificate` is not exported by `node:crypto`
 - `node:crypto.Certificate.verifySpkac` undeclared: `Certificate` is not exported by `node:crypto`
@@ -1046,17 +991,17 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:process`: 98 of 244 built
 
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `addUncaughtExceptionCaptureCallback` undeclared: `process.addUncaughtExceptionCaptureCallback` is not supported
-- `allowedNodeEnvironmentFlags` undeclared: `process.allowedNodeEnvironmentFlags` is not supported
-- `binding` undeclared: `process.binding` is not supported
+- `addUncaughtExceptionCaptureCallback` declared: `process.addUncaughtExceptionCaptureCallback` is declared and not built yet
+- `allowedNodeEnvironmentFlags` declared: `process.allowedNodeEnvironmentFlags` is declared and not built: a compiled program has no Node CLI flags or `NODE_OPTIONS`
+- `binding` declared: `process.binding` is declared and not built: `process.binding` exposes Node's internal C++ bindings, which do not exist in a compiled program
 - `debugPort` declared: `process.debugPort` is declared and not built: there is no inspector here to have a port
-- `dlopen` undeclared: `process.dlopen` is not supported
-- `domain` undeclared: `process.domain` is not supported
-- `execve` undeclared: `process.execve` is not supported
-- `finalization` undeclared: `process.finalization` is not supported
-- `ref` undeclared: `process.ref` is not supported
+- `dlopen` declared: `process.dlopen` is declared and not built yet
+- `domain` declared: `process.domain` is declared and not built: the deprecated `domain` module is not built here
+- `execve` declared: `process.execve` is declared and not built yet
+- `finalization` declared: `process.finalization` is declared and not built: `FinalizationRegistry` and `process.finalization` are refused rather than approximated under reference counting
+- `ref` declared: `process.ref` is declared and not built yet
 - `setSourceMapsEnabled` declared: `process.setSourceMapsEnabled` is declared and not built: a compiled program has no JavaScript frames for a source map to name
-- `unref` undeclared: `process.unref` is not supported
+- `unref` declared: `process.unref` is declared and not built yet
 - `node:process.config.target_defaults.cflags` undeclared: `string` has no property `target_defaults`
 - `node:process.config.target_defaults.conditions` undeclared: `string` has no property `target_defaults`
 - `node:process.config.target_defaults.configurations` undeclared: `string` has no property `target_defaults`
@@ -1286,9 +1231,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:url`: 19 of 19 built
 
 
-### `node:util`: 90 of 93 built
+### `node:util`: 91 of 93 built
 
-- `debug` unclear: expected `((((string, any[]) => void) & DebugLogger) => void) | undefined`, found `string`
 - `getCallSites` declared: `util.getCallSites` is declared and not built yet
 - `inherits` declared: `util.inherits` is declared and not built yet
 
@@ -1325,73 +1269,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:worker_threads.Worker.prototype.stdin` declared: `Worker.prototype.stdin` is declared and not built yet
 - `node:worker_threads.Worker.prototype.stdout` declared: `Worker.prototype.stdout` is declared and not built yet
 
-### `node:zlib`: 252 of 358 built
+### `node:zlib`: 315 of 358 built
 
 - `BrotliCompress` declared: `zlib.createBrotliCompress` is declared and not built: brotli is a second library and a second format. Measured on this machine, its encoder and decoder are 963,824 bytes linked over 35 translation units, which is about fifteen times what zlib-ng costs a program here (65,000 bytes, a whole `node:zlib` program being 109,080 against a 44,080-byte floor). `gzipSync` is the one this build has
 - `BrotliDecompress` declared: `zlib.createBrotliDecompress` is declared and not built: brotli is a second library and a second format. Measured on this machine, its encoder and decoder are 963,824 bytes linked over 35 translation units, which is about fifteen times what zlib-ng costs a program here (65,000 bytes, a whole `node:zlib` program being 109,080 against a 44,080-byte floor). `gzipSync` is the one this build has
-- `ZSTD_CLEVEL_DEFAULT` undeclared: `ZSTD_CLEVEL_DEFAULT` is not exported by node:zlib
-- `ZSTD_COMPRESS` undeclared: `ZSTD_COMPRESS` is not exported by node:zlib
-- `ZSTD_DECOMPRESS` undeclared: `ZSTD_DECOMPRESS` is not exported by node:zlib
-- `ZSTD_btlazy2` undeclared: `ZSTD_btlazy2` is not exported by node:zlib
-- `ZSTD_btopt` undeclared: `ZSTD_btopt` is not exported by node:zlib
-- `ZSTD_btultra` undeclared: `ZSTD_btultra` is not exported by node:zlib
-- `ZSTD_btultra2` undeclared: `ZSTD_btultra2` is not exported by node:zlib
-- `ZSTD_c_chainLog` undeclared: `ZSTD_c_chainLog` is not exported by node:zlib
-- `ZSTD_c_checksumFlag` undeclared: `ZSTD_c_checksumFlag` is not exported by node:zlib
-- `ZSTD_c_compressionLevel` undeclared: `ZSTD_c_compressionLevel` is not exported by node:zlib
-- `ZSTD_c_contentSizeFlag` undeclared: `ZSTD_c_contentSizeFlag` is not exported by node:zlib
-- `ZSTD_c_dictIDFlag` undeclared: `ZSTD_c_dictIDFlag` is not exported by node:zlib
-- `ZSTD_c_enableLongDistanceMatching` undeclared: `ZSTD_c_enableLongDistanceMatching` is not exported by node:zlib
-- `ZSTD_c_hashLog` undeclared: `ZSTD_c_hashLog` is not exported by node:zlib
-- `ZSTD_c_jobSize` undeclared: `ZSTD_c_jobSize` is not exported by node:zlib
-- `ZSTD_c_ldmBucketSizeLog` undeclared: `ZSTD_c_ldmBucketSizeLog` is not exported by node:zlib
-- `ZSTD_c_ldmHashLog` undeclared: `ZSTD_c_ldmHashLog` is not exported by node:zlib
-- `ZSTD_c_ldmHashRateLog` undeclared: `ZSTD_c_ldmHashRateLog` is not exported by node:zlib
-- `ZSTD_c_ldmMinMatch` undeclared: `ZSTD_c_ldmMinMatch` is not exported by node:zlib
-- `ZSTD_c_minMatch` undeclared: `ZSTD_c_minMatch` is not exported by node:zlib
-- `ZSTD_c_nbWorkers` undeclared: `ZSTD_c_nbWorkers` is not exported by node:zlib
-- `ZSTD_c_overlapLog` undeclared: `ZSTD_c_overlapLog` is not exported by node:zlib
-- `ZSTD_c_searchLog` undeclared: `ZSTD_c_searchLog` is not exported by node:zlib
-- `ZSTD_c_strategy` undeclared: `ZSTD_c_strategy` is not exported by node:zlib
-- `ZSTD_c_targetLength` undeclared: `ZSTD_c_targetLength` is not exported by node:zlib
-- `ZSTD_c_windowLog` undeclared: `ZSTD_c_windowLog` is not exported by node:zlib
-- `ZSTD_d_windowLogMax` undeclared: `ZSTD_d_windowLogMax` is not exported by node:zlib
-- `ZSTD_dfast` undeclared: `ZSTD_dfast` is not exported by node:zlib
-- `ZSTD_e_continue` undeclared: `ZSTD_e_continue` is not exported by node:zlib
-- `ZSTD_e_end` undeclared: `ZSTD_e_end` is not exported by node:zlib
-- `ZSTD_e_flush` undeclared: `ZSTD_e_flush` is not exported by node:zlib
-- `ZSTD_error_GENERIC` undeclared: `ZSTD_error_GENERIC` is not exported by node:zlib
-- `ZSTD_error_checksum_wrong` undeclared: `ZSTD_error_checksum_wrong` is not exported by node:zlib
-- `ZSTD_error_corruption_detected` undeclared: `ZSTD_error_corruption_detected` is not exported by node:zlib
-- `ZSTD_error_dictionaryCreation_failed` undeclared: `ZSTD_error_dictionaryCreation_failed` is not exported by node:zlib
-- `ZSTD_error_dictionary_corrupted` undeclared: `ZSTD_error_dictionary_corrupted` is not exported by node:zlib
-- `ZSTD_error_dictionary_wrong` undeclared: `ZSTD_error_dictionary_wrong` is not exported by node:zlib
-- `ZSTD_error_dstBuffer_null` undeclared: `ZSTD_error_dstBuffer_null` is not exported by node:zlib
-- `ZSTD_error_dstSize_tooSmall` undeclared: `ZSTD_error_dstSize_tooSmall` is not exported by node:zlib
-- `ZSTD_error_frameParameter_unsupported` undeclared: `ZSTD_error_frameParameter_unsupported` is not exported by node:zlib
-- `ZSTD_error_frameParameter_windowTooLarge` undeclared: `ZSTD_error_frameParameter_windowTooLarge` is not exported by node:zlib
-- `ZSTD_error_init_missing` undeclared: `ZSTD_error_init_missing` is not exported by node:zlib
-- `ZSTD_error_literals_headerWrong` undeclared: `ZSTD_error_literals_headerWrong` is not exported by node:zlib
-- `ZSTD_error_maxSymbolValue_tooLarge` undeclared: `ZSTD_error_maxSymbolValue_tooLarge` is not exported by node:zlib
-- `ZSTD_error_maxSymbolValue_tooSmall` undeclared: `ZSTD_error_maxSymbolValue_tooSmall` is not exported by node:zlib
-- `ZSTD_error_memory_allocation` undeclared: `ZSTD_error_memory_allocation` is not exported by node:zlib
-- `ZSTD_error_noForwardProgress_destFull` undeclared: `ZSTD_error_noForwardProgress_destFull` is not exported by node:zlib
-- `ZSTD_error_noForwardProgress_inputEmpty` undeclared: `ZSTD_error_noForwardProgress_inputEmpty` is not exported by node:zlib
-- `ZSTD_error_no_error` undeclared: `ZSTD_error_no_error` is not exported by node:zlib
-- `ZSTD_error_parameter_combination_unsupported` undeclared: `ZSTD_error_parameter_combination_unsupported` is not exported by node:zlib
-- `ZSTD_error_parameter_outOfBound` undeclared: `ZSTD_error_parameter_outOfBound` is not exported by node:zlib
-- `ZSTD_error_parameter_unsupported` undeclared: `ZSTD_error_parameter_unsupported` is not exported by node:zlib
-- `ZSTD_error_prefix_unknown` undeclared: `ZSTD_error_prefix_unknown` is not exported by node:zlib
-- `ZSTD_error_srcSize_wrong` undeclared: `ZSTD_error_srcSize_wrong` is not exported by node:zlib
-- `ZSTD_error_stabilityCondition_notRespected` undeclared: `ZSTD_error_stabilityCondition_notRespected` is not exported by node:zlib
-- `ZSTD_error_stage_wrong` undeclared: `ZSTD_error_stage_wrong` is not exported by node:zlib
-- `ZSTD_error_tableLog_tooLarge` undeclared: `ZSTD_error_tableLog_tooLarge` is not exported by node:zlib
-- `ZSTD_error_version_unsupported` undeclared: `ZSTD_error_version_unsupported` is not exported by node:zlib
-- `ZSTD_error_workSpace_tooSmall` undeclared: `ZSTD_error_workSpace_tooSmall` is not exported by node:zlib
-- `ZSTD_fast` undeclared: `ZSTD_fast` is not exported by node:zlib
-- `ZSTD_greedy` undeclared: `ZSTD_greedy` is not exported by node:zlib
-- `ZSTD_lazy` undeclared: `ZSTD_lazy` is not exported by node:zlib
-- `ZSTD_lazy2` undeclared: `ZSTD_lazy2` is not exported by node:zlib
 - `ZipBuffer` undeclared: `ZipBuffer` is not exported by node:zlib
 - `ZipEntry` undeclared: `ZipEntry` is not exported by node:zlib
 - `ZipFile` undeclared: `ZipFile` is not exported by node:zlib

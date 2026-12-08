@@ -35,12 +35,12 @@
   ],
   "counts": {
     "all": {
-      "built": 6280,
-      "declared": 977,
-      "undeclared": 337,
+      "built": 6399,
+      "declared": 995,
+      "undeclared": 201,
       "no-type": 92,
       "no-module": 153,
-      "unclear": 314,
+      "unclear": 313,
       "total": 8153
     },
     "realms": {
@@ -54,21 +54,21 @@
         "total": 952
       },
       "web": {
-        "built": 342,
+        "built": 393,
         "declared": 7,
-        "undeclared": 66,
+        "undeclared": 15,
         "no-type": 74,
         "no-module": 0,
         "unclear": 95,
         "total": 584
       },
       "node": {
-        "built": 2507,
-        "declared": 49,
-        "undeclared": 255,
+        "built": 2575,
+        "declared": 67,
+        "undeclared": 170,
         "no-type": 11,
         "no-module": 153,
-        "unclear": 160,
+        "unclear": 159,
         "total": 3135
       },
       "tsllvm": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 3271,
+        "built": 3390,
         "refused": 359,
         "failed": 0,
-        "probed": 3630
+        "probed": 3749
       },
       "wasm32-wasip2": {
-        "built": 3581,
+        "built": 3700,
         "refused": 49,
         "failed": 0,
-        "probed": 3630
+        "probed": 3749
       },
       "wasm32-wasip3": {
-        "built": 3581,
+        "built": 3700,
         "refused": 49,
         "failed": 0,
-        "probed": 3630
+        "probed": 3749
       },
       "wasm32-wasip1-threads": {
-        "built": 3293,
+        "built": 3412,
         "refused": 337,
         "failed": 0,
-        "probed": 3630
+        "probed": 3749
       }
     }
   },
@@ -24044,8 +24044,8 @@
       "surface": "node:crypto",
       "name": "argon2",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.argon2` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.argon2` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -24057,8 +24057,8 @@
       "surface": "node:crypto",
       "name": "argon2Sync",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.argon2Sync` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.argon2Sync` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -24232,12 +24232,17 @@
       "surface": "node:crypto",
       "name": "createMac",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.createMac` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -24335,8 +24340,8 @@
       "surface": "node:crypto",
       "name": "decapsulate",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.decapsulate` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.decapsulate` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -24366,8 +24371,8 @@
       "surface": "node:crypto",
       "name": "encapsulate",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.encapsulate` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.encapsulate` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -24415,12 +24420,17 @@
       "surface": "node:crypto",
       "name": "generateKeyPair",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.generateKeyPair` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -24747,8 +24757,8 @@
       "surface": "node:crypto",
       "name": "privateDecrypt",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.privateDecrypt` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.privateDecrypt` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -24760,8 +24770,8 @@
       "surface": "node:crypto",
       "name": "privateEncrypt",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.privateEncrypt` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.privateEncrypt` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -24809,8 +24819,8 @@
       "surface": "node:crypto",
       "name": "publicDecrypt",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.publicDecrypt` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.publicDecrypt` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -24822,8 +24832,8 @@
       "surface": "node:crypto",
       "name": "publicEncrypt",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.publicEncrypt` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.publicEncrypt` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -24997,12 +25007,17 @@
       "surface": "node:crypto",
       "name": "secureHeapUsed",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.secureHeapUsed` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -25010,8 +25025,8 @@
       "surface": "node:crypto",
       "name": "setEngine",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.setEngine` is not supported",
+      "verdict": "declared",
+      "reason": "`crypto.setEngine` is declared and not built: BoringSSL has no OpenSSL ENGINE loader",
       "engines": [
         "node"
       ],
@@ -25023,12 +25038,17 @@
       "surface": "node:crypto",
       "name": "setFips",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`crypto.setFips` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -50513,8 +50533,8 @@
       "surface": "node:process",
       "name": "addUncaughtExceptionCaptureCallback",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`process.addUncaughtExceptionCaptureCallback` is not supported",
+      "verdict": "declared",
+      "reason": "`process.addUncaughtExceptionCaptureCallback` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -50526,8 +50546,8 @@
       "surface": "node:process",
       "name": "allowedNodeEnvironmentFlags",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`process.allowedNodeEnvironmentFlags` is not supported",
+      "verdict": "declared",
+      "reason": "`process.allowedNodeEnvironmentFlags` is declared and not built: a compiled program has no Node CLI flags or `NODE_OPTIONS`",
       "engines": [
         "node"
       ],
@@ -50611,8 +50631,8 @@
       "surface": "node:process",
       "name": "binding",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`process.binding` is not supported",
+      "verdict": "declared",
+      "reason": "`process.binding` is declared and not built: `process.binding` exposes Node's internal C++ bindings, which do not exist in a compiled program",
       "engines": [
         "node"
       ],
@@ -50709,8 +50729,8 @@
       "surface": "node:process",
       "name": "dlopen",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`process.dlopen` is not supported",
+      "verdict": "declared",
+      "reason": "`process.dlopen` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -50722,8 +50742,8 @@
       "surface": "node:process",
       "name": "domain",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`process.domain` is not supported",
+      "verdict": "declared",
+      "reason": "`process.domain` is declared and not built: the deprecated `domain` module is not built here",
       "engines": [
         "node"
       ],
@@ -50807,8 +50827,8 @@
       "surface": "node:process",
       "name": "execve",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`process.execve` is not supported",
+      "verdict": "declared",
+      "reason": "`process.execve` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -50856,8 +50876,8 @@
       "surface": "node:process",
       "name": "finalization",
       "kind": "accessor",
-      "verdict": "undeclared",
-      "reason": "`process.finalization` is not supported",
+      "verdict": "declared",
+      "reason": "`process.finalization` is declared and not built: `FinalizationRegistry` and `process.finalization` are refused rather than approximated under reference counting",
       "engines": [
         "node"
       ],
@@ -51247,8 +51267,8 @@
       "surface": "node:process",
       "name": "ref",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`process.ref` is not supported",
+      "verdict": "declared",
+      "reason": "`process.ref` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -51543,8 +51563,8 @@
       "surface": "node:process",
       "name": "unref",
       "kind": "method",
-      "verdict": "undeclared",
-      "reason": "`process.unref` is not supported",
+      "verdict": "declared",
+      "reason": "`process.unref` is declared and not built yet",
       "engines": [
         "node"
       ],
@@ -62129,12 +62149,17 @@
       "surface": "node:util",
       "name": "debug",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `((((string, any[]) => void) & DebugLogger) => void) | undefined`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65446,12 +65471,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_CLEVEL_DEFAULT",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_CLEVEL_DEFAULT` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65459,12 +65489,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_COMPRESS",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_COMPRESS` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65472,12 +65507,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_DECOMPRESS",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_DECOMPRESS` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65485,12 +65525,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_btlazy2",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_btlazy2` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65498,12 +65543,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_btopt",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_btopt` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65511,12 +65561,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_btultra",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_btultra` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65524,12 +65579,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_btultra2",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_btultra2` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65537,12 +65597,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_chainLog",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_chainLog` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65550,12 +65615,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_checksumFlag",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_checksumFlag` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65563,12 +65633,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_compressionLevel",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_compressionLevel` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65576,12 +65651,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_contentSizeFlag",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_contentSizeFlag` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65589,12 +65669,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_dictIDFlag",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_dictIDFlag` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65602,12 +65687,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_enableLongDistanceMatching",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_enableLongDistanceMatching` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65615,12 +65705,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_hashLog",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_hashLog` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65628,12 +65723,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_jobSize",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_jobSize` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65641,12 +65741,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_ldmBucketSizeLog",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_ldmBucketSizeLog` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65654,12 +65759,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_ldmHashLog",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_ldmHashLog` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65667,12 +65777,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_ldmHashRateLog",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_ldmHashRateLog` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65680,12 +65795,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_ldmMinMatch",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_ldmMinMatch` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65693,12 +65813,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_minMatch",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_minMatch` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65706,12 +65831,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_nbWorkers",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_nbWorkers` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65719,12 +65849,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_overlapLog",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_overlapLog` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65732,12 +65867,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_searchLog",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_searchLog` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65745,12 +65885,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_strategy",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_strategy` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65758,12 +65903,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_targetLength",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_targetLength` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65771,12 +65921,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_c_windowLog",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_c_windowLog` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65784,12 +65939,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_d_windowLogMax",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_d_windowLogMax` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65797,12 +65957,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_dfast",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_dfast` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65810,12 +65975,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_e_continue",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_e_continue` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65823,12 +65993,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_e_end",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_e_end` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65836,12 +66011,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_e_flush",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_e_flush` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65849,12 +66029,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_GENERIC",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_GENERIC` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65862,12 +66047,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_checksum_wrong",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_checksum_wrong` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65875,12 +66065,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_corruption_detected",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_corruption_detected` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65888,12 +66083,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_dictionaryCreation_failed",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_dictionaryCreation_failed` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65901,12 +66101,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_dictionary_corrupted",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_dictionary_corrupted` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65914,12 +66119,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_dictionary_wrong",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_dictionary_wrong` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65927,12 +66137,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_dstBuffer_null",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_dstBuffer_null` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65940,12 +66155,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_dstSize_tooSmall",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_dstSize_tooSmall` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65953,12 +66173,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_frameParameter_unsupported",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_frameParameter_unsupported` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65966,12 +66191,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_frameParameter_windowTooLarge",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_frameParameter_windowTooLarge` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65979,12 +66209,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_init_missing",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_init_missing` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65992,12 +66227,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_literals_headerWrong",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_literals_headerWrong` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66005,12 +66245,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_maxSymbolValue_tooLarge",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_maxSymbolValue_tooLarge` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66018,12 +66263,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_maxSymbolValue_tooSmall",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_maxSymbolValue_tooSmall` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66031,12 +66281,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_memory_allocation",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_memory_allocation` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66044,12 +66299,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_noForwardProgress_destFull",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_noForwardProgress_destFull` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66057,12 +66317,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_noForwardProgress_inputEmpty",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_noForwardProgress_inputEmpty` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66070,12 +66335,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_no_error",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_no_error` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66083,12 +66353,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_parameter_combination_unsupported",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_parameter_combination_unsupported` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66096,12 +66371,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_parameter_outOfBound",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_parameter_outOfBound` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66109,12 +66389,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_parameter_unsupported",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_parameter_unsupported` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66122,12 +66407,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_prefix_unknown",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_prefix_unknown` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66135,12 +66425,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_srcSize_wrong",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_srcSize_wrong` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66148,12 +66443,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_stabilityCondition_notRespected",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_stabilityCondition_notRespected` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66161,12 +66461,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_stage_wrong",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_stage_wrong` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66174,12 +66479,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_tableLog_tooLarge",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_tableLog_tooLarge` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66187,12 +66497,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_version_unsupported",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_version_unsupported` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66200,12 +66515,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_error_workSpace_tooSmall",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_error_workSpace_tooSmall` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66213,12 +66533,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_fast",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_fast` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66226,12 +66551,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_greedy",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_greedy` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66239,12 +66569,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_lazy",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_lazy` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -66252,12 +66587,17 @@
       "surface": "node:zlib",
       "name": "ZSTD_lazy2",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`ZSTD_lazy2` is not exported by node:zlib",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -104099,12 +104439,17 @@
       "surface": "DOMException",
       "name": "ABORT_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `ABORT_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104112,12 +104457,17 @@
       "surface": "DOMException",
       "name": "DATA_CLONE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `DATA_CLONE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104125,12 +104475,17 @@
       "surface": "DOMException",
       "name": "DOMSTRING_SIZE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `DOMSTRING_SIZE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104138,12 +104493,17 @@
       "surface": "DOMException",
       "name": "HIERARCHY_REQUEST_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `HIERARCHY_REQUEST_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104151,12 +104511,17 @@
       "surface": "DOMException",
       "name": "INDEX_SIZE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `INDEX_SIZE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104164,12 +104529,17 @@
       "surface": "DOMException",
       "name": "INUSE_ATTRIBUTE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `INUSE_ATTRIBUTE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104177,12 +104547,17 @@
       "surface": "DOMException",
       "name": "INVALID_ACCESS_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `INVALID_ACCESS_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104190,12 +104565,17 @@
       "surface": "DOMException",
       "name": "INVALID_CHARACTER_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `INVALID_CHARACTER_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104203,12 +104583,17 @@
       "surface": "DOMException",
       "name": "INVALID_MODIFICATION_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `INVALID_MODIFICATION_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104216,12 +104601,17 @@
       "surface": "DOMException",
       "name": "INVALID_NODE_TYPE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `INVALID_NODE_TYPE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104229,12 +104619,17 @@
       "surface": "DOMException",
       "name": "INVALID_STATE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `INVALID_STATE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104242,12 +104637,17 @@
       "surface": "DOMException",
       "name": "NAMESPACE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `NAMESPACE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104255,12 +104655,17 @@
       "surface": "DOMException",
       "name": "NETWORK_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `NETWORK_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104268,12 +104673,17 @@
       "surface": "DOMException",
       "name": "NOT_FOUND_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `NOT_FOUND_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104281,12 +104691,17 @@
       "surface": "DOMException",
       "name": "NOT_SUPPORTED_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `NOT_SUPPORTED_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104294,12 +104709,17 @@
       "surface": "DOMException",
       "name": "NO_DATA_ALLOWED_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `NO_DATA_ALLOWED_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104307,12 +104727,17 @@
       "surface": "DOMException",
       "name": "NO_MODIFICATION_ALLOWED_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `NO_MODIFICATION_ALLOWED_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104320,12 +104745,17 @@
       "surface": "DOMException",
       "name": "QUOTA_EXCEEDED_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `QUOTA_EXCEEDED_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104333,12 +104763,17 @@
       "surface": "DOMException",
       "name": "SECURITY_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `SECURITY_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104346,12 +104781,17 @@
       "surface": "DOMException",
       "name": "SYNTAX_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `SYNTAX_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104359,12 +104799,17 @@
       "surface": "DOMException",
       "name": "TIMEOUT_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `TIMEOUT_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104372,12 +104817,17 @@
       "surface": "DOMException",
       "name": "TYPE_MISMATCH_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `TYPE_MISMATCH_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104385,12 +104835,17 @@
       "surface": "DOMException",
       "name": "URL_MISMATCH_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `URL_MISMATCH_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104398,12 +104853,17 @@
       "surface": "DOMException",
       "name": "VALIDATION_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `VALIDATION_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104411,12 +104871,17 @@
       "surface": "DOMException",
       "name": "WRONG_DOCUMENT_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no static `WRONG_DOCUMENT_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104424,12 +104889,17 @@
       "surface": "DOMException.prototype",
       "name": "ABORT_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `ABORT_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104437,12 +104907,17 @@
       "surface": "DOMException.prototype",
       "name": "DATA_CLONE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `DATA_CLONE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104450,12 +104925,17 @@
       "surface": "DOMException.prototype",
       "name": "DOMSTRING_SIZE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `DOMSTRING_SIZE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104463,12 +104943,17 @@
       "surface": "DOMException.prototype",
       "name": "HIERARCHY_REQUEST_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `HIERARCHY_REQUEST_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104476,12 +104961,17 @@
       "surface": "DOMException.prototype",
       "name": "INDEX_SIZE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `INDEX_SIZE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104489,12 +104979,17 @@
       "surface": "DOMException.prototype",
       "name": "INUSE_ATTRIBUTE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `INUSE_ATTRIBUTE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104502,12 +104997,17 @@
       "surface": "DOMException.prototype",
       "name": "INVALID_ACCESS_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `INVALID_ACCESS_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104515,12 +105015,17 @@
       "surface": "DOMException.prototype",
       "name": "INVALID_CHARACTER_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `INVALID_CHARACTER_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104528,12 +105033,17 @@
       "surface": "DOMException.prototype",
       "name": "INVALID_MODIFICATION_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `INVALID_MODIFICATION_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104541,12 +105051,17 @@
       "surface": "DOMException.prototype",
       "name": "INVALID_NODE_TYPE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `INVALID_NODE_TYPE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104554,12 +105069,17 @@
       "surface": "DOMException.prototype",
       "name": "INVALID_STATE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `INVALID_STATE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104567,12 +105087,17 @@
       "surface": "DOMException.prototype",
       "name": "NAMESPACE_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `NAMESPACE_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104580,12 +105105,17 @@
       "surface": "DOMException.prototype",
       "name": "NETWORK_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `NETWORK_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104593,12 +105123,17 @@
       "surface": "DOMException.prototype",
       "name": "NOT_FOUND_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `NOT_FOUND_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104606,12 +105141,17 @@
       "surface": "DOMException.prototype",
       "name": "NOT_SUPPORTED_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `NOT_SUPPORTED_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104619,12 +105159,17 @@
       "surface": "DOMException.prototype",
       "name": "NO_DATA_ALLOWED_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `NO_DATA_ALLOWED_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104632,12 +105177,17 @@
       "surface": "DOMException.prototype",
       "name": "NO_MODIFICATION_ALLOWED_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `NO_MODIFICATION_ALLOWED_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104645,12 +105195,17 @@
       "surface": "DOMException.prototype",
       "name": "QUOTA_EXCEEDED_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `QUOTA_EXCEEDED_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104658,12 +105213,17 @@
       "surface": "DOMException.prototype",
       "name": "SECURITY_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `SECURITY_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104671,12 +105231,17 @@
       "surface": "DOMException.prototype",
       "name": "SYNTAX_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `SYNTAX_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104684,12 +105249,17 @@
       "surface": "DOMException.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `@@toStringTag`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104697,12 +105267,17 @@
       "surface": "DOMException.prototype",
       "name": "TIMEOUT_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `TIMEOUT_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104710,12 +105285,17 @@
       "surface": "DOMException.prototype",
       "name": "TYPE_MISMATCH_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `TYPE_MISMATCH_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104723,12 +105303,17 @@
       "surface": "DOMException.prototype",
       "name": "URL_MISMATCH_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `URL_MISMATCH_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104736,12 +105321,17 @@
       "surface": "DOMException.prototype",
       "name": "VALIDATION_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `VALIDATION_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104749,12 +105339,17 @@
       "surface": "DOMException.prototype",
       "name": "WRONG_DOCUMENT_ERR",
       "kind": "value",
-      "verdict": "undeclared",
-      "reason": "`DOMException` has no property `WRONG_DOCUMENT_ERR`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
