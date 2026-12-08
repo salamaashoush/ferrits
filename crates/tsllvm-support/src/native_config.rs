@@ -328,13 +328,24 @@ pub fn parse_native_section(
         }
     };
     let mut groups = Vec::with_capacity(tables.len());
+    let mut seen_names: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, table) in tables.iter().enumerate() {
         let label = if tables.len() == 1 {
             "native".to_string()
         } else {
             format!("native[{idx}]")
         };
-        groups.push(parse_group(toml_name, &label, base, table, errs));
+        let group = parse_group(toml_name, &label, base, table, errs);
+        if !group.name.is_empty()
+            && let Some(first_idx) = seen_names.insert(group.name.clone(), idx)
+        {
+            errs.push(format!(
+                "{toml_name}: duplicate native group `name = \"{}\"` in `{label}` \
+                 (first declared in `native[{first_idx}]`); use distinct names or `[[native.override]]`",
+                group.name
+            ));
+        }
+        groups.push(group);
     }
     groups
 }
@@ -346,14 +357,15 @@ fn parse_group(
     table: &toml::Table,
     errs: &mut Vec<String>,
 ) -> NativeGroup {
+    let errs_before = errs.len();
     let mut g = NativeGroup::default();
     for (key, value) in table {
         match key.as_str() {
-            "name" => read_str(toml_name, label, key, value, errs, |s| g.name = s),
-            "links" => read_str(toml_name, label, key, value, errs, |s| g.links = Some(s)),
-            "symbol-prefix" => read_str(toml_name, label, key, value, errs, |s| g.symbol_prefix = Some(s)),
-            "c-std" => read_str(toml_name, label, key, value, errs, |s| g.c_std = Some(s)),
-            "cxx-std" => read_str(toml_name, label, key, value, errs, |s| g.cxx_std = Some(s)),
+            "name" => read_non_empty_ident(toml_name, label, key, value, errs, |s| g.name = s),
+            "links" => read_non_empty_ident(toml_name, label, key, value, errs, |s| g.links = Some(s)),
+            "symbol-prefix" => read_non_empty_ident(toml_name, label, key, value, errs, |s| g.symbol_prefix = Some(s)),
+            "c-std" => read_lang_std(toml_name, label, key, value, errs, |s| g.c_std = Some(s)),
+            "cxx-std" => read_lang_std(toml_name, label, key, value, errs, |s| g.cxx_std = Some(s)),
             "visibility" => match value.as_str() {
                 Some(s) if matches!(s, "hidden" | "default") => g.visibility = Some(s.to_string()),
                 Some(_) => errs.push(format!("{toml_name}: `{label}.visibility` must be `hidden` or `default`")),
@@ -370,7 +382,7 @@ fn parse_group(
             "includes" => g.includes = read_rel_dirs(toml_name, label, key, base, value, errs),
             "system-includes" => g.system_includes = read_rel_dirs(toml_name, label, key, base, value, errs),
             "lib-dirs" => g.lib_dirs = read_rel_dirs(toml_name, label, key, base, value, errs),
-            "abi-header" | "abi-headers" => g.abi_headers = read_rel_files(toml_name, label, key, base, value, errs),
+            "abi-header" | "abi-headers" => g.abi_headers.extend(read_rel_files(toml_name, label, key, base, value, errs)),
             "defines" => read_defines(toml_name, label, value, &mut g.defines, errs),
             "cflags" => g.cflags = read_str_list(toml_name, label, key, value, errs),
             "cxxflags" => g.cxxflags = read_str_list(toml_name, label, key, value, errs),
@@ -400,6 +412,21 @@ fn parse_group(
             other => errs.push(format!("{toml_name}: `{label}` has no key `{other}`")),
         }
     }
+    let has_content = !g.sources.is_empty()
+        || !g.bindings.is_empty()
+        || !g.libs.is_empty()
+        || !g.frameworks.is_empty()
+        || !g.pkg_config.is_empty()
+        || !g.ldflags.is_empty()
+        || !g.capabilities.is_empty()
+        || !g.browser_hosts.is_empty()
+        || g.unsupported.is_some()
+        || !g.overrides.is_empty();
+    if !has_content && errs.len() == errs_before {
+        errs.push(format!(
+            "{toml_name}: `{label}` declares no `sources`, `bindings`, link flags, `browser-hosts`, or `override` entries"
+        ));
+    }
     g
 }
 
@@ -426,7 +453,7 @@ fn parse_override(
             "includes" => ov.includes = read_rel_dirs(toml_name, label, key, base, value, errs),
             "system-includes" => ov.system_includes = read_rel_dirs(toml_name, label, key, base, value, errs),
             "lib-dirs" => ov.lib_dirs = read_rel_dirs(toml_name, label, key, base, value, errs),
-            "abi-header" | "abi-headers" => ov.abi_headers = read_rel_files(toml_name, label, key, base, value, errs),
+            "abi-header" | "abi-headers" => ov.abi_headers.extend(read_rel_files(toml_name, label, key, base, value, errs)),
             "defines" => read_defines(toml_name, label, value, &mut ov.defines, errs),
             "cflags" => ov.cflags = read_str_list(toml_name, label, key, value, errs),
             "cxxflags" => ov.cxxflags = read_str_list(toml_name, label, key, value, errs),
@@ -505,6 +532,68 @@ fn read_str(
     }
 }
 
+fn read_non_empty_ident(
+    toml_name: &str,
+    label: &str,
+    key: &str,
+    value: &toml::Value,
+    errs: &mut Vec<String>,
+    set: impl FnOnce(String),
+) {
+    match value.as_str() {
+        Some("") => {
+            errs.push(format!("{toml_name}: `{label}.{key}` must not be empty"));
+        }
+        Some(s) if s.chars().any(char::is_whitespace) => {
+            errs.push(format!(
+                "{toml_name}: `{label}.{key}` value `{s}` must not contain whitespace"
+            ));
+        }
+        Some(s) => set(s.to_string()),
+        None => errs.push(format!("{toml_name}: `{label}.{key}` must be a string")),
+    }
+}
+
+fn read_lang_std(
+    toml_name: &str,
+    label: &str,
+    key: &str,
+    value: &toml::Value,
+    errs: &mut Vec<String>,
+    set: impl FnOnce(String),
+) {
+    let Some(s) = value.as_str() else {
+        errs.push(format!("{toml_name}: `{label}.{key}` must be a string"));
+        return;
+    };
+    if s.is_empty() {
+        errs.push(format!("{toml_name}: `{label}.{key}` must not be empty"));
+        return;
+    }
+    if s.starts_with('-') {
+        errs.push(format!(
+            "{toml_name}: `{label}.{key}` has invalid standard `{s}` (omit `-std=`)"
+        ));
+        return;
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_' | '.' | ':'))
+    {
+        errs.push(format!(
+            "{toml_name}: `{label}.{key}` has invalid standard `{s}`"
+        ));
+        return;
+    }
+    if key == "c-std" && s.contains("++") {
+        errs.push(format!(
+            "{toml_name}: `{label}.c-std` value `{s}` is a C++ standard; use `cxx-std` instead"
+        ));
+        return;
+    }
+    set(s.to_string());
+}
+
 fn read_bool(
     toml_name: &str,
     label: &str,
@@ -554,6 +643,10 @@ fn read_str_or_list(
 }
 
 fn check_confined(toml_name: &str, label: &str, key: &str, rel: &str, base: &Path, errs: &mut Vec<String>) -> Option<PathBuf> {
+    if rel.is_empty() {
+        errs.push(format!("{toml_name}: `{label}.{key}` path must not be empty"));
+        return None;
+    }
     let p = Path::new(rel);
     if p.is_absolute() {
         errs.push(format!("{toml_name}: `{label}.{key}` path `{rel}` must be relative to the package root"));
@@ -697,6 +790,31 @@ fn read_rel_files(
     out
 }
 
+fn check_define_name(toml_name: &str, label: &str, name: &str, errs: &mut Vec<String>) -> bool {
+    if name.is_empty() {
+        errs.push(format!("{toml_name}: `{label}.defines` has an empty macro name"));
+        return false;
+    }
+    if name.starts_with('-') {
+        errs.push(format!(
+            "{toml_name}: `{label}.defines` has invalid macro name `{name}` (omit `-D`)"
+        ));
+        return false;
+    }
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid {
+        errs.push(format!(
+            "{toml_name}: `{label}.defines` has invalid macro name `{name}`"
+        ));
+        return false;
+    }
+    true
+}
+
 fn read_defines(
     toml_name: &str,
     label: &str,
@@ -707,6 +825,9 @@ fn read_defines(
     match value {
         toml::Value::Table(t) => {
             for (k, v) in t {
+                if !check_define_name(toml_name, label, k, errs) {
+                    continue;
+                }
                 match v {
                     toml::Value::Boolean(true) => { out.insert(k.clone(), DefineVal::Flag); }
                     toml::Value::Boolean(false) => { out.insert(k.clone(), DefineVal::Disabled); }
@@ -723,8 +844,10 @@ fn read_defines(
                     continue;
                 };
                 if let Some((k, val)) = s.split_once('=') {
-                    out.insert(k.to_string(), DefineVal::Value(val.to_string()));
-                } else {
+                    if check_define_name(toml_name, label, k, errs) {
+                        out.insert(k.to_string(), DefineVal::Value(val.to_string()));
+                    }
+                } else if check_define_name(toml_name, label, s, errs) {
                     out.insert(s.to_string(), DefineVal::Flag);
                 }
             }
@@ -808,7 +931,16 @@ fn read_browser_hosts(
                         errs.push(format!("{toml_name}: `{hlabel}.file` must be a string"));
                     }
                 }
-                "wasm-modules" => wasm_modules = read_str_or_list(toml_name, &hlabel, k, v, errs),
+                "wasm-modules" => {
+                    wasm_modules = read_str_or_list(toml_name, &hlabel, k, v, errs);
+                    for m in &wasm_modules {
+                        if m.is_empty() || m.chars().any(char::is_whitespace) {
+                            errs.push(format!(
+                                "{toml_name}: `{hlabel}.wasm-modules` has invalid module name `{m}`"
+                            ));
+                        }
+                    }
+                }
                 "headed" => read_bool(toml_name, &hlabel, k, v, errs, |b| headed = b),
                 other => errs.push(format!("{toml_name}: `{hlabel}` has no key `{other}`")),
             }
@@ -824,4 +956,290 @@ fn read_browser_hosts(
         out.push(BrowserHostSpec { file, wasm_modules, headed });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::DefineVal;
+    use crate::config::Config;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "tsllvm-native-cfg-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, content: &str) -> PathBuf {
+            let p = self.0.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, content).unwrap();
+            p
+        }
+
+        fn read_manifest(&self, toml: &str) -> (Config, Vec<String>) {
+            let path = self.write("tsllvm.toml", toml);
+            Config::read(&path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn accepts_valid_native_manifests() {
+        let dir = TestDir::new("valid");
+        dir.write("c/shim.c", "int f(void) { return 1; }\n");
+        dir.write("vendor/a.c", "int a(void) { return 2; }\n");
+        dir.write("include/abi.h", "int f(void);\n");
+        dir.write("src/raw.d.ts", "export declare function f(): number;\n");
+
+        let (cfg, errs) = dir.read_manifest(
+            r#"
+[[native]]
+name = "demo-shim"
+links = "demo"
+sources = ["c/shim.c"]
+bindings = ["src/raw.d.ts"]
+includes = ["include"]
+abi-headers = ["include/abi.h"]
+c-std = "gnu17"
+cxx-std = "c++20"
+defines = { ENABLED = true, SCALE = "2" }
+
+[[native.override]]
+when.os = ["linux"]
+libs = ["m", "pthread"]
+
+[[native]]
+name = "demo-vendor"
+sources = ["vendor/*.c"]
+c-std = "c17"
+"#,
+        );
+        assert!(errs.is_empty(), "expected no errors, got: {errs:?}");
+        assert_eq!(cfg.native.len(), 2);
+        assert_eq!(cfg.native[0].name, "demo-shim");
+        assert_eq!(cfg.native[0].defines.get("SCALE"), Some(&DefineVal::Value("2".into())));
+        assert_eq!(cfg.native[1].sources.len(), 1);
+
+        // Bindings-only (e.g. Refused<...> stubs) and libs-only groups remain valid.
+        let (_, errs_bindings) = dir.read_manifest(
+            r#"
+[native]
+bindings = ["src/raw.d.ts"]
+"#,
+        );
+        assert!(errs_bindings.is_empty(), "got: {errs_bindings:?}");
+
+        let (_, errs_libs) = dir.read_manifest(
+            r#"
+[native]
+libs = ["z"]
+"#,
+        );
+        assert!(errs_libs.is_empty(), "got: {errs_libs:?}");
+    }
+
+    #[test]
+    fn rejects_duplicate_group_names() {
+        let dir = TestDir::new("dup-name");
+        dir.write("c/a.c", "int a(void) { return 1; }\n");
+        dir.write("c/b.c", "int b(void) { return 2; }\n");
+
+        let (_, errs) = dir.read_manifest(
+            r#"
+[[native]]
+name = "shared"
+sources = ["c/a.c"]
+
+[[native]]
+name = "shared"
+sources = ["c/b.c"]
+"#,
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("tsllvm.toml")
+                && e.contains("duplicate native group")
+                && e.contains("shared")),
+            "expected duplicate native group diagnostic, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_group_and_invalid_identifiers() {
+        let dir = TestDir::new("empty-group");
+
+        let (_, errs) = dir.read_manifest(
+            r#"
+[native]
+c-std = "c17"
+"#,
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("tsllvm.toml") && e.contains("declares no")),
+            "expected empty native group diagnostic, got: {errs:?}"
+        );
+
+        let (_, errs2) = dir.read_manifest(
+            r#"
+[native]
+name = ""
+links = "bad name"
+symbol-prefix = ""
+libs = ["z"]
+"#,
+        );
+        assert!(
+            errs2.iter().any(|e| e.contains("native.name") && e.contains("must not be empty")),
+            "expected empty name diagnostic, got: {errs2:?}"
+        );
+        assert!(
+            errs2.iter().any(|e| e.contains("native.links") && e.contains("whitespace")),
+            "expected links whitespace diagnostic, got: {errs2:?}"
+        );
+        assert!(
+            errs2
+                .iter()
+                .any(|e| e.contains("native.symbol-prefix") && e.contains("must not be empty")),
+            "expected symbol-prefix diagnostic, got: {errs2:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_sources_and_abi_headers() {
+        let dir = TestDir::new("missing-files");
+        dir.write("c/ok.c", "int ok(void) { return 0; }\n");
+
+        let (_, errs_src) = dir.read_manifest(
+            r#"
+[native]
+sources = ["c/missing.c"]
+"#,
+        );
+        assert!(
+            errs_src
+                .iter()
+                .any(|e| e.contains("native.sources") && e.contains("c/missing.c") && e.contains("does not exist")),
+            "expected missing source diagnostic, got: {errs_src:?}"
+        );
+        assert!(
+            !errs_src.iter().any(|e| e.contains("declares no")),
+            "should not emit redundant empty-group error when sources failed: {errs_src:?}"
+        );
+
+        let (_, errs_abi) = dir.read_manifest(
+            r#"
+[native]
+sources = ["c/ok.c"]
+abi-headers = ["include/missing.h"]
+"#,
+        );
+        assert!(
+            errs_abi
+                .iter()
+                .any(|e| e.contains("native.abi-headers") && e.contains("include/missing.h") && e.contains("does not exist")),
+            "expected missing abi-header diagnostic, got: {errs_abi:?}"
+        );
+
+        let (_, errs_glob) = dir.read_manifest(
+            r#"
+[native]
+sources = ["c/*.cpp"]
+"#,
+        );
+        assert!(
+            errs_glob.iter().any(|e| e.contains("matched no files")),
+            "expected unmatched glob diagnostic, got: {errs_glob:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_language_standards_and_defines() {
+        let dir = TestDir::new("bad-std");
+        dir.write("c/ok.c", "int ok(void) { return 0; }\n");
+
+        let (_, errs_flag) = dir.read_manifest(
+            r#"
+[native]
+sources = ["c/ok.c"]
+c-std = "-std=c17"
+"#,
+        );
+        assert!(
+            errs_flag
+                .iter()
+                .any(|e| e.contains("native.c-std") && e.contains("omit `-std=`")),
+            "expected leading-dash c-std diagnostic, got: {errs_flag:?}"
+        );
+
+        let (_, errs_cpp_in_c) = dir.read_manifest(
+            r#"
+[native]
+sources = ["c/ok.c"]
+c-std = "c++20"
+"#,
+        );
+        assert!(
+            errs_cpp_in_c
+                .iter()
+                .any(|e| e.contains("native.c-std") && e.contains("cxx-std")),
+            "expected c++ in c-std diagnostic, got: {errs_cpp_in_c:?}"
+        );
+
+        let (_, errs_ws) = dir.read_manifest(
+            r#"
+[native]
+sources = ["c/ok.c"]
+cxx-std = "c++ 20"
+defines = { "-DFOO" = true }
+"#,
+        );
+        assert!(
+            errs_ws.iter().any(|e| e.contains("native.cxx-std") && e.contains("invalid standard")),
+            "expected whitespace cxx-std diagnostic, got: {errs_ws:?}"
+        );
+        assert!(
+            errs_ws.iter().any(|e| e.contains("native.defines") && e.contains("omit `-D`")),
+            "expected leading -D defines diagnostic, got: {errs_ws:?}"
+        );
+
+        let (_, errs_empty_std) = dir.read_manifest(
+            r#"
+[native]
+sources = ["c/ok.c"]
+c-std = ""
+defines = ["123BAD=1"]
+"#,
+        );
+        assert!(
+            errs_empty_std
+                .iter()
+                .any(|e| e.contains("native.c-std") && e.contains("must not be empty")),
+            "expected empty c-std diagnostic, got: {errs_empty_std:?}"
+        );
+        assert!(
+            errs_empty_std
+                .iter()
+                .any(|e| e.contains("native.defines") && e.contains("invalid macro name")),
+            "expected invalid macro name diagnostic, got: {errs_empty_std:?}"
+        );
+    }
 }

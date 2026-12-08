@@ -673,3 +673,87 @@ console.log(sum_u8(b));
         assert_eq!(String::from_utf8_lossy(&run.stdout), "100\n");
     }
 }
+
+#[test]
+fn invalid_native_manifest_diagnostics() {
+    // 1. Duplicate `[[native]]` group names
+    let pkg_dup = TempPkg::new("diag-dup");
+    pkg_dup.write("package.json", r#"{ "name": "diag-dup", "version": "1.0.0" }"#);
+    pkg_dup.write("c/a.c", "int a(void) { return 1; }\n");
+    pkg_dup.write("c/b.c", "int b(void) { return 2; }\n");
+    pkg_dup.write(
+        "tsllvm.toml",
+        r#"
+[[native]]
+name = "dup"
+sources = ["c/a.c"]
+
+[[native]]
+name = "dup"
+sources = ["c/b.c"]
+"#,
+    );
+    let main_dup = pkg_dup.write("src/main.ts", "console.log(1);\n");
+    let out_dup = Command::new(tsllvm_bin())
+        .arg("check")
+        .arg(&main_dup)
+        .output()
+        .unwrap();
+    assert!(!out_dup.status.success(), "expected duplicate group name to fail");
+    let stderr_dup = String::from_utf8_lossy(&out_dup.stderr);
+    assert!(
+        stderr_dup.contains("tsllvm.toml") && stderr_dup.contains("duplicate native group"),
+        "unexpected stderr for duplicate native group:\n{stderr_dup}"
+    );
+
+    // 2. Malformed `c-std` and non-existent `abi-headers`
+    let pkg_bad = TempPkg::new("diag-bad");
+    pkg_bad.write("package.json", r#"{ "name": "diag-bad", "version": "1.0.0" }"#);
+    pkg_bad.write("c/ok.c", "int ok(void) { return 0; }\n");
+    pkg_bad.write(
+        "tsllvm.toml",
+        r#"
+[native]
+sources = ["c/ok.c"]
+c-std = "-std=c17"
+abi-headers = ["include/does_not_exist.h"]
+"#,
+    );
+    let main_bad = pkg_bad.write("src/main.ts", "console.log(1);\n");
+    let out_bad = Command::new(tsllvm_bin())
+        .arg("check")
+        .arg(&main_bad)
+        .output()
+        .unwrap();
+    assert!(!out_bad.status.success(), "expected invalid c-std / missing abi-header to fail");
+    let stderr_bad = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        stderr_bad.contains("tsllvm.toml")
+            && stderr_bad.contains("native.c-std")
+            && stderr_bad.contains("include/does_not_exist.h"),
+        "unexpected stderr for malformed c-std / missing abi-header:\n{stderr_bad}"
+    );
+
+    // 3. Empty `[native]` section
+    let pkg_empty = TempPkg::new("diag-empty");
+    pkg_empty.write("package.json", r#"{ "name": "diag-empty", "version": "1.0.0" }"#);
+    pkg_empty.write(
+        "tsllvm.toml",
+        r#"
+[native]
+c-std = "c17"
+"#,
+    );
+    let main_empty = pkg_empty.write("src/main.ts", "console.log(1);\n");
+    let out_empty = Command::new(tsllvm_bin())
+        .arg("check")
+        .arg(&main_empty)
+        .output()
+        .unwrap();
+    assert!(!out_empty.status.success(), "expected empty [native] group to fail");
+    let stderr_empty = String::from_utf8_lossy(&out_empty.stderr);
+    assert!(
+        stderr_empty.contains("tsllvm.toml") && stderr_empty.contains("declares no"),
+        "unexpected stderr for empty [native] group:\n{stderr_empty}"
+    );
+}

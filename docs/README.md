@@ -83,6 +83,9 @@ measurements that decided them.
   project's own socket, pipelined and checked while compiling.
 - [design/ffi.md](design/ffi.md): `node:ffi`, a foreign call as an LLVM call.
 - [design/napi.md](design/napi.md): Node-API addons linked while compiling.
+- [design/native-packages.md](design/native-packages.md): declarative `[native]`
+  packages in `tsllvm.toml`, `tsllvm:native` bindings, ABI verification, and
+  FatLTO performance.
 - [design/test-runner.md](design/test-runner.md): `node:test`, `node:assert`
   and `tsllvm test`.
 - [design/cli.md](design/cli.md): the command line, `tsllvm.toml`, the cache,

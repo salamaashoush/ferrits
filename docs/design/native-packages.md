@@ -1,0 +1,282 @@
+# Native packages
+
+A native package is a TypeScript package that bundles C, C++, or assembly
+sources alongside a declarative `[native]` manifest in `tsllvm.toml` and
+typed `tsllvm:native` declarations in a `.d.ts` file. `tsllvm` compiles those
+units with its own toolchain into content-addressed static archives, checks
+the TypeScript declarations against the C headers while compiling, and links
+the result into the program under the same LTO, dead-code stripping, sanitizer,
+and target flags as the runtime itself.
+
+This sits beside the two foreign-code boundaries the compiler already has, and
+each answers a different need:
+
+- **`node:ffi`** ([ffi.md](ffi.md)) calls into an existing shared library
+  through `dlsym`. There is no static archive, no inlining across the call,
+  and no WebAssembly target.
+- **Node-API** ([napi.md](napi.md)) links prebuilt `.node` addons and speaks
+  `napi_value`. It runs published Node addons unmodified, at the cost of
+  dynamic handle boxing and thread-local `napi_env` bookkeeping.
+- **Native packages** (`@tsllvm/*` or any workspace / `node_modules` package)
+  compile C/C++ directly into the binary with FatLTO inlining across the
+  C/TypeScript boundary, zero dynamic marshalling, deterministic Perceus RC
+  ownership via `NativeHandle`, and portable builds to native targets,
+  `wasm32-wasip1`, and `wasm32-browser` — with no arbitrary build scripts.
+
+The implementation is five pieces: `crates/tsllvm-support/src/native_config.rs`
+parses and validates `[native]` manifests; `crates/tsllvm-core/src/loader.rs`
+discovers active groups from the module graph and enforces `links` uniqueness;
+`crates/tsllvm-core/src/infer/decl.rs` extracts `NativeSig` signatures from
+`tsllvm:native` `.d.ts` bindings; `crates/tsllvm-runtime/src/runtime/native.rs`
+compiles units in parallel with `-MD -MF` caching and verifies ABI headers
+with `clang -fsyntax-only`; and `runtime/include/tsllvm.h` (`runtime/sdk.c`)
+is the public C11/C23/C++17+ SDK. `crates/tsllvm/tests/native_packages.rs`
+holds the end-to-end and diagnostic tests.
+
+## The `tsllvm.toml` manifest
+
+A package declares either one `[native]` table or an array of `[[native]]`
+groups in `tsllvm.toml`. Groups are activated only when the module graph
+reaches a file inside that package, in consumer-before-provider link order.
+Every path is relative to the package root and confined to it (absolute paths
+and `..` escapes are rejected at config load); `sources` and `bindings` accept
+explicit paths or single-directory `dir/*.ext` globs (recursive `**` is
+refused).
+
+```toml
+[[native]]
+name = "box2d-shim"
+links = "box2d"
+sources = ["c/shim.c"]
+bindings = ["src/raw.d.ts"]
+includes = ["c", "vendor/include", "vendor/src"]
+abi-headers = ["c/box2d_abi.h"]
+c-std = "gnu17"
+unwind = true
+
+[[native.override]]
+when.os = ["linux"]
+libs = ["m", "pthread"]
+
+[[native.override]]
+when.os = ["macos"]
+libs = ["m"]
+
+[[native]]
+name = "box2d-vendor"
+sources = ["vendor/src/*.c"]
+includes = ["vendor/include", "vendor/src"]
+c-std = "gnu17"
+cflags = ["-w"]
+```
+
+The keys a group accepts:
+
+| Key | Purpose |
+|-|-|
+| `name` | Archive and diagnostic name (defaults to the package name; distinct across `[[native]]`). |
+| `links` | Globally unique native library claim across packages, preventing conflicting copies of the same C library in one link. |
+| `symbol-prefix` | Prefix prepended to C symbol names unless a binding uses `Symbol<...>`. |
+| `when` | Target/feature predicate (`environment`, `os`, `arch`, `abi`, `threads`, `debug`, `features`, `cpu-features`). |
+| `sources` | C (`.c`), C++ (`.cc`, `.cpp`, `.cxx`, `.C`, `.mm`), GAS (`.s`, `.S`), or NASM (`.asm`) units. |
+| `bindings` | `.d.ts` files whose `export declare function` entries bind C symbols via `tsllvm:native`. |
+| `includes`, `system-includes` | Package-relative `-I` and `-isystem` search directories (`<tsllvm.h>` is always on `-I`). |
+| `abi-headers` (`abi-header`) | C headers checked against `bindings` at compile time via `clang -fsyntax-only`. |
+| `defines` | Preprocessor macros as `{ KEY = true \| false \| "val" \| 123 }` or `["KEY", "KEY=val"]`; `false` disables a base define in an override. |
+| `c-std`, `cxx-std` | Language standards (defaults: `"c17"`, `"c++20"`). |
+| `cflags`, `cxxflags`, `asflags` | Extra compiler/assembler flags for C, C++, and assembly units. |
+| `unwind`, `exceptions`, `rtti` | Unwinding and C++ runtime flags (all default `false`; `unwind = true` adds `-fexceptions` on C so `tsllvm_throw_*` unwinds cleanly through C frames). |
+| `lto`, `sanitize`, `visibility` | Opt-out flags (`lto = true`, `sanitize = true`, `visibility = "hidden"` by default; `visibility` is `"hidden"` or `"default"`). |
+| `libs`, `lib-dirs`, `frameworks`, `pkg-config`, `ldflags` | Linker inputs (`libs` omits `-l`; `frameworks` applies on macOS; `pkg-config` is refused on Wasm and requires `PKG_CONFIG_SYSROOT_DIR` or `PKG_CONFIG_LIBDIR` when cross-compiling). |
+| `capabilities` | Host runtime capabilities requested by the package (currently `["window"]` for SDL3 headers and native window linking). |
+| `browser-hosts` | JS host plugins for `wasm32-browser`: `[{ file = "...", wasm-modules = [...], headed = true }]`. |
+| `unsupported` | Refuses compilation on matching targets with the given diagnostic message. |
+| `[[native.override]]` | Additive target- or feature-conditional overrides, each requiring a `when` table. |
+
+**Caching and invalidation.** Every compiled object is cached under
+`<cache>/native/units/` keyed by the toolchain, target flags, normalized `-I`
+paths, source bytes, and every header recorded in the unit's `clang -MD -MF`
+depfile (full content hash for package and SDK headers, `(path, size, mtime)`
+for system headers). Editing a local header without touching any `.c` or `.ts`
+file invalidates only the units that included it, and watched paths feed
+directly into `--watch` and `tsllvm test`. Units compile in longest-processing-time
+order across available cores with lock-file coordination across concurrent
+builds, and `-ffile-prefix-map` normalizes paths for reproducible archives.
+
+## The TypeScript and C boundary
+
+A binding file listed in `bindings` imports transparent type aliases from
+`"tsllvm:native"` (`lib/native.d.ts`). Standard TypeScript tooling (`tsc`,
+editors) sees ordinary JS types (`number`, `bigint`, `string`, `Float32Array`,
+`NativeHandle`, `Promise<T>`), while `tsllvm` reads the alias names and lowers
+every call to a direct LLVM `call` against the C symbol.
+
+### ABI types
+
+| `tsllvm:native` | TypeScript type | C ABI | Notes |
+|-|-|-|-|
+| `i8`, `u8`, `i16`, `u16`, `i32`, `u32` | `number` | `int8_t`..`uint32_t` | Held in GPRs (`Repr::Int`); `signext`/`zeroext` on narrow widths. |
+| `i53` | `number` | `int64_t` | Unboxed 64-bit integer held as JS `number` (`Repr::Int` -> `i64`). |
+| `i64`, `u64`, `isize`, `usize` | `bigint` | `int64_t`, `uint64_t`, `ptrdiff_t`, `size_t` | Exact 64-bit / pointer-width integers. |
+| `f32`, `f64`, `bool` | `number`, `boolean` | `float`, `double`, `bool` | Direct scalar register passing. |
+| `raw_ptr` | `bigint \| null` | `void *` | Raw address (`null` is `NULL`). |
+| `cstr` | `string` | `const char *` | Parameter-only; borrowed, zero-copy for literals and flat strings. |
+| `u8_slice`, `i8_slice`, `u16_slice`, `i16_slice`, `u32_slice`, `i32_slice`, `u64_slice`, `i64_slice`, `f32_slice`, `f64_slice` | matching `TypedArray` | `(T *ptr, size_t len)` | Parameter-only; **expands to two C ABI arguments**. When `len == 0`, `ptr` is `NULL` (use `tsllvm_memcpy` for UBSan safety). |
+| `ts_str`, `ts_*_array`, `ts_str_array`, `ts_num_array`, `ts_arraybuffer` | `string`, `TypedArray`, `string[]`, `number[]`, `ArrayBuffer` | opaque `<tsllvm.h>` handles | Borrowed in; owned (`+1` RC) when returned. |
+| `ts_ext` / `NativeHandle` | `NativeHandle` | `tsllvm_ext` | RC-managed opaque handle with type tag and finalizer. |
+| `ts_promise<T>` | `Promise<T>` | `tsllvm_promise` | Return-only; settled on the event loop thread via `tsllvm_deferred`. |
+
+### Effect and ABI modifiers
+
+By default (`NativeFlags::DEFAULT` in `crates/tsllvm-core/src/ty.rs`), a
+native function is assumed `nounwind` and `nocallbacks` (`NOUNWIND |
+NO_CALLBACKS`), and pointer/slice parameters are `nocapture` and mutable.
+That default lets escape analysis keep caller objects on the stack and lets
+LLVM optimize across calls without unnecessary landing pads. Wrappers in
+`tsllvm:native` relax or tighten that contract per parameter or return type:
+
+- `Readonly<T>` (parameter): marks a pointer or slice parameter `readonly`.
+- `Captures<T>` (parameter): clears `nocapture` when C retains the pointer
+  past the call.
+- `Pure<Ret>`: `memory(none) willreturn nounwind`.
+- `Readonly<Ret>`: `memory(read) willreturn`.
+- `Throws<Ret>`: clears `NOUNWIND` so `try`/`catch` catches exceptions raised
+  by `tsllvm_throw_*` (set `unwind = true` in `tsllvm.toml` for C units that
+  throw or sit on the unwind path).
+- `Callbacks<Ret>`: clears both `NO_CALLBACKS` and `NOUNWIND` when C re-enters
+  TypeScript callbacks.
+- `Symbol<"c_name", Ret>`: binds to an explicit C linker symbol name instead
+  of the TypeScript function name (with `symbol-prefix`, if any).
+- `Refused<"reason">`: turns any reachable call into a compile-time error
+  naming the reason.
+
+### Perceus RC ownership and `NativeHandle`
+
+`runtime/include/tsllvm.h` exposes zero internal runtime struct layouts.
+Long-lived C/C++ resources (a physics world, a compression context, a decoder)
+cross the boundary as a `tsllvm_ext` (`NativeHandle` in TypeScript):
+
+- `tsllvm_ext_alloc(bytes, &tag, finalizer, hint, &out_ptr)` allocates the
+  payload inline inside a reference-counted handle; `tsllvm_ext_new` wraps an
+  externally allocated pointer.
+- `tsllvm_ext_get(handle, &tag)` validates the `tsllvm_type_tag` pointer and
+  returns the payload pointer (or `NULL` on tag mismatch or after detach).
+- When the last TypeScript reference goes out of scope — normally or along an
+  unwind path — Perceus drops the handle and invokes `finalizer(ptr, hint)`
+  deterministically. `tsllvm_ext_detach` transfers ownership back to C;
+  `tsllvm_ext_retain` and `tsllvm_ext_release` manage C-side references.
+- External byte buffers follow the same model via
+  `tsllvm_arraybuffer_external(data, byte_len, finalize, ctx)`, and work
+  offloaded to threads settles promises back on the loop thread via
+  `tsllvm_work_submit`, `tsllvm_loop_post`, and `tsllvm_async_*`.
+
+## Compile-time ABI verification
+
+A stale `.d.ts` declaration against a changed C prototype would otherwise turn
+into a silent ABI mismatch at link time. When a `[native]` group sets
+`abi-headers`, `verify_native_abi` in
+`crates/tsllvm-runtime/src/runtime/native.rs` synthesizes a C11 probe file
+that includes `<tsllvm.h>` and every declared header, emits `#line` directives
+pointing at each `.d.ts` declaration, and runs `clang -fsyntax-only` with:
+
+- `-Werror=incompatible-function-pointer-types`
+- `-Werror=incompatible-pointer-types`
+- `-Werror=implicit-function-declaration`
+- `-Werror=int-conversion`
+
+Functions whose parameters have a single C spelling assign `&symbol` to a
+typed `static` function pointer. Functions with slice or raw-pointer
+parameters (where C may write `T *` or `const T *`) check every valid
+const/mutable combination in a C11 `_Generic` expression (up to 4 multi-spelling
+parameters; beyond that, call-site argument compatibility plus `_Generic`
+return-type checking). Verification runs during `tsllvm check` as well as
+`build` and `run`, and its `.ok` marker is cached by header content via
+`-MD -MF`.
+
+## Performance architecture and measurements
+
+Three compiler and binding mechanisms together close the gap between TypeScript
+calling into a native package and direct C compiled with `clang -O3 -flto`:
+
+1. **Automatic `-DNDEBUG` on release builds.** `common_preprocessor_flags` in
+   `crates/tsllvm-runtime/src/runtime/native.rs` passes `-DNDEBUG` whenever the
+   optimization level is `-O2`, `-O3`, `-Os`, or `-Oz` (unless the package
+   defines `NDEBUG` explicitly or passes `-UNDEBUG`). In C libraries such as
+   Box2D and Box3D whose inner loops guard accesses with `B2_ASSERT`, stripping
+   debug assertions removes assertion branches and brings shim wrappers below
+   LLVM's FatLTO inlining threshold, so C accessors inline directly into the
+   TypeScript caller.
+2. **Unboxed 53-bit generational handles and `restrict` out-slices.** For
+   high-frequency sub-objects (bodies, shapes, joints), allocating a
+   `tsllvm_ext` per object adds heap traffic and RC work even when the parent
+   world already owns their storage. `@tsllvm/box2d` and `@tsllvm/box3d` keep
+   only the `World` as an RC-managed `NativeHandle` (guaranteeing deterministic
+   teardown) and pack `(index1: 30b, world0: 7b, generation: 16b)` into an
+   unboxed `i53` (`number`, lowered as `i64` in GPRs). A direct
+   `_Atomic(b2World *)` table indexed by `world0` validates world liveness,
+   index bounds, and generation in one lookup without stride multiplies, and
+   `float * restrict out` out-slices let LLVM prove output stores do not alias
+   internal physics buffers once inlined.
+3. **Sound MIR-level `TypedArray` header hoisting.** Rather than emitting
+   unsound `!invariant.load` metadata on `TypedArray` headers,
+   `crates/tsllvm-core/src/own/effects.rs` tracks `Effect::ViewHeaders` over a
+   strict allowlist of runtime helpers (`runtime_preserves_view_headers`, plus
+   `Pure`/`Readonly`/`NoReturn` helpers and native calls that cannot detach or
+   resize a `TypedArray`). `hoist_view_headers` in
+   `crates/tsllvm-core/src/facts.rs` hoists `(len, data)` loads into
+   `cached_view` aliases out of natural loops into preheaders and across
+   strictly dominated acyclic regions (for example, a native slice call
+   followed by bounds-checked element reads), and `crates/tsllvm/src/emit.rs`
+   reuses the cached pointer and length directly without reloading the header
+   on every iteration.
+
+Measured on `@tsllvm/box2d` (Box2D v3.3.0) and `@tsllvm/box3d` (Box3D v0.2.0)
+under `--release` against direct `clang -O3 -flto` C on the same scenes:
+
+| Workload | `tsllvm` (`--release`) | Direct C (`clang -O3 -flto`) | Notes |
+|-|-|-|-|
+| Box2D 300-step simulation | 14.05 ms | 15.12 ms | Full FatLTO across C/TS |
+| Box3D 300-step simulation | 7.91 ms | 8.07 ms | Full FatLTO across C/TS |
+| Box2D 20k raycasts | 1.55 ms | 1.52 ms | Unboxed `i53` handle + `f32_slice` out |
+| 500k `getPositionInto` (Box2D) | 0.85 ms | — | Full generational + bounds checks every call |
+| 500k `getPositionInto` (Box3D) | 1.02 ms | — | Full generational + bounds checks every call |
+
+## Authoring a new native package
+
+1. **Package layout (`package.json`).** Set `"type": "module"` and expose the
+   shaped TypeScript API at `"."` (and optionally `"./raw"` pointing at the
+   `.d.ts` bindings so callers can escape to the raw layer).
+2. **Manifest (`tsllvm.toml`).** Declare `[native]` or `[[native]]` with
+   distinct `name`s, a unique `links` name if wrapping a C library, `sources`,
+   `bindings`, `includes`, `abi-headers`, and `c-std` / `cxx-std`. Set
+   `unwind = true` on any C group whose functions call `tsllvm_throw_*` or
+   invoke callbacks that may throw. Keep vendor sources in a separate
+   `[[native]]` group when they need warning suppression (`cflags = ["-w"]`)
+   distinct from the shim.
+3. **C/C++ shim and ABI header.** Include `<tsllvm.h>`, keep the ABI header
+   clean C11 so `verify_native_abi` parses it cleanly, manage owning roots with
+   `tsllvm_ext` + finalizers, and use unboxed `i53` generational handles for
+   hot sub-objects. Use `restrict` on output slices, guard zero-length slices
+   with `tsllvm_memcpy`, and annotate error paths with `TSLLVM_UNLIKELY`.
+4. **TypeScript bindings and shaped layer.** Write `export declare function`
+   signatures using `tsllvm:native` aliases (`i32`, `f32`, `i53`, `*_slice`,
+   `ts_ext`, `ts_str`, `ts_promise<T>`), adding `Readonly`, `Pure`, `Throws`,
+   `Callbacks`, `Captures`, `Symbol`, or `Refused` accurately. Wrap raw calls
+   in idiomatic TypeScript classes/functions in `src/index.ts`.
+5. **WASI (`wasm32-wasip1`) portability.** Gate OS-specific `libs`,
+   `frameworks`, and `pkg-config` inside `[[native.override]]` with
+   `when.os = ["linux"]` / `["macos"]` so WASI builds never pull in `-lpthread`
+   or host libraries. Avoid unguarded POSIX/pthreads calls (or gate them with
+   `when.threads = true`). If a package genuinely requires a browser or desktop
+   display, refuse WASI explicitly via `when.environment = ["wasi"]` +
+   `unsupported = "..."`.
+6. **Browser (`wasm32-browser`) portability.** Add a `[[native.override]]`
+   with `when.environment = ["browser"]` for browser-specific defines or
+   includes, and register any required JS import provider in `browser-hosts`
+   (`{ file = "...", wasm-modules = [...], headed = true/false }`). Keep hot
+   loops non-blocking and drive frame pacing through `tsllvm_loop_frame_gap`.
+7. **Verification.** Run `tsllvm check` (executes `abi-headers` verification),
+   `tsllvm run --rc-check` in both `-O1` and `--release` (verifies zero leaks
+   under FatLTO), `tsllvm run --sanitize` (ASan + UBSan across both TS and C
+   units), and `tsllvm build --target wasm32-wasip1 --release` /
+   `--target wasm32-browser` where supported.
