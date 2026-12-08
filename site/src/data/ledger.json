@@ -35,13 +35,13 @@
   ],
   "counts": {
     "all": {
-      "built": 6399,
-      "declared": 995,
-      "undeclared": 201,
-      "no-type": 92,
+      "built": 6448,
+      "declared": 990,
+      "undeclared": 215,
+      "no-type": 46,
       "no-module": 153,
-      "unclear": 313,
-      "total": 8153
+      "unclear": 302,
+      "total": 8154
     },
     "realms": {
       "ecmascript": {
@@ -54,31 +54,31 @@
         "total": 952
       },
       "web": {
-        "built": 393,
+        "built": 433,
         "declared": 7,
-        "undeclared": 15,
-        "no-type": 74,
+        "undeclared": 29,
+        "no-type": 28,
         "no-module": 0,
-        "unclear": 95,
+        "unclear": 87,
         "total": 584
       },
       "node": {
-        "built": 2575,
-        "declared": 67,
+        "built": 2583,
+        "declared": 62,
         "undeclared": 170,
         "no-type": 11,
         "no-module": 153,
-        "unclear": 159,
+        "unclear": 156,
         "total": 3135
       },
       "tsllvm": {
-        "built": 2590,
+        "built": 2591,
         "declared": 892,
         "undeclared": 0,
         "no-type": 0,
         "no-module": 0,
         "unclear": 0,
-        "total": 3482
+        "total": 3483
       }
     },
     "editions": {
@@ -141,28 +141,28 @@
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 3390,
-        "refused": 359,
+        "built": 3436,
+        "refused": 361,
         "failed": 0,
-        "probed": 3749
+        "probed": 3797
       },
       "wasm32-wasip2": {
-        "built": 3700,
-        "refused": 49,
+        "built": 3747,
+        "refused": 50,
         "failed": 0,
-        "probed": 3749
+        "probed": 3797
       },
       "wasm32-wasip3": {
-        "built": 3700,
-        "refused": 49,
+        "built": 3747,
+        "refused": 50,
         "failed": 0,
-        "probed": 3749
+        "probed": 3797
       },
       "wasm32-wasip1-threads": {
-        "built": 3412,
-        "refused": 337,
+        "built": 3459,
+        "refused": 338,
         "failed": 0,
-        "probed": 3749
+        "probed": 3797
       }
     }
   },
@@ -24757,12 +24757,17 @@
       "surface": "node:crypto",
       "name": "privateDecrypt",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`crypto.privateDecrypt` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -24770,12 +24775,17 @@
       "surface": "node:crypto",
       "name": "privateEncrypt",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`crypto.privateEncrypt` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -24819,12 +24829,17 @@
       "surface": "node:crypto",
       "name": "publicDecrypt",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`crypto.publicDecrypt` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -24832,12 +24847,17 @@
       "surface": "node:crypto",
       "name": "publicEncrypt",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`crypto.publicEncrypt` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -33113,17 +33133,12 @@
       "surface": "node:fs",
       "name": "fdatasync",
       "kind": "method",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "`fdatasync` expects 2 argument(s), got 5",
       "engines": [
         "node"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "node",
@@ -33185,17 +33200,12 @@
       "surface": "node:fs",
       "name": "fsync",
       "kind": "method",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "`fsync` expects 2 argument(s), got 5",
       "engines": [
         "node"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "node",
@@ -33594,17 +33604,12 @@
       "surface": "node:fs",
       "name": "open",
       "kind": "method",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "no overload of `open` takes (string, string, string); it is declared as (string, (Error | null, number) => void) and (string, string | undefined, (Error | null, number) => void) and (string, string | undefined, number | string | null | undefined, (Error | null, number) => void)",
       "engines": [
         "node"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "node",
@@ -38960,7 +38965,7 @@
       "name": "performServerHandshake",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "expected `Socket$2`, found `string`",
+      "reason": "`performServerHandshake` expects 1..2 argument(s), got 3",
       "engines": [
         "node"
       ],
@@ -56627,12 +56632,17 @@
       "surface": "node:stream",
       "name": "compose",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `any[]`, found `(number) => number`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -56802,17 +56812,12 @@
       "surface": "node:stream",
       "name": "pipeline",
       "kind": "method",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "unknown class `Readable`",
       "engines": [
         "node"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "node",
@@ -59662,12 +59667,17 @@
       "surface": "node:stream/web",
       "name": "ByteLengthQueuingStrategy",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new ByteLengthQueuingStrategy` expects 1..1 argument(s), got 0",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -59675,12 +59685,17 @@
       "surface": "node:stream/web",
       "name": "CompressionStream",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new CompressionStream` needs its format",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -59688,12 +59703,17 @@
       "surface": "node:stream/web",
       "name": "CountQueuingStrategy",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new CountQueuingStrategy` expects 1..1 argument(s), got 0",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -59701,12 +59721,17 @@
       "surface": "node:stream/web",
       "name": "DecompressionStream",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new DecompressionStream` needs its format",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -59727,12 +59752,17 @@
       "surface": "node:stream/web",
       "name": "ReadableStream",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new ReadableStream` needs a source here, as `{ pull(c) { ... } }`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -59779,12 +59809,17 @@
       "surface": "node:stream/web",
       "name": "ReadableStreamDefaultReader",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new ReadableStreamDefaultReader` needs a `ReadableStream` to lock",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -59841,12 +59876,17 @@
       "surface": "node:stream/web",
       "name": "TransformStream",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new TransformStream` needs a transformer here, as `{ transform(chunk, c) { ... } }`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -59867,12 +59907,17 @@
       "surface": "node:stream/web",
       "name": "WritableStream",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new WritableStream` needs a sink here, as `{ write(chunk) { ... } }`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -59893,12 +59938,17 @@
       "surface": "node:stream/web",
       "name": "WritableStreamDefaultWriter",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "`new WritableStreamDefaultWriter` needs a `WritableStream` to lock",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -60045,17 +60095,12 @@
       "surface": "node:test",
       "name": "after",
       "kind": "method",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "no overload of `after` takes (string, () => void); it is declared as (() => Promise<void>) and (() => void)",
       "engines": [
         "node"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "node",
@@ -60063,17 +60108,12 @@
       "surface": "node:test",
       "name": "afterEach",
       "kind": "method",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "no overload of `afterEach` takes (string, () => void); it is declared as (() => Promise<void>) and (() => void)",
       "engines": [
         "node"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "node",
@@ -60099,17 +60139,12 @@
       "surface": "node:test",
       "name": "before",
       "kind": "method",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "no overload of `before` takes (string, () => void); it is declared as (() => Promise<void>) and (() => void)",
       "engines": [
         "node"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "node",
@@ -60117,17 +60152,12 @@
       "surface": "node:test",
       "name": "beforeEach",
       "kind": "method",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "no overload of `beforeEach` takes (string, () => void); it is declared as (() => Promise<void>) and (() => void)",
       "engines": [
         "node"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "node",
@@ -60154,7 +60184,7 @@
       "name": "expectFailure",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "expected `TestContext`, found `string`",
+      "reason": "no overload of `expectFailure` takes (string, () => Promise<void>); it is declared as (TestContext, () => Promise<void>, string | undefined) and (TestContext, () => void, string | undefined)",
       "engines": [
         "node"
       ],
@@ -60797,7 +60827,7 @@
       "name": "checkServerIdentity",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "expected `PeerCertificate`, found `(number) => number`",
+      "reason": "`checkServerIdentity` expects 2 argument(s), got 3",
       "engines": [
         "node"
       ],
@@ -64852,12 +64882,17 @@
       "surface": "node:worker_threads",
       "name": "resourceLimits",
       "kind": "value",
-      "verdict": "unclear",
-      "reason": "cannot declare a variable of type void",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -65025,12 +65060,17 @@
       "surface": "node:worker_threads.Worker.prototype",
       "name": "resourceLimits",
       "kind": "accessor",
-      "verdict": "declared",
-      "reason": "`Worker.prototype.resourceLimits` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does",
+        "wasm32-wasip3": "refused: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does"
+      }
     },
     {
       "realm": "node",
@@ -99635,6 +99675,15 @@
       "realm": "tsllvm",
       "group": "tsllvm:internal/uv",
       "surface": "tsllvm:internal/uv",
+      "name": "now",
+      "kind": "method",
+      "verdict": "built",
+      "source": "table"
+    },
+    {
+      "realm": "tsllvm",
+      "group": "tsllvm:internal/uv",
+      "surface": "tsllvm:internal/uv",
       "name": "spawnException",
       "kind": "method",
       "verdict": "built",
@@ -104291,8 +104340,8 @@
       "surface": "Crypto.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`crypto.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`crypto.@@toStringTag` is not supported",
       "engines": [
         "node"
       ],
@@ -104304,12 +104353,17 @@
       "surface": "Crypto.prototype",
       "name": "getRandomValues",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104317,12 +104371,17 @@
       "surface": "Crypto.prototype",
       "name": "randomUUID",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -104330,12 +104389,17 @@
       "surface": "Crypto.prototype",
       "name": "subtle",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`crypto.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -105985,12 +106049,17 @@
       "surface": "EventTarget.prototype",
       "name": "dispatchEvent",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `Event`, found `(number) => number`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106679,12 +106748,17 @@
       "surface": "Navigator.prototype",
       "name": "hardwareConcurrency",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106692,12 +106766,17 @@
       "surface": "Navigator.prototype",
       "name": "language",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106705,12 +106784,17 @@
       "surface": "Navigator.prototype",
       "name": "languages",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106718,8 +106802,8 @@
       "surface": "Navigator.prototype",
       "name": "locks",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
+      "verdict": "undeclared",
+      "reason": "`Navigator` has no property `locks`",
       "engines": [
         "node"
       ],
@@ -106731,12 +106815,17 @@
       "surface": "Navigator.prototype",
       "name": "platform",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106744,12 +106833,17 @@
       "surface": "Navigator.prototype",
       "name": "userAgent",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`Navigator` has no method `__tsllvm_ledger_probe__`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106757,8 +106851,8 @@
       "surface": "Performance.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`performance.@@toStringTag` is not supported",
       "engines": [
         "node"
       ],
@@ -106770,12 +106864,17 @@
       "surface": "Performance.prototype",
       "name": "clearMarks",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106783,12 +106882,17 @@
       "surface": "Performance.prototype",
       "name": "clearMeasures",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106796,8 +106900,8 @@
       "surface": "Performance.prototype",
       "name": "clearResourceTimings",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`performance.clearResourceTimings` is not supported",
       "engines": [
         "node"
       ],
@@ -106809,12 +106913,17 @@
       "surface": "Performance.prototype",
       "name": "eventLoopUtilization",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106822,12 +106931,17 @@
       "surface": "Performance.prototype",
       "name": "getEntries",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106835,12 +106949,17 @@
       "surface": "Performance.prototype",
       "name": "getEntriesByName",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106848,12 +106967,17 @@
       "surface": "Performance.prototype",
       "name": "getEntriesByType",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106861,12 +106985,17 @@
       "surface": "Performance.prototype",
       "name": "mark",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106874,8 +107003,8 @@
       "surface": "Performance.prototype",
       "name": "markResourceTiming",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`performance.markResourceTiming` is not supported",
       "engines": [
         "node"
       ],
@@ -106887,12 +107016,17 @@
       "surface": "Performance.prototype",
       "name": "measure",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106900,12 +107034,17 @@
       "surface": "Performance.prototype",
       "name": "nodeTiming",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106913,12 +107052,17 @@
       "surface": "Performance.prototype",
       "name": "now",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106926,8 +107070,8 @@
       "surface": "Performance.prototype",
       "name": "onresourcetimingbufferfull",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`performance.onresourcetimingbufferfull` is not supported",
       "engines": [
         "node"
       ],
@@ -106939,8 +107083,8 @@
       "surface": "Performance.prototype",
       "name": "setResourceTimingBufferSize",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`performance.setResourceTimingBufferSize` is not supported",
       "engines": [
         "node"
       ],
@@ -106952,12 +107096,17 @@
       "surface": "Performance.prototype",
       "name": "timeOrigin",
       "kind": "accessor",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -106965,8 +107114,8 @@
       "surface": "Performance.prototype",
       "name": "timerify",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`performance.timerify` is not supported",
       "engines": [
         "node"
       ],
@@ -106978,12 +107127,17 @@
       "surface": "Performance.prototype",
       "name": "toJSON",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`performance.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108057,12 +108211,17 @@
       "surface": "ReadableStream.prototype",
       "name": "pipeThrough",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`pipeThrough` takes a `readable` and a `writable` to pipe through; this is a number",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -108070,12 +108229,17 @@
       "surface": "ReadableStream.prototype",
       "name": "pipeTo",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `WritableStream<Uint8Array>`, found `(number) => number`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109346,8 +109510,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`crypto.subtle.@@toStringTag` is not supported",
       "engines": [
         "node"
       ],
@@ -109359,8 +109523,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "decapsulateBits",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`crypto.subtle.decapsulateBits` is not supported",
       "engines": [
         "node"
       ],
@@ -109372,8 +109536,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "decapsulateKey",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`crypto.subtle.decapsulateKey` is not supported",
       "engines": [
         "node"
       ],
@@ -109385,12 +109549,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "decrypt",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109398,12 +109567,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "deriveBits",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109411,12 +109585,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "deriveKey",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109424,12 +109603,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "digest",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109437,8 +109621,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "encapsulateBits",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`crypto.subtle.encapsulateBits` is not supported",
       "engines": [
         "node"
       ],
@@ -109450,8 +109634,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "encapsulateKey",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`crypto.subtle.encapsulateKey` is not supported",
       "engines": [
         "node"
       ],
@@ -109463,12 +109647,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "encrypt",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109476,12 +109665,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "exportKey",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109489,12 +109683,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "generateKey",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109502,8 +109701,8 @@
       "surface": "SubtleCrypto.prototype",
       "name": "getPublicKey",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "undeclared",
+      "reason": "`crypto.subtle.getPublicKey` is not supported",
       "engines": [
         "node"
       ],
@@ -109515,12 +109714,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "importKey",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109528,12 +109732,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "sign",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109541,12 +109750,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "unwrapKey",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109554,12 +109768,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "verify",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109567,12 +109786,17 @@
       "surface": "SubtleCrypto.prototype",
       "name": "wrapKey",
       "kind": "method",
-      "verdict": "no-type",
-      "reason": "`crypto.subtle.__tsllvm_ledger_probe__` is not supported",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -109786,12 +110010,17 @@
       "surface": "TextEncoder.prototype",
       "name": "encodeInto",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`TextEncoder.prototype.encodeInto` needs 2 arguments",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -110003,12 +110232,17 @@
       "surface": "URL",
       "name": "createObjectURL",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `Blob`, found `string`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113044,12 +113278,17 @@
       "surface": "globals",
       "name": "clearInterval",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `Timeout | undefined`, found `(number) => number`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113057,12 +113296,17 @@
       "surface": "globals",
       "name": "clearTimeout",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "expected `Timeout | undefined`, found `(number) => number`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",
@@ -113070,12 +113314,17 @@
       "surface": "globals",
       "name": "fetch",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "`fetch` takes a URL, a string or a `Request`, and this is a `() => void`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip1-threads": "refused: `fetch`: WASI preview 1 has no `connect`; `wasm32-wasip2` has it",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "web",

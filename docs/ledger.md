@@ -9,13 +9,13 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **6399** built
-- **995** declared and refused by name
-- **201** refused, and not in the API table at all
-- **92** on a type that does not exist here
+- **6448** built
+- **990** declared and refused by name
+- **215** refused, and not in the API table at all
+- **46** on a type that does not exist here
 - **153** on a module this compiler does not implement
-- **313** known to the checker, no probe could call them
-- 8153 members in all
+- **302** known to the checker, no probe could call them
+- 8154 members in all
 
 Every bucket but the first is a compile error naming the member, so the
 contract holds across the whole surface: nothing here is silently absent.
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 3390 of 3749 built members compile, 359 refused by name
+### `wasm32-wasip1`: 3436 of 3797 built members compile, 361 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -46,37 +46,37 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:net`, 40: `node:dns`: WASI preview 1 has no resolver and no socket to ask one; `wasm32-wasip2` has both
 - `node:tls`, 39: `node:tls`: WASI preview 1 has no socket for it to be a transform on; `wasm32-wasip2` has one
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `node:worker_threads`, 16: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
-- `globals`, 3: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 3700 of 3749 built members compile, 49 refused by name
-
-- `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
-- `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
-- `node:fs`, 1: `fs.watch`: WASI has no file notification interface
-- `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
-- `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
-- `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
-
-### `wasm32-wasip3`: 3700 of 3749 built members compile, 49 refused by name
+### `wasm32-wasip2`: 3747 of 3797 built members compile, 50 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
 - `node:fs`, 1: `fs.watch`: WASI has no file notification interface
 - `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
-- `node:worker_threads`, 15: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `node:worker_threads`, 16: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 3412 of 3749 built members compile, 337 refused by name
+### `wasm32-wasip3`: 3747 of 3797 built members compile, 50 refused by name
+
+- `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
+- `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
+- `node:fs`, 1: `fs.watch`: WASI has no file notification interface
+- `node:fs/promises`, 1: `fs.watch`: WASI has no file notification interface
+- `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
+- `node:worker_threads`, 16: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `MessagePort`, 5: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+- `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
+- `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
+
+### `wasm32-wasip1-threads`: 3459 of 3797 built members compile, 338 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -93,7 +93,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:wasi`, 3: `node:wasi` inside a WebAssembly build: not built yet
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
-- `globals`, 1: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
+- `globals`, 2: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 
 ## ECMAScript
 
@@ -468,9 +468,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `CountQueuingStrategy`: 3 of 3 built
 
 
-### `Crypto`: 0 of 4 built
+### `Crypto`: 3 of 4 built
 
-4 members, one reason: `crypto.__tsllvm_ledger_probe__` is not supported
+- `Crypto.prototype.Symbol(Symbol.toStringTag)` undeclared: `crypto.@@toStringTag` is not supported
 
 ### `CryptoKey`: 0 of 5 built
 
@@ -495,10 +495,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `Event.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `EventTarget`: 2 of 4 built
+### `EventTarget`: 3 of 4 built
 
 - `EventTarget.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `EventTarget.prototype.dispatchEvent` unclear: expected `Event`, found `(number) => number`
 
 ### `File`: 1 of 2 built
 
@@ -524,13 +523,18 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `MessagePort.prototype.onmessage` declared: `MessagePort.prototype.onmessage` is declared and not built yet
 - `MessagePort.prototype.onmessageerror` undeclared: `MessagePort` has no property `onmessageerror`
 
-### `Navigator`: 0 of 6 built
+### `Navigator`: 5 of 6 built
 
-6 members, one reason: `Navigator` has no method `__tsllvm_ledger_probe__`
+- `Navigator.prototype.locks` undeclared: `Navigator` has no property `locks`
 
-### `Performance`: 0 of 18 built
+### `Performance`: 12 of 18 built
 
-18 members, one reason: `performance.__tsllvm_ledger_probe__` is not supported
+- `Performance.prototype.Symbol(Symbol.toStringTag)` undeclared: `performance.@@toStringTag` is not supported
+- `Performance.prototype.clearResourceTimings` undeclared: `performance.clearResourceTimings` is not supported
+- `Performance.prototype.markResourceTiming` undeclared: `performance.markResourceTiming` is not supported
+- `Performance.prototype.onresourcetimingbufferfull` undeclared: `performance.onresourcetimingbufferfull` is not supported
+- `Performance.prototype.setResourceTimingBufferSize` undeclared: `performance.setResourceTimingBufferSize` is not supported
+- `Performance.prototype.timerify` undeclared: `performance.timerify` is not supported
 
 ### `PerformanceEntry`: 4 of 4 built
 
@@ -558,13 +562,11 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 6 members, one reason: no receiver could be written for this surface
 
-### `ReadableStream`: 5 of 10 built
+### `ReadableStream`: 7 of 10 built
 
 - `from` unclear: `ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence
 - `ReadableStream.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
 - `ReadableStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `ReadableStream.prototype.pipeThrough` unclear: `pipeThrough` takes a `readable` and a `writable` to pipe through; this is a number
-- `ReadableStream.prototype.pipeTo` unclear: expected `WritableStream<Uint8Array>`, found `(number) => number`
 
 ### `ReadableStreamBYOBReader`: 0 of 5 built
 
@@ -596,27 +598,15 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `Storage`: 5 of 5 built
 
 
-### `SubtleCrypto`: 0 of 19 built
+### `SubtleCrypto`: 12 of 19 built
 
 - `supports` no-type: `SubtleCrypto` is not defined
-- `SubtleCrypto.prototype.Symbol(Symbol.toStringTag)` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.decapsulateBits` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.decapsulateKey` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.decrypt` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.deriveBits` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.deriveKey` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.digest` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.encapsulateBits` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.encapsulateKey` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.encrypt` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.exportKey` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.generateKey` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.getPublicKey` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.importKey` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.sign` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.unwrapKey` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.verify` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
-- `SubtleCrypto.prototype.wrapKey` no-type: `crypto.subtle.__tsllvm_ledger_probe__` is not supported
+- `SubtleCrypto.prototype.Symbol(Symbol.toStringTag)` undeclared: `crypto.subtle.@@toStringTag` is not supported
+- `SubtleCrypto.prototype.decapsulateBits` undeclared: `crypto.subtle.decapsulateBits` is not supported
+- `SubtleCrypto.prototype.decapsulateKey` undeclared: `crypto.subtle.decapsulateKey` is not supported
+- `SubtleCrypto.prototype.encapsulateBits` undeclared: `crypto.subtle.encapsulateBits` is not supported
+- `SubtleCrypto.prototype.encapsulateKey` undeclared: `crypto.subtle.encapsulateKey` is not supported
+- `SubtleCrypto.prototype.getPublicKey` undeclared: `crypto.subtle.getPublicKey` is not supported
 
 ### `TextDecoder`: 4 of 5 built
 
@@ -625,10 +615,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `TextDecoderStream`: 5 of 5 built
 
 
-### `TextEncoder`: 2 of 4 built
+### `TextEncoder`: 3 of 4 built
 
 - `TextEncoder.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `TextEncoder.prototype.encodeInto` unclear: `TextEncoder.prototype.encodeInto` needs 2 arguments
 
 ### `TextEncoderStream`: 3 of 3 built
 
@@ -641,9 +630,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 5 members, one reason: no receiver could be written for this surface
 
-### `URL`: 17 of 19 built
+### `URL`: 18 of 19 built
 
-- `createObjectURL` unclear: expected `Blob`, found `string`
 - `URL.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
 ### `URLPattern`: 12 of 12 built
@@ -718,7 +706,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
 
-### `globals`: 53 of 66 built
+### `globals`: 56 of 66 built
 
 - `CloseEvent` declared: `CloseEvent` is declared but not implemented yet
 - `CryptoKey` declared: `CryptoKey` is declared but not implemented yet
@@ -730,9 +718,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `TransformStreamDefaultController` declared: `TransformStreamDefaultController` is declared but not implemented yet
 - `WebAssembly` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
 - `WritableStreamDefaultController` declared: `WritableStreamDefaultController` is declared but not implemented yet
-- `clearInterval` unclear: expected `Timeout | undefined`, found `(number) => number`
-- `clearTimeout` unclear: expected `Timeout | undefined`, found `(number) => number`
-- `fetch` unclear: `fetch` takes a URL, a string or a `Request`, and this is a `() => void`
 
 
 ## Node
@@ -784,7 +769,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:console.Console.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
 - `node:console.Console.prototype.trace` declared: `Console.prototype.trace` is declared and not built yet
 
-### `node:crypto`: 194 of 212 built
+### `node:crypto`: 198 of 212 built
 
 - `Certificate` undeclared: `Certificate` is not a class
 - `argon2` declared: `crypto.argon2` is declared and not built yet
@@ -792,10 +777,6 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `decapsulate` declared: `crypto.decapsulate` is declared and not built yet
 - `encapsulate` declared: `crypto.encapsulate` is declared and not built yet
 - `parsePKCS12` declared: `crypto.parsePKCS12` is declared and not built yet
-- `privateDecrypt` declared: `crypto.privateDecrypt` is declared and not built yet
-- `privateEncrypt` declared: `crypto.privateEncrypt` is declared and not built yet
-- `publicDecrypt` declared: `crypto.publicDecrypt` is declared and not built yet
-- `publicEncrypt` declared: `crypto.publicEncrypt` is declared and not built yet
 - `setEngine` declared: `crypto.setEngine` is declared and not built: BoringSSL has no OpenSSL ENGINE loader
 - `node:crypto.Certificate.exportChallenge` undeclared: `Certificate` is not exported by `node:crypto`
 - `node:crypto.Certificate.exportPublicKey` undeclared: `Certificate` is not exported by `node:crypto`
@@ -847,11 +828,14 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:ffi.DynamicLibrary.prototype.unrefCallback` no-type: cannot declare a variable of type void
 - `node:ffi.DynamicLibrary.prototype.unregisterCallback` no-type: cannot declare a variable of type void
 
-### `node:fs`: 180 of 187 built
+### `node:fs`: 177 of 187 built
 
 - `FileReadStream` unclear: `FileReadStream` is not a function
 - `ReadStream` unclear: `ReadStream` is not a function
+- `fdatasync` unclear: `fdatasync` expects 2 argument(s), got 5
+- `fsync` unclear: `fsync` expects 2 argument(s), got 5
 - `glob` unclear: `glob` needs its callback, which is its last argument
+- `open` unclear: no overload of `open` takes (string, string, string); it is declared as (string, (Error | null, number) => void) and (string, string | undefined, (Error | null, number) => void) and (string, string | undefined, number | string | null | undefined, (Error | null, number) => void)
 - `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:fs.Dir.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
 - `node:fs.Dir.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
@@ -940,7 +924,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 - `Http2ServerRequest` unclear: `new Http2ServerRequest` expects 3..3 argument(s), got 0
 - `Http2ServerResponse` unclear: `new Http2ServerResponse` expects 2..2 argument(s), got 0
-- `performServerHandshake` unclear: expected `Socket$2`, found `string`
+- `performServerHandshake` unclear: `performServerHandshake` expects 1..2 argument(s), got 3
 
 ### `node:https`: 13 of 14 built
 
@@ -1169,7 +1153,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:stream`: 164 of 170 built
 
 - `(the module itself, called)` unclear: a constructor must be invoked with `new`
-- `compose` unclear: expected `any[]`, found `(number) => number`
+- `pipeline` unclear: unknown class `Readable`
 - `node:stream.Readable.prototype.Symbol(Symbol.asyncDispose)` unclear: a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`
 - `node:stream.Readable.prototype.Symbol(Symbol.asyncIterator)` unclear: a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`
 - `node:stream.Writable.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
@@ -1181,32 +1165,27 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `node:stream/promises`: 2 of 2 built
 
 
-### `node:stream/web`: 2 of 18 built
+### `node:stream/web`: 11 of 18 built
 
-- `ByteLengthQueuingStrategy` unclear: `new ByteLengthQueuingStrategy` expects 1..1 argument(s), got 0
-- `CompressionStream` unclear: `new CompressionStream` needs its format
-- `CountQueuingStrategy` unclear: `new CountQueuingStrategy` expects 1..1 argument(s), got 0
-- `DecompressionStream` unclear: `new DecompressionStream` needs its format
 - `ReadableByteStreamController` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
-- `ReadableStream` unclear: `new ReadableStream` needs a source here, as `{ pull(c) { ... } }`
 - `ReadableStreamBYOBReader` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamBYOBRequest` unclear: the BYOB reader is not built yet: `read(view)` answers a view over the caller's own buffer, which is the aliasing question `subarray` also waits on
 - `ReadableStreamDefaultController` declared: `ReadableStreamDefaultController` is declared but not implemented yet
-- `ReadableStreamDefaultReader` unclear: `new ReadableStreamDefaultReader` needs a `ReadableStream` to lock
 - `ReadableStreamTee` undeclared: `ReadableStreamTee` is not a class
-- `TransformStream` unclear: `new TransformStream` needs a transformer here, as `{ transform(chunk, c) { ... } }`
 - `TransformStreamDefaultController` declared: `TransformStreamDefaultController` is declared but not implemented yet
-- `WritableStream` unclear: `new WritableStream` needs a sink here, as `{ write(chunk) { ... } }`
 - `WritableStreamDefaultController` declared: `WritableStreamDefaultController` is declared but not implemented yet
-- `WritableStreamDefaultWriter` unclear: `new WritableStreamDefaultWriter` needs a `WritableStream` to lock
 
 ### `node:string_decoder`: 7 of 7 built
 
 
-### `node:test`: 16 of 18 built
+### `node:test`: 12 of 18 built
 
 - `(the module itself, called)` unclear: `typeof import(File(1))` is not callable
-- `expectFailure` unclear: expected `TestContext`, found `string`
+- `after` unclear: no overload of `after` takes (string, () => void); it is declared as (() => Promise<void>) and (() => void)
+- `afterEach` unclear: no overload of `afterEach` takes (string, () => void); it is declared as (() => Promise<void>) and (() => void)
+- `before` unclear: no overload of `before` takes (string, () => void); it is declared as (() => Promise<void>) and (() => void)
+- `beforeEach` unclear: no overload of `beforeEach` takes (string, () => void); it is declared as (() => Promise<void>) and (() => void)
+- `expectFailure` unclear: no overload of `expectFailure` takes (string, () => Promise<void>); it is declared as (TestContext, () => Promise<void>, string | undefined) and (TestContext, () => void, string | undefined)
 
 ### `node:test/reporters`: 5 of 5 built
 
@@ -1219,7 +1198,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:tls`: 43 of 44 built
 
-- `checkServerIdentity` unclear: expected `PeerCertificate`, found `(number) => number`
+- `checkServerIdentity` unclear: `checkServerIdentity` expects 2 argument(s), got 3
 
 ### `node:trace_events`: 0 of 2 built
 
@@ -1249,7 +1228,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:wasi.WASI.prototype.finalizeBindings` undeclared: `WASI` has no method `finalizeBindings`
 - `node:wasi.WASI.prototype.getImportObject` declared: `WASI.prototype.getImportObject` is declared and not built yet
 
-### `node:worker_threads`: 20 of 37 built
+### `node:worker_threads`: 22 of 37 built
 
 - `MessagePort` declared: `MessagePort` is declared but not implemented yet
 - `SHARE_ENV` unclear: cannot declare a variable of type void
@@ -1257,12 +1236,10 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `moveMessagePortToContext` declared: `worker_threads.moveMessagePortToContext` is declared and not built yet
 - `postMessageToThread` declared: `worker_threads.postMessageToThread` is declared and not built yet
 - `receiveMessageOnPort` unclear: `receiveMessageOnPort` takes a `MessagePort`, and this is a `string`
-- `resourceLimits` unclear: cannot declare a variable of type void
 - `node:worker_threads.Worker.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
 - `node:worker_threads.Worker.prototype.cpuUsage` declared: `Worker.prototype.cpuUsage` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapSnapshot` declared: `Worker.prototype.getHeapSnapshot` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapStatistics` declared: `Worker.prototype.getHeapStatistics` is declared and not built yet
-- `node:worker_threads.Worker.prototype.resourceLimits` declared: `Worker.prototype.resourceLimits` is declared and not built yet
 - `node:worker_threads.Worker.prototype.startCpuProfile` undeclared: `Worker` has no method `startCpuProfile`
 - `node:worker_threads.Worker.prototype.startHeapProfile` undeclared: `Worker` has no method `startHeapProfile`
 - `node:worker_threads.Worker.prototype.stderr` declared: `Worker.prototype.stderr` is declared and not built yet
@@ -2275,7 +2252,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `tsllvm:internal/tls_wrap`: 2 of 2 built
 
 
-### `tsllvm:internal/uv`: 5 of 5 built
+### `tsllvm:internal/uv`: 6 of 6 built
 
 
 ### `tsllvm:internal/ws_upgrade`: 2 of 2 built

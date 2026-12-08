@@ -28,14 +28,14 @@ compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 
                             built  declared  undeclared  no-type  no-module  unclear    all
 ECMAScript                    841        29          16        7          0       59    952
-Web APIs                      393         7          15       74          0       95    584
-node modules and globals     2575        67         170       11        153      159   3135
-tsllvm: modules              2590       892           0        0          0        0   3482
+Web APIs                      433         7          29       28          0       87    584
+node modules and globals     2583        62         170       11        153      156   3135
+tsllvm: modules              2591       892           0        0          0        0   3483
 
-wasm32-wasip1               3390 of 3749 built members compile, 359 refused by name, 0 failed
-wasm32-wasip2               3700 of 3749 built members compile, 49 refused by name, 0 failed
-wasm32-wasip3               3700 of 3749 built members compile, 49 refused by name, 0 failed
-wasm32-wasip1-threads       3412 of 3749 built members compile, 337 refused by name, 0 failed
+wasm32-wasip1               3436 of 3797 built members compile, 361 refused by name, 0 failed
+wasm32-wasip2               3747 of 3797 built members compile, 50 refused by name, 0 failed
+wasm32-wasip3               3747 of 3797 built members compile, 50 refused by name, 0 failed
+wasm32-wasip1-threads       3459 of 3797 built members compile, 338 refused by name, 0 failed
 
 ES2015                    24 of 25 built
 ES2016                     1 of 1 built
@@ -60,7 +60,7 @@ node:buffer                  119 of 122 built
 node:child_process            10 of 13 built
 node:cluster                   0 of 19 built
 node:console                  42 of 46 built
-node:crypto                  194 of 212 built
+node:crypto                  198 of 212 built
 node:dgram                    29 of 30 built
 node:diagnostics_channel      21 of 22 built
 node:dns                      65 of 65 built
@@ -68,7 +68,7 @@ node:dns/promises             61 of 61 built
 node:domain                    0 of 12 built
 node:events                   31 of 33 built
 node:ffi                      49 of 65 built
-node:fs                      180 of 187 built
+node:fs                      177 of 187 built
 node:fs/promises              32 of 32 built
 node:http                     77 of 150 built
 node:http2                   313 of 316 built
@@ -90,9 +90,9 @@ node:sqlite                   77 of 83 built
 node:stream                  164 of 170 built
 node:stream/consumers          6 of 6 built
 node:stream/promises           2 of 2 built
-node:stream/web                2 of 18 built
+node:stream/web               11 of 18 built
 node:string_decoder            7 of 7 built
-node:test                     16 of 18 built
+node:test                     12 of 18 built
 node:test/reporters            5 of 5 built
 node:timers                    7 of 7 built
 node:timers/promises           4 of 4 built
@@ -104,7 +104,7 @@ node:util                     91 of 93 built
 node:v8                        0 of 51 built
 node:vm                        0 of 14 built
 node:wasi                      3 of 5 built
-node:worker_threads           20 of 37 built
+node:worker_threads           22 of 37 built
 node:zlib                    315 of 358 built
 
 tsllvm:audio                  37 of 37 built
@@ -129,7 +129,7 @@ tsllvm:internal/process_wrap     2 of 2 built
 tsllvm:internal/quic           2 of 2 built
 tsllvm:internal/tcp_wrap       1 of 1 built
 tsllvm:internal/tls_wrap       2 of 2 built
-tsllvm:internal/uv             5 of 5 built
+tsllvm:internal/uv             6 of 6 built
 tsllvm:internal/ws_upgrade     2 of 2 built
 tsllvm:loop                    2 of 2 built
 tsllvm:math                    1 of 1 built
