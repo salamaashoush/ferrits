@@ -170,10 +170,23 @@ impl TypeRelation<'_> {
         if *got == Ty::Never {
             return true;
         }
+        if got.assignable_to(want) {
+            return true;
+        }
+        if !matches!(want.peel_opt(), Ty::Indexed { .. }) && sub_member(self.a, got, want) {
+            return true;
+        }
         match (got, want) {
             (Ty::Indexed { object: from, value: fv }, Ty::Indexed { object: to, value: tv }) => {
                 return self.compatible(from, to) && self.compatible(fv, tv);
             }
+            // Unwrap an optional target before stripping the index signature so
+            // `Indexed<A, V>` into `Indexed<B, W> | undefined` preserves `fv`.
+            (Ty::Indexed { .. }, Ty::Opt(w, _)) => return self.compatible(got, w),
+            // Let a tagged union check each member against the full indexed
+            // type before stripping to `object`.
+            (Ty::Indexed { object, .. }, Ty::Sum(_))
+                if !matches!(object.inner(), Ty::Sum(_) | Ty::Unknown) => {}
             (Ty::Indexed { object, .. }, want) => return self.compatible(object, want),
             (_, Ty::Indexed { object, value }) => {
                 if !self.compatible(got, object) { return false; }
@@ -194,12 +207,6 @@ impl TypeRelation<'_> {
                 };
             }
             _ => {}
-        }
-        if sub_member(self.a, got, want) {
-            return true;
-        }
-        if got.assignable_to(want) {
-            return true;
         }
         // In JS units, widened primitive values flow into literal/union-of-literal
         // positions (identical runtime representation); preserve distinct string
@@ -345,7 +352,10 @@ impl TypeRelation<'_> {
     /// The builder converts each such member on its way into the cell,
     /// where a retag would have kept a pointer the target cannot read.
     pub(crate) fn member_converts(&self, m: &Ty, y: &Ty) -> bool {
-        let layout = |t: &Ty| matches!(t, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_));
+        let layout = |t: &Ty| {
+            matches!(t, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))
+                || matches!(t, Ty::Indexed { object, .. } if matches!(**object, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_)))
+        };
         // A stream held at a wider chunk type is the same stream, read
         // through the view the relation registers for it.
         if let (Ty::ReadableStream(_), Ty::ReadableStream(_)) = (m, y) {
@@ -356,7 +366,10 @@ impl TypeRelation<'_> {
         if let (Ty::Fn(f), Ty::Fn(g)) = (m, y) {
             return m != y && !crate::ty::fn_abi_same(f, g, self.a.target) && self.compatible(m, y);
         }
-        m != y && layout(y) && (layout(m) || matches!(y, Ty::Iface(_))) && self.compatible(m, y)
+        m != y
+            && layout(y)
+            && (layout(m) || matches!(y.inner(), Ty::Iface(_)))
+            && self.compatible(m, y)
     }
 
     fn compatible_inner(&self, got: &Ty, want: &Ty) -> bool {
@@ -523,10 +536,29 @@ impl TypeRelation<'_> {
                     .iter()
                     .all(|f| self.compatible(&f.ty, &want))
             }
-            (Ty::Shape(i), Ty::Union(u)) => self.a.unions[*u as usize]
-                .members
-                .iter()
-                .any(|(_, o)| *o == FieldOwner::Shape(*i)),
+            (Ty::Shape(i), Ty::Union(u)) => {
+                let info = &self.a.unions[*u as usize];
+                info.members.iter().any(|(lit, o)| match o {
+                    FieldOwner::Shape(b) if b == i => true,
+                    // A layout narrowed out of another union with the same
+                    // discriminant that widens by prefix into this arm:
+                    // `Analysis::union_arms` already recovers its discriminant
+                    // from that union and dispatches its layout id cleanly.
+                    FieldOwner::Shape(b) => {
+                        let layout = FieldOwner::Shape(*i);
+                        let says = self
+                            .a
+                            .unions
+                            .iter()
+                            .filter(|other| other.tag == info.tag && other.numeric == info.numeric)
+                            .find_map(|other| {
+                                other.members.iter().find(|(_, mo)| *mo == layout).map(|(l, _)| l)
+                            });
+                        says == Some(lit) && self.widens(*i, *b)
+                    }
+                    _ => false,
+                })
+            }
             // A class is a member the same way a shape is, which is what
             // `type AST = Declaration | Null | ...` needs of every arm.
             (Ty::Class(c), Ty::Union(u)) => self.a.unions[*u as usize]
@@ -803,6 +835,10 @@ impl TypeRelation<'_> {
                 // array of one is the same bytes as an array of the other.
                 // Read as written: `inner` already answers `unknown` for both.
                 _ if matches!((&**a, &**b), (Ty::Any, Ty::Unknown) | (Ty::Unknown, Ty::Any)) => true,
+                // An empty `never[]` into `unknown[]` / `any[]` converts via
+                // `array_convert` in `build/expr.rs`, allocating an empty array
+                // with `unknown` element ops.
+                _ if **a == Ty::Never && matches!(**b, Ty::Unknown | Ty::Any) => true,
                 // In JS units, arrays with compatible elements (or `unknown[]`
                 // narrowed element-wise) convert via `array_convert` (or
                 // zero-copy when both sides share the same slot layout).
@@ -1150,8 +1186,12 @@ impl TypeRelation<'_> {
             return false;
         }
         let Some(sh) = self.a.shapes.get(b as usize) else { return false };
-        if sh.fields.is_empty() || sh.null_proto || !sh.brands.is_empty()
-            || sh.name.as_deref().is_some_and(|name| name.starts_with("@rec ")) {
+        if sh.fields.is_empty()
+            || sh.null_proto
+            || (!sh.brands.is_empty()
+                && !matches!(got.inner(), Ty::Shape(a) | Ty::Iface(a) if self.branded(*a, b)))
+            || sh.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
+        {
             return false;
         }
         // A member of a discriminated union is told apart by the layout
@@ -1316,6 +1356,11 @@ impl TypeRelation<'_> {
         }
         let each = |from: &Ty, to: &Ty| self.asserted(from, to).map(Box::new);
         match (got, want) {
+            (Ty::Indexed { object, .. }, _)
+                if matches!(object.as_ref(), Ty::Iface(_) | Ty::Shape(_) | Ty::Class(_)) =>
+            {
+                self.asserted(object, want)
+            }
             (Ty::Opt(g, has), Ty::Opt(w, keeps)) if (!has.null || keeps.null) && (!has.undef || keeps.undef) => {
                 each(g, w).map(Asserted::Optional)
             }

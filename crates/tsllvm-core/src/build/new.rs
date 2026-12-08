@@ -1502,20 +1502,119 @@ impl<'a> Builder<'a> {
             if let Some(i) = self.a.regex_at.get(&n.node_id()).copied() {
                 return Ok(self.compiled_regexp(i));
             }
-            let mut args = Vec::new();
-            for i in 0..2 {
-                args.push(match n.arguments.get(i).and_then(|a| a.as_expression()) {
-                    Some(e) => {
-                        let (rv, aty, arepr) = self.expr(e)?;
+            let mut rx_source: Option<Operand> = None;
+            let mut static_flags: Option<u32> = None;
+            let pat = match n.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, aty, arepr) = self.expr(e)?;
+                    match aty.inner() {
+                        Ty::RegExp => {
+                            let rx = self.materialise(rv, aty, arepr);
+                            let src = self.rt_call("ts_regexp_source", vec![rx.clone()], Ty::Str, Repr::F64);
+                            rx_source = Some(rx);
+                            self.materialise(src, Ty::Str, Repr::F64)
+                        }
+                        Ty::Regex => {
+                            let _ = self.materialise(rv, aty, arepr);
+                            if let Some(idx) = self.regex_at(e) {
+                                let re = self.a.regexes[idx as usize].clone();
+                                let src = self.intern(&re.source);
+                                static_flags = Some(self.intern(&re.flags.text()));
+                                Operand::Const(Const::Str(src))
+                            } else {
+                                let empty = self.intern("");
+                                Operand::Const(Const::Str(empty))
+                            }
+                        }
+                        _ if aty.is_opt() => {
+                            let maybe = self.materialise(rv, aty.clone(), arepr);
+                            let empty = self.intern("");
+                            let out = self.temp(Ty::Str, Repr::F64);
+                            let absent = self.is_nullish(maybe.clone(), &aty);
+                            let (gone, here, join) = (self.fresh(), self.fresh(), self.fresh());
+                            self.terminate(Term::If { cond: absent, then: gone, else_: here });
+                            self.start(gone);
+                            self.emit(StmtKind::Assign(
+                                Place::Local(out),
+                                RValue::Use(Operand::Const(Const::Str(empty))),
+                            ));
+                            self.terminate(Term::Goto(join));
+                            self.start(here);
+                            let (cv, ct, cr) = self.convert(RValue::Use(maybe), aty, arepr, &Ty::Str, Repr::F64);
+                            let present = self.materialise(cv, ct, cr);
+                            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(present)));
+                            self.terminate(Term::Goto(join));
+                            self.start(join);
+                            Operand::Copy(Place::Local(out))
+                        }
+                        _ => {
+                            let (rv, aty, arepr) = self.convert(rv, aty, arepr, &Ty::Str, Repr::F64);
+                            self.materialise(rv, aty, arepr)
+                        }
+                    }
+                }
+                None => {
+                    let empty = self.intern("");
+                    Operand::Const(Const::Str(empty))
+                }
+            };
+            let flags = match n.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    let (rv, aty, arepr) = self.expr(e)?;
+                    if aty == Ty::Undef {
+                        let _ = self.materialise(rv, aty, arepr);
+                        if let Some(rx) = rx_source {
+                            let flg = self.rt_call("ts_regexp_flags", vec![rx], Ty::Str, Repr::F64);
+                            self.materialise(flg, Ty::Str, Repr::F64)
+                        } else if let Some(flg) = static_flags {
+                            Operand::Const(Const::Str(flg))
+                        } else {
+                            let empty = self.intern("");
+                            Operand::Const(Const::Str(empty))
+                        }
+                    } else if aty.is_opt() {
+                        let maybe = self.materialise(rv, aty.clone(), arepr);
+                        let out = self.temp(Ty::Str, Repr::F64);
+                        let absent = self.is_nullish(maybe.clone(), &aty);
+                        let (gone, here, join) = (self.fresh(), self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: absent, then: gone, else_: here });
+                        self.start(gone);
+                        let fallback = if let Some(rx) = rx_source {
+                            let flg = self.rt_call("ts_regexp_flags", vec![rx], Ty::Str, Repr::F64);
+                            self.materialise(flg, Ty::Str, Repr::F64)
+                        } else if let Some(flg) = static_flags {
+                            Operand::Const(Const::Str(flg))
+                        } else {
+                            let empty = self.intern("");
+                            Operand::Const(Const::Str(empty))
+                        };
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(fallback)));
+                        self.terminate(Term::Goto(join));
+                        self.start(here);
+                        let (cv, ct, cr) = self.convert(RValue::Use(maybe), aty, arepr, &Ty::Str, Repr::F64);
+                        let present = self.materialise(cv, ct, cr);
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(present)));
+                        self.terminate(Term::Goto(join));
+                        self.start(join);
+                        Operand::Copy(Place::Local(out))
+                    } else {
+                        let (rv, aty, arepr) = self.convert(rv, aty, arepr, &Ty::Str, Repr::F64);
                         self.materialise(rv, aty, arepr)
                     }
-                    None => {
+                }
+                None => {
+                    if let Some(rx) = rx_source {
+                        let flg = self.rt_call("ts_regexp_flags", vec![rx], Ty::Str, Repr::F64);
+                        self.materialise(flg, Ty::Str, Repr::F64)
+                    } else if let Some(flg) = static_flags {
+                        Operand::Const(Const::Str(flg))
+                    } else {
                         let empty = self.intern("");
                         Operand::Const(Const::Str(empty))
                     }
-                });
-            }
-            let rv = self.rt_call("ts_regexp_new", args, Ty::RegExp, Repr::F64);
+                }
+            };
+            let rv = self.rt_call("ts_regexp_new", vec![pat, flags], Ty::RegExp, Repr::F64);
             return Ok((rv, Ty::RegExp, Repr::F64));
         }
         // `new DatabaseSync(path, options)`. Five flags, each a boolean

@@ -2995,8 +2995,11 @@ impl<'a> Infer<'a> {
                     // An interface of methods is a view, and a literal built
                     // for one is built at its layout: its members are what
                     // types each property, `update(chunk) {}` included.
-                    Some(Ty::Shape(i)) => Some(*i),
-                    Some(Ty::Iface(i)) if self.a.shapes[*i as usize].index_value.is_none() => Some(*i),
+                    // Indexed interfaces (`Iface & Record<string, V>` or an
+                    // interface with `[k: string]: V`) still supply hints for
+                    // their known fields; extra properties are checked against
+                    // `want_index` below instead of being rejected as excess.
+                    Some(Ty::Shape(i)) | Some(Ty::Iface(i)) => Some(*i),
                     Some(Ty::Union(u)) => {
                         let info = self.a.unions[*u as usize].clone();
                         let written = object_literal_str(o, &info.tag);
@@ -3042,6 +3045,10 @@ impl<'a> Infer<'a> {
                     _ => None,
                 };
                 let want = want_shape.map(|i| self.a.shapes[i as usize].clone());
+                let want_index = want_shape.and_then(|i| match hint.map(|h| h.peel_opt()) {
+                    Some(Ty::Indexed { value, .. }) => Some((**value).clone()),
+                    _ => self.a.shapes[i as usize].index_value.clone(),
+                });
                 // Taken rather than read, so a literal nested deeper than one
                 // property is not mistaken for a field of this binding.
                 let bound = std::mem::take(&mut self.bound_to).and_then(|(s, f)| f.is_none().then_some(s));
@@ -3172,7 +3179,9 @@ impl<'a> Infer<'a> {
                             continue;
                         }
                         for mut f in order {
-                            if conditional {
+                            let existing = fields.iter().position(|g| g.name == f.name);
+                            let existing_present = existing.is_some_and(|i| !fields[i].may_be_absent());
+                            if conditional && existing.is_none() {
                                 f.optional = true;
                                 f.ty = f.ty.opt();
                             }
@@ -3185,10 +3194,7 @@ impl<'a> Infer<'a> {
                             // `Partial` of the same type is the type, which
                             // is `tsc`'s `getSpreadType`. The builder already
                             // copies such a property only where it is there.
-                            if f.optional
-                                && !conditional
-                                && fields.iter().any(|g| g.name == f.name && !g.may_be_absent())
-                            {
+                            if f.optional && existing_present {
                                 f.optional = false;
                                 f.ty = f.ty.without_undef();
                             }
@@ -3202,22 +3208,38 @@ impl<'a> Infer<'a> {
                                 self.check_assign(sp.span, &f.ty, &declared);
                                 f.ty = declared;
                             }
-                            match fields.iter_mut().find(|g| g.name == f.name) {
-                                Some(g) if conditional && g.ty != f.ty => {
-                                    self.err(
-                                        sp.span,
-                                        format!(
-                                            "`{}` is `{}` before this spread and `{}` in it, and a spread \
-                                             that may not happen leaves either",
-                                            f.name,
-                                            self.a.show(&g.ty),
-                                            self.a.show(&f.ty)
-                                        ),
-                                    );
+                            match existing {
+                                Some(idx) if conditional => {
+                                    let prev = fields[idx].ty.clone();
+                                    if prev != f.ty {
+                                        if self.compatible(&f.ty, &prev) {
+                                            // Keep `prev`.
+                                        } else if self.compatible(&prev, &f.ty) {
+                                            fields[idx].ty = f.ty.clone();
+                                        } else if let Some(joined) =
+                                            self.join_types(vec![prev.clone(), f.ty.clone()])
+                                            && !joined.refused()
+                                            && self.compatible(&prev, &joined)
+                                            && self.compatible(&f.ty, &joined)
+                                        {
+                                            fields[idx].ty = joined;
+                                        } else {
+                                            self.err(
+                                                sp.span,
+                                                format!(
+                                                    "`{}` is `{}` before this spread and `{}` in it, and a spread \
+                                                     that may not happen leaves either",
+                                                    f.name,
+                                                    self.a.show(&prev),
+                                                    self.a.show(&f.ty)
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
-                                Some(g) => {
-                                    g.ty = f.ty.clone();
-                                    g.optional &= f.optional;
+                                Some(idx) => {
+                                    fields[idx].ty = f.ty.clone();
+                                    fields[idx].optional &= f.optional;
                                 }
                                 None => fields.push(f),
                             }
@@ -3310,7 +3332,7 @@ impl<'a> Infer<'a> {
                         &mut self.bound_to,
                         bound.as_ref().map(|s| (*s, Some(name.clone()))),
                     );
-                    let got = self.tc_expr(&pr.value, fhint.as_ref());
+                    let got = self.tc_expr(&pr.value, fhint.as_ref().or(want_index.as_ref()));
                     self.bound_to = outer;
                     let ty = match fhint {
                         Some(w) => {
@@ -3319,12 +3341,20 @@ impl<'a> Infer<'a> {
                             }
                             w
                         }
-                        None if self.graph.unit(self.file).program.source_type.is_javascript()
-                            && matches!(got, Ty::Null | Ty::Undef) =>
-                        {
-                            Ty::Any
+                        None => {
+                            if let Some(idx_v) = &want_index
+                                && !self.readonly_array_view(&pr.value, &got, idx_v)
+                            {
+                                self.check_assign(pr.value.span(), &got, idx_v);
+                            }
+                            if self.graph.unit(self.file).program.source_type.is_javascript()
+                                && matches!(got, Ty::Null | Ty::Undef)
+                            {
+                                Ty::Any
+                            } else {
+                                got
+                            }
                         }
-                        None => got,
                     };
                     // A name already there is *replaced* rather than added
                     // again, which is what the standard says and what the
@@ -3497,7 +3527,14 @@ impl<'a> Infer<'a> {
                     };
                     for g in &fields {
                         if w.field(&g.name).is_none() {
-                            if self.asserted_literal != Some(o.node_id()) && !(is_js && is_iface.is_some()) {
+                            if let Some(idx_v) = &want_index {
+                                if !written_out.contains(&g.name)
+                                    || pending_methods.iter().any(|(n, _, _)| n == &g.name)
+                                    || accessors.iter().any(|(n, _, _)| n == &g.name)
+                                {
+                                    self.check_assign(o.span, &g.ty, idx_v);
+                                }
+                            } else if self.asserted_literal != Some(o.node_id()) && !(is_js && is_iface.is_some()) {
                                 // `tsc`'s own words, TS2353, the type named
                                 // as it prints one.
                                 let named = self.a.show(i);
@@ -3650,7 +3687,12 @@ impl<'a> Infer<'a> {
                 if g.optional {
                     let mut parts = UnionParts::default();
                     self.collect_member(f.ty.clone(), &mut parts);
-                    self.collect_member(g.ty.clone(), &mut parts);
+                    let gty = if !f.may_be_absent() {
+                        g.ty.clone().without_undef()
+                    } else {
+                        g.ty.clone()
+                    };
+                    self.collect_member(gty, &mut parts);
                     g.ty = self.assemble_union(span, parts);
                     g.optional = false;
                 }

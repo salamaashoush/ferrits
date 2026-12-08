@@ -3359,7 +3359,13 @@ impl<'a> Infer<'a> {
                         continue;
                     }
                     let got = self.tc_expr(e, Some(&Ty::Str));
-                    if got.inner() != &Ty::Str {
+                    if got.refused() {
+                        continue;
+                    }
+                    let ok = matches!(got.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+                        || (i == 0 && !got.is_opt() && matches!(got.inner(), Ty::RegExp | Ty::Regex))
+                        || (i == 1 && matches!(got, Ty::Undef));
+                    if !ok {
                         self.err(
                             e.span(),
                             format!("`new RegExp` takes strings here; this is a {}", self.a.show(&got)),

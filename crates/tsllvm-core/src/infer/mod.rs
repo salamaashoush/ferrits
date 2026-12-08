@@ -6309,6 +6309,9 @@ fn typed<'a>(
         let instances = &inf.a.class_origin;
         inf.a.overloads.retain(|key, _| key.rsplit_once('.').is_some_and(|(class, _)| instances.contains_key(class)));
         inf.lowered_types.clear();
+        if let Some(c) = &mut inf.checked {
+            c.reset_round();
+        }
     }
     // Dependency-first, so that by the time a file's imports are bound the
     // file they name has had its declarations collected. File at a time and

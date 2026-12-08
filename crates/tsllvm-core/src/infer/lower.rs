@@ -42,6 +42,9 @@ pub struct Checked<'a> {
     raised: rustc_hash::FxHashMap<Ty, (checker::TypeId, bool)>,
     /// Whether a raise since this was cleared handed over a stand-in.
     opaque: bool,
+    /// Whether a raise since this was cleared hit a pending/unfilled shape
+    /// that will gain fields later, so the result must not be cached.
+    transient: bool,
     /// Whether `declare_host` created any round-local stand-in that cannot be
     /// rebound in a later `analyze()` round.
     pub(super) host_standing: bool,
@@ -107,6 +110,7 @@ impl<'a> Checked<'a> {
         self.raising.clear();
         self.raised.retain(|t, _| is_round_invariant(t));
         self.opaque = false;
+        self.transient = false;
         self.host_rebound = self.host_records.is_empty();
     }
 
@@ -164,7 +168,7 @@ impl<'a> Checked<'a> {
             }
         }
         checker.set_module_resolutions(resolutions);
-        Checked { checker, file_of, unit_of, lowering: Vec::new(), standing: Default::default(), standing_for: Default::default(), raising: Vec::new(), raised: Default::default(), opaque: false, host_standing: false, host_records: Vec::new(), host_rebound: true }
+        Checked { checker, file_of, unit_of, lowering: Vec::new(), standing: Default::default(), standing_for: Default::default(), raising: Vec::new(), raised: Default::default(), opaque: false, transient: false, host_standing: false, host_records: Vec::new(), host_rebound: true }
     }
 }
 
@@ -610,11 +614,51 @@ impl<'a> Infer<'a> {
     /// well-known symbol's property under the name its unique symbol has,
     /// `__@dispose@<id>`; here it is `@@dispose`, which is what an object
     /// literal's `[Symbol.dispose]` and a class's are declared under.
+    /// Likewise, a unique symbol initialised via `Symbol.for("k")` is spelled
+    /// `@@sym:k`, matching `super::decl::symbol_for_key`.
     fn symbol_key(&mut self, name: &str) -> String {
-        match self.checked().checker.known_symbol_of_property(name) {
-            Some(known) => format!("@@{known}"),
-            None => name.to_string(),
+        if let Some(known) = self.checked().checker.known_symbol_of_property(name) {
+            return format!("@@{known}");
         }
+        if let Some(rest) = name.strip_prefix("__@")
+            && let Some((sym_name, id_str)) = rest.rsplit_once('@')
+            && let Ok(sym_idx) = id_str.parse::<usize>()
+        {
+            let decl = self
+                .checked()
+                .checker
+                .symbols
+                .symbols
+                .get(sym_idx)
+                .filter(|s| s.name == sym_name)
+                .and_then(|s| s.value_declaration.or_else(|| s.declarations.first().copied()));
+            if let Some(d) = decl {
+                let init = match self.checked().checker.sem(d.file).nodes().kind(d.node) {
+                    oxc_ast::AstKind::VariableDeclarator(v) => v.init.as_ref(),
+                    oxc_ast::AstKind::PropertyDefinition(p) => p.value.as_ref(),
+                    _ => None,
+                };
+                if let Some(mut expr) = init {
+                    loop {
+                        match expr.without_parentheses() {
+                            oxc_ast::ast::Expression::TSAsExpression(a) => expr = &a.expression,
+                            oxc_ast::ast::Expression::TSSatisfiesExpression(s) => expr = &s.expression,
+                            oxc_ast::ast::Expression::TSTypeAssertion(t) => expr = &t.expression,
+                            other => {
+                                expr = other;
+                                break;
+                            }
+                        }
+                    }
+                    if let oxc_ast::ast::Expression::CallExpression(c) = expr
+                        && let Some(key) = super::decl::symbol_for_key(c)
+                    {
+                        return key;
+                    }
+                }
+            }
+        }
+        name.to_string()
     }
 
     /// The check stage's type of the value at `node`, lowered.
@@ -1737,7 +1781,10 @@ impl<'a> Infer<'a> {
                     object += 1;
                     let keep = (!left.objects.is_empty()
                         && match &tags {
-                            Some((field, values)) => self.tag_of(&member, field).is_none_or(|v| values.contains(&v)),
+                            Some(tag_filters) => tag_filters.iter().all(|(field, values)| {
+                                self.tag_of(&member, field)
+                                    .is_none_or(|vs| vs.iter().any(|v| values.contains(v)))
+                            }),
                             None => opaque || kept[i],
                         })
                         || instance_objects.iter().any(|t| *t == member || self.extends_type(t, &member));
@@ -1832,20 +1879,24 @@ impl<'a> Infer<'a> {
         };
         let fields = self.a.member_fields(&owner).to_vec();
         let (o, _) = self.split_in_witness(o);
-        let c = &mut self.checked().checker;
-        if !matches!(c.view(o), V::Object(_) | V::Reference { .. }) {
-            return false;
-        }
-        let view = c.object_view(o);
+        let view = {
+            let c = &mut self.checked().checker;
+            if !matches!(c.view(o), V::Object(_) | V::Reference { .. }) {
+                return false;
+            }
+            c.object_view(o)
+        };
         if !view.calls.is_empty() || !view.constructs.is_empty() {
             return false;
         }
-        for p in &view.properties {
-            let field = fields.iter().find(|f| f.name == p.name);
+        let prop_names: Vec<String> = view.properties.iter().map(|p| self.symbol_key(&p.name)).collect();
+        let c = &mut self.checked().checker;
+        for (p, pname) in view.properties.iter().zip(prop_names.iter()) {
+            let field = fields.iter().find(|f| f.name == *pname);
             let as_literal = |v: V| match v {
-                V::StringLiteral(v) => Some(Ty::StrLit(v)),
-                V::NumberLiteral(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => Some(Ty::NumSet(vec![n as i64])),
-                V::BooleanLiteral(b) => Some(Ty::BoolLit(b)),
+                V::StringLiteral(v) => Some(TagVal::Str(v)),
+                V::NumberLiteral(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => Some(TagVal::Num(n as i64)),
+                V::BooleanLiteral(b) => Some(TagVal::Bool(b)),
                 _ => None,
             };
             // `false | undefined` is the literals it may hold too.
@@ -1862,9 +1913,10 @@ impl<'a> Infer<'a> {
                     }
                 }
                 if only
-                    && let Some(field) = fields.iter().find(|f| f.name == p.name)
-                    && matches!(field.ty.inner(), Ty::StrLit(_) | Ty::NumSet(_) | Ty::BoolLit(_))
-                    && !lits.contains(field.ty.inner())
+                    && let Some(field) = field
+                    && let Some(field_lits) = tag_literals(field.ty.inner())
+                    && !field_lits.iter().any(|fl| lits.contains(fl))
+                    && (!lits.is_empty() || (!field.optional && !field.ty.is_opt()))
                 {
                     return false;
                 }
@@ -1886,13 +1938,13 @@ impl<'a> Infer<'a> {
                 return false;
             };
             if let Some(lit) = literal
-                && matches!(field.ty.inner(), Ty::StrLit(_) | Ty::NumSet(_) | Ty::BoolLit(_))
-                && *field.ty.inner() != lit
+                && let Some(field_lits) = tag_literals(field.ty.inner())
+                && !field_lits.contains(&lit)
             {
                 return false;
             }
         }
-        fields.iter().all(|f| f.optional || f.ty.is_opt() || view.properties.iter().any(|p| p.name == f.name))
+        fields.iter().all(|f| f.optional || f.ty.is_opt() || prop_names.contains(&f.name))
     }
 
     /// A call's type arguments as the check stage inferred them, each that
@@ -2034,34 +2086,48 @@ impl<'a> Infer<'a> {
         }
     }
 
-    /// The literal a layout's field holds, where it holds one.
-    fn tag_of(&self, member: &Ty, field: &str) -> Option<String> {
-        let owner = match member {
-            Ty::Shape(i) => crate::mir::FieldOwner::Shape(*i),
+    /// The literals a layout's field holds, where it holds literals.
+    fn tag_of(&self, member: &Ty, field: &str) -> Option<Vec<TagVal>> {
+        let owner = match member.inner() {
+            Ty::Shape(i) | Ty::Iface(i) => crate::mir::FieldOwner::Shape(*i),
             Ty::Class(c) => crate::mir::FieldOwner::Class(c.clone()),
             _ => return None,
         };
         let fields = self.a.member_fields(&owner);
-        fields.iter().find(|f| f.name == field).and_then(|f| super::decl::tag_literal(&f.ty))
+        fields.iter().find(|f| f.name == field).and_then(|f| tag_literals(&f.ty))
     }
 
-    /// The discriminant of a union of layouts, a field every part holds a
-    /// literal in, and the literals the check stage's narrowed objects
-    /// still hold there; nothing where the parts have no such field or an
-    /// object's field is not literals.
-    fn narrowed_tags(&mut self, declared: &[Ty], objects: &[checker::TypeId]) -> Option<(String, Vec<String>)> {
+    /// The discriminant fields of a union of layouts and the literals the
+    /// check stage's narrowed objects still hold there. Only fields that hold
+    /// literals on every layout, vary across the union (skipping shared
+    /// constant tags like `code: "invalid_format"`), and exclude at least one
+    /// layout under the narrowed objects are returned; nothing where no such
+    /// field narrows the union.
+    fn narrowed_tags(&mut self, declared: &[Ty], objects: &[checker::TypeId]) -> Option<Vec<(String, Vec<TagVal>)>> {
         use checker::TypeView as V;
+        if objects.is_empty() {
+            return None;
+        }
         let parts: Vec<&Ty> = declared.iter().filter(|m| value_kind(m) == 7).collect();
         let first = parts.first()?;
-        let owner = match first {
-            Ty::Shape(i) => crate::mir::FieldOwner::Shape(*i),
+        let owner = match first.inner() {
+            Ty::Shape(i) | Ty::Iface(i) => crate::mir::FieldOwner::Shape(*i),
             Ty::Class(c) => crate::mir::FieldOwner::Class(c.clone()),
             _ => return None,
         };
-        let candidates: Vec<String> = self.a.member_fields(&owner).iter().filter(|f| super::decl::tag_literal(&f.ty).is_some()).map(|f| f.name.clone()).collect();
+        let candidates: Vec<String> = self
+            .a
+            .member_fields(&owner)
+            .iter()
+            .filter(|f| tag_literals(&f.ty).is_some())
+            .map(|f| f.name.clone())
+            .collect();
+        let mut active: Vec<(String, Vec<TagVal>)> = Vec::new();
         'field: for field in candidates {
-            if !parts.iter().all(|p| self.tag_of(p, &field).is_some()) {
-                continue;
+            let mut part_tags = Vec::with_capacity(parts.len());
+            for p in &parts {
+                let Some(tags) = self.tag_of(p, &field) else { continue 'field };
+                part_tags.push(tags);
             }
             let mut values = Vec::new();
             for o in objects {
@@ -2073,15 +2139,25 @@ impl<'a> Infer<'a> {
                 };
                 for l in leaves {
                     match self.checked().checker.view(l) {
-                        V::StringLiteral(v) => values.push(v),
-                        V::NumberLiteral(n) if n.fract() == 0.0 => values.push((n as i64).to_string()),
+                        V::StringLiteral(v) => values.push(TagVal::Str(v)),
+                        V::NumberLiteral(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => values.push(TagVal::Num(n as i64)),
+                        V::BooleanLiteral(b) => values.push(TagVal::Bool(b)),
                         _ => continue 'field,
                     }
                 }
             }
-            return Some((field, values));
+            // Require the field to partition the union: at least one layout is
+            // excluded and at least one survives. This skips shared constant
+            // fields (e.g. `code: "invalid_format"`) that would mask the real
+            // discriminant, and lets `narrow_to` fall through to structural
+            // matching when no tag field narrowed the union.
+            let keeps_some = part_tags.iter().any(|pt| pt.iter().any(|v| values.contains(v)));
+            let excludes_some = part_tags.iter().any(|pt| !pt.iter().any(|v| values.contains(v)));
+            if keeps_some && excludes_some {
+                active.push((field, values));
+            }
         }
-        None
+        (!active.is_empty()).then_some(active)
     }
 }
 
@@ -2095,12 +2171,19 @@ impl<'a> Infer<'a> {
             return Some(r);
         }
         let before = std::mem::replace(&mut self.checked().opaque, false);
+        let before_transient = std::mem::replace(&mut self.checked().transient, false);
         let r = self.raise_uncached(t);
         let checked = self.checked();
         let stand_in = checked.opaque;
+        let transient = checked.transient;
         checked.opaque |= before;
+        checked.transient |= before_transient;
         let r = r?;
-        checked.raised.insert(t.clone(), (r, stand_in));
+        if !transient {
+            checked.raised.insert(t.clone(), (r, stand_in));
+        } else {
+            checked.raised.remove(t);
+        }
         Some(r)
     }
 
@@ -2253,7 +2336,13 @@ impl<'a> Infer<'a> {
                 let args = args.iter().map(|a| self.raise(a)).collect::<Option<Vec<_>>>()?;
                 self.checked().checker.class_instance_type(file, node, args)?
             }
-            Ty::Shape(i) | Ty::Iface(i) if !self.a.member_fields(&crate::mir::FieldOwner::Shape(*i)).is_empty() => {
+            Ty::Shape(_) | Ty::Iface(_) | Ty::Indexed { .. }
+                if matches!(t.inner(), Ty::Shape(i) | Ty::Iface(i) if !self.a.member_fields(&crate::mir::FieldOwner::Shape(*i)).is_empty()) =>
+            {
+                let i = match t.inner() {
+                    Ty::Shape(i) | Ty::Iface(i) => *i,
+                    _ => unreachable!(),
+                };
                 if let Some(s) = self.checked().standing.get(t) {
                     return Some(*s);
                 }
@@ -2262,7 +2351,7 @@ impl<'a> Infer<'a> {
                 let s = self.checked().checker.new_object();
                 self.checked().standing.insert(t.clone(), s);
                 self.checked().standing_for.insert(s, t.clone());
-                let fields = self.a.member_fields(&crate::mir::FieldOwner::Shape(*i)).to_vec();
+                let fields = self.a.member_fields(&crate::mir::FieldOwner::Shape(i)).to_vec();
                 let mut properties = Vec::with_capacity(fields.len());
                 for f in fields {
                     let ft = match self.raise(&f.ty) {
@@ -2272,6 +2361,9 @@ impl<'a> Infer<'a> {
                     properties.push((f.name.clone(), ft, f.optional));
                 }
                 self.checked().checker.set_object_properties(s, &properties);
+                if self.checked().transient {
+                    self.checked().standing.remove(t);
+                }
                 s
             }
             // A platform type the declarations name, `MessagePort` or a
@@ -2311,21 +2403,53 @@ impl<'a> Infer<'a> {
                 s
             }
             t if value_kind(t) == 7 && !matches!(t, Ty::Fn(_)) => {
+                let pending = matches!(
+                    t.inner(),
+                    Ty::Shape(i) | Ty::Iface(i)
+                        if self.interface_pending(*i)
+                            || self.active_generic_shapes.iter().any(|(_, _, idx)| idx == i)
+                            || self.deferred_joins.iter().any(|j| j.at == *i)
+                );
                 let checked = self.checked();
                 checked.opaque = true;
-                if let Some(s) = checked.standing.get(t) {
+                if pending {
+                    checked.transient = true;
+                }
+                if !pending && let Some(s) = checked.standing.get(t) {
                     return Some(*s);
                 }
                 // Open to any key, so an `in` test keeps it where the
                 // layout's own fields are not something the check stage sees.
                 let unknown = checked.checker.intrinsic_type("unknown")?;
                 let s = checked.checker.string_record_of(unknown);
-                checked.standing.insert(t.clone(), s);
+                // Do not cache pending unfilled shapes/interfaces in `standing`:
+                // they will gain their fields later in declaration collection.
+                if !pending {
+                    checked.standing.insert(t.clone(), s);
+                }
                 checked.standing_for.insert(s, t.clone());
                 s
             }
             _ => return None,
         })
+    }
+}
+
+/// A literal value carried by a discriminant or layout field.
+#[derive(PartialEq, Eq)]
+enum TagVal {
+    Str(String),
+    Num(i64),
+    Bool(bool),
+}
+
+fn tag_literals(t: &Ty) -> Option<Vec<TagVal>> {
+    match t {
+        Ty::StrLit(v) => Some(vec![TagVal::Str(v.clone())]),
+        Ty::StrSet(vs) if !vs.is_empty() => Some(vs.iter().cloned().map(TagVal::Str).collect()),
+        Ty::NumSet(ns) if !ns.is_empty() => Some(ns.iter().copied().map(TagVal::Num).collect()),
+        Ty::BoolLit(b) => Some(vec![TagVal::Bool(*b)]),
+        _ => None,
     }
 }
 

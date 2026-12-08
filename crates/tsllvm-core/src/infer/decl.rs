@@ -2177,33 +2177,57 @@ impl<'a> Infer<'a> {
     }
 
     /// Whether a union of interfaces names a discriminant as written: one
-    /// property every member declares with a literal type. Read off the
-    /// declarations because the layouts are not whole yet, and only to decide
-    /// whether waiting for them can end in a discriminated union at all; one
-    /// with no such property is the `Sum` it already is.
+    /// property every member declares with a distinct literal type. Read off
+    /// the declarations because the layouts are not whole yet, and only to
+    /// decide whether waiting for them can end in a discriminated union at all;
+    /// one with no such property is the `Sum` it already is.
     fn tagged_as_written(&self, from: FileId, body: &'a TSType<'a>) -> bool {
         let TSType::TSUnionType(u) = body else { return false };
-        let mut common: Option<Vec<String>> = None;
+        let written_tag = |t: &TSType<'_>| -> Option<String> {
+            let TSType::TSLiteralType(l) = t else { return None };
+            match &l.literal {
+                TSLiteral::StringLiteral(sl) => Some(sl.value.as_str().to_string()),
+                TSLiteral::NumericLiteral(nl) => whole(nl.value).map(|v| v.to_string()),
+                TSLiteral::UnaryExpression(ue) if ue.operator == UnaryOperator::UnaryNegation => {
+                    match &ue.argument {
+                        Expression::NumericLiteral(nl) => whole(-nl.value).map(|v| v.to_string()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        let mut common: Option<Vec<(String, Vec<String>)>> = None;
         for member in &u.types {
             let TSType::TSTypeReference(r) = member else { return false };
             let TSTypeName::IdentifierReference(id) = &r.type_name else { return false };
             let Some(idx) = self.shape_by_name.get(from as usize).and_then(|m| m.get(id.name.as_str())) else { return false };
             let Some((_, _, d)) = self.interface_declarations.get(idx) else { return false };
-            let literal: Vec<String> = d
+            let literal: Vec<(String, String)> = d
                 .body
                 .body
                 .iter()
                 .filter_map(|sig| match sig {
-                    TSSignature::TSPropertySignature(p) if matches!(
-                        p.type_annotation.as_ref().map(|a| &a.type_annotation),
-                        Some(TSType::TSLiteralType(_))
-                    ) => crate::infer::prop_name(&p.key),
+                    TSSignature::TSPropertySignature(p) => {
+                        let v = written_tag(&p.type_annotation.as_ref()?.type_annotation)?;
+                        Some((crate::infer::prop_name(&p.key)?, v))
+                    }
                     _ => None,
                 })
                 .collect();
             common = Some(match common {
-                None => literal,
-                Some(c) => c.into_iter().filter(|n| literal.contains(n)).collect(),
+                None => literal.into_iter().map(|(k, v)| (k, vec![v])).collect(),
+                Some(c) => c
+                    .into_iter()
+                    .filter_map(|(k, mut seen)| {
+                        let (_, v) = literal.iter().find(|(lk, _)| *lk == k)?;
+                        if seen.contains(v) {
+                            return None;
+                        }
+                        seen.push(v.clone());
+                        Some((k, seen))
+                    })
+                    .collect(),
             });
         }
         common.is_some_and(|c| !c.is_empty())
@@ -2229,7 +2253,7 @@ impl<'a> Infer<'a> {
         }
     }
 
-    fn interface_pending(&self, idx: u32) -> bool {
+    pub(super) fn interface_pending(&self, idx: u32) -> bool {
         self.interface_declarations.contains_key(&idx) && !self.interfaces_done.contains(&idx)
     }
 
@@ -3742,6 +3766,22 @@ impl<'a> Infer<'a> {
             self.cells += 1;
             return Ty::Sum(self.cell_sum());
         }
+        // A one-step unfolding of `cell_sum` (`string | number | boolean | null
+        // | cell[] | Record<string, cell>`) has the exact same six members as
+        // `cell_sum`; keeping `null` outside would create a second
+        // representation (`sum#N | null`) of the same set.
+        if n.null
+            && let Some(cell) = self.a.cell_sum
+        {
+            let mut ms = members.clone();
+            ms.push(Ty::Null);
+            ms.sort();
+            ms.dedup();
+            if ms == self.a.sums[cell as usize].members {
+                let t = Ty::Sum(cell);
+                return if n.undef { t.opt_with(Nullish::UNDEF) } else { t };
+            }
+        }
         // `object` beside an array or a record of its own holds them as its
         // own: an `unknown[]` and a record of `unknown`s are how the cell
         // holds any array and any record, read through the element operations
@@ -4199,8 +4239,9 @@ impl<'a> Infer<'a> {
                 }
                 // `any["k"]` is `any`, which is what a parameter written
                 // `any` reaches an indexed access as, and `unknown` is what
-                // `any` reads as here.
+                // `any` reads as here. `never["k"]` is `never`.
                 Ty::Unknown => Ty::Unknown,
+                Ty::Never => Ty::Never,
                 // `(typeof C)["from"]`: a class's constructor, indexed by one
                 // of its statics, which is a method or a field of the class
                 // rather than of an instance.
@@ -4234,6 +4275,7 @@ impl<'a> Infer<'a> {
             Ty::Str | Ty::Symbol => match obj.inner() {
                 Ty::Dict(v) => (**v).clone().opt(),
                 Ty::Unknown => Ty::Unknown,
+                Ty::Never => Ty::Never,
                 other => {
                     self.err(span, format!("`{}` cannot be indexed by `{key}`", self.a.show(other)));
                     Ty::Never
@@ -4267,6 +4309,7 @@ impl<'a> Infer<'a> {
                 Ty::Array(e) => (**e).clone(),
                 Ty::TypedArray(p) => p.elem_ty(),
                 Ty::Unknown => Ty::Unknown,
+                Ty::Never => Ty::Never,
                 // A tuple's positions have different types, so what it holds
                 // at an unknown index is whichever of them a value could be.
                 Ty::Tuple(items) => {
@@ -4741,10 +4784,14 @@ impl<'a> Infer<'a> {
         {
             return match ty {
                 Ty::Shape(i) | Ty::Iface(i) => {
-                    if self.a.shapes[*i as usize].fields.is_empty() {
+                    let i = *i;
+                    if self.a.shapes[i as usize].fields.is_empty()
+                        || self.incomplete_instantiations.contains(&id)
+                        || self.refresh_instantiations.contains(&id)
+                    {
                         self.base_unfilled = true;
                     }
-                    self.a.shape_ty(*i)
+                    self.a.shape_ty(i)
                 }
                 other => other.clone(),
             };
