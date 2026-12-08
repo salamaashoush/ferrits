@@ -85,8 +85,24 @@ export function aliveWorlds(): number {
   return raw.b2w_alive_worlds();
 }
 
+export function readPositions(bodyIds: Float64Array, outXy: Float32Array): number {
+  return raw.b2w_read_positions(bodyIds, outXy);
+}
+
 export function readTransforms(bodyIds: Float64Array, outXya: Float32Array): number {
   return raw.b2w_read_transforms(bodyIds, outXya);
+}
+
+export function bodyX(bodyId: number): number {
+  return raw.b2w_body_get_x(bodyId);
+}
+
+export function bodyY(bodyId: number): number {
+  return raw.b2w_body_get_y(bodyId);
+}
+
+export function bodyPositionInto(bodyId: number, outXy: Float32Array): void {
+  raw.b2w_body_get_position(bodyId, outXy);
 }
 
 const scratch2 = new Float32Array(2);
@@ -243,12 +259,14 @@ export class Body {
 
 export class World {
   readonly handle: NativeHandle;
+  readonly worldId: number;
 
   constructor(opts?: WorldOptions) {
     const gx = opts?.gravity?.x ?? 0.0;
     const gy = opts?.gravity?.y ?? -9.81;
     const workers = opts?.workerCount ?? 1;
     this.handle = raw.b2w_world_create(gx, gy, workers);
+    this.worldId = raw.b2w_world_get_id(this.handle);
   }
 
   get isValid(): boolean {
@@ -336,12 +354,12 @@ export class World {
     ty: number,
     out5: Float32Array,
   ): number {
-    return raw.b2w_world_cast_ray_closest(this.handle, ox, oy, tx, ty, out5);
+    return raw.b2w_world_cast_ray_closest(this.worldId, ox, oy, tx, ty, out5);
   }
 
   castRayClosest(origin: Vec2, translation: Vec2): RaycastHit2D | null {
     const bodyId = raw.b2w_world_cast_ray_closest(
-      this.handle,
+      this.worldId,
       origin.x,
       origin.y,
       translation.x,
@@ -357,6 +375,10 @@ export class World {
       normal: { x: scratch5[2]!, y: scratch5[3]! },
       fraction: scratch5[4]!,
     };
+  }
+
+  readPositions(bodyIds: Float64Array, outXy: Float32Array): number {
+    return raw.b2w_read_positions(bodyIds, outXy);
   }
 
   readTransforms(bodyIds: Float64Array, outXya: Float32Array): number {

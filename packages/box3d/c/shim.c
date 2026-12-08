@@ -3,6 +3,9 @@
 #include "box3d_abi.h"
 
 #include <box3d/box3d.h>
+#include "body.h"
+#include "physics_world.h"
+#include "solver_set.h"
 #include <stdatomic.h>
 #include <stdio.h>
 
@@ -19,53 +22,79 @@ typedef struct {
 static const tsllvm_type_tag B3W_WORLD_TAG = { "box3d.World" };
 static _Atomic int32_t       b3w_live_worlds = 0;
 
-/* Lossless 53-bit handle packing: [30-bit index1 | 7-bit world0 | 16-bit generation]. */
+/* Direct table of live b3World pointers indexed by world0 (0..B3_MAX_WORLDS-1). */
+static _Atomic(b3World *) b3w_world_ptrs[B3_MAX_WORLDS];
+
+/* Lossless 53-bit handle packing:
+ *   bits  0..29: index1 (30 bits)
+ *   bits 30..36: world0 (7 bits)
+ *   bits 37..52: generation (16 bits)
+ */
 static inline int64_t b3w_pack_body(b3BodyId id) {
-  return ((int64_t)(uint32_t)id.index1 << 23)
-       | ((int64_t)(id.world0 & 0x7Fu) << 16)
-       | (int64_t)id.generation;
+  return (int64_t)((uint64_t)(uint32_t)id.index1
+                 | ((uint64_t)(id.world0 & 0x7Fu) << 30)
+                 | ((uint64_t)id.generation << 37));
 }
 
 static inline b3BodyId b3w_unpack_body(int64_t packed) {
   uint64_t u = (uint64_t)packed;
   b3BodyId id = {
-    .index1     = (int32_t)(u >> 23),
-    .world0     = (uint16_t)((u >> 16) & 0x7Fu),
-    .generation = (uint16_t)(u & 0xFFFFu),
+    .index1     = (int32_t)(u & 0x3FFFFFFFu),
+    .world0     = (uint16_t)((u >> 30) & 0x7Fu),
+    .generation = (uint16_t)(u >> 37),
   };
   return id;
 }
 
 static inline int64_t b3w_pack_shape(b3ShapeId id) {
-  return ((int64_t)(uint32_t)id.index1 << 23)
-       | ((int64_t)(id.world0 & 0x7Fu) << 16)
-       | (int64_t)id.generation;
+  return (int64_t)((uint64_t)(uint32_t)id.index1
+                 | ((uint64_t)(id.world0 & 0x7Fu) << 30)
+                 | ((uint64_t)id.generation << 37));
 }
 
 static inline b3ShapeId b3w_unpack_shape(int64_t packed) {
   uint64_t u = (uint64_t)packed;
   b3ShapeId id = {
-    .index1     = (int32_t)(u >> 23),
-    .world0     = (uint16_t)((u >> 16) & 0x7Fu),
-    .generation = (uint16_t)(u & 0xFFFFu),
+    .index1     = (int32_t)(u & 0x3FFFFFFFu),
+    .world0     = (uint16_t)((u >> 30) & 0x7Fu),
+    .generation = (uint16_t)(u >> 37),
   };
   return id;
 }
 
 static inline int64_t b3w_pack_joint(b3JointId id) {
-  return ((int64_t)(uint32_t)id.index1 << 23)
-       | ((int64_t)(id.world0 & 0x7Fu) << 16)
-       | (int64_t)id.generation;
+  return (int64_t)((uint64_t)(uint32_t)id.index1
+                 | ((uint64_t)(id.world0 & 0x7Fu) << 30)
+                 | ((uint64_t)id.generation << 37));
 }
 
 static inline b3JointId b3w_unpack_joint(int64_t packed) {
   uint64_t u = (uint64_t)packed;
   b3JointId id = {
-    .index1     = (int32_t)(u >> 23),
-    .world0     = (uint16_t)((u >> 16) & 0x7Fu),
-    .generation = (uint16_t)(u & 0xFFFFu),
+    .index1     = (int32_t)(u & 0x3FFFFFFFu),
+    .world0     = (uint16_t)((u >> 30) & 0x7Fu),
+    .generation = (uint16_t)(u >> 37),
   };
   return id;
+}
+
+/* Single-lookup validated bodySim pointer (zero duplicate world/body indexing). */
+static inline const b3BodySim *b3w_lookup_body_sim(int64_t packed) {
+  uint64_t u = (uint64_t)packed;
+  uint32_t idx0 = (uint32_t)(u & 0x3FFFFFFFu) - 1u;
+  uint32_t world0 = (uint32_t)((u >> 30) & 0x7Fu);
+  uint16_t gen = (uint16_t)(u >> 37);
+  b3World *world = atomic_load_explicit(&b3w_world_ptrs[world0], memory_order_relaxed);
+  if (TSLLVM_UNLIKELY(world == NULL || idx0 >= (uint32_t)world->bodies.count)) {
+    return NULL;
+  }
+  const b3Body *body = world->bodies.data + idx0;
+  int32_t set_idx = body->setIndex;
+  if (TSLLVM_UNLIKELY(set_idx == B3_NULL_INDEX || body->generation != gen)) {
+    return NULL;
+  }
+  const b3SolverSet *set = b3GetSolverSet(world, set_idx);
+  return set->bodySims.data + body->localIndex;
 }
 
 static void b3w_world_finalize(void *ptr, void *hint) {
@@ -73,6 +102,10 @@ static void b3w_world_finalize(void *ptr, void *hint) {
   b3w_world *w = (b3w_world *)ptr;
   if (w != NULL && !w->destroyed) {
     w->destroyed = true;
+    uint32_t idx0 = (uint32_t)w->id.index1 - 1u;
+    if (idx0 < B3_MAX_WORLDS) {
+      atomic_store_explicit(&b3w_world_ptrs[idx0], NULL, memory_order_relaxed);
+    }
     if (b3World_IsValid(w->id)) {
       b3DestroyWorld(w->id);
     }
@@ -143,14 +176,30 @@ tsllvm_ext b3w_world_create(float gx, float gy, float gz, int32_t worker_count) 
   b3w_world *w = (b3w_world *)storage;
   w->id = b3CreateWorld(&def);
   w->destroyed = false;
+  uint32_t idx0 = (uint32_t)w->id.index1 - 1u;
+  if (idx0 < B3_MAX_WORLDS) {
+    atomic_store_explicit(&b3w_world_ptrs[idx0], b3GetWorld((int)idx0), memory_order_relaxed);
+  }
   atomic_fetch_add(&b3w_live_worlds, 1);
   return ext;
+}
+
+uint32_t b3w_world_get_id(tsllvm_ext world) {
+  b3w_world *w = (b3w_world *)tsllvm_ext_get(world, &B3W_WORLD_TAG);
+  if (TSLLVM_UNLIKELY(w == NULL || w->destroyed)) {
+    return 0;
+  }
+  return b3StoreWorldId(w->id);
 }
 
 void b3w_world_destroy(tsllvm_ext world) {
   b3w_world *w = (b3w_world *)tsllvm_ext_get(world, &B3W_WORLD_TAG);
   if (w != NULL && !w->destroyed) {
     w->destroyed = true;
+    uint32_t idx0 = (uint32_t)w->id.index1 - 1u;
+    if (idx0 < B3_MAX_WORLDS) {
+      atomic_store_explicit(&b3w_world_ptrs[idx0], NULL, memory_order_relaxed);
+    }
     if (b3World_IsValid(w->id)) {
       b3DestroyWorld(w->id);
     }
@@ -176,7 +225,7 @@ void b3w_world_set_gravity(tsllvm_ext world, float gx, float gy, float gz) {
   b3World_SetGravity(w->id, (b3Vec3){ gx, gy, gz });
 }
 
-void b3w_world_get_gravity(tsllvm_ext world, float *out_xyz, size_t out_xyz_len) {
+void b3w_world_get_gravity(tsllvm_ext world, float * restrict out_xyz, size_t out_xyz_len) {
   b3w_world *w = b3w_require_world(world);
   if (TSLLVM_UNLIKELY(out_xyz_len < 3 || out_xyz == NULL)) {
     tsllvm_throw_range_error("box3d: getGravity output slice requires length >= 3");
@@ -187,17 +236,22 @@ void b3w_world_get_gravity(tsllvm_ext world, float *out_xyz, size_t out_xyz_len)
   out_xyz[2] = g.z;
 }
 
-int64_t b3w_world_cast_ray_closest(tsllvm_ext world,
+int64_t b3w_world_cast_ray_closest(uint32_t world_id,
                                    float ox, float oy, float oz,
                                    float tx, float ty, float tz,
-                                   float *out7, size_t out7_len) {
-  b3w_world *w = (b3w_world *)tsllvm_ext_get(world, &B3W_WORLD_TAG);
-  if (TSLLVM_UNLIKELY(w == NULL || w->destroyed || out7_len < 7 || out7 == NULL)) {
+                                   float * restrict out7, size_t out7_len) {
+  b3WorldId wid = b3LoadWorldId(world_id);
+  uint32_t idx0 = (uint32_t)wid.index1 - 1u;
+  if (TSLLVM_UNLIKELY(idx0 >= B3_MAX_WORLDS || out7_len < 7 || out7 == NULL)) {
+    return 0;
+  }
+  b3World *w = atomic_load_explicit(&b3w_world_ptrs[idx0], memory_order_relaxed);
+  if (TSLLVM_UNLIKELY(w == NULL || w->generation != wid.generation)) {
     return 0;
   }
   b3QueryFilter filter = b3DefaultQueryFilter();
   b3RayResult res = b3World_CastRayClosest(
-      w->id, (b3Pos){ ox, oy, oz }, (b3Vec3){ tx, ty, tz }, filter);
+      wid, (b3Pos){ ox, oy, oz }, (b3Vec3){ tx, ty, tz }, filter);
   if (!res.hit) {
     return 0;
   }
@@ -248,7 +302,7 @@ void b3w_body_destroy(int64_t body_id) {
 }
 
 bool b3w_body_is_valid(int64_t body_id) {
-  return b3Body_IsValid(b3w_unpack_body(body_id));
+  return b3w_lookup_body_sim(body_id) != NULL;
 }
 
 bool b3w_body_is_awake(int64_t body_id) {
@@ -271,43 +325,42 @@ float b3w_body_get_mass(int64_t body_id) {
 }
 
 float b3w_body_get_x(int64_t body_id) {
-  b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(!b3Body_IsValid(id))) return 0.0f;
-  return (float)b3Body_GetPosition(id).x;
+  const b3BodySim *sim = b3w_lookup_body_sim(body_id);
+  return TSLLVM_LIKELY(sim != NULL) ? (float)sim->transform.p.x : 0.0f;
 }
 
 float b3w_body_get_y(int64_t body_id) {
-  b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(!b3Body_IsValid(id))) return 0.0f;
-  return (float)b3Body_GetPosition(id).y;
+  const b3BodySim *sim = b3w_lookup_body_sim(body_id);
+  return TSLLVM_LIKELY(sim != NULL) ? (float)sim->transform.p.y : 0.0f;
 }
 
 float b3w_body_get_z(int64_t body_id) {
-  b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(!b3Body_IsValid(id))) return 0.0f;
-  return (float)b3Body_GetPosition(id).z;
+  const b3BodySim *sim = b3w_lookup_body_sim(body_id);
+  return TSLLVM_LIKELY(sim != NULL) ? (float)sim->transform.p.z : 0.0f;
 }
 
-void b3w_body_get_position(int64_t body_id, float *out3, size_t out3_len) {
-  b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL || !b3Body_IsValid(id))) return;
-  b3Pos p = b3Body_GetPosition(id);
-  out3[0] = (float)p.x;
-  out3[1] = (float)p.y;
-  out3[2] = (float)p.z;
+void b3w_body_get_position(int64_t body_id, float * restrict out3, size_t out3_len) {
+  if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL)) return;
+  const b3BodySim *sim = b3w_lookup_body_sim(body_id);
+  if (TSLLVM_LIKELY(sim != NULL)) {
+    out3[0] = (float)sim->transform.p.x;
+    out3[1] = (float)sim->transform.p.y;
+    out3[2] = (float)sim->transform.p.z;
+  }
 }
 
-void b3w_body_get_transform(int64_t body_id, float *out7, size_t out7_len) {
-  b3BodyId id = b3w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(out7_len < 7 || out7 == NULL || !b3Body_IsValid(id))) return;
-  b3WorldTransform xf = b3Body_GetTransform(id);
-  out7[0] = (float)xf.p.x;
-  out7[1] = (float)xf.p.y;
-  out7[2] = (float)xf.p.z;
-  out7[3] = xf.q.v.x;
-  out7[4] = xf.q.v.y;
-  out7[5] = xf.q.v.z;
-  out7[6] = xf.q.s;
+void b3w_body_get_transform(int64_t body_id, float * restrict out7, size_t out7_len) {
+  if (TSLLVM_UNLIKELY(out7_len < 7 || out7 == NULL)) return;
+  const b3BodySim *sim = b3w_lookup_body_sim(body_id);
+  if (TSLLVM_LIKELY(sim != NULL)) {
+    out7[0] = (float)sim->transform.p.x;
+    out7[1] = (float)sim->transform.p.y;
+    out7[2] = (float)sim->transform.p.z;
+    out7[3] = sim->transform.q.v.x;
+    out7[4] = sim->transform.q.v.y;
+    out7[5] = sim->transform.q.v.z;
+    out7[6] = sim->transform.q.s;
+  }
 }
 
 void b3w_body_set_transform(int64_t body_id,
@@ -319,7 +372,7 @@ void b3w_body_set_transform(int64_t body_id,
   }
 }
 
-void b3w_body_get_linear_velocity(int64_t body_id, float *out3, size_t out3_len) {
+void b3w_body_get_linear_velocity(int64_t body_id, float * restrict out3, size_t out3_len) {
   b3BodyId id = b3w_unpack_body(body_id);
   if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL || !b3Body_IsValid(id))) return;
   b3Vec3 v = b3Body_GetLinearVelocity(id);
@@ -335,7 +388,7 @@ void b3w_body_set_linear_velocity(int64_t body_id, float vx, float vy, float vz)
   }
 }
 
-void b3w_body_get_angular_velocity(int64_t body_id, float *out3, size_t out3_len) {
+void b3w_body_get_angular_velocity(int64_t body_id, float * restrict out3, size_t out3_len) {
   b3BodyId id = b3w_unpack_body(body_id);
   if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL || !b3Body_IsValid(id))) return;
   b3Vec3 w = b3Body_GetAngularVelocity(id);
@@ -424,7 +477,7 @@ int64_t b3w_shape_add_capsule(int64_t body_id,
 }
 
 int64_t b3w_shape_add_convex_hull(int64_t body_id,
-                                  const float *points_xyz, size_t points_xyz_len,
+                                  const float * restrict points_xyz, size_t points_xyz_len,
                                   int32_t max_vertices,
                                   float density, float friction, float restitution,
                                   bool is_sensor) {
@@ -502,10 +555,35 @@ void b3w_joint_destroy(int64_t joint_id, bool wake_attached) {
   }
 }
 
-/* ------------------------------------------------------- Batched transforms */
+/* ------------------------------------------------------- Batched readbacks */
 
-int32_t b3w_read_transforms(const double *body_ids, size_t body_ids_len,
-                            float *out_pq, size_t out_pq_len) {
+int32_t b3w_read_positions(const double * restrict body_ids, size_t body_ids_len,
+                           float * restrict out_xyz, size_t out_xyz_len) {
+  size_t count = body_ids_len;
+  size_t cap = out_xyz_len / 3;
+  if (count > cap) {
+    count = cap;
+  }
+  if (count == 0 || body_ids == NULL || out_xyz == NULL) {
+    return 0;
+  }
+  int32_t written = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const b3BodySim *sim = b3w_lookup_body_sim((int64_t)body_ids[i]);
+    if (TSLLVM_UNLIKELY(sim == NULL)) {
+      continue;
+    }
+    size_t base = (size_t)written * 3;
+    out_xyz[base + 0] = (float)sim->transform.p.x;
+    out_xyz[base + 1] = (float)sim->transform.p.y;
+    out_xyz[base + 2] = (float)sim->transform.p.z;
+    written++;
+  }
+  return written;
+}
+
+int32_t b3w_read_transforms(const double * restrict body_ids, size_t body_ids_len,
+                            float * restrict out_pq, size_t out_pq_len) {
   size_t count = body_ids_len;
   size_t cap = out_pq_len / 7;
   if (count > cap) {
@@ -516,19 +594,18 @@ int32_t b3w_read_transforms(const double *body_ids, size_t body_ids_len,
   }
   int32_t written = 0;
   for (size_t i = 0; i < count; ++i) {
-    b3BodyId id = b3w_unpack_body((int64_t)body_ids[i]);
-    if (TSLLVM_UNLIKELY(!b3Body_IsValid(id))) {
+    const b3BodySim *sim = b3w_lookup_body_sim((int64_t)body_ids[i]);
+    if (TSLLVM_UNLIKELY(sim == NULL)) {
       continue;
     }
-    b3WorldTransform xf = b3Body_GetTransform(id);
     size_t base = (size_t)written * 7;
-    out_pq[base + 0] = (float)xf.p.x;
-    out_pq[base + 1] = (float)xf.p.y;
-    out_pq[base + 2] = (float)xf.p.z;
-    out_pq[base + 3] = xf.q.v.x;
-    out_pq[base + 4] = xf.q.v.y;
-    out_pq[base + 5] = xf.q.v.z;
-    out_pq[base + 6] = xf.q.s;
+    out_pq[base + 0] = (float)sim->transform.p.x;
+    out_pq[base + 1] = (float)sim->transform.p.y;
+    out_pq[base + 2] = (float)sim->transform.p.z;
+    out_pq[base + 3] = sim->transform.q.v.x;
+    out_pq[base + 4] = sim->transform.q.v.y;
+    out_pq[base + 5] = sim->transform.q.v.z;
+    out_pq[base + 6] = sim->transform.q.s;
     written++;
   }
   return written;

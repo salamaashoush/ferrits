@@ -3,6 +3,9 @@
 #include "box2d_abi.h"
 
 #include <box2d/box2d.h>
+#include "body.h"
+#include "physics_world.h"
+#include "solver_set.h"
 #include <stdatomic.h>
 #include <stdio.h>
 
@@ -19,53 +22,81 @@ typedef struct {
 static const tsllvm_type_tag B2W_WORLD_TAG = { "box2d.World" };
 static _Atomic int32_t       b2w_live_worlds = 0;
 
-/* Lossless 53-bit handle packing: [30-bit index1 | 7-bit world0 | 16-bit generation]. */
+/* Direct table of live b2World pointers indexed by world0 (0..B2_MAX_WORLDS-1).
+ * Avoids `imul $sizeof(b2World)` and enables single-lookup validated reads
+ * without triggering Box2D debug assertions on destroyed worlds. */
+static _Atomic(b2World *) b2w_world_ptrs[B2_MAX_WORLDS];
+
+/* Lossless 53-bit handle packing:
+ *   bits  0..29: index1 (30 bits)
+ *   bits 30..36: world0 (7 bits)
+ *   bits 37..52: generation (16 bits)
+ */
 static inline int64_t b2w_pack_body(b2BodyId id) {
-  return ((int64_t)(uint32_t)id.index1 << 23)
-       | ((int64_t)(id.world0 & 0x7Fu) << 16)
-       | (int64_t)id.generation;
+  return (int64_t)((uint64_t)(uint32_t)id.index1
+                 | ((uint64_t)(id.world0 & 0x7Fu) << 30)
+                 | ((uint64_t)id.generation << 37));
 }
 
 static inline b2BodyId b2w_unpack_body(int64_t packed) {
   uint64_t u = (uint64_t)packed;
   b2BodyId id = {
-    .index1     = (int32_t)(u >> 23),
-    .world0     = (uint16_t)((u >> 16) & 0x7Fu),
-    .generation = (uint16_t)(u & 0xFFFFu),
+    .index1     = (int32_t)(u & 0x3FFFFFFFu),
+    .world0     = (uint16_t)((u >> 30) & 0x7Fu),
+    .generation = (uint16_t)(u >> 37),
   };
   return id;
 }
 
 static inline int64_t b2w_pack_shape(b2ShapeId id) {
-  return ((int64_t)(uint32_t)id.index1 << 23)
-       | ((int64_t)(id.world0 & 0x7Fu) << 16)
-       | (int64_t)id.generation;
+  return (int64_t)((uint64_t)(uint32_t)id.index1
+                 | ((uint64_t)(id.world0 & 0x7Fu) << 30)
+                 | ((uint64_t)id.generation << 37));
 }
 
 static inline b2ShapeId b2w_unpack_shape(int64_t packed) {
   uint64_t u = (uint64_t)packed;
   b2ShapeId id = {
-    .index1     = (int32_t)(u >> 23),
-    .world0     = (uint16_t)((u >> 16) & 0x7Fu),
-    .generation = (uint16_t)(u & 0xFFFFu),
+    .index1     = (int32_t)(u & 0x3FFFFFFFu),
+    .world0     = (uint16_t)((u >> 30) & 0x7Fu),
+    .generation = (uint16_t)(u >> 37),
   };
   return id;
 }
 
 static inline int64_t b2w_pack_joint(b2JointId id) {
-  return ((int64_t)(uint32_t)id.index1 << 23)
-       | ((int64_t)(id.world0 & 0x7Fu) << 16)
-       | (int64_t)id.generation;
+  return (int64_t)((uint64_t)(uint32_t)id.index1
+                 | ((uint64_t)(id.world0 & 0x7Fu) << 30)
+                 | ((uint64_t)id.generation << 37));
 }
 
 static inline b2JointId b2w_unpack_joint(int64_t packed) {
   uint64_t u = (uint64_t)packed;
   b2JointId id = {
-    .index1     = (int32_t)(u >> 23),
-    .world0     = (uint16_t)((u >> 16) & 0x7Fu),
-    .generation = (uint16_t)(u & 0xFFFFu),
+    .index1     = (int32_t)(u & 0x3FFFFFFFu),
+    .world0     = (uint16_t)((u >> 30) & 0x7Fu),
+    .generation = (uint16_t)(u >> 37),
   };
   return id;
+}
+
+/* Single-lookup validated bodySim pointer (zero duplicate world/body indexing). */
+static inline const b2BodySim *b2w_lookup_body_sim(int64_t packed) {
+  uint64_t u = (uint64_t)packed;
+  uint32_t idx0 = (uint32_t)(u & 0x3FFFFFFFu) - 1u;
+  uint32_t world0 = (uint32_t)((u >> 30) & 0x7Fu);
+  uint16_t gen = (uint16_t)(u >> 37);
+  b2World *world = atomic_load_explicit(&b2w_world_ptrs[world0], memory_order_relaxed);
+  if (TSLLVM_UNLIKELY(world == NULL || idx0 >= (uint32_t)world->bodies.count)) {
+    return NULL;
+  }
+  const b2Body *body = world->bodies.data + idx0;
+  int32_t set_idx = body->setIndex;
+  if (TSLLVM_UNLIKELY(set_idx == B2_NULL_INDEX || body->generation != gen)) {
+    return NULL;
+  }
+  const b2SolverSet *set = world->solverSets.data + set_idx;
+  return set->bodySims.data + body->localIndex;
 }
 
 static void b2w_world_finalize(void *ptr, void *hint) {
@@ -73,6 +104,10 @@ static void b2w_world_finalize(void *ptr, void *hint) {
   b2w_world *w = (b2w_world *)ptr;
   if (w != NULL && !w->destroyed) {
     w->destroyed = true;
+    uint32_t idx0 = (uint32_t)w->id.index1 - 1u;
+    if (idx0 < B2_MAX_WORLDS) {
+      atomic_store_explicit(&b2w_world_ptrs[idx0], NULL, memory_order_relaxed);
+    }
     if (b2World_IsValid(w->id)) {
       b2DestroyWorld(w->id);
     }
@@ -138,14 +173,30 @@ tsllvm_ext b2w_world_create(float gx, float gy, int32_t worker_count) {
   b2w_world *w = (b2w_world *)storage;
   w->id = b2CreateWorld(&def);
   w->destroyed = false;
+  uint32_t idx0 = (uint32_t)w->id.index1 - 1u;
+  if (idx0 < B2_MAX_WORLDS) {
+    atomic_store_explicit(&b2w_world_ptrs[idx0], b2GetWorld((int)idx0), memory_order_relaxed);
+  }
   atomic_fetch_add(&b2w_live_worlds, 1);
   return ext;
+}
+
+uint32_t b2w_world_get_id(tsllvm_ext world) {
+  b2w_world *w = (b2w_world *)tsllvm_ext_get(world, &B2W_WORLD_TAG);
+  if (TSLLVM_UNLIKELY(w == NULL || w->destroyed)) {
+    return 0;
+  }
+  return b2StoreWorldId(w->id);
 }
 
 void b2w_world_destroy(tsllvm_ext world) {
   b2w_world *w = (b2w_world *)tsllvm_ext_get(world, &B2W_WORLD_TAG);
   if (w != NULL && !w->destroyed) {
     w->destroyed = true;
+    uint32_t idx0 = (uint32_t)w->id.index1 - 1u;
+    if (idx0 < B2_MAX_WORLDS) {
+      atomic_store_explicit(&b2w_world_ptrs[idx0], NULL, memory_order_relaxed);
+    }
     if (b2World_IsValid(w->id)) {
       b2DestroyWorld(w->id);
     }
@@ -171,7 +222,7 @@ void b2w_world_set_gravity(tsllvm_ext world, float gx, float gy) {
   b2World_SetGravity(w->id, (b2Vec2){ gx, gy });
 }
 
-void b2w_world_get_gravity(tsllvm_ext world, float *out_xy, size_t out_xy_len) {
+void b2w_world_get_gravity(tsllvm_ext world, float * restrict out_xy, size_t out_xy_len) {
   b2w_world *w = b2w_require_world(world);
   if (TSLLVM_UNLIKELY(out_xy_len < 2 || out_xy == NULL)) {
     tsllvm_throw_range_error("box2d: getGravity output slice requires length >= 2");
@@ -181,17 +232,22 @@ void b2w_world_get_gravity(tsllvm_ext world, float *out_xy, size_t out_xy_len) {
   out_xy[1] = g.y;
 }
 
-int64_t b2w_world_cast_ray_closest(tsllvm_ext world,
+int64_t b2w_world_cast_ray_closest(uint32_t world_id,
                                    float ox, float oy,
                                    float tx, float ty,
-                                   float *out5, size_t out5_len) {
-  b2w_world *w = (b2w_world *)tsllvm_ext_get(world, &B2W_WORLD_TAG);
-  if (TSLLVM_UNLIKELY(w == NULL || w->destroyed || out5_len < 5 || out5 == NULL)) {
+                                   float * restrict out5, size_t out5_len) {
+  b2WorldId wid = b2LoadWorldId(world_id);
+  uint32_t idx0 = (uint32_t)wid.index1 - 1u;
+  if (TSLLVM_UNLIKELY(idx0 >= B2_MAX_WORLDS || out5_len < 5 || out5 == NULL)) {
+    return 0;
+  }
+  b2World *w = atomic_load_explicit(&b2w_world_ptrs[idx0], memory_order_relaxed);
+  if (TSLLVM_UNLIKELY(w == NULL || w->generation != wid.generation)) {
     return 0;
   }
   b2QueryFilter filter = b2DefaultQueryFilter();
   b2RayResult res = b2World_CastRayClosest(
-      w->id, (b2Pos){ ox, oy }, (b2Vec2){ tx, ty }, filter);
+      wid, (b2Pos){ ox, oy }, (b2Vec2){ tx, ty }, filter);
   if (!res.hit) {
     return 0;
   }
@@ -239,7 +295,7 @@ void b2w_body_destroy(int64_t body_id) {
 }
 
 bool b2w_body_is_valid(int64_t body_id) {
-  return b2Body_IsValid(b2w_unpack_body(body_id));
+  return b2w_lookup_body_sim(body_id) != NULL;
 }
 
 bool b2w_body_is_awake(int64_t body_id) {
@@ -262,38 +318,37 @@ float b2w_body_get_mass(int64_t body_id) {
 }
 
 float b2w_body_get_x(int64_t body_id) {
-  b2BodyId id = b2w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) return 0.0f;
-  return (float)b2Body_GetPosition(id).x;
+  const b2BodySim *sim = b2w_lookup_body_sim(body_id);
+  return TSLLVM_LIKELY(sim != NULL) ? (float)sim->transform.p.x : 0.0f;
 }
 
 float b2w_body_get_y(int64_t body_id) {
-  b2BodyId id = b2w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) return 0.0f;
-  return (float)b2Body_GetPosition(id).y;
+  const b2BodySim *sim = b2w_lookup_body_sim(body_id);
+  return TSLLVM_LIKELY(sim != NULL) ? (float)sim->transform.p.y : 0.0f;
 }
 
 float b2w_body_get_angle(int64_t body_id) {
-  b2BodyId id = b2w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) return 0.0f;
-  return b2Rot_GetAngle(b2Body_GetRotation(id));
+  const b2BodySim *sim = b2w_lookup_body_sim(body_id);
+  return TSLLVM_LIKELY(sim != NULL) ? b2Rot_GetAngle(sim->transform.q) : 0.0f;
 }
 
-void b2w_body_get_position(int64_t body_id, float *out2, size_t out2_len) {
-  b2BodyId id = b2w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(out2_len < 2 || out2 == NULL || !b2Body_IsValid(id))) return;
-  b2Pos p = b2Body_GetPosition(id);
-  out2[0] = (float)p.x;
-  out2[1] = (float)p.y;
+void b2w_body_get_position(int64_t body_id, float * restrict out2, size_t out2_len) {
+  if (TSLLVM_UNLIKELY(out2_len < 2 || out2 == NULL)) return;
+  const b2BodySim *sim = b2w_lookup_body_sim(body_id);
+  if (TSLLVM_LIKELY(sim != NULL)) {
+    out2[0] = (float)sim->transform.p.x;
+    out2[1] = (float)sim->transform.p.y;
+  }
 }
 
-void b2w_body_get_transform(int64_t body_id, float *out3, size_t out3_len) {
-  b2BodyId id = b2w_unpack_body(body_id);
-  if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL || !b2Body_IsValid(id))) return;
-  b2WorldTransform xf = b2Body_GetTransform(id);
-  out3[0] = (float)xf.p.x;
-  out3[1] = (float)xf.p.y;
-  out3[2] = b2Rot_GetAngle(xf.q);
+void b2w_body_get_transform(int64_t body_id, float * restrict out3, size_t out3_len) {
+  if (TSLLVM_UNLIKELY(out3_len < 3 || out3 == NULL)) return;
+  const b2BodySim *sim = b2w_lookup_body_sim(body_id);
+  if (TSLLVM_LIKELY(sim != NULL)) {
+    out3[0] = (float)sim->transform.p.x;
+    out3[1] = (float)sim->transform.p.y;
+    out3[2] = b2Rot_GetAngle(sim->transform.q);
+  }
 }
 
 void b2w_body_set_transform(int64_t body_id, float x, float y, float angle) {
@@ -303,7 +358,7 @@ void b2w_body_set_transform(int64_t body_id, float x, float y, float angle) {
   }
 }
 
-void b2w_body_get_linear_velocity(int64_t body_id, float *out2, size_t out2_len) {
+void b2w_body_get_linear_velocity(int64_t body_id, float * restrict out2, size_t out2_len) {
   b2BodyId id = b2w_unpack_body(body_id);
   if (TSLLVM_UNLIKELY(out2_len < 2 || out2 == NULL || !b2Body_IsValid(id))) return;
   b2Vec2 v = b2Body_GetLinearVelocity(id);
@@ -455,10 +510,34 @@ void b2w_joint_destroy(int64_t joint_id) {
   }
 }
 
-/* ------------------------------------------------------- Batched transforms */
+/* ------------------------------------------------------- Batched readbacks */
 
-int32_t b2w_read_transforms(const double *body_ids, size_t body_ids_len,
-                            float *out_xya, size_t out_xya_len) {
+int32_t b2w_read_positions(const double * restrict body_ids, size_t body_ids_len,
+                           float * restrict out_xy, size_t out_xy_len) {
+  size_t count = body_ids_len;
+  size_t cap = out_xy_len / 2;
+  if (count > cap) {
+    count = cap;
+  }
+  if (count == 0 || body_ids == NULL || out_xy == NULL) {
+    return 0;
+  }
+  int32_t written = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const b2BodySim *sim = b2w_lookup_body_sim((int64_t)body_ids[i]);
+    if (TSLLVM_UNLIKELY(sim == NULL)) {
+      continue;
+    }
+    size_t base = (size_t)written * 2;
+    out_xy[base + 0] = (float)sim->transform.p.x;
+    out_xy[base + 1] = (float)sim->transform.p.y;
+    written++;
+  }
+  return written;
+}
+
+int32_t b2w_read_transforms(const double * restrict body_ids, size_t body_ids_len,
+                            float * restrict out_xya, size_t out_xya_len) {
   size_t count = body_ids_len;
   size_t cap = out_xya_len / 3;
   if (count > cap) {
@@ -469,15 +548,14 @@ int32_t b2w_read_transforms(const double *body_ids, size_t body_ids_len,
   }
   int32_t written = 0;
   for (size_t i = 0; i < count; ++i) {
-    b2BodyId id = b2w_unpack_body((int64_t)body_ids[i]);
-    if (TSLLVM_UNLIKELY(!b2Body_IsValid(id))) {
+    const b2BodySim *sim = b2w_lookup_body_sim((int64_t)body_ids[i]);
+    if (TSLLVM_UNLIKELY(sim == NULL)) {
       continue;
     }
-    b2WorldTransform xf = b2Body_GetTransform(id);
     size_t base = (size_t)written * 3;
-    out_xya[base + 0] = (float)xf.p.x;
-    out_xya[base + 1] = (float)xf.p.y;
-    out_xya[base + 2] = b2Rot_GetAngle(xf.q);
+    out_xya[base + 0] = (float)sim->transform.p.x;
+    out_xya[base + 1] = (float)sim->transform.p.y;
+    out_xya[base + 2] = b2Rot_GetAngle(sim->transform.q);
     written++;
   }
   return written;

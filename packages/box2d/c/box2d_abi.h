@@ -4,8 +4,10 @@
  * definitions and `src/raw.d.ts` declarations are statically checked to match.
  *
  * Handle encoding: Box2D body/shape/joint IDs pack losslessly into a 53-bit
- * signed integer (`int64_t` / TS `i53`): 30-bit index1 | 7-bit world0
- * (B2_MAX_WORLDS = 128) | 16-bit generation — zero BigInt boxing on TS calls.
+ * signed integer (`int64_t` / TS `i53`):
+ *   bits  0..29: index1 (30 bits, >1B handles)
+ *   bits 30..36: world0 (7 bits, B2_MAX_WORLDS = 128)
+ *   bits 37..52: generation (16 bits)
  */
 #ifndef TSLLVM_BOX2D_ABI_H
 #define TSLLVM_BOX2D_ABI_H
@@ -21,20 +23,21 @@ int32_t    b2w_alive_worlds(void);
 
 /* World lifecycle & stepping */
 tsllvm_ext b2w_world_create(float gx, float gy, int32_t worker_count);
+uint32_t   b2w_world_get_id(tsllvm_ext world);
 void       b2w_world_destroy(tsllvm_ext world);
 bool       b2w_world_is_valid(tsllvm_ext world);
 void       b2w_world_step(tsllvm_ext world, float time_step, int32_t sub_step_count);
 void       b2w_world_set_gravity(tsllvm_ext world, float gx, float gy);
 void       b2w_world_get_gravity(tsllvm_ext world, float *out_xy, size_t out_xy_len);
 
-/* Closest raycast: returns packed i53 hit body id (0 if no hit);
- * writes [px, py, nx, ny, fraction] to out5. */
-int64_t b2w_world_cast_ray_closest(tsllvm_ext world,
+/* Closest raycast (takes cached u32 world_id to skip handle unwrap):
+ * returns packed i53 hit body id (0 if no hit); writes [px, py, nx, ny, fraction] to out5. */
+int64_t b2w_world_cast_ray_closest(uint32_t world_id,
                                    float ox, float oy,
                                    float tx, float ty,
                                    float *out5, size_t out5_len);
 
-/* Bodies (unboxed i53 handles, nounwind fast-path getters for FatLTO inlining) */
+/* Bodies (unboxed i53 handles, single-lookup validated nounwind fast paths) */
 int64_t b2w_body_create(tsllvm_ext world,
                         int32_t body_type,
                         float x, float y, float angle,
@@ -93,7 +96,9 @@ int64_t b2w_joint_create_revolute(tsllvm_ext world,
                                   bool collide_connected);
 void    b2w_joint_destroy(int64_t joint_id);
 
-/* Zero-copy batched transform readback: writes [x, y, angle] per packed i53 body id. */
+/* Zero-copy batched readbacks */
+int32_t b2w_read_positions(const double *body_ids, size_t body_ids_len,
+                           float *out_xy, size_t out_xy_len);
 int32_t b2w_read_transforms(const double *body_ids, size_t body_ids_len,
                             float *out_xya, size_t out_xya_len);
 

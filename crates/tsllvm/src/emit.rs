@@ -398,6 +398,10 @@ pub struct Emitter<'a> {
     /// The bodies an exception can leave, which are the ones that must not
     /// claim `nounwind`.
     unwinding: Arc<HashSet<String>>,
+    /// True when no reachable call in the closed world can detach or resize a
+    /// `TypedArray`'s backing `ArrayBuffer`, so `TypedArray` header loads
+    /// (`len`, `data`) may carry `!invariant.load`.
+    typed_arrays_immutable: bool,
     /// The class fields held in 32 bits, by class and then by index:
     /// `integer::storage::fields`.
     narrow: Arc<HashMap<String, Vec<bool>>>,
@@ -482,6 +486,7 @@ impl<'a> Emitter<'a> {
             exc_known: None,
             personality_used: false,
             unwinding: Arc::new(HashSet::default()),
+            typed_arrays_immutable: false,
             narrow: Arc::new(HashMap::default()),
             unwind_attr_used: false,
             browser_turn_used: false,
@@ -1212,6 +1217,8 @@ impl<'a> Emitter<'a> {
             crate::infer::Infer::method_impls(a, class, m)
         };
         self.unwinding = Arc::new(crate::mir::unwinding_bodies(bodies, &seeds, &virt));
+        self.typed_arrays_immutable =
+            self.napi_inits.is_empty() && typed_array_headers_immutable(bodies);
         for name in self.fn_thunks.clone() {
             m.push_str(&self.fn_thunk(&name));
         }
@@ -2077,6 +2084,7 @@ impl<'a> Emitter<'a> {
             direct_throw_used: false,
             exc_known: None,
             unwinding: Arc::clone(&self.unwinding),
+            typed_arrays_immutable: self.typed_arrays_immutable,
             narrow: Arc::clone(&self.narrow),
             unwind_attr_used: false,
             browser_turn_used: false,
@@ -8879,13 +8887,23 @@ impl<'a> Emitter<'a> {
 
     /// An array's payload pointer, read out of its header.
     fn payload_ptr(&mut self, arr: &str) -> String {
+        self.payload_ptr_opts(arr, false)
+    }
+
+    fn payload_ptr_opts(&mut self, arr: &str, invariant: bool) -> String {
         let dp = self.t();
         self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"));
         let tag = self.tbaa("ts.array.header");
         let data = self.t();
         // The payload is never null: an empty array still has a buffer, which
         // is what lets the bounds check fold rather than testing the pointer.
-        self.line_fmt(format_args!("{data} = load ptr, ptr {dp}{tag}, !nonnull !{MD_EMPTY}"));
+        if invariant {
+            self.line_fmt(format_args!(
+                "{data} = load ptr, ptr {dp}{tag}, !nonnull !{MD_EMPTY}, !invariant.load !{MD_EMPTY}"
+            ));
+        } else {
+            self.line_fmt(format_args!("{data} = load ptr, ptr {dp}{tag}, !nonnull !{MD_EMPTY}"));
+        }
         data
     }
 
@@ -8907,7 +8925,12 @@ impl<'a> Emitter<'a> {
     /// names a frozen binding's array is off the payload the body kept.
     fn elem_ptr_of(&mut self, b: &Body, base: LocalId, arr: &str, idx: &str, ll: &str) -> String {
         let Some(global) = b.locals[base as usize].frozen_of.as_deref() else {
-            return self.elem_ptr(arr, idx, ll);
+            let inv = self.typed_arrays_immutable
+                && matches!(b.locals[base as usize].ty.inner(), Ty::TypedArray(_));
+            let data = self.payload_ptr_opts(arr, inv);
+            let p = self.t();
+            self.line_fmt(format_args!("{p} = getelementptr inbounds {ll}, ptr {data}, i64 {idx}"));
+            return p;
         };
         assert!(self.frozen_payloads.contains(global), "a frozen payload is read before the binding it belongs to");
         let data = self.t();
@@ -9767,8 +9790,20 @@ impl<'a> Emitter<'a> {
                     "{p} = getelementptr inbounds %TsArray, ptr {v}, i32 0, i32 2"
                 ));
                 let tag = self.tbaa("ts.array.header");
+                let is_typed = self.typed_arrays_immutable
+                    && matches!(
+                        o,
+                        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))
+                            if matches!(b.locals[*l as usize].ty.inner(), Ty::TypedArray(_))
+                    );
                 let t = self.t();
-                self.line_fmt(format_args!("{t} = load i64, ptr {p}{tag}, !range !{MD_RANGE}"));
+                if is_typed {
+                    self.line_fmt(format_args!(
+                        "{t} = load i64, ptr {p}{tag}, !range !{MD_RANGE}, !invariant.load !{MD_EMPTY}"
+                    ));
+                } else {
+                    self.line_fmt(format_args!("{t} = load i64, ptr {p}{tag}, !range !{MD_RANGE}"));
+                }
                 (t, "i64".into())
             }
             RValue::Cast { op, val } => {
@@ -11773,14 +11808,27 @@ impl<'a> Emitter<'a> {
                 N::Slice(_) => {
                     let (v, ll) = self.operand(b, a);
                     let arr = self.coerce(&v, &ll, "ptr");
+                    let tag = self.tbaa("ts.array.header");
                     let lp = self.t();
                     self.line_fmt(format_args!("{lp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 2"));
                     let len64 = self.t();
-                    self.line_fmt(format_args!("{len64} = load i64, ptr {lp}"));
+                    if self.typed_arrays_immutable {
+                        self.line_fmt(format_args!(
+                            "{len64} = load i64, ptr {lp}{tag}, !range !{MD_RANGE}, !invariant.load !{MD_EMPTY}"
+                        ));
+                    } else {
+                        self.line_fmt(format_args!("{len64} = load i64, ptr {lp}{tag}, !range !{MD_RANGE}"));
+                    }
                     let dp = self.t();
                     self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsArray, ptr {arr}, i32 0, i32 5"));
                     let raw = self.t();
-                    self.line_fmt(format_args!("{raw} = load ptr, ptr {dp}"));
+                    if self.typed_arrays_immutable {
+                        self.line_fmt(format_args!(
+                            "{raw} = load ptr, ptr {dp}{tag}, !nonnull !{MD_EMPTY}, !invariant.load !{MD_EMPTY}"
+                        ));
+                    } else {
+                        self.line_fmt(format_args!("{raw} = load ptr, ptr {dp}{tag}, !nonnull !{MD_EMPTY}"));
+                    }
                     let empty = self.t();
                     self.line_fmt(format_args!("{empty} = icmp eq i64 {len64}, 0"));
                     let ptr_val = self.t();
@@ -12979,6 +13027,42 @@ fn str_char_code_at_thunk() -> String {
 
 fn drop_is(ty: &Ty, helper: &str) -> bool {
     crate::own::table::counting_ops(ty).is_some_and(|(_, drop)| drop == helper)
+}
+
+/// True when no reachable call in the closed world can detach, transfer,
+/// resize, or grow a `TypedArray`'s backing `ArrayBuffer`. Under that
+/// invariant, every `TypedArray` header's `len` and `data` pointer are
+/// immutable after construction, letting LLVM hoist them out of hot loops
+/// and eliminate redundant bounds checks across native slice calls.
+fn typed_array_headers_immutable(bodies: &[Body]) -> bool {
+    !bodies.iter().any(|b| {
+        b.blocks.iter().any(|blk| {
+            let calls_mut = |f: &Callee| {
+                matches!(
+                    f,
+                    Callee::Runtime(n)
+                        if matches!(
+                            *n,
+                            "ts_buffer_transfer"
+                                | "ts_buffer_resize"
+                                | "ts_buffer_grow"
+                                | "ts_wasm_memory_grow"
+                                | "ts_clone_add"
+                                | "ts_structured_clone"
+                                | "ts_port_post"
+                                | "ts_worker_post"
+                                | "ts_gpu_buffer_unmap"
+                                | "ts_gpu_buffer_destroy"
+                        )
+                )
+            };
+            blk.stmts.iter().any(|s| match &s.kind {
+                StmtKind::Assign(_, RValue::Call { func, .. })
+                | StmtKind::Eval(RValue::Call { func, .. }) => calls_mut(func),
+                _ => false,
+            }) || matches!(&blk.term, Term::Call { func, .. } if calls_mut(func))
+        })
+    })
 }
 
 #[cfg(test)]

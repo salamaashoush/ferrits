@@ -9,6 +9,7 @@ import type {
   Throws,
   ts_ext,
   ts_str,
+  u32,
 } from "tsllvm:native";
 
 /* Diagnostics & version */
@@ -18,13 +19,14 @@ export declare function b2w_alive_worlds(): Readonly<i32>;
 
 /* World lifecycle & stepping */
 export declare function b2w_world_create(gx: f32, gy: f32, worker_count: i32): ts_ext;
+export declare function b2w_world_get_id(world: ts_ext): Readonly<u32>;
 export declare function b2w_world_destroy(world: ts_ext): void;
 export declare function b2w_world_is_valid(world: ts_ext): Readonly<bool>;
 export declare function b2w_world_step(world: ts_ext, time_step: f32, sub_step_count: i32): Throws<void>;
 export declare function b2w_world_set_gravity(world: ts_ext, gx: f32, gy: f32): Throws<void>;
 export declare function b2w_world_get_gravity(world: ts_ext, out_xy: f32_slice): Throws<void>;
 export declare function b2w_world_cast_ray_closest(
-  world: ts_ext,
+  world_id: u32,
   ox: f32,
   oy: f32,
   tx: f32,
@@ -139,5 +141,6 @@ export declare function b2w_joint_create_revolute(
 ): Throws<i53>;
 export declare function b2w_joint_destroy(joint_id: i53): void;
 
-/* Zero-copy batched transform readback */
+/* Zero-copy batched readbacks */
+export declare function b2w_read_positions(body_ids: f64_slice, out_xy: f32_slice): i32;
 export declare function b2w_read_transforms(body_ids: f64_slice, out_xya: f32_slice): i32;

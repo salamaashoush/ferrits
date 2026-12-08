@@ -87,8 +87,28 @@ export function aliveWorlds(): number {
   return raw.b3w_alive_worlds();
 }
 
+export function readPositions(bodyIds: Float64Array, outXyz: Float32Array): number {
+  return raw.b3w_read_positions(bodyIds, outXyz);
+}
+
 export function readTransforms(bodyIds: Float64Array, outPosQuat: Float32Array): number {
   return raw.b3w_read_transforms(bodyIds, outPosQuat);
+}
+
+export function bodyX(bodyId: number): number {
+  return raw.b3w_body_get_x(bodyId);
+}
+
+export function bodyY(bodyId: number): number {
+  return raw.b3w_body_get_y(bodyId);
+}
+
+export function bodyZ(bodyId: number): number {
+  return raw.b3w_body_get_z(bodyId);
+}
+
+export function bodyPositionInto(bodyId: number, outXyz: Float32Array): void {
+  raw.b3w_body_get_position(bodyId, outXyz);
 }
 
 const scratch3 = new Float32Array(3);
@@ -283,6 +303,7 @@ export class Body3D {
 
 export class World3D {
   readonly handle: NativeHandle;
+  readonly worldId: number;
 
   constructor(opts?: World3DOptions) {
     const gx = opts?.gravity?.x ?? 0.0;
@@ -290,6 +311,7 @@ export class World3D {
     const gz = opts?.gravity?.z ?? 0.0;
     const workers = opts?.workerCount ?? 1;
     this.handle = raw.b3w_world_create(gx, gy, gz, workers);
+    this.worldId = raw.b3w_world_get_id(this.handle);
   }
 
   get isValid(): boolean {
@@ -383,12 +405,12 @@ export class World3D {
     tz: number,
     out7: Float32Array,
   ): number {
-    return raw.b3w_world_cast_ray_closest(this.handle, ox, oy, oz, tx, ty, tz, out7);
+    return raw.b3w_world_cast_ray_closest(this.worldId, ox, oy, oz, tx, ty, tz, out7);
   }
 
   castRayClosest(origin: Vec3, translation: Vec3): RaycastHit3D | null {
     const bodyId = raw.b3w_world_cast_ray_closest(
-      this.handle,
+      this.worldId,
       origin.x,
       origin.y,
       origin.z,
@@ -406,6 +428,10 @@ export class World3D {
       normal: { x: scratch7[3]!, y: scratch7[4]!, z: scratch7[5]! },
       fraction: scratch7[6]!,
     };
+  }
+
+  readPositions(bodyIds: Float64Array, outXyz: Float32Array): number {
+    return raw.b3w_read_positions(bodyIds, outXyz);
   }
 
   readTransforms(bodyIds: Float64Array, outPosQuat: Float32Array): number {
