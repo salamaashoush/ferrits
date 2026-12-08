@@ -342,10 +342,105 @@ fn formatter_slot<'a>(
     let tag = match locales.and_then(|a| a.as_expression()) {
         None => String::new(),
         Some(Expression::StringLiteral(s)) => s.value.to_string(),
+        Some(e) if matches!(b.node_ty_opt(e.node_id()), Some(Ty::Undef | Ty::Void)) => String::new(),
         Some(_) => return Operand::Const(Const::Undef),
     };
     let key = b.intern(&format!("\u{1}intl\u{1}{tag}\u{1}{skeleton}"));
     Operand::Const(Const::IntlSlot(key))
+}
+
+/// Unpack an `Intl.LocalesArgument | undefined` value (`string`, `Intl.Locale`,
+/// `undefined`, arrays/tuples thereof, or `Opt`/`Sum` combinations) into an
+/// optional BCP 47 tag string (`TsString *` or `NULL` for the host default).
+fn locale_value_to_opt_str<'a>(
+    b: &mut Builder<'a>,
+    val: Operand,
+    ty: Ty,
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let out_ty = Ty::Str.opt();
+    if matches!(ty.inner(), Ty::Undef | Ty::Null | Ty::Void) {
+        return Ok((RValue::Use(Operand::Const(Const::Undef)), out_ty, Repr::F64));
+    }
+    if ty.is_opt() {
+        let out = b.temp(out_ty.clone(), Repr::F64);
+        let absent = b.is_nullish(val.clone(), &ty);
+        let (none_bb, some_bb, join_bb) = (b.fresh(), b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: absent, then: none_bb, else_: some_bb });
+        b.start(none_bb);
+        b.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        b.terminate(Term::Goto(join_bb));
+        b.start(some_bb);
+        let inner = ty.inner().clone();
+        let (urv, ut, ur) = b.convert(RValue::Use(val), ty, Repr::F64, &inner, Repr::F64);
+        let u = b.materialise(urv, ut.clone(), ur);
+        let (rv, _, _) = locale_value_to_opt_str(b, u, ut, span)?;
+        b.emit(StmtKind::Assign(Place::Local(out), rv));
+        b.terminate(Term::Goto(join_bb));
+        b.start(join_bb);
+        return Ok((RValue::Use(Operand::Copy(Place::Local(out))), out_ty, Repr::F64));
+    }
+    match ty.inner().clone() {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+            Ok(b.convert(RValue::Use(val), ty, Repr::F64, &out_ty, Repr::F64))
+        }
+        Ty::Locale => {
+            let rv = b.rt_call("ts_intl_locale_string", vec![val], Ty::Str, Repr::F64);
+            Ok(b.convert(rv, Ty::Str, Repr::F64, &out_ty, Repr::F64))
+        }
+        Ty::ArrayMin(arr, _) => locale_value_to_opt_str(b, val, (*arr).clone(), span),
+        Ty::Array(elem) => {
+            let Some(base) = val.local() else {
+                return err(b.file, span, "locale list must be in a local");
+            };
+            let out = b.temp(out_ty.clone(), Repr::F64);
+            let len = b.into_temp(RValue::Len(val), Ty::Num, Repr::Int);
+            let has = b.into_temp(
+                RValue::Binary(BinOp::Gt, len, Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (some_bb, empty_bb, join_bb) = (b.fresh(), b.fresh(), b.fresh());
+            b.terminate(Term::If { cond: has, then: some_bb, else_: empty_bb });
+            b.start(some_bb);
+            let elem_ty = (*elem).clone();
+            let elem_repr = b.elem_r(&elem_ty);
+            let first = b.into_temp(
+                RValue::Load(Place::Index {
+                    base,
+                    index: Box::new(Operand::Const(Const::Int(0))),
+                }),
+                elem_ty.clone(),
+                elem_repr,
+            );
+            let (rv, _, _) = locale_value_to_opt_str(b, first, elem_ty, span)?;
+            b.emit(StmtKind::Assign(Place::Local(out), rv));
+            b.terminate(Term::Goto(join_bb));
+            b.start(empty_bb);
+            b.emit(StmtKind::Assign(
+                Place::Local(out),
+                RValue::Use(Operand::Const(Const::Undef)),
+            ));
+            b.terminate(Term::Goto(join_bb));
+            b.start(join_bb);
+            Ok((RValue::Use(Operand::Copy(Place::Local(out))), out_ty, Repr::F64))
+        }
+        Ty::Tuple(items) => {
+            if items.is_empty() {
+                return Ok((RValue::Use(Operand::Const(Const::Undef)), out_ty, Repr::F64));
+            }
+            let (rv, et, er) = b.element_of(val, &ty, 0, span)?;
+            let first = b.materialise(rv, et.clone(), er);
+            locale_value_to_opt_str(b, first, et, span)
+        }
+        Ty::Sum(_) => b.dispatch_members(val, &ty, out_ty, Repr::F64, span, |b, member_val, member_ty| {
+            locale_value_to_opt_str(b, member_val, member_ty, span)
+        }),
+        _ => Ok(b.convert(RValue::Use(val), ty, Repr::F64, &out_ty, Repr::F64)),
+    }
 }
 
 /// The locale, which may be an expression: a tag is something a program reads
@@ -360,14 +455,19 @@ fn locale_operand<'a>(
     // its tag says which locales it means.
     match locales.and_then(|a| a.as_expression()) {
         Some(Expression::StringLiteral(s)) => b.icu.saw(&s.value),
+        Some(e) if matches!(b.node_ty_opt(e.node_id()), Some(Ty::Undef | Ty::Void)) => {
+            b.icu.saw(&crate::icu::host_locale());
+        }
         Some(_) => b.icu.dynamic = true,
         None => b.icu.saw(&crate::icu::host_locale()),
     }
     match locales.and_then(|a| a.as_expression()) {
         Some(e) => {
+            let span = e.span();
             let (rv, ty, repr) = b.expr(e)?;
-            let (rv, _, _) = b.convert(rv, ty, repr, &Ty::Str, Repr::F64);
-            Ok(b.materialise(rv, Ty::Str, Repr::F64))
+            let val = b.materialise(rv, ty.clone(), repr);
+            let (rv, out_ty, out_repr) = locale_value_to_opt_str(b, val, ty, span)?;
+            Ok(b.materialise(rv, out_ty, out_repr))
         }
         None => Ok(Operand::Const(Const::Undef)),
     }

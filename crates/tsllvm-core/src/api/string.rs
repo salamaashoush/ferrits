@@ -6,6 +6,7 @@
 //! `substring` pass the runtime a flag for whether the end was given at all,
 //! which `Have` is.
 
+use std::sync::Arc;
 use super::*;
 
 members! {
@@ -41,9 +42,9 @@ members! {
         // it that resolves to `void`, and a program was told it could not
         // declare a variable of that type rather than which member it was
         // waiting on.
-        opt0 match(Str) -> (Null<MatchResult>) = Lower::Custom(crate::build::lower::string::pattern);
-        opt0 matchAll(Str) -> (Iter<MatchResult>) = Lower::Custom(crate::build::lower::string::pattern);
-        opt0 search(Str) -> Num = Lower::Custom(crate::build::lower::string::pattern);
+        opt0 match(_) -> (Null<MatchResult>) from pattern_ty = Lower::Custom(crate::build::lower::string::pattern);
+        opt0 matchAll(_) -> (Iter<MatchResult>) from pattern_ty = Lower::Custom(crate::build::lower::string::pattern);
+        opt0 search(_) -> Num from pattern_ty = Lower::Custom(crate::build::lower::string::pattern);
 
         // Annex B's HTML wrapper methods (`CreateHTML`).
         opt0 anchor(_) -> Str = Lower::Custom(crate::build::lower::string::html);
@@ -86,8 +87,8 @@ members! {
         opt1 endsWith(Str, Num) -> Bool =
             Lower::Rt("ts_str_ends_with", &[Recv, At(0), AtOr(1, F(0.0)), Have(1)]);
 
-        opt1 split(Str, Num) -> [Str] =
-            Lower::Rt("ts_str_split", &[Recv, At(0), AtOr(1, F(-1.0))]);
+        opt1 split(_, Num) -> [Str] from split_ty =
+            Lower::Custom(crate::build::lower::string::split);
         fn repeat(Num) -> Str = Lower::Rt("ts_str_repeat", &[Recv, At(0)]);
         fn concat(Str) -> Str = Lower::Rt("ts_str_concat", &[Recv, At(0)]);
         opt1 localeCompare(Str, _, Opts) -> Num = Lower::Custom(crate::build::lower::intl::locale_compare);
@@ -107,10 +108,10 @@ members! {
         fn codePointAt(Num) -> (Opt<Num>) =
             Lower::Rt("ts_str_code_point_at", &[Recv, At(0)]);
 
-        fn replace(Str, Str) -> Str =
-            Lower::Rt("ts_str_replace", &[Recv, At(0), At(1), Const(B(false))]);
-        fn replaceAll(Str, Str) -> Str =
-            Lower::Rt("ts_str_replace", &[Recv, At(0), At(1), Const(B(true))]);
+        fn replace(_, Str) -> Str from replace_ty =
+            Lower::Custom(crate::build::lower::string::replace);
+        fn replaceAll(_, Str) -> Str from replace_ty =
+            Lower::Custom(crate::build::lower::string::replace);
 
         // The pad defaults to a space, which the table interns like any other
         // literal the source never wrote.
@@ -162,4 +163,92 @@ members! {
         rest fromCodePoint(Num) -> Str = Lower::Rt("ts_str_from_code_point", &[RestFrom(0)]);
         rest raw(_, _) -> Str = Lower::Custom(crate::build::lower::string::raw);
     }
+}
+
+fn is_string_pattern(r: &dyn Ret, t: &Ty, allow_undef: bool) -> bool {
+    if !allow_undef && t.is_opt() {
+        return false;
+    }
+    match t.inner() {
+        Ty::Str
+        | Ty::StrLit(_)
+        | Ty::StrSet(_)
+        | Ty::RegExp
+        | Ty::Regex
+        | Ty::Any
+        | Ty::Never
+        | Ty::Error => true,
+        Ty::Undef | Ty::Void => allow_undef,
+        Ty::Sum(_) => r.tagged_members(t.inner()).is_some_and(|ms| {
+            !ms.is_empty() && ms.iter().all(|m| is_string_pattern(r, m, allow_undef))
+        }),
+        _ => false,
+    }
+}
+
+fn pattern_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args();
+    if args.len() > 1 {
+        return Err(format!("`{}` takes 0..1 argument(s), got {}", r.member(), args.len()));
+    }
+    if let Some(pat) = args.first()
+        && !is_string_pattern(r, pat, true)
+    {
+        return Err(format!(
+            "`{}` takes a `string | RegExp` pattern, got `{}`",
+            r.member(),
+            r.show(pat)
+        ));
+    }
+    Ok(match r.member() {
+        "match" => Ty::MatchResult.opt_with(crate::ty::Nullish::NULL),
+        "matchAll" => Ty::Iter(Arc::new(Ty::MatchResult)),
+        "search" => Ty::Num,
+        _ => Ty::Error,
+    })
+}
+
+fn split_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args();
+    if args.is_empty() || args.len() > 2 {
+        return Err(format!("`split` takes 1..2 argument(s), got {}", args.len()));
+    }
+    let pat = &args[0];
+    if !is_string_pattern(r, pat, false) {
+        return Err(format!(
+            "`split` takes a `string | RegExp` separator, got `{}`",
+            r.show(pat)
+        ));
+    }
+    if let Some(limit) = args.get(1)
+        && !matches!(limit.inner(), Ty::Error)
+        && !r.compatible(limit, &Ty::Num.opt())
+    {
+        return Err(format!("`split` limit must be a number, got `{}`", r.show(limit)));
+    }
+    Ok(Ty::Array(Arc::new(Ty::Str)))
+}
+
+fn replace_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let args = r.args();
+    if args.len() != 2 {
+        return Err(format!("`{}` takes 2 argument(s), got {}", r.member(), args.len()));
+    }
+    let pat = &args[0];
+    if !is_string_pattern(r, pat, false) {
+        return Err(format!(
+            "`{}` takes a `string | RegExp` pattern, got `{}`",
+            r.member(),
+            r.show(pat)
+        ));
+    }
+    let rep = &args[1];
+    if !matches!(rep.inner(), Ty::Error) && !r.compatible(rep, &Ty::Str) {
+        return Err(format!(
+            "`{}` replacement must be a string, got `{}`",
+            r.member(),
+            r.show(rep)
+        ));
+    }
+    Ok(Ty::Str)
 }

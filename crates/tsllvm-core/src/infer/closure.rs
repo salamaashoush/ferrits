@@ -926,9 +926,7 @@ impl<'a> Infer<'a> {
         // A declared return that admits the absence is one a body may fall
         // off the end of: `void | Promise<void>` is what a `run(ctx)` handler
         // answers, and TypeScript reads a `void` in a union the same way.
-        let voidable = inner_ret == Ty::Void
-            || inner_ret == Ty::Never
-            || inner_ret.nullish().is_some_and(|n| n.undef);
+        let voidable = crate::infer::check::voidable_ret(&inner_ret);
         if !voidable
             && !is_generator
             && let LamBody::Block(b) = &body

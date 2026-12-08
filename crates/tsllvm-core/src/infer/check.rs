@@ -4231,7 +4231,7 @@ impl<'a> Infer<'a> {
                         // `return log(x)` where `log` is itself void is a
                         // statement and an exit, which `tsc` takes: the value
                         // is `undefined` either way.
-                        if matches!(got.inner(), Ty::Void | Ty::Undef) {
+                        if matches!(got.inner(), Ty::Void | Ty::Undef | Ty::Any | Ty::Never | Ty::Error) {
                         } else if self.yield_ty.is_none() && self.in_async && matches!(&got, Ty::Promise(settles) if matches!(settles.inner(), Ty::Void | Ty::Undef)) {
                             // `return work()` out of an `async` body that
                             // answers nothing: its promise adopts `work`'s.
@@ -4720,6 +4720,23 @@ impl<'a> Infer<'a> {
                 if self.checked_switch_exhaustive(s.node_id()) {
                     self.exhaustive.insert((self.file, s.span.start));
                 }
+                let typeof_subject = self.switch_typeof_subject(s);
+                let all_tested_tags: Vec<&str> = if typeof_subject.is_some() {
+                    s.cases
+                        .iter()
+                        .filter_map(|c| {
+                            c.test.as_ref().and_then(|t| match t.without_parentheses() {
+                                Expression::StringLiteral(lit) => Some(lit.value.as_str()),
+                                _ => None,
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut pending_tags: Vec<&str> = Vec::new();
+                let mut pending_unknown = false;
+                let mut pending_default = false;
                 for case in &s.cases {
                     if let Some(t) = &case.test {
                         let got = self.tc_expr(t, Some(&d));
@@ -4727,9 +4744,53 @@ impl<'a> Infer<'a> {
                             let (g, dd) = (self.a.show(&got), self.a.show(&d));
                             self.err(t.span(), format!("cannot compare `{}` with `{}`", g, dd));
                         }
+                        if typeof_subject.is_some() {
+                            match t.without_parentheses() {
+                                Expression::StringLiteral(lit) => pending_tags.push(lit.value.as_str()),
+                                _ => pending_unknown = true,
+                            }
+                        }
+                    } else if typeof_subject.is_some() {
+                        pending_default = true;
+                    }
+                    if case.consequent.is_empty() {
+                        continue;
+                    }
+                    let narrowed = typeof_subject.as_ref().and_then(|(sym, orig_ty)| {
+                        let next = if !pending_default && !pending_unknown && !pending_tags.is_empty() {
+                            self.narrow_by_typeof(case.span, orig_ty, &pending_tags, false)
+                        } else if pending_default
+                            && !pending_unknown
+                            && pending_tags.is_empty()
+                            && !all_tested_tags.is_empty()
+                        {
+                            self.narrow_by_typeof(case.span, orig_ty, &all_tested_tags, true)
+                        } else {
+                            return None;
+                        };
+                        (next != *orig_ty).then_some((*sym, orig_ty.clone(), next))
+                    });
+                    if let Some((sym, _, next)) = &narrowed {
+                        self.set_var_ty(*sym, next.clone());
                     }
                     for st in &case.consequent {
                         self.tc_stmt(st);
+                    }
+                    if let Some((sym, orig_ty, _)) = narrowed {
+                        self.set_var_ty(sym, orig_ty);
+                    }
+                    let exits = {
+                        let ex = self.exhaustive_in(self.file);
+                        always_returns(&case.consequent, &ex)
+                            || case.consequent.iter().any(|st| {
+                                matches!(st, Statement::BreakStatement(_) | Statement::ContinueStatement(_))
+                            })
+                            || case.consequent.last().is_some_and(stmt_terminates_case)
+                    };
+                    if exits {
+                        pending_tags.clear();
+                        pending_unknown = false;
+                        pending_default = false;
                     }
                 }
             }
@@ -4794,15 +4855,18 @@ impl<'a> Infer<'a> {
             self.local_plain.insert(sym, (self.file, f));
         }
         if !self.a.var_ty.contains_key(&sym) {
-            let (params, ret) = self.in_own_type_params(f.type_parameters.as_deref(), |me| {
+            let (params, ret, this_param) = self.in_own_type_params(f.type_parameters.as_deref(), |me| {
                 let params = me.param_types(&f.params);
                 let ret = match &f.return_type {
                     Some(a) => me.resolve(&a.type_annotation),
                     None => Ty::Void,
                 };
-                (params, ret)
+                let this_param = me.declared_this(f);
+                (params, ret, this_param)
             });
-            let t = self.with_expando(sym, Ty::Fn(Arc::new(crate::ty::FnTy::new(params, ret))));
+            let mut fn_ty = crate::ty::FnTy::new(params, ret);
+            fn_ty.this_param = this_param.map(Arc::new);
+            let t = self.with_expando(sym, Ty::Fn(Arc::new(fn_ty)));
             self.a.var_ty.insert(sym, t);
         }
         let family = self.family_of(sym);
@@ -4812,6 +4876,7 @@ impl<'a> Infer<'a> {
             self.initializing.push(sym);
         }
         let t = self.in_own_type_params(f.type_parameters.as_deref(), |me| {
+            let this_param = me.declared_this(f);
             me.tc_lambda(
                 f.node_id(),
                 &f.params,
@@ -4820,7 +4885,7 @@ impl<'a> Infer<'a> {
                 f.r#async,
                 None,
                 GenericSyntax::Fn(f).function_kind(),
-                None,
+                this_param,
             )
         });
         if !member {
@@ -5101,10 +5166,133 @@ impl<'a> Infer<'a> {
     pub(super) fn tc_cond(&mut self, e: &'a Expression<'a>) {
         let t = self.tc_expr(e, None);
         if !(t.is_bool() || t.is_num() || t.is_str() || t.is_opt() || t.is_ptr())
-            && t != Ty::Error
+            && !matches!(t, Ty::Error | Ty::Never)
         {
             let shown = self.a.show(&t).to_string();
             self.err(e.span(), format!("`{shown}` is not usable as a condition"));
+        }
+    }
+
+    /// Subject identifier and original type of `switch (typeof x)`, when `x`
+    /// has a concrete type and is not reassigned inside the switch.
+    fn switch_typeof_subject(&self, s: &'a SwitchStatement<'a>) -> Option<(SymbolId, Ty)> {
+        use oxc_span::GetSpan;
+        let Expression::UnaryExpression(u) = s.discriminant.without_parentheses() else {
+            return None;
+        };
+        if u.operator != UnaryOperator::Typeof {
+            return None;
+        }
+        let Expression::Identifier(id) = u.argument.without_parentheses() else {
+            return None;
+        };
+        let sym = self.sym_of(id)?;
+        let orig_ty = self.var_ty_of(sym)?.clone();
+        if matches!(orig_ty, Ty::Unknown | Ty::Any | Ty::Error | Ty::Never) {
+            return None;
+        }
+        let base = self.graph.unit(self.file).sym_base;
+        let written_in_switch = sym.index().checked_sub(base).is_some_and(|local| {
+            let sem = self.sem();
+            let scoping = sem.scoping();
+            local < scoping.symbols_len()
+                && scoping
+                    .get_resolved_references(oxc_semantic::SymbolId::from_usize(local))
+                    .any(|r| {
+                        r.is_write() && {
+                            let sp = sem.nodes().kind(r.node_id()).span();
+                            sp.start >= s.span.start && sp.end <= s.span.end
+                        }
+                    })
+        });
+        if written_in_switch {
+            return None;
+        }
+        Some((sym, orig_ty))
+    }
+
+    /// Intersect (or subtract when `negate`) a concrete type with `typeof` tags
+    /// inside a `switch (typeof x)` case.
+    fn narrow_by_typeof(&mut self, span: Span, orig: &Ty, tags: &[&str], negate: bool) -> Ty {
+        match orig {
+            Ty::Error | Ty::Never | Ty::Unknown | Ty::Any => orig.clone(),
+            Ty::Opt(inner, n) => {
+                let inner_res = self.narrow_by_typeof(span, inner, tags, negate);
+                let keep_null = n.null && (tags.contains(&"object") != negate);
+                let keep_undef = n.undef && (tags.contains(&"undefined") != negate);
+                let mut parts = UnionParts::default();
+                if inner_res != Ty::Never {
+                    self.collect_member(inner_res, &mut parts);
+                }
+                parts.n.null |= keep_null;
+                parts.n.undef |= keep_undef;
+                if parts.members.is_empty() && parts.lits.is_empty() && parts.nums.is_empty() {
+                    match (parts.n.null, parts.n.undef) {
+                        (false, false) => Ty::Never,
+                        (true, false) => Ty::Null,
+                        (false, true) => Ty::Undef,
+                        (true, true) => Ty::Null.opt_with(crate::ty::Nullish { null: false, undef: true }),
+                    }
+                } else {
+                    self.assemble_union(span, parts)
+                }
+            }
+            Ty::Sum(id) => {
+                let members = self.a.sums[*id as usize].members.clone();
+                let is_object_sum = members == crate::ty::object_members();
+                let mut kept = Vec::new();
+                for m in &members {
+                    if *m == Ty::Described {
+                        if !negate {
+                            if !is_object_sum && tags.len() == 1 && tags[0] == "bigint" {
+                                kept.push(Ty::BigInt);
+                            } else if !is_object_sum && tags.len() == 1 && tags[0] == "symbol" {
+                                kept.push(Ty::Symbol);
+                            } else if tags.len() == 1 && tags[0] == "function" {
+                                kept.push(Ty::Fn(Arc::new(crate::ty::FnTy::any_fn())));
+                            } else if tags.iter().any(|t| typeof_matches(&Ty::Described, t, is_object_sum) == Some(true)) {
+                                kept.push(Ty::Described);
+                            }
+                        } else {
+                            let covered = if is_object_sum {
+                                tags.contains(&"object") && tags.contains(&"function")
+                            } else {
+                                tags.contains(&"object")
+                                    && tags.contains(&"function")
+                                    && tags.contains(&"bigint")
+                                    && tags.contains(&"symbol")
+                            };
+                            if !covered {
+                                kept.push(Ty::Described);
+                            }
+                        }
+                    } else {
+                        let hit = tags.iter().any(|t| typeof_matches(m, t, is_object_sum) == Some(true));
+                        if hit != negate {
+                            kept.push(m.clone());
+                        }
+                    }
+                }
+                if kept.is_empty() {
+                    Ty::Never
+                } else if kept == members || kept.as_slice() == [Ty::Described] {
+                    orig.clone()
+                } else {
+                    let mut parts = UnionParts::default();
+                    for m in kept {
+                        self.collect_member(m, &mut parts);
+                    }
+                    self.assemble_union(span, parts)
+                }
+            }
+            other => {
+                let hit = tags.iter().any(|t| typeof_matches(other, t, false) == Some(true));
+                if hit != negate {
+                    orig.clone()
+                } else {
+                    Ty::Never
+                }
+            }
         }
     }
 
@@ -5866,11 +6054,51 @@ impl Infer<'_> {
 
 /// Whether a body may fall off the end.
 ///
-/// `void` and `never` are the obvious ones. A union that admits the absence is
-/// the third: `void | Promise<void>` resolves to `Promise<void> | undefined`
-/// here, and a handler declared that way answers by returning nothing.
+/// `void`, `never`, `unknown`, and `any` are the obvious ones. A union that
+/// admits the absence is the rest: `void | Promise<void>` resolves to
+/// `Promise<void> | undefined` here, and a handler declared that way answers
+/// by returning nothing.
 pub fn voidable_ret(ret: &Ty) -> bool {
-    *ret == Ty::Void || *ret == Ty::Never || ret.nullish().is_some_and(|n| n.undef)
+    matches!(ret, Ty::Void | Ty::Never | Ty::Unknown | Ty::Any)
+        || ret.nullish().is_some_and(|n| n.undef)
+}
+
+fn typeof_matches(ty: &Ty, tag: &str, is_object_sum: bool) -> Option<bool> {
+    match ty {
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(tag == "string"),
+        Ty::Num | Ty::NumSet(_) => Some(tag == "number"),
+        Ty::Bool | Ty::BoolLit(_) => Some(tag == "boolean"),
+        Ty::BigInt => Some(tag == "bigint"),
+        Ty::Symbol | Ty::UniqueSym(_) => Some(tag == "symbol"),
+        Ty::Undef | Ty::Void => Some(tag == "undefined"),
+        Ty::Null => Some(tag == "object"),
+        Ty::Fn(_) => Some(tag == "function"),
+        Ty::Described => {
+            if is_object_sum {
+                Some(tag == "object" || tag == "function")
+            } else {
+                Some(matches!(tag, "object" | "function" | "bigint" | "symbol"))
+            }
+        }
+        Ty::Error | Ty::Any | Ty::Unknown | Ty::Never | Ty::Opt(..) | Ty::Sum(_) => None,
+        _ => Some(tag == "object"),
+    }
+}
+
+fn stmt_terminates_case(s: &Statement<'_>) -> bool {
+    match s {
+        Statement::BreakStatement(_)
+        | Statement::ContinueStatement(_)
+        | Statement::ReturnStatement(_)
+        | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.last().is_some_and(stmt_terminates_case),
+        Statement::IfStatement(i) => {
+            stmt_terminates_case(&i.consequent)
+                && i.alternate.as_ref().is_some_and(stmt_terminates_case)
+        }
+        Statement::LabeledStatement(l) => stmt_terminates_case(&l.body),
+        _ => false,
+    }
 }
 
 /// Whether a switch at this offset was proved to name every value its

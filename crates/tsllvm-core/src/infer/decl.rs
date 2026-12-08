@@ -3086,6 +3086,55 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// The literal type a `readonly` class field holds when initialized from a
+    /// `const` string/symbol/literal binding or `as const` expression, before
+    /// the statement walk has run. Mutable fields still widen via
+    /// `written_key_ty`.
+    fn readonly_key_ty(&self, e: &'a Expression<'a>) -> Option<Ty> {
+        match e.without_parentheses() {
+            Expression::Identifier(id) => {
+                let sym = self.sym_of(id)?;
+                if let Some(t) = self.a.var_ty.get(&sym) {
+                    return matches!(
+                        t,
+                        Ty::StrLit(_) | Ty::UniqueSym(_) | Ty::NumSet(_) | Ty::BoolLit(_)
+                    )
+                    .then(|| t.clone());
+                }
+                if let Some(s) = self.a.const_str.get(&sym)
+                    && !self.a.const_num.contains(&sym)
+                    && self.const_initializers.get(&sym).is_some_and(|i| i.annotation.is_none())
+                {
+                    return Some(Ty::StrLit(s.clone()));
+                }
+                None
+            }
+            Expression::StaticMemberExpression(m) => {
+                let Expression::Identifier(ns) = &m.object else { return None };
+                let file = self.namespace_file(ns)?;
+                let sym = self.exports[file as usize].get(m.property.name.as_str())?.var?;
+                if let Some(t) = self.a.var_ty.get(&sym) {
+                    return matches!(
+                        t,
+                        Ty::StrLit(_) | Ty::UniqueSym(_) | Ty::NumSet(_) | Ty::BoolLit(_)
+                    )
+                    .then(|| t.clone());
+                }
+                None
+            }
+            Expression::TSAsExpression(a)
+                if crate::infer::expr::is_const_assertion(&a.type_annotation) =>
+            {
+                written_literal(&a.expression).or_else(|| {
+                    matches!(a.expression.without_parentheses(), Expression::TemplateLiteral(_))
+                        .then(|| self.written_key(&a.expression).map(Ty::StrLit))
+                        .flatten()
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn written_key(&self, e: &Expression<'a>) -> Option<String> {
         if let Some(s) = written_string(e) {
             return Some(s);
@@ -4517,10 +4566,17 @@ impl<'a> Infer<'a> {
             // typed it. `const_str` holds what it was written with and
             // is filled where the declarations are collected, so a
             // `typeof` in an interface member resolves where the
-            // value's own type does not exist yet. `string` and not
-            // the literal, which is what the binding widens to here.
-            if self.a.const_str.contains_key(&sym) {
-                return Some(Ty::Str);
+            // value's own type does not exist yet. Unannotated `const`
+            // string bindings keep their literal type (matching `tsc`),
+            // while annotated or mutable bindings widen to `string`.
+            if let Some(s) = self.a.const_str.get(&sym) {
+                return Some(if self.a.const_num.contains(&sym) {
+                    Ty::Num
+                } else if self.const_initializers.get(&sym).is_some_and(|i| i.annotation.is_none()) {
+                    Ty::StrLit(s.clone())
+                } else {
+                    Ty::Str
+                });
             }
         }
         if let Some(key) = self.class_key(&name).cloned() {
@@ -4578,10 +4634,13 @@ impl<'a> Infer<'a> {
     /// then each member's in turn, which is `(typeof a)["b"]["c"]` and is
     /// what a program writes for the type of one property of an object it
     /// has in hand.
-    fn query_path(&mut self, name: &TSTypeName<'_>, span: Span) -> Option<Ty> {
+    fn query_path(&mut self, name: &TSTypeName<'a>, span: Span) -> Option<Ty> {
         match name {
             TSTypeName::IdentifierReference(id) => self.query_value(id, span, Vec::new()),
             TSTypeName::QualifiedName(qn) => {
+                if let Some(dep @ Dep::File(_)) = self.type_query_module(&qn.left) {
+                    return self.module_member_query(dep, qn.right.name.as_str(), span);
+                }
                 let left = self.query_path(&qn.left, span)?;
                 Some(self.indexed_access(span, &left, &Ty::StrLit(qn.right.name.to_string())))
             }
@@ -4643,6 +4702,52 @@ impl<'a> Infer<'a> {
                         Ty::Never
                     }
                 },
+                // `(typeof C)["from"]`: a class's constructor, indexed by one
+                // of its statics (from `sig.properties`, own statics, or
+                // inherited static fields/getters/methods).
+                Ty::Fn(sig) if sig.construct => {
+                    if let Some(props) = sig.properties {
+                        if let Some((_, f)) = me.a.shapes[props as usize].field(name) {
+                            return f.ty.clone();
+                        }
+                        if let Some(member) = me.interface_projection(props, props, name, span) {
+                            return member;
+                        }
+                    }
+                    if let Ty::Class(class) = sig.ret.inner() {
+                        if let Some(member) = me.a.static_member(class, name) {
+                            match member {
+                                StaticMember::Field(_, field) => return field.ty,
+                                StaticMember::Getter(sig) => return sig.ret,
+                                StaticMember::Method(key) => {
+                                    if let Some(method) = me.a.fns.get(&key) {
+                                        return Ty::Fn(Arc::new(method.as_value()));
+                                    }
+                                }
+                            }
+                        }
+                        if me.pending_bases.iter().any(|k| k == class) {
+                            me.base_unfilled = true;
+                            me.sig_deferred = true;
+                            return Ty::Error;
+                        }
+                    }
+                    if !me.type_params.is_empty() {
+                        if let Some(props) = sig.properties {
+                            if me.a.shapes[props as usize].fields.is_empty() {
+                                me.base_unfilled = true;
+                            }
+                            return Ty::Unknown;
+                        }
+                        return Ty::Undef;
+                    }
+                    if let Ty::Class(class) = sig.ret.inner() {
+                        me.err(span, format!("`typeof {class}` has no static `{name}`"));
+                    } else {
+                        me.err(span, format!("`{}` has no property `{name}`", me.a.show(obj)));
+                    }
+                    Ty::Never
+                }
                 t if t.named_shape().is_some() => match me.a.shapes[t.named_shape().unwrap() as usize].field(name).map(|(_, f)| f.ty.clone()) {
                     Some(ty) => ty,
                     None if let Some(member) = me.interface_projection(
@@ -4671,13 +4776,6 @@ impl<'a> Infer<'a> {
                     }
                 },
                 Ty::Dict(v) => (**v).clone().opt(),
-                // A constructor with no members on it yet, under a
-                // parameter: a class whose base has not resolved, which
-                // `typeof` marked provisional, so this layout is built
-                // again once it has.
-                Ty::Fn(sig) if sig.construct && sig.properties.is_none() && !me.type_params.is_empty() => {
-                    Ty::Undef
-                }
                 // `T["length"]`, which is how a signature's arity is written
                 // as a type: `dual` takes a
                 // `Parameters<DataFirst>["length"]` and switches on it. A
@@ -4696,19 +4794,6 @@ impl<'a> Infer<'a> {
                 // `any` reads as here. `never["k"]` is `never`.
                 Ty::Unknown => Ty::Unknown,
                 Ty::Never => Ty::Never,
-                // `(typeof C)["from"]`: a class's constructor, indexed by one
-                // of its statics, which is a method or a field of the class
-                // rather than of an instance.
-                Ty::Fn(sig) if sig.construct && let Ty::Class(class) = sig.ret.inner() => {
-                    if let Some(method) = me.a.static_method(class, name) {
-                        Ty::Fn(Arc::new(method.as_value()))
-                    } else if let Some(field) = me.a.classes.get(class).and_then(|c| c.r#static(name)) {
-                        field.ty.clone()
-                    } else {
-                        me.err(span, format!("`typeof {class}` has no static `{name}`"));
-                        Ty::Never
-                    }
-                }
                 other => {
                     me.err(span, format!("`{}` cannot be indexed by a type", me.a.show(other)));
                     Ty::Never
@@ -5553,7 +5638,7 @@ impl<'a> Infer<'a> {
         settled: &HashMap<String, Ty>,
         t: Ty,
     ) -> Ty {
-        if !matches!(t, Ty::Unknown | Ty::Any) {
+        if t != Ty::Unknown {
             return t;
         }
         let Some(c) = p.constraint else { return t };
@@ -6183,14 +6268,20 @@ impl<'a> Infer<'a> {
             true
         });
 
-        // No field tells the members apart, or more than one does and which
-        // tags them is then ambiguous. Neither is an error: the caller falls
-        // back to a `Sum`, which carries its own tag and needs no field to
-        // agree on.
-        let tag = candidates.first().cloned()?;
-        if candidates.len() > 1 {
+        // No field tells the members apart: the caller falls back to a `Sum`,
+        // which carries its own tag and needs no field to agree on. When more
+        // than one field partitions the members 1-to-1 (e.g. `_tag` and `_op`),
+        // pick a canonical one (`_tag` if present, else the first in sorted
+        // order) so every spelling of the union agrees on one discriminant.
+        if candidates.is_empty() {
             return None;
         }
+        candidates.sort();
+        let tag = if candidates.iter().any(|c| c == "_tag") {
+            "_tag".to_string()
+        } else {
+            candidates.into_iter().next()?
+        };
 
         // Whether the tag is a whole number, taken from the first member: the
         // candidate filter already made every member agree on the kind.
@@ -9306,26 +9397,53 @@ impl<'a> Infer<'a> {
                         fields[k].repr = f.repr;
                     }
                     Some(_) if f.ty == Ty::Unknown => {}
-                    Some(k) if narrower(&f.ty, &fields[k].ty) => {
-                        fields[k].ty = f.ty.clone();
-                        fields[k].repr = f.repr;
-                    }
-                    Some(k) if narrower(&fields[k].ty, &f.ty) => {}
-                    Some(k) if self.compatible_strict(&f.ty, &fields[k].ty) => {
-                        fields[k].ty = f.ty.clone();
-                        fields[k].repr = f.repr;
-                    }
-                    Some(k) if self.compatible_strict(&fields[k].ty, &f.ty) => {}
                     Some(k) => {
+                        // When intersecting a nullable/optional field with a
+                        // non-nullish type (or two optional fields with
+                        // differing nullish flags), `undefined & NonNull = never`
+                        // and `null & NonNull = never`, so only nullish flags
+                        // present on both sides survive.
                         let own = fields[k].ty.clone();
-                        self.err(
-                            *t,
-                            format!(
-                                "`{}` is `{}` on one side of the `&` and `{}` on the \
-                                 other, and neither is the other",
-                                f.name, own, f.ty
-                            ),
-                        );
+                        let strip_opt = |ty: &Ty, other: &Ty| -> Option<Ty> {
+                            let Ty::Opt(inner, n1) = ty else { return None };
+                            if matches!(other, Ty::Unknown | Ty::Any | Ty::Null | Ty::Undef) {
+                                return None;
+                            }
+                            let n = match other {
+                                Ty::Opt(_, n2) => Nullish {
+                                    null: n1.null && n2.null,
+                                    undef: n1.undef && n2.undef,
+                                },
+                                _ => Nullish { null: false, undef: false },
+                            };
+                            Some(if n.null || n.undef {
+                                (**inner).clone().opt_with(n)
+                            } else {
+                                (**inner).clone()
+                            })
+                        };
+                        let lhs = strip_opt(&own, &f.ty).unwrap_or_else(|| own.clone());
+                        let rhs = strip_opt(&f.ty, &own).unwrap_or_else(|| f.ty.clone());
+                        if lhs == rhs {
+                            fields[k].ty = lhs;
+                            if !fields[k].ty.is_opt() {
+                                fields[k].repr = f.repr;
+                            }
+                        } else if narrower(&rhs, &lhs) || self.compatible_strict(&rhs, &lhs) {
+                            fields[k].ty = rhs;
+                            fields[k].repr = f.repr;
+                        } else if narrower(&lhs, &rhs) || self.compatible_strict(&lhs, &rhs) {
+                            fields[k].ty = lhs;
+                        } else {
+                            self.err(
+                                *t,
+                                format!(
+                                    "`{}` is `{}` on one side of the `&` and `{}` on the \
+                                     other, and neither is the other",
+                                    f.name, own, f.ty
+                                ),
+                            );
+                        }
                     }
                     None => fields.push(f),
                 }
@@ -11098,7 +11216,6 @@ impl<'a> Infer<'a> {
             let declared = self.a.shapes[*idx as usize].fields.clone();
             let extras: Vec<Field> = declared
                 .into_iter()
-                .filter(|f| !matches!(f.ty.inner(), Ty::Fn(_)))
                 .filter(|f| self.class_member_up(base, &f.name, 0).is_none())
                 .collect();
             if !extras.is_empty() {
@@ -11114,7 +11231,11 @@ impl<'a> Infer<'a> {
         let Some(extras) = self.base_extras.remove(key) else { return };
         if let Some(c) = self.a.classes.get_mut(key) {
             for f in extras {
-                if !c.fields.iter().any(|d| d.name == f.name) {
+                if !c.fields.iter().any(|d| d.name == f.name)
+                    && !c.methods.contains_key(&f.name)
+                    && !c.getters.contains_key(&f.name)
+                    && !c.setters.contains_key(&f.name)
+                {
                     c.fields.push(f);
                 }
             }
@@ -11432,15 +11553,17 @@ impl<'a> Infer<'a> {
                             (None, None) => {
                                 let v = p.value.as_ref();
                                 let lit = v.filter(|_| p.readonly).and_then(|e| written_literal(e));
-                                // A `string` however the field is written:
-                                // the name's own type is what the store is
-                                // checked against, and a `const` bound to a
-                                // string widens here where `tsc` keeps the
-                                // literal. Answering the literal would make
-                                // the field narrower than the value it is
-                                // given. A name bound to a number is a key
-                                // too, and the field a `number`.
-                                let named = v.and_then(|e| self.written_key(e).map(|_| self.written_key_ty(e)));
+                                // A `readonly` field initialised from a `const` string
+                                // literal preserves its literal type (matching `tsc`),
+                                // while mutable fields widen to `string` / `number`.
+                                let named = v.and_then(|e| {
+                                    if p.readonly
+                                        && let Some(t) = self.readonly_key_ty(e)
+                                    {
+                                        return Some(t);
+                                    }
+                                    self.written_key(e).map(|_| self.written_key_ty(e))
+                                });
                                 let read = lit
                                     .or_else(|| v.and_then(|e| literal_ty(e)))
                                     .or(named)
@@ -13638,6 +13761,24 @@ impl<'a> Infer<'a> {
                         self.a.const_str_at.insert((self.file, id.name.as_str().to_string()), text.clone());
                     }
                     self.a.var_ty.insert(sym, u);
+                }
+                // An unannotated `const` initialised from an `as const`
+                // string/template literal keeps its literal type before the
+                // statement walk runs. Plain `const x = "lit"` stays in
+                // `const_str` for `typeof` and `readonly` fields without
+                // pinning unannotated default parameters (`file = LINK_HELD`).
+                if v.kind == VariableDeclarationKind::Const
+                    && d.type_annotation.is_none()
+                    && !self.a.var_ty.contains_key(&sym)
+                    && let Some(Expression::TSAsExpression(a)) = d.init.as_ref().map(|e| e.without_parentheses())
+                    && crate::infer::expr::is_const_assertion(&a.type_annotation)
+                    && matches!(
+                        a.expression.without_parentheses(),
+                        Expression::StringLiteral(_) | Expression::TemplateLiteral(_)
+                    )
+                    && let Some(text) = self.written_key(&a.expression)
+                {
+                    self.a.var_ty.insert(sym, Ty::StrLit(text));
                 }
                 // `declare const TypeId: unique symbol` has no initialiser to
                 // read and the annotation is the whole of what it says, and a
@@ -16353,14 +16494,16 @@ impl<'a> Infer<'a> {
                 return Some(self.iterator_result_variant(value, false));
             }
             "ReadableStreamReadDoneResult" => return Some(self.iterator_result_variant(Ty::Undef, true)),
-            // `Generator<T, TReturn, TNext>`, and the three interfaces
-            // a generator is: each defaults its last two to `any`, which on a
-            // value is `unknown`, as `IteratorResult`'s second is above.
+            // `Generator<T, TReturn, TNext>`, and the three interfaces a
+            // generator is: `TReturn` defaults to `any` (held as `unknown` on
+            // the read side), while `TNext` is contravariant and defaults to
+            // `any` in `lib.es2015.iterable.d.ts` so `Generator<T, R, never>`
+            // satisfies `Iterator<T, R>` / `Generator<T, R>`.
             "Generator" | "IterableIterator" | "Iterable" | "Iterator" => {
                 let yields = self.type_arg(span, &n, args, 0);
                 let loose = |t: Ty| if t == Ty::Any { Ty::Unknown } else { t };
                 let returned = loose(self.type_arg_or(args, 1, Ty::Unknown));
-                let sent = loose(self.type_arg_or(args, 2, Ty::Unknown));
+                let sent = self.type_arg_or(args, 2, Ty::Any);
                 return Some(Ty::Gen(Arc::new(yields), Arc::new(returned), Arc::new(sent)));
             }
             "AsyncGenerator" | "AsyncIterableIterator" | "AsyncIterable"

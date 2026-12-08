@@ -371,20 +371,31 @@ impl<'a> Infer<'a> {
             if a.operator != AssignmentOperator::Assign {
                 continue;
             }
-            let AssignmentTarget::StaticMemberExpression(m) = &a.left else { continue };
-            if !matches!(m.object, Expression::ThisExpression(_)) {
+            let is_this = match &a.left {
+                AssignmentTarget::StaticMemberExpression(m) => matches!(m.object, Expression::ThisExpression(_)),
+                AssignmentTarget::ComputedMemberExpression(m) => matches!(m.object, Expression::ThisExpression(_)),
+                _ => false,
+            };
+            if !is_this {
                 continue;
             }
             let owner = nodes.ancestor_ids(at).find(|&n| matches!(nodes.kind(n), AstKind::Function(_)));
             if owner != Some(local) {
                 continue;
             }
+            let name = match &a.left {
+                AssignmentTarget::StaticMemberExpression(m) => m.property.name.to_string(),
+                AssignmentTarget::ComputedMemberExpression(m) => {
+                    let Some(name) = self.key_name_of(&m.expression) else { continue };
+                    name
+                }
+                _ => unreachable!(),
+            };
             let statement = nodes.parent_id(at);
             let always = matches!(nodes.kind(statement), AstKind::ExpressionStatement(_))
                 && matches!(nodes.parent_kind(statement), AstKind::FunctionBody(_))
                 && nodes.parent_id(nodes.parent_id(statement)) == local;
             let Some(ty) = self.checked_lowered(a.right.node_id(), a.right.span()) else { continue };
-            let name = m.property.name.to_string();
             match out.iter_mut().find(|w| w.name == name) {
                 Some(w) => w.always |= always,
                 None => out.push(Write { name, ty, lit: None, span: a.right.span(), always }),
@@ -475,16 +486,28 @@ impl<'a> Infer<'a> {
                 if a.operator != AssignmentOperator::Assign {
                     continue;
                 }
-                let AssignmentTarget::StaticMemberExpression(m) = &a.left else { continue };
-                let Expression::Identifier(o) = &m.object else { continue };
+                let obj = match &a.left {
+                    AssignmentTarget::StaticMemberExpression(m) => &m.object,
+                    AssignmentTarget::ComputedMemberExpression(m) => &m.object,
+                    _ => continue,
+                };
+                let Expression::Identifier(o) = obj else { continue };
                 if o.reference_id.get() != Some(r) {
                     continue;
                 }
+                let name = match &a.left {
+                    AssignmentTarget::StaticMemberExpression(m) => m.property.name.to_string(),
+                    AssignmentTarget::ComputedMemberExpression(m) => {
+                        let Some(name) = self.key_name_of(&m.expression) else { continue };
+                        name
+                    }
+                    _ => unreachable!(),
+                };
                 let statement = nodes.parent_id(assign);
                 let always = matches!(nodes.kind(statement), AstKind::ExpressionStatement(_)) && nodes.parent_id(statement) == list;
                 let Some(ty) = self.checked_lowered(a.right.node_id(), a.right.span()) else { continue };
                 let lit = self.checked_literal(a.right.node_id(), a.right.span());
-                written.push(Write { name: m.property.name.to_string(), ty, lit, span: a.right.span(), always });
+                written.push(Write { name, ty, lit, span: a.right.span(), always });
             }
         }
         written.sort_by_key(|w| w.span.start);

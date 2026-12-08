@@ -199,18 +199,20 @@ fn define_dict_property<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RValu
     Ok(Some(b.convert(RValue::Use(target), ty, repr, &cx.ty, cx.repr)))
 }
 
-/// A getter defined on a function: the getter goes into the function's
-/// table under the accessor's name, where a read of the property finds it
-/// and calls it.
+/// A getter defined on a function or interface view: the getter goes into the
+/// receiver's property store under the accessor's name, where a read of the
+/// property finds it and calls it.
 fn define_function_getter<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RValue, Ty, Repr)>> {
     let [Some(function), Some(key), Some(descriptor)] =
         [0, 1, 2].map(|i| cx.call.arguments.get(i).and_then(|a| a.as_expression()))
     else {
         return Ok(None);
     };
-    if !matches!(b.node_ty(function.node_id()).inner(), Ty::Fn(_)) {
-        return Ok(None);
-    }
+    let target_view = match b.node_ty(function.node_id()).inner() {
+        Ty::Fn(_) => None,
+        Ty::Iface(view) => Some(*view),
+        _ => return Ok(None),
+    };
     let Some(name) = crate::infer::written_name(key)
         .or_else(|| match b.a.index_plan(b.scope, key.node_id()) {
             Some(crate::infer::IndexKey::Named(s)) => Some(s.clone()),
@@ -224,13 +226,33 @@ fn define_function_getter<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RVa
         return Ok(None);
     };
     let accessor = crate::infer::accessor_field(true, &name);
-    let Ty::Fn(defined) = cx.ty.inner() else { return Ok(None) };
-    let holds = defined.properties.is_some_and(|p| b.a.shapes[p as usize].field(&accessor).is_some());
-    if !holds {
-        return Ok(None);
+    if let Some(view) = target_view {
+        if b.a.shapes[view as usize]
+            .field(&name)
+            .is_some_and(|(_, f)| crate::ty::single_valued(&f.ty))
+        {
+            return Ok(None);
+        }
+        let desc_ty = b.node_ty(descriptor.node_id());
+        let has_get = matches!(desc_ty.inner(), Ty::Shape(d) if b.a.shapes[*d as usize].field("get").is_some());
+        if !has_get {
+            return Ok(None);
+        }
+    } else {
+        let Ty::Fn(defined) = cx.ty.inner() else { return Ok(None) };
+        let holds = defined.properties.is_some_and(|p| b.a.shapes[p as usize].field(&accessor).is_some());
+        if !holds {
+            return Ok(None);
+        }
     }
     let (rv, ty, repr) = b.expr(function)?;
-    let target = b.materialise(rv, ty, repr);
+    let target = b.materialise(rv, ty.clone(), repr);
+    let target = b.snapshot(
+        target,
+        &ty,
+        repr,
+        b.rest_impure([Some(key), Some(descriptor)].into_iter()),
+    );
     let (krv, kt, kr) = b.expr(key)?;
     b.materialise(krv, kt, kr);
     let (rv, dt, dr) = b.expr(descriptor)?;
@@ -243,8 +265,15 @@ fn define_function_getter<'a>(b: &mut Builder<'a>, cx: &Cx<'a>) -> R<Option<(RVa
     // declares it a plain member calls the getter without knowing what it was
     // written to answer.
     let (getter, gt, gr) = b.convert(getter, gt, gr, &crate::build::member::function_getter(), Repr::F64);
-    b.function_property_set(target.clone(), &accessor, getter, gt, gr);
-    Ok(Some((RValue::Use(target), cx.ty.clone(), Repr::F64)))
+    if let Some(view) = target_view {
+        let (getter_unk, ut, ur) = b.convert(getter, gt, gr, &Ty::Unknown, Repr::F64);
+        let getter_unk = b.materialise(getter_unk, ut, ur);
+        b.view_property_set(target.clone(), view, &accessor, getter_unk);
+        Ok(Some(b.convert(RValue::Use(target), ty, repr, &cx.ty, cx.repr)))
+    } else {
+        b.function_property_set(target.clone(), &accessor, getter, gt, gr);
+        Ok(Some((RValue::Use(target), cx.ty.clone(), Repr::F64)))
+    }
 }
 
 impl<'a> Builder<'a> {

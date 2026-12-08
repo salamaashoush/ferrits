@@ -367,6 +367,15 @@ impl<'a> Builder<'a> {
             }
             Expression::TSAsExpression(t) => self.assertion(e, t, None),
             Expression::TSSatisfiesExpression(t) => self.expr(&t.expression),
+            Expression::TSInstantiationExpression(inst) => {
+                if let Some(key) = self.a.fn_value.get(&(self.scope, inst.node_id())).cloned()
+                    && let Some(sig) = self.a.fns.get(&key).cloned()
+                {
+                    Ok(self.fn_as_value(&key, &sig))
+                } else {
+                    self.expr(&inst.expression)
+                }
+            }
             // `x!` strips the nullish part, which for a payload that is not a
             // pointer means reading the value back out of its box. Forwarding
             // the inner expression unchanged left the box in hand and used it
@@ -1397,7 +1406,7 @@ impl<'a> Builder<'a> {
             }
             g @ Ty::Sum(_) => {
                 (matches!(want.inner(), Ty::Shape(_))
-                    || (matches!(want.inner(), Ty::Union(_))
+                    || (matches!(want.inner(), Ty::Iface(_) | Ty::Union(_))
                         && self.a.tagged_members(g).is_some_and(|ms| !ms.contains(&Ty::Described)))
                     || (self.graph.unit(self.file).program.source_type.is_javascript()
                         && matches!(want.inner(), Ty::Tuple(_))))
@@ -1408,7 +1417,7 @@ impl<'a> Builder<'a> {
         if union_into && !ty.is_opt() && !want.is_opt() {
             let o = self.materialise(rv, ty.clone(), repr);
             let out = self.dispatch_members(o, &ty, want.clone(), wr, self.span, |b, value, member| {
-                if matches!(want.inner(), Ty::Shape(_) | Ty::Union(_))
+                if matches!(want.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Union(_))
                     && matches!(
                         member.inner(),
                         Ty::Bool
@@ -1479,20 +1488,34 @@ impl<'a> Builder<'a> {
                     let widened = std::cell::RefCell::default();
                     let viewed = std::cell::RefCell::default();
                     let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
+                    let shape_tagged = crate::ty::shape_tagged(&w, &to);
+                    let array_unk = Ty::Array(Arc::new(Ty::Unknown));
                     let plan: Vec<(Ty, Option<Ty>)> = from
                         .iter()
                         .map(|m| {
-                            // Boxed on the way, as the relation has it.
-                            if w == Ty::Unknown {
+                            // Boxed or widened on the way into `unknown`, `object`, or `{}`,
+                            // as the relation has it.
+                            if shape_tagged {
                                 if *m != Ty::Described
                                     && crate::ty::unknown_member_for(m) == Some(Ty::Described)
+                                    && (w == Ty::Unknown || to.contains(&Ty::Described))
                                 {
-                                    return (m.clone(), Some(Ty::Unknown));
+                                    return (m.clone(), Some(w.clone()));
                                 }
-                                if matches!(m, Ty::Array(e) if !crate::ty::describable(e))
-                                    || matches!(m, Ty::Tuple(items) if !items.iter().all(crate::ty::describable))
+                                if to.contains(&array_unk)
+                                    && (matches!(
+                                        m,
+                                        Ty::Array(e)
+                                            if !crate::ty::describable(e)
+                                                || crate::ty::told_where_widened(e)
+                                                || (crate::rt::any_kind(e, false) == 9
+                                                    && !self.is_described_id(e.inner()))
+                                    ) || matches!(
+                                        m,
+                                        Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_)
+                                    ))
                                 {
-                                    return (m.clone(), Some(Ty::Array(Arc::new(Ty::Unknown))));
+                                    return (m.clone(), Some(array_unk.clone()));
                                 }
                             }
                             let target = self.a.target;
@@ -1559,7 +1582,14 @@ impl<'a> Builder<'a> {
                         let out = self.dispatch_members(o, &ty, want.clone(), wr, self.span, |b, value, member| {
                             let target = plan.iter().find(|(m, _)| *m == member).and_then(|(_, via)| via.clone());
                             match target {
-                                Some(y) => Ok(b.convert(RValue::Use(value), member, Repr::F64, &y, Repr::F64)),
+                                Some(y) => {
+                                    let member = match member {
+                                        Ty::ArrayMin(arr, _) => (*arr).clone(),
+                                        Ty::OpenTuple(o) => o.array.clone(),
+                                        other => other,
+                                    };
+                                    Ok(b.convert(RValue::Use(value), member, Repr::F64, &y, Repr::F64))
+                                }
                                 None => Ok((RValue::Use(value), member, Repr::F64)),
                             }
                         });
@@ -5286,6 +5316,9 @@ impl<'a> Builder<'a> {
         // lifted out.
         let node = id.node_id();
         match self.node_ty_opt(node) {
+            Some(Ty::Never) if !self.no_narrow => {
+                Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Never, Repr::F64))
+            }
             Some(narrowed)
                 if narrowed != ty
                     && !self.no_narrow
@@ -6165,6 +6198,30 @@ impl<'a> Builder<'a> {
                 _ => unreachable!(),
             };
             return Ok((rv, Ty::Bool, Repr::Int));
+        }
+
+        // `Date` relational comparisons order by `valueOf()` / `getTime()`
+        // (`f64` milliseconds, preserving IEEE 754 `NaN` semantics for Invalid Date).
+        if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+            && !lt.is_opt()
+            && !rt.is_opt()
+            && ((lt == Ty::Date && rt == Ty::Date)
+                || (lt == Ty::Date && rt.is_num())
+                || (lt.is_num() && rt == Ty::Date))
+        {
+            let lf = if lt == Ty::Date {
+                let t = self.rt_call("ts_date_time", vec![l], Ty::Num, Repr::F64);
+                self.into_temp(t, Ty::Num, Repr::F64)
+            } else {
+                self.coerce(l, lt, lr, Repr::F64)
+            };
+            let rf = if rt == Ty::Date {
+                let t = self.rt_call("ts_date_time", vec![r], Ty::Num, Repr::F64);
+                self.into_temp(t, Ty::Num, Repr::F64)
+            } else {
+                self.coerce(r, rt, rr, Repr::F64)
+            };
+            return Ok((RValue::Binary(op, lf, rf), Ty::Bool, Repr::Int));
         }
 
         // Strings order by content. Comparing the pointers would order them by

@@ -1543,7 +1543,11 @@ impl Analysis {
             }
             let member = self.bound_methods.get(&(c.clone(), name.to_string())).map_or(name, String::as_str);
             if let Some(sig) = self.classes.get(c)?.methods.get(member) {
-                return Some(sig.as_value());
+                let mut value = sig.as_value();
+                if self.methods_returning_this.contains(&sig.ll_name) {
+                    value.ret = Ty::Class(c.clone());
+                }
+                return Some(value);
             }
             return None;
         }

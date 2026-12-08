@@ -1000,6 +1000,10 @@ impl<'a> Infer<'a> {
                 }
                 match self.builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&lowered)) {
                     Some(t) => t,
+                    // `Intl.*` interfaces live inside `declare namespace Intl` in the
+                    // TypeScript lib files, so `TypeView::Reference` carries the bare
+                    // interface name with `from_lib: true`.
+                    None if lowered.is_empty() && let Some(t) = lower_intl_builtin(&name) => t,
                     // The platform's classes this compiler synthesises,
                     // `AggregateError` among them, are classes here.
                     None if lowered.is_empty() && self.a.classes.contains_key(name.as_str()) => Ty::Class(name.as_str().into()),
@@ -1021,7 +1025,8 @@ impl<'a> Infer<'a> {
                     let quiet = std::mem::replace(&mut self.quiet, true);
                     let builtin = self
                         .builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&lowered))
-                        .or_else(|| self.builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&[])));
+                        .or_else(|| self.builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&[])))
+                        .or_else(|| lowered.is_empty().then(|| lower_intl_builtin(&name)).flatten());
                     self.quiet = quiet;
                     return builtin.ok_or_else(|| format!("`{name}` is a class this compiler has not laid out"));
                 };
@@ -1093,7 +1098,8 @@ impl<'a> Infer<'a> {
                 let quiet = std::mem::replace(&mut self.quiet, true);
                 let builtin = self
                     .builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&lowered))
-                    .or_else(|| self.builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&[])));
+                    .or_else(|| self.builtin_named(span, &name, &mut super::decl::TypeArgs::Lowered(&[])))
+                    .or_else(|| lowered.is_empty().then(|| lower_intl_builtin(&name)).flatten());
                 self.quiet = quiet;
                 match builtin {
                     Some(t) => t,
@@ -2645,6 +2651,25 @@ struct Left {
     nums: Vec<i64>,
     bools: Vec<bool>,
     objects: Vec<checker::TypeId>,
+}
+
+/// Builtin `Intl.*` interface names from the TypeScript lib files, where
+/// `TypeView::Reference` carries either the bare interface name inside
+/// `declare namespace Intl` or the qualified `Intl.*` spelling.
+fn lower_intl_builtin(name: &str) -> Option<Ty> {
+    let bare = name.strip_prefix("Intl.").unwrap_or(name);
+    Some(match bare {
+        "DateTimeFormat" => Ty::DateTimeFormat,
+        "NumberFormat" => Ty::NumberFormat,
+        "Collator" => Ty::Collator,
+        "PluralRules" => Ty::PluralRules,
+        "ListFormat" => Ty::ListFormat,
+        "RelativeTimeFormat" => Ty::RelativeFormat,
+        "DisplayNames" => Ty::DisplayNames,
+        "DurationFormat" => Ty::DurationFormat,
+        "Locale" => Ty::Locale,
+        _ => return None,
+    })
 }
 
 /// The kind of value a part of a type is, which is what narrowing tells

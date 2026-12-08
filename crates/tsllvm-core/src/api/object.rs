@@ -308,6 +308,29 @@ pub(super) fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             return Ok(Ty::Fn(signature));
         }
     }
+    // A getter on an interface view (e.g. a callable interface whose backing
+    // receiver is a function behind a witness): store it through the view's
+    // property-write slot under the accessor key, leaving single-valued
+    // namespace properties to the no-op path below.
+    if let (Ty::Iface(view), Ty::Shape(d), Some(key)) = (target.inner(), descriptor.inner(), key_name.clone()) {
+        let single_valued = r
+            .fields_of(*view)
+            .iter()
+            .any(|f| f.name == key && crate::ty::single_valued(&f.ty));
+        if !single_valued {
+            let described = r.fields_of(*d);
+            let getter = described.iter().find_map(|f| match (f.name.as_str(), f.ty.inner()) {
+                ("get", Ty::Fn(g)) if g.params.is_empty() => Some(g.ret.clone()),
+                _ => None,
+            });
+            let plain = described.iter().all(|f| matches!(f.name.as_str(), "get" | "enumerable" | "configurable"));
+            if let (Some(ret), true) = (getter, plain) {
+                r.compatible(&ret, &Ty::Unknown);
+                r.compatible(&Ty::Fn(Arc::new(crate::ty::FnTy::new(Vec::new(), Ty::Unknown))), &Ty::Unknown);
+                return Ok(target);
+            }
+        }
+    }
     // A plain data descriptor `{ value, writable: true, enumerable: true,
     // configurable: true }` on a record is an ordinary entry write.
     if let (Ty::Dict(v), Ty::Shape(d)) = (target.inner(), descriptor.inner()) {

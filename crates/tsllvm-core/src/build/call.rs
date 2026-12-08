@@ -2794,6 +2794,13 @@ impl<'a> Builder<'a> {
         let rv = match at.inner() {
             Ty::Str => self.rt_call("ts_str_chars", vec![o], ty.clone(), repr),
             Ty::Array(_) => RValue::Use(o),
+            Ty::Never => {
+                let elem = match ty.inner() {
+                    Ty::Array(e) => (**e).clone(),
+                    _ => Ty::Unknown,
+                };
+                RValue::Array { elem, elem_repr: Repr::F64, items: vec![], on_stack: false }
+            }
             Ty::Null | Ty::Undef | Ty::Void => {
                 let throws = self.rt_call("ts_keys_of_nothing", vec![], Ty::Array(Arc::new(Ty::Str)), Repr::F64);
                 self.emit(StmtKind::Eval(throws));
@@ -7335,6 +7342,9 @@ impl<'a> Builder<'a> {
         // say is never taken still spells: `revival === undefined ? a :
         // revival.result(x)` where `revival` is only ever `undefined`. Node
         // throws its `TypeError` at the read, before any argument runs.
+        if base == Ty::Never {
+            return Ok((RValue::Use(zero_of(&ty, repr)), ty, repr));
+        }
         if matches!(base, Ty::Undef | Ty::Null) {
             let is_null = Operand::Const(Const::Int(i64::from(base == Ty::Null)));
             let key = Operand::Const(Const::Str(self.intern(&prop)));

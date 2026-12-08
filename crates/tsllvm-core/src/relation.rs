@@ -354,8 +354,9 @@ impl TypeRelation<'_> {
         // an array of itself, and Hono's overflowed the stack.
         let cyclic = matches!(
             (got.inner(), want.inner()),
-            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))
-                | (Ty::Array(_) | Ty::Dict(_), Ty::Unknown)
+            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_) | Ty::Union(_) | Ty::Sum(_), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))
+                | (Ty::Array(_) | Ty::Dict(_) | Ty::Sum(_), Ty::Unknown)
+                | (Ty::Sum(_), Ty::Sum(_))
                 | (Ty::Array(_), Ty::Array(_))
                 | (Ty::Dict(_), Ty::Dict(_))
         ) || matches!((got.inner(), want.inner()), (Ty::Fn(a), Ty::Fn(b)) if a.properties.is_some() && b.properties.is_some());
@@ -694,25 +695,51 @@ impl TypeRelation<'_> {
             // member's own and means the same thing in both.
             (Ty::Sum(_) | Ty::Unknown, Ty::Sum(_) | Ty::Unknown) => {
                 match (self.a.tagged_members(got), self.a.tagged_members(want)) {
-                    (Some(xs), Some(ys)) => xs.iter().all(|m| {
-                        ys.contains(m)
-                            || (*want == Ty::Unknown
-                                && crate::ty::unknown_member_for(m)
-                                    .is_some_and(|u| u != Ty::Described && ys.contains(&u)))
-                            // `object` names the described box whether or not
-                            // anything was put in one; an `unknown` has the
-                            // tag only where something was, and where nothing
-                            // was no value carries it.
-                            || (*m == Ty::Described && *want == Ty::Unknown && self.a.described.is_empty())
-                            // A layout under a union's own tag is a pointer
-                            // to its fields, and goes into an `unknown` the
-                            // way one alone does, into a described box.
-                            || (*want == Ty::Unknown
-                                && *m != Ty::Described
-                                && crate::ty::unknown_member_for(m) == Some(Ty::Described)
-                                && self.compatible(m, want))
-                            || self.member_widens(got, want, m, &ys)
-                    }),
+                    (Some(xs), Some(ys)) => {
+                        let shape_tagged = crate::ty::shape_tagged(want, &ys);
+                        let is_object = ys == crate::ty::object_members();
+                        let array_unk = Ty::Array(Arc::new(Ty::Unknown));
+                        xs.iter().all(|m| {
+                            // `bigint` and `symbol` are primitives, never `object`.
+                            if is_object && matches!(m, Ty::BigInt | Ty::Symbol | Ty::UniqueSym(_)) {
+                                return false;
+                            }
+                            ys.contains(m)
+                                // `object` names the described box whether or not
+                                // anything was put in one; an `unknown` has the
+                                // tag only where something was, and where nothing
+                                // was no value carries it.
+                                || (*m == Ty::Described && *want == Ty::Unknown && self.a.described.is_empty())
+                                || (shape_tagged
+                                    && crate::ty::unknown_member_for(m)
+                                        .is_some_and(|u| u != Ty::Described && ys.contains(&u))
+                                    && self.compatible(m, &Ty::Unknown))
+                                // Non-recursive arrays that widen by copy (`RegExp[]`,
+                                // `Tuple[]`, `never[]`, `Iface[]`), tuples, `ArrayMin`,
+                                // and `OpenTuple` widen into `Array(Unknown)` in any
+                                // shape-tagged target (`unknown`, `object`, `{}`).
+                                || (shape_tagged
+                                    && ys.contains(&array_unk)
+                                    && match m {
+                                        Ty::Array(e) => matches!(
+                                            e.inner(),
+                                            Ty::Iface(_) | Ty::Tuple(_) | Ty::RegExp | Ty::Never
+                                        ),
+                                        Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) => true,
+                                        _ => false,
+                                    }
+                                    && self.compatible(m, &Ty::Unknown))
+                                // A layout or boxable object under a union's own
+                                // tag goes into `unknown`, `object`, or `{}` as a
+                                // described box.
+                                || (shape_tagged
+                                    && *m != Ty::Described
+                                    && crate::ty::unknown_member_for(m) == Some(Ty::Described)
+                                    && (ys.contains(&Ty::Described) || *want == Ty::Unknown)
+                                    && self.compatible(m, want))
+                                || self.member_widens(got, want, m, &ys)
+                        })
+                    }
                     _ => false,
                 }
             }
@@ -885,7 +912,7 @@ impl TypeRelation<'_> {
             // every member goes, each on its own terms, as a discriminated
             // union's do. An `instanceof` test over two subclasses narrows to
             // the sum of them, and the base is what both are.
-            (Ty::Sum(_), Ty::Shape(_) | Ty::Class(_) | Ty::Union(_)) => self.a.tagged_members(got).is_some_and(|ms| {
+            (Ty::Sum(_), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Union(_)) => self.a.tagged_members(got).is_some_and(|ms| {
                 !ms.is_empty() && ms.iter().all(|m| self.compatible(m, want))
             }),
             // And a sum of things that are walked, into an `AsyncIterable` or
@@ -933,7 +960,7 @@ impl TypeRelation<'_> {
             // A value that may be absent is not one: the witness has to be
             // made from something, and `View | undefined` into a `View` was
             // accepted and then called through the null pointer.
-            (g, Ty::Iface(i)) if !matches!(g, Ty::Undef | Ty::Null | Ty::Never) && g.nullish().is_none() => {
+            (g, Ty::Iface(i)) if !matches!(g, Ty::Undef | Ty::Null | Ty::Never | Ty::Described) && g.nullish().is_none() => {
                 self.same_iface(g, *i)
                     || self.satisfies(g, *i)
                     || (self.js_erased

@@ -998,7 +998,7 @@ impl<'a> Infer<'a> {
         }
         if let Some(sp) = c.arguments.get(2).and_then(|a| a.as_expression()) {
             let t = self.tc_expr(sp, None);
-            if !matches!(t.inner(), Ty::Num | Ty::Str | Ty::StrLit(_)) {
+            if !self.is_json_space_ty(&t) {
                 self.err(
                     sp.span(),
                     format!("`JSON.stringify`'s spacing is a number or a string; this is a {}", self.a.show(&t)),
@@ -1009,6 +1009,151 @@ impl<'a> Infer<'a> {
             self.err(span, "`JSON.stringify` takes a value, a replacer and a spacing");
         }
         if absent { Ty::Str.opt() } else { Ty::Str }
+    }
+
+    /// Whether `t` is a valid `JSON.stringify` spacing argument: a number,
+    /// string, `undefined`, `null`, optional thereof, or a sum of those.
+    fn is_json_space_ty(&self, t: &Ty) -> bool {
+        match t.inner() {
+            Ty::Num
+            | Ty::NumSet(_)
+            | Ty::Str
+            | Ty::StrLit(_)
+            | Ty::StrSet(_)
+            | Ty::Undef
+            | Ty::Null
+            | Ty::Void
+            | Ty::Error => true,
+            Ty::Sum(_) => self.a.tagged_members(t.inner()).is_some_and(|ms| {
+                !ms.is_empty() && ms.iter().all(|m| self.is_json_space_ty(m))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether `ty` is a valid `Intl.LocalesArgument | undefined`: a locale tag
+    /// string, `Intl.Locale`, `undefined`, an array/tuple of those, or a sum
+    /// whose members all satisfy this.
+    fn is_intl_locales_arg(&self, ty: &Ty) -> bool {
+        match ty.inner() {
+            Ty::Str
+            | Ty::StrLit(_)
+            | Ty::StrSet(_)
+            | Ty::Locale
+            | Ty::Undef
+            | Ty::Void
+            | Ty::Error => true,
+            Ty::Array(elem) => self.is_intl_locales_arg(elem),
+            Ty::ArrayMin(arr, _) => self.is_intl_locales_arg(arr),
+            Ty::Tuple(items) => items.iter().all(|it| self.is_intl_locales_arg(it)),
+            Ty::Sum(_) => self.a.tagged_members(ty.inner()).is_some_and(|ms| {
+                !ms.is_empty() && ms.iter().all(|m| self.is_intl_locales_arg(m))
+            }),
+            _ => false,
+        }
+    }
+
+    /// Extract a `Map<K, V>` or `Set<T>` target type from a contextual hint,
+    /// including `ReadonlyMap`/`ReadonlySet`/structural interfaces with `set`,
+    /// `get`, `add`, `has`, or `values`, and sums containing one.
+    fn map_or_set_from_hint(&self, cname: &str, hint: Option<&Ty>) -> Option<Ty> {
+        let hint = hint?;
+        let valid = |t: &Ty| !matches!(t.inner(), Ty::Error | Ty::Void);
+        match hint.inner() {
+            t @ Ty::Set(_) if cname == "Set" => Some(t.clone()),
+            t @ Ty::Map(..) if cname == "Map" => Some(t.clone()),
+            Ty::Iface(shape) | Ty::Shape(shape) => {
+                let fields = &self.a.shapes[*shape as usize].fields;
+                if cname == "Map" {
+                    if let Some((k, v)) = fields.iter().find_map(|f| match (f.name.as_str(), f.ty.inner()) {
+                        ("set", Ty::Fn(sig)) if sig.params.len() >= 2 => {
+                            Some((sig.params[0].clone(), sig.params[1].clone()))
+                        }
+                        _ => None,
+                    }) && valid(&k) && valid(&v)
+                    {
+                        return Some(Ty::Map(Arc::new(k), Arc::new(v)));
+                    }
+                    if let Some((k, v)) = fields.iter().find_map(|f| match (f.name.as_str(), f.ty.inner()) {
+                        ("get", Ty::Fn(sig)) if !sig.params.is_empty() => {
+                            Some((sig.params[0].clone(), sig.ret.inner().clone()))
+                        }
+                        _ => None,
+                    }) && valid(&k) && valid(&v)
+                    {
+                        return Some(Ty::Map(Arc::new(k), Arc::new(v)));
+                    }
+                    None
+                } else {
+                    if let Some(e) = fields.iter().find_map(|f| match (f.name.as_str(), f.ty.inner()) {
+                        ("add", Ty::Fn(sig)) if !sig.params.is_empty() => Some(sig.params[0].clone()),
+                        _ => None,
+                    }) && valid(&e)
+                    {
+                        return Some(Ty::Set(Arc::new(e)));
+                    }
+                    if let Some(e) = fields.iter().find_map(|f| match (f.name.as_str(), f.ty.inner()) {
+                        ("has", Ty::Fn(sig)) if !sig.params.is_empty() => Some(sig.params[0].clone()),
+                        _ => None,
+                    }) && valid(&e)
+                    {
+                        return Some(Ty::Set(Arc::new(e)));
+                    }
+                    if let Some(e) = fields.iter().find_map(|f| match (f.name.as_str(), f.ty.inner()) {
+                        ("values", Ty::Fn(sig)) => match sig.ret.inner() {
+                            Ty::Iter(e) => Some((**e).clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }) && valid(&e)
+                    {
+                        return Some(Ty::Set(Arc::new(e)));
+                    }
+                    None
+                }
+            }
+            Ty::Sum(_) => self
+                .a
+                .tagged_members(hint.inner())?
+                .into_iter()
+                .filter(|m| !matches!(m.inner(), Ty::Sum(_)))
+                .find_map(|m| self.map_or_set_from_hint(cname, Some(&m))),
+            _ => None,
+        }
+    }
+
+    /// What a predicate callback proves about its first parameter, when it
+    /// narrows `elem` to a type this compiler can convert `elem` into.
+    fn find_predicate_ty(&mut self, cb: &'a Expression<'a>, elem: &Ty) -> Option<Ty> {
+        let pred = self.callee_predicate(cb).or_else(|| match cb.without_parentheses() {
+            Expression::ArrowFunctionExpression(f) => {
+                self.predicate_of(f.return_type.as_deref(), &f.params)
+            }
+            Expression::FunctionExpression(f) => {
+                self.predicate_of(f.return_type.as_deref(), &f.params)
+            }
+            Expression::Identifier(id) => {
+                self.sym_of(id).and_then(|s| self.a.var_predicate.get(&s).cloned())
+            }
+            _ => None,
+        })?;
+        if pred.asserts || pred.bare || pred.param != 0 {
+            return None;
+        }
+        let proved = pred.ty;
+        if matches!(proved.inner(), Ty::Error | Ty::Never) || proved == *elem {
+            return None;
+        }
+        if matches!(proved.inner(), Ty::Any | Ty::Unknown)
+            && !matches!(elem.inner(), Ty::Any | Ty::Unknown)
+        {
+            return None;
+        }
+        if !self.compatible(&proved, elem) {
+            return None;
+        }
+        self.type_relation().asserted(elem, &proved)?;
+        Some(proved)
     }
 
 
@@ -2406,17 +2551,29 @@ impl<'a> Infer<'a> {
                 Some(a) if !a.params.is_empty() => self.resolve(&a.params[0]),
                 _ => match hint.map(Ty::inner) {
                     Some(Ty::Array(t)) => (**t).clone(),
+                    Some(Ty::ArrayMin(arr, _)) => match arr.inner() {
+                        Ty::Array(t) => (**t).clone(),
+                        _ => Ty::Any,
+                    },
+                    Some(Ty::OpenTuple(o)) => match o.array.inner() {
+                        Ty::Array(t) => (**t).clone(),
+                        _ => Ty::Any,
+                    },
+                    Some(Ty::Tuple(items)) if !items.is_empty() => {
+                        let first = items[0].clone();
+                        if items.iter().all(|it| *it == first) {
+                            first
+                        } else {
+                            let mut parts = UnionParts::default();
+                            for it in items.iter() {
+                                self.collect_member(it.clone(), &mut parts);
+                            }
+                            self.assemble_union(n.span, parts)
+                        }
+                    }
                     _ => match self.filled_with(super::fill::Empty::Array) {
                         Some(Ty::Array(t)) => Arc::unwrap_or_clone(t),
-                        _ if self.graph.unit(self.file).program.source_type.is_javascript() => Ty::Any,
-                        _ => {
-                            self.err(
-                                n.span,
-                                "`new Array` here cannot tell what it holds: write \
-                                 `new Array<number>(n)`, or annotate what it is assigned to",
-                            );
-                            Ty::Error
-                        }
+                        _ => Ty::Any,
                     },
                 },
             };
@@ -3533,9 +3690,7 @@ impl<'a> Infer<'a> {
         if cname == "Intl.NumberFormat" {
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
                 let got = self.tc_expr(e, Some(&Ty::Str));
-                let ok = matches!(got.inner(), Ty::Str)
-                    || matches!(got.inner(), Ty::Array(e) if **e == Ty::Str);
-                if !ok {
+                if !self.is_intl_locales_arg(&got) {
                     self.err(
                         e.span(),
                         format!(
@@ -3562,9 +3717,7 @@ impl<'a> Infer<'a> {
         if cname == "Intl.PluralRules" {
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
                 let got = self.tc_expr(e, Some(&Ty::Str));
-                let ok = matches!(got.inner(), Ty::Str)
-                    || matches!(got.inner(), Ty::Array(e) if **e == Ty::Str);
-                if !ok {
+                if !self.is_intl_locales_arg(&got) {
                     self.err(
                         e.span(),
                         format!(
@@ -3582,9 +3735,7 @@ impl<'a> Infer<'a> {
         if cname == "Intl.ListFormat" {
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
                 let got = self.tc_expr(e, Some(&Ty::Str));
-                let ok = matches!(got.inner(), Ty::Str)
-                    || matches!(got.inner(), Ty::Array(e) if **e == Ty::Str);
-                if !ok {
+                if !self.is_intl_locales_arg(&got) {
                     self.err(
                         e.span(),
                         format!(
@@ -3614,9 +3765,7 @@ impl<'a> Infer<'a> {
             }
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
                 let got = self.tc_expr(e, Some(&Ty::Str));
-                let ok = matches!(got.inner(), Ty::Str)
-                    || matches!(got.inner(), Ty::Array(e) if **e == Ty::Str);
-                if !ok {
+                if !self.is_intl_locales_arg(&got) {
                     self.err(
                         e.span(),
                         format!(
@@ -3634,9 +3783,7 @@ impl<'a> Infer<'a> {
         if cname == "Intl.Segmenter" {
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
                 let got = self.tc_expr(e, Some(&Ty::Str));
-                let ok = matches!(got.inner(), Ty::Str)
-                    || matches!(got.inner(), Ty::Array(e) if **e == Ty::Str);
-                if !ok {
+                if !self.is_intl_locales_arg(&got) {
                     self.err(
                         e.span(),
                         format!(
@@ -3874,11 +4021,7 @@ impl<'a> Infer<'a> {
             // Failing both, the position the value is going into says it:
             // `const m: Map<string, V> = new Map()` writes the arguments once
             // rather than twice, and node's own types read it the same way.
-            let want = want.or_else(|| match hint.map(|h| h.inner()) {
-                Some(t @ Ty::Set(_)) if cname == "Set" => Some(t.clone()),
-                Some(t @ Ty::Map(..)) if cname == "Map" => Some(t.clone()),
-                _ => None,
-            });
+            let want = want.or_else(|| self.map_or_set_from_hint(&cname, hint));
             // `new Map(xs.map((x) => [x.name, x]))` with nothing said about
             // it. The entries are inferred against the constructor's
             // signature, which reads `[x.name, x]` as a pair rather than an
@@ -3922,25 +4065,13 @@ impl<'a> Infer<'a> {
                 if let Some(t) = self.settled_container(n.node_id(), kind) {
                     return t;
                 }
-                // In JS units, callers cannot write `new Map<K, V>()` or `new Set<T>()`;
-                // fall back to `Map<any, any>` / `Set<any>` (matching `tsc --allowJs`).
-                if self.graph.unit(self.file).program.source_type.is_javascript() {
-                    return if cname == "Set" {
-                        Ty::Set(Arc::new(Ty::Any))
-                    } else {
-                        Ty::Map(Arc::new(Ty::Any), Arc::new(Ty::Any))
-                    };
-                }
-                let which = if cname == "Set" {
-                    "`new Set` needs a type argument here"
-                } else {
-                    "`new Map` needs two type arguments here"
-                };
-                self.err(n.span, which.to_string());
+                // Match `tsc`'s unannotated `new Map()` -> `Map<any, any>` and
+                // `new Set()` -> `Set<any>` when neither type arguments,
+                // contextual hint, initializer, nor subsequent stores settle it.
                 return if cname == "Set" {
-                    Ty::Set(Arc::new(Ty::Num))
+                    Ty::Set(Arc::new(Ty::Any))
                 } else {
-                    Ty::Map(Arc::new(Ty::Str), Arc::new(Ty::Num))
+                    Ty::Map(Arc::new(Ty::Any), Arc::new(Ty::Any))
                 };
             };
             if cname == "Set" {
@@ -4755,9 +4886,12 @@ impl<'a> Infer<'a> {
                 self.err(m.span, "`then` takes a callback");
                 return Ty::Error;
             };
-            // A promise that settles with nothing hands its callback nothing:
-            // a `void` parameter is not a value and not a parameter LLVM has.
-            let params = if *value == Ty::Void { Vec::new() } else { vec![value.clone()] };
+            // A promise that settles with nothing hands its callback `undefined`
+            // if the callback declares a parameter, and nothing otherwise:
+            // a `void` parameter is not a value LLVM has, so `Ty::Undef` stands
+            // in for it.
+            let settled = if *value == Ty::Void { Ty::Undef } else { value.clone() };
+            let params = vec![settled.clone()];
             let cb = Ty::Fn(Arc::new(crate::ty::FnTy::new(params, context.clone())));
             let got = self.tc_expr(e, Some(&cb));
             let Ty::Fn(f) = got.inner() else {
@@ -4767,16 +4901,13 @@ impl<'a> Infer<'a> {
             if f.params.len() > 1 {
                 self.err(e.span(), "`then`'s callback takes one argument");
             }
-            if *value == Ty::Void && !f.params.is_empty() {
-                self.err(e.span(), "`then`'s callback takes no argument here: the promise settles with nothing");
-            }
             // Narrower than what the promise settles with is the callback's
             // own reading of a promise `tsc` types as `any`: it is handed the
             // value through the adapter, which tests it as an assertion does.
             let receiver_any = self.checked_settles_any(m.object.node_id());
             if let Some(want) = f.params.first()
-                && !self.compatible(value, want)
-                && !(receiver_any && self.type_relation().asserted(value, want).is_some())
+                && !self.compatible(&settled, want)
+                && !(receiver_any && self.type_relation().asserted(&settled, want).is_some())
             {
                 self.err(e.span(), format!("`then`'s callback takes `{}`, but the promise settles with `{value}`", self.a.show(want)));
             }
@@ -5306,11 +5437,25 @@ impl<'a> Infer<'a> {
                 .collect(),
             _ => Vec::new(),
         };
-        behind
+        let roots: Vec<String> = behind
             .iter()
             .filter(|class| !behind.iter().any(|other| other != *class && Self::derives_from(&self.a, class, other)))
             .cloned()
-            .collect()
+            .collect();
+        // When multiple matching classes derive from one common ancestor class
+        // that declares `member` (abstract or concrete, e.g. an abstract base
+        // whose concrete subclasses satisfy `view`), dispatch through that base.
+        if roots.len() > 1 {
+            let mut cur = self.a.classes.get(&roots[0]).and_then(|ci| ci.base.as_deref());
+            while let Some(base) = cur {
+                let base_name = base.to_string();
+                if has(&base_name) && roots.iter().all(|c| Self::derives_from(&self.a, c, base)) {
+                    return vec![base_name];
+                }
+                cur = self.a.classes.get(base).and_then(|ci| ci.base.as_deref());
+            }
+        }
+        roots
     }
 
     /// `(x as any).m(...)`: the receiver read as the class that has `m`.
@@ -5342,8 +5487,16 @@ impl<'a> Infer<'a> {
         };
         let class = Ty::Class(class.clone());
         // Asked as the assertion to that class would be, which is also what
-        // records the reading for the builder to make.
-        self.type_relation().asserted(&held, &class)?;
+        // records the reading for the builder to make. For a common base class
+        // whose concrete subclasses satisfy `held`'s view, erase the view to
+        // `unknown` and assert to `class`.
+        if self.type_relation().asserted(&held, &class).is_none()
+            && !(matches!(held.inner(), Ty::Iface(_) | Ty::Shape(_))
+                && self.compatible(&held, &Ty::Unknown)
+                && self.type_relation().asserted(&Ty::Unknown, &class).is_some())
+        {
+            return None;
+        }
         let Ty::Class(name) = &class else { unreachable!("made a class above") };
         self.any_receivers.push((self.file, asserted.span, held, member.to_string(), name.clone()));
         self.set_ty(asserted.node_id(), class.clone());
@@ -6131,36 +6284,21 @@ impl<'a> Infer<'a> {
                     };
                     return Ty::Array(Arc::new(f.ret.clone()));
                 }
-                "reduce" => {
-                    let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
-                        self.err(c.span, "`reduce` needs an initial value here");
+                "reduce" | "reduceRight" => {
+                    let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                        self.err(c.span, format!("`{prop}` needs a callback"));
                         return Ty::Error;
                     };
-                    let acc = self.reduce_accumulator(c, init, hint);
+                    let acc = match c.arguments.get(1).and_then(|a| a.as_expression()) {
+                        Some(init) => self.reduce_accumulator(c, init, hint),
+                        None => e.clone(),
+                    };
                     let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                         vec![acc.clone(), e, Ty::Num, third],
                         acc.clone(),
                     )));
-                    if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
-                        let got = self.tc_expr(cb, Some(&hint));
-                        self.check_assign(cb.span(), &got, &hint);
-                    }
-                    return acc;
-                }
-                "reduceRight" => {
-                    let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
-                        self.err(c.span, "`reduceRight` needs an initial value here");
-                        return Ty::Error;
-                    };
-                    let acc = self.reduce_accumulator(c, init, hint);
-                    let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
-                        vec![acc.clone(), e, Ty::Num, third],
-                        acc.clone(),
-                    )));
-                    if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
-                        let got = self.tc_expr(cb, Some(&hint));
-                        self.check_assign(cb.span(), &got, &hint);
-                    }
+                    let got = self.tc_expr(cb, Some(&hint));
+                    self.check_assign(cb.span(), &got, &hint);
                     return acc;
                 }
                 "find" | "findLast" => {
@@ -6168,11 +6306,15 @@ impl<'a> Infer<'a> {
                         vec![e.clone(), Ty::Num, third],
                         Ty::Bool,
                     )));
+                    let mut out = e.clone();
                     if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
                         let got = self.tc_expr(cb, Some(&hint));
                         self.check_assign(cb.span(), &got, &hint);
+                        if let Some(proved) = self.find_predicate_ty(cb, &e) {
+                            out = proved;
+                        }
                     }
-                    return e.opt();
+                    return out.opt();
                 }
                 // The callback decides what comes out, and `flatMap`
                 // flattens one level of it. TypeScript's own signature
@@ -6340,11 +6482,15 @@ impl<'a> Infer<'a> {
                         vec![e.clone(), Ty::Num],
                         Ty::Bool,
                     )));
+                    let mut out = e.clone();
                     if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
                         let got = self.tc_expr(cb, Some(&hint));
                         self.check_assign(cb.span(), &got, &hint);
+                        if let Some(proved) = self.find_predicate_ty(cb, &e) {
+                            out = proved;
+                        }
                     }
-                    return e.opt();
+                    return out.opt();
                 }
                 _ => {}
             }
@@ -6357,20 +6503,21 @@ impl<'a> Infer<'a> {
         if let Ty::TypedArray(p) = &recv
             && matches!(prop.as_str(), "reduce" | "reduceRight")
         {
-            let e = p.elem_ty();
-            let Some(init) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
-                self.err(c.span, format!("`{prop}` needs an initial value here"));
+            let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                self.err(c.span, format!("`{prop}` needs a callback"));
                 return Ty::Error;
             };
-            let acc = self.reduce_accumulator(c, init, hint);
+            let e = p.elem_ty();
+            let acc = match c.arguments.get(1).and_then(|a| a.as_expression()) {
+                Some(init) => self.reduce_accumulator(c, init, hint),
+                None => e.clone(),
+            };
             let hint = Ty::Fn(Arc::new(crate::ty::FnTy::new(
                 vec![acc.clone(), e, Ty::Num],
                 acc.clone(),
             )));
-            if let Some(cb) = c.arguments.first().and_then(|a| a.as_expression()) {
-                let got = self.tc_expr(cb, Some(&hint));
-                self.check_assign(cb.span(), &got, &hint);
-            }
+            let got = self.tc_expr(cb, Some(&hint));
+            self.check_assign(cb.span(), &got, &hint);
             return acc;
         }
 
@@ -6831,6 +6978,7 @@ impl<'a> Infer<'a> {
             // and the first as a `string[]`, which is what
             // `Pipeable.pipe` is.
             let what = format!("`{prop}`");
+            let args_errors = self.errors.len();
             self.tc_call_args_rest(c, &ft.params, ft.min_args, ft.rest, &what);
             // A field that may not hold a function has to be called with
             // `?.()`, and then the answer may be `undefined` too.
@@ -6847,6 +6995,8 @@ impl<'a> Infer<'a> {
             // `* 2` on it had a sum where a number was.
             let mut out = ft.ret.clone();
             if let Some(set) = ft.overloads
+                && !(self.errors.len() > args_errors
+                    && self.a.fn_sets.get(set as usize).is_some_and(|s| s.len() == 1))
                 && let Ok(Some((i, inst))) = self.overload_call_fits(c, set, None)
             {
                 let answer = match inst {
@@ -8378,14 +8528,25 @@ impl<'a> Infer<'a> {
                 return t;
             }
             let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
+            let is_top_level = {
+                let scoping = self.sem().scoping();
+                id.reference_id
+                    .get()
+                    .and_then(|rid| scoping.get_reference(rid).symbol_id())
+                    .is_some_and(|s| scoping.symbol_scope_id(s) == scoping.root_scope_id())
+            };
             // A generic function has no signature yet: which one this call
             // wants is decided from what it was given, and the body it names
-            // is compiled for that answer alone. A `const` under a generic
-            // annotation is a value too, and the value's type is what shadows
-            // here; the call by name is the function's.
+            // is compiled for that answer alone. A top-level `const` under a
+            // generic annotation is a value too, and the value's type is what
+            // shadows here; the call by name is the function's — but a local
+            // variable or parameter in a nested scope really shadows it.
             let file = self.file as usize;
             if let Some(g) = self.generic_fns[file].get(&name).cloned()
-                && (!shadowed || g.body.is_some() && matches!(g.decl, GenericSyntax::Sig(_) | GenericSyntax::FnType(_)))
+                && (!shadowed
+                    || (is_top_level
+                        && g.body.is_some()
+                        && matches!(g.decl, GenericSyntax::Sig(_) | GenericSyntax::FnType(_))))
             {
                 return self.tc_generic_call(c, &g, hint);
             }
@@ -8878,12 +9039,23 @@ impl<'a> Infer<'a> {
         // the same narrowing an overload's is.
         let mut instantiated: Option<crate::infer::Instantiated> = None;
         if let Some(set) = ft.overloads {
+            let before_fit = self.errors.len();
             match self.overload_call_fits(c, set, hint) {
                 Err(()) => {
+                    let after_fit = self.errors.len();
                     for a in &c.arguments {
                         if let Some(e) = a.as_expression() {
                             self.tc_expr(e, None);
                         }
+                    }
+                    // For a 1-signature call, if re-typing the arguments emitted
+                    // the real inner error, drop the duplicate "no signature..."
+                    // diagnostic that `overload_call_fits` added right before it.
+                    if self.errors.len() > after_fit
+                        && after_fit == before_fit + 1
+                        && self.a.fn_sets.get(set as usize).is_some_and(|s| s.len() == 1)
+                    {
+                        self.errors.remove(before_fit);
                     }
                     return Ty::Error;
                 }
@@ -9523,6 +9695,7 @@ impl<'a> Infer<'a> {
         if args.len() != flat.len() {
             return Ok(None);
         }
+        let errors_before = self.errors.len();
         let (fits, got) = self.overload_fit(&args, &overloads, Some((c, set, hint)), Some(c));
         if let Some(i) = fits {
             return Ok(Some(i));
@@ -9530,6 +9703,9 @@ impl<'a> Infer<'a> {
         // An argument already refused said so where it is; no signature
         // takes it, and saying that again is the same error twice.
         if got.iter().any(|g| matches!(g.inner(), Ty::Error)) {
+            return Err(());
+        }
+        if overloads.len() == 1 && self.errors.len() > errors_before {
             return Err(());
         }
         self.err_with(c.span, |me| {

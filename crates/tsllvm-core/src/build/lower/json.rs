@@ -42,21 +42,14 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let (rv, vty, vrepr) = self.expr(e)?;
         let v = self.materialise(rv, vty.clone(), vrepr);
-        // The spacing, which is a number or a string and goes over as both so
-        // the runtime needs no tag for which it was.
+        // The spacing, which is a number, a string, `undefined`/`null`, or a
+        // union of those, and goes over as both so the runtime needs no tag
+        // for which it was.
         let (num, text) = match space {
             Some(sp) => {
                 let (srv, sty, srepr) = self.expr(sp)?;
                 let s = self.materialise(srv, sty.clone(), srepr);
-                match sty.inner() {
-                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
-                        (Operand::Const(Const::F64(0f64.to_bits())), s)
-                    }
-                    _ => {
-                        let n = self.coerce(s, Ty::Num, srepr, Repr::F64);
-                        (n, Operand::Const(Const::Undef))
-                    }
-                }
+                self.json_space_operands(s, sty, srepr)
             }
             None => (
                 Operand::Const(Const::F64(0f64.to_bits())),
@@ -155,6 +148,116 @@ impl<'a> Builder<'a> {
         self.json_compact = outer;
         written?;
         Ok(self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64))
+    }
+
+    /// Split a `JSON.stringify` spacing operand (`number | string | undefined | null`,
+    /// or a `Sum`/`Opt` thereof) into the `(double space, TsString *text)` pair
+    /// `ts_json_begin` takes.
+    fn json_space_operands(
+        &mut self,
+        s: Operand,
+        sty: Ty,
+        srepr: Repr,
+    ) -> (Operand, Operand) {
+        if matches!(sty.inner(), Ty::Undef | Ty::Null | Ty::Void) {
+            return (
+                Operand::Const(Const::F64(0f64.to_bits())),
+                Operand::Const(Const::Undef),
+            );
+        }
+        if !sty.is_opt() {
+            match sty.inner() {
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                    return (Operand::Const(Const::F64(0f64.to_bits())), s);
+                }
+                Ty::Num | Ty::NumSet(_) => {
+                    let n = self.coerce(s, Ty::Num, srepr, Repr::F64);
+                    return (n, Operand::Const(Const::Undef));
+                }
+                _ => {}
+            }
+        }
+        let num_slot = self.temp(Ty::Num, Repr::F64);
+        let text_slot = self.temp(Ty::Str.opt(), Repr::F64);
+        self.emit(StmtKind::Assign(
+            Place::Local(num_slot),
+            RValue::Use(Operand::Const(Const::F64(0f64.to_bits()))),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Local(text_slot),
+            RValue::Use(Operand::Const(Const::Undef)),
+        ));
+        let done = self.fresh();
+        if sty.is_opt() {
+            let absent = self.is_nullish(s.clone(), &sty);
+            let present = self.fresh();
+            self.terminate(Term::If { cond: absent, then: done, else_: present });
+            self.start(present);
+        }
+        let inner = sty.inner().clone();
+        match inner {
+            Ty::Sum(_) => {
+                let slots = self.a.tagged_slots(&inner).unwrap_or_default();
+                if slots.is_empty() {
+                    self.terminate(Term::Goto(done));
+                } else {
+                    let tag = self.into_temp(RValue::SumTag(s.clone()), Ty::Num, Repr::Int);
+                    let bodies: Vec<_> = slots
+                        .into_iter()
+                        .map(|(m, slot, slot_tag)| (self.fresh(), m, slot, i64::from(slot_tag)))
+                        .collect();
+                    let arms = bodies.iter().map(|(bb, _, _, t)| (Const::Int(*t), *bb)).collect();
+                    self.terminate(Term::Switch { scrutinee: tag, arms, default: done });
+                    for (bb, member, slot, _) in bodies {
+                        self.start(bb);
+                        match member.inner() {
+                            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                                let read = RValue::SumGet {
+                                    value: s.clone(),
+                                    ty: member.clone(),
+                                    slot,
+                                };
+                                let (conv, _, _) =
+                                    self.convert(read, member, Repr::F64, &Ty::Str.opt(), Repr::F64);
+                                self.emit(StmtKind::Assign(Place::Local(text_slot), conv));
+                            }
+                            Ty::Num | Ty::NumSet(_) => {
+                                let read = RValue::SumGet {
+                                    value: s.clone(),
+                                    ty: member.clone(),
+                                    slot,
+                                };
+                                let (conv, _, _) =
+                                    self.convert(read, member, Repr::F64, &Ty::Num, Repr::F64);
+                                self.emit(StmtKind::Assign(Place::Local(num_slot), conv));
+                            }
+                            _ => {}
+                        }
+                        self.terminate(Term::Goto(done));
+                    }
+                }
+            }
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                let (conv, _, _) =
+                    self.convert(RValue::Use(s), sty, srepr, &Ty::Str.opt(), Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(text_slot), conv));
+                self.terminate(Term::Goto(done));
+            }
+            Ty::Num | Ty::NumSet(_) => {
+                let (conv, _, _) =
+                    self.convert(RValue::Use(s), sty, srepr, &Ty::Num, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(num_slot), conv));
+                self.terminate(Term::Goto(done));
+            }
+            _ => {
+                self.terminate(Term::Goto(done));
+            }
+        }
+        self.start(done);
+        (
+            Operand::Copy(Place::Local(num_slot)),
+            Operand::Copy(Place::Local(text_slot)),
+        )
     }
 
     /// One value, in whatever shape its type says.

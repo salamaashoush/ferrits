@@ -117,22 +117,83 @@ impl<'a> Infer<'a> {
     /// receiver's own members and the two symbols in it. This is the subset a
     /// parameter can be specialised on: a container whose element the type
     /// already names.
-    pub(super) fn iterable_elem(&self, t: &Ty) -> Option<Ty> {
+    pub(super) fn iterable_elem(&mut self, t: &Ty) -> Option<Ty> {
         match t.inner() {
             Ty::Array(e) | Ty::Set(e) | Ty::Gen(e, ..) | Ty::AsyncGen(e) | Ty::Iter(e) => Some((**e).clone()),
+            Ty::ArrayMin(arr, _) => {
+                let arr = (**arr).clone();
+                self.iterable_elem(&arr)
+            }
+            Ty::OpenTuple(o) => {
+                let arr = o.array.clone();
+                self.iterable_elem(&arr)
+            }
+            Ty::Tuple(items) => {
+                if items.is_empty() {
+                    return Some(Ty::Never);
+                }
+                if items.len() == 1 {
+                    return Some(items[0].clone());
+                }
+                let items: Vec<Ty> = items.iter().cloned().collect();
+                let mut parts = super::UnionParts::default();
+                for item in items {
+                    self.collect_member(item, &mut parts);
+                }
+                Some(self.assemble_union(Span::default(), parts))
+            }
             Ty::TypedArray(_) => Some(Ty::Num),
             Ty::Str => Some(Ty::Str),
             Ty::Map(k, v) => Some(Ty::tuple(vec![(**k).clone(), (**v).clone()])),
             Ty::SearchParams | Ty::Headers => Some(Ty::tuple(vec![Ty::Str, Ty::Str])),
             Ty::FormData(value) => Some(Ty::tuple(vec![Ty::Str, Ty::Sum(*value)])),
             Ty::MatchResult | Ty::TemplateStrings => Some(Ty::Str),
-            Ty::Class(c) => self.a.iterator_method(c, false).map(|(_, e)| e),
+            Ty::Class(c) => self.a.iterator_method(c, false).map(|(_, e)| e).or_else(|| {
+                let field = self
+                    .a
+                    .classes
+                    .get(c)?
+                    .field(super::ITERATOR)
+                    .map(|(_, f)| f.ty.clone())
+                    .or_else(|| self.a.proto_slot(c, super::ITERATOR).map(|(_, f)| f.ty))?;
+                let Ty::Fn(f) = field.inner() else { return None };
+                if f.min_args != 0 {
+                    return None;
+                }
+                match f.ret.inner() {
+                    Ty::Gen(e, ..) | Ty::Iter(e) => Some((**e).clone()),
+                    Ty::Class(it) => self.a.protocol_element(it, false),
+                    _ => None,
+                }
+            }),
+            Ty::Shape(_) | Ty::Iface(_) => {
+                let iter = self.a.iterator_of(t)?;
+                match iter.inner() {
+                    Ty::Gen(e, ..) | Ty::Iter(e) => Some((**e).clone()),
+                    Ty::Class(it) => self.a.protocol_element(it, false),
+                    Ty::Shape(_) | Ty::Iface(_) => {
+                        let proto = self.a.iteration_protocol(t)?;
+                        if proto.yielded.is_empty() {
+                            return None;
+                        }
+                        if proto.yielded.len() == 1 {
+                            return Some(proto.yielded[0].clone());
+                        }
+                        let mut parts = super::UnionParts::default();
+                        for y in proto.yielded {
+                            self.collect_member(y, &mut parts);
+                        }
+                        Some(self.assemble_union(Span::default(), parts))
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
 
     /// `iterable_elem` for a walk that cannot await a step.
-    pub(super) fn sync_iterable_elem(&self, t: &Ty) -> Option<Ty> {
+    pub(super) fn sync_iterable_elem(&mut self, t: &Ty) -> Option<Ty> {
         if matches!(t.inner(), Ty::AsyncGen(_)) {
             return None;
         }

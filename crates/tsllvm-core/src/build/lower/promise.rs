@@ -338,8 +338,17 @@ impl<'a> Builder<'a> {
             Ty::Fn(f) => f.params.first().cloned().unwrap_or(Ty::Unknown),
             _ => Ty::Class("Error".into()),
         };
+        // When `value` is `Ty::Void`, a `then` callback that declares a
+        // parameter receives `undefined` (`Ty::Undef`), whereas a 0-parameter
+        // callback receives no argument at all.
+        let then_takes_arg = matches!(kind, Reaction::Then)
+            && (*value != Ty::Void || matches!(ct.inner(), Ty::Fn(f) if !f.params.is_empty()));
+        let then_param = if *value == Ty::Void { Ty::Undef } else { value.clone() };
         let cb_ty = Ty::Fn(Arc::new(match kind {
-            Reaction::Then => crate::ty::FnTy::new(vec![value.clone()], handler_ret),
+            Reaction::Then => crate::ty::FnTy::new(
+                if then_takes_arg { vec![then_param.clone()] } else { Vec::new() },
+                handler_ret,
+            ),
             Reaction::Catch => crate::ty::FnTy::new(vec![reason.clone()], handler_ret),
             Reaction::Finally => crate::ty::FnTy::new(vec![], handler_ret),
             Reaction::Callback => self.callback_shape(value, &[], span)?,
@@ -355,8 +364,8 @@ impl<'a> Builder<'a> {
         let cb_ty = if chained {
             let params = match kind {
                 Reaction::Catch => vec![reason],
-                _ if *value == Ty::Void => Vec::new(),
-                _ => vec![value.clone()],
+                _ if !then_takes_arg => Vec::new(),
+                _ => vec![then_param],
             };
             Ty::Fn(Arc::new(crate::ty::FnTy::new(
                 params,
@@ -780,7 +789,8 @@ impl<'a> Builder<'a> {
         let answers = *result != Ty::Void;
         match kind {
             Reaction::Then => {
-                let args = if empty { Vec::new() } else { vec![raw] };
+                let takes_arg = matches!(cb_ty.inner(), Ty::Fn(f) if !f.params.is_empty());
+                let args = if empty && !takes_arg { Vec::new() } else { vec![raw] };
                 let n = args.len();
                 self.answer_with(Operand::Copy(Place::Local(cb)), cb_ty, args, n, result, chained)?;
             }

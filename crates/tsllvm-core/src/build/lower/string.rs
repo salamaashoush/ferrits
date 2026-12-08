@@ -183,34 +183,91 @@ pub fn raw<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     Ok(b.convert(call_rv, Ty::Str, Repr::F64, &cx.ty, cx.repr))
 }
 
-/// `String.prototype.{match, matchAll, search}` for string/omitted patterns.
+/// Convert a `string | RegExp | undefined` pattern operand into a `TsRegExp*`.
+fn pattern_to_regexp<'a>(
+    b: &mut Builder<'a>,
+    op: Operand,
+    ty: Ty,
+    repr: Repr,
+    flags: Operand,
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    if matches!(ty.inner(), Ty::Undef | Ty::Void) {
+        let empty = Operand::Const(Const::Str(b.intern("")));
+        let rv = b.rt_call("ts_regexp_new", vec![empty, flags], Ty::RegExp, Repr::F64);
+        return Ok((rv, Ty::RegExp, Repr::F64));
+    }
+    if ty.is_opt() {
+        let out = b.temp(Ty::RegExp, Repr::F64);
+        let nullish = b.is_nullish(op.clone(), &ty);
+        let (absent_bb, present_bb, join_bb) = (b.fresh(), b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: nullish, then: absent_bb, else_: present_bb });
+        b.start(absent_bb);
+        let empty = Operand::Const(Const::Str(b.intern("")));
+        let rv = b.rt_call("ts_regexp_new", vec![empty, flags.clone()], Ty::RegExp, Repr::F64);
+        b.emit(StmtKind::Assign(Place::Local(out), rv));
+        b.terminate(Term::Goto(join_bb));
+        b.start(present_bb);
+        let inner = ty.inner().clone();
+        let (urv, ut, ur) = b.convert(RValue::Use(op), ty, repr, &inner, Repr::F64);
+        let u = b.materialise(urv, ut.clone(), ur);
+        let (rv, _, _) = pattern_to_regexp(b, u, ut, ur, flags, span)?;
+        b.emit(StmtKind::Assign(Place::Local(out), rv));
+        b.terminate(Term::Goto(join_bb));
+        b.start(join_bb);
+        return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::RegExp, Repr::F64));
+    }
+    match ty.inner() {
+        Ty::RegExp => Ok((RValue::Use(op), Ty::RegExp, Repr::F64)),
+        Ty::Sum(_) => b.dispatch_members(op, &ty, Ty::RegExp, Repr::F64, span, |b, member_op, member_ty| {
+            pattern_to_regexp(b, member_op, member_ty, Repr::F64, flags.clone(), span)
+        }),
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+            let (srv, _, _) = b.convert(RValue::Use(op), ty, repr, &Ty::Str, Repr::F64);
+            let pat = b.materialise(srv, Ty::Str, Repr::F64);
+            let rv = b.rt_call("ts_regexp_new", vec![pat, flags], Ty::RegExp, Repr::F64);
+            Ok((rv, Ty::RegExp, Repr::F64))
+        }
+        _ => {
+            let pat = b.to_string_op(op, &ty, repr, span)?;
+            let rv = b.rt_call("ts_regexp_new", vec![pat, flags], Ty::RegExp, Repr::F64);
+            Ok((rv, Ty::RegExp, Repr::F64))
+        }
+    }
+}
+
+/// `String.prototype.{match, matchAll, search}` for string, `RegExp`,
+/// `string | RegExp`, or omitted patterns.
 ///
-/// Compiles `new RegExp(pattern, flags)` at run time and delegates to the
-/// dynamic regex matcher, matching Node.
+/// Compiles `new RegExp(pattern, flags)` at run time for strings and passes
+/// `TsRegExp*` values through directly, matching Node.
 pub fn pattern<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let name = cx.name().to_string();
     let recv = cx.receiver(b)?;
-    let pat = match cx.call.arguments.first().and_then(|a| a.as_expression()) {
+    let arg_expr = cx.call.arguments.first().and_then(|a| a.as_expression());
+    let recv = b.snapshot(recv, &Ty::Str, Repr::F64, b.rest_impure(std::iter::once(arg_expr)));
+    let flags = Operand::Const(Const::Str(b.intern(if name == "matchAll" { "g" } else { "" })));
+    let rx_rv = match arg_expr {
         Some(arg) => {
             let (rv, t, r) = b.expr(arg)?;
             let op = b.materialise(rv, t.clone(), r);
-            if matches!(t.inner(), Ty::Undef | Ty::Void) {
-                Operand::Const(Const::Str(b.intern("")))
-            } else {
-                b.to_string_op(op, &t, r, arg.span())?
-            }
+            pattern_to_regexp(b, op, t, r, flags, arg.span())?.0
         }
-        None => Operand::Const(Const::Str(b.intern(""))),
+        None => {
+            let empty = Operand::Const(Const::Str(b.intern("")));
+            b.rt_call("ts_regexp_new", vec![empty, flags], Ty::RegExp, Repr::F64)
+        }
     };
-    let flags = Operand::Const(Const::Str(b.intern(if name == "matchAll" { "g" } else { "" })));
-    let rx_rv = b.rt_call("ts_regexp_new", vec![pat, flags], Ty::RegExp, Repr::F64);
     let rx = b.materialise(rx_rv, Ty::RegExp, Repr::F64);
     let fnref = Operand::Const(Const::Undef);
-    let rv = match name.as_str() {
-        "search" => b.rt_call("ts_re_search", vec![recv, fnref, rx], cx.ty.clone(), cx.repr),
+    match name.as_str() {
+        "search" => {
+            let rv = b.rt_call("ts_re_search", vec![recv, fnref, rx], Ty::Num, Repr::F64);
+            Ok(b.convert(rv, Ty::Num, Repr::F64, &cx.ty, cx.repr))
+        }
         "matchAll" => {
             b.runtime_array(&Ty::MatchResult, "matchAll", cx.span)?;
-            b.rt_call(
+            let rv = b.rt_call(
                 "ts_re_match_iter",
                 vec![
                     recv,
@@ -221,13 +278,277 @@ pub fn pattern<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 ],
                 cx.ty.clone(),
                 cx.repr,
-            )
+            );
+            Ok((rv, cx.ty, cx.repr))
         }
         "match" => {
             b.runtime_array(&Ty::Str, "match", cx.span)?;
-            b.rt_call("ts_re_match_dyn", vec![recv, rx], cx.ty.clone(), cx.repr)
+            let rv = b.rt_call("ts_re_match_dyn", vec![recv, rx], cx.ty.clone(), cx.repr);
+            Ok((rv, cx.ty, cx.repr))
         }
-        other => return err(b.file, cx.span, format!("unexpected string pattern method `{other}`")),
+        other => err(b.file, cx.span, format!("unexpected string pattern method `{other}`")),
+    }
+}
+
+fn split_with_rx<'a>(
+    b: &mut Builder<'a>,
+    recv: Operand,
+    rx: Operand,
+    limit: Operand,
+    has_limit: bool,
+    arr_ty: Ty,
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    b.runtime_array(&Ty::Str, "split", span)?;
+    let fnref = Operand::Const(Const::Undef);
+    let rv = b.rt_call("ts_re_split", vec![recv, fnref, rx], arr_ty.clone(), Repr::F64);
+    if !has_limit {
+        return Ok((rv, arr_ty, Repr::F64));
+    }
+    let res = b.materialise(rv, arr_ty.clone(), Repr::F64);
+    let out = b.temp(arr_ty.clone(), Repr::F64);
+    let apply = b.into_temp(
+        RValue::Binary(BinOp::Ge, limit.clone(), Operand::Const(Const::F64(0.0f64.to_bits()))),
+        Ty::Bool,
+        Repr::Int,
+    );
+    let (cut_bb, keep_bb, join_bb) = (b.fresh(), b.fresh(), b.fresh());
+    b.terminate(Term::If { cond: apply, then: cut_bb, else_: keep_bb });
+    b.start(cut_bb);
+    let sliced = b.rt_call(
+        "ts_array_slice",
+        vec![
+            res.clone(),
+            Operand::Const(Const::F64(0.0f64.to_bits())),
+            limit,
+            Operand::Const(Const::Bool(true)),
+        ],
+        arr_ty.clone(),
+        Repr::F64,
+    );
+    b.emit(StmtKind::Assign(Place::Local(out), sliced));
+    b.terminate(Term::Goto(join_bb));
+    b.start(keep_bb);
+    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(res)));
+    b.terminate(Term::Goto(join_bb));
+    b.start(join_bb);
+    Ok((RValue::Use(Operand::Copy(Place::Local(out))), arr_ty, Repr::F64))
+}
+
+/// `String.prototype.split(separator, limit?)` accepting `string`, `RegExp`,
+/// or `string | RegExp`.
+pub fn split<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let Some(pat_expr) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, "`split` needs a separator");
     };
-    Ok((rv, cx.ty, cx.repr))
+    let limit_expr = cx.call.arguments.get(1).and_then(|a| a.as_expression());
+    let recv = b.snapshot(
+        recv,
+        &Ty::Str,
+        Repr::F64,
+        b.rest_impure([Some(pat_expr), limit_expr].into_iter()),
+    );
+    let (prv, pty, pr) = b.expr(pat_expr)?;
+    let pat = b.materialise(prv, pty.clone(), pr);
+    let pat = b.snapshot(pat, &pty, pr, b.rest_impure(std::iter::once(limit_expr)));
+    let (limit, has_limit) = match limit_expr {
+        None => (Operand::Const(Const::F64((-1.0f64).to_bits())), false),
+        Some(le) => {
+            let (lrv, lty, lr) = b.expr(le)?;
+            if matches!(lty.inner(), Ty::Undef | Ty::Void) {
+                let _ = b.materialise(lrv, lty, lr);
+                (Operand::Const(Const::F64((-1.0f64).to_bits())), false)
+            } else if lty.is_opt() {
+                let lop = b.materialise(lrv, lty.clone(), lr);
+                let lim_out = b.temp(Ty::Num, Repr::F64);
+                let absent = b.is_nullish(lop.clone(), &lty);
+                let (none_bb, some_bb, join_bb) = (b.fresh(), b.fresh(), b.fresh());
+                b.terminate(Term::If { cond: absent, then: none_bb, else_: some_bb });
+                b.start(none_bb);
+                b.emit(StmtKind::Assign(
+                    Place::Local(lim_out),
+                    RValue::Use(Operand::Const(Const::F64((-1.0f64).to_bits()))),
+                ));
+                b.terminate(Term::Goto(join_bb));
+                b.start(some_bb);
+                let (nrv, _, _) = b.convert(RValue::Use(lop), lty, lr, &Ty::Num, Repr::F64);
+                b.emit(StmtKind::Assign(Place::Local(lim_out), nrv));
+                b.terminate(Term::Goto(join_bb));
+                b.start(join_bb);
+                (Operand::Copy(Place::Local(lim_out)), true)
+            } else {
+                let (nrv, nt, nr) = b.convert(lrv, lty, lr, &Ty::Num, Repr::F64);
+                (b.materialise(nrv, nt, nr), true)
+            }
+        }
+    };
+    let arr_ty = Ty::Array(Arc::new(Ty::Str));
+    let (rv, rt, rr) = match pty.inner() {
+        Ty::RegExp => split_with_rx(b, recv, pat, limit, has_limit, arr_ty, cx.span)?,
+        Ty::Sum(_) => b.dispatch_members(pat, &pty, arr_ty.clone(), Repr::F64, cx.span, |b, member_op, member_ty| {
+            match member_ty.inner() {
+                Ty::RegExp => split_with_rx(
+                    b,
+                    recv.clone(),
+                    member_op,
+                    limit.clone(),
+                    has_limit,
+                    arr_ty.clone(),
+                    cx.span,
+                ),
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ok((
+                    b.rt_call(
+                        "ts_str_split",
+                        vec![recv.clone(), member_op, limit.clone()],
+                        arr_ty.clone(),
+                        Repr::F64,
+                    ),
+                    arr_ty.clone(),
+                    Repr::F64,
+                )),
+                _ => {
+                    let (srv, _, _) = b.convert(RValue::Use(member_op), member_ty, Repr::F64, &Ty::Str, Repr::F64);
+                    let sep = b.materialise(srv, Ty::Str, Repr::F64);
+                    Ok((
+                        b.rt_call(
+                            "ts_str_split",
+                            vec![recv.clone(), sep, limit.clone()],
+                            arr_ty.clone(),
+                            Repr::F64,
+                        ),
+                        arr_ty.clone(),
+                        Repr::F64,
+                    ))
+                }
+            }
+        })?,
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => (
+            b.rt_call("ts_str_split", vec![recv, pat, limit], arr_ty.clone(), Repr::F64),
+            arr_ty,
+            Repr::F64,
+        ),
+        _ => {
+            let (srv, _, _) = b.convert(RValue::Use(pat), pty, pr, &Ty::Str, Repr::F64);
+            let sep = b.materialise(srv, Ty::Str, Repr::F64);
+            (
+                b.rt_call("ts_str_split", vec![recv, sep, limit], arr_ty.clone(), Repr::F64),
+                arr_ty,
+                Repr::F64,
+            )
+        }
+    };
+    Ok(b.convert(rv, rt, rr, &cx.ty, cx.repr))
+}
+
+fn replace_with_rx<'a>(
+    b: &mut Builder<'a>,
+    recv: Operand,
+    rx: Operand,
+    with: Operand,
+    all: bool,
+) -> (RValue, Ty, Repr) {
+    let global = if all {
+        Operand::Const(Const::Bool(true))
+    } else {
+        let g = b.rt_call("ts_regexp_global", vec![rx.clone()], Ty::Bool, Repr::Int);
+        b.into_temp(g, Ty::Bool, Repr::Int)
+    };
+    let fnref = Operand::Const(Const::Undef);
+    let rv = b.rt_call(
+        "ts_re_replace",
+        vec![
+            recv,
+            fnref,
+            rx,
+            Operand::Const(Const::Int(0)),
+            with,
+            global,
+            Operand::Const(Const::Undef),
+        ],
+        Ty::Str,
+        Repr::F64,
+    );
+    (rv, Ty::Str, Repr::F64)
+}
+
+/// `String.prototype.{replace, replaceAll}(searchValue, replaceValue)`
+/// accepting `string`, `RegExp`, or `string | RegExp`.
+pub fn replace<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
+    let all = cx.name() == "replaceAll";
+    let recv = cx.receiver(b)?;
+    let Some(pat_expr) = cx.call.arguments.first().and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("`{}` needs a pattern", cx.name()));
+    };
+    let Some(rep_expr) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
+        return err(b.file, cx.span, format!("`{}` needs a replacement", cx.name()));
+    };
+    let recv = b.snapshot(
+        recv,
+        &Ty::Str,
+        Repr::F64,
+        b.rest_impure([Some(pat_expr), Some(rep_expr)].into_iter()),
+    );
+    let (prv, pty, pr) = b.expr(pat_expr)?;
+    let pat = b.materialise(prv, pty.clone(), pr);
+    let pat = b.snapshot(pat, &pty, pr, b.rest_impure(std::iter::once(Some(rep_expr))));
+    let (rrv, rt, rr) = b.expr_as(rep_expr, &Ty::Str, Repr::F64)?;
+    let with = b.materialise(rrv, rt, rr);
+    let (rv, out_ty, out_r) = match pty.inner() {
+        Ty::RegExp => replace_with_rx(b, recv, pat, with, all),
+        Ty::Sum(_) => b.dispatch_members(pat, &pty, Ty::Str, Repr::F64, cx.span, |b, member_op, member_ty| {
+            match member_ty.inner() {
+                Ty::RegExp => Ok(replace_with_rx(b, recv.clone(), member_op, with.clone(), all)),
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ok((
+                    b.rt_call(
+                        "ts_str_replace",
+                        vec![recv.clone(), member_op, with.clone(), Operand::Const(Const::Bool(all))],
+                        Ty::Str,
+                        Repr::F64,
+                    ),
+                    Ty::Str,
+                    Repr::F64,
+                )),
+                _ => {
+                    let (srv, _, _) = b.convert(RValue::Use(member_op), member_ty, Repr::F64, &Ty::Str, Repr::F64);
+                    let from = b.materialise(srv, Ty::Str, Repr::F64);
+                    Ok((
+                        b.rt_call(
+                            "ts_str_replace",
+                            vec![recv.clone(), from, with.clone(), Operand::Const(Const::Bool(all))],
+                            Ty::Str,
+                            Repr::F64,
+                        ),
+                        Ty::Str,
+                        Repr::F64,
+                    ))
+                }
+            }
+        })?,
+        Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => (
+            b.rt_call(
+                "ts_str_replace",
+                vec![recv, pat, with, Operand::Const(Const::Bool(all))],
+                Ty::Str,
+                Repr::F64,
+            ),
+            Ty::Str,
+            Repr::F64,
+        ),
+        _ => {
+            let (srv, _, _) = b.convert(RValue::Use(pat), pty, pr, &Ty::Str, Repr::F64);
+            let from = b.materialise(srv, Ty::Str, Repr::F64);
+            (
+                b.rt_call(
+                    "ts_str_replace",
+                    vec![recv, from, with, Operand::Const(Const::Bool(all))],
+                    Ty::Str,
+                    Repr::F64,
+                ),
+                Ty::Str,
+                Repr::F64,
+            )
+        }
+    };
+    Ok(b.convert(rv, out_ty, out_r, &cx.ty, cx.repr))
 }

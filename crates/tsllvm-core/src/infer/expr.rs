@@ -178,7 +178,8 @@ impl<'a> Infer<'a> {
                 );
                 Ty::Num
             }
-            Ty::Unknown | Ty::Any if self.graph.unit(self.file).program.source_type.is_javascript() => {
+            Ty::Any => Ty::Any,
+            Ty::Unknown if self.graph.unit(self.file).program.source_type.is_javascript() => {
                 Ty::Any
             }
             other => {
@@ -1343,16 +1344,20 @@ impl<'a> Infer<'a> {
                     // What the binding holds here, read off the flow graph:
                     // its declared type, narrowed by every test and store on
                     // the paths into this read.
-                    if let Some(declared) = self.var_ty_of(s).cloned()
-                        && let Some(t) = self.flow_ty(e, &declared)
-                        && t != declared
-                        && !(self.a.boxed.contains(&s) && is_unit(&t))
-                        && !(matches!(t, Ty::Undef | Ty::Null)
-                            && !matches!(hint, Some(Ty::Undef | Ty::Null | Ty::Void))
-                            && hint.is_none_or(|want| self.compatible(&declared, want))
-                            && !self.const_initialised_absent(s))
-                    {
-                        return t;
+                    if let Some(declared) = self.var_ty_of(s).cloned() {
+                        if declared == Ty::Never {
+                            return Ty::Never;
+                        }
+                        if let Some(t) = self.flow_ty(e, &declared)
+                            && t != declared
+                            && !(self.a.boxed.contains(&s) && is_unit(&t))
+                            && !(matches!(t, Ty::Undef | Ty::Null)
+                                && !matches!(hint, Some(Ty::Undef | Ty::Null | Ty::Void))
+                                && hint.is_none_or(|want| self.compatible(&declared, want))
+                                && !self.const_initialised_absent(s))
+                        {
+                            return t;
+                        }
                     }
                     // A position wanting a literal reads the literal a binding
                     // holds, `{ version: VERSION }` under `version: 1`, where
@@ -1856,7 +1861,7 @@ impl<'a> Infer<'a> {
                 }
                 let lt = self.tc_expr(&l.left, hint);
                 if !(lt.is_bool() || lt.is_num() || lt.is_str() || lt.is_opt() || lt.is_ptr())
-                    && lt != Ty::Error
+                    && !matches!(lt, Ty::Error | Ty::Never)
                     && !(lt == Ty::Void && l.operator == LogicalOperator::Coalesce)
                 {
                     let shown = self.a.show(&lt).to_string();
@@ -3094,7 +3099,14 @@ impl<'a> Infer<'a> {
                                 self.err(computed.span(), format!("a record's key is a string or a number, found `{k}`"));
                             }
                         }
-                        let got = self.tc_expr(&pr.value, Some(&v));
+                        let got = if let Some(f) = literal_method(pr) {
+                            let dict_ty = Ty::Dict(Arc::new(v.clone()));
+                            let ty = self.literal_method_ty(f, Some(&v), &dict_ty);
+                            self.set_ty(pr.value.node_id(), ty.clone());
+                            ty
+                        } else {
+                            self.tc_expr(&pr.value, Some(&v))
+                        };
                         self.check(pr.value.span(), &got, &v);
                     }
                     return Ty::Dict(Arc::new(v));
@@ -3698,6 +3710,68 @@ impl<'a> Infer<'a> {
                     Ty::Error
                 }
             },
+            Expression::TSInstantiationExpression(inst) => {
+                let explicit: Vec<Ty> = inst
+                    .type_arguments
+                    .params
+                    .iter()
+                    .map(|p| self.resolve(p))
+                    .collect();
+                let generic_target = match inst.expression.without_parentheses() {
+                    Expression::Identifier(id) => self.sym_of(id).and_then(|s| {
+                        if self.var_ty_of(s).is_none() && self.fn_sig(id.name.as_str()).is_none() {
+                            self.generic_fns[self.file as usize].get(id.name.as_str()).cloned()
+                        } else {
+                            None
+                        }
+                    }),
+                    Expression::StaticMemberExpression(member) => {
+                        let prop = member.property.name.as_str();
+                        let target_file = match self.module_of(&member.object) {
+                            Some(Dep::File(f)) => Some(f),
+                            Some(Dep::Builtin(m)) => self.overlay_member(m, prop),
+                            _ => None,
+                        };
+                        target_file.and_then(|file| {
+                            self.reached(file, prop, member.span);
+                            self.exports[file as usize]
+                                .get(prop)
+                                .and_then(|e| e.generic_fn.clone())
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(g) = generic_target {
+                    let save = self.file;
+                    self.file = g.file;
+                    let mut seed: HashMap<String, Ty> =
+                        g.params.iter().map(|p| (p.name.clone(), Ty::Unknown)).collect();
+                    for (p, arg) in g.params.iter().zip(&explicit) {
+                        seed.insert(p.name.clone(), arg.clone());
+                    }
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let mut once = self.bind_own_params(&g.params, seed, true);
+                    for (p, arg) in g.params.iter().zip(&explicit) {
+                        once.insert(p.name.clone(), arg.clone());
+                    }
+                    let mut args = self.bind_own_params(&g.params, once, false);
+                    for (p, arg) in g.params.iter().zip(&explicit) {
+                        args.insert(p.name.clone(), arg.clone());
+                    }
+                    self.quiet = quiet;
+                    self.file = save;
+                    if let Some(key) = self.instantiate_fn(&g, args, &[])
+                        && let Some(sig) = self.a.fns.get(&key).cloned()
+                    {
+                        self.a.fn_value.insert((self.scope, inst.node_id()), key.clone());
+                        self.a
+                            .fn_value
+                            .insert((self.scope, inst.expression.without_parentheses().node_id()), key);
+                        return Ty::Fn(Arc::new(sig.as_value()));
+                    }
+                }
+                self.tc_expr(&inst.expression, hint)
+            }
             other => {
                 let what = match other {
                     Expression::ClassExpression(_) => Some(
@@ -4453,6 +4527,9 @@ impl<'a> Infer<'a> {
                 let both_numeric = numeric_orderable(&l) && numeric_orderable(&r);
                 let both_bool = l.is_bool() && r.is_bool();
                 let both_str = l.is_str() && r.is_str();
+                let both_date_or_num = (l == Ty::Date && r == Ty::Date)
+                    || (l == Ty::Date && r.is_num())
+                    || (l.is_num() && r == Ty::Date);
                 let dynamic_side = |this: &mut Self, t: &Ty, id: NodeId| {
                     *t == Ty::Any
                         || (*t.inner() == Ty::Unknown
@@ -4465,7 +4542,12 @@ impl<'a> Infer<'a> {
                 if dynamic_orderable {
                     self.compatible(&l, &Ty::Unknown);
                     self.compatible(&r, &Ty::Unknown);
-                } else if !both_numeric && !both_bool && !both_str && !(l == Ty::BigInt && r == Ty::BigInt) {
+                } else if !both_numeric
+                    && !both_bool
+                    && !both_str
+                    && !both_date_or_num
+                    && !(l == Ty::BigInt && r == Ty::BigInt)
+                {
                     self.err(b.span, format!("cannot compare `{}` with `{}`", self.a.show(&l), self.a.show(&r)));
                 }
                 Ty::Bool
@@ -4528,6 +4610,13 @@ impl<'a> Infer<'a> {
                         .iter()
                         .map(|m| match m {
                             Ty::Class(c) => self.a.classes.get(c).map(|ci| ci.methods.contains_key(key)),
+                            Ty::Shape(i) | Ty::Iface(i) => self.a.shapes.get(*i as usize).and_then(|sh| {
+                                match sh.field(key) {
+                                    Some((_, f)) if f.optional => None,
+                                    Some(_) => Some(true),
+                                    None => Some(false),
+                                }
+                            }),
                             other => crate::ty::walked(other, asynchronous),
                         })
                         .collect();
@@ -5012,8 +5101,13 @@ impl<'a> Infer<'a> {
                     let (_, name) = self.keyed_name(&m.expression);
                     if let Some(name) = name {
                         if matches!(receiver.inner(), Ty::Fn(_)) { self.check_function_property(&name, m.span); }
-                    } else { self.err(m.span, "this property operation needs a known key"); }
-                    return Ty::Unknown;
+                        return Ty::Unknown;
+                    }
+                    // No statically known key (e.g. `(cont as any)[symbol] = cont`):
+                    // undo the `cast_reads` marker, record the receiver for boxing,
+                    // and fall through to `any_writes`.
+                    self.a.cast_reads.remove(&m.node_id());
+                    let _ = self.compatible(&receiver, &Ty::Unknown);
                 }
                 let obj = self.tc_expr(&m.object, None);
                 if self.is_any_node(m.object.node_id(), &obj) {

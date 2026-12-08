@@ -1277,17 +1277,18 @@ impl<'a> Builder<'a> {
         let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) else {
             return err(self.file, span, format!("`Array.{prop}` needs a callback"));
         };
-        // reduce takes its seed second, and it is evaluated before the loop.
+        // reduce takes its optional seed second, and it is evaluated before the loop.
         let seed = match prop {
             "reduce" | "reduceRight" => match c.arguments.get(1).and_then(|a| a.as_expression()) {
                 Some(e) => {
                     let (rv, t, r) = self.expr_as(e, &ty, repr)?;
                     Some(self.materialise(rv, t, r))
                 }
-                None => return err(self.file, span, "`Array.reduce` without a seed is not supported yet"),
+                None => None,
             },
             _ => None,
         };
+        let seedless = matches!(prop, "reduce" | "reduceRight") && seed.is_none();
         // `filter(Boolean)` names the global rather than a value: there is no
         // closure to build, so the loop asks the element for its truth where
         // it would have called one. `Analysis::boolean_preds` is what the
@@ -1383,10 +1384,49 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
             }
             "reduce" | "reduceRight" => {
-                self.emit(StmtKind::Assign(
-                    Place::Local(out),
-                    RValue::Use(seed.expect("reduce has a seed")),
-                ));
+                if let Some(seed_op) = seed {
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(seed_op)));
+                } else {
+                    let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
+                    let empty = self.into_temp(
+                        RValue::Binary(BinOp::Eq, len.clone(), Operand::Const(Const::Int(0))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let throw_b = self.fresh();
+                    let ok_b = self.fresh();
+                    self.terminate(Term::If { cond: empty, then: throw_b, else_: ok_b });
+                    self.start(throw_b);
+                    let msg = self.intern("Reduce of empty array with no initial value");
+                    let call = self.rt_call(
+                        "ts_type_error",
+                        vec![Operand::Const(Const::Str(msg))],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(call));
+                    self.terminate(Term::Unreachable);
+                    self.start(ok_b);
+                    let first_idx = if prop == "reduceRight" {
+                        self.into_temp(
+                            RValue::Binary(BinOp::Sub, len, Operand::Const(Const::Int(1))),
+                            Ty::Num,
+                            Repr::Int,
+                        )
+                    } else {
+                        Operand::Const(Const::Int(0))
+                    };
+                    let load = RValue::Load(Place::Index {
+                        base,
+                        index: Box::new(first_idx),
+                    });
+                    let (load, item_ty, item_repr) = match recv_prim {
+                        Some(p) => self.elem_after_load(p, load),
+                        None => (load, elem_ty.clone(), elem_repr),
+                    };
+                    let (conv, _, _) = self.convert(load, item_ty, item_repr, &acc_ty, acc_repr);
+                    self.emit(StmtKind::Assign(Place::Local(out), conv));
+                }
             }
             "some" | "every" => {
                 self.emit(StmtKind::Assign(
@@ -1432,12 +1472,12 @@ impl<'a> Builder<'a> {
         let start = if backward {
             let len = self.into_temp(RValue::Len(recv.clone()), Ty::Num, Repr::Int);
             self.into_temp(
-                RValue::Binary(BinOp::Sub, len, Operand::Const(Const::Int(1))),
+                RValue::Binary(BinOp::Sub, len, Operand::Const(Const::Int(if seedless { 2 } else { 1 }))),
                 Ty::Num,
                 Repr::Int,
             )
         } else {
-            Operand::Const(Const::Int(0))
+            Operand::Const(Const::Int(if seedless { 1 } else { 0 }))
         };
         self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(start)));
         let head = self.fresh();
@@ -1589,7 +1629,8 @@ impl<'a> Builder<'a> {
                 ));
             }
             "reduce" | "reduceRight" => {
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                let (conv, _, _) = self.convert(rv, cb_ret, Repr::F64, &acc_ty, acc_repr);
+                self.emit(StmtKind::Assign(Place::Local(out), conv));
             }
             "forEach" if cb_ret != Ty::Void => {
                 self.into_temp(rv, cb_ret, Repr::F64);
@@ -1669,13 +1710,18 @@ impl<'a> Builder<'a> {
                     }
                     "find" | "findLast" => {
                         // find stops at the first hit and yields the element.
-                        let (widened, _, _) = self.convert(
-                            RValue::Use(item),
-                            elem_ty,
-                            elem_repr,
-                            &ty,
-                            repr,
-                        );
+                        // When a type predicate narrowed `S | undefined` from a
+                        // wider element `E`, narrow `item` from `E` to `S` first
+                        // (matching `filter`) before wrapping into `S | undefined`.
+                        let (narrowed, nt, nr) = if let Ty::Opt(inner, n) = &ty
+                            && !n.null
+                            && inner.as_ref() != &elem_ty
+                        {
+                            self.convert(RValue::Use(item), elem_ty, elem_repr, inner, Repr::F64)
+                        } else {
+                            (RValue::Use(item), elem_ty, elem_repr)
+                        };
+                        let (widened, _, _) = self.convert(narrowed, nt, nr, &ty, repr);
                         self.emit(StmtKind::Assign(Place::Local(out), widened));
                         self.terminate(Term::Goto(exit));
                     }
