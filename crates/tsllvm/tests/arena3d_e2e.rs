@@ -72,6 +72,39 @@ fn parse_kv(line: &str, key: &str) -> Option<String> {
         .find_map(|tok| tok.strip_prefix(&prefix).map(str::to_string))
 }
 
+fn assert_valid_png_128x128(path: &Path) {
+    assert!(path.is_file(), "expected minimap PNG at {}", path.display());
+    let bytes = std::fs::read(path).expect("read minimap PNG");
+    assert!(
+        bytes.len() > 400,
+        "minimap PNG {} unexpectedly small ({} bytes)",
+        path.display(),
+        bytes.len()
+    );
+    assert_eq!(
+        &bytes[..8],
+        b"\x89PNG\r\n\x1a\n",
+        "minimap PNG {} missing PNG magic header",
+        path.display()
+    );
+    assert_eq!(
+        &bytes[12..16],
+        b"IHDR",
+        "minimap PNG {} missing IHDR chunk",
+        path.display()
+    );
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    assert_eq!(
+        (width, height),
+        (128, 128),
+        "minimap PNG {} expected 128x128 IHDR, got {}x{}",
+        path.display(),
+        width,
+        height
+    );
+}
+
 #[test]
 fn arena3d_multiplayer_e2e_and_wasm32_browser() {
     let root = repo_root();
@@ -83,6 +116,7 @@ fn arena3d_multiplayer_e2e_and_wasm32_browser() {
 
     let server_bin = tmp.path().join("arena3d_server");
     let client_bin = tmp.path().join("arena3d_client");
+    let minimap_png = tmp.path().join("minimap.png");
 
     // 1. Compile authoritative server & desktop/headless client with --release --rc-check.
     build_tsllvm(&server_src, &server_bin, &["--release", "--rc-check"]);
@@ -137,14 +171,16 @@ fn arena3d_multiplayer_e2e_and_wasm32_browser() {
         }
     };
 
-    // 3. Spawn two real headless client processes connected to the live server.
+    // 3. Spawn two real headless client processes connected to the live server (`p1` writes minimap PNG).
     let url = format!("ws://127.0.0.1:{port}/arena");
+    let minimap_flag = format!("--minimap={}", minimap_png.display());
     let p1_child = Command::new(&client_bin)
         .args([
             "--headless",
             &format!("--url={url}"),
             "--ticks=40",
             "--name=p1",
+            &minimap_flag,
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -170,7 +206,7 @@ fn arena3d_multiplayer_e2e_and_wasm32_browser() {
     let server_stdout_str = stdout_thread.join().expect("join server stdout");
     let server_stderr_str = stderr_thread.join().expect("join server stderr");
 
-    // 4. Verify both clients exited cleanly with 0 RC leaks and valid multiplayer physics + LZ4 stats.
+    // 4. Verify both clients exited cleanly with 0 RC leaks and valid physics, LZ4, RTT, interpolation, & minimap stats.
     for (name, output) in [("p1", &p1_out), ("p2", &p2_out)] {
         let out_str = String::from_utf8_lossy(&output.stdout);
         let err_str = String::from_utf8_lossy(&output.stderr);
@@ -207,20 +243,49 @@ fn arena3d_multiplayer_e2e_and_wasm32_browser() {
             .expect("ratio")
             .parse()
             .expect("ratio f64");
+        let pings: usize = parse_kv(ok_line, "pings")
+            .expect("pings")
+            .parse()
+            .expect("pings usize");
+        let rtt_ms: f64 = parse_kv(ok_line, "rttMs")
+            .expect("rttMs")
+            .parse()
+            .expect("rttMs f64");
+        let interp: usize = parse_kv(ok_line, "interp")
+            .expect("interp")
+            .parse()
+            .expect("interp usize");
+        let minimap_bytes: usize = parse_kv(ok_line, "minimapPng")
+            .expect("minimapPng")
+            .parse()
+            .expect("minimapPng usize");
 
         assert!(snapshots >= 40, "client {name} received too few snapshots: {ok_line}");
         assert!(bodies >= 24, "client {name} expected >= 24 bodies: {ok_line}");
         assert!(
-            max_disp > 0.05,
-            "client {name} saw insufficient 3D physics motion: {ok_line}"
+            max_disp > 0.5,
+            "client {name} saw insufficient 3D physics motion (<= 0.5): {ok_line}"
         );
         assert!(
             ratio < 0.85,
             "client {name} LZ4 compression ratio >= 0.85: {ok_line}"
         );
+        assert!(pings >= 2, "client {name} exchanged too few RTT pings (< 2): {ok_line}");
+        assert!(
+            (0.0..500.0).contains(&rtt_ms),
+            "client {name} RTT out of expected [0, 500) ms range: {ok_line}"
+        );
+        assert!(interp > 0, "client {name} computed 0 interpolated frames: {ok_line}");
+        assert!(
+            minimap_bytes > 400,
+            "client {name} rendered minimap PNG too small: {ok_line}"
+        );
     }
 
-    // 5. Verify server exited cleanly with 0 RC leaks and served both players.
+    // 5. Verify p1's `--minimap=<tmp>/minimap.png` is a real 128x128 PNG on disk.
+    assert_valid_png_128x128(&minimap_png);
+
+    // 6. Verify server exited cleanly with 0 RC leaks and served both players + pings.
     assert!(
         server_status.success(),
         "server failed (exit {:?}):\nstdout:\n{server_stdout_str}\nstderr:\n{server_stderr_str}",
@@ -250,14 +315,22 @@ fn arena3d_multiplayer_e2e_and_wasm32_browser() {
         .expect("ratio")
         .parse()
         .expect("ratio f64");
+    let srv_pings: usize = parse_kv(srv_line, "pings")
+        .expect("pings")
+        .parse()
+        .expect("pings usize");
     assert_eq!(srv_ticks, 90, "server tick count mismatch: {srv_line}");
     assert_eq!(srv_max_players, 2, "server should have seen 2 players: {srv_line}");
     assert!(
         srv_ratio < 0.85,
         "server LZ4 compression ratio >= 0.85: {srv_line}"
     );
+    assert!(
+        srv_pings >= 4,
+        "server should have answered >= 4 RTT pings across p1 & p2: {srv_line}"
+    );
 
-    // 6. Compile examples/arena3d/browser_client.ts for --target wasm32-browser.
+    // 7. Compile examples/arena3d/browser_client.ts for --target wasm32-browser.
     let web_dir = tmp.path().join("arena3d_web");
     std::fs::create_dir_all(&web_dir).expect("create web out dir");
     let wasm_out = web_dir.join("arena3d.wasm");
@@ -288,4 +361,61 @@ fn arena3d_multiplayer_e2e_and_wasm32_browser() {
         "expected non-empty {} browser entry page",
         html.display()
     );
+
+    // 8. Execute the wasm32-browser build in headless Chrome and verify BROWSER_SIM_OK + stb_image + DOM.
+    let browser_run = Command::new(tsllvm_bin())
+        .current_dir(&root)
+        .env("TSLLVM_HEADLESS", "1")
+        .args([
+            "run",
+            "--release",
+            "--target",
+            "wasm32-browser",
+            "examples/arena3d/browser_client.ts",
+        ])
+        .output()
+        .expect("spawn tsllvm run --target wasm32-browser");
+    let browser_stdout = String::from_utf8_lossy(&browser_run.stdout);
+    let browser_stderr = String::from_utf8_lossy(&browser_run.stderr);
+    assert!(
+        browser_run.status.success(),
+        "wasm32-browser run failed (exit {:?}):\nstdout:\n{browser_stdout}\nstderr:\n{browser_stderr}",
+        browser_run.status.code(),
+    );
+    let sim_line = browser_stdout
+        .lines()
+        .find(|l| l.starts_with("BROWSER_SIM_OK "))
+        .unwrap_or_else(|| {
+            panic!(
+                "browser client missing BROWSER_SIM_OK line:\nstdout:\n{browser_stdout}\nstderr:\n{browser_stderr}"
+            )
+        });
+    let browser_bodies: usize = parse_kv(sim_line, "bodies")
+        .expect("bodies")
+        .parse()
+        .expect("bodies usize");
+    let browser_ratio: f64 = parse_kv(sim_line, "ratio")
+        .expect("ratio")
+        .parse()
+        .expect("ratio f64");
+    let stb_png: usize = parse_kv(sim_line, "stbPng")
+        .expect("stbPng")
+        .parse()
+        .expect("stbPng usize");
+    let thumb_png: usize = parse_kv(sim_line, "thumbPng")
+        .expect("thumbPng")
+        .parse()
+        .expect("thumbPng usize");
+    let iso_png: usize = parse_kv(sim_line, "isoPng")
+        .expect("isoPng")
+        .parse()
+        .expect("isoPng usize");
+    let dom_status = parse_kv(sim_line, "dom").expect("dom");
+
+    assert!(browser_bodies >= 24, "browser sim expected >= 24 bodies: {sim_line}");
+    assert!(browser_ratio < 0.85, "browser LZ4 ratio >= 0.85: {sim_line}");
+    assert!(stb_png > 400, "browser stb_image PNG too small: {sim_line}");
+    assert!(thumb_png > 100, "browser stb_image thumbnail PNG too small: {sim_line}");
+    assert!(iso_png > 400, "browser isometric PNG too small: {sim_line}");
+    assert_eq!(dom_status, "ok", "browser DOM viewport failed to mount: {sim_line}");
 }

@@ -1,9 +1,10 @@
 // Authoritative 60 Hz 3D physics server for the Multiplayer 3D Physics Arena.
 //
 // Combines:
-//   - `@tsllvm/box3d` (`ArenaWorld`) for 3D rigid-body physics simulation
-//   - `@tsllvm/lz4` (`SnapshotBuffer`) for LZ4-framed binary world snapshots
+//   - `@tsllvm/box3d` (`ArenaWorld`) for 3D rigid-body physics, shockwave knock-offs & respawns
+//   - `@tsllvm/lz4` (`SnapshotBuffer`) for LZ4-framed binary world snapshots + player scores
 //   - `ws` (`WebSocketServer` + room `publish("arena", packet)`) for single-frame broadcast
+//   - `MSG_PING`/`MSG_PONG` 9-byte echo for live client RTT measurement
 //
 // CLI flags:
 //   --port=<N>       TCP port to bind (default: 8765, 0 = ephemeral)
@@ -15,9 +16,15 @@ import {
   BTN_IMPULSE,
   BTN_JUMP,
   InputState,
+  MSG_INPUT,
+  MSG_PING,
+  PING_PACKET_BYTES,
   SnapshotBuffer,
   decodeInputInto,
+  decodePing,
+  encodePongInto,
   encodeWelcome,
+  packetType,
 } from "./protocol.ts";
 import { ARENA_HALF, ArenaWorld } from "./sim.ts";
 
@@ -42,12 +49,14 @@ const world = new ArenaWorld();
 const snapBuf = new SnapshotBuffer();
 const pendingInputs = new Map<number, InputState>();
 const decodeScratch: InputState = { seq: 0, buttons: 0, moveX: 0, moveZ: 0, yaw: 0 };
+const pongBuf = new Uint8Array(PING_PACKET_BYTES);
 
 let nextPlayerId = 1;
 let maxPlayers = 0;
 let totalRawBytes = 0;
 let totalCompressedBytes = 0;
 let totalSnapshots = 0;
+let totalPings = 0;
 let shuttingDown = false;
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -75,6 +84,17 @@ wss.on("connection", (sock) => {
 
   sock.on("message", (data, isBinary) => {
     if (!isBinary || shuttingDown) return;
+    const kind = packetType(data);
+    if (kind === MSG_PING) {
+      const clientTimeMs = decodePing(data);
+      if (Number.isFinite(clientTimeMs)) {
+        totalPings++;
+        encodePongInto(pongBuf, clientTimeMs);
+        sock.send(pongBuf);
+      }
+      return;
+    }
+    if (kind !== MSG_INPUT) return;
     if (!decodeInputInto(data, decodeScratch)) return;
     const state = pendingInputs.get(playerId);
     if (state !== undefined) {
@@ -109,13 +129,15 @@ function shutdown(): void {
 
   pendingInputs.clear();
   const ticks = world.tick;
+  const respawns = world.totalRespawns;
+  const points = world.totalPoints;
   world.destroy();
 
   const avgRaw = totalSnapshots > 0 ? totalRawBytes / totalSnapshots : 0;
   const avgCmp = totalSnapshots > 0 ? totalCompressedBytes / totalSnapshots : 0;
   const ratio = avgRaw > 0 ? avgCmp / avgRaw : 1;
   console.log(
-    `SERVER_DONE ticks=${ticks} maxPlayers=${maxPlayers} rawAvg=${avgRaw.toFixed(1)} cmpAvg=${avgCmp.toFixed(1)} ratio=${ratio.toFixed(3)}`,
+    `SERVER_DONE ticks=${ticks} maxPlayers=${maxPlayers} rawAvg=${avgRaw.toFixed(1)} cmpAvg=${avgCmp.toFixed(1)} ratio=${ratio.toFixed(3)} pings=${totalPings} respawns=${respawns} points=${points}`,
   );
 
   void wss.close();

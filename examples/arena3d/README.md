@@ -1,21 +1,23 @@
 # Multiplayer 3D Physics Arena (`examples/arena3d/`)
 
-End-to-end flagship demo exercising four `tsllvm` pillars together:
+End-to-end flagship demo exercising **all five first-class `tsllvm` native & web pillars** together:
 
-- **`@tsllvm/box3d`** — authoritative 60 Hz 3D rigid-body physics (`ArenaWorld`: 24×24 m arena, 4 boundary walls, 36 stacked/scattered dynamic crates, dynamic player spheres)
-- **`@tsllvm/lz4`** — LZ4-framed binary snapshot compression (`compressFrame` / `decompressFrame`) over zero-alloc `Float32Array` + `DataView` snapshot packing
-- **`ws` (`WebSocketServer` + `WebSocket`)** — room-based single-frame broadcast (`wss.publish("arena", packet)`) and compact 20-byte binary player input packets
-- **`@tsllvm/raylib` & `wasm32-browser`** — interactive 3D desktop client with HUD, `--headless` automated E2E mode (zero RC leaks under `--release --rc-check`), and a browser WebAssembly build
+- **`@tsllvm/box3d`** — authoritative 60 Hz 3D rigid-body physics (`ArenaWorld`: 24×24 m arena floor with corner knock-off drop zones, 4 perimeter guard walls, 36 stacked/scattered dynamic crates, dynamic player spheres, shockwave knock-off scoring, and zero-leak body respawns)
+- **`@tsllvm/lz4`** — LZ4-framed binary snapshot compression (`compressFrame` / `decompressFrame`) over zero-alloc `Float32Array` + `DataView` snapshot packing (including per-player scores and 7-float transforms)
+- **`@tsllvm/stb_image`** — pure-TS 128×128 top-down minimap + 256×192 isometric 3D software renderers encoded to PNG via `encodePNG` and downscaled to 64×64 thumbnails via `resizeRGBA` (native + WASM)
+- **`@tsllvm/raylib`** — interactive 3D desktop client with smooth snapshot interpolation (`lerp` position + shortest-arc quaternion `nlerp`), live RTT & scoreboard HUD, `M` minimap PNG export, and `--headless` automated E2E mode (zero RC leaks under `--release --rc-check`)
+- **`ws` (`WebSocketServer` + `WebSocket`) & `--target wasm32-browser`** — room-based single-frame broadcast (`wss.publish("arena", packet)`), 9-byte `MSG_PING`/`MSG_PONG` RTT measurement, 20-byte player input packets, and a `wasm32-browser` client combining `@tsllvm/box3d`, `@tsllvm/lz4`, `@tsllvm/stb_image`, `tsllvm:dom`, and browser `WebSocket`
 
 ## Files
 
 | File | Purpose |
 | --- | --- |
-| `protocol.ts` | Binary framing (`MSG_WELCOME`, `MSG_INPUT`, `MSG_SNAPSHOT`) + `SnapshotBuffer` (`@tsllvm/lz4`) |
-| `sim.ts` | Authoritative `ArenaWorld` over `@tsllvm/box3d` (`Body3D.getTransformInto` zero-alloc packing) |
-| `server.ts` | 60 Hz `WebSocketServer` broadcasting LZ4-compressed snapshots via `wss.publish("arena", ...)` |
-| `client.ts` | 3D `@tsllvm/raylib` client (interactive desktop + `--headless` mode for automated tests) |
-| `browser_client.ts` | `wasm32-browser` build combining `@tsllvm/box3d`, `@tsllvm/lz4`, and browser `WebSocket` |
+| `protocol.ts` | Binary framing (`MSG_WELCOME`, `MSG_INPUT`, `MSG_SNAPSHOT` with packed scores, 9-byte `MSG_PING`/`MSG_PONG`) + `SnapshotBuffer` (`@tsllvm/lz4`) |
+| `sim.ts` | Authoritative `ArenaWorld` over `@tsllvm/box3d` with knock-off scoring, zero-leak respawn, and zero-alloc `getTransformInto` packing |
+| `minimap.ts` | Pure-TS top-down 128×128 minimap & 256×192 isometric RGBA renderers + `@tsllvm/stb_image` PNG export & 64×64 `resizeRGBA` thumbnail (zero OS deps) |
+| `server.ts` | 60 Hz `WebSocketServer` broadcasting LZ4-compressed snapshots via `wss.publish("arena", ...)` and echoing `MSG_PING` -> `MSG_PONG` |
+| `client.ts` | 3D `@tsllvm/raylib` client with snapshot interpolation, live RTT/score HUD, `--minimap=<path.png>` export, and `--headless` E2E mode |
+| `browser_client.ts` | `wasm32-browser` client combining `@tsllvm/box3d`, `@tsllvm/lz4`, `@tsllvm/stb_image` PNG roundtrip/resize, `tsllvm:dom` viewport, and browser `WebSocket` |
 
 ## Building & Running
 
@@ -28,15 +30,16 @@ End-to-end flagship demo exercising four `tsllvm` pillars together:
 /tmp/arena3d_server --port=8765
 
 # 3. Launch one or more desktop 3D clients
-/tmp/arena3d_client --url=ws://127.0.0.1:8765/arena --name=alice
+/tmp/arena3d_client --url=ws://127.0.0.1:8765/arena --name=alice --minimap=/tmp/alice_map.png
 /tmp/arena3d_client --url=ws://127.0.0.1:8765/arena --name=bob
 ```
 
 Controls in the desktop client:
 - **WASD / Arrow keys**: Move player sphere
 - **Space**: Jump
-- **F / Left Shift**: Radial physics shockwave blast
+- **F / Left Shift**: Radial physics shockwave blast (knock crates/opponents off the corners for points!)
 - **Q / E**: Orbit 3D camera
+- **M**: Export a 128×128 top-down minimap PNG via `@tsllvm/stb_image`
 - **Esc**: Quit
 
 ## Headless Multiplayer Test
@@ -45,19 +48,23 @@ Controls in the desktop client:
 # Run server for 90 ticks on an ephemeral port and connect two headless clients
 /tmp/arena3d_server --port=0 --max-ticks=90
 # (Use the printed `READY <port>` value)
-/tmp/arena3d_client --headless --url=ws://127.0.0.1:<port>/arena --ticks=40 --name=p1
+/tmp/arena3d_client --headless --url=ws://127.0.0.1:<port>/arena --ticks=40 --name=p1 --minimap=/tmp/p1_minimap.png
 /tmp/arena3d_client --headless --url=ws://127.0.0.1:<port>/arena --ticks=40 --name=p2
 ```
 
-Or run the full automated Rust E2E suite:
+Or run the full automated Rust E2E suite (native multiplayer + RC leak check + PNG verification + `wasm32-browser` build & headless Chrome execution):
 
 ```bash
 cargo test --release -p tsllvm --test arena3d_e2e
 ```
 
-## Browser Build (`wasm32-browser`)
+## Browser Build & Run (`wasm32-browser`)
 
 ```bash
+# Run directly in headless Chrome (prints BROWSER_SIM_OK with stb_image PNG & DOM verification)
+./target/release/tsllvm run --release --target wasm32-browser examples/arena3d/browser_client.ts
+
+# Or build static browser artifacts (.wasm + tsllvm.js + .html)
 ./target/release/tsllvm build --release --target wasm32-browser \
-  examples/arena3d/browser_client.ts -o /tmp/arena3d_web
+  examples/arena3d/browser_client.ts -o /tmp/arena3d_web/arena3d.wasm
 ```
