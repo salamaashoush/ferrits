@@ -136,13 +136,17 @@ function formatDebug(fmt: string, params: any[]): string {
 export function debuglog(section: string, cb?: (fn: DebugLogger) => void): DebugLogger {
   const upper = section.toUpperCase();
   const enabled = isDebugEnabled(section);
+  let initialized = false;
   const fn = (msg: string, ...params: any[]): void => {
+    if (!initialized) {
+      initialized = true;
+      if (cb) cb(logger);
+    }
     if (!enabled) return;
     const text = formatDebug(msg, params);
     process.stderr.write(`${upper} ${process.pid}: ${text}\n`);
   };
   const logger = Object.assign(fn, { enabled });
-  if (cb) cb(logger);
   return logger;
 }
 
@@ -402,7 +406,7 @@ export function parseArgs(config?: ParseArgsConfig): ParseArgsResult {
   return { values, positionals };
 }
 
-export const debug = debuglog;
+export { debuglog as debug };
 
 export function isArray(value: unknown): value is unknown[] {
   return Array.isArray(value);

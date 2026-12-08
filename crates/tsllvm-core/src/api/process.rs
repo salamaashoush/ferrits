@@ -188,6 +188,23 @@ members! {
         fn setSourceMapsEnabled(Bool) -> Void =
             Lower::Refused("a compiled program has no JavaScript frames for a \
                             source map to name");
+        // A compiled binary has no Node CLI flags or `NODE_OPTIONS` parser.
+        prop allowedNodeEnvironmentFlags() -> Str =
+            Lower::Refused("a compiled program has no Node CLI flags or `NODE_OPTIONS`");
+        // Node's internal C++ bindings do not exist in a compiled program.
+        fn binding(Str) -> Str =
+            Lower::Refused("`process.binding` exposes Node's internal C++ bindings, \
+                            which do not exist in a compiled program");
+        prop domain() -> Str =
+            Lower::Refused("the deprecated `domain` module is not built here");
+        prop finalization() -> Str =
+            Lower::Refused("`FinalizationRegistry` and `process.finalization` are \
+                            refused rather than approximated under reference counting");
+        fn dlopen(_, _) -> Void = Lower::Todo;
+        opt1 execve(Str, [Str], (Record<Str>)) -> Never = Lower::Todo;
+        fn addUncaughtExceptionCaptureCallback(_) -> Void = Lower::Todo;
+        fn ref(_) -> Void = Lower::Todo;
+        fn unref(_) -> Void = Lower::Todo;
 
         // Declared and not built. The channel to whoever spawned this with an
         // IPC pipe, which is not `child_process` and never was: node finds it

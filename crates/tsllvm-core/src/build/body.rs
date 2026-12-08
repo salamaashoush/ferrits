@@ -1341,6 +1341,38 @@ impl<'a> Builder<'a> {
             let result = self.into_temp(result, Ty::Num, Repr::F64);
             self.terminate(Term::Return(Some(result)));
             out.push(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))));
+
+            self.unwind_entry.clear();
+            self.body = Body::new("ts.DOMException.get$sym$toStringTag".into(), (Ty::Str, Repr::F64));
+            self.body.self_class = Some("DOMException".into());
+            let recv = self.body.new_local(Ty::Class("DOMException".into()), Repr::F64, Some("this".into()));
+            self.body.params.push(recv);
+            let entry = self.fresh();
+            self.start_entry(entry);
+            let tag = self.intern("DOMException");
+            self.terminate(Term::Return(Some(Operand::Const(Const::Str(tag)))));
+            out.push(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))));
+
+            for &(code_name, value) in crate::infer::decl::DOM_EXCEPTION_CODES {
+                let bits = f64::from(value).to_bits();
+
+                self.unwind_entry.clear();
+                self.body = Body::new(format!("ts.DOMException.get${code_name}"), (Ty::Num, Repr::F64));
+                self.body.self_class = Some("DOMException".into());
+                let recv = self.body.new_local(Ty::Class("DOMException".into()), Repr::F64, Some("this".into()));
+                self.body.params.push(recv);
+                let entry = self.fresh();
+                self.start_entry(entry);
+                self.terminate(Term::Return(Some(Operand::Const(Const::F64(bits)))));
+                out.push(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))));
+
+                self.unwind_entry.clear();
+                self.body = Body::new(format!("ts.DOMException.static.get${code_name}"), (Ty::Num, Repr::F64));
+                let entry = self.fresh();
+                self.start_entry(entry);
+                self.terminate(Term::Return(Some(Operand::Const(Const::F64(bits)))));
+                out.push(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))));
+            }
             self.swap_in(saved);
         }
         let mut strings: Vec<_> = self.a.error_string_methods.iter().collect();

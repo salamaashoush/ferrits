@@ -1,11 +1,19 @@
 // `node:crypto` overlay over `tsllvm:internal/crypto` (BoringSSL).
 // Adds `constants`, `hkdf`/`hkdfSync`, `pbkdf2`, `randomUUIDv7`,
 // `randomFill`/`randomFillSync`, `generateKey`/`generateKeySync`,
-// `prng`/`rng`/`pseudoRandomBytes`, `getHashes`, `getCiphers`, `getCurves`,
-// `getMacs`, `getCipherInfo`, `getFips`, `fips`, and `webcrypto`.
+// `generateKeyPair`, `createMac`/`Mac`, `prng`/`rng`/`pseudoRandomBytes`,
+// `getHashes`, `getCiphers`, `getCurves`, `getMacs`, `getCipherInfo`,
+// `getFips`, `setFips`, `fips`, `secureHeapUsed`, and `webcrypto`.
 
 import * as internal from "tsllvm:internal/crypto";
-import { NodeRangeError, invalidArgType, outOfRange } from "./internal/errors.ts";
+import {
+  NodeError,
+  NodeRangeError,
+  NodeTypeError,
+  invalidArgType,
+  invalidArgValue,
+  outOfRange,
+} from "./internal/errors.ts";
 
 export const constants = {
   OPENSSL_VERSION_NUMBER: 810549376,
@@ -73,6 +81,23 @@ export const fips = false;
 
 export function getFips(): number {
   return 0;
+}
+
+export function setFips(bool: boolean): void {
+  if (bool) {
+    throw new NodeError("ERR_CRYPTO_FIPS_UNAVAILABLE", "Cannot set FIPS mode: FIPS is not supported in this build");
+  }
+}
+
+export interface SecureHeapUsage {
+  total: number;
+  used: number;
+  utilization: number;
+  min: number;
+}
+
+export function secureHeapUsed(): SecureHeapUsage {
+  return { total: 0, used: 0, utilization: NaN, min: 2 };
 }
 
 export function prng(size: number): Buffer {
@@ -342,6 +367,273 @@ function asBuf(input: string | Uint8Array | ArrayBuffer, enc: TextEnc = "utf8"):
 function encodeBuf(buf: Buffer, enc?: TextEnc): Buffer | string {
   if (!enc) return buf;
   return buf.toString(enc);
+}
+
+// ----------------------------------------------------------- generateKeyPair
+
+export interface GenerateKeyPairEncoding {
+  type?: string;
+  format: "pem" | "der";
+  cipher?: string;
+  passphrase?: string | Uint8Array;
+}
+
+export interface GenerateKeyPairOptions {
+  modulusLength?: number;
+  publicExponent?: number;
+  namedCurve?: string;
+  publicKeyEncoding?: GenerateKeyPairEncoding;
+  privateKeyEncoding?: GenerateKeyPairEncoding;
+}
+
+function normalizeEcCurve(curve: string): string | null {
+  if (curve === "P-256" || curve === "prime256v1") return "P-256";
+  if (curve === "P-384" || curve === "secp384r1") return "P-384";
+  if (curve === "P-521" || curve === "secp521r1") return "P-521";
+  return null;
+}
+
+function validateKeyEncoding(
+  enc: GenerateKeyPairEncoding | undefined,
+  propName: string,
+  expectedType: string,
+): "pem" | "der" | null {
+  if (enc === undefined) return null;
+  if (enc.cipher !== undefined || enc.passphrase !== undefined) {
+    throw new NodeError("ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", `Encrypted ${propName} is not supported`);
+  }
+  if (enc.type !== undefined && enc.type !== expectedType) {
+    throw invalidArgValue(`${propName}.type`, enc.type, `must be '${expectedType}'`);
+  }
+  if (enc.format !== "pem" && enc.format !== "der") {
+    throw invalidArgValue(`${propName}.format`, enc.format, "must be 'pem' or 'der'");
+  }
+  return enc.format;
+}
+
+export function generateKeyPair(
+  type: string,
+  callback: (err: Error | null, publicKey: KeyObj, privateKey: KeyObj) => void,
+): void;
+export function generateKeyPair(
+  type: string,
+  options: {
+    modulusLength?: number;
+    publicExponent?: number;
+    namedCurve?: string;
+    publicKeyEncoding: { type?: string; format: "pem" };
+    privateKeyEncoding: { type?: string; format: "pem" };
+  },
+  callback: (err: Error | null, publicKey: string, privateKey: string) => void,
+): void;
+export function generateKeyPair(
+  type: string,
+  options: {
+    modulusLength?: number;
+    publicExponent?: number;
+    namedCurve?: string;
+    publicKeyEncoding: { type?: string; format: "der" };
+    privateKeyEncoding: { type?: string; format: "der" };
+  },
+  callback: (err: Error | null, publicKey: Buffer, privateKey: Buffer) => void,
+): void;
+export function generateKeyPair(
+  type: string,
+  options: {
+    modulusLength?: number;
+    publicExponent?: number;
+    namedCurve?: string;
+    publicKeyEncoding?: undefined;
+    privateKeyEncoding?: undefined;
+  } | undefined,
+  callback: (err: Error | null, publicKey: KeyObj, privateKey: KeyObj) => void,
+): void;
+export function generateKeyPair(
+  type: string,
+  options: GenerateKeyPairOptions | undefined,
+  callback: (err: Error | null, publicKey: any, privateKey: any) => void,
+): void;
+export function generateKeyPair(
+  type: string,
+  optionsOrCb: GenerateKeyPairOptions | undefined | ((err: Error | null, publicKey: any, privateKey: any) => void),
+  callback?: (err: Error | null, publicKey: any, privateKey: any) => void,
+): void {
+  const opts: GenerateKeyPairOptions | undefined = typeof optionsOrCb === "function" ? undefined : optionsOrCb;
+  const done = typeof optionsOrCb === "function" ? optionsOrCb : callback;
+  if (typeof done !== "function") throw invalidArgType("callback", "function", done);
+
+  let rsaBits = 0;
+  let rsaExp = 65537;
+  let ecCurve = "";
+
+  if (type === "rsa") {
+    if (typeof opts?.modulusLength !== "number") {
+      throw invalidArgType("options.modulusLength", "number", opts?.modulusLength);
+    }
+    rsaBits = opts.modulusLength;
+    if (opts.publicExponent !== undefined) {
+      if (typeof opts.publicExponent !== "number") {
+        throw invalidArgType("options.publicExponent", "number", opts.publicExponent);
+      }
+      rsaExp = opts.publicExponent;
+    }
+  } else if (type === "ec") {
+    if (typeof opts?.namedCurve !== "string") {
+      throw invalidArgType("options.namedCurve", "string", opts?.namedCurve);
+    }
+    const normalized = normalizeEcCurve(opts.namedCurve);
+    if (normalized === null) {
+      throw new NodeError("ERR_CRYPTO_INVALID_CURVE", "Invalid EC curve name");
+    }
+    ecCurve = normalized;
+  } else if (type !== "ed25519" && type !== "x25519") {
+    throw invalidArgValue("type", type, "must be a supported key type");
+  }
+
+  const pubFmt = validateKeyEncoding(opts?.publicKeyEncoding, "options.publicKeyEncoding", "spki");
+  const privFmt = validateKeyEncoding(opts?.privateKeyEncoding, "options.privateKeyEncoding", "pkcs8");
+
+  queueMicrotask(() => {
+    try {
+      const pair =
+        type === "rsa"
+          ? internal._genKeyPairRsa(rsaBits, rsaExp)
+          : type === "ec"
+            ? internal._genKeyPairEc(ecCurve)
+            : type === "ed25519"
+              ? internal._genKeyPairEd25519()
+              : internal._genKeyPairX25519();
+      let pubOut: any = pair.publicKey;
+      if (pubFmt === "pem") pubOut = pair.publicKey.export({ format: "pem" });
+      else if (pubFmt === "der") pubOut = pair.publicKey.export({ format: "der" });
+      let privOut: any = pair.privateKey;
+      if (privFmt === "pem") privOut = pair.privateKey.export({ format: "pem" });
+      else if (privFmt === "der") privOut = pair.privateKey.export({ format: "der" });
+      done(null, pubOut, privOut);
+    } catch (err) {
+      const errPub: any =
+        pubFmt === "pem" ? "" : pubFmt === "der" ? Buffer.alloc(0) : internal.createSecretKey(Buffer.alloc(0));
+      const errPriv: any =
+        privFmt === "pem" ? "" : privFmt === "der" ? Buffer.alloc(0) : internal.createSecretKey(Buffer.alloc(0));
+      done(err as Error, errPub, errPriv);
+    }
+  });
+}
+
+// ----------------------------------------------------------------- createMac
+
+export interface MacOptions {
+  digest?: string;
+}
+
+function readLeBigInt(buf: Uint8Array, offset: number, len: number): bigint {
+  let n = 0n;
+  for (let i = len - 1; i >= 0; i--) {
+    n = (n << 8n) | BigInt(buf[offset + i]!);
+  }
+  return n;
+}
+
+function poly1305Compute(key: Uint8Array, msg: Uint8Array): Buffer {
+  const p = (1n << 130n) - 5n;
+  const mask128 = (1n << 128n) - 1n;
+  const rBytes = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) rBytes[i] = key[i]!;
+  rBytes[3] = rBytes[3]! & 15;
+  rBytes[7] = rBytes[7]! & 15;
+  rBytes[11] = rBytes[11]! & 15;
+  rBytes[15] = rBytes[15]! & 15;
+  rBytes[4] = rBytes[4]! & 252;
+  rBytes[8] = rBytes[8]! & 252;
+  rBytes[12] = rBytes[12]! & 252;
+  const r = readLeBigInt(rBytes, 0, 16);
+  const s = readLeBigInt(key, 16, 16);
+  let acc = 0n;
+  for (let off = 0; off < msg.length; off += 16) {
+    const take = Math.min(16, msg.length - off);
+    const n = readLeBigInt(msg, off, take) | (1n << BigInt(take * 8));
+    acc = ((acc + n) * r) % p;
+  }
+  let tag = (acc + s) & mask128;
+  const out = Buffer.alloc(16);
+  for (let i = 0; i < 16; i++) {
+    out[i] = Number(tag & 0xffn);
+    tag >>= 8n;
+  }
+  return out;
+}
+
+function macKeyToBuf(key: Uint8Array | ArrayBuffer | ArrayBufferView): Buffer {
+  if (key instanceof Uint8Array) return Buffer.from(key);
+  if (key instanceof ArrayBuffer) return Buffer.from(new Uint8Array(key));
+  if (ArrayBuffer.isView(key)) {
+    return Buffer.from(key.buffer as ArrayBuffer, key.byteOffset, key.byteLength);
+  }
+  throw invalidArgType("key", ["ArrayBuffer", "Buffer", "TypedArray", "DataView", "KeyObject"], key);
+}
+
+export class Mac {
+  private readonly _kind: "hmac" | "poly1305";
+  private readonly _digest: string;
+  private readonly _key: Buffer;
+  private readonly _chunks: Buffer[] = [];
+  private _finalized = false;
+
+  constructor(algorithm: string, key: Uint8Array | ArrayBuffer | ArrayBufferView, options?: MacOptions) {
+    const keyBuf = macKeyToBuf(key);
+    const lower = algorithm.toLowerCase();
+    if (lower === "hmac") {
+      const digest = options?.digest;
+      if (typeof digest !== "string" || digest.length === 0) {
+        throw new NodeTypeError("ERR_CRYPTO_INVALID_MAC", `Invalid MAC: ${algorithm}`);
+      }
+      // Validate digest eagerly so an unknown digest fails at createMac().
+      internal.createHmac(digest, keyBuf);
+      this._kind = "hmac";
+      this._digest = digest;
+      this._key = keyBuf;
+    } else if (lower === "poly1305") {
+      if (keyBuf.byteLength !== 32) {
+        throw new NodeTypeError("ERR_CRYPTO_INVALID_MAC", `Invalid MAC: ${algorithm}`);
+      }
+      this._kind = "poly1305";
+      this._digest = "";
+      this._key = keyBuf;
+    } else {
+      throw new NodeTypeError("ERR_CRYPTO_INVALID_MAC", `Invalid MAC: ${algorithm}`);
+    }
+  }
+
+  update(data: string | Uint8Array | ArrayBuffer, inputEncoding?: TextEnc): this {
+    if (this._finalized) {
+      throw new NodeError("ERR_CRYPTO_MAC_FINALIZED", "MAC already finalized");
+    }
+    this._chunks.push(asBuf(data, inputEncoding ?? "utf8"));
+    return this;
+  }
+
+  final(): Buffer;
+  final(outputEncoding: TextEnc): string;
+  final(outputEncoding?: TextEnc): Buffer | string {
+    if (this._finalized) {
+      throw new NodeError("ERR_CRYPTO_MAC_FINALIZED", "MAC already finalized");
+    }
+    this._finalized = true;
+    const data = this._chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(this._chunks);
+    const out =
+      this._kind === "hmac"
+        ? internal.createHmac(this._digest, this._key).update(data).digest()
+        : poly1305Compute(this._key, data);
+    return encodeBuf(out, outputEncoding);
+  }
+}
+
+export function createMac(
+  algorithm: string,
+  key: Uint8Array | ArrayBuffer | ArrayBufferView,
+  options?: MacOptions,
+): Mac {
+  return new Mac(algorithm, key, options);
 }
 
 // ------------------------------------------------------------------- scrypt

@@ -3582,9 +3582,15 @@ impl<'a> Builder<'a> {
                 let widened = std::cell::RefCell::default();
                 let viewed = std::cell::RefCell::default();
                 let relation = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: false };
-                members
-                    .iter()
-                    .find(|m| relation.member_converts(ty, m))
+                // A function under a function member it fits before a witness
+                // view of an all-optional options interface: `(err, a, b) => void`
+                // under `Options | ((err, any, any) => void)` is the callback,
+                // not a view of the function as an options object.
+                match ty.inner() {
+                    Ty::Fn(_) => members.iter().find(|m| matches!(m, Ty::Fn(_)) && relation.compatible(ty, m)),
+                    _ => None,
+                }
+                .or_else(|| members.iter().find(|m| relation.member_converts(ty, m)))
                     // And last the relation itself, which is the rule that
                     // let the assignment through and so the rule that says
                     // where the value goes: a tuple under the array a sum

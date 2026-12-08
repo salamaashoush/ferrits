@@ -102,6 +102,26 @@ members! {
             Lower::Rt("ts_x509_verify", &[At(0), At(1)]);
         fn _x509CheckPrivateKey(Bytes, KeyObject) -> Bool =
             Lower::Rt("ts_x509_check_private_key", &[At(0), At(1)]);
+        fn _genKeyPairRsa(Num, Num) -> _ from key_pair_ty =
+            Lower::Rt("ts_keyobject_gen_rsa", &[At(0), At(1), Ops]);
+        fn _genKeyPairEc(Str) -> _ from key_pair_ty =
+            Lower::Rt("ts_keyobject_gen_ec", &[At(0), Ops]);
+        fn _genKeyPairEd25519() -> _ from key_pair_ty =
+            Lower::Rt("ts_keyobject_gen_ed25519", &[Ops]);
+        fn _genKeyPairX25519() -> _ from key_pair_ty =
+            Lower::Rt("ts_keyobject_gen_x25519", &[Ops]);
+
+        // Declared and refused/not built yet so callers get a named error.
+        opt1 setEngine(Str, Num) -> Void =
+            Lower::Refused("BoringSSL has no OpenSSL ENGINE loader");
+        opt2 argon2(Str, _, _) -> Void = Lower::Todo;
+        opt2 argon2Sync(Str, _) -> Buffer = Lower::Todo;
+        fn publicEncrypt(_, Bytes) -> Buffer = Lower::Todo;
+        fn privateDecrypt(_, Bytes) -> Buffer = Lower::Todo;
+        fn privateEncrypt(_, Bytes) -> Buffer = Lower::Todo;
+        fn publicDecrypt(_, Bytes) -> Buffer = Lower::Todo;
+        opt1 encapsulate(_, _) -> Void = Lower::Todo;
+        opt2 decapsulate(_, Bytes, _) -> Void = Lower::Todo;
     }
 
     // The cipher's two halves. They share every helper, being one object;

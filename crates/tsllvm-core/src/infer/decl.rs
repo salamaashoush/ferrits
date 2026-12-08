@@ -9506,6 +9506,39 @@ impl<'a> Infer<'a> {
                     yields: Ty::Void, sent: Ty::Unknown, params: vec![], ret: Ty::Num, param_repr: vec![],
                     ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
                 });
+                error.getters.insert(TO_STRING_TAG.into(), FnSig {
+                    function_kind: crate::ty::FunctionKind::NonConstructor,
+                    reads_arguments: false, ll_name: "@ts.DOMException.get$sym$toStringTag".into(),
+                    min_args: 0, rest: false, is_async: false, is_generator: false,
+                    yields: Ty::Void, sent: Ty::Unknown, params: vec![], ret: Ty::Str, param_repr: vec![],
+                    ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
+                });
+                for &(code_name, _) in DOM_EXCEPTION_CODES {
+                    error.getters.insert(code_name.into(), FnSig {
+                        function_kind: crate::ty::FunctionKind::NonConstructor,
+                        reads_arguments: false, ll_name: format!("@ts.DOMException.get${code_name}"),
+                        min_args: 0, rest: false, is_async: false, is_generator: false,
+                        yields: Ty::Void, sent: Ty::Unknown, params: vec![], ret: Ty::Num, param_repr: vec![],
+                        ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
+                    });
+                    error.static_getters.insert(
+                        code_name.into(),
+                        format!("DOMException.static.get${code_name}"),
+                    );
+                }
+                for &(code_name, _) in DOM_EXCEPTION_CODES {
+                    self.a.fns.insert(
+                        format!("DOMException.static.get${code_name}"),
+                        FnSig {
+                            function_kind: crate::ty::FunctionKind::NonConstructor,
+                            reads_arguments: false,
+                            ll_name: format!("@ts.DOMException.static.get${code_name}"),
+                            min_args: 0, rest: false, is_async: false, is_generator: false,
+                            yields: Ty::Void, sent: Ty::Unknown, params: vec![], ret: Ty::Num, param_repr: vec![],
+                            ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
+                        },
+                    );
+                }
             }
         }
     }
@@ -15436,6 +15469,36 @@ fn wasm_ts_name(v: crate::wasm::ValTy) -> &'static str {
 /// `Error`'s `stack` getter, which every error class shares: its body is the
 /// builder's, and the one that reads the slot a written stack is kept in.
 pub const ERROR_STACK_GETTER: &str = "@ts.Error.get$stack";
+
+/// The 25 WebIDL legacy error code constants exposed on both `DOMException`
+/// and `DOMException.prototype` (values 1..=25).
+pub const DOM_EXCEPTION_CODES: &[(&str, u16)] = &[
+    ("INDEX_SIZE_ERR", 1),
+    ("DOMSTRING_SIZE_ERR", 2),
+    ("HIERARCHY_REQUEST_ERR", 3),
+    ("WRONG_DOCUMENT_ERR", 4),
+    ("INVALID_CHARACTER_ERR", 5),
+    ("NO_DATA_ALLOWED_ERR", 6),
+    ("NO_MODIFICATION_ALLOWED_ERR", 7),
+    ("NOT_FOUND_ERR", 8),
+    ("NOT_SUPPORTED_ERR", 9),
+    ("INUSE_ATTRIBUTE_ERR", 10),
+    ("INVALID_STATE_ERR", 11),
+    ("SYNTAX_ERR", 12),
+    ("INVALID_MODIFICATION_ERR", 13),
+    ("NAMESPACE_ERR", 14),
+    ("INVALID_ACCESS_ERR", 15),
+    ("VALIDATION_ERR", 16),
+    ("TYPE_MISMATCH_ERR", 17),
+    ("SECURITY_ERR", 18),
+    ("NETWORK_ERR", 19),
+    ("ABORT_ERR", 20),
+    ("URL_MISMATCH_ERR", 21),
+    ("QUOTA_EXCEEDED_ERR", 22),
+    ("TIMEOUT_ERR", 23),
+    ("INVALID_NODE_TYPE_ERR", 24),
+    ("DATA_CLONE_ERR", 25),
+];
 
 /// The class a system error is.
 ///
