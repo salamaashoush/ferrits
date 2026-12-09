@@ -305,18 +305,37 @@ impl<'a> Builder<'a> {
             // caller being `ts_worker_start` through a pointer.
             Self::build_workers,
         ];
+        let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+        let t_build = std::time::Instant::now();
+        let stage_names = ["build_functions", "build_classes", "build_spawners", "build_main", "build_workers"];
         let mut bodies = Vec::new();
-        for stage in stages {
+        for (stage, name) in stages.into_iter().zip(stage_names) {
             let built = stage(self);
+            let before = bodies.len();
             bodies.extend(self.kept(built).unwrap_or_default());
+            if phase {
+                eprintln!(
+                    "    build_all/{name}: {} ms (+{} bodies, total {}, extra {})",
+                    t_build.elapsed().as_millis(),
+                    bodies.len() - before,
+                    bodies.len(),
+                    self.extra.len(),
+                );
+            }
         }
         // Lambdas and helpers lifted while lowering user bodies.
         bodies.extend(std::mem::take(&mut self.extra));
+        if phase {
+            eprintln!("    build_all/pre_settle: {} ms (total {} bodies)", t_build.elapsed().as_millis(), bodies.len());
+        }
         // Demand-driven fixpoint: materialize only the views, recasts, witness
         // slots, detached methods, and constructor unboxers reachable from
         // `main` + workers, avoiding building hundreds of thousands of dead
         // witness adapters before `reach(pre)` discards them.
         self.settle_live_witnesses(&mut bodies);
+        if phase {
+            eprintln!("    build_all/post_settle: {} ms (total {} bodies)", t_build.elapsed().as_millis(), bodies.len());
+        }
         self.defer_witnesses = false;
         self.stub_unbuilt_methods(&mut bodies);
         if self.refusals.is_empty() { Ok(bodies) } else { Err(std::mem::take(&mut self.refusals)) }
@@ -375,17 +394,13 @@ impl<'a> Builder<'a> {
             self.a.slot_impl(concrete, m)
         };
 
-        // Precompute `desc_ids` / `desc_classes` using `Analysis::described_ids()`
+        // Precompute `desc_ids` / `desc_classes` using `cached_described_ids`
         // prefix order (matching `RValue::DescId` switch arms and `emit.rs`),
         // appending any builder-only `SumNew` types incrementally as witness
         // adapters and detached bodies are materialized.
-        let mut desc_list: Vec<Ty> = self.a.described_ids();
+        let mut desc_list: Vec<Ty> = self.cached_described_ids.clone();
         let mut desc_seen: HashSet<Ty> = desc_list.iter().cloned().collect();
-        let mut desc_ids: HashMap<Ty, i64> = desc_list
-            .iter()
-            .enumerate()
-            .map(|(i, ty)| (ty.clone(), i as i64))
-            .collect();
+        let mut desc_ids: HashMap<Ty, i64> = self.cached_described_index.clone();
         let mut desc_classes: HashMap<i64, String> = desc_list
             .iter()
             .enumerate()
@@ -411,12 +426,17 @@ impl<'a> Builder<'a> {
             }
         }
         let mut scanned_bodies: usize = 0;
+        let mut dirty_bodies: Vec<usize> = Vec::new();
+        let mut materialized_helpers: Vec<(DeferredHelper, usize, usize)> = Vec::new();
 
+        let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+        let mut settle_round: usize = 0;
         loop {
-            if scanned_bodies < bodies.len() {
+            settle_round += 1;
+            if scanned_bodies < bodies.len() || !dirty_bodies.is_empty() {
                 let mut fresh_descs: std::collections::BTreeSet<Ty> =
                     std::collections::BTreeSet::new();
-                for b in &bodies[scanned_bodies..] {
+                let mut scan_body = |b: &Body| {
                     for blk in &b.blocks {
                         for st in &blk.stmts {
                             if let StmtKind::Assign(_, RValue::SumNew { desc: Some(t), .. })
@@ -426,6 +446,16 @@ impl<'a> Builder<'a> {
                                 fresh_descs.insert(t.clone());
                             }
                         }
+                    }
+                };
+                for b in &bodies[scanned_bodies..] {
+                    scan_body(b);
+                }
+                for idx in dirty_bodies.drain(..) {
+                    if idx < scanned_bodies
+                        && let Some(b) = bodies.get(idx)
+                    {
+                        scan_body(b);
                     }
                 }
                 scanned_bodies = bodies.len();
@@ -507,7 +537,56 @@ impl<'a> Builder<'a> {
                 crate::mir::reachable_bodies(bodies, &reach_in)
             };
 
+            // Build effective `allowed_descs` filter for this round so deferred
+            // described-switching helpers only emit arms for reachable types.
+            let mut allowed_descs: HashSet<i64> = live.descs.clone();
+            for c in &live.classes {
+                if let Some(&id) = self.cached_described_index.get(&Ty::Class(c.clone())) {
+                    allowed_descs.insert(id);
+                }
+            }
+            for &s in &live.shapes {
+                if let Some(&id) = self.cached_described_index.get(&Ty::Shape(s)) {
+                    allowed_descs.insert(id);
+                }
+            }
+            for &i in &live.live_ifaces {
+                if let Some(&id) = self.cached_described_index.get(&Ty::Iface(i)) {
+                    allowed_descs.insert(id);
+                }
+            }
+            let mut class_ancestors: HashSet<String> = HashSet::default();
+            for c in &live.classes {
+                let mut cur = Some(c.as_str());
+                while let Some(name) = cur {
+                    if !class_ancestors.insert(name.to_string()) {
+                        break;
+                    }
+                    cur = self.a.classes.get(name).and_then(|ci| ci.base.as_deref());
+                }
+            }
+            for &id in &allowed_descs {
+                if let Some(Ty::Class(c)) = self.cached_described_ids.get(id as usize) {
+                    let mut cur = Some(c.as_str());
+                    while let Some(name) = cur {
+                        if !class_ancestors.insert(name.to_string()) {
+                            break;
+                        }
+                        cur = self.a.classes.get(name).and_then(|ci| ci.base.as_deref());
+                    }
+                }
+            }
+            let filter_len = allowed_descs.len();
+            if self.a.napi_addons.is_empty() {
+                self.live_descs_filter = Some(allowed_descs);
+                self.live_desc_class_ancestors = class_ancestors;
+            } else {
+                self.live_descs_filter = None;
+                self.live_desc_class_ancestors.clear();
+            }
+
             let mut changed = false;
+            let mut round_extra: usize = 0;
 
             // 1. Materialize view arms only for live views and live shapes/classes/ifaces.
             let wanted_views: Vec<u32> = self.wanted_views.iter().copied().collect();
@@ -544,19 +623,202 @@ impl<'a> Builder<'a> {
                     changed = true;
                 }
             }
-            // 4b. Once live views/recasts/witnesses have converged, settle any
-            // deferred constructor unboxers (which inspect `self.witnesses`).
-            if !changed && !self.deferred_ctor_unboxers.is_empty() {
-                self.settle_ctor_unboxers();
-                changed = true;
+
+            // 5. Materialize deferred described-switching helpers whose symbol is live.
+            if !self.deferred_helpers.is_empty() {
+                let mut ready = Vec::new();
+                let mut pending = Vec::new();
+                for h in std::mem::take(&mut self.deferred_helpers) {
+                    if live.bodies.contains(h.name()) {
+                        ready.push(h);
+                    } else {
+                        pending.push(h);
+                    }
+                }
+                self.deferred_helpers = pending;
+                for h in ready {
+                    match self.materialize_deferred_helper(&h) {
+                        Ok(body) => {
+                            let idx = bodies.len();
+                            bodies.push(body);
+                            materialized_helpers.push((h, idx, filter_len));
+                            changed = true;
+                        }
+                        Err(e) => self.record(e),
+                    }
+                }
             }
 
             if !self.extra.is_empty() {
+                round_extra += self.extra.len();
                 bodies.extend(std::mem::take(&mut self.extra));
                 changed = true;
             }
+
+            // 6. Once this round has no new views/recasts/witnesses/detached/helpers,
+            //    re-materialize any previously built helper whose `allowed_descs`
+            //    set grew on later rounds so every materialized helper has the
+            //    exact final set of live `desc_id`s.
+            if !changed && self.live_descs_filter.is_some() {
+                for (h, idx, prev_len) in &mut materialized_helpers {
+                    if *prev_len < filter_len {
+                        match self.materialize_deferred_helper(h) {
+                            Ok(rebuilt) => {
+                                bodies[*idx] = rebuilt;
+                                *prev_len = filter_len;
+                                dirty_bodies.push(*idx);
+                                changed = true;
+                            }
+                            Err(e) => self.record(e),
+                        }
+                    }
+                }
+                if !self.extra.is_empty() {
+                    round_extra += self.extra.len();
+                    bodies.extend(std::mem::take(&mut self.extra));
+                    changed = true;
+                }
+            }
+
+            // 7. Once live views/recasts/witnesses/helpers have converged, settle
+            //    any live deferred constructor unboxers (which inspect `self.witnesses`).
+            if !changed && !self.deferred_ctor_unboxers.is_empty() {
+                let mut ready = Vec::new();
+                let mut pending = Vec::new();
+                for item in std::mem::take(&mut self.deferred_ctor_unboxers) {
+                    if live.bodies.contains(&item.0) {
+                        ready.push(item);
+                    } else {
+                        pending.push(item);
+                    }
+                }
+                self.deferred_ctor_unboxers = pending;
+                for (name, of, target) in ready {
+                    let body = self.build_fn_unbox_body(&name, &of, &target, Repr::F64);
+                    let idx = bodies.len();
+                    bodies.push(body);
+                    materialized_helpers.push((
+                        DeferredHelper::FnUnbox { name, of, target, wr: Repr::F64 },
+                        idx,
+                        filter_len,
+                    ));
+                    changed = true;
+                }
+                if !self.extra.is_empty() {
+                    round_extra += self.extra.len();
+                    bodies.extend(std::mem::take(&mut self.extra));
+                    changed = true;
+                }
+            }
+
+            if phase {
+                eprintln!(
+                    "      settle round {settle_round}: bodies={} live_bodies={} live_shapes={} live_classes={} deferred_helpers={} extra={}",
+                    bodies.len(),
+                    live.bodies.len(),
+                    live.shapes.len(),
+                    live.classes.len(),
+                    self.deferred_helpers.len(),
+                    round_extra,
+                );
+            }
             if !changed {
                 break;
+            }
+        }
+        self.live_descs_filter = None;
+        self.live_desc_class_ancestors.clear();
+    }
+
+    fn materialize_deferred_helper(&mut self, helper: &DeferredHelper) -> R<Body> {
+        trait IntoHelperBody {
+            fn into_helper_body(self) -> R<Body>;
+        }
+        impl IntoHelperBody for Body {
+            fn into_helper_body(self) -> R<Body> {
+                Ok(self)
+            }
+        }
+        impl IntoHelperBody for R<Body> {
+            fn into_helper_body(self) -> R<Body> {
+                self
+            }
+        }
+        match helper {
+            DeferredHelper::FnUnbox { name, of, target, wr } => {
+                self.build_fn_unbox_body(name, of, target, *wr).into_helper_body()
+            }
+            DeferredHelper::ViewUnbox { name, of, shape, wr } => {
+                self.build_view_unbox_body(name, of, *shape, *wr).into_helper_body()
+            }
+            DeferredHelper::TaggedConvert { name, pair } => {
+                self.build_tagged_converter_body(name, pair).into_helper_body()
+            }
+            DeferredHelper::UnknownFnCall { name, n_pos } => {
+                self.build_unknown_fn_caller_body(name, *n_pos).into_helper_body()
+            }
+            DeferredHelper::DescClassCall { name, prop } => {
+                self.build_desc_class_caller_body(name, prop).into_helper_body()
+            }
+            DeferredHelper::AnyMethodCaller { name } => {
+                self.build_any_method_caller_body(name).into_helper_body()
+            }
+            DeferredHelper::DescHasField { name, prop, of } => {
+                self.build_desc_has_field_body(name, prop, of).into_helper_body()
+            }
+            DeferredHelper::UnknownAsSum { name, sum } => {
+                self.build_unknown_as_sum_body(name, *sum).into_helper_body()
+            }
+            DeferredHelper::LayoutReader { name, shape, document } => {
+                self.build_layout_reader_body(name, *shape, *document).into_helper_body()
+            }
+            DeferredHelper::UnionReader { name, union_id } => {
+                self.build_union_reader_body(name, *union_id).into_helper_body()
+            }
+            DeferredHelper::BoxedRecord { name, include_instances } => {
+                self.build_boxed_record_body(name, *include_instances).into_helper_body()
+            }
+            DeferredHelper::BoxedInstanceProps { name } => {
+                self.build_boxed_instance_props_body(name).into_helper_body()
+            }
+            DeferredHelper::SpreadUnknown { name, target } => {
+                self.build_spread_unknown_body(name, target).into_helper_body()
+            }
+            DeferredHelper::TaggedStringer { name, ty } => {
+                self.build_tagged_stringer_body(name, ty).into_helper_body()
+            }
+            DeferredHelper::AddendKind { name } => {
+                self.build_addend_kind_body(name).into_helper_body()
+            }
+            DeferredHelper::UnknownSetter { name } => {
+                self.build_unknown_setter_body(name).into_helper_body()
+            }
+            DeferredHelper::UnknownIdxSetter { name } => {
+                self.build_unknown_idx_setter_body(name).into_helper_body()
+            }
+            DeferredHelper::UnknownIdxNumSetter { name } => {
+                self.build_unknown_idx_num_setter_body(name).into_helper_body()
+            }
+            DeferredHelper::DescMemberGetter { name, prop, mode, any_rest } => {
+                self.build_desc_member_getter_body(name, prop, *mode, *any_rest).into_helper_body()
+            }
+            DeferredHelper::DescRestGetter { name, mode } => {
+                self.build_desc_rest_getter_body(name, *mode).into_helper_body()
+            }
+            DeferredHelper::DescribedReader { name, presence } => {
+                self.build_described_reader_body(name, *presence).into_helper_body()
+            }
+            DeferredHelper::ProtoOfUnknown { name } => {
+                self.build_proto_of_unknown_body(name).into_helper_body()
+            }
+            DeferredHelper::ObjToString { name } => {
+                self.build_obj_to_string_body(name).into_helper_body()
+            }
+            DeferredHelper::InspectDescribed { name } => {
+                self.build_inspect_described_body(name).into_helper_body()
+            }
+            DeferredHelper::JsonDescribedWriter { name, compact } => {
+                self.build_json_described_writer_body(name, *compact).into_helper_body()
             }
         }
     }

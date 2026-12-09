@@ -3452,7 +3452,7 @@ impl<'a> Infer<'a> {
         }
     }
 
-    pub(super) fn viewed_closed(&self, widened: &HashMap<u32, Vec<u32>>) -> HashSet<u32> {
+    pub(super) fn viewed_closed(&self, widened: &HashMap<u32, Arc<[u32]>>) -> HashSet<u32> {
         let mut viewed: HashSet<u32> = self.viewed.borrow().clone();
         if viewed.is_empty() {
             return viewed;
@@ -3463,11 +3463,16 @@ impl<'a> Infer<'a> {
         // literal spelling a record's fields with one of them optional is its
         // twin under another key, and closing over that pair read the
         // runtime's object as a witness and called through its first field.
-        let layouts: Vec<u32> = (0..self.a.shapes.len() as u32)
-            .filter(|i| {
-                let shape = &self.a.shapes[*i as usize];
-                !shape.iface && !shape.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
-            })
+        let is_eligible = |i: u32| {
+            let shape = &self.a.shapes[i as usize];
+            !shape.iface && !shape.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
+        };
+        let unique_groups: Vec<&Arc<[u32]>> = self
+            .a
+            .layout_twins
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| (g.len() > 1 && g.first() == Some(&(i as u32))).then_some(g))
             .collect();
         loop {
             let mut grew = false;
@@ -3477,14 +3482,13 @@ impl<'a> Infer<'a> {
                     grew = true;
                 }
             }
-            for i in &layouts {
-                if viewed.contains(i) {
-                    continue;
-                }
-                let twin = self.a.layout_twins[*i as usize].iter().any(|v| viewed.contains(v));
-                if twin {
-                    viewed.insert(*i);
-                    grew = true;
+            for group in &unique_groups {
+                if group.iter().any(|v| viewed.contains(v)) {
+                    for &member in group.iter() {
+                        if is_eligible(member) && viewed.insert(member) {
+                            grew = true;
+                        }
+                    }
                 }
             }
             if !grew {
@@ -3494,44 +3498,54 @@ impl<'a> Infer<'a> {
         viewed
     }
 
-    pub(super) fn widened_closed(&self) -> HashMap<u32, Vec<u32>> {
+    pub(super) fn widened_closed(&self) -> HashMap<u32, Arc<[u32]>> {
         let pairs: Vec<(u32, u32)> = self.widened.borrow().iter().copied().collect();
         if pairs.is_empty() {
             return HashMap::default();
         }
-        let twins = |of: u32| &self.a.layout_twins[of as usize];
-        let mut out: HashMap<u32, Vec<u32>> = HashMap::default();
+        let rep = |of: u32| self.a.layout_twins[of as usize].first().copied().unwrap_or(of);
+        // Compute transitive closure on twin-class representatives first so
+        // large equivalence classes share one `Arc<Vec<u32>>` instead of
+        // duplicating O(|twins|^2) entries.
+        let mut rep_out: HashMap<u32, HashSet<u32>> = HashMap::default();
         for (wide, narrow) in pairs {
-            let wides = twins(wide);
-            for &a in twins(narrow) {
-                out.entry(a).or_default().extend(wides.iter().copied());
-            }
+            rep_out.entry(rep(narrow)).or_default().insert(rep(wide));
         }
-        // And transitively. A `C` that reached a `B` slot and then an `A`
-        // slot recorded the two hops and never the pair, and the release
-        // through `A` has to know a `C` may be there.
         loop {
             let mut grew = false;
-            let keys: Vec<u32> = out.keys().copied().collect();
+            let keys: Vec<u32> = rep_out.keys().copied().collect();
             for a in keys {
-                let direct = out[&a].clone();
+                let direct: Vec<u32> = rep_out[&a].iter().copied().collect();
                 let mut more: Vec<u32> = Vec::new();
                 for w in &direct {
-                    if let Some(further) = out.get(w) {
-                        more.extend(further.iter().copied().filter(|f| !direct.contains(f)));
+                    if let Some(further) = rep_out.get(w) {
+                        for &f in further {
+                            if !rep_out[&a].contains(&f) {
+                                more.push(f);
+                            }
+                        }
                     }
                 }
                 if !more.is_empty() {
                     grew = true;
-                    out.get_mut(&a).expect("key").extend(more);
+                    rep_out.get_mut(&a).expect("key").extend(more);
                 }
-            }
-            for list in out.values_mut() {
-                list.sort_unstable();
-                list.dedup();
             }
             if !grew {
                 break;
+            }
+        }
+        let mut out: HashMap<u32, Arc<[u32]>> = HashMap::default();
+        for (a_rep, w_reps) in rep_out {
+            let mut expanded: Vec<u32> = Vec::new();
+            for w_rep in w_reps {
+                expanded.extend(self.a.layout_twins[w_rep as usize].iter().copied());
+            }
+            expanded.sort_unstable();
+            expanded.dedup();
+            let shared: Arc<[u32]> = Arc::from(expanded);
+            for &a in self.a.layout_twins[a_rep as usize].iter() {
+                out.insert(a, Arc::clone(&shared));
             }
         }
         out

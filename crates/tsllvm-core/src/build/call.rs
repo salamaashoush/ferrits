@@ -5265,12 +5265,7 @@ impl<'a> Builder<'a> {
             | Ty::Never => true,
             Ty::Array(elem) => self.can_box_to_unknown(elem),
             Ty::Dict(v) => self.can_box_to_unknown(v),
-            Ty::Class(c) => {
-                self.a.described.contains(&Ty::Class(c.clone()))
-                    || self.a.described.iter().any(|d| {
-                        matches!(d, Ty::Class(b) if crate::infer::Infer::derives_from(self.a, c, b))
-                    })
-            }
+            Ty::Class(c) => self.cached_described_index.contains_key(&Ty::Class(c.clone())),
             Ty::Sum(s) => self.a.sums[*s as usize]
                 .members
                 .iter()
@@ -5279,11 +5274,11 @@ impl<'a> Builder<'a> {
                 .members
                 .iter()
                 .all(|(_, owner)| match owner {
-                    FieldOwner::Shape(s) => self.a.described.contains(&Ty::Shape(*s)),
+                    FieldOwner::Shape(s) => self.cached_described_index.contains_key(&Ty::Shape(*s)),
                     FieldOwner::Class(c) => self.can_box_to_unknown(&Ty::Class(c.clone())),
                     _ => false,
                 }),
-            other => self.a.described.contains(other),
+            other => self.cached_described_index.contains_key(other),
         }
     }
 
@@ -5715,14 +5710,13 @@ impl<'a> Builder<'a> {
             let mut tag_holders = Vec::new();
             let mut exact_desc: Vec<(i64, Ty, Option<Ty>)> = Vec::new();
             let mut other_holders = Vec::new();
-            let desc_ids = self.a.described_ids();
             for (holder, result) in results {
                 match &holder {
                     Ty::Array(_) | Ty::Str => tag_holders.push((holder, result)),
                     Ty::Class(_) => other_holders.push((holder, result)),
                     _ => {
-                        if let Some(id) = desc_ids.iter().position(|t| t == &holder) {
-                            exact_desc.push((id as i64, holder, result));
+                        if let Some(&id) = self.cached_described_index.get(&holder) {
+                            exact_desc.push((id, holder, result));
                         } else {
                             other_holders.push((holder, result));
                         }
@@ -6320,9 +6314,31 @@ impl<'a> Builder<'a> {
         if !self.lifted.insert(name.clone()) {
             return Ok(name);
         }
+        if self.defer_witnesses {
+            self.defer_helper(DeferredHelper::UnknownFnCall { name: name.clone(), n_pos });
+            return Ok(name);
+        }
+        match self.build_unknown_fn_caller_body(&name, n_pos) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.lifted.remove(&name);
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_unknown_fn_caller_body(
+        &mut self,
+        name: &str,
+        n_pos: usize,
+    ) -> R<Body> {
+        let js_nullable = name.ends_with(".1");
         let saved = self.swap_out();
         let prev_js = self.js_nullable_narrow.replace(js_nullable);
-        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body = Body::new(name.to_string(), (Ty::Unknown, Repr::F64));
         self.body.small = true;
         let fn_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
         let this_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
@@ -6442,12 +6458,8 @@ impl<'a> Builder<'a> {
         self.js_nullable_narrow = prev_js;
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
-        if let Err(e) = built {
-            self.lifted.remove(&name);
-            return Err(e);
-        }
-        self.extra.push(body);
-        Ok(name)
+        built?;
+        Ok(body)
     }
 
     /// Outlined per-property class-method dispatcher `ts.desc.call.<N>`:
@@ -6460,8 +6472,32 @@ impl<'a> Builder<'a> {
         }
         let name = format!("ts.desc.call.{}", self.desc_class_callers.len());
         self.desc_class_callers.insert(prop.to_string(), name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(DeferredHelper::DescClassCall {
+                name: name.clone(),
+                prop: prop.to_string(),
+            });
+            return Ok(name);
+        }
+        match self.build_desc_class_caller_body(&name, prop) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.desc_class_callers.remove(prop);
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_desc_class_caller_body(
+        &mut self,
+        name: &str,
+        prop: &str,
+    ) -> R<Body> {
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body = Body::new(name.to_string(), (Ty::Unknown, Repr::F64));
         self.body.small = true;
         let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
         let recv_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
@@ -6514,7 +6550,7 @@ impl<'a> Builder<'a> {
             )?;
             self.terminate(Term::Goto(fb_blk));
             self.start(fb_blk);
-            if self.a.described.iter().any(|t| matches!(t, Ty::Fn(_))) {
+            if self.a.described.iter().any(|t| matches!(t, Ty::Fn(_)) && self.desc_allowed(t)) {
                 let key = Operand::Const(Const::Str(self.intern(prop)));
                 let got = self.read_known_unknown_prop(&recv, prop, key, NodeId::from_usize(0), Span::default())?;
                 let tag = self.desc_tag(&Ty::Unknown);
@@ -6543,12 +6579,8 @@ impl<'a> Builder<'a> {
         })();
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
-        if let Err(e) = built {
-            self.desc_class_callers.remove(prop);
-            return Err(e);
-        }
-        self.extra.push(body);
-        Ok(name)
+        built?;
+        Ok(body)
     }
 
     /// Partition `cls`'s callable methods into those that must be dispatched on
@@ -6724,9 +6756,19 @@ impl<'a> Builder<'a> {
         }
         let name = "ts.any.call_method".to_string();
         self.any_method_caller = Some(name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(DeferredHelper::AnyMethodCaller { name: name.clone() });
+            return Ok(name);
+        }
+        let body = self.build_any_method_caller_body(&name)?;
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    pub(in crate::build) fn build_any_method_caller_body(&mut self, name: &str) -> R<Body> {
         let fallback = self.any_call_fallback()?;
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body = Body::new(name.to_string(), (Ty::Unknown, Repr::F64));
         self.body.small = true;
         let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
         let recv_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
@@ -6793,8 +6835,7 @@ impl<'a> Builder<'a> {
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
         built?;
-        self.extra.push(body);
-        Ok(name)
+        Ok(body)
     }
 
     /// Class methods and callable fields reachable through every member of an

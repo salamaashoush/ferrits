@@ -2521,15 +2521,119 @@ impl<'a> Infer<'a> {
                     }
                 }
                 literal
-            } else if let Some(class_key) = self.a.class_scope.get(mem_file as usize).and_then(|m| {
-                mem_scope
-                    .as_deref()
-                    .and_then(|p| m.get(&format!("{p}{mem_name}")))
-                    .or_else(|| m.get(&mem_name))
-            }) && let Some((c_file, c_node, _)) = self.a.class_declarations.get(class_key)
-                && let Some(local) = self.graph.unit(*c_file).local_node_id(*c_node)
-                && let oxc_ast::AstKind::Class(cls) = self.graph.unit(*c_file).semantic.nodes().kind(local)
+            } else if let Some((g_file, gd)) = lookup_generic(mem_file, mem_scope.as_deref(), &mem_name) {
+                let params = gd.type_parameters.as_ref().map(|ps| ps.params.as_slice()).unwrap_or(&[]);
+                let args = r.type_arguments.as_ref().map(|a| a.params.as_slice()).unwrap_or(&[]);
+                let subst_tag = |ann: &TSType<'_>| -> Option<String> {
+                    written_tag(ann).or_else(|| {
+                        let TSType::TSTypeReference(tr) = ann else { return None };
+                        let TSTypeName::IdentifierReference(pid) = &tr.type_name else { return None };
+                        let pos = params.iter().position(|tp| tp.name.name == pid.name)?;
+                        let arg = args.get(pos).or_else(|| params[pos].default.as_ref())?;
+                        written_tag(arg)
+                    })
+                };
+                let mut literal: Vec<(String, String)> = gd
+                    .body
+                    .body
+                    .iter()
+                    .filter_map(|sig| match sig {
+                        TSSignature::TSPropertySignature(p) => {
+                            let v = subst_tag(&p.type_annotation.as_ref()?.type_annotation)?;
+                            Some((crate::infer::prop_name(&p.key)?, v))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let g_scope = if g_file == mem_file {
+                    mem_scope
+                        .as_deref()
+                        .and_then(|p| {
+                            let full = format!("{p}{mem_name}");
+                            if self
+                                .generic_shapes
+                                .get(mem_file as usize)
+                                .is_some_and(|m| m.contains_key(&full))
+                            {
+                                ns_prefix(&full)
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| ns_prefix(&mem_name))
+                } else {
+                    None
+                };
+                for h in &gd.extends {
+                    let Some(base_name) = dotted(&h.type_name) else { continue };
+                    if let Some((_, bgd)) = lookup_generic(g_file, g_scope.as_deref(), &base_name) {
+                        let bparams = bgd.type_parameters.as_ref().map(|ps| ps.params.as_slice()).unwrap_or(&[]);
+                        let bargs = h.type_arguments.as_ref().map(|a| a.params.as_slice()).unwrap_or(&[]);
+                        for sig in &bgd.body.body {
+                            let TSSignature::TSPropertySignature(p) = sig else { continue };
+                            let Some(k) = crate::infer::prop_name(&p.key) else { continue };
+                            if literal.iter().any(|(lk, _)| *lk == k) {
+                                continue;
+                            }
+                            let Some(ann) = p.type_annotation.as_ref().map(|a| &a.type_annotation) else { continue };
+                            let val = written_tag(ann).or_else(|| {
+                                let TSType::TSTypeReference(tr) = ann else { return None };
+                                let TSTypeName::IdentifierReference(pid) = &tr.type_name else { return None };
+                                let pos = bparams.iter().position(|tp| tp.name.name == pid.name)?;
+                                let arg = bargs.get(pos).or_else(|| bparams[pos].default.as_ref())?;
+                                subst_tag(arg)
+                            });
+                            if let Some(v) = val {
+                                literal.push((k, v));
+                            }
+                        }
+                    } else if let Some((_, _, bd)) = lookup_iface(g_file, g_scope.as_deref(), &base_name) {
+                        for sig in &bd.body.body {
+                            let TSSignature::TSPropertySignature(p) = sig else { continue };
+                            let Some(k) = crate::infer::prop_name(&p.key) else { continue };
+                            if literal.iter().any(|(lk, _)| *lk == k) {
+                                continue;
+                            }
+                            let Some(ann) = p.type_annotation.as_ref().map(|a| &a.type_annotation) else { continue };
+                            if let Some(v) = written_tag(ann) {
+                                literal.push((k, v));
+                            }
+                        }
+                    }
+                }
+                literal
+            } else if let Some(cls) = self
+                .a
+                .class_scope
+                .get(mem_file as usize)
+                .and_then(|m| {
+                    mem_scope
+                        .as_deref()
+                        .and_then(|p| m.get(&format!("{p}{mem_name}")))
+                        .or_else(|| m.get(&mem_name))
+                })
+                .and_then(|class_key| self.a.class_declarations.get(class_key))
+                .and_then(|(c_file, c_node, _)| {
+                    let local = self.graph.unit(*c_file).local_node_id(*c_node)?;
+                    match self.graph.unit(*c_file).semantic.nodes().kind(local) {
+                        oxc_ast::AstKind::Class(cls) => Some(cls),
+                        _ => None,
+                    }
+                })
+                .or_else(|| {
+                    self.generic_classes
+                        .get(mem_file as usize)
+                        .and_then(|m| {
+                            mem_scope
+                                .as_deref()
+                                .and_then(|p| m.get(&format!("{p}{mem_name}")))
+                                .or_else(|| m.get(&mem_name))
+                        })
+                        .map(|gc| gc.decl)
+                })
             {
+                let params = cls.type_parameters.as_ref().map(|ps| ps.params.as_slice()).unwrap_or(&[]);
+                let args = r.type_arguments.as_ref().map(|a| a.params.as_slice()).unwrap_or(&[]);
                 let mut literal: Vec<(String, String)> = Vec::new();
                 for el in &cls.body.body {
                     let ClassElement::PropertyDefinition(p) = el else { continue };
@@ -2540,7 +2644,16 @@ impl<'a> Infer<'a> {
                     let tag = p
                         .type_annotation
                         .as_ref()
-                        .and_then(|a| written_tag(&a.type_annotation))
+                        .and_then(|a| {
+                            let ann = &a.type_annotation;
+                            written_tag(ann).or_else(|| {
+                                let TSType::TSTypeReference(tr) = ann else { return None };
+                                let TSTypeName::IdentifierReference(pid) = &tr.type_name else { return None };
+                                let pos = params.iter().position(|tp| tp.name.name == pid.name)?;
+                                let arg = args.get(pos).or_else(|| params[pos].default.as_ref())?;
+                                written_tag(arg)
+                            })
+                        })
                         .or_else(|| {
                             if !p.readonly {
                                 return None;
@@ -6405,6 +6518,10 @@ impl<'a> Infer<'a> {
             }
             return None;
         };
+        if crate::ty::sum_slots(&self.a.sums[built as usize].members).is_none() {
+            self.plain_alias_sums.remove(&key);
+            return None;
+        }
         if built != idx {
             let members = self.a.sums[built as usize].members.clone();
             self.a.sums[idx as usize] = crate::infer::SumInfo { members };
@@ -9664,7 +9781,11 @@ impl<'a> Infer<'a> {
                     // matters most: a homomorphic mapped type over a tuple
                     // maps its elements and stays a tuple, and one built from
                     // three field names is a layout instead.
-                    Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) if self.in_type_param_constraint > 0 => Ty::Num,
+                    Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_)
+                        if self.in_type_param_constraint > 0 || self.erased_depth > 0 =>
+                    {
+                        Ty::Num
+                    }
                     other @ (Ty::Tuple(_) | Ty::Array(_) | Ty::TypedArray(_)) => {
                         let shown = self.a.show(other).to_string();
                         self.err(
@@ -9870,6 +9991,16 @@ impl<'a> Infer<'a> {
                     }
                 };
                 self.type_ref(it.span, it.type_arguments.as_deref(), name.name.as_str(), home)
+            }
+            TSType::TSInferType(inf) if self.erased_depth > 0 => {
+                let name = inf.type_parameter.name.name.as_str();
+                if let Some(bound) = self.type_params.iter().rev().find_map(|m| m.get(name)).cloned() {
+                    bound
+                } else if let Some(c) = &inf.type_parameter.constraint {
+                    self.resolve(c)
+                } else {
+                    Ty::Unknown
+                }
             }
             other => {
                 self.err(
@@ -12841,8 +12972,16 @@ impl<'a> Infer<'a> {
             self.file = file;
             self.scope = scope;
             let heritage = class.heritage.as_ref().unwrap();
+            let saved_tparams = self.class_args.get(&key).cloned().map(|args| {
+                let prev = self.type_params.len();
+                self.type_params.push(args);
+                prev
+            });
             let (base, refused) =
                 self.constructed_base(&heritage.expression, heritage.type_arguments.as_deref(), &key);
+            if let Some(prev) = saved_tparams {
+                self.type_params.truncate(prev);
+            }
             if refused {
                 continue;
             }
@@ -12862,6 +13001,7 @@ impl<'a> Infer<'a> {
                 self.err(heritage.expression.span(), "this base constructor needs a concrete instance layout");
                 continue;
             };
+            self.flattened.remove(&key);
             self.set_base(&key, &base);
             self.apply_base_extras(&key);
             self.register_class_closure(&key, Vec::new(), None, true);

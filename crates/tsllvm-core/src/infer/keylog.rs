@@ -57,7 +57,7 @@ impl<'a> Infer<'a> {
         // A write through a slot of one layout lands on whichever wider
         // layout the prefix rule let into it, so that one keeps a list too.
         for i in marks.clone() {
-            marks.extend(self.a.widened.get(&i).into_iter().flatten().copied());
+            marks.extend(self.a.widened.get(&i).iter().flat_map(|v| v.iter()).copied());
         }
         let tuples: HashSet<u32> = self.a.tuple_shape.values().copied().collect();
         let eligible = |a: &Analysis, i: u32| !tuples.contains(&i) && a.shapes.get(i as usize).is_some_and(|s| !s.iface);
@@ -112,7 +112,21 @@ impl<'a> Infer<'a> {
             // the prefix rule, and a copy made through the slot is a copy of
             // that value, so the slot's own layout is where the copy's
             // target learns it may be handed more than was declared.
-            for (narrow, wides) in self.a.widened.clone() {
+            let unique_twins: Vec<std::sync::Arc<[u32]>> = self
+                .a
+                .layout_twins
+                .iter()
+                .enumerate()
+                .filter(|(i, g)| g.len() > 1 && g.first() == Some(&(*i as u32)))
+                .map(|(_, g)| std::sync::Arc::clone(g))
+                .collect();
+            let widened_entries: Vec<(u32, std::sync::Arc<[u32]>)> = self
+                .a
+                .widened
+                .iter()
+                .map(|(&k, v)| (k, std::sync::Arc::clone(v)))
+                .collect();
+            for (narrow, wides) in widened_entries {
                 if self.a.shapes[narrow as usize].open || !opens_to(&self.a, narrow) {
                     continue;
                 }
@@ -126,12 +140,12 @@ impl<'a> Infer<'a> {
             // Twins are one layout in memory, a value of either moved into a
             // slot of the other with no conversion and released as the
             // slot's, so a list on one of them is a list on all of them.
-            for group in self.a.layout_twins.clone() {
+            for group in unique_twins {
                 if !group.iter().any(|&i| eligible(&self.a, i) && self.a.shapes[i as usize].ordered) {
                     continue;
                 }
                 let open = group.iter().any(|&i| self.a.shapes[i as usize].open);
-                for i in group {
+                for &i in group.iter() {
                     if eligible(&self.a, i) && !self.a.shapes[i as usize].ordered {
                         self.a.shapes[i as usize].ordered = true;
                         changed = true;

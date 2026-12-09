@@ -2102,12 +2102,18 @@ impl<'a> Builder<'a> {
             return self.convert(rv, from, Repr::F64, to, wr);
         }
         let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
-        if tagged(&from)
+        let can_narrow = from == Ty::Unknown
+            || matches!(to.inner(), Ty::Iface(_))
+            || self.tagged_member_for(from.inner(), to.inner()).is_some()
+            || self.a.tagged_members(from.inner()).is_some_and(|ms| crate::ty::shape_tagged(from.inner(), &ms));
+        if can_narrow
+            && tagged(&from)
             && !tagged(to)
             && (crate::ty::boxable(to.inner())
                 || (from == Ty::Unknown && matches!(to.inner(), Ty::Array(_) | Ty::Dict(_))))
             && let Ok((rv, ty, r)) =
                 self.checked_narrow(rv.clone(), from.clone(), Repr::F64, to)
+            && (ty != from || !tagged(&ty))
         {
             return self.convert(rv, ty, r, to, wr);
         }
@@ -2253,7 +2259,15 @@ impl<'a> Builder<'a> {
         let sum_mismatch = matches!(to.inner(), Ty::Sum(_))
             && !matches!(from.inner(), Ty::Sum(_) | Ty::Unknown | Ty::Any | Ty::Null | Ty::Undef | Ty::Never)
             && self.tagged_member_for(to.inner(), from.inner()).is_none();
-        if sum_mismatch || (reading.is_none() && !self.comparable(&from, to)) {
+        let from_sum_mismatch = matches!(from.inner(), Ty::Sum(_))
+            && !matches!(
+                to.inner(),
+                Ty::Sum(_) | Ty::Unknown | Ty::Any | Ty::Null | Ty::Undef | Ty::Void | Ty::Never | Ty::Iface(_)
+            )
+            && reading.is_none()
+            && self.tagged_member_for(from.inner(), to.inner()).is_none()
+            && !self.a.tagged_members(from.inner()).is_some_and(|ms| crate::ty::shape_tagged(from.inner(), &ms));
+        if sum_mismatch || from_sum_mismatch || (reading.is_none() && !self.comparable(&from, to)) {
             if from.is_opt() && to.is_opt() {
                 let want = to.clone();
                 return self
@@ -2368,10 +2382,85 @@ impl<'a> Builder<'a> {
             let length = self.bounded_tail_length(Operand::Copy(Place::Local(input.count)), start, parts.len());
             return self.into_temp(RValue::Tuple { shape, items, length, on_stack: false }, want.clone(), Repr::F64);
         }
-        let Ty::Array(elem) = want else { unreachable!("a checked rest is a tuple or array") };
-        let elem_repr = self.elem_r(elem);
+        if let Ty::Sum(u) = want.inner() {
+            let members: Vec<Ty> = self.a.sums[*u as usize].members.clone();
+            let out = self.temp(want.clone(), Repr::F64);
+            let join = self.fresh();
+            let tail = self.into_temp(
+                RValue::Binary(
+                    BinOp::Sub,
+                    Operand::Copy(Place::Local(input.count)),
+                    Operand::Const(Const::Int(start as i64)),
+                ),
+                Ty::Num,
+                Repr::Int,
+            );
+            let mut tuples: Vec<Ty> = members
+                .iter()
+                .filter(|m| matches!(m.peel_opt(), Ty::Tuple(_)))
+                .cloned()
+                .collect();
+            tuples.sort_by_key(|m| match m.peel_opt() {
+                Ty::Tuple(p) => p.len(),
+                _ => usize::MAX,
+            });
+            let fallback: Option<Ty> = members
+                .iter()
+                .find(|m| matches!(m.inner(), Ty::Array(_) | Ty::OpenTuple(_)))
+                .cloned();
+            let total_arms = tuples.len() + usize::from(fallback.is_some());
+            if total_arms == 0 {
+                return zero_of(want, Repr::F64);
+            }
+            for (idx, arm_ty) in tuples.iter().enumerate() {
+                let is_last = idx + 1 == total_arms;
+                let hit = self.fresh();
+                let next = self.fresh();
+                if is_last {
+                    self.terminate(Term::Goto(hit));
+                } else {
+                    let Ty::Tuple(parts) = arm_ty.peel_opt() else { unreachable!() };
+                    let cond = self.into_temp(
+                        RValue::Binary(
+                            BinOp::Le,
+                            tail.clone(),
+                            Operand::Const(Const::Int(parts.len() as i64)),
+                        ),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    self.terminate(Term::If { cond, then: hit, else_: next });
+                }
+                self.start(hit);
+                let built = self.adapter_rest(input, start, arm_ty.peel_opt());
+                let (packed, _, _) = self.convert(RValue::Use(built), arm_ty.peel_opt().clone(), Repr::F64, want, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), packed));
+                self.terminate(Term::Goto(join));
+                if !is_last {
+                    self.start(next);
+                }
+            }
+            if let Some(fb) = fallback {
+                let built = self.adapter_rest(input, start, &fb);
+                let (packed, _, _) = self.convert(RValue::Use(built), fb, Repr::F64, want, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(out), packed));
+                self.terminate(Term::Goto(join));
+            }
+            self.start(join);
+            return Operand::Copy(Place::Local(out));
+        }
+        let elem = match want.inner() {
+            Ty::Array(e) => (**e).clone(),
+            Ty::OpenTuple(ot) => match &ot.array {
+                Ty::Array(e) => (**e).clone(),
+                _ => ot.rest.clone(),
+            },
+            Ty::Unknown | Ty::Any => Ty::Unknown,
+            _ => unreachable!("a checked rest is a tuple or array: {want:?}"),
+        };
+        let elem_repr = self.elem_r(&elem);
         let array = self.into_temp(RValue::Array {
-            elem: (**elem).clone(), elem_repr, items: Vec::new(), on_stack: false
+            elem: elem.clone(), elem_repr, items: Vec::new(), on_stack: false
         }, want.clone(), Repr::F64);
         // Fixed slots and a tuple rest have statically known positions. A
         // count test avoids adding omitted optional arguments to the array.
@@ -2385,14 +2474,22 @@ impl<'a> Builder<'a> {
                 Ty::Bool, Repr::Int);
             self.terminate(Term::If { cond: has, then: yes, else_: next });
             self.start(yes);
-            let value = self.adapter_argument(input, index, elem, false, elem_repr);
-            self.push_array(&array, value, elem, elem_repr);
+            let value = self.adapter_argument(input, index, &elem, false, elem_repr);
+            self.push_array(&array, value, &elem, elem_repr);
             self.terminate(Term::Goto(next));
             self.start(next);
         }
         if input.sig.unbounded_rest() {
             let fixed = input.fixed();
-            let Ty::Array(from) = &input.sig.params[fixed] else { unreachable!() };
+            let from = match input.sig.params[fixed].inner() {
+                Ty::Array(e) => (**e).clone(),
+                Ty::OpenTuple(ot) => match &ot.array {
+                    Ty::Array(e) => (**e).clone(),
+                    _ => ot.rest.clone(),
+                },
+                Ty::Unknown | Ty::Any => Ty::Unknown,
+                other => unreachable!("unbounded rest must be array or open tuple: {other:?}"),
+            };
             let base = input.taken[fixed];
             let index = self.temp(Ty::Num, Repr::Int);
             self.emit(StmtKind::Assign(Place::Local(index),
@@ -2409,10 +2506,10 @@ impl<'a> Builder<'a> {
             self.start(body);
             let raw = RValue::Load(Place::Index { base,
                 index: Box::new(Operand::Copy(Place::Local(index))) });
-            let (raw, _, _) = self.convert(raw, (**from).clone(), self.elem_r(from), from, Repr::F64);
-            let (rv, ty, repr) = self.adapt_one(raw, (**from).clone(), elem, elem_repr);
+            let (raw, _, _) = self.convert(raw, from.clone(), self.elem_r(&from), &from, Repr::F64);
+            let (rv, ty, repr) = self.adapt_one(raw, from, &elem, elem_repr);
             let value = self.materialise(rv, ty, repr);
-            self.push_array(&array, value, elem, elem_repr);
+            self.push_array(&array, value, &elem, elem_repr);
             self.emit(StmtKind::Assign(Place::Local(index), RValue::Binary(BinOp::Add,
                 Operand::Copy(Place::Local(index)), Operand::Const(Const::Int(1)))));
             self.terminate(Term::Goto(head));

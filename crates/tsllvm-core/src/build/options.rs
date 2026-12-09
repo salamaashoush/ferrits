@@ -249,7 +249,7 @@ impl<'a> Builder<'a> {
         }
         match layout {
             Ty::Shape(slot) => {
-                let wider = self.a.widened.get(slot).into_iter().flatten().copied().find(|w| {
+                let wider = self.a.widened.get(slot).iter().flat_map(|v| v.iter()).copied().find(|w| {
                     *w != *slot && self.a.shapes[*w as usize].field(key).is_some()
                 });
                 match wider {

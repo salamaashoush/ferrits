@@ -623,6 +623,10 @@ impl<'a> Infer<'a> {
                     obj.properties.into_iter().any(|p| go(ch, p.t, seen, depth + 1))
                         || obj.string_index.is_some_and(|v| go(ch, v, seen, depth + 1))
                         || obj.number_index.is_some_and(|v| go(ch, v, seen, depth + 1))
+                        || obj.calls.into_iter().chain(obj.constructs).any(|s| {
+                            go(ch, s.ret, seen, depth + 1)
+                                || s.params.into_iter().any(|p| go(ch, p, seen, depth + 1))
+                        })
                 }
                 checker::TypeView::Other(s) => s
                     .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')

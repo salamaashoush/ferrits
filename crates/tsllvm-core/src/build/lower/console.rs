@@ -1771,27 +1771,29 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn inspect_described(&mut self, value: Operand, source: &Ty, nested: bool) -> R<()> {
+    fn inspect_described(&mut self, value: Operand, _source: &Ty, nested: bool) -> R<()> {
         // What the walk reads off the word is the box, whatever tag it is
         // under, so every tagged type shares the walk. Nothing a box holds
         // prints without a frame, so `console.log` of one is the nested walk
         // taken as a string.
-        let name = if let Some(name) = &self.described_inspector { name.clone() } else {
+        let name = if let Some(name) = &self.described_inspector {
+            name.clone()
+        } else {
             let name = "ts.inspect.described".to_string();
             self.described_inspector = Some(name.clone());
-            let saved = self.swap_out();
-            self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
-            self.body.small = true;
-            let input = self.body.new_local(source.clone(), Repr::F64, None);
-            self.body.params.push(input);
-            let entry = self.fresh();
-            self.start_entry(entry);
-            let built = self.inspect_described_body(Operand::Copy(Place::Local(input)));
-            self.terminate(Term::Return(None));
-            let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
-            self.swap_in(saved);
-            built?;
-            self.extra.push(body);
+            if self.defer_witnesses {
+                self.defer_helper(crate::build::DeferredHelper::InspectDescribed {
+                    name: name.clone(),
+                });
+            } else {
+                match self.build_inspect_described_body(&name) {
+                    Ok(body) => self.extra.push(body),
+                    Err(e) => {
+                        self.described_inspector = None;
+                        return Err(e);
+                    }
+                }
+            }
             name
         };
         self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(name), args: vec![value] }));
@@ -1802,6 +1804,22 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Eval(rv));
         }
         Ok(())
+    }
+
+    pub(in crate::build) fn build_inspect_described_body(&mut self, name: &str) -> R<Body> {
+        let saved = self.swap_out();
+        self.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
+        self.body.small = true;
+        let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = self.inspect_described_body(Operand::Copy(Place::Local(input)));
+        self.terminate(Term::Return(None));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        Ok(body)
     }
 
     fn inspect_described_body(&mut self, value: Operand) -> R<()> {

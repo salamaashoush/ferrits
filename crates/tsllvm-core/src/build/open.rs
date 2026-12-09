@@ -1359,11 +1359,30 @@ impl<'a> Builder<'a> {
         if let Some(name) = &self.unknown_idx_num_setter {
             return Ok(name.clone());
         }
-        let str_setter = self.unknown_setter()?;
         let name = "ts.unknown.set_idx_num".to_string();
         self.unknown_idx_num_setter = Some(name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::UnknownIdxNumSetter {
+                name: name.clone(),
+            });
+            return Ok(name);
+        }
+        match self.build_unknown_idx_num_setter_body(&name) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.unknown_idx_num_setter = None;
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_unknown_idx_num_setter_body(&mut self, name: &str) -> R<Body> {
+        let str_setter = self.unknown_setter()?;
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
         self.body.small = true;
         let target = self.body.new_local(Ty::Unknown, Repr::F64, None);
         let index = self.body.new_local(Ty::Num, Repr::Int, None);
@@ -1457,19 +1476,37 @@ impl<'a> Builder<'a> {
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
         built?;
-        self.extra.push(body);
-        Ok(name)
+        Ok(body)
     }
 
     fn unknown_idx_setter(&mut self) -> R<String> {
         if let Some(name) = &self.unknown_idx_setter {
             return Ok(name.clone());
         }
-        let str_setter = self.unknown_setter()?;
         let name = "ts.unknown.set_idx".to_string();
         self.unknown_idx_setter = Some(name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::UnknownIdxSetter {
+                name: name.clone(),
+            });
+            return Ok(name);
+        }
+        match self.build_unknown_idx_setter_body(&name) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.unknown_idx_setter = None;
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_unknown_idx_setter_body(&mut self, name: &str) -> R<Body> {
+        let str_setter = self.unknown_setter()?;
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
         self.body.small = true;
         let target = self.body.new_local(Ty::Unknown, Repr::F64, None);
         let index = self.body.new_local(Ty::Num, Repr::Int, None);
@@ -1594,8 +1631,7 @@ impl<'a> Builder<'a> {
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
         built?;
-        self.extra.push(body);
-        Ok(name)
+        Ok(body)
     }
 
     fn unknown_setter(&mut self) -> R<String> {
@@ -1604,8 +1640,27 @@ impl<'a> Builder<'a> {
         }
         let name = "ts.unknown.set".to_string();
         self.unknown_setter = Some(name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::UnknownSetter {
+                name: name.clone(),
+            });
+            return Ok(name);
+        }
+        match self.build_unknown_setter_body(&name) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.unknown_setter = None;
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_unknown_setter_body(&mut self, name: &str) -> R<Body> {
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
         self.body.small = true;
         let target = self.body.new_local(Ty::Unknown, Repr::F64, None);
         let key = self.body.new_local(Ty::Str, Repr::F64, None);
@@ -1781,7 +1836,6 @@ impl<'a> Builder<'a> {
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
         built?;
-        self.extra.push(body);
-        Ok(name)
+        Ok(body)
     }
 }

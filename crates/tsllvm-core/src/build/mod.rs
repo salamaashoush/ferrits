@@ -307,6 +307,70 @@ pub(in crate::build) struct MethodDecl<'a> {
     def: &'a MethodDefinition<'a>,
 }
 
+/// Demand-driven MIR helpers whose bodies switch over `described` types and
+/// are therefore deferred until `settle_live_witnesses` proves the helper is
+/// reachable from `main` / workers (and knows the live `desc_ids` subset).
+#[derive(Clone)]
+pub(in crate::build) enum DeferredHelper {
+    FnUnbox { name: String, of: Ty, target: crate::ty::FnTy, wr: Repr },
+    ViewUnbox { name: String, of: Ty, shape: u32, wr: Repr },
+    TaggedConvert { name: String, pair: (Ty, Repr, Ty, Repr, bool, bool) },
+    UnknownFnCall { name: String, n_pos: usize },
+    DescClassCall { name: String, prop: String },
+    AnyMethodCaller { name: String },
+    DescHasField { name: String, prop: String, of: Ty },
+    UnknownAsSum { name: String, sum: u32 },
+    LayoutReader { name: String, shape: u32, document: bool },
+    UnionReader { name: String, union_id: u32 },
+    BoxedRecord { name: String, include_instances: bool },
+    BoxedInstanceProps { name: String },
+    SpreadUnknown { name: String, target: Ty },
+    TaggedStringer { name: String, ty: Ty },
+    AddendKind { name: String },
+    UnknownSetter { name: String },
+    UnknownIdxSetter { name: String },
+    UnknownIdxNumSetter { name: String },
+    DescMemberGetter { name: String, prop: String, mode: u8, any_rest: bool },
+    DescRestGetter { name: String, mode: u8 },
+    DescribedReader { name: String, presence: bool },
+    ProtoOfUnknown { name: String },
+    ObjToString { name: String },
+    InspectDescribed { name: String },
+    JsonDescribedWriter { name: String, compact: bool },
+}
+
+impl DeferredHelper {
+    pub(in crate::build) fn name(&self) -> &str {
+        match self {
+            DeferredHelper::FnUnbox { name, .. }
+            | DeferredHelper::ViewUnbox { name, .. }
+            | DeferredHelper::TaggedConvert { name, .. }
+            | DeferredHelper::UnknownFnCall { name, .. }
+            | DeferredHelper::DescClassCall { name, .. }
+            | DeferredHelper::AnyMethodCaller { name, .. }
+            | DeferredHelper::DescHasField { name, .. }
+            | DeferredHelper::UnknownAsSum { name, .. }
+            | DeferredHelper::LayoutReader { name, .. }
+            | DeferredHelper::UnionReader { name, .. }
+            | DeferredHelper::BoxedRecord { name, .. }
+            | DeferredHelper::BoxedInstanceProps { name, .. }
+            | DeferredHelper::SpreadUnknown { name, .. }
+            | DeferredHelper::TaggedStringer { name, .. }
+            | DeferredHelper::AddendKind { name, .. }
+            | DeferredHelper::UnknownSetter { name, .. }
+            | DeferredHelper::UnknownIdxSetter { name, .. }
+            | DeferredHelper::UnknownIdxNumSetter { name, .. }
+            | DeferredHelper::DescMemberGetter { name, .. }
+            | DeferredHelper::DescRestGetter { name, .. }
+            | DeferredHelper::DescribedReader { name, .. }
+            | DeferredHelper::ProtoOfUnknown { name, .. }
+            | DeferredHelper::ObjToString { name, .. }
+            | DeferredHelper::InspectDescribed { name, .. }
+            | DeferredHelper::JsonDescribedWriter { name, .. } => name,
+        }
+    }
+}
+
 pub struct Builder<'a> {
     a: &'a Analysis,
     graph: &'a Graph<'a>,
@@ -557,13 +621,14 @@ pub struct Builder<'a> {
     /// The function that reads an `unknown` as one array or record type.
     container_readers: HashMap<Ty, String>,
     /// The function that moves a value of one tagged type under another, by
-    /// the pair, and the pair whose body is being written, which converts in
-    /// place rather than calling itself.
+    /// the pair.
     tagged_converters: HashMap<(Ty, Repr, Ty, Repr, bool, bool), String>,
+    /// Depth guard on `Builder::convert` to turn any unexpected conversion cycle
+    /// into a clear diagnostic naming the types instead of a stack overflow.
+    convert_depth: u32,
     /// The async generator over each class that iterates by hand, by the
     /// class and what it hands over: `Builder::protocol_generator`.
     protocol_generators: HashMap<(String, Ty), String>,
-    converting: Option<(Ty, Repr, Ty, Repr, bool, bool)>,
     /// True while building a JS-unit tagged narrowing converter that must pass
     /// `null`/`undefined` through to non-optional pointer targets under
     /// `strictNullChecks: false` `.d.ts` declarations.
@@ -661,6 +726,28 @@ pub struct Builder<'a> {
     /// `build_all` runs its demand-driven reachability fixpoint, avoiding
     /// generating hundreds of thousands of dead witness adapters in RAM.
     defer_witnesses: bool,
+    /// Cached `Analysis::described_ids()` in exact id order, and reverse map
+    /// from `Ty` to `desc_id` (`i as i64`).
+    cached_described_ids: Vec<Ty>,
+    cached_described_index: HashMap<Ty, i64>,
+    /// Helpers queued while `defer_witnesses` is true and materialized in
+    /// `settle_live_witnesses` only when their symbol is reachable.
+    deferred_helpers: Vec<DeferredHelper>,
+    /// When set during `settle_live_witnesses`, `desc_switch` and related
+    /// described-type dispatchers emit arms only for `desc_id`s in this set.
+    live_descs_filter: Option<HashSet<i64>>,
+    /// All live classes and their ancestor classes for the current settle round,
+    /// allowing O(1) checks of whether a `Ty::Class(base)` has any live subclass.
+    live_desc_class_ancestors: HashSet<String>,
+    /// Cached name for the outlined `addend_kind` helper.
+    addend_kind_helper: Option<String>,
+    /// Cached name for the outlined `Object.prototype.toString` helper.
+    obj_to_string_helper: Option<String>,
+    /// Cached name for `ts.proto_of.unknown`.
+    proto_of_unknown_helper: Option<String>,
+    /// Outlined `"k" in x` described-box helpers `ts.desc.has_field.<N>`,
+    /// keyed by `(prop, of)`.
+    desc_has_field_helpers: HashMap<(String, Ty), String>,
     /// Views requested via `ensure_views` while `defer_witnesses` is enabled.
     wanted_views: std::collections::BTreeSet<u32>,
     /// Each view read as another, with the table that reads through the

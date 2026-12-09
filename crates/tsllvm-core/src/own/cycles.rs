@@ -618,6 +618,7 @@ impl<'a> Funcs<'a> {
             .layout_twins
             .iter()
             .enumerate()
+            .filter(|(i, ts)| ts.first() == Some(&(*i as u32)))
             .flat_map(|(i, ts)| ts.iter().map(move |t| (i as u32, *t)))
             .chain(a.widened.iter().flat_map(|(i, ws)| ws.iter().map(move |w| (*i, *w))));
         for (x, y) in pairs {
@@ -1554,7 +1555,7 @@ impl Graph<'_, '_> {
             Hub::Shape(i) => {
                 // Non-transitive: direct edges to the shape, its layout twins,
                 // and the shapes it widens to.
-                for &twin in self.a.layout_twins.get(i as usize).into_iter().flatten() {
+                for &twin in self.a.layout_twins.get(i as usize).iter().flat_map(|v| v.iter()) {
                     if let Some(&tid) = self.index.get(&Node::Layout(FieldOwner::Shape(twin))) {
                         edges.push(tid);
                     }
@@ -1562,7 +1563,7 @@ impl Graph<'_, '_> {
                 if let Some(&sid) = self.index.get(&Node::Layout(FieldOwner::Shape(i))) {
                     edges.push(sid);
                 }
-                for &wider in self.a.widened.get(&i).into_iter().flatten() {
+                for &wider in self.a.widened.get(&i).iter().flat_map(|v| v.iter()) {
                     if let Some(&wid) = self.index.get(&Node::Layout(FieldOwner::Shape(wider))) {
                         edges.push(wid);
                     }
@@ -1784,10 +1785,10 @@ impl<'a> LiveLayouts<'a> {
             return;
         }
         self.shape_queue.push(i);
-        for &twin in a.layout_twins.get(i as usize).into_iter().flatten() {
+        for &twin in a.layout_twins.get(i as usize).iter().flat_map(|v| v.iter()) {
             self.add_shape(twin);
         }
-        for &wider in a.widened.get(&i).into_iter().flatten() {
+        for &wider in a.widened.get(&i).iter().flat_map(|v| v.iter()) {
             self.add_shape(wider);
         }
     }

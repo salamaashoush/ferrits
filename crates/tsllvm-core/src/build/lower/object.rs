@@ -2843,9 +2843,31 @@ impl<'a> Builder<'a> {
         if let Some(name) = self.described_readers.get(&presence) { return Ok(name.clone()); }
         let name = format!("ts.described.{}.{}", if presence.is_some() { "has" } else { "get" }, self.described_readers.len());
         self.described_readers.insert(presence, name.clone());
+        let flag = presence.unwrap_or(false);
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::DescribedReader {
+                name: name.clone(),
+                presence: flag,
+            });
+            return Ok(name);
+        }
+        match self.build_described_reader_body(&name, flag) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.described_readers.remove(&presence);
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_described_reader_body(&mut self, name: &str, presence: bool) -> R<Body> {
+        let presence = if name.starts_with("ts.described.has.") { Some(presence) } else { None };
         let saved = self.swap_out();
         let (answer, repr) = if presence.is_some() { (Ty::Num, Repr::Int) } else { (Ty::Unknown, Repr::F64) };
-        self.body = Body::new(name.clone(), (answer.clone(), repr));
+        self.body = Body::new(name.to_string(), (answer.clone(), repr));
         self.body.small = true;
         let subject = self.body.new_local(Ty::Unknown, Repr::F64, None);
         let key = self.body.new_local(Ty::Str, Repr::F64, None);
@@ -2876,8 +2898,7 @@ impl<'a> Builder<'a> {
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
         built?;
-        self.extra.push(body);
-        Ok(name)
+        Ok(body)
     }
 
     fn union_has_property(&mut self, object: Operand, ty: &Ty, key: Operand, inherited: bool) -> R<RValue> {
@@ -4746,46 +4767,9 @@ pub fn proto_to_string_value<'a>(
     let Some((recv, _, _)) = values.first() else {
         return err(b.file, span, "`toString` needs a receiver");
     };
-    let out = b.temp(Ty::Str, Repr::F64);
-    let default_s = b.intern("[object Object]");
-    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(default_s)))));
-    let join = b.fresh();
-    let is_undef = b.is_undefined(recv.clone(), &Ty::Unknown);
-    let (undef_bb, check_tag) = (b.fresh(), b.fresh());
-    b.terminate(Term::If { cond: is_undef, then: undef_bb, else_: check_tag });
-    b.start(undef_bb);
-    let undef_s = b.intern("[object Undefined]");
-    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(undef_s)))));
-    b.terminate(Term::Goto(join));
-    b.start(check_tag);
-    let tag = b.into_temp(RValue::SumTag(recv.clone()), Ty::Num, Repr::Int);
-    let slots = b.a.tagged_slots(&Ty::Unknown).expect("unknown slots");
-    for (member, _, slot_tag) in slots {
-        let cond = b.into_temp(
-            RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(slot_tag)))),
-            Ty::Bool,
-            Repr::Int,
-        );
-        let (hit, next) = (b.fresh(), b.fresh());
-        b.terminate(Term::If { cond, then: hit, else_: next });
-        b.start(hit);
-        if member == Ty::Described {
-            b.desc_switch(recv, None, join, |_, _| true, |b, _, holder| {
-                let s = b.intern(&object_to_string_tag(holder));
-                b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(s)))));
-                Ok(())
-            })?;
-            b.terminate(Term::Goto(join));
-        } else {
-            let s = b.intern(&object_to_string_tag(&member));
-            b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(s)))));
-            b.terminate(Term::Goto(join));
-        }
-        b.start(next);
-    }
-    b.terminate(Term::Goto(join));
-    b.start(join);
-    Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64))
+    let name = b.obj_to_string_helper();
+    let call = b.user_call(name, vec![recv.clone()], Ty::Str, Repr::F64);
+    Ok((call, Ty::Str, Repr::F64))
 }
 
 /// `obj.hasOwnProperty(key)` (`Object.prototype.hasOwnProperty`).
@@ -5336,14 +5320,107 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn obj_to_string_helper(&mut self) -> String {
+        if let Some(name) = &self.obj_to_string_helper {
+            return name.clone();
+        }
+        let name = "ts.unknown.obj_to_string".to_string();
+        self.obj_to_string_helper = Some(name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::ObjToString {
+                name: name.clone(),
+            });
+        } else {
+            let body = self.build_obj_to_string_body(&name);
+            self.extra.push(body);
+        }
+        name
+    }
+
+    pub(in crate::build) fn build_obj_to_string_body(&mut self, name: &str) -> Body {
+        let saved = self.swap_out();
+        self.body = Body::new(name.to_string(), (Ty::Str, Repr::F64));
+        self.body.small = true;
+        let recv_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.push(recv_l);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let recv = Operand::Copy(Place::Local(recv_l));
+        let out = self.temp(Ty::Str, Repr::F64);
+        let default_s = self.intern("[object Object]");
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(default_s)))));
+        let join = self.fresh();
+        let is_undef = self.is_undefined(recv.clone(), &Ty::Unknown);
+        let (undef_bb, check_tag) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: is_undef, then: undef_bb, else_: check_tag });
+        self.start(undef_bb);
+        let undef_s = self.intern("[object Undefined]");
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(undef_s)))));
+        self.terminate(Term::Goto(join));
+        self.start(check_tag);
+        let tag = self.into_temp(RValue::SumTag(recv.clone()), Ty::Num, Repr::Int);
+        let slots = self.a.tagged_slots(&Ty::Unknown).expect("unknown slots");
+        for (member, _, slot_tag) in slots {
+            let cond = self.into_temp(
+                RValue::Binary(BinOp::Eq, tag.clone(), Operand::Const(Const::Int(i64::from(slot_tag)))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (hit, next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond, then: hit, else_: next });
+            self.start(hit);
+            if member == Ty::Described {
+                let built = self.desc_switch(&recv, None, join, |_, _| true, |b, _, holder| {
+                    let s = b.intern(&object_to_string_tag(holder));
+                    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(s)))));
+                    Ok(())
+                });
+                if let Err(e) = built {
+                    self.record(e);
+                }
+                self.terminate(Term::Goto(join));
+            } else {
+                let s = self.intern(&object_to_string_tag(&member));
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Str(s)))));
+                self.terminate(Term::Goto(join));
+            }
+            self.start(next);
+        }
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        body
+    }
+
     fn proto_of_unknown_helper(&mut self) -> R<String> {
         let symbol = "ts.proto_of.unknown".to_string();
-        if self.body.name == symbol || self.extra.iter().any(|body| body.name == symbol) {
+        if !self.lifted.insert(symbol.clone()) {
             return Ok(symbol);
         }
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::ProtoOfUnknown {
+                name: symbol.clone(),
+            });
+            return Ok(symbol);
+        }
+        match self.build_proto_of_unknown_body(&symbol) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(symbol)
+            }
+            Err(e) => {
+                self.lifted.remove(&symbol);
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_proto_of_unknown_body(&mut self, name: &str) -> R<Body> {
         let saved = self.swap_out();
-        self.unwind_entry.clear();
-        self.body = Body::new(symbol.clone(), (Ty::Unknown, Repr::F64));
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.to_string(), (Ty::Unknown, Repr::F64));
         self.body.small = true;
         let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
         self.body.params.push(input);
@@ -5374,7 +5451,7 @@ impl<'a> Builder<'a> {
                 self.start(desc_bb);
                 let out = self.temp(Ty::Unknown, Repr::F64);
                 let join = self.fresh();
-                let self_sym = symbol.clone();
+                let self_sym = name.to_string();
                 self.desc_switch(
                     &u,
                     None,
@@ -5459,10 +5536,10 @@ impl<'a> Builder<'a> {
             Ok(())
         })();
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
         self.swap_in(saved);
         built?;
-        self.extra.push(body);
-        Ok(symbol)
+        Ok(body)
     }
 
     fn proto_of_value(&mut self, o: Operand, ty: &Ty, repr: Repr, span: Span) -> R<(RValue, Ty, Repr)> {

@@ -1177,7 +1177,7 @@ impl<'a> Builder<'a> {
     /// those types, each written as `JSON.stringify` of one is. Null where the
     /// program boxes nothing the writer can write, and the walk then stops the
     /// program by name as it always did.
-    pub(in crate::build) fn json_described_writer(&mut self, span: Span) -> R<Operand> {
+    pub(in crate::build) fn json_described_writer(&mut self, _span: Span) -> R<Operand> {
         let types = self.a.json_described.clone();
         if types.is_empty() && !self.a.described.iter().any(json_field_unwritten) {
             return Ok(Operand::Const(Const::Null));
@@ -1187,12 +1187,34 @@ impl<'a> Builder<'a> {
         }
         let name = "ts.json.described".to_string();
         self.json_described = Some(name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::JsonDescribedWriter {
+                name: name.clone(),
+                compact: false,
+            });
+            return Ok(Operand::Const(Const::FnRef(name)));
+        }
+        match self.build_json_described_writer_body(&name, false) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(Operand::Const(Const::FnRef(name)))
+            }
+            Err(e) => {
+                self.json_described = None;
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_json_described_writer_body(&mut self, name: &str, compact: bool) -> R<Body> {
+        let types = self.a.json_described.clone();
+        let span = self.span;
         let saved = self.swap_out();
         // Asked with no writer, it answers whether the box has a document at
         // all, before the walk writes the key a property would sit under: a
         // function and a symbol have none, and the standard leaves the
         // property out. In an array's slot the same box is `null`.
-        self.body = Body::new(name.clone(), (Ty::Bool, Repr::Int));
+        self.body = Body::new(name.to_string(), (Ty::Bool, Repr::Int));
         let w = self.body.new_local(Ty::Undef, Repr::F64, None);
         self.body.params.push(w);
         let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
@@ -1201,7 +1223,7 @@ impl<'a> Builder<'a> {
         self.start_entry(entry);
         // The writer's own state decides every separator here, since this is
         // reached from inside a walk this body cannot see the start of.
-        let compact = std::mem::replace(&mut self.json_compact, false);
+        let prev_compact = std::mem::replace(&mut self.json_compact, compact);
         let built = (|| -> R<()> {
             let (w, value) = (Operand::Copy(Place::Local(w)), Operand::Copy(Place::Local(value)));
             let probe = self.into_temp(RValue::Binary(BinOp::Eq, w.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
@@ -1222,13 +1244,12 @@ impl<'a> Builder<'a> {
             self.start(join);
             Ok(())
         })();
-        self.json_compact = compact;
+        self.json_compact = prev_compact;
         self.terminate(Term::Return(Some(Operand::Const(Const::Bool(true)))));
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
         built?;
-        self.extra.push(body);
-        Ok(Operand::Const(Const::FnRef(name)))
+        Ok(body)
     }
 
     /// Whether a record's value has no document, which leaves its entry out:

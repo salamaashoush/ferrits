@@ -36,15 +36,35 @@ impl<'a> Builder<'a> {
         if let Some(name) = self.desc_rest_getters.get(&mode) {
             return Ok(name.clone());
         }
-        let inner = if mode != 0 { Some(self.desc_rest_getter(0)?) } else { None };
         let name = if mode == 0 {
             "ts.desc.rest_get".to_string()
         } else {
             format!("ts.desc.rest_get.{mode}")
         };
         self.desc_rest_getters.insert(mode, name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::DescRestGetter {
+                name: name.clone(),
+                mode,
+            });
+            return Ok(name);
+        }
+        match self.build_desc_rest_getter_body(&name, mode) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.desc_rest_getters.remove(&mode);
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_desc_rest_getter_body(&mut self, name: &str, mode: u8) -> R<Body> {
+        let inner = if mode != 0 { Some(self.desc_rest_getter(0)?) } else { None };
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body = Body::new(name.to_string(), (Ty::Unknown, Repr::F64));
         self.body.small = true;
         let subject_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
         let key_l = self.body.new_local(Ty::Str, Repr::F64, None);
@@ -123,12 +143,8 @@ impl<'a> Builder<'a> {
         })();
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
-        if let Err(e) = built {
-            self.desc_rest_getters.remove(&mode);
-            return Err(e);
-        }
-        self.extra.push(body);
-        Ok(name)
+        built?;
+        Ok(body)
     }
 
     /// Outlined per-`(prop, mode)` described member getter `ts.desc.get.<N>`:
@@ -139,11 +155,39 @@ impl<'a> Builder<'a> {
         if let Some(name) = self.desc_member_getters.get(&cache_key) {
             return Ok(name.clone());
         }
-        let rest_fn = if any_rest { Some(self.desc_rest_getter(0)?) } else { None };
         let name = format!("ts.desc.get.{}", self.desc_member_getters.len());
         self.desc_member_getters.insert(cache_key.clone(), name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::DescMemberGetter {
+                name: name.clone(),
+                prop: prop.to_string(),
+                mode,
+                any_rest,
+            });
+            return Ok(name);
+        }
+        match self.build_desc_member_getter_body(&name, prop, mode, any_rest) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.desc_member_getters.remove(&cache_key);
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_desc_member_getter_body(
+        &mut self,
+        name: &str,
+        prop: &str,
+        mode: u8,
+        any_rest: bool,
+    ) -> R<Body> {
+        let rest_fn = if any_rest { Some(self.desc_rest_getter(0)?) } else { None };
         let saved = self.swap_out();
-        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body = Body::new(name.to_string(), (Ty::Unknown, Repr::F64));
         self.body.small = true;
         let subject_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
         self.body.params.push(subject_l);
@@ -242,12 +286,8 @@ impl<'a> Builder<'a> {
         })();
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.swap_in(saved);
-        if let Err(e) = built {
-            self.desc_member_getters.remove(&cache_key);
-            return Err(e);
-        }
-        self.extra.push(body);
-        Ok(name)
+        built?;
+        Ok(body)
     }
 
     fn described_member_read_impl(
@@ -259,7 +299,7 @@ impl<'a> Builder<'a> {
             DescribedMiss::Runtime => 2,
             DescribedMiss::RuntimeBound => 3,
         };
-        let ids = self.a.described_ids();
+        let ids = self.described_ids_slice();
         let any_holder = ids.iter().any(|t| self.described_holds(t, prop));
         let any_rest = ids.iter().any(|t| match t {
             Ty::Shape(i) => crate::infer::shape_rest_slot(self.a, *i).is_some(),
@@ -380,7 +420,7 @@ impl<'a> Builder<'a> {
             if matches!(source, Ty::Union(_)) {
                 return Ok((RValue::Use(zero_of(&result, repr)), result, repr));
             }
-            return err(self.file, span, "union dispatch has no members");
+            return err(self.file, span, format!("union dispatch has no members (source: {})", self.a.show(source)));
         }
         let selector = self.into_temp(selector, Ty::Num, Repr::Int);
         let out = (result != Ty::Void).then(|| self.temp(result.clone(), repr));

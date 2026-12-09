@@ -682,8 +682,11 @@ impl Analysis {
     /// what a box made of a base-typed value resolves to as the program runs.
     pub fn described_ids(&self) -> Vec<Ty> {
         let mut ids = self.described.clone();
+        let mut seen: HashSet<Ty> = ids.iter().cloned().collect();
         for ty in with_descendants(self, self.described.clone()) {
-            if !ids.contains(&ty) { ids.push(ty); }
+            if seen.insert(ty.clone()) {
+                ids.push(ty);
+            }
         }
         ids
     }
@@ -2713,7 +2716,7 @@ impl Analysis {
         }
         for (lit, member) in &info.members {
             let FieldOwner::Shape(m) = member else { continue };
-            for &wide in self.widened.get(m).into_iter().flatten() {
+            for &wide in self.widened.get(m).iter().flat_map(|v| v.iter()) {
                 let layout = FieldOwner::Shape(wide);
                 // What the layout's discriminant says is the literal it has
                 // as a member of a union told apart by the same field, or its
@@ -3118,7 +3121,7 @@ pub struct Analysis {
     /// encoding is any text, which the rule refuses.
     pub module_methods: std::sync::RwLock<std::collections::BTreeMap<(String, u32, String), Ty>>,
     /// Indices with interchangeable physical layouts, including each index itself.
-    pub layout_twins: Vec<Vec<u32>>,
+    pub layout_twins: Vec<Arc<[u32]>>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
     pub sums: Vec<SumInfo>,
     /// The one sum whose members name it: what an alias that expands into
@@ -3663,7 +3666,7 @@ pub struct Analysis {
     /// narrower one reads the number back and runs the release it names.
     /// Recorded rather than recomputed so that only what a program actually
     /// widens pays for either.
-    pub widened: HashMap<u32, Vec<u32>>,
+    pub widened: HashMap<u32, Arc<[u32]>>,
     /// The layouts that are views: every value of one is a witness, its
     /// members read through a table, because a value of another layout
     /// was written into it by having the members and not the offsets.
@@ -6546,6 +6549,34 @@ fn typed<'a>(
         // kept between the passes, so nothing registers its overloads again.
         let instances = &inf.a.class_origin;
         inf.a.overloads.retain(|key, _| key.rsplit_once('.').is_some_and(|(class, _)| instances.contains_key(class)));
+        // A generic class instance instantiated during cycle Pass 1 whose
+        // heritage is a runtime constructor expression (e.g. `extends Base<A,E,R>`
+        // before `prototype_classes` and Pass-2 `define_types` finalize `Base`
+        // and its return interface) must re-resolve its base after Pass 2.
+        let pass1_deferred: Vec<String> = inf
+            .class_instances
+            .values()
+            .filter(|key| {
+                inf.class_sources
+                    .get(*key)
+                    .is_some_and(|(_, _, class)| class.heritage.is_some())
+                    && inf.a.classes.get(*key).is_none_or(|c| c.native.is_none())
+                    && (inf.a.classes.get(*key).is_none_or(|c| c.base.is_none())
+                        || inf
+                            .a
+                            .classes
+                            .get(*key)
+                            .and_then(|c| c.base.as_ref())
+                            .is_some_and(|b| inf.shape_classes.values().any(|sc| sc == b)))
+            })
+            .cloned()
+            .collect();
+        for key in pass1_deferred {
+            inf.flattened.remove(&key);
+            if !inf.pending_bases.contains(&key) {
+                inf.pending_bases.push(key);
+            }
+        }
         inf.lowered_types.clear();
         if let Some(c) = &mut inf.checked {
             c.reset_round();
@@ -6857,6 +6888,8 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
         }
     }
 
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+    let t_b = std::time::Instant::now();
     // Pass B: representation fixpoint. Demotion only, so this converges.
     if strict_f64 {
         inf.force_f64 = true;
@@ -6897,6 +6930,7 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     inf.rp_ext_instances();
     inf.rp_class_instances();
     inf.rp_method_instances();
+    if phase { eprintln!("    finish_analyze: repr_pass {} ms", t_b.elapsed().as_millis()); }
 
     // Literal string types have done their work: every check that needed to
     // know `"pending"` is not a `Status` has run. From here down they are a
@@ -6928,14 +6962,12 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     inf.a.number_union_classes();
 
     inf.a.layout_twins = inf.type_relation().layout_twins();
+    if phase { eprintln!("    finish_analyze: layout_twins {} ms (shapes={})", t_b.elapsed().as_millis(), inf.a.shapes.len()); }
     inf.a.widened = inf.widened_closed();
     inf.admit_deletions();
     inf.view_class_members();
-    // The layouts the relation made views of, and then every type the
-    // analysis recorded read with them as views: a decision made at one
-    // assignment holds for the whole program, and the builder reads the
-    // types as if it always had.
     let viewed = inf.viewed_closed(&inf.a.widened);
+    if phase { eprintln!("    finish_analyze: viewed_closed {} ms (viewed={})", t_b.elapsed().as_millis(), viewed.len()); }
     // A member of a discriminated union is told apart by the layout number in
     // its header, which a witness has not got. Demote any discriminated union
     // containing a viewed shape to a tagged `Ty::Sum` carrying `Ty::Iface` for
@@ -7117,6 +7149,7 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     }
     inf.a.viewed = viewed;
     inf.a.apply_views_with(&demoted_unions);
+    if phase { eprintln!("    finish_analyze: apply_views {} ms", t_b.elapsed().as_millis()); }
     // Every walk that names a class's methods or its constructor reads
     // `class_order`, which a class in a file nothing evaluates leaves: no
     // value of it exists to call anything on. Its layout is still a type's,

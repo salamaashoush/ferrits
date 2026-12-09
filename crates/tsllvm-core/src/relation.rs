@@ -1978,23 +1978,40 @@ impl TypeRelation<'_> {
     /// Physical layout aliases, shared by view propagation, release, and
     /// collection. Bucket by field names and representations before comparing
     /// recursive slots; unrelated layouts need no pairwise type checks.
-    pub(crate) fn layout_twins(&self) -> Vec<Vec<u32>> {
-        let mut buckets: rustc_hash::FxHashMap<_, Vec<u32>> = Default::default();
-        let mut twins: Vec<_> = (0..self.a.shapes.len() as u32).map(|i| vec![i]).collect();
+    pub(crate) fn layout_twins(&self) -> Vec<Arc<[u32]>> {
+        // `interchangeable` (`same_layout`) is an equivalence relation, so each
+        // shape only needs to be compared against the representative of each
+        // class in its bucket, and every member of a class shares one `Arc`.
+        let mut buckets: rustc_hash::FxHashMap<_, Vec<Vec<u32>>> = Default::default();
+        let n = self.a.shapes.len();
+        let mut twins: Vec<Option<Arc<[u32]>>> = vec![None; n];
         for (i, shape) in self.a.shapes.iter().enumerate() {
-            if shape.iface { continue; }
+            if shape.iface {
+                twins[i] = Some(Arc::from([i as u32]));
+                continue;
+            }
             let key: Vec<_> = shape.fields.iter().map(|f| (f.name.as_str(), f.repr)).collect();
-            let bucket = buckets.entry(key).or_default();
-            for other in bucket.iter().copied() {
-                if self.interchangeable(i as u32, other) {
-                    twins[i].push(other);
-                    twins[other as usize].push(i as u32);
+            let classes = buckets.entry(key).or_default();
+            if let Some(group) = classes.iter_mut().find(|g| self.interchangeable(i as u32, g[0])) {
+                group.push(i as u32);
+            } else {
+                classes.push(vec![i as u32]);
+            }
+        }
+        for classes in buckets.into_values() {
+            for mut group in classes {
+                group.sort_unstable();
+                let shared: Arc<[u32]> = Arc::from(group);
+                for &idx in shared.iter() {
+                    twins[idx as usize] = Some(Arc::clone(&shared));
                 }
             }
-            bucket.push(i as u32);
         }
-        for group in &mut twins { group.sort_unstable(); }
         twins
+            .into_iter()
+            .enumerate()
+            .map(|(i, g)| g.unwrap_or_else(|| Arc::from([i as u32])))
+            .collect()
     }
 
     /// Whether an assertion from `got` to `want` changes the brand and

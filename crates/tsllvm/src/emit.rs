@@ -6022,9 +6022,10 @@ impl<'a> Emitter<'a> {
                 .a
                 .widened
                 .get(i)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
+                .map(|v| &**v)
+                .unwrap_or(&[])
+                .iter()
+                .copied()
                 .filter(|w| w != i)
                 .map(|w| (w, self.layout_drop(&FieldOwner::Shape(w))))
                 .collect(),
@@ -9163,8 +9164,8 @@ impl<'a> Emitter<'a> {
                 .a
                 .widened
                 .get(shape)
-                .into_iter()
-                .flatten()
+                .iter()
+                .flat_map(|v| v.iter())
                 .copied()
                 .filter(|w| w != shape && matches!(self.a.shape_ty(*w), Ty::Shape(_)))
                 .filter(|w| self.optional_field(&FieldOwner::Shape(*w), index) && self.presence_slot(&FieldOwner::Shape(*w)).is_some())

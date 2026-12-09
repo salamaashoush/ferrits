@@ -1161,7 +1161,11 @@ impl<'a> Infer<'a> {
                 // 2) For an unconstrained `P` (e.g. `Result.succeed(e)`), do not
                 //    force a structural narrowing `{ _tag: unknown }` onto an
                 //    argument infer holds as `{}` / `unknown`.
-                let skip_checked = decl_params.iter().enumerate().any(|(idx, param)| {
+                let skip_checked = (decl_params.is_empty()
+                    && ret_hints
+                        .get(&name)
+                        .is_some_and(|rh| !rh.refused() && !self.compatible(&t, rh)))
+                    || decl_params.iter().enumerate().any(|(idx, param)| {
                     let Some(ann) = param.type_annotation.as_ref() else { return false };
                     let bare = matches!(
                         &ann.type_annotation,

@@ -6,6 +6,12 @@ use super::*;
 
 impl<'a> Builder<'a> {
     pub fn new(a: &'a Analysis, graph: &'a Graph<'a>) -> Builder<'a> {
+        let cached_described_ids = a.described_ids();
+        let cached_described_index: HashMap<Ty, i64> = cached_described_ids
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| (ty.clone(), i as i64))
+            .collect();
         Builder {
             icu: crate::icu::Needs::default(),
             argc: None,
@@ -67,8 +73,8 @@ impl<'a> Builder<'a> {
             stringing: HashSet::default(),
             tagged_stringers: HashMap::default(),
             tagged_converters: HashMap::default(),
+            convert_depth: 0,
             protocol_generators: HashMap::default(),
-            converting: None,
             js_nullable_narrow: None,
             family: None,
             early_cells: HashMap::default(),
@@ -118,6 +124,15 @@ impl<'a> Builder<'a> {
             view_properties: std::collections::BTreeMap::new(),
             views: std::collections::BTreeMap::new(),
             defer_witnesses: false,
+            cached_described_ids,
+            cached_described_index,
+            deferred_helpers: Vec::new(),
+            live_descs_filter: None,
+            live_desc_class_ancestors: HashSet::default(),
+            addend_kind_helper: None,
+            obj_to_string_helper: None,
+            proto_of_unknown_helper: None,
+            desc_has_field_helpers: HashMap::default(),
             wanted_views: std::collections::BTreeSet::new(),
             recast_pairs: std::collections::BTreeMap::new(),
             recasts: std::collections::BTreeMap::new(),
@@ -155,6 +170,34 @@ impl<'a> Builder<'a> {
             json_plainers: HashMap::default(),
             json_walks: [false; 2],
         }
+    }
+
+    pub(in crate::build) fn described_ids_slice(&self) -> &[Ty] {
+        &self.cached_described_ids
+    }
+
+    pub(in crate::build) fn desc_allowed(&self, ty: &Ty) -> bool {
+        let Some(ref set) = self.live_descs_filter else {
+            return true;
+        };
+        match self.cached_described_index.get(ty) {
+            Some(id) => set.contains(id),
+            None => true,
+        }
+    }
+
+    pub(in crate::build) fn desc_or_subclass_allowed(&self, ty: &Ty) -> bool {
+        if self.desc_allowed(ty) {
+            return true;
+        }
+        if let Ty::Class(base) = ty {
+            return self.live_desc_class_ancestors.contains(base);
+        }
+        false
+    }
+
+    pub(in crate::build) fn defer_helper(&mut self, helper: DeferredHelper) {
+        self.deferred_helpers.push(helper);
     }
 
 
@@ -1136,8 +1179,8 @@ impl<'a> Builder<'a> {
             .a
             .widened
             .get(&shape)
-            .into_iter()
-            .flatten()
+            .iter()
+            .flat_map(|v| v.iter())
             .copied()
             .filter(|w| *w != shape && matches!(self.a.shape_ty(*w), Ty::Shape(_)))
             .collect();
@@ -1185,7 +1228,7 @@ impl<'a> Builder<'a> {
     /// node's copy has it, and a copy laid out while compiling cannot.
     pub(in crate::build) fn wider_extra(&self, slot: u32, into: &[crate::infer::Field]) -> Option<(u32, String)> {
         let narrow = &self.a.shapes[slot as usize];
-        self.a.widened.get(&slot).into_iter().flatten().copied().filter(|w| *w != slot).find_map(|w| {
+        self.a.widened.get(&slot).iter().flat_map(|v| v.iter()).copied().filter(|w| *w != slot).find_map(|w| {
             self.a.shapes[w as usize]
                 .fields
                 .iter()
