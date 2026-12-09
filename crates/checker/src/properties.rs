@@ -5,7 +5,7 @@
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::checker::Checker;
 use crate::symbol::{CheckFlags, Symbol, SymbolFlags, SymbolId};
@@ -27,6 +27,7 @@ pub(crate) struct PropertyCaches {
     /// augment and without it (`propertyCache`,
     /// `propertyCacheWithoutFunctionPropertyAugment`).
     union_properties: FxHashMap<(TypeId, String, bool), Option<SymbolId>>,
+    active_union_properties: FxHashSet<(TypeId, String, bool)>,
     resolved_properties: FxHashMap<TypeId, Vec<SymbolId>>,
 }
 
@@ -144,7 +145,11 @@ impl Checker<'_> {
         if let Some(p) = self.properties.union_properties.get(&key) {
             return *p;
         }
+        if !self.properties.active_union_properties.insert(key.clone()) {
+            return None;
+        }
         let p = self.create_union_or_intersection_property(t, name, skip_augment);
+        self.properties.active_union_properties.remove(&key);
         self.properties.union_properties.insert(key, p);
         if let Some(p) = p
             && skip_augment
@@ -166,7 +171,12 @@ impl Checker<'_> {
         let mut optional_flag = if is_union { SymbolFlags::NONE } else { SymbolFlags::OPTIONAL };
         let mut synthetic_flag = CheckFlags::SYNTHETIC_METHOD;
         for current in self.ty(containing).types().to_vec() {
-            let t = self.apparent_type(current);
+            let member = if is_union {
+                current
+            } else {
+                self.get_type_with_this_argument(current, Some(containing))
+            };
+            let t = self.apparent_type(member);
             if t == self.error || self.flags(t).intersects(TypeFlags::NEVER) {
                 continue;
             }

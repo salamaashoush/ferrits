@@ -75,7 +75,9 @@ impl<'a> Checker<'a> {
                 let mut targets = args;
                 if let Some(this) = this {
                     sources.push(this);
-                    targets.push(t);
+                    if targets.len() == sources.len() - 1 {
+                        targets.push(t);
+                    }
                 }
                 let m = self.mapper(Mapper::Array { sources, targets });
                 self.instantiate_resolved(&declared, m)
@@ -92,7 +94,7 @@ impl<'a> Checker<'a> {
                 let base = if flags.intersects(SymbolFlags::TYPE_LITERAL) {
                     self.members_of_symbol(sym, false)
                 } else if flags.intersects(SymbolFlags::CLASS) {
-                    self.static_side_members(sym)
+                    self.static_side_members(t, sym)
                 } else if flags.intersects(SymbolFlags::FUNCTION | SymbolFlags::METHOD) {
                     // A function has its exports: a merged namespace's, and
                     // the properties assigned to it.
@@ -296,7 +298,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn static_side_members(&mut self, class: SymbolId) -> Resolved {
+    fn static_side_members(&mut self, t: TypeId, class: SymbolId) -> Resolved {
         let mut r = self.members_of_symbol(class, true);
         r.properties.retain(|p| {
             let n = &self.symbols.get(*p).name;
@@ -311,13 +313,74 @@ impl<'a> Checker<'a> {
             Some(c) => self.signatures_of_symbol(c),
             None => Vec::new(),
         };
+        let base_ctor = self.get_base_constructor_type_of_class(declared);
+        let base_info = if base_ctor != self.undefined
+            && base_ctor != self.error
+            && base_ctor != self.null
+            && !self.flags(base_ctor).intersects(TypeFlags::ANY)
+        {
+            let apparent = self.apparent_type(base_ctor);
+            if apparent != t
+                && apparent != self.error
+                && apparent != self.unknown
+                && !self.flags(apparent).intersects(TypeFlags::ANY)
+                && !self.resolving_members.contains(&apparent)
+            {
+                Some((apparent, self.resolve_structured_type_members(apparent)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((_, ref base_r)) = base_info {
+            for &p in &base_r.properties {
+                let name = &self.symbols.get(p).name;
+                if name != internal::CONSTRUCTOR && !r.property_map.contains_key(name.as_str()) {
+                    r.property_map.insert(name.clone(), p);
+                    r.properties.push(p);
+                }
+            }
+            if r.call_signatures.is_empty() {
+                r.call_signatures.clone_from(&base_r.call_signatures);
+            }
+            for i in &base_r.index_infos {
+                if !r.index_infos.iter().any(|x| x.key == i.key) {
+                    r.index_infos.push(i.clone());
+                }
+            }
+        }
         if sigs.is_empty() {
-            sigs.push(self.add_signature(Signature { is_construct: true, ..Signature::default() }));
+            if let Some((base_ty, ref base_r)) = base_info
+                && !base_r.construct_signatures.is_empty()
+            {
+                let heritage_args = self
+                    .base_type_node_of_class(declared)
+                    .and_then(|(f, h)| h.type_arguments.as_ref().map(|a| (f, a)));
+                let type_arguments: Vec<TypeId> = match heritage_args {
+                    Some((f, a)) => a.params.iter().map(|x| self.get_type_from_type_node(f, x)).collect(),
+                    None => Vec::new(),
+                };
+                let inst = if !type_arguments.is_empty() {
+                    self.get_instantiated_constructors_for_type_arguments(base_ty, type_arguments)
+                } else {
+                    Vec::new()
+                };
+                if !inst.is_empty() {
+                    sigs = inst;
+                } else {
+                    sigs.clone_from(&base_r.construct_signatures);
+                }
+            } else {
+                sigs.push(self.add_signature(Signature { is_construct: true, ..Signature::default() }));
+            }
         }
         for s in &mut sigs {
             let mut sig = self.signature(*s).clone();
             sig.resolved_return = Some(instance);
-            sig.type_parameters.clone_from(&params);
+            if ctor.is_some() || !params.is_empty() {
+                sig.type_parameters.clone_from(&params);
+            }
             sig.is_construct = true;
             *s = self.add_signature(sig);
         }

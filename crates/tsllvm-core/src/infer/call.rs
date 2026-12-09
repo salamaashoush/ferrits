@@ -2291,7 +2291,32 @@ impl<'a> Infer<'a> {
                 }
             }
             self.constructed(&class);
-            return Ty::Class(class);
+            let made = Ty::Class(class);
+            if let Some(want) = hint
+                && !matches!(want.inner(), Ty::Unknown | Ty::Any | Ty::Void | Ty::Never)
+                && !self.compatible(&made, want)
+                && {
+                    let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                    let tsc_ok = self.checked_type(n.node_id()).is_some_and(|ct| {
+                        self.checked_is_any(ct)
+                            || self.enclosing_return_accepts(n.node_id(), ct)
+                            || (self.enclosing_return_fn(n.node_id()).is_none()
+                                && self.checked_type(n.callee.node_id()).is_some_and(|ft| {
+                                    matches!(
+                                        self.checked().checker.view(ft),
+                                        checker::TypeView::Object(obj) if !obj.constructs.is_empty()
+                                    )
+                                }))
+                    });
+                    is_js || tsc_ok
+                }
+                && let Some(plan) = self.type_relation().asserted(&made, want)
+                && self.asserted_covers_all(&made, &plan)
+            {
+                self.a.implied_narrow.insert((self.scope, n.node_id()), want.clone());
+                return want.clone();
+            }
+            return made;
         }
         // Named classes keep their direct allocation path. A constructor
         // held in a variable, property, or returned by a call is a value.
@@ -4152,6 +4177,66 @@ impl<'a> Infer<'a> {
             }
             return Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
         }
+        if cname == "Proxy" {
+            if n.arguments.len() != 2 {
+                self.err(n.span, "`new Proxy` expects 2 arguments (target, handler)");
+                for arg in &n.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        self.tc_expr(e, None);
+                    }
+                }
+                return Ty::Error;
+            }
+            let (Some(target_expr), Some(handler_expr)) = (
+                n.arguments[0].as_expression(),
+                n.arguments[1].as_expression(),
+            ) else {
+                self.err(n.span, "`new Proxy` arguments cannot be spreads");
+                return Ty::Error;
+            };
+            let target_ty = self.tc_expr(target_expr, hint);
+            let _ = self.compatible(&target_ty, &Ty::Unknown);
+            let prop_ty = Ty::Sum(self.intern_sum(vec![Ty::Str, Ty::Symbol]));
+            let get_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(
+                vec![target_ty.clone(), prop_ty.clone(), Ty::Any],
+                Ty::Unknown,
+            )));
+            let has_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(
+                vec![target_ty.clone(), prop_ty.clone()],
+                Ty::Bool,
+            )));
+            let set_ty = Ty::Fn(Arc::new(crate::ty::FnTy::new(
+                vec![target_ty.clone(), prop_ty, Ty::Unknown, Ty::Any],
+                Ty::Bool,
+            )));
+            let handler_shape = self.intern_shape(vec![
+                Field { name: "get".into(), ty: get_ty.opt(), repr: Repr::F64, optional: true },
+                Field { name: "has".into(), ty: has_ty.opt(), repr: Repr::F64, optional: true },
+                Field { name: "set".into(), ty: set_ty.opt(), repr: Repr::F64, optional: true },
+            ]);
+            let handler_hint = Ty::Shape(handler_shape);
+            let handler_ty = self.tc_expr(handler_expr, Some(&handler_hint));
+            if let Ty::Shape(hs) | Ty::Iface(hs) = handler_ty.inner()
+                && let Some(sh) = self.a.shapes.get(*hs as usize).cloned()
+            {
+                for trap in ["get", "has", "set"] {
+                    if let Some((_, f)) = sh.field(trap) {
+                        let _ = self.compatible(f.ty.inner(), &Ty::Unknown);
+                    }
+                }
+            }
+            if let Some(h) = hint
+                && (matches!(h, Ty::Any | Ty::Unknown) || self.compatible(&target_ty, h))
+            {
+                return h.clone();
+            }
+            if let Ty::Shape(ts) = target_ty.inner()
+                && self.a.shapes.get(*ts as usize).is_some_and(|sh| sh.fields.is_empty())
+            {
+                return Ty::Any;
+            }
+            return target_ty;
+        }
         self.tc_new_class(cname, n)
     }
 
@@ -5788,6 +5873,59 @@ impl<'a> Infer<'a> {
                         self.tc_expr(e, None);
                     }
                     let class = self.a.created[&c.node_id()].clone();
+                    if !self.type_params.is_empty() {
+                        let target = hint.cloned().or_else(|| {
+                            let r = self.cur_ret();
+                            (r != Ty::Void).then_some(r)
+                        });
+                        if let Some(target) = target
+                            && let Ty::Shape(tidx) | Ty::Iface(tidx) = target.inner()
+                            && let Some(tshape) = self.a.shapes.get(*tidx as usize).cloned()
+                            && let Some(mut ci) = self.a.classes.get(&class).cloned()
+                        {
+                            let mut changed = false;
+                            for f in &mut ci.fields {
+                                if matches!(f.ty.inner(), Ty::Map(..) | Ty::Set(_))
+                                    && let Some((_, tf)) = tshape.field(&f.name)
+                                    && matches!(tf.ty.inner(), Ty::Map(..) | Ty::Set(_))
+                                    && f.ty != tf.ty
+                                {
+                                    f.ty = tf.ty.clone();
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let specialized = format!("{class}${}", self.scope);
+                                ci.name = specialized.clone();
+                                self.forget_members(&specialized);
+                                if !self.a.class_order.contains(&specialized) {
+                                    self.a.class_order.push(specialized.clone());
+                                }
+                                self.a.classes.insert(specialized.clone(), ci);
+                                if let Some(parent) = self.a.proto_parents.get(&class).cloned() {
+                                    self.a.proto_parents.insert(specialized.clone(), parent);
+                                }
+                                if self.a.observed_class_properties.contains(&class) {
+                                    self.a.observed_class_properties.insert(specialized.clone());
+                                }
+                                let bound: Vec<(String, String)> = self
+                                    .a
+                                    .bound_methods
+                                    .iter()
+                                    .filter(|((c, _), _)| c == &class)
+                                    .map(|((_, m), target)| (m.clone(), target.clone()))
+                                    .collect();
+                                for (m, target) in bound {
+                                    self.a.bound_methods.insert((specialized.clone(), m), target);
+                                }
+                                self.a
+                                    .created_scoped
+                                    .insert((self.scope, c.node_id()), specialized.clone());
+                                self.constructed(&specialized);
+                                return Ty::Class(specialized);
+                            }
+                        }
+                    }
                     self.constructed(&class);
                     return Ty::Class(class);
                 }
@@ -7108,7 +7246,10 @@ impl<'a> Infer<'a> {
         let recv_any = self.is_any_node(m.object.node_id(), &recv)
             || (matches!(recv.inner(), Ty::Unknown) && is_js)
             || js_sum_any;
-        if matches!(recv.inner(), Ty::Unknown | Ty::Any)
+        let described_sum = matches!(recv.inner(), Ty::Sum(u) if self.a.sums.get(*u as usize)
+            .is_some_and(|s| s.members.contains(&Ty::Described)))
+            && self.compatible(&recv, &Ty::Unknown);
+        if (matches!(recv.inner(), Ty::Unknown | Ty::Any) || described_sum)
             && let Some(t) = self.tc_described_call(c, m, &prop, recv_any)
         {
             return t;
@@ -8758,8 +8899,12 @@ impl<'a> Infer<'a> {
         self.quiet = quiet;
         let Ty::Class(class) = t.inner().clone() else { return None };
         let name = self.key_name_of(key)?;
+        let field = self.a.classes.get(&class).and_then(|ci| ci.field(&name)).map(|(i, f)| (i, f.clone()));
+        if field.is_none() && class == "Error" {
+            return None;
+        }
         self.tc_expr(target, None);
-        let Some((_, field)) = self.a.classes.get(&class).and_then(|ci| ci.field(&name)).map(|(i, f)| (i, f.clone())) else {
+        let Some((_, field)) = field else {
             self.err(
                 c.span,
                 format!(
@@ -8996,7 +9141,9 @@ impl<'a> Infer<'a> {
         }
         if let Some(members) = self.fn_sum_members(&callee) {
             if callee.is_opt() && !c.optional {
-                if self.graph.unit(self.file).program.source_type.is_javascript() {
+                if self.checked_present(c.callee.node_id())
+                    || self.graph.unit(self.file).program.source_type.is_javascript()
+                {
                     self.a.implied_present.insert(c.callee.node_id());
                 } else {
                     self.err(c.span, "this function may be undefined; call it with `?.()`");
@@ -9015,7 +9162,9 @@ impl<'a> Infer<'a> {
         // one is the answer rather than an error, and the answer is then
         // `undefined` on that branch.
         if callee.is_opt() && !c.optional {
-            if self.graph.unit(self.file).program.source_type.is_javascript() {
+            if self.checked_present(c.callee.node_id())
+                || self.graph.unit(self.file).program.source_type.is_javascript()
+            {
                 self.a.implied_present.insert(c.callee.node_id());
             } else {
                 self.err(c.span, "this value may be null; narrow it before calling");
@@ -9903,7 +10052,7 @@ impl<'a> Infer<'a> {
         let unknown_len = flat.iter().any(|f| matches!(f, Flat::Rest(..)));
         let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
         let dynamic_spread = flat.iter().any(|f| {
-            matches!(f, Flat::Rest(_, ty, _) if is_js || matches!(ty.inner(), Ty::Any))
+            matches!(f, Flat::Rest(_, ty, _) if is_js || matches!(ty.peel_opt(), Ty::Any))
         });
         let n: usize = flat.iter().map(|f| match f {
             Flat::Rest(_, _, minimum) => *minimum,
@@ -9970,7 +10119,7 @@ impl<'a> Infer<'a> {
                         ty.clone()
                     }
                     Flat::Rest(sp, ty, _) => {
-                        if is_js || matches!(ty.inner(), Ty::Any) {
+                        if is_js || matches!(ty.peel_opt(), Ty::Any) {
                             for j in i..fixed {
                                 if let Some(w) = sig.argument_type(j) {
                                     if matches!(ty.inner(), Ty::Any | Ty::Unknown) {
@@ -10118,7 +10267,7 @@ impl<'a> Infer<'a> {
                 }
                 Flat::Rest(span, ty, _) => {
                     if !sig.rest || i < fixed {
-                        if is_js || matches!(ty.inner(), Ty::Any) {
+                        if is_js || matches!(ty.peel_opt(), Ty::Any) {
                             for j in i..fixed {
                                 if let Some(w) = sig.argument_type(j) {
                                     if matches!(ty.inner(), Ty::Any | Ty::Unknown) {

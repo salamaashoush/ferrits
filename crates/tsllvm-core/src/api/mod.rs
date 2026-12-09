@@ -1990,9 +1990,14 @@ pub fn extended_surface(name: &str) -> Option<&'static str> {
 /// syntax, is refused where the value is assigned rather than left to fail at
 /// the link.
 pub fn thunkable(m: &Member) -> bool {
-    let Lower::Rt(_, args) = m.lower else { return false };
-    !m.is_variadic
-        && args.iter().all(|a| matches!(a, Arg::Recv | Arg::At(_) | Arg::AtOr(..) | Arg::Const(_) | Arg::Have(_)))
+    match m.lower {
+        Lower::Rt(_, args) => {
+            !m.is_variadic
+                && args.iter().all(|a| matches!(a, Arg::Recv | Arg::At(_) | Arg::AtOr(..) | Arg::Const(_) | Arg::Have(_)))
+        }
+        Lower::Args(_) => true,
+        _ => false,
+    }
 }
 
 pub fn find(module: &str, name: &str) -> Option<&'static Member> {

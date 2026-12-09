@@ -1891,6 +1891,7 @@ impl<'a> Checker<'a> {
         match self.nkind(f, target) {
             AstKind::ParenthesizedExpression(p) => return self.is_matching_reference(f, source, expr_id(&p.expression)),
             AstKind::TSNonNullExpression(n) => return self.is_matching_reference(f, source, expr_id(&n.expression)),
+            AstKind::ChainExpression(_) => return self.is_matching_reference(f, source, self.skip_chain_expression(f, target)),
             AstKind::AssignmentExpression(a) => {
                 return a.operator == AssignmentOperator::Assign && self.is_matching_reference(f, source, a.left.node_id());
             }
@@ -1913,6 +1914,7 @@ impl<'a> Checker<'a> {
             AstKind::Super(_) => matches!(self.nkind(f, target), AstKind::Super(_)),
             AstKind::TSNonNullExpression(n) => self.is_matching_reference(f, expr_id(&n.expression), target),
             AstKind::ParenthesizedExpression(p) => self.is_matching_reference(f, expr_id(&p.expression), target),
+            AstKind::ChainExpression(_) => self.is_matching_reference(f, self.skip_chain_expression(f, source), target),
             AstKind::TSSatisfiesExpression(s) => self.is_matching_reference(f, expr_id(&s.expression), target),
             AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_) | AstKind::PrivateFieldExpression(_) => {
                 if let Some(sn) = self.accessed_property_name(f, source)

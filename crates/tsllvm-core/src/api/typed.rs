@@ -103,7 +103,11 @@ pub fn called_as(a: &Analysis, member: &'static Member, target: &crate::ty::FnTy
         ));
     }
     let declared = (member.params)(&Ty::Void);
-    if target.rest || target.params.len() < member.min || target.params.len() > declared.len() {
+    if member.is_variadic {
+        if !target.rest && target.params.len() < member.min {
+            return Err(format!("`{what}` takes at least {} arguments", member.min));
+        }
+    } else if target.rest || target.params.len() < member.min || target.params.len() > declared.len() {
         return Err(format!("`{what}` takes {} to {} arguments", member.min, declared.len()));
     }
     for (i, (given, want)) in target.params.iter().zip(&declared).enumerate() {

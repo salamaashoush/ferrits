@@ -107,7 +107,13 @@ impl<'a> Builder<'a> {
             return self.ensure_module_entry(symbol, (view, entry), operation, slot, module, &field);
         }
         let held = self.a.data_member(&receiver, &field.name)
-            .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Unknown).then_some(Ty::Unknown));
+            .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Unknown).then_some(Ty::Unknown))
+            .or_else(|| {
+                (matches!(receiver.inner(), Ty::Class(c) if c == "Error")
+                    && !matches!(field.ty.inner(), Ty::Fn(_))
+                    && self.a.bound_method(&receiver, &field.name).is_none())
+                .then_some(Ty::Unknown)
+            });
         let source = if operation == 0 || (operation == 1 && held.is_none()) {
             self.a.bound_method(&receiver, &field.name)
         } else { None };
@@ -1755,16 +1761,18 @@ impl<'a> Builder<'a> {
             );
             return Ok((rv, held.clone(), Repr::F64));
         }
-        // A class's static, read off whichever class the value is.
+        // A class's static, read off whichever class the value is. If the
+        // class inherits from a dynamic factory base whose properties live on
+        // the constructor closure rather than a class static global, fall
+        // through to `function_property_read`.
         if let Ty::Fn(sig) = receiver.inner()
             && let Some(class) = crate::infer::class_constructed(sig)
             && self.a.static_member(&class, member).is_some()
         {
-            let of = super::statics::Statics::Value(recv, class);
-            return match self.static_get(&of, member, Some((held.clone(), Repr::F64)), self.span)? {
-                Some((rv, ty, repr)) => Ok(self.convert(rv, ty, repr, held, Repr::F64)),
-                None => err(self.file, self.span, format!("a witness entry needs the static `{member}`")),
-            };
+            let of = super::statics::Statics::Value(recv.clone(), class);
+            if let Some((rv, ty, repr)) = self.static_get(&of, member, Some((held.clone(), Repr::F64)), self.span)? {
+                return Ok(self.convert(rv, ty, repr, held, Repr::F64));
+            }
         }
         if let Some((rv, t)) = self.function_meta(recv.clone(), receiver, member) {
             return Ok(self.convert(rv, t, Repr::F64, held, Repr::F64));
@@ -1815,6 +1823,13 @@ impl<'a> Builder<'a> {
             let rv = self.call_with(callee, vec![recv], g.ret.clone(), g.ret_repr);
             return Ok((rv, g.ret, g.ret_repr));
         }
+        if matches!(receiver.inner(), Ty::Class(c) if c == "Error")
+            && self.a.data_member(receiver, member).is_none()
+        {
+            let key = Operand::Const(Const::Str(self.intern(member)));
+            let read = self.rt_call("ts_error_get_prop", vec![recv, key], Ty::Unknown, Repr::F64);
+            return Ok(self.convert(read, Ty::Unknown, Repr::F64, held, Repr::F64));
+        }
         match self.named_field_value(&recv, receiver, member, self.span)? {
             Some(read) => Ok(read),
             None => err(self.file, self.span, format!("a witness entry needs `{member}` on `{}`", self.a.show(receiver))),
@@ -1855,6 +1870,16 @@ impl<'a> Builder<'a> {
                 Repr::Int,
             );
             self.emit(StmtKind::Eval(rv));
+            return Ok(());
+        }
+        if matches!(receiver.inner(), Ty::Class(c) if c == "Error")
+            && self.a.data_member(receiver, member).is_none()
+        {
+            let (rv, ty, repr) = self.convert(RValue::Use(value), held.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            let val = self.materialise(rv, ty, repr);
+            let key = Operand::Const(Const::Str(self.intern(member)));
+            let call = self.rt_call("ts_error_set_prop", vec![recv, key, val], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
             return Ok(());
         }
         // A property behind an accessor: the setter the layout holds, called
@@ -2426,18 +2451,58 @@ impl<'a> Builder<'a> {
             let Some(method) = crate::api::method(receiver, member) else {
                 return err(self.file, self.span, "a witness entry needs a declared method");
             };
-            let crate::api::Lower::Rt(helper, spec) = method.lower else {
-                return err(self.file, self.span, "a witness entry needs a callable runtime method");
-            };
-            let (reprs, repr) = crate::api::member_reprs(method, source.params.len())
-                .expect("a checked witness has a runtime signature");
-            // The table's own arguments, as a call written out would pass
-            // them: the receiver where the member names it and a default for
-            // a parameter the witness's signature leaves off.
-            let given = self.adapter_arguments(&input, source, &reprs);
-            let count = given.len();
-            let args = self.table_args(spec, &given, count, Some(&recv), Some(receiver), self.span, (method.surface, method.name), &source.ret)?;
-            (self.rt_call(helper, args, source.ret.clone(), repr), source.ret.clone(), repr)
+            match method.lower {
+                crate::api::Lower::Rt(helper, spec) => {
+                    let (reprs, repr) = crate::api::member_reprs(method, source.params.len())
+                        .expect("a checked witness has a runtime signature");
+                    // The table's own arguments, as a call written out would pass
+                    // them: the receiver where the member names it and a default for
+                    // a parameter the witness's signature leaves off.
+                    let given = self.adapter_arguments(&input, source, &reprs);
+                    let count = given.len();
+                    let args = self.table_args(spec, &given, count, Some(&recv), Some(receiver), self.span, (method.surface, method.name), &source.ret)?;
+                    (self.rt_call(helper, args, source.ret.clone(), repr), source.ret.clone(), repr)
+                }
+                crate::api::Lower::Args(f) => {
+                    let passed: Vec<crate::build::lower::Passed<'a>> = if method.is_variadic {
+                        input
+                            .taken
+                            .iter()
+                            .map(|&local| {
+                                crate::build::lower::Passed::Held(
+                                    Operand::Copy(Place::Local(local)),
+                                    self.body.ty_of(local).clone(),
+                                    self.body.repr_of(local),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        let given = self.adapter_arguments(&input, source, &[]);
+                        given
+                            .into_iter()
+                            .zip(&source.params)
+                            .map(|(op, ty)| {
+                                let r = op.local().map_or(Repr::F64, |l| self.body.repr_of(l));
+                                crate::build::lower::Passed::Held(op, ty.clone(), r)
+                            })
+                            .collect()
+                    };
+                    let ret_repr = if source.ret.is_bool() { Repr::Int } else { Repr::F64 };
+                    f(
+                        self,
+                        crate::build::lower::Args {
+                            member: method,
+                            passed,
+                            recv: Some(recv),
+                            recv_ty: receiver.clone(),
+                            ty: source.ret.clone(),
+                            repr: ret_repr,
+                            span: self.span,
+                        },
+                    )?
+                }
+                _ => return err(self.file, self.span, "a witness entry needs a callable runtime method"),
+            }
         };
         Ok(self.finish_adapter_body(rv, ret, repr, &target.ret))
     }

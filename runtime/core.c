@@ -4,6 +4,7 @@
 #include "bigint.h"
 #include "collections.h"
 #include "except.h"
+#include "symbol.h"
 #include "text.h"
 
 #include <errno.h>
@@ -1288,8 +1289,13 @@ void ts_share_value(void *p, void (*f)(void *)) {
   if (p && f) f(p);
 }
 
+static int32_t error_props_active = 0;
+static void error_props_forget(void *err);
+
 void ts_free(void *p, int64_t size) {
   if (!p) return;
+  if (__builtin_expect(__atomic_load_n(&error_props_active, __ATOMIC_RELAXED) != 0, 0))
+    error_props_forget(p);
   tsi_bump_free((char *)p - TS_HDR, (size_t)size + TS_HDR);
 }
 
@@ -2369,3 +2375,198 @@ void *ts_unknown_member(void *value, TsString *key) {
 [[noreturn]] void ts_range_error(TsString *message) { tsi_throw_named("RangeError", tsi_cstr(message)); }
 
 TS_ELEM_OPS(ts_elem_region, void, ts_region_dup, ts_region_free);
+
+extern const TsElemOps *const tsi_desc_ops[];
+extern const int32_t tsi_desc_count;
+int32_t ts_dict_has_sym(TsMap *m, void *sym);
+
+static int32_t dict_has_iterator(TsMap *m) {
+  if (!m) return 0;
+  if (ts_dict_has_sym(m, ts_symbol_well_known(3))) return 1;
+  TsString k_iter = {
+    .rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = 10,
+    .data = "@@iterator", .u16len = 10, .hash = 0
+  };
+  if (ts_map_slot_str(m, &k_iter) != NULL) return 1;
+  TsString k_sym = {
+    .rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = 21,
+    .data = "@@sym:Symbol.iterator", .u16len = 21, .hash = 0
+  };
+  return ts_map_slot_str(m, &k_sym) != NULL;
+}
+
+static int32_t ops_val_has_iterator(const TsElemOps *ops, void *held) {
+  if (!ops || !held) return 0;
+  if (ops == &ts_elem_map || ops == &ts_elem_array || ops == &ts_elem_iter || ops == &ts_elem_str)
+    return 1;
+  if (ops->dup && ops->dup == ts_elem_array.dup) return 1;
+  if (ops == &ts_elem_rec) return dict_has_iterator((TsMap *)held);
+  if (ops == &ts_elem_closure) {
+    TsString k_iter = {
+      .rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = 10,
+      .data = "@@iterator", .u16len = 10, .hash = 0
+    };
+    if (ts_function_property_has(held, &k_iter)) return 1;
+    TsString k_sym = {
+      .rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = 21,
+      .data = "@@sym:Symbol.iterator", .u16len = 21, .hash = 0
+    };
+    return ts_function_property_has(held, &k_sym);
+  }
+  if (ops == &ts_elem_iface) {
+    TsIface *w = (TsIface *)held;
+    const TsElemOps *inner_ops = (const TsElemOps *)w->vt[0];
+    return ops_val_has_iterator(inner_ops, w->data);
+  }
+  if (ops == &ts_elem_box || ops == &ts_elem_f64 || ops == &ts_elem_int || ops == &ts_elem_bool ||
+      ops == &ts_elem_opt_num || ops == &ts_elem_nothing || ops == &ts_elem_region)
+    return 0;
+  if (ops->dup && (ops->child == TS_CHILD_HEAD || (ops->child == TS_CHILD_NONE && ops->any == TSI_ANY_NONE))) {
+    const int32_t k = ((const TsCounted *)held)->kind;
+    if (k == TS_OBJ_ITER || k == TS_OBJ_GEN || k == TS_OBJ_HEADERS ||
+        k == TS_OBJ_PARAMS || k == TS_OBJ_FORMDATA ||
+        (k & TS_KIND_MASK) == TS_OBJ_MAP || (k & TS_KIND_MASK) == TS_OBJ_ARRAY)
+      return 1;
+  }
+  return 0;
+}
+
+int32_t ts_val_has_iterator(void *v);
+int32_t ts_val_has_iterator(void *v) {
+  if (!v || !tsi_unknown_ready()) return 0;
+#if TSI_NUM_INLINE
+  if ((uintptr_t)v & TSI_NUM_MARK) return 0;
+#endif
+  const int slot = tsi_unknown_slot[(uintptr_t)v & 7];
+  void *bare = (void *)((uintptr_t)v & ~(uintptr_t)7);
+  switch (slot) {
+    case TSI_UNK_STR:
+    case TSI_UNK_ARR:
+      return 1;
+    case TSI_UNK_REC:
+      return dict_has_iterator((TsMap *)bare);
+    case TSI_UNK_DESC: {
+      int64_t id = -1;
+      void *held = NULL;
+      tsi_desc_unpack(bare, &id, &held);
+      if (!held) return 0;
+      const TsElemOps *ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+      return ops_val_has_iterator(ops, held);
+    }
+    default:
+      return 0;
+  }
+}
+
+void *ts_proxy_new(void *target, void *get_trap, void *has_trap, void *set_trap);
+void *ts_proxy_new(void *target, void *get_trap, void *has_trap, void *set_trap) {
+  (void)get_trap;
+  (void)has_trap;
+  (void)set_trap;
+  if (target && tsi_unknown_ops && tsi_unknown_ops->dup) tsi_unknown_ops->dup(target);
+  return target;
+}
+
+typedef struct ErrorPropEntry {
+  void *err;
+  TsMap *props;
+} ErrorPropEntry;
+
+static pthread_mutex_t error_props_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t error_props_once = PTHREAD_ONCE_INIT;
+static ErrorPropEntry *error_props_entries = NULL;
+static size_t error_props_len = 0;
+static size_t error_props_cap = 0;
+
+static void error_props_finish(void) {
+  for (;;) {
+    pthread_mutex_lock(&error_props_lock);
+    if (error_props_len == 0) {
+      free(error_props_entries);
+      error_props_entries = NULL;
+      error_props_cap = 0;
+      pthread_mutex_unlock(&error_props_lock);
+      return;
+    }
+    TsMap *m = error_props_entries[--error_props_len].props;
+    __atomic_fetch_sub(&error_props_active, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&error_props_lock);
+    ts_map_drop(m);
+  }
+}
+
+static void error_props_register_finish(void) {
+  atexit(error_props_finish);
+}
+
+static void error_props_forget(void *err) {
+  TsMap *m = NULL;
+  pthread_mutex_lock(&error_props_lock);
+  for (size_t i = 0; i < error_props_len; i++) {
+    if (error_props_entries[i].err == err) {
+      m = error_props_entries[i].props;
+      error_props_entries[i] = error_props_entries[--error_props_len];
+      __atomic_fetch_sub(&error_props_active, 1, __ATOMIC_RELAXED);
+      break;
+    }
+  }
+  pthread_mutex_unlock(&error_props_lock);
+  if (m) ts_map_drop(m);
+}
+
+void ts_error_set_prop(void *err, TsString *key, void *val);
+void ts_error_set_prop(void *err, TsString *key, void *val) {
+  if (!err || err == tsi_null || !key || !tsi_unknown_ready()) return;
+  pthread_once(&error_props_once, error_props_register_finish);
+  pthread_mutex_lock(&error_props_lock);
+  TsMap *m = NULL;
+  for (size_t i = 0; i < error_props_len; i++) {
+    if (error_props_entries[i].err == err) {
+      m = error_props_entries[i].props;
+      break;
+    }
+  }
+  if (!m) {
+    if (error_props_len == error_props_cap) {
+      size_t cap = error_props_cap ? error_props_cap * 2 : 16;
+      ErrorPropEntry *grown = realloc(error_props_entries, cap * sizeof *grown);
+      if (!grown) {
+        pthread_mutex_unlock(&error_props_lock);
+        trap("out of memory storing error property");
+      }
+      error_props_entries = grown;
+      error_props_cap = cap;
+    }
+    m = ts_map_new(1, &ts_elem_str, tsi_unknown_ops);
+    error_props_entries[error_props_len++] = (ErrorPropEntry){err, m};
+    __atomic_fetch_add(&error_props_active, 1, __ATOMIC_RELAXED);
+  }
+  ts_map_dup(m);
+  pthread_mutex_unlock(&error_props_lock);
+  ts_map_set_value(m, 0, key, (uint64_t)(uintptr_t)val);
+  ts_map_drop(m);
+}
+
+void *ts_error_get_prop(void *err, TsString *key);
+void *ts_error_get_prop(void *err, TsString *key) {
+  if (!err || err == tsi_null || !key || !tsi_unknown_ready()) return NULL;
+  if (__atomic_load_n(&error_props_active, __ATOMIC_RELAXED) == 0) return NULL;
+  pthread_mutex_lock(&error_props_lock);
+  TsMap *m = NULL;
+  for (size_t i = 0; i < error_props_len; i++) {
+    if (error_props_entries[i].err == err) {
+      m = error_props_entries[i].props;
+      break;
+    }
+  }
+  void *val = NULL;
+  if (m) {
+    uint64_t *slot = ts_map_slot_str(m, key);
+    if (slot) {
+      val = tsi_word_ptr(*slot);
+      if (val && tsi_unknown_ops && tsi_unknown_ops->dup) tsi_unknown_ops->dup(val);
+    }
+  }
+  pthread_mutex_unlock(&error_props_lock);
+  return val;
+}

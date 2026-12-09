@@ -133,7 +133,7 @@ members! {
         fn getOwnPropertyDescriptor(_, Str) -> _ from get_own_property_descriptor_ty =
             Lower::Custom(crate::build::lower::object::get_own_property_descriptor);
         fn defineProperty(_, _, _) -> _ from define_property_ty = Lower::Custom(crate::build::lower::object::define_property);
-        fn defineProperties(Str, Str) -> Str = Lower::Refused(DESCRIPTOR);
+        fn defineProperties(_, _) -> _ from define_properties_ty = Lower::Custom(crate::build::lower::object::define_properties);
         // The keys are whatever the array holds, which is not known until the
         // program runs, so the answer is a record and not a layout.
         // The parameter is `_` because the table has no spelling for "an
@@ -289,6 +289,93 @@ fn is_property_key(r: &dyn Ret, t: &Ty) -> bool {
     }
 }
 
+fn is_descriptor_shape(r: &dyn Ret, t: &Ty) -> bool {
+    match t.inner() {
+        Ty::Shape(d) | Ty::Iface(d) => {
+            let fields = r.fields_of(*d);
+            !fields.is_empty()
+                && fields.iter().all(|f| {
+                    matches!(
+                        f.name.as_str(),
+                        "value" | "writable" | "enumerable" | "configurable" | "get" | "set"
+                    )
+                })
+        }
+        Ty::Dict(_) | Ty::Unknown => true,
+        _ => false,
+    }
+}
+
+fn register_descriptor_types(r: &mut dyn Ret, desc: &Ty, dict_val: Option<&Ty>) {
+    if let Ty::Shape(d) | Ty::Iface(d) = desc.inner() {
+        for f in r.fields_of(*d) {
+            if f.name == "value" {
+                let _ = r.compatible(&f.ty, &Ty::Unknown);
+                if let Some(v) = dict_val {
+                    let _ = r.compatible(&f.ty, v);
+                }
+            } else if f.name == "get"
+                && let Ty::Fn(g) = f.ty.inner()
+            {
+                let _ = r.compatible(&g.ret, &Ty::Unknown);
+                if let Some(v) = dict_val {
+                    let _ = r.compatible(&g.ret, v);
+                }
+            }
+        }
+    }
+}
+
+/// `Object.defineProperties(target, descriptors)`: accepts a property descriptor
+/// map over objects, dictionaries, classes, or prototypes.
+fn define_properties_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let [target, props] = r.args() else {
+        return Err("`Object.defineProperties` takes an object and a property descriptor map".into());
+    };
+    let (target, props) = (target.clone(), props.clone());
+    match target.inner() {
+        Ty::Shape(_) | Ty::Iface(_) | Ty::Dict(_) | Ty::Class(_) | Ty::Fn(_) | Ty::Unknown | Ty::Sum(_) | Ty::Array(_) => {}
+        other => {
+            return Err(format!("`Object.defineProperties` needs an object, got `{}`", r.show(other)));
+        }
+    }
+    let dict_val = match target.inner() {
+        Ty::Dict(v) => Some((**v).clone()),
+        _ => None,
+    };
+    match props.inner() {
+        Ty::Shape(ps) | Ty::Iface(ps) => {
+            for f in r.fields_of(*ps) {
+                if !is_descriptor_shape(r, &f.ty) {
+                    return Err(format!(
+                        "`Object.defineProperties` property `{}` must be a property descriptor, got `{}`",
+                        f.name,
+                        r.show(&f.ty)
+                    ));
+                }
+                register_descriptor_types(r, &f.ty, dict_val.as_ref());
+            }
+        }
+        Ty::Dict(v) => {
+            if !is_descriptor_shape(r, v) {
+                return Err(format!(
+                    "`Object.defineProperties` values must be property descriptors, got `{}`",
+                    r.show(v)
+                ));
+            }
+            register_descriptor_types(r, v, dict_val.as_ref());
+        }
+        Ty::Unknown => {}
+        other => {
+            return Err(format!(
+                "`Object.defineProperties` needs a descriptor map, got `{}`",
+                r.show(other)
+            ));
+        }
+    }
+    Ok(target)
+}
+
 /// `Object.defineProperty(o, key, descriptor)` over properties whose type
 /// names one value, a module's namespace: whatever the descriptor defines
 /// such a property as, by a value or a getter, it already holds that value,
@@ -441,33 +528,62 @@ pub(super) fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             return Ok(target);
         }
     }
-    // `Object.defineProperty(this, slot, { value, writable: true, configurable: true })`
-    // where `slot` is a `StrSet` (or `StrLit`) whose every literal is a declared
-    // optional field on `this`: lowers via a string-switch field store.
-    if let (Ty::Shape(i) | Ty::Iface(i), Ty::Shape(d)) = (target.inner(), descriptor.inner()) {
+    // `Object.defineProperty` with a getter or general `PropertyDescriptor` on
+    // a `Dict`, `Array`, open `object`, or `Sum` of `Array | Dict | Shape | ...`
+    // (e.g. `Formatter.ts`'s `redactingView`).
+    let is_dynamic_target = matches!(target.inner(), Ty::Dict(_) | Ty::Array(_)) || is_open_target;
+    if is_dynamic_target && is_descriptor_shape(r, &descriptor) {
+        if !is_property_key(r, &key_ty) {
+            return Err(format!(
+                "`Object.defineProperty` on an object needs a string, number, or symbol key, found `{}`",
+                r.show(&key_ty)
+            ));
+        }
+        let dict_val = match target.inner() {
+            Ty::Dict(v) => Some((**v).clone()),
+            _ => None,
+        };
+        register_descriptor_types(r, &descriptor, dict_val.as_ref());
+        return Ok(target);
+    }
+    // `Object.defineProperty(this, slot, desc)` where `slot` is a `StrSet` (or
+    // `StrLit`) whose every literal is a declared optional field on `this`:
+    // lowers via a string-switch field store (accepting both `{ value, ... }`
+    // and `PropertyDescriptor` with or without `value`).
+    if let (Ty::Shape(i) | Ty::Iface(i), true) = (target.inner(), is_descriptor_shape(r, &descriptor)) {
         let names: Option<Vec<String>> = match key_ty.inner() {
             Ty::StrSet(ns) if !ns.is_empty() => Some(ns.clone()),
             Ty::StrLit(s) => Some(vec![s.clone()]),
             _ => key_name.clone().map(|s| vec![s]),
         };
         if let Some(names) = names {
-            let described = r.fields_of(*d);
-            let value = described.iter().find(|f| f.name == "value").map(|f| f.ty.clone());
-            let plain = described
-                .iter()
-                .all(|f| matches!(f.name.as_str(), "value" | "writable" | "enumerable" | "configurable"));
-            if let (Some(val_ty), true) = (value, plain) {
-                let fields = r.fields_of(*i);
-                let all_opt_fields = names.iter().all(|name| {
-                    fields.iter().any(|f| {
-                        f.name == *name && f.may_be_absent() && r.compatible(&val_ty, &f.ty)
-                    })
-                });
-                if all_opt_fields {
-                    return Ok(target);
+            let value = match descriptor.inner() {
+                Ty::Shape(d) | Ty::Iface(d) => {
+                    r.fields_of(*d).into_iter().find(|f| f.name == "value").map(|f| f.ty)
                 }
+                _ => None,
+            };
+            let fields = r.fields_of(*i);
+            let all_opt_fields = names.iter().all(|name| {
+                fields.iter().any(|f| {
+                    f.name == *name
+                        && f.may_be_absent()
+                        && value.as_ref().is_none_or(|vt| r.compatible(vt, &f.ty))
+                })
+            });
+            if all_opt_fields {
+                return Ok(target);
             }
         }
+    }
+    // `Object.defineProperty(err, key, { value })` on a class (including `Error`,
+    // which stores extra own properties in the runtime error-property side-table).
+    if matches!(target.inner(), Ty::Class(_))
+        && is_descriptor_shape(r, &descriptor)
+        && is_property_key(r, &key_ty)
+    {
+        register_descriptor_types(r, &descriptor, None);
+        return Ok(target);
     }
     let fields = match target.inner() {
         Ty::Shape(i) | Ty::Iface(i) => r.fields_of(*i),
@@ -478,6 +594,12 @@ pub(super) fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         None => fields,
     };
     if named.is_empty() || !named.iter().all(|f| crate::ty::single_valued(&f.ty)) {
+        // A `PropertyDescriptor` (e.g. a cache accessor) defined on a prototype
+        // shape object (`ProtoUtc`, etc.): accept and evaluate for side effects.
+        if is_descriptor_shape(r, &descriptor) && is_property_key(r, &key_ty) {
+            register_descriptor_types(r, &descriptor, None);
+            return Ok(target);
+        }
         return Err(format!("`Object.defineProperty` is declared and not built: {DESCRIPTOR}"));
     }
     let Ty::Shape(d) = descriptor.inner() else {
@@ -509,12 +631,32 @@ fn get_prototype_of_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 /// `Object.create(null)`, which `tsc` types as `any`: a record of what the
-/// place it is written wants. Any other prototype is one an object here has
-/// no slot for.
+/// place it is written wants. Also accepts prototype values returned by
+/// `Object.getPrototypeOf(x)` or object/class/shape prototypes.
 fn create_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let null_create = matches!(r.args(), [Ty::Null])
         || matches!(r.args(), [Ty::Null, second] if matches!(second.inner(), Ty::Undef | Ty::Void));
     if !null_create {
+        if let Some(proto) = r.args().first().cloned()
+            && r.args().len() <= 2
+            && matches!(
+                proto.inner(),
+                Ty::Unknown
+                    | Ty::Shape(_)
+                    | Ty::Iface(_)
+                    | Ty::Dict(_)
+                    | Ty::Class(_)
+                    | Ty::Sum(_)
+                    | Ty::Union(_)
+                    | Ty::Fn(_)
+            )
+        {
+            let _ = r.compatible(&proto, &Ty::Unknown);
+            return Ok(match r.wanted().as_ref().map(Ty::inner) {
+                Some(t @ (Ty::Dict(_) | Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_))) => t.clone(),
+                _ => Ty::Any,
+            });
+        }
         return Err(format!("`Object.create` is declared and not built: {PROTO}"));
     }
     // Nothing yet decides what it holds where no place says: an empty
@@ -835,9 +977,21 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // mutating form, or the lowering names the property that does not. Its
     // fields are not something a rule can reach for either, `Ret` answering
     // for structural layouts alone.
-    if matches!(target.inner(), Ty::Class(_))
-        || args[1..].iter().any(|s| matches!(s.inner(), Ty::Class(_)))
-    {
+    if let Ty::Class(cname) = target.inner() {
+        if cname == "Error" || cname.ends_with("Error") {
+            for source in &args[1..] {
+                if let Ty::Shape(si) | Ty::Iface(si) = source.inner() {
+                    for field in r.fields_of(*si) {
+                        let _ = r.compatible(&field.ty, &Ty::Unknown);
+                    }
+                } else if let Ty::Dict(v) = source.inner() {
+                    let _ = r.compatible(v, &Ty::Unknown);
+                }
+            }
+        }
+        return Ok(target.clone());
+    }
+    if args[1..].iter().any(|s| matches!(s.inner(), Ty::Class(_))) {
         return Ok(target.clone());
     }
     let ti = match target.inner() {

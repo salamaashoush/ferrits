@@ -183,4 +183,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A `Function` call that left off a parameter whose type has no
     // `undefined` in it.
     rt("ts_fn_missing_arg", "void", &[], Flag::NONE),
+    // Runtime iterability check (`Symbol.iterator in v`), Proxy constructor,
+    // and dynamic own-property side-table on `Error` instances.
+    rt("ts_val_has_iterator", "i32", &["ptr"], f3(Flag::NOUNWIND, Flag::UNKNOWN, Flag::READONLY)),
+    rt("ts_proxy_new", "ptr", &["ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_error_set_prop", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_error_get_prop", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
 ];

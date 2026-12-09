@@ -63,7 +63,7 @@ members! {
     }
 
     "Map.prototype" {
-        fn get(Key) -> (Opt<Val>) = Lower::Custom(crate::build::lower::collection::method);
+        fn get(Key) -> (Opt<Val>) = Lower::Args(crate::build::lower::collection::method_args);
         // ES2026's upsert pair, which `WeakMap` reaches through this same
         // surface because a weak table is a strong one here. Neither
         // overwrites: a key already there answers what it holds, and only
@@ -73,9 +73,9 @@ members! {
             Lower::Custom(crate::build::lower::collection::method);
         fn getOrInsertComputed(Key, (Fn(Key) -> Val)) -> Val =
             Lower::Custom(crate::build::lower::collection::method);
-        fn set(Key, Val) -> Self = Lower::Custom(crate::build::lower::collection::method);
-        fn has(Key) -> Bool = Lower::Custom(crate::build::lower::collection::method);
-        fn delete(Key) -> Bool = Lower::Custom(crate::build::lower::collection::method);
+        fn set(Key, Val) -> Self = Lower::Args(crate::build::lower::collection::method_args);
+        fn has(Key) -> Bool = Lower::Args(crate::build::lower::collection::method_args);
+        fn delete(Key) -> Bool = Lower::Args(crate::build::lower::collection::method_args);
         fn clear() -> Void = Lower::Rt("ts_map_clear", &[Recv]);
         fn keys() -> (Iter<Key>) = Lower::Custom(crate::build::lower::collection::method);
         fn values() -> (Iter<Val>) = Lower::Custom(crate::build::lower::collection::method);

@@ -3116,7 +3116,7 @@ impl<'a> Infer<'a> {
             return self.type_relation().asserted(got, w).is_some();
         }
         let reads = !matches!(w, Ty::Sum(_) | Ty::Unknown | Ty::Never | Ty::Void | Ty::Described)
-            && crate::ty::unknown_member_for(w).is_some();
+            && (crate::ty::unknown_member_for(w).is_some() || *w == Ty::Undef);
         // Every layout the read builds keeps the order the value it is read
         // out of has, which `settle_key_logs` gives it.
         if reads && matches!(w, Ty::Shape(_) | Ty::Array(_) | Ty::Dict(_) | Ty::Tuple(_) | Ty::Union(_)) {
@@ -3852,6 +3852,35 @@ impl<'a> Infer<'a> {
                 Some(e) => self.satisfies_bound(&e, w, d + 1),
                 None => false,
             },
+            // Two instantiations of the same generic class (or a subclass of
+            // one) satisfy a generic bound when every field of the bound class
+            // is satisfied, without requiring matching `polymorphic` flags.
+            (Ty::Class(g), Ty::Class(w)) => {
+                if let Some((wo, _)) = self.a.class_origin.get(w).cloned() {
+                    let same_origin = {
+                        let mut cur = Some(g.clone());
+                        let mut hit = false;
+                        while let Some(c) = cur {
+                            if self.a.class_origin.get(&c).is_some_and(|(go, _)| *go == wo) {
+                                hit = true;
+                                break;
+                            }
+                            cur = self.a.classes.get(&c).and_then(|ci| ci.base.clone());
+                        }
+                        hit
+                    };
+                    if same_origin
+                        && let (Some(gi), Some(wi)) =
+                            (self.a.classes.get(g).cloned(), self.a.classes.get(w).cloned())
+                    {
+                        return wi.fields.iter().all(|wf| {
+                            gi.field(&wf.name)
+                                .is_some_and(|(_, gf)| self.satisfies_bound(&gf.ty, &wf.ty, d + 1))
+                        });
+                    }
+                }
+                false
+            }
             (_, Ty::Shape(wi) | Ty::Iface(wi)) => {
                 let Some(sh) = self.a.shapes.get(*wi as usize).cloned() else { return false };
                 sh.fields.iter().all(|f| match self.member_for_bound(got, &f.name) {
@@ -5158,7 +5187,7 @@ impl<'a> Infer<'a> {
         self.var_ty_of(sym).cloned()
     }
 
-    fn cur_ret(&self) -> Ty {
+    pub(super) fn cur_ret(&self) -> Ty {
         match &self.cur_fn {
             None | Some(FnKey::Ctor(_)) => Ty::Void,
             Some(FnKey::Free(n)) => self.a.fns.get(n).map(|f| f.ret.clone()).unwrap_or(Ty::Void),

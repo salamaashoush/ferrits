@@ -1133,7 +1133,8 @@ impl<'a> Builder<'a> {
                         Some(init) => self.default_applied(v, init, &ty, repr)?,
                         None => v,
                     };
-                    self.bind_pattern(&p.pattern, v, &ty, repr)?;
+                    let (v, bind_ty, bind_repr) = self.narrow_checked_param(&p.pattern, v, ty, repr)?;
+                    self.bind_pattern(&p.pattern, v, &bind_ty, bind_repr)?;
                 }
                 if let (Some(rest), Some(count)) = (&params.rest, lam.spread_rest) {
                     let from = params.items.len();
@@ -1277,6 +1278,9 @@ impl<'a> Builder<'a> {
         // keeps the shape the ABI gave it. A coroutine's parameters arrive
         // through the frame, which already holds them in the body's own shape.
         for (i, p) in params.items.iter().enumerate().take(if frame.is_some() { 0 } else { usize::MAX }) {
+            if self.a.checked_param_narrows.contains_key(&binding_pattern_node_id(&p.pattern)) {
+                continue;
+            }
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
             let Some(sym) = self.sym_of(id) else { continue };
             let ty = lam.params.get(i).cloned().unwrap_or(Ty::Void);
@@ -1363,6 +1367,34 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn narrow_checked_param(
+        &mut self,
+        pattern: &BindingPattern<'a>,
+        value: Operand,
+        ty: Ty,
+        repr: Repr,
+    ) -> R<(Operand, Ty, Repr)> {
+        if let Some((from_ty, to_ty)) = self
+            .a
+            .checked_param_narrows
+            .get(&binding_pattern_node_id(pattern))
+            .cloned()
+            && from_ty != to_ty
+        {
+            let src_ty = if ty != from_ty { ty } else { from_ty };
+            let (cv, ct, cr) = if matches!(src_ty.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_))
+                && !matches!(to_ty.inner(), Ty::Unknown | Ty::Any)
+            {
+                self.checked_narrow(RValue::Use(value), src_ty, repr, &to_ty)?
+            } else {
+                self.convert(RValue::Use(value), src_ty, repr, &to_ty, Repr::F64)
+            };
+            let v = self.materialise(cv, ct.clone(), cr);
+            return Ok((v, ct, cr));
+        }
+        Ok((value, ty, repr))
+    }
+
     /// Declare one parameter. A destructured parameter still occupies one slot
     /// in the signature; the names inside it are pulled out of that slot once
     /// the entry block exists.
@@ -1373,6 +1405,12 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> LocalId {
+        if self.a.checked_param_narrows.contains_key(&binding_pattern_node_id(pattern)) {
+            let l = self.body.new_local(ty.clone(), repr, None);
+            self.body.params.push(l);
+            self.param_patterns.push((pattern, init, l, ty, repr));
+            return l;
+        }
         match pattern {
             BindingPattern::BindingIdentifier(id) => {
                 let l = self.body.new_local(ty.clone(), repr, Some(id.name.to_string()));
@@ -1425,7 +1463,9 @@ impl<'a> Builder<'a> {
                     ty = ty.inner().clone();
                 }
             }
-            self.bind_pattern(pattern, Operand::Copy(Place::Local(l)), &ty, repr)?;
+            let (val, val_ty, val_repr) =
+                self.narrow_checked_param(pattern, Operand::Copy(Place::Local(l)), ty, repr)?;
+            self.bind_pattern(pattern, val, &val_ty, val_repr)?;
         }
         Ok(())
     }
@@ -1525,7 +1565,8 @@ impl<'a> Builder<'a> {
                 Some(init) => self.default_applied(v, init, &ty, repr)?,
                 None => v,
             };
-            self.bind_pattern(&p.pattern, v, &ty, repr)?;
+            let (v, bind_ty, bind_repr) = self.narrow_checked_param(&p.pattern, v, ty, repr)?;
+            self.bind_pattern(&p.pattern, v, &bind_ty, bind_repr)?;
         }
         // The rest is a field of its own on the parameter list rather than the
         // last of `items`, so a loop over those alone never bound it. The
@@ -1828,6 +1869,9 @@ impl<'a> Builder<'a> {
         reprs: &[Repr],
     ) -> R<()> {
         for (i, p) in params.items.iter().enumerate() {
+            if self.a.checked_param_narrows.contains_key(&binding_pattern_node_id(&p.pattern)) {
+                continue;
+            }
             let Some(init) = &p.initializer else { continue };
             let BindingPattern::BindingIdentifier(id) = &p.pattern else { continue };
             let Some(sym) = self.sym_of(id) else { continue };
@@ -2572,5 +2616,14 @@ impl<'a> Builder<'a> {
         let rv = self.closure_call_n(Callee::Closure(callee), given,
             Operand::Copy(Place::Local(count)), ret.clone(), Repr::F64);
         self.finish_adapter_body(rv, ret, Repr::F64, &dst.ret)
+    }
+}
+
+fn binding_pattern_node_id(p: &BindingPattern<'_>) -> NodeId {
+    match p {
+        BindingPattern::BindingIdentifier(b) => b.node_id(),
+        BindingPattern::ObjectPattern(o) => o.node_id(),
+        BindingPattern::ArrayPattern(a) => a.node_id(),
+        BindingPattern::AssignmentPattern(a) => a.node_id(),
     }
 }

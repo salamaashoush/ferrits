@@ -719,7 +719,9 @@ impl Checker<'_> {
         }
         if let Some(target) = self.reference_target(t) {
             let args = self.type_arguments(t);
-            if self.interface_type_parameters(target).len() == args.len() {
+            if matches!(self.ty(target).data, TypeData::Object(ObjectKind::Interface { this_type: Some(_), .. }))
+                && self.interface_type_parameters(target).len() == args.len()
+            {
                 let this = match this_argument {
                     Some(a) => a,
                     None => match self.ty(target).data {

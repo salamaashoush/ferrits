@@ -203,6 +203,37 @@ impl<'a> Infer<'a> {
             let nodes = sem.nodes();
             for (at, node) in nodes.iter_enumerated() {
                 let AstKind::CallExpression(c) = node.kind() else { continue };
+                if is_object_assign(c) && c.arguments.len() >= 2 {
+                    if let Some(first) = c.arguments[0].as_expression()
+                        && let Expression::StaticMemberExpression(m) = first.without_parentheses()
+                        && m.property.name == "prototype"
+                        && let Expression::Identifier(target_id) = m.object.without_parentheses()
+                        && let Some(ref_id) = target_id.reference_id.get()
+                        && let Some(target_local) = sem.scoping().get_reference(ref_id).symbol_id()
+                        && let AstKind::Class(class_decl) = nodes.kind(sem.scoping().symbol_declaration(target_local))
+                    {
+                        for arg in &c.arguments[1..] {
+                            let Some(Expression::Identifier(src_id)) = arg.as_expression().map(Expression::without_parentheses) else {
+                                continue;
+                            };
+                            let Some(sref) = src_id.reference_id.get() else { continue };
+                            let Some(slocal) = sem.scoping().get_reference(sref).symbol_id() else { continue };
+                            let AstKind::VariableDeclarator(d) = nodes.kind(sem.scoping().symbol_declaration(slocal)) else {
+                                continue;
+                            };
+                            let Some(init) = d.init.as_ref() else { continue };
+                            let proto_init = crate::infer::cast_inner(init);
+                            if let Some((psym, pfile, pdecl, pbinding, pinit)) = self.helper_proto_parent(proto_init.node_id()) {
+                                let parent_class = self.proto_class(psym, pfile, pdecl, pbinding, pinit);
+                                self.local_proto_parents.insert(class_decl.node_id(), parent_class.clone());
+                                if let Some(cname) = self.class_value(&m.object) {
+                                    self.a.proto_parents.insert(cname, parent_class);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let Some((p, descriptors)) = create_argument(c) else { continue };
                 let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else { continue };
                 let Expression::Identifier(object) = &m.object else { continue };
@@ -212,8 +243,17 @@ impl<'a> Infer<'a> {
                 let Some(sym) = self.sym_of(p) else { continue };
                 let Some((file, declarator, binding, init)) = self.module_const(sym) else { continue };
                 let proto = self.proto_class(sym, file, declarator, binding, init);
-                let (made, own, accessors) = self.created_writes(at, descriptors);
-                sites.push(Site { call: c.node_id(), made, proto, own, accessors });
+                let cw = self.created_writes(at, descriptors);
+                sites.push(Site {
+                    file: f,
+                    call: c.node_id(),
+                    made: cw.made,
+                    declarator: cw.declarator,
+                    explicit_target: cw.explicit_target,
+                    proto,
+                    own: cw.own,
+                    accessors: cw.accessors,
+                });
             }
         }
         // A function whose `prototype` the program sets is a class: `new F`
@@ -237,9 +277,17 @@ impl<'a> Infer<'a> {
         // One class per prototype and set of own properties, which is what
         // an engine's hidden class is: the objects one factory makes share
         // a layout, and the slots are the prototype's.
-        let mut layouts: Vec<(String, Vec<Field>, String)> = Vec::new();
+        struct CreatedSite {
+            file: FileId,
+            declarator: NodeId,
+            explicit_target: Option<u32>,
+            class: String,
+            proto: String,
+        }
+        let mut layouts: Vec<(String, Vec<Field>, Option<u32>, String)> = Vec::new();
         let mut made: HashMap<NodeId, String> = HashMap::default();
         let mut site_accessors: HashMap<String, Vec<ProtoAccessor>> = HashMap::default();
+        let mut created_sites: Vec<CreatedSite> = Vec::new();
         for site in sites {
             // An object that is itself a prototype holds what it was given
             // and nothing writes it again, so its properties keep their
@@ -259,7 +307,10 @@ impl<'a> Infer<'a> {
             }
             let same = |f: &[Field]| f.len() == fields.len()
                 && f.iter().zip(&fields).all(|(a, b)| a.name == b.name && a.ty == b.ty && a.optional == b.optional);
-            let class = match layouts.iter().find(|(p, f, _)| site.accessors.is_empty() && *p == site.proto && same(f)) {
+            let class = match layouts
+                .iter()
+                .find(|(p, f, tgt, _)| site.accessors.is_empty() && *p == site.proto && *tgt == site.explicit_target && same(f))
+            {
                 Some((.., class)) => class.clone(),
                 None => {
                     let class = self.unique(&format!("{}.object", site.proto.trim_end_matches(".prototype")));
@@ -275,11 +326,20 @@ impl<'a> Infer<'a> {
                     self.a.class_order.push(class.clone());
                     self.a.classes.insert(class.clone(), info);
                     if site.accessors.is_empty() {
-                        layouts.push((site.proto.clone(), fields, class.clone()));
+                        layouts.push((site.proto.clone(), fields, site.explicit_target, class.clone()));
                     }
                     class
                 }
             };
+            if !prototype {
+                created_sites.push(CreatedSite {
+                    file: site.file,
+                    declarator: site.declarator,
+                    explicit_target: site.explicit_target,
+                    class: class.clone(),
+                    proto: site.proto.clone(),
+                });
+            }
             if !site.accessors.is_empty() {
                 if prototype {
                     site_accessors.insert(class.clone(), site.accessors);
@@ -330,22 +390,203 @@ impl<'a> Infer<'a> {
                             self.a.proto_parents.insert(class.clone(), parent_class);
                         }
                     }
-                    self.checked_properties(binding, Span::default())
+                    let mut slots = self.checked_properties(binding, Span::default());
+                    let lits = self.proto_object_literals(init, 0);
+                    if !lits.is_empty() {
+                        for (name, ty) in &mut slots {
+                            if let Some(lit) = lits.get(name) {
+                                *ty = lit.clone();
+                            }
+                        }
+                    }
+                    slots
                 }
             };
+            let adjusted: Vec<(String, Ty)> = slots
+                .into_iter()
+                .map(|(name, ty)| {
+                    let ty = match ty {
+                        Ty::Fn(sig) => {
+                            let mut sig = method_receiver(Arc::unwrap_or_clone(sig));
+                            // A shared base prototype whose `[Symbol.iterator]()` returns
+                            // `new SingleShotGen(this)` (e.g. Option/Result `CommonProto`)
+                            // binds `T` to the prototype's own shape, which lacks subclass
+                            // fields (`_tag`, `value`, etc.); widen to `any` like `EffectProto`
+                            // so derived classes (`NoneProto.object`, `SomeImpl`, `FailureImpl`,
+                            // `SuccessImpl`) satisfy `OptionIterator` / `ResultIterator`.
+                            if name == crate::infer::ITERATOR
+                                && let Ty::Class(ret_cls) = sig.ret.inner()
+                                && (ret_cls == "SingleShotGen"
+                                    || self
+                                        .a
+                                        .class_origin
+                                        .get(ret_cls)
+                                        .is_some_and(|(orig, _)| orig == "SingleShotGen"))
+                            {
+                                sig.ret = Ty::Any;
+                            }
+                            Ty::Fn(Arc::new(sig))
+                        }
+                        ty => ty,
+                    };
+                    (name, ty)
+                })
+                .collect();
             let info = self.a.classes.get_mut(&class).expect("registered");
-            for (name, ty) in slots {
+            for (name, ty) in adjusted {
                 if info.getters.contains_key(&name) || info.setters.contains_key(&name) {
                     continue;
                 }
-                let ty = match ty {
-                    Ty::Fn(sig) => Ty::Fn(Arc::new(method_receiver(Arc::unwrap_or_clone(sig)))),
-                    ty => ty,
-                };
                 info.proto.push(Field { optional: false, name, ty, repr: Repr::F64 });
             }
         }
         self.propagate_proto_accessors();
+        // Seed missing data fields declared on explicit `const self: Target = Object.create(P)`
+        // annotations (e.g. `ContextImpl.baseHits`), and align `~effect/*` variance-object
+        // brand slots with `readonly [TypeId]: "~effect/..."` target interfaces (e.g. `Logger`).
+        for cs in created_sites {
+            self.file = cs.file;
+            if let Some(target_idx) = cs.explicit_target
+                && let Some(tfields) = self.a.shapes.get(target_idx as usize).map(|s| s.fields.clone())
+            {
+                for tf in tfields {
+                    if matches!(tf.ty.inner(), Ty::Fn(_))
+                        || tf.name.starts_with('~')
+                        || tf.name.starts_with("@@")
+                    {
+                        continue;
+                    }
+                    let present = self.a.classes.get(&cs.class).is_some_and(|ci| {
+                        ci.field(&tf.name).is_some()
+                            || ci.methods.contains_key(&tf.name)
+                            || ci.getters.contains_key(&tf.name)
+                            || ci.setters.contains_key(&tf.name)
+                    }) || self.a.proto_slot(&cs.class, &tf.name).is_some();
+                    if !present
+                        && let Some(ci) = self.a.classes.get_mut(&cs.class)
+                    {
+                        ci.fields.push(Field {
+                            optional: tf.optional,
+                            name: tf.name,
+                            ty: tf.ty,
+                            repr: Repr::F64,
+                        });
+                    }
+                }
+            }
+            let target_idx = cs.explicit_target.or_else(|| self.enclosing_target_shape(cs.declarator, false));
+            self.align_proto_variance_brands(&cs.class, &cs.proto, target_idx);
+        }
+    }
+
+    /// Align `~effect/*` variance-object brand slots inherited from `proto_parent`
+    /// with `readonly [TypeId]: "~effect/..."` string-literal brand slots on
+    /// `target_idx` (e.g. `Logger`, local classes with `local_proto_parents`).
+    pub(super) fn align_proto_variance_brands(&mut self, class: &str, proto_parent: &str, target_idx: Option<u32>) {
+        let Some(target_idx) = target_idx else { return };
+        let mut variance_brands: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::default();
+        let mut cur = Some(proto_parent.to_string());
+        while let Some(p) = cur {
+            if !seen.insert(p.clone()) {
+                break;
+            }
+            if let Some(ci) = self.a.classes.get(&p) {
+                for f in &ci.proto {
+                    if f.name.starts_with("~effect/")
+                        && !variance_brands.contains(&f.name)
+                        && matches!(
+                            f.ty.inner(),
+                            Ty::Shape(vi) if self.a.shapes.get(*vi as usize).is_some_and(|s| {
+                                !s.fields.is_empty()
+                                    && s.fields.iter().all(|sf| sf.name.starts_with('_') || matches!(sf.ty.inner(), Ty::Fn(_)))
+                            })
+                        )
+                    {
+                        variance_brands.push(f.name.clone());
+                    }
+                }
+            }
+            cur = self.a.proto_parents.get(&p).cloned();
+        }
+        for brand in variance_brands {
+            let wants_lit = self
+                .a
+                .shapes
+                .get(target_idx as usize)
+                .and_then(|s| s.field(&brand))
+                .is_some_and(|(_, f)| matches!(&f.ty, Ty::StrLit(lit) if lit == &brand));
+            if wants_lit
+                && let Some(ci) = self.a.classes.get_mut(class)
+                && !ci.proto.iter().any(|p| p.name == brand)
+            {
+                ci.proto.push(Field {
+                    optional: false,
+                    name: brand.clone(),
+                    ty: Ty::StrLit(brand),
+                    repr: Repr::F64,
+                });
+            }
+        }
+    }
+
+    /// Extract literal property types (string/boolean/integer literals, including
+    /// those spread from module-level `const` object literals like `...Proto` in
+    /// `ProtoUtc`/`ProtoZoned`) from a prototype object literal initializer.
+    fn proto_object_literals(&mut self, init: NodeId, depth: u8) -> HashMap<String, Ty> {
+        let mut out: HashMap<String, Ty> = HashMap::default();
+        if depth > 4 {
+            return out;
+        }
+        let unit = self.graph.unit(self.file);
+        let Some(local) = unit.local_node_id(init) else {
+            return out;
+        };
+        let AstKind::ObjectExpression(obj) = unit.semantic.nodes().kind(local) else {
+            return out;
+        };
+        for prop in &obj.properties {
+            match prop {
+                ObjectPropertyKind::SpreadProperty(sp) => {
+                    if let Expression::Identifier(id) = crate::infer::cast_inner(&sp.argument)
+                        && let Some(sym) = self.sym_of(id)
+                        && let Some((pfile, _, _, pinit)) = self.module_const(self.a.aliased(sym))
+                    {
+                        let save = self.file;
+                        self.file = pfile;
+                        let spread_lits = self.proto_object_literals(pinit, depth + 1);
+                        self.file = save;
+                        out.extend(spread_lits);
+                    }
+                }
+                ObjectPropertyKind::ObjectProperty(p) if p.kind == PropertyKind::Init => {
+                    let Some(name) = self.key_name(&p.key) else {
+                        continue;
+                    };
+                    let val = crate::infer::cast_inner(&p.value);
+                    let lit = self.checked_literal(val.node_id(), val.span()).or_else(|| match val {
+                        Expression::StringLiteral(s) => Some(Ty::StrLit(s.value.as_str().to_string())),
+                        Expression::BooleanLiteral(b) => Some(Ty::BoolLit(b.value)),
+                        Expression::NumericLiteral(n)
+                            if n.value.fract() == 0.0
+                                && n.value.is_finite()
+                                && n.value >= i64::MIN as f64
+                                && n.value <= i64::MAX as f64 =>
+                        {
+                            Some(Ty::NumSet(vec![n.value as i64]))
+                        }
+                        _ => None,
+                    });
+                    if let Some(lit) = lit {
+                        out.insert(name, lit);
+                    } else {
+                        out.remove(&name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Install a getter/setter pair from an `Object.create(P, descriptors)` or
@@ -868,7 +1109,7 @@ impl<'a> Infer<'a> {
         &mut self,
         at: oxc_syntax::node::NodeId,
         descriptors: Option<&'a ObjectExpression<'a>>,
-    ) -> (NodeId, Vec<Write>, Vec<ProtoAccessor>) {
+    ) -> CreatedWrites {
         let sem = self.sem();
         let nodes = sem.nodes();
         let scoping = sem.scoping();
@@ -931,6 +1172,8 @@ impl<'a> Infer<'a> {
         }
         let mut written: Vec<Write> = Vec::new();
         let declarator = nodes.parent_id(made.0);
+        let explicit_target = self.enclosing_target_shape(declarator, true);
+        let mut inferred_target: Option<Option<u32>> = None;
         if let AstKind::VariableDeclarator(d) = nodes.kind(declarator)
             && let BindingPattern::BindingIdentifier(id) = &d.id
             && let Some(local) = id.symbol_id.get()
@@ -964,7 +1207,41 @@ impl<'a> Infer<'a> {
                 };
                 let statement = nodes.parent_id(assign);
                 let always = matches!(nodes.kind(statement), AstKind::ExpressionStatement(_)) && nodes.parent_id(statement) == list;
-                let Some(ty) = self.checked_lowered(a.right.node_id(), a.right.span()) else { continue };
+                let bare_map_or_set = match a.right.without_parentheses() {
+                    Expression::NewExpression(ne) if ne.type_arguments.is_none() => {
+                        match ne.callee.without_parentheses() {
+                            Expression::Identifier(id) if id.name == "Map" => Some(true),
+                            Expression::Identifier(id) if id.name == "Set" => Some(false),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let mut ty = self.checked_lowered(a.right.node_id(), a.right.span());
+                let needs_target_container = bare_map_or_set.is_some()
+                    && match &ty {
+                        None => true,
+                        Some(Ty::Map(k, v)) => matches!(k.inner(), Ty::Any | Ty::Unknown) && matches!(v.inner(), Ty::Any | Ty::Unknown),
+                        Some(Ty::Set(e)) => matches!(e.inner(), Ty::Any | Ty::Unknown),
+                        _ => false,
+                    };
+                if needs_target_container {
+                    let target = *inferred_target.get_or_insert_with(|| {
+                        explicit_target.or_else(|| self.enclosing_target_shape(declarator, false))
+                    });
+                    if let Some(tidx) = target
+                        && let Some((_, f)) = self.a.shapes.get(tidx as usize).and_then(|s| s.field(&name))
+                    {
+                        let matches_kind = matches!(
+                            (bare_map_or_set, f.ty.inner()),
+                            (Some(true), Ty::Map(..)) | (Some(false), Ty::Set(_))
+                        );
+                        if matches_kind {
+                            ty = Some(f.ty.clone());
+                        }
+                    }
+                }
+                let Some(ty) = ty else { continue };
                 let lit = self.checked_literal(a.right.node_id(), a.right.span());
                 written.push(Write { name, ty, lit, span: a.right.span(), always });
             }
@@ -988,7 +1265,80 @@ impl<'a> Infer<'a> {
                 None => once.push(w),
             }
         }
-        (made.1, once, accessors)
+        CreatedWrites { made: made.1, own: once, accessors, declarator, explicit_target }
+    }
+
+    /// Resolve the declared target shape of an `Object.create(P)` declarator
+    /// from its explicit type annotation (`const self: Target = Object.create(P)`)
+    /// or, when `!explicit_only`, from the enclosing function's return type
+    /// annotation (`(): MutableHashMap<K, V> => { const self = Object.create(...); }`).
+    pub(super) fn enclosing_target_shape(&mut self, declarator: NodeId, explicit_only: bool) -> Option<u32> {
+        let nodes = self.sem().nodes();
+        let mut enclosing_tps: Option<&'a TSTypeParameterDeclaration<'a>> = None;
+        let mut enclosing_ret: Option<&'a TSType<'a>> = None;
+        let mut enclosing_var_ann: Option<&'a TSType<'a>> = None;
+        let mut seen_fn = false;
+        for anc in nodes.ancestor_ids(declarator) {
+            match nodes.kind(anc) {
+                AstKind::ArrowFunctionExpression(f) if !seen_fn => {
+                    seen_fn = true;
+                    enclosing_tps = f.type_parameters.as_deref();
+                    enclosing_ret = f.return_type.as_ref().map(|a| &a.type_annotation);
+                    if enclosing_ret.is_some() {
+                        break;
+                    }
+                }
+                AstKind::Function(f) if !seen_fn => {
+                    seen_fn = true;
+                    enclosing_tps = f.type_parameters.as_deref();
+                    enclosing_ret = f.return_type.as_ref().map(|a| &a.type_annotation);
+                    if enclosing_ret.is_some() {
+                        break;
+                    }
+                }
+                AstKind::VariableDeclarator(d) if enclosing_var_ann.is_none() => {
+                    enclosing_var_ann = d.type_annotation.as_ref().map(|a| &a.type_annotation);
+                    if enclosing_var_ann.is_some() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ann: Option<&'a TSType<'a>> = match nodes.kind(declarator) {
+            AstKind::VariableDeclarator(d) => d
+                .type_annotation
+                .as_ref()
+                .map(|a| &a.type_annotation)
+                .or_else(|| (!explicit_only).then_some(enclosing_ret).flatten()),
+            _ => (!explicit_only).then_some(enclosing_ret.or(enclosing_var_ann)).flatten(),
+        };
+        let ann = ann?;
+        let scope = enclosing_tps.map(|ps| self.own_type_params(ps));
+        let pushed = scope.is_some();
+        if let Some(sc) = scope {
+            self.type_params.push(sc);
+            self.erased_depth += 1;
+        }
+        let mark = self.error_mark();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let ty = self.resolve(ann);
+        let failed = self.error_mark() != mark;
+        if failed {
+            self.rollback_errors(mark);
+        }
+        self.quiet = quiet;
+        if pushed {
+            self.erased_depth -= 1;
+            self.type_params.pop();
+        }
+        if failed {
+            return None;
+        }
+        ty.named_shape().or_else(|| match ty.inner() {
+            Ty::Fn(sig) if sig.construct => sig.ret.named_shape(),
+            _ => None,
+        })
     }
 
     /// Detect whether `self.file` is a CommonJS module (no ESM import/export
@@ -2267,10 +2617,21 @@ struct Ctor {
 }
 
 /// One place an object is made out of a prototype.
+struct CreatedWrites {
+    made: NodeId,
+    own: Vec<Write>,
+    accessors: Vec<ProtoAccessor>,
+    declarator: NodeId,
+    explicit_target: Option<u32>,
+}
+
 struct Site {
+    file: FileId,
     call: NodeId,
     /// The expression whose value the object is.
     made: NodeId,
+    declarator: NodeId,
+    explicit_target: Option<u32>,
     proto: String,
     own: Vec<Write>,
     accessors: Vec<ProtoAccessor>,

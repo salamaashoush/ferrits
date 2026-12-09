@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use super::super::*;
-use super::Cx;
+use super::{Args, Cx, Passed};
 
 // An argument to a console line, evaluated: one value, or a spread written
 // out in its place a value an element, a tuple's known here and an array's a
@@ -111,9 +111,17 @@ impl<'a> Builder<'a> {
         span: Span,
         to_err: bool,
     ) -> R<(RValue, Ty, Repr)> {
+        let values = self.logged_values_args(arguments, span)?;
+        self.console_dynamic_logged(values, to_err)
+    }
+
+    fn console_dynamic_logged(
+        &mut self,
+        values: Vec<Logged>,
+        to_err: bool,
+    ) -> R<(RValue, Ty, Repr)> {
         let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
         let end = if to_err { "ts_err_end" } else { "ts_log_end" };
-        let values = self.logged_values_args(arguments, span)?;
         let rv = self.rt_call(begin, vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         let mut total = Operand::Const(Const::Int(0));
@@ -1974,8 +1982,15 @@ impl<'a> Builder<'a> {
                             ));
                         }
         if prop == "assert" {
-                            return self.console_assert(c);
-                        }
+            return self.console_assert(c);
+        }
+        if prop == "trace" {
+            return self.console_trace(c);
+        }
+        if prop == "timeLog" {
+            let passed = Self::written_args(c, None);
+            return self.console_time_log_passed(&passed, c.span);
+        }
         if prop == "table" {
             return self.console_table(c);
         }
@@ -2020,6 +2035,16 @@ impl<'a> Builder<'a> {
         };
         let (rv, ty, repr) = self.expr(e)?;
         let o = self.materialise(rv, ty.clone(), repr);
+        self.console_table_val(o, ty, repr, c.span)
+    }
+
+    fn console_table_val(
+        &mut self,
+        o: Operand,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
         // Anything that is not a collection prints as `console.log` prints it,
         // which is what node does before it looks at any keys.
         let inner = ty.inner().clone();
@@ -2101,7 +2126,7 @@ impl<'a> Builder<'a> {
             _ => unreachable!(),
         };
         let Some(base) = kbase else {
-            return err(self.file, c.span, "this collection cannot be tabulated yet");
+            return err(self.file, span, "this collection cannot be tabulated yet");
         };
         let kr = self.a.elem_repr(&kt);
         let vr = self.a.elem_repr(&vt);
@@ -2172,7 +2197,7 @@ impl<'a> Builder<'a> {
             Row::Fields(sh) => {
                 let (sh, shape) = (*sh, self.a.shapes[*sh as usize].clone());
                 let Some(eb) = elem.local() else {
-                    return err(self.file, c.span, "this row cannot be tabulated yet");
+                    return err(self.file, span, "this row cannot be tabulated yet");
                 };
                 let owner = FieldOwner::Shape(sh);
                 self.each_key_order(eb, sh, |b, entry| {
@@ -2219,7 +2244,7 @@ impl<'a> Builder<'a> {
             Row::Pair => {
                 self.table_cell(elem, &kt, kr)?;
                 let Some(vb) = vbase else {
-                    return err(self.file, c.span, "this map cannot be tabulated yet");
+                    return err(self.file, span, "this map cannot be tabulated yet");
                 };
                 let vv = self.into_temp(
                     RValue::Load(Place::Index {
@@ -2833,6 +2858,82 @@ impl<'a> Builder<'a> {
         Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
     }
 
+    fn console_trace(&mut self, c: &'a CallExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let values = self.logged_values(c)?;
+        self.console_trace_logged(values)
+    }
+
+    fn console_trace_logged(&mut self, values: Vec<Logged>) -> R<(RValue, Ty, Repr)> {
+        let rv = self.rt_call("ts_err_begin", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        let head = if values.is_empty() { "Trace" } else { "Trace:" };
+        self.log_word(head)?;
+        for value in values {
+            self.logged_each(value, |b, o, t, r| b.log_one(o, &t, r))?;
+        }
+        let rv = self.rt_call("ts_err_end", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    fn console_time_log_passed(
+        &mut self,
+        passed: &[Passed<'a>],
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let label = match passed.first() {
+            None => Operand::Const(Const::Str(self.intern("default"))),
+            Some(p) => {
+                let (val, ty, repr) = self.passed(p)?;
+                if matches!(ty.inner(), Ty::Undef | Ty::Void) {
+                    Operand::Const(Const::Str(self.intern("default")))
+                } else if ty.is_opt() || matches!(ty.inner(), Ty::Unknown | Ty::Any) {
+                    let out = self.temp(Ty::Str, Repr::F64);
+                    let undef = self.is_undefined(val.clone(), &ty);
+                    let (absent, present, done) = (self.fresh(), self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: undef, then: absent, else_: present });
+                    self.start(absent);
+                    let def = Operand::Const(Const::Str(self.intern("default")));
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(def)));
+                    self.terminate(Term::Goto(done));
+                    self.start(present);
+                    let s = self.to_string_op(val, &ty, repr, span)?;
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(s)));
+                    self.terminate(Term::Goto(done));
+                    self.start(done);
+                    Operand::Copy(Place::Local(out))
+                } else {
+                    self.to_string_op(val, &ty, repr, span)?
+                }
+            }
+        };
+        for extra in passed.iter().skip(1) {
+            if let Passed::Written(e) = extra {
+                let (rv, t, r) = self.expr(e)?;
+                let _ = self.materialise(rv, t, r);
+            }
+        }
+        let rv = self.rt_call("ts_console_time_log", vec![label], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(rv));
+        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+    }
+
+    fn logged_from_passed(&mut self, passed: &[Passed<'a>]) -> R<Vec<Logged>> {
+        if passed.len() == 1
+            && let Passed::Held(o, ty, _) = &passed[0]
+            && let Ty::Array(elem) = ty.inner()
+            && matches!(elem.inner(), Ty::Any | Ty::Unknown)
+        {
+            return Ok(vec![Logged::Each(o.clone(), Arc::unwrap_or_clone(Arc::clone(elem)))]);
+        }
+        let mut values = Vec::with_capacity(passed.len());
+        for p in passed {
+            let (o, t, r) = self.passed(p)?;
+            values.push(Logged::One(o, t, r));
+        }
+        Ok(values)
+    }
+
     fn log_word(&mut self, word: &str) -> R<()> {
         let i = self.intern(word);
         let rv =
@@ -2842,9 +2943,128 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// Every `console` member, and the same walk for a method on a `Console`.
-pub fn member<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
-    b.console_member(cx.name(), cx.call, cx.span)
+/// Every `console` member via `Lower::Args`, serving both direct calls and
+/// interface witness thunks (`globalThis.console` as `Console`).
+pub fn member_args<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let prop = cx.name();
+    if matches!(prop, "log" | "error" | "warn" | "info" | "debug" | "dirxml") {
+        let to_err = matches!(prop, "error" | "warn");
+        let values = b.logged_from_passed(&cx.passed)?;
+        let dynamic = matches!(values.first(), Some(Logged::Each(_, elem)) if may_be_string(elem))
+            || (values.len() > 1 && matches!(values.first(), Some(Logged::One(_, t, _)) if may_be_string(t)));
+        if dynamic {
+            return b.console_dynamic_logged(values, to_err);
+        }
+        let begin = if to_err { "ts_err_begin" } else { "ts_log_begin" };
+        let end = if to_err { "ts_err_end" } else { "ts_log_end" };
+        let rv = b.rt_call(begin, vec![], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(rv));
+        for value in values {
+            b.logged_each(value, |b, o, t, r| b.log_one(o, &t, r))?;
+        }
+        let rv = b.rt_call(end, vec![], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(rv));
+        return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+    }
+    if prop == "trace" {
+        let values = b.logged_from_passed(&cx.passed)?;
+        return b.console_trace_logged(values);
+    }
+    if prop == "dir" {
+        let rv = b.rt_call("ts_log_begin", vec![], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(rv));
+        if let Some(p0) = cx.passed.first() {
+            let (o, t, r) = b.passed(p0)?;
+            for extra in cx.passed.iter().skip(1) {
+                if let Passed::Written(e) = extra {
+                    let (rv, et, er) = b.expr(e)?;
+                    let _ = b.materialise(rv, et, er);
+                }
+            }
+            b.ins_one(o, &t, r)?;
+            let built = b.rt_call("ts_ins_take", vec![], Ty::Str, Repr::F64);
+            let sv = b.materialise(built, Ty::Str, Repr::F64);
+            let rv = b.rt_call("ts_log_str", vec![sv], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(rv));
+        }
+        let rv = b.rt_call("ts_log_end", vec![], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(rv));
+        return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+    }
+    if prop == "group" || prop == "groupCollapsed" {
+        if !cx.passed.is_empty() {
+            let values = b.logged_from_passed(&cx.passed)?;
+            if let [Logged::Each(arr, _)] = values.as_slice() {
+                let len = b.into_temp(RValue::Len(arr.clone()), Ty::Num, Repr::Int);
+                let any = b.into_temp(
+                    RValue::Binary(BinOp::Gt, len, Operand::Const(Const::Int(0))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (print, after) = (b.fresh(), b.fresh());
+                b.terminate(Term::If { cond: any, then: print, else_: after });
+                b.start(print);
+                b.console_dynamic_logged(values, false)?;
+                b.terminate(Term::Goto(after));
+                b.start(after);
+            } else {
+                b.console_dynamic_logged(values, false)?;
+            }
+        }
+        let rv = b.rt_call("ts_console_group", vec![], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(rv));
+        return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+    }
+    if prop == "assert" {
+        let Some(p0) = cx.passed.first() else {
+            let rv = b.rt_call("ts_err_begin", vec![], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(rv));
+            b.log_word("Assertion failed")?;
+            let rv = b.rt_call("ts_err_end", vec![], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(rv));
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+        };
+        let (co, ct, _) = b.passed(p0)?;
+        let cond = b.truthy(co, &ct);
+        let fail = b.fresh();
+        let done = b.fresh();
+        b.terminate(Term::If { cond, then: done, else_: fail });
+        b.start(fail);
+        let rest_vals = b.logged_from_passed(&cx.passed[1..])?;
+        let rv = b.rt_call("ts_err_begin", vec![], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(rv));
+        let head = if rest_vals.is_empty() { "Assertion failed" } else { "Assertion failed:" };
+        b.log_word(head)?;
+        for value in rest_vals {
+            b.logged_each(value, |b, o, t, r| b.log_one(o, &t, r))?;
+        }
+        let rv = b.rt_call("ts_err_end", vec![], Ty::Void, Repr::Int);
+        b.emit(StmtKind::Eval(rv));
+        b.terminate(Term::Goto(done));
+        b.start(done);
+        return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+    }
+    if prop == "table" {
+        let Some(p0) = cx.passed.first() else {
+            return Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int));
+        };
+        let (o, ty, repr) = b.passed(p0)?;
+        for extra in cx.passed.iter().skip(1) {
+            if let Passed::Written(e) = extra {
+                let (rv, et, er) = b.expr(e)?;
+                let _ = b.materialise(rv, et, er);
+            }
+        }
+        return b.console_table_val(o, ty, repr, cx.span);
+    }
+    if prop == "timeLog" {
+        return b.console_time_log_passed(&cx.passed, cx.span);
+    }
+    err(
+        b.file,
+        cx.span,
+        format!("`console.{prop}` is declared but not implemented yet"),
+    )
 }
 
 /// `util.format` and `util.inspect`, which are the console's own walk with

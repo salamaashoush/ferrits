@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use super::super::*;
-use super::Cx;
+use super::{Args, Cx, Passed};
 pub(in crate::build) use crate::api::map::Walk;
 
 impl<'a> Builder<'a> {
@@ -1018,12 +1018,12 @@ impl<'a> Builder<'a> {
     /// values are never read. A key arrives as a number and a string, only one
     /// of which is live, because the table hashes whichever the map was made
     /// for.
-    pub(in crate::build) fn collection_method(
+    pub(in crate::build) fn collection_method_args(
         &mut self,
         prop: &str,
         recv: Operand,
         base: &Ty,
-        c: &'a CallExpression<'a>,
+        passed: &[Passed<'a>],
         ty: Ty,
         repr: Repr,
         span: Span,
@@ -1041,11 +1041,10 @@ impl<'a> Builder<'a> {
         // narrower ever standing in for one, and takes the typed path.
         let dynamic = matches!(kty, Ty::Any | Ty::Unknown) && matches!(vty, Ty::Any | Ty::Unknown);
         if dynamic && matches!(prop, "get" | "has" | "delete") {
-            let Some(key) = c.arguments.first().and_then(|a| a.as_expression()) else {
+            let Some(arg0) = passed.first() else {
                 return err(self.file, span, format!("`{prop}` needs a key"));
             };
-            let (rv, kt, kr) = self.expr(key)?;
-            let key = self.materialise(rv, kt.clone(), kr);
+            let (key, kt, kr) = self.passed(arg0)?;
             // A number or a string finds its slot in a table of any kind
             // without being boxed into the key the table would hold, so
             // `has` is that probe, and `get` reads the slot back where the
@@ -1100,44 +1099,70 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
         }
 
-        // Only the members whose first argument is a key. `forEach`'s is a
-        // function, and building it here as well as in its own arm defined the
-        // same lambda twice, which is IR that does not assemble.
-        let takes_key = matches!(
-            prop,
-            "get" | "set" | "add" | "has" | "delete" | "getOrInsert" | "getOrInsertComputed"
-        );
+        let Some(arg0) = passed.first() else {
+            return err(self.file, span, format!("`{prop}` needs a key"));
+        };
+        let (krv, kt, kr) = match arg0 {
+            Passed::Written(e) => self.expr(e)?,
+            Passed::Held(v, t, r) => (RValue::Use(v.clone()), t.clone(), *r),
+        };
+        let key = self.map_key_from(krv, kt, kr, &kty, !matches!(prop, "set" | "add"));
+
+        match prop {
+            "set" | "add" => {
+                let value = if is_set {
+                    None
+                } else {
+                    let Some(arg1) = passed.get(1) else {
+                        return err(self.file, span, "`set` needs a value");
+                    };
+                    Some(self.passed_as(arg1, &vty, Repr::F64)?)
+                };
+                self.map_store(recv.clone(), key, value);
+                Ok(self.convert(RValue::Use(recv), base.clone(), Repr::F64, &ty, repr))
+            }
+            "get" | "has" | "delete" => {
+                Ok((self.collection_lookup(prop, recv, key, &vty, (&ty, repr)), ty, repr))
+            }
+            other => err(
+                self.file,
+                span,
+                format!("`{other}` on a collection is not supported yet in the MIR builder"),
+            ),
+        }
+    }
+
+    pub(in crate::build) fn collection_method(
+        &mut self,
+        prop: &str,
+        recv: Operand,
+        base: &Ty,
+        c: &'a CallExpression<'a>,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        if matches!(prop, "get" | "set" | "add" | "has" | "delete") {
+            let passed = Self::written_args(c, None);
+            return self.collection_method_args(prop, recv, base, &passed, ty, repr, span);
+        }
+        let (kty, vty) = match base {
+            Ty::Map(k, v) => ((**k).clone(), (**v).clone()),
+            Ty::Dict(v) => (Ty::Str, (**v).clone()),
+            Ty::Set(t) => ((**t).clone(), (**t).clone()),
+            _ => return err(self.file, span, "not a collection"),
+        };
+        let is_set = matches!(base, Ty::Set(_));
+        let takes_key = matches!(prop, "getOrInsert" | "getOrInsertComputed");
         let key = match c.arguments.first().and_then(|a| a.as_expression()) {
             Some(e) if takes_key => {
                 let (rv, t, r) = self.expr(e)?;
-                Some(self.map_key_from(rv, t, r, &kty, !matches!(prop, "set" | "add")))
+                Some(self.map_key_from(rv, t, r, &kty, true))
             }
             _ => None,
         };
 
         match prop {
-            "set" | "add" => {
-                let Some(key) = key else {
-                    return err(self.file, span, format!("`{prop}` needs a key"));
-                };
-                let value = if is_set {
-                    None
-                } else {
-                    let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) else {
-                        return err(self.file, span, "`set` needs a value");
-                    };
-                    let (rv, t, r) = self.expr_as(e, &vty, Repr::F64)?;
-                    Some(self.materialise(rv, t, r))
-                };
-                self.map_store(recv.clone(), key, value);
-                Ok((RValue::Use(recv), ty, repr))
-            }
-            "get" | "has" | "delete" => {
-                let Some(key) = key else {
-                    return err(self.file, span, format!("`{prop}` needs a key"));
-                };
-                Ok((self.collection_lookup(prop, recv, key, &vty, (&ty, repr)), ty, repr))
-            }
             "getOrInsert" | "getOrInsertComputed" => {
                 let Some(key) = key else {
                     return err(self.file, span, format!("`{prop}` needs a key"));
@@ -1787,4 +1812,12 @@ pub fn method<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
     let base = cx.recv_ty.clone();
     b.collection_method(cx.name(), recv, &base, cx.call, cx.ty, cx.repr, cx.span)
+}
+
+/// `Map.prototype.{get, set, has, delete}` via `Lower::Args` so direct calls
+/// and interface witness thunks share one lowering.
+pub fn method_args<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    let base = cx.recv_ty.clone();
+    b.collection_method_args(cx.name(), recv, &base, &cx.passed, cx.ty, cx.repr, cx.span)
 }

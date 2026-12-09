@@ -264,6 +264,20 @@ impl Checker<'_> {
         t
     }
 
+    /// Whether `tsc` (without `closure_assignments_keep_declared`) narrows the
+    /// identifier reference at `node` to `never` because its only writes live
+    /// inside closures.
+    pub fn is_tsc_closure_never(&mut self, f: FileId, node: NodeId) -> bool {
+        if !self.options.closure_assignments_keep_declared {
+            return self.type_at_node(f, node).is_some_and(|t| self.flags(t).intersects(TypeFlags::NEVER));
+        }
+        let Some(declared) = self.declared_type_at(f, node) else { return false };
+        let keep = std::mem::replace(&mut self.options.closure_assignments_keep_declared, false);
+        let flow_ty = self.narrow_reference(f, node, declared);
+        self.options.closure_assignments_keep_declared = keep;
+        self.flags(flow_ty).intersects(TypeFlags::NEVER)
+    }
+
     /// Types a host builds to ask the check stage about: an intrinsic by
     /// name, a literal, a union, an array, a global declared type.
     pub fn intrinsic_type(&self, name: &str) -> Option<TypeId> {
@@ -330,6 +344,46 @@ impl Checker<'_> {
             .collect();
         let labels = vec![None; elements.len()];
         self.create_tuple_type(types, flags, false, labels)
+    }
+
+    /// An open tuple `[...elements, ...rest[]]`.
+    pub fn open_tuple_of(&mut self, elements: &[(TypeId, bool)], rest: TypeId) -> TypeId {
+        let mut types = Vec::with_capacity(elements.len() + 1);
+        let mut flags = Vec::with_capacity(elements.len() + 1);
+        for &(t, opt) in elements {
+            types.push(t);
+            flags.push(if opt {
+                crate::types::ElementFlags::OPTIONAL
+            } else {
+                crate::types::ElementFlags::REQUIRED
+            });
+        }
+        types.push(rest);
+        flags.push(crate::types::ElementFlags::REST);
+        let labels = vec![None; types.len()];
+        self.create_tuple_type(types, flags, false, labels)
+    }
+
+    /// Whether `t` is `{}` representing `NonNullable<unknown>`: either the
+    /// checker's intrinsic `empty_object` (from nullish narrowing /
+    /// `get_non_nullable_type`) or `NonNullable`'s `{}` from `lib.es5.d.ts`,
+    /// distinct from a user-written empty interface or `type Env = {}`.
+    pub fn is_non_nullable_empty_object(&self, t: TypeId) -> bool {
+        if t == self.empty_object {
+            return true;
+        }
+        if let Some(alias) = &self.ty(t).alias
+            && self.symbols.get(alias.symbol).name == "NonNullable"
+        {
+            return true;
+        }
+        if let Some(sym) = self.ty(t).symbol
+            && let Some(d) = self.symbols.get(sym).declarations.first()
+            && self.files[d.file as usize].name.starts_with("lib.")
+        {
+            return true;
+        }
+        false
     }
 
     /// The instance type of the class declared at `node`, its type parameters
@@ -477,6 +531,11 @@ impl Checker<'_> {
             AstKind::SpreadElement(sp) if !matches!(self.sem(f).nodes().kind(parent), AstKind::ObjectExpression(_)) => {
                 let t = self.get_type_of_expression(f, &sp.argument);
                 return Some(self.check_iterated_type_or_element_type(crate::iteration::usage::SPREAD, t));
+            }
+            AstKind::ArrayPattern(_) | AstKind::ObjectPattern(_)
+                if matches!(self.sem(f).nodes().kind(parent), AstKind::FormalParameter(_)) =>
+            {
+                return Some(self.declared_type_of_binding(f, node));
             }
             AstKind::BindingIdentifier(id) => {
                 let s = self.binding_symbol(f, id)?;

@@ -6916,12 +6916,21 @@ impl<'a> Builder<'a> {
             self.publish_guard_mutator(recv.clone(), &base, &prop);
         }
 
-        if matches!(base, Ty::Unknown | Ty::Any)
+        let described_recv = matches!(base, Ty::Unknown | Ty::Any)
+            || matches!(base, Ty::Sum(u) if self.a.sums.get(u as usize)
+                .is_some_and(|s| s.members.contains(&Ty::Described)));
+        if described_recv
             && let Some(results) = self.a.described_calls.get(&(self.scope, c.node_id())).cloned()
         {
-            return self.described_call((recv, &base), &prop, c, results, ty, repr);
+            let (recv, base_ty) = if matches!(base, Ty::Unknown | Ty::Any) {
+                (recv, base)
+            } else {
+                let (urv, ut, ur) = self.convert(RValue::Use(recv), ot, recv_repr, &Ty::Unknown, Repr::F64);
+                (self.materialise(urv, ut, ur), Ty::Unknown)
+            };
+            return self.described_call((recv, &base_ty), &prop, c, results, ty, repr);
         }
-        if self.a.any_calls.contains(&(self.scope, c.node_id())) {
+        if described_recv && self.a.any_calls.contains(&(self.scope, c.node_id())) {
             let recv = if matches!(base, Ty::Unknown | Ty::Any) {
                 recv
             } else {
@@ -7689,6 +7698,86 @@ impl<'a> Builder<'a> {
             return Ok(self.convert(rv, t, r, ty, repr).0);
         }
         Ok(self.convert(rv, from.clone(), Repr::F64, ty, repr).0)
+    }
+
+    /// Lower `new Proxy(target, handler)` by boxing `target` and the optional
+    /// trap closures (`get`, `has`, `set`) into `TsVal` and calling
+    /// `ts_proxy_new`. When the expected type is a concrete layout/interface
+    /// (such as `Layer.mock`), return `target` converted to the expected type.
+    pub(in crate::build) fn new_proxy(&mut self, n: &'a NewExpression<'a>) -> R<(RValue, Ty, Repr)> {
+        let want = self.node_ty(n.node_id());
+        let wr = self.node_repr(n.node_id());
+        let (Some(target_expr), Some(handler_expr)) = (
+            n.arguments.first().and_then(|a| a.as_expression()),
+            n.arguments.get(1).and_then(|a| a.as_expression()),
+        ) else {
+            return err(self.file, n.span, "`new Proxy` expects 2 arguments (target, handler)");
+        };
+        let (trv, tty, tr) = self.expr(target_expr)?;
+        let target_op = self.materialise(trv, tty.clone(), tr);
+        let (hrv, hty, hr) = self.expr(handler_expr)?;
+        let handler_op = self.materialise(hrv, hty.clone(), hr);
+        let needs_proxy = matches!(want.inner(), Ty::Unknown | Ty::Any)
+            || matches!(want.inner(), Ty::Sum(u) if self.a.sums.get(*u as usize)
+                .is_some_and(|s| s.members.contains(&Ty::Described)));
+        if !needs_proxy {
+            return Ok(self.convert(RValue::Use(target_op), tty, tr, &want, wr));
+        }
+        let trap_op = |this: &mut Self, name: &str| -> R<Operand> {
+            match hty.inner() {
+                Ty::Shape(hs) => {
+                    let Some((idx, f)) = this
+                        .a
+                        .shapes
+                        .get(*hs as usize)
+                        .and_then(|sh| sh.field(name))
+                        .map(|(i, f)| (i, f.clone()))
+                    else {
+                        return Ok(Operand::Const(Const::Undef));
+                    };
+                    let Some(base) = handler_op.local() else {
+                        return Ok(Operand::Const(Const::Undef));
+                    };
+                    let load = RValue::Load(Place::Field {
+                        base,
+                        index: idx as u32,
+                        owner: FieldOwner::Shape(*hs),
+                    });
+                    let val = this.into_temp(load, f.ty.clone(), f.repr);
+                    let (brv, bt, br) =
+                        this.convert(RValue::Use(val), f.ty, f.repr, &Ty::Unknown, Repr::F64);
+                    Ok(this.materialise(brv, bt, br))
+                }
+                Ty::Iface(hs) => {
+                    let Some(held) = this
+                        .a
+                        .shapes
+                        .get(*hs as usize)
+                        .and_then(|sh| sh.field(name))
+                        .map(|(_, f)| f.ty.clone())
+                    else {
+                        return Ok(Operand::Const(Const::Undef));
+                    };
+                    let (mrv, mt, mr) = this.member_value(handler_op.clone(), &hty, name, &held)?;
+                    let (brv, bt, br) = this.convert(mrv, mt, mr, &Ty::Unknown, Repr::F64);
+                    Ok(this.materialise(brv, bt, br))
+                }
+                _ => Ok(Operand::Const(Const::Undef)),
+            }
+        };
+        let get_trap = trap_op(self, "get")?;
+        let has_trap = trap_op(self, "has")?;
+        let set_trap = trap_op(self, "set")?;
+        let (tbrv, tbt, tbr) =
+            self.convert(RValue::Use(target_op), tty, tr, &Ty::Unknown, Repr::F64);
+        let target_boxed = self.materialise(tbrv, tbt, tbr);
+        let proxy = self.rt_call(
+            "ts_proxy_new",
+            vec![target_boxed, get_trap, has_trap, set_trap],
+            Ty::Unknown,
+            Repr::F64,
+        );
+        Ok(self.convert(proxy, Ty::Unknown, Repr::F64, &want, wr))
     }
 }
 

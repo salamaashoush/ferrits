@@ -836,13 +836,23 @@ impl Analysis {
     /// subclass reads the one variable its base owns.
     /// A prototype slot of this class or of a base, and the class it is on.
     pub fn proto_slot(&self, class: &str, name: &str) -> Option<(String, Field)> {
-        let mut cur = Some(class.to_string());
-        while let Some(k) = cur {
-            let ci = self.classes.get(&k)?;
+        let mut queue = std::collections::VecDeque::new();
+        let mut seen: HashSet<String> = HashSet::default();
+        queue.push_back(class.to_string());
+        while let Some(k) = queue.pop_front() {
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            let Some(ci) = self.classes.get(&k) else { continue };
             if let Some(f) = ci.proto.iter().find(|f| f.name == name) {
                 return Some((k, f.clone()));
             }
-            cur = ci.base.clone().or_else(|| self.proto_parents.get(&k).cloned());
+            if let Some(base) = &ci.base {
+                queue.push_back(base.clone());
+            }
+            if let Some(parent) = self.proto_parents.get(&k) {
+                queue.push_back(parent.clone());
+            }
         }
         None
     }
@@ -2114,25 +2124,36 @@ impl Analysis {
             }
         }
         let sum_members: Vec<Vec<Ty>> = self.sums.iter().map(|s| s.members.clone()).collect();
+        let mut collapsed_described: Vec<Ty> = Vec::new();
         for s in &mut self.sums {
-            let mut flattened = false;
-            let mut next = Vec::with_capacity(s.members.len());
-            for mut m in std::mem::take(&mut s.members) {
-                if let Ty::Union(v) = m
-                    && let Some(&sum_id) = demoted.get(&v)
-                {
-                    next.extend(sum_members[sum_id as usize].iter().cloned());
-                    flattened = true;
-                } else {
-                    rewrite(&viewed, demoted, &mut m);
-                    next.push(m);
+            let has_demoted = s
+                .members
+                .iter()
+                .any(|m| matches!(m, Ty::Union(v) if demoted.contains_key(v)));
+            if has_demoted {
+                let (next, newly_desc, _) = collapse_demoted_sum(
+                    &s.members,
+                    |v| demoted.get(&v).map(|&sum_id| sum_members[sum_id as usize].clone()),
+                    |m| rewrite(&viewed, demoted, m),
+                );
+                collapsed_described.extend(newly_desc);
+                s.members = next;
+            } else {
+                for m in &mut s.members {
+                    rewrite(&viewed, demoted, m);
                 }
             }
-            if flattened {
-                next.sort();
-                next.dedup();
+        }
+        if !collapsed_described.is_empty() {
+            let view_sources = self.view_sources.read().unwrap().clone();
+            let view_classes = self.view_classes.read().unwrap().clone();
+            for ty in collapsed_described {
+                push_described_collapsed(ty, &viewed, &view_sources, &view_classes, &mut self.described);
             }
-            s.members = next;
+        }
+        for (erased, concrete) in self.checked_param_narrows.values_mut() {
+            rewrite(&viewed, demoted, erased);
+            rewrite(&viewed, demoted, concrete);
         }
         for (p, q) in self.ports.values_mut() {
             if let Some(t) = p { rewrite(&viewed, demoted, t); }
@@ -2914,6 +2935,10 @@ pub struct Analysis {
     /// writes may trust it; one of these keeps the tag test at every read,
     /// because the guard's answer is the program's claim and not a proof.
     pub predicate_narrowed: HashSet<SymbolId>,
+    /// Closure parameter patterns whose ABI slot is `unknown`/`any` from an erased
+    /// generic callback hint, narrowed to a concrete type from `crates/checker`
+    /// inside the closure body: `(erased_abi_ty, concrete_body_ty)`.
+    pub checked_param_narrows: HashMap<NodeId, (Ty, Ty)>,
     pub var_repr: HashMap<SymbolId, Repr>,
     pub var_mut: HashMap<SymbolId, bool>,
     pub is_global: HashSet<SymbolId>,
@@ -3182,6 +3207,9 @@ pub struct Analysis {
     pub proto_objects: HashMap<NodeId, String>,
     /// `Object.create(P)` calls, by node: the class the object they make is.
     pub created: HashMap<NodeId, String>,
+    /// Per-scope `Object.create(P)` class overrides for generic factory
+    /// instantiations (e.g. `MutableHashMap.empty<K, V>()`).
+    pub created_scoped: HashMap<(u32, NodeId), String>,
     /// `Object.defineProperty(target, key, desc)` calls unwrapped into a
     /// prototype descriptor by `proto::created_writes`, so call checking and
     /// codegen pass through the target value cleanly.
@@ -5236,6 +5264,9 @@ pub struct Infer<'a> {
     /// polymorphic towers (`Foo<T>` -> `Wrap<Foo<T>>` -> `Foo<Wrap<...>>`)
     /// before combinatorial blowup.
     active_generic_shapes: Vec<(FileId, String, u32)>,
+    /// Active `(file, name, shape_idx)` pairs in `shape_iface_args`, preventing
+    /// infinite recursion on self-referential generic interface shapes.
+    unifying_shape_ifaces: HashSet<(FileId, String, u32)>,
     /// The generic aliases whose bodies are being read, and for each the
     /// layout reserved for it by a use of itself met on the way, if one was.
     instances_open: HashMap<InstantiationKey, Option<u32>>,
@@ -5273,6 +5304,23 @@ pub struct Infer<'a> {
     key_unnamed: bool,
     /// The type each parameter in scope stands for, innermost last.
     type_params: Vec<HashMap<String, Ty>>,
+    /// Nesting depth of erased generic type-parameter scopes (signatures/bodies
+    /// evaluated at their own type-parameter bounds rather than concrete call arguments).
+    erased_depth: u32,
+    /// Nesting depth inside a type-parameter constraint (`T extends ...`).
+    in_type_param_constraint: u32,
+    /// Type parameters bound to `Ty::Unknown` because an explicit `any` type
+    /// argument was written for an unconstrained parameter, tagged by `type_params`
+    /// depth so `checked_type_node` raises them as `any` rather than `unknown`.
+    any_type_params: Vec<(usize, String)>,
+    /// Generic function instance names instantiated at erased bounds by
+    /// `generic_as_value`, so `drain_generic_bodies` checks their bodies with
+    /// `erased_depth > 0`.
+    erased_instance_names: HashSet<String>,
+    /// Local classes (by class AST `NodeId`) whose prototype receives a helper
+    /// prototype (e.g. `Object.assign(LocalClass.prototype, makePrimitiveProto(...))`),
+    /// mapped to that parent prototype's class name.
+    local_proto_parents: HashMap<NodeId, String>,
     /// Signatures requiring call-site resolution, including predicates without
     /// type parameters, in the same order as `Analysis::fn_sets`.
     generic_sets: HashMap<u32, Vec<Option<GenericMember<'a>>>>,
@@ -6206,6 +6254,7 @@ fn typed<'a>(
         return_inference_depth: 0,
         instantiations: HashMap::default(),
         active_generic_shapes: Vec::new(),
+        unifying_shape_ifaces: HashSet::default(),
         instances_open: HashMap::default(),
         instances_held: HashMap::default(),
         fresh_instances: None,
@@ -6214,6 +6263,11 @@ fn typed<'a>(
         base_unfilled: false,
         key_unnamed: false,
         type_params: Vec::new(),
+        erased_depth: 0,
+        in_type_param_constraint: 0,
+        any_type_params: Vec::new(),
+        erased_instance_names: HashSet::default(),
+        local_proto_parents: HashMap::default(),
         generic_sets: HashMap::default(),
         call_predicates: HashMap::default(),
         instance_args: HashMap::default(),
@@ -6924,27 +6978,36 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
             ),
         );
     }
+    let mut demotion_described: Vec<Ty> = Vec::new();
     if !demoted_members.is_empty() {
         let mut overflow_culprits: Vec<(u32, u32)> = Vec::new();
         for s in &inf.a.sums {
             if !s.members.iter().any(|m| matches!(m, Ty::Union(v) if demoted_members.contains_key(v))) {
                 continue;
             }
-            let mut flat: Vec<Ty> = Vec::new();
-            let mut culprit: Option<u32> = None;
-            for m in &s.members {
-                match m {
-                    Ty::Union(v) if demoted_members.contains_key(v) => {
-                        culprit.get_or_insert(*v);
-                        flat.extend(demoted_members[v].iter().cloned());
-                    }
-                    Ty::Shape(i) if viewed.contains(i) => flat.push(Ty::Iface(*i)),
-                    other => flat.push(other.clone()),
-                }
+            if crate::ty::sum_slots(&s.members).is_none() {
+                continue;
             }
-            flat.sort();
-            flat.dedup();
-            if crate::ty::sum_slots(&flat).is_none()
+            let mut culprit: Option<u32> = None;
+            let (_, newly_desc, fits) = collapse_demoted_sum(
+                &s.members,
+                |v| {
+                    if let Some(dm) = demoted_members.get(&v) {
+                        culprit.get_or_insert(v);
+                        Some(dm.clone())
+                    } else {
+                        None
+                    }
+                },
+                |m| {
+                    if let Ty::Shape(i) = m
+                        && viewed.contains(i)
+                    {
+                        *m = Ty::Iface(*i);
+                    }
+                },
+            );
+            if !fits
                 && let Some(v) = culprit
             {
                 let u = &inf.a.unions[v as usize];
@@ -6957,6 +7020,8 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
                     })
                     .unwrap_or(0);
                 overflow_culprits.push((v, viewed_shape));
+            } else if fits {
+                demotion_described.extend(newly_desc);
             }
         }
         for (v, viewed_shape) in overflow_culprits {
@@ -6971,6 +7036,15 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
                 ),
             );
         }
+    }
+    if !demotion_described.is_empty() {
+        let view_sources = inf.a.view_sources.read().unwrap().clone();
+        let view_classes = inf.a.view_classes.read().unwrap().clone();
+        for ty in demotion_described {
+            push_described_collapsed(ty, &viewed, &view_sources, &view_classes, &mut inf.a.described);
+        }
+        inf.a.described.sort();
+        inf.a.described.dedup();
     }
     let mut demoted_unions: HashMap<u32, u32> = HashMap::default();
     let mut demoted_keys: Vec<u32> = demoted_members.keys().copied().collect();
@@ -7061,6 +7135,87 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     Ok(inf.a)
 }
 
+/// Flatten any demoted `Ty::Union` members inside a `Sum` and collapse boxable
+/// object members into `Ty::Described` when the sum already holds `Ty::Described`
+/// or would otherwise exceed the seven-slot `Sum` limit.
+///
+/// Returns `(flat_members, newly_described_members, fits_in_sum)`.
+pub(super) fn collapse_demoted_sum(
+    sum_members: &[Ty],
+    mut demoted_of: impl FnMut(u32) -> Option<Vec<Ty>>,
+    mut rewrite_other: impl FnMut(&mut Ty),
+) -> (Vec<Ty>, Vec<Ty>, bool) {
+    let has_described = sum_members.contains(&Ty::Described);
+    let mut flat: Vec<Ty> = Vec::with_capacity(sum_members.len());
+    let mut collapsed_described: Vec<Ty> = Vec::new();
+    for m in sum_members {
+        if let Ty::Union(v) = m
+            && let Some(dm) = demoted_of(*v)
+        {
+            for d in dm {
+                if has_described && matches!(d, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_)) {
+                    collapsed_described.push(d);
+                    flat.push(Ty::Described);
+                } else {
+                    flat.push(d);
+                }
+            }
+        } else {
+            let mut r = m.clone();
+            rewrite_other(&mut r);
+            flat.push(r);
+        }
+    }
+    flat.sort();
+    flat.dedup();
+    if crate::ty::sum_slots(&flat).is_some() {
+        return (flat, collapsed_described, true);
+    }
+    let mut collapsed = Vec::with_capacity(flat.len());
+    for m in flat {
+        if matches!(m, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_)) {
+            collapsed_described.push(m);
+            collapsed.push(Ty::Described);
+        } else {
+            collapsed.push(m);
+        }
+    }
+    collapsed.sort();
+    collapsed.dedup();
+    let fits = crate::ty::sum_slots(&collapsed).is_some();
+    (collapsed, collapsed_described, fits)
+}
+
+fn push_described_collapsed(
+    ty: Ty,
+    viewed: &HashSet<u32>,
+    view_sources: &std::collections::BTreeSet<(u32, u32)>,
+    view_classes: &std::collections::BTreeSet<(String, u32)>,
+    out: &mut Vec<Ty>,
+) {
+    let viewed_shape = match &ty {
+        Ty::Iface(i) => Some(*i),
+        Ty::Shape(i) if viewed.contains(i) => Some(*i),
+        _ => None,
+    };
+    if let Some(i) = viewed_shape {
+        out.push(Ty::Iface(i));
+        out.push(Ty::Shape(i));
+        for &(from, to) in view_sources {
+            if to == i {
+                out.push(Ty::Shape(from));
+            }
+        }
+        for (cls, to) in view_classes {
+            if *to == i {
+                out.push(Ty::Class(cls.clone()));
+            }
+        }
+    } else {
+        out.push(ty);
+    }
+}
+
 /// Replace every string literal type with `string`, everywhere the analysis
 /// records one. See the call site for why this exists.
 fn erase_ty(t: &mut Ty) {
@@ -7142,6 +7297,10 @@ fn erase_literal_types(a: &mut Analysis) {
         erase_ty(t);
     }
     a.implied_narrow.values_mut().for_each(erase_ty);
+    for (erased, concrete) in a.checked_param_narrows.values_mut() {
+        erase_ty(erased);
+        erase_ty(concrete);
+    }
     for (_, _, t) in a.keyed_calls.values_mut().flatten() {
         erase_ty(t);
     }

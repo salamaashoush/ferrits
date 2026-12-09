@@ -119,6 +119,9 @@ impl<'a> Infer<'a> {
     /// It is the walk `for...of` makes, refused by name where there is nothing
     /// to walk or where each step would have to be awaited.
     pub(super) fn spread_elem(&mut self, t: &Ty, span: Span) -> Ty {
+        if matches!(t.peel_opt(), Ty::Any) {
+            return Ty::Any;
+        }
         if matches!(t.inner(), Ty::Sum(_))
             && let Some(e) = self.union_iterable_elem(t)
         {
@@ -178,7 +181,6 @@ impl<'a> Infer<'a> {
                 );
                 Ty::Num
             }
-            Ty::Any => Ty::Any,
             Ty::Unknown if self.graph.unit(self.file).program.source_type.is_javascript() => {
                 Ty::Any
             }
@@ -206,6 +208,9 @@ impl<'a> Infer<'a> {
     }
 
     fn spread_elem_of(&mut self, sp: &SpreadElement<'a>, t: &Ty) -> Ty {
+        if matches!(t.peel_opt(), Ty::Any) {
+            return Ty::Any;
+        }
         if matches!(t.inner(), Ty::Unknown)
             && (super::cast_to_any(&sp.argument).is_some()
                 || self.is_any_node(sp.argument.node_id(), t))
@@ -266,6 +271,71 @@ impl<'a> Infer<'a> {
                 self.quiet = quiet;
                 self.file = save;
                 args.insert(pname, Ty::Tuple(crate::ty::TupleTy::required(pos.params.clone())));
+                if let Some(key) = self.instantiate_fn(g, args, &[])
+                    && let Some(sig) = self.a.fns.get(&key).cloned()
+                {
+                    self.a.fn_value.insert((self.scope, node), key);
+                    return Some(Ty::Fn(Arc::new(sig.as_value())));
+                }
+            }
+        }
+        // General contextual instantiation for ordinary generic functions
+        // (e.g. `identity` passed to `flatMap(identity)` or `Arr.partition(results, identity)`):
+        // unify both parameter and return positions against the contextual `Ty::Fn` hint,
+        // letting concrete return types refine wildcard `Unknown`/`Any` bindings from params.
+        if let Some(Ty::Fn(pos)) = hint.map(Ty::inner)
+            && !pos.any
+        {
+            let save = self.file;
+            self.file = g.file;
+            let seed: HashMap<String, Ty> =
+                g.params.iter().map(|p| (p.name.clone(), Ty::Unknown)).collect();
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let once = self.bind_own_params(&g.params, seed, true);
+            let mut args = self.bind_own_params(&g.params, once, false);
+            let names: Vec<String> = g.params.iter().map(|p| p.name.clone()).collect();
+            let mut read: HashMap<String, Ty> = HashMap::default();
+            if let (Some(declared), Some(receiver)) = (
+                g.decl.this_param().and_then(|this| this.type_annotation.as_deref()),
+                pos.this_param.as_deref(),
+            ) {
+                let receiver = match receiver {
+                    Ty::Iface(layout) => Ty::Shape(*layout),
+                    other => other.clone(),
+                };
+                unify_generic_hint(&declared.type_annotation, &receiver, &names, &mut read);
+            }
+            for (declared, passed) in g.decl.params().items.iter().zip(&pos.params) {
+                if let Some(annotation) = declared.type_annotation.as_deref() {
+                    unify_generic_hint(&annotation.type_annotation, passed, &names, &mut read);
+                }
+            }
+            let mut refined = false;
+            if let Some(annotation) = g.decl.return_type() {
+                let mut answered: HashMap<String, Ty> = HashMap::default();
+                unify_generic_hint(&annotation.type_annotation, &pos.ret, &names, &mut answered);
+                for (name, ty) in answered {
+                    if matches!(ty, Ty::Error | Ty::Never) {
+                        continue;
+                    }
+                    let concrete = !matches!(ty, Ty::Unknown | Ty::Any);
+                    match read.get(&name) {
+                        None => {
+                            read.insert(name, ty);
+                            refined |= concrete;
+                        }
+                        Some(prev) if concrete && matches!(prev, Ty::Unknown | Ty::Any | Ty::Never) => {
+                            read.insert(name, ty);
+                            refined = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.quiet = quiet;
+            self.file = save;
+            if refined {
+                args.extend(read.into_iter().filter(|(_, ty)| !matches!(ty, Ty::Error | Ty::Never)));
                 if let Some(key) = self.instantiate_fn(g, args, &[])
                     && let Some(sig) = self.a.fns.get(&key).cloned()
                 {
@@ -482,23 +552,153 @@ impl<'a> Infer<'a> {
             self.a.implied_present.insert(id);
             return t.inner().clone();
         }
-        // The same for a value `tsc` types as `any`, which goes anywhere
-        // there, held here as a union wider than the position: a handler's
-        // answer read through `R extends HandlerResponse<any> = any`. It is
-        // read as the position's type with the test an assertion makes, so a
+        // The same for a value `tsc` types as `any` (or a type carrying `any`
+        // that `tsc` accepts at this position, such as `Kind<F, R, O, E, any>`,
+        // `Failure<any, any>`, or `Result<Record<PropertyKey, any>, never>`),
+        // held here at a layout or union narrower/wider than the position. It
+        // is read as the position's type with the test an assertion makes, so a
         // member no value of the program has is the test that never fails.
         if let Some(h) = hint
             && !matches!(h.inner(), Ty::Unknown | Ty::Any | Ty::Void | Ty::Never)
             && !matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Error | Ty::Never)
             && self.consumed_as_value(id)
-            && self.checked_type(id).is_some_and(|c| self.checked_is_any(c))
             && !self.compatible(&t, h)
-            && self.type_relation().asserted(&t, h).is_some()
+            && let Some(ct) = self.checked_type(id)
         {
-            self.a.implied_narrow.insert((self.scope, id), h.clone());
-            return h.clone();
+            let is_any = self.checked_is_any(ct);
+            let any_via_checked = is_any
+                || ((!t.is_opt() || h.is_opt()) && {
+                    let has_any = self.checked_contains_any(ct);
+                    if let Some(fn_node) = self.enclosing_return_fn(id) {
+                        let unit = self.file;
+                        let ret_ct = self.checked.as_deref_mut().and_then(|ch| {
+                            let file = (*ch.file_of.get(unit as usize)?)?;
+                            ch.checker.body_return_type(file, fn_node)
+                        });
+                        let ret_has_any = ret_ct.is_some_and(|rc| self.checked_contains_any(rc));
+                        (has_any || ret_has_any)
+                            && ret_ct.is_some_and(|rc| {
+                                self.checked
+                                    .as_deref_mut()
+                                    .is_some_and(|ch| ch.checker.is_type_assignable_to(ct, rc))
+                            })
+                    } else {
+                        has_any
+                    }
+                });
+            if any_via_checked
+                && let Some(plan) = self.type_relation().asserted(&t, h)
+                && (is_any || self.asserted_covers_all(&t, &plan))
+            {
+                self.a.implied_narrow.insert((self.scope, id), h.clone());
+                return h.clone();
+            }
         }
         t
+    }
+
+    pub(super) fn checked_contains_any(&mut self, t: checker::TypeId) -> bool {
+        fn go(
+            ch: &mut checker::Checker,
+            t: checker::TypeId,
+            seen: &mut rustc_hash::FxHashSet<checker::TypeId>,
+            depth: usize,
+        ) -> bool {
+            if depth > 6 || !seen.insert(t) {
+                return false;
+            }
+            match ch.view(t) {
+                checker::TypeView::Any => true,
+                checker::TypeView::Union(ms) | checker::TypeView::Intersection(ms) => {
+                    ms.into_iter().any(|m| go(ch, m, seen, depth + 1))
+                }
+                checker::TypeView::Array { element, .. } => go(ch, element, seen, depth + 1),
+                checker::TypeView::Tuple { elements, .. } => {
+                    elements.into_iter().any(|e| go(ch, e.t, seen, depth + 1))
+                }
+                checker::TypeView::Class { args, .. } | checker::TypeView::Reference { args, .. } => {
+                    args.into_iter().any(|a| go(ch, a, seen, depth + 1))
+                }
+                checker::TypeView::Object(obj) => {
+                    obj.properties.into_iter().any(|p| go(ch, p.t, seen, depth + 1))
+                        || obj.string_index.is_some_and(|v| go(ch, v, seen, depth + 1))
+                        || obj.number_index.is_some_and(|v| go(ch, v, seen, depth + 1))
+                }
+                checker::TypeView::Other(s) => s
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+                    .any(|tok| tok == "any"),
+                _ => false,
+            }
+        }
+        let ch = &mut self.checked().checker;
+        go(ch, t, &mut rustc_hash::FxHashSet::default(), 0)
+    }
+
+    pub(super) fn enclosing_return_fn(&self, id: NodeId) -> Option<NodeId> {
+        let unit = self.graph.unit(self.file);
+        let nodes = unit.semantic.nodes();
+        let mut at = unit.local_node_id(id)?;
+        loop {
+            let parent = nodes.parent_id(at);
+            if parent == at {
+                return None;
+            }
+            match nodes.kind(parent) {
+                oxc_ast::AstKind::ParenthesizedExpression(_) => at = parent,
+                oxc_ast::AstKind::ArrowFunctionExpression(f) => {
+                    return f
+                        .body
+                        .as_expression()
+                        .is_some_and(|ex| ex.without_parentheses().node_id() == nodes.kind(at).node_id())
+                        .then_some(f.node_id());
+                }
+                oxc_ast::AstKind::ReturnStatement(r) => {
+                    if !r
+                        .argument
+                        .as_ref()
+                        .is_some_and(|ex| ex.without_parentheses().node_id() == nodes.kind(at).node_id())
+                    {
+                        return None;
+                    }
+                    return nodes.ancestor_kinds(parent).find_map(|k| match k {
+                        oxc_ast::AstKind::Function(f) => Some(f.node_id()),
+                        oxc_ast::AstKind::ArrowFunctionExpression(f) => Some(f.node_id()),
+                        _ => None,
+                    });
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    pub(super) fn enclosing_return_accepts(&mut self, id: NodeId, ct: checker::TypeId) -> bool {
+        let Some(fn_node) = self.enclosing_return_fn(id) else {
+            return false;
+        };
+        let unit = self.file;
+        let ret_ct = self.checked.as_deref_mut().and_then(|ch| {
+            let file = (*ch.file_of.get(unit as usize)?)?;
+            ch.checker.body_return_type(file, fn_node)
+        });
+        ret_ct.is_some_and(|rc| {
+            self.checked
+                .as_deref_mut()
+                .is_some_and(|ch| ch.checker.is_type_assignable_to(ct, rc))
+        })
+    }
+
+    pub(super) fn asserted_covers_all(&self, got: &Ty, plan: &crate::relation::Asserted) -> bool {
+        match plan {
+            crate::relation::Asserted::Members(kept) => {
+                let total = match got.inner() {
+                    Ty::Union(u) => self.a.unions.get(*u as usize).map_or(0, |info| info.members.len()),
+                    Ty::Sum(_) => self.a.tagged_members(got.inner()).map_or(0, |ms| ms.len()),
+                    _ => 0,
+                };
+                total > 0 && kept.len() == total
+            }
+            _ => true,
+        }
     }
 
     /// Whether what consumes the expression is a test of whether it is
@@ -636,6 +836,12 @@ impl<'a> Infer<'a> {
                 }
                 oxc_ast::AstKind::AssignmentExpression(a) => return a.right.node_id() == nodes.kind(at).node_id(),
                 oxc_ast::AstKind::ReturnStatement(_) => return true,
+                oxc_ast::AstKind::ArrowFunctionExpression(f) => {
+                    return f
+                        .body
+                        .as_expression()
+                        .is_some_and(|ex| ex.without_parentheses().node_id() == nodes.kind(at).node_id());
+                }
                 oxc_ast::AstKind::CallExpression(c) => return c.callee.node_id() != nodes.kind(at).node_id(),
                 oxc_ast::AstKind::NewExpression(n) => return n.callee.node_id() != nodes.kind(at).node_id(),
                 oxc_ast::AstKind::ObjectProperty(p) => return p.value.node_id() == nodes.kind(at).node_id(),
@@ -1300,7 +1506,23 @@ impl<'a> Infer<'a> {
                     _ => None,
                 };
                 let outer = std::mem::replace(&mut self.asserted_literal, asserted);
-                let got = self.tc_expr(&a.expression, Some(&want));
+                let annotated_fn = match a.expression.without_parentheses() {
+                    Expression::FunctionExpression(f) => {
+                        let has_params = !f.params.items.is_empty() || f.params.rest.is_some();
+                        (has_params || f.return_type.is_some())
+                            && f.params.items.iter().all(|p| p.type_annotation.is_some())
+                            && f.params.rest.as_ref().is_none_or(|r| r.type_annotation.is_some())
+                    }
+                    Expression::ArrowFunctionExpression(f) => {
+                        let has_params = !f.params.items.is_empty() || f.params.rest.is_some();
+                        (has_params || f.return_type.is_some())
+                            && f.params.items.iter().all(|p| p.type_annotation.is_some())
+                            && f.params.rest.as_ref().is_none_or(|r| r.type_annotation.is_some())
+                    }
+                    _ => false,
+                };
+                let expr_hint = (!annotated_fn).then_some(&want);
+                let got = self.tc_expr(&a.expression, expr_hint);
                 self.asserted_literal = outer;
                 // `{ level: 0 } as object` handed to a parameter that names its
                 // fields. `tsc` takes an `object` where a type of optional
@@ -1451,7 +1673,80 @@ impl<'a> Infer<'a> {
                                 && hint.is_none_or(|want| self.compatible(&declared, want))
                                 && !self.const_initialised_absent(s))
                         {
+                            // When a captured mutable variable's checked flow type is
+                            // `never` (`tsc` accepted it because it does not track writes
+                            // inside closures), narrow the boxed sum to the subset of
+                            // members compatible with `hint` so the builder emits a
+                            // guarded runtime tag check.
+                            if self.a.boxed.contains(&s)
+                                && let Some(want) = hint
+                                && !matches!(want, Ty::Void | Ty::Never | Ty::Any | Ty::Unknown)
+                                && !self.compatible(&t, want)
+                                && {
+                                    let unit = self.file;
+                                    let ct = self.checked_type(e.node_id());
+                                    self.checked.as_deref_mut().is_some_and(|ch| {
+                                        ct.is_some_and(|ct| {
+                                            matches!(ch.checker.view(ct), checker::TypeView::Never)
+                                        }) || ch
+                                            .file_of
+                                            .get(unit as usize)
+                                            .copied()
+                                            .flatten()
+                                            .is_some_and(|file| {
+                                                ch.checker.is_tsc_closure_never(file, e.node_id())
+                                            })
+                                    })
+                                }
+                                && let Some(members) = self.a.tagged_members(t.inner())
+                            {
+                                let kept: Vec<Ty> = members
+                                    .into_iter()
+                                    .filter(|m| self.compatible(m, want))
+                                    .collect();
+                                if !kept.is_empty() {
+                                    let mut parts = super::UnionParts::default();
+                                    for m in kept {
+                                        self.collect_member(m, &mut parts);
+                                    }
+                                    return self.assemble_union(e.span(), parts);
+                                }
+                            }
                             return t;
+                        }
+                        if self.a.boxed.contains(&s)
+                            && let Some(want) = hint
+                            && !matches!(want, Ty::Void | Ty::Never | Ty::Any | Ty::Unknown)
+                            && !self.compatible(&declared, want)
+                            && {
+                                let unit = self.file;
+                                let ct = self.checked_type(e.node_id());
+                                self.checked.as_deref_mut().is_some_and(|ch| {
+                                    ct.is_some_and(|ct| {
+                                        matches!(ch.checker.view(ct), checker::TypeView::Never)
+                                    }) || ch
+                                        .file_of
+                                        .get(unit as usize)
+                                        .copied()
+                                        .flatten()
+                                        .is_some_and(|file| {
+                                            ch.checker.is_tsc_closure_never(file, e.node_id())
+                                        })
+                                })
+                            }
+                            && let Some(members) = self.a.tagged_members(declared.inner())
+                        {
+                            let kept: Vec<Ty> = members
+                                .into_iter()
+                                .filter(|m| self.compatible(m, want))
+                                .collect();
+                            if !kept.is_empty() {
+                                let mut parts = super::UnionParts::default();
+                                for m in kept {
+                                    self.collect_member(m, &mut parts);
+                                }
+                                return self.assemble_union(e.span(), parts);
+                            }
                         }
                     }
                     // A position wanting a literal reads the literal a binding
@@ -2993,7 +3288,7 @@ impl<'a> Infer<'a> {
                 let spread_dict = match hint.map(|h| h.inner()) {
                     Some(Ty::Dict(_)) => None,
                     _ => {
-                        let mut sources: Vec<Ty> = Vec::new();
+                        let mut sources: Vec<(Ty, bool)> = Vec::new();
                         // What the literal writes whatever a record among its
                         // sources holds: a name written out, and a property
                         // a layout it spreads declares without calling it
@@ -3010,7 +3305,11 @@ impl<'a> Infer<'a> {
                                     if let Some(fields) = self.a.enumerable_fields(t.inner()) {
                                         written.extend(fields.into_iter().filter(|f| !f.may_be_absent()).map(|f| f.name));
                                     }
-                                    sources.push(t);
+                                    let is_any_spread = matches!(t.peel_opt(), Ty::Any)
+                                        || self
+                                            .checked_type(sp.argument.node_id())
+                                            .is_some_and(|c| self.checked_is_any(c));
+                                    sources.push((t, is_any_spread));
                                 }
                             }
                         }
@@ -3031,7 +3330,7 @@ impl<'a> Infer<'a> {
                         let mut values = UnionParts::default();
                         let mut any = false;
                         let mut any_val = false;
-                        for t in &sources {
+                        for (t, is_any_spread) in &sources {
                             if names_layout {
                                 break;
                             }
@@ -3060,6 +3359,17 @@ impl<'a> Infer<'a> {
                                             }
                                         }
                                     }
+                                }
+                                // Spreading an `any` value (e.g. `(props: any) => ({ ...props, _tag })`)
+                                // when no concrete layout is expected builds a `Record<string, any>`
+                                // via `spread_into_record`.
+                                Ty::Any | Ty::Unknown
+                                    if *is_any_spread
+                                        && hint.is_none_or(|h| matches!(h.inner(), Ty::Unknown | Ty::Any)) =>
+                                {
+                                    any = true;
+                                    any_val = true;
+                                    let _ = self.compatible(t, &Ty::Unknown);
                                 }
                                 // In JS units, spreading `any`/`unknown`, an arbitrary
                                 // union, or an optional object builds a `Record<string, any>`
@@ -3406,6 +3716,9 @@ impl<'a> Infer<'a> {
                             }
                             continue;
                         }
+                        if from.refused() {
+                            continue;
+                        }
                         let Some(order) = self.a.enumerable_fields(from.inner()) else {
                             self.err(
                                 sp.span,
@@ -3413,23 +3726,29 @@ impl<'a> Infer<'a> {
                             );
                             continue;
                         };
-                        // Absent, the source spreads nothing, and the layout
-                        // would then hold every property it claims as
-                        // present: a value the source may not be is not one
-                        // this literal can be laid out from.
-                        if from.is_opt() {
-                            self.err(
-                                sp.span,
-                                format!("spreading `{}` may spread nothing; narrow it, or write `?? {{}}` where a record is wanted", self.a.show(&from)),
-                            );
-                            continue;
-                        }
+                        // An optional layout (`T | undefined`) spreads conditionally:
+                        // mark it as a conditional spread so the builder guards on
+                        // nullishness and marks unoverwritten fields optional.
+                        let conditional = if from.is_opt() {
+                            self.a.conditional_spreads.insert(sp.argument.node_id());
+                            true
+                        } else {
+                            conditional
+                        };
                         for mut f in order {
                             let existing = fields.iter().position(|g| g.name == f.name);
                             let existing_present = existing.is_some_and(|i| !fields[i].may_be_absent());
-                            if conditional && existing.is_none() {
+                            let overwritten_later = o.properties[at_prop + 1..].iter().any(|p| {
+                                matches!(
+                                    p,
+                                    ObjectPropertyKind::ObjectProperty(pr)
+                                        if pr.kind == PropertyKind::Init
+                                            && self.key_name(&pr.key).as_deref() == Some(f.name.as_str())
+                                )
+                            });
+                            if conditional && existing.is_none() && !overwritten_later {
                                 f.optional = true;
-                                f.ty = f.ty.opt();
+                                f.ty = f.ty.opt_with(crate::ty::Nullish::UNDEF);
                             }
                             // A property the source may not have replaces
                             // nothing where it is absent, so over a value an
@@ -3449,7 +3768,9 @@ impl<'a> Infer<'a> {
                             // source's own layout for it may be another, and
                             // asking the relation is what records that a
                             // slot of the declared one holds it.
-                            if let Some((_, declared)) = want.as_ref().and_then(|w| w.field(&f.name)) {
+                            if !overwritten_later
+                                && let Some((_, declared)) = want.as_ref().and_then(|w| w.field(&f.name))
+                            {
                                 let declared = declared.ty.clone();
                                 self.check_assign(sp.span, &f.ty, &declared);
                                 f.ty = declared;
@@ -4783,6 +5104,17 @@ impl<'a> Infer<'a> {
                         .collect();
                     match answers.first().copied().flatten() {
                         Some(first) if answers.iter().all(|a| *a == Some(first)) => return Ty::BoolLit(first),
+                        _ if !asynchronous
+                            && (matches!(r.peel_opt(), Ty::Unknown | Ty::Any)
+                                || self.a.tagged_members(r.inner()).is_some_and(|ms| {
+                                    ms.iter().any(|m| {
+                                        matches!(m, Ty::Unknown | Ty::Described | Ty::Dict(_))
+                                    })
+                                }))
+                            && self.compatible(&r, &Ty::Unknown) =>
+                        {
+                            return Ty::Bool;
+                        }
                         _ => {
                             self.err(
                                 b.span,
@@ -7360,10 +7692,10 @@ impl<'a> Infer<'a> {
         // which names an element where it is an index's canonical form and
         // nothing otherwise: `stash[key as any]` with the key a number or a
         // string. The builder reads which.
-        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
-        let keyed = (matches!(idx.inner(), Ty::Any | Ty::Unknown)
-            || (is_js && matches!(idx.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))))
-            && matches!(obj.inner(), Ty::Array(_));
+        let keyed = matches!(
+            idx.inner(),
+            Ty::Any | Ty::Unknown | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)
+        ) && matches!(obj.inner(), Ty::Array(_));
         let at = match m.expression.without_parentheses() {
             Expression::NumericLiteral(n) if n.value >= 0.0 && n.value.fract() == 0.0 => {
                 super::element::At::Literal(n.value as usize)
@@ -8746,5 +9078,95 @@ pub(crate) fn reads_nothing(e: &Expression<'_>) -> bool {
         Expression::Identifier(_) | Expression::ThisExpression(_) => true,
         Expression::StaticMemberExpression(m) => !m.optional && reads_nothing(&m.object),
         _ => false,
+    }
+}
+
+/// Match a generic function's parameter or return annotation against a
+/// contextual concrete type to bind type parameters for value instantiation.
+fn unify_generic_hint(
+    ann: &TSType<'_>,
+    got: &Ty,
+    names: &[String],
+    out: &mut HashMap<String, Ty>,
+) {
+    match ann {
+        TSType::TSParenthesizedType(p) => unify_generic_hint(&p.type_annotation, got, names, out),
+        TSType::TSTypeOperatorType(o)
+            if o.operator == oxc_ast::ast::TSTypeOperatorOperator::Readonly =>
+        {
+            unify_generic_hint(&o.type_annotation, got, names, out);
+        }
+        TSType::TSTypeReference(tr) => {
+            if let TSTypeName::IdentifierReference(id) = &tr.type_name {
+                let name = id.name.as_str();
+                if tr.type_arguments.is_none() && names.iter().any(|n| n == name) {
+                    let concrete = !matches!(got, Ty::Unknown | Ty::Any | Ty::Never | Ty::Error);
+                    match out.get(name) {
+                        None => {
+                            out.insert(name.to_string(), got.clone());
+                        }
+                        Some(prev)
+                            if concrete && matches!(prev, Ty::Unknown | Ty::Any | Ty::Never) =>
+                        {
+                            out.insert(name.to_string(), got.clone());
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if let Some(targs) = &tr.type_arguments {
+                    match (name, got.inner()) {
+                        ("Array" | "ReadonlyArray" | "ArrayLike", Ty::Array(e))
+                        | ("Promise", Ty::Promise(e))
+                        | ("Set", Ty::Set(e))
+                        | ("Iterable", Ty::Gen(e, ..) | Ty::Array(e) | Ty::Set(e))
+                            if !targs.params.is_empty() =>
+                        {
+                            unify_generic_hint(&targs.params[0], e, names, out);
+                        }
+                        ("Map", Ty::Map(k, v)) if targs.params.len() >= 2 => {
+                            unify_generic_hint(&targs.params[0], k, names, out);
+                            unify_generic_hint(&targs.params[1], v, names, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        TSType::TSArrayType(arr) => {
+            if let Ty::Array(e) = got.inner() {
+                unify_generic_hint(&arr.element_type, e, names, out);
+            }
+        }
+        TSType::TSTupleType(t) => {
+            if let Ty::Tuple(items) = got.inner() {
+                for (m, g) in t.element_types.iter().zip(items.iter()) {
+                    if let Some(x) = m.as_ts_type() {
+                        unify_generic_hint(x, g, names, out);
+                    }
+                }
+            }
+        }
+        TSType::TSFunctionType(f) => {
+            if let Ty::Fn(sig) = got.inner() {
+                for (w, g) in f.params.items.iter().zip(&sig.params) {
+                    if let Some(wa) = w.type_annotation.as_ref() {
+                        unify_generic_hint(&wa.type_annotation, g, names, out);
+                    }
+                }
+                unify_generic_hint(&f.return_type.type_annotation, &sig.ret, names, out);
+            }
+        }
+        TSType::TSUnionType(u) => {
+            let non_null: Vec<&TSType<'_>> = u
+                .types
+                .iter()
+                .filter(|t| !matches!(t, TSType::TSUndefinedKeyword(_) | TSType::TSNullKeyword(_)))
+                .collect();
+            if non_null.len() == 1 {
+                unify_generic_hint(non_null[0], got.inner(), names, out);
+            }
+        }
+        _ => {}
     }
 }

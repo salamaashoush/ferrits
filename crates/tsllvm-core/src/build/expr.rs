@@ -513,7 +513,15 @@ impl<'a> Builder<'a> {
             Expression::ComputedMemberExpression(m) => self.computed_member(m),
             Expression::ArrayExpression(a) => self.array_lit(a),
             Expression::TemplateLiteral(t) => self.template(t),
-            Expression::NewExpression(n) => self.new_expr(n),
+            Expression::NewExpression(n) => {
+                if let Expression::Identifier(id) = n.callee.without_parentheses()
+                    && id.name == "Proxy"
+                    && self.sym_of_ref(id).is_none()
+                {
+                    return self.new_proxy(n);
+                }
+                self.new_expr(n)
+            }
             Expression::ObjectExpression(o) => self.object_lit(o),
             Expression::ChainExpression(c) => self.chain(c),
             Expression::YieldExpression(y) => {
@@ -1079,7 +1087,11 @@ impl<'a> Builder<'a> {
         };
         if let Ty::Iface(shape) = ty.inner()
             && (*want.inner() == Ty::Unknown
-                || cell(self.a, want.inner())
+                || (cell(self.a, want.inner())
+                    && matches!(
+                        self.tagged_member_for(want.inner(), &Ty::Iface(*shape)),
+                        None | Some(Ty::Described)
+                    ))
                 || (matches!(want.inner(), Ty::Sum(_))
                     && self.tagged_member_for(want.inner(), &Ty::Iface(*shape)).is_none())
                 || (crate::ty::boxable(want.inner()) && !matches!(want.inner(), Ty::Iface(_))))
@@ -1147,6 +1159,19 @@ impl<'a> Builder<'a> {
             Ty::Null | Ty::Undef if is_opt_num(want) => {
                 let bits = if ty == Ty::Null { crate::ty::OPT_NUM_NULL } else { crate::ty::OPT_NUM_UNDEF };
                 return (RValue::Use(Operand::Const(Const::F64(bits))), want.clone(), wr)
+            }
+            // A non-constant `Ty::Undef` (e.g. a parameter typed `initial?: undefined`
+            // that received an `any` `TsVal` at runtime) converted back into `unknown`
+            // must retain the `TsVal` (no-op for NULL/`undefined`, increments RC for
+            // any live `TsVal` so storing it outlives the caller).
+            Ty::Undef
+                if *want == Ty::Unknown
+                    && !matches!(rv, RValue::Use(Operand::Const(Const::Undef))) =>
+            {
+                let tmp = self.temp(Ty::Unknown, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(tmp), rv));
+                self.emit(StmtKind::Dup(Operand::Copy(Place::Local(tmp))));
+                return (RValue::Use(Operand::Copy(Place::Local(tmp))), want.clone(), wr);
             }
             Ty::Null | Ty::Undef => return (rv, want.clone(), wr),
             _ => {}
@@ -1312,21 +1337,33 @@ impl<'a> Builder<'a> {
         // to `unknown[]`, preserve array identity whenever the element's
         // `TsElemOps` can already describe its slots (so mutations through
         // `unknown` update the original array in place).
-        if let (Ty::Array(from), Ty::Array(to)) = (ty.inner(), want.inner())
+        let seq_elem = |t: &Ty| -> Option<Ty> {
+            match t {
+                Ty::Array(e) => Some((**e).clone()),
+                Ty::ArrayMin(arr, _) => match arr.inner() {
+                    Ty::Array(e) => Some((**e).clone()),
+                    _ => None,
+                },
+                Ty::OpenTuple(o) => match o.array.inner() {
+                    Ty::Array(e) => Some((**e).clone()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        if let (Some(from), Some(to)) = (seq_elem(ty.inner()), seq_elem(want.inner()))
             && !ty.is_opt()
             && !want.is_opt()
             && from != to
-            && !self.same_array_repr(from, to)
-            && (**from == Ty::Never
+            && !self.same_array_repr(&from, &to)
+            && (from == Ty::Never
                 || if matches!(to.inner(), Ty::Unknown | Ty::Any) {
-                    !crate::ty::describable(from)
-                        || (crate::rt::any_kind(from, false) == 9 && !self.is_described_id(from.inner()))
+                    !crate::ty::describable(&from)
+                        || (crate::rt::any_kind(&from, false) == 9 && !self.is_described_id(from.inner()))
                 } else {
                     true
                 })
         {
-            let from = (**from).clone();
-            let to = (**to).clone();
             let value = self.materialise(rv, ty.clone(), repr);
             return match self.array_convert(&value, &from, &to) {
                 Ok(array) => (RValue::Use(array), want.clone(), wr),
@@ -1383,6 +1420,46 @@ impl<'a> Builder<'a> {
                     );
                     return (made, want.clone(), wr);
                 }
+                // A generator/iterable asserted to a `Set`: drain the generator
+                // into a fresh `Set` with the target element's key kind & ops.
+                (Ty::Gen(elem, ..), Ty::Set(want_elem)) => {
+                    let elem = (**elem).clone();
+                    let want_elem = (**want_elem).clone();
+                    let src = self.materialise(rv, ty.clone(), repr);
+                    let kind = crate::build::lower::collection::key_kind(&want_elem);
+                    let kops = if kind == 2 || want_elem.is_bool() {
+                        super::elem_ops_operand(&want_elem)
+                    } else {
+                        Operand::Const(Const::Undef)
+                    };
+                    let made = self.rt_call(
+                        "ts_map_new",
+                        vec![Operand::Const(Const::Int(kind)), kops, super::elem_ops_operand(&Ty::Void)],
+                        want.clone(),
+                        Repr::F64,
+                    );
+                    let set = self.into_temp(made, want.clone(), Repr::F64);
+                    let header = self.fresh();
+                    let body_b = self.fresh();
+                    let exit = self.fresh();
+                    self.terminate(Term::Goto(header));
+                    self.start(header);
+                    match self.sync_iteration_step(src, &elem, SyncIterator::Generator, body_b, exit) {
+                        Ok(v) => {
+                            self.start(body_b);
+                            let key = self.map_key_from(RValue::Use(v), elem, Repr::F64, &want_elem, false);
+                            self.map_store(set.clone(), key, None);
+                            self.terminate(Term::Goto(header));
+                            self.start(exit);
+                        }
+                        Err(e) => {
+                            self.record(e);
+                            self.terminate(Term::Goto(exit));
+                            self.start(exit);
+                        }
+                    }
+                    return (RValue::Use(set), want.clone(), wr);
+                }
                 _ => {}
             }
         }
@@ -1406,6 +1483,68 @@ impl<'a> Builder<'a> {
                     (RValue::Use(Operand::Const(Const::Undef)), want.clone(), wr)
                 }
             };
+        }
+        // A typed array flowing into `unknown[]` / `any[]` (e.g. `ArrayLike<unknown>`
+        // receiving a `Uint8Array`): copy each element into a boxed `unknown[]`.
+        if let (Ty::TypedArray(prim), Ty::Array(elem)) = (ty.inner(), want.inner())
+            && !ty.is_opt()
+            && !want.is_opt()
+            && matches!(elem.inner(), Ty::Unknown | Ty::Any)
+        {
+            let prim = *prim;
+            let elem_ty = prim.elem_ty();
+            let elem_repr = prim.repr();
+            let value = self.materialise(rv, ty.clone(), repr);
+            let out_ty = Ty::Array(Arc::new(Ty::Unknown));
+            let arr = self.into_temp(
+                RValue::Array {
+                    elem: Ty::Unknown,
+                    elem_repr: Repr::F64,
+                    items: Vec::new(),
+                    on_stack: false,
+                },
+                out_ty,
+                Repr::F64,
+            );
+            let Some(base) = value.local() else {
+                return (RValue::Use(arr), want.clone(), wr);
+            };
+            let len = self.into_temp(RValue::Len(value), Ty::Num, Repr::Int);
+            let idx = self.temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(Operand::Const(Const::Int(0)))));
+            let header = self.fresh();
+            let body = self.fresh();
+            let exit = self.fresh();
+            self.terminate(Term::Goto(header));
+            self.start(header);
+            let cond = self.into_temp(
+                RValue::Binary(BinOp::Lt, Operand::Copy(Place::Local(idx)), len),
+                Ty::Bool,
+                Repr::Int,
+            );
+            self.terminate(Term::If { cond, then: body, else_: exit });
+            self.start(body);
+            let load = RValue::Load(Place::Index {
+                base,
+                index: Box::new(Operand::Copy(Place::Local(idx))),
+            });
+            let (boxed_rv, boxed_ty, boxed_repr) =
+                self.convert(load, elem_ty, elem_repr, &Ty::Unknown, Repr::F64);
+            let boxed_val = self.materialise(boxed_rv, boxed_ty, boxed_repr);
+            self.push_array(&arr, boxed_val, &Ty::Unknown, Repr::F64);
+            let next_idx = self.into_temp(
+                RValue::Binary(
+                    BinOp::Add,
+                    Operand::Copy(Place::Local(idx)),
+                    Operand::Const(Const::Int(1)),
+                ),
+                Ty::Num,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Assign(Place::Local(idx), RValue::Use(next_idx)));
+            self.terminate(Term::Goto(header));
+            self.start(exit);
+            return (RValue::Use(arr), want.clone(), wr);
         }
         // The way back, `u as [number, string]`: the array the `unknown`
         // holds, read position by position with each element narrowed to
@@ -1520,6 +1659,22 @@ impl<'a> Builder<'a> {
             // Two tagged types whose members agree are the same value: the tag
             // in the cell is the member's own, so it reads the same in both.
             if tagged(&w) && tagged(&g) {
+                // An optional tagged value (`{} | null`, etc.) widened into a
+                // non-optional tagged sum that carries `null`/`undefined` as a
+                // member tag must pack a runtime nullish pointer into that tag
+                // rather than falling through to a no-op or `SumRetag` on `0x0`.
+                // `w != g` ensures `optional_through`'s inner unwrap
+                // (`Opt(Sum(g)) -> Sum(g)`) does not recurse.
+                if ty.is_opt()
+                    && !want.is_opt()
+                    && w != g
+                    && let Some(gn) = ty.nullish()
+                    && self.a.tagged_members(&w).is_some_and(|to| {
+                        (gn.null && to.contains(&Ty::Null)) || (gn.undef && to.contains(&Ty::Undef))
+                    })
+                {
+                    return self.convert_optional(rv, ty, repr, want, wr);
+                }
                 // An `unknown` read at a union naming a layout is not that:
                 // the layout is in a described box there and under a tag of
                 // its own in the union, so which member the cell holds is
@@ -1725,6 +1880,9 @@ impl<'a> Builder<'a> {
                 };
                 if arms.is_empty() {
                     return (rv, want.clone(), wr);
+                }
+                if ty.is_opt() {
+                    return self.convert_optional(rv, ty, repr, want, wr);
                 }
                 let o = self.materialise(rv, ty, repr);
                 return (RValue::SumRetag { value: o, arms }, want.clone(), wr);
@@ -2623,15 +2781,153 @@ impl<'a> Builder<'a> {
                 (RValue::Use(d), want.clone(), Repr::F64)
             }
             (Ty::Class(_), Ty::Class(_))
-            | (Ty::Array(_), Ty::Array(_))
+            | (
+                Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_),
+                Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_),
+            )
             | (Ty::Map(..), Ty::Map(..))
             | (Ty::Set(_), Ty::Set(_)) => (rv, want.clone(), wr),
+            // An `Error` instance asserted to a concrete data shape extending
+            // `Error` (e.g. `ServiceNotFoundError`): read native `Error` fields
+            // directly and extra dynamic properties via `ts_error_get_prop`.
+            (Ty::Shape(s), Ty::Class(c)) if c == "Error" => {
+                let err_op = self.materialise(rv, ty.clone(), repr);
+                let built = self.shape_from(*s, None, |b, wf| {
+                    if let Some(held) = b.a.data_member(&ty, &wf.name) {
+                        let (mrv, mt, mr) = b.member_value(err_op.clone(), &ty, &wf.name, &held)?;
+                        let v = b.materialise(mrv, mt.clone(), mr);
+                        Ok((v, mt, mr))
+                    } else {
+                        let key = Operand::Const(Const::Str(b.intern(&wf.name)));
+                        let read = b.rt_call(
+                            "ts_error_get_prop",
+                            vec![err_op.clone(), key],
+                            Ty::Unknown,
+                            Repr::F64,
+                        );
+                        let v = b.into_temp(read, Ty::Unknown, Repr::F64);
+                        Ok((v, Ty::Unknown, Repr::F64))
+                    }
+                });
+                match built {
+                    Ok(obj) => (RValue::Use(obj), want.clone(), wr),
+                    Err(e) => {
+                        self.record(e);
+                        (RValue::Use(zero_of(want, wr)), want.clone(), wr)
+                    }
+                }
+            }
             // A union and one of its members are the same pointer. Narrowing
             // has decided which layout it is and widening back forgets it
-            // again; neither moves anything. Falling through instead kept the
-            // original type, so a narrowed read went on looking like a union.
+            // again; neither moves anything. When a single shape whose
+            // discriminant is a `StrSet` distributes across `u`'s arms, test
+            // the discriminant at runtime and construct the matching arm shape.
+            (Ty::Union(u), Ty::Shape(s)) => {
+                let info = self.a.unions[*u as usize].clone();
+                let direct = info.members.iter().any(|(_, o)| *o == FieldOwner::Shape(*s));
+                if !direct
+                    && !info.numeric
+                    && let Some(src_shape) = self.a.shapes.get(*s as usize).cloned()
+                    && let Some((disc_idx, disc_field)) = src_shape.field(&info.tag)
+                    && !disc_field.ty.is_opt()
+                    && let Ty::StrSet(tags) = disc_field.ty.inner()
+                {
+                    let arms: Vec<(String, u32)> = info
+                        .members
+                        .iter()
+                        .filter_map(|(lit, o)| match o {
+                            FieldOwner::Shape(arm_shape) if tags.contains(lit) => {
+                                Some((lit.clone(), *arm_shape))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !arms.is_empty() {
+                        let src = self.materialise(rv, ty.clone(), repr);
+                        if let Some(base) = src.local() {
+                            let disc = self.into_temp(
+                                RValue::Load(Place::Field {
+                                    base,
+                                    index: disc_idx as u32,
+                                    owner: FieldOwner::Shape(*s),
+                                }),
+                                Ty::Str,
+                                Repr::F64,
+                            );
+                            let out = self.temp(want.clone(), wr);
+                            let join = self.fresh();
+                            for (idx_arm, (lit, arm_shape)) in arms.iter().enumerate() {
+                                let is_last = idx_arm + 1 == arms.len();
+                                let hit = self.fresh();
+                                let next = self.fresh();
+                                if is_last {
+                                    self.terminate(Term::Goto(hit));
+                                } else {
+                                    let expected = Operand::Const(Const::Str(self.intern(lit)));
+                                    let eq = self.rt_call(
+                                        "ts_str_eq",
+                                        vec![disc.clone(), expected],
+                                        Ty::Bool,
+                                        Repr::Int,
+                                    );
+                                    let eq = self.into_temp(eq, Ty::Bool, Repr::Int);
+                                    self.terminate(Term::If { cond: eq, then: hit, else_: next });
+                                }
+                                self.start(hit);
+                                let built = self.shape_from(*arm_shape, None, |b, wf| {
+                                    if wf.name == info.tag {
+                                        Ok((
+                                            Operand::Const(Const::Str(b.intern(lit))),
+                                            Ty::Str,
+                                            Repr::F64,
+                                        ))
+                                    } else if let Some((src_idx, gf)) = src_shape.field(&wf.name) {
+                                        let load = RValue::Load(Place::Field {
+                                            base,
+                                            index: src_idx as u32,
+                                            owner: FieldOwner::Shape(*s),
+                                        });
+                                        let val = b.into_temp(load, gf.ty.clone(), gf.repr);
+                                        let held_ty = if gf.ty == Ty::Any {
+                                            Ty::Unknown
+                                        } else {
+                                            gf.ty.clone()
+                                        };
+                                        Ok((val, held_ty, gf.repr))
+                                    } else {
+                                        Ok((Operand::Const(Const::Undef), Ty::Undef, Repr::F64))
+                                    }
+                                });
+                                match built {
+                                    Ok(arm_op) => {
+                                        self.emit(StmtKind::Assign(
+                                            Place::Local(out),
+                                            RValue::Use(arm_op),
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.record(e);
+                                        self.emit(StmtKind::Assign(
+                                            Place::Local(out),
+                                            RValue::Use(zero_of(want, wr)),
+                                        ));
+                                    }
+                                }
+                                self.terminate(Term::Goto(join));
+                                if !is_last {
+                                    self.start(next);
+                                }
+                            }
+                            self.start(join);
+                            return (RValue::Use(Operand::Copy(Place::Local(out))), want.clone(), wr);
+                        }
+                        return (RValue::Use(src), want.clone(), wr);
+                    }
+                }
+                (rv, want.clone(), wr)
+            }
             (Ty::Shape(_) | Ty::Class(_), Ty::Union(_))
-            | (Ty::Union(_), Ty::Shape(_) | Ty::Class(_)) => (rv, want.clone(), wr),
+            | (Ty::Union(_), Ty::Class(_)) => (rv, want.clone(), wr),
             // And a union narrowed to some of its members, which `"h" in s`
             // does: the same pointer under the same header, read as fewer of
             // the layouts it could be. Left as the wider one, `s.h` was asked
@@ -5130,6 +5426,7 @@ impl<'a> Builder<'a> {
         for source in sources {
             if let (Ty::Tuple(from), Ty::Tuple(to)) = (&source, ty)
                 && from.as_slice() != to.as_slice()
+                && !matches!(self.asserted(&source, ty), Some(crate::relation::Asserted::Positions(_)))
             {
                 return err(self.file, self.span, "tuple views with different element storage need read and write adapters");
             }
@@ -5677,6 +5974,25 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 ));
             }
+        }
+        // Dynamic `Symbol.iterator in v` where `v` is `unknown`, `any`, or a
+        // sum containing `unknown`/`described`/`dict`: box `v` to `TsVal` and
+        // query `ts_val_has_iterator`.
+        if b.operator == BinaryOperator::In
+            && crate::infer::well_known_iteration(&b.left) == Some(false)
+            && matches!(&b.left, Expression::StaticMemberExpression(m)
+                if matches!(&m.object, Expression::Identifier(id) if self.sym_of_ref(id).is_none()))
+        {
+            let (rv, rt, rr) = self.expr(&b.right)?;
+            let (boxed_rv, boxed_ty, boxed_r) = self.convert(rv, rt, rr, &Ty::Unknown, Repr::F64);
+            let val = self.materialise(boxed_rv, boxed_ty, boxed_r);
+            let raw = self.rt_call("ts_val_has_iterator", vec![val], Ty::Num, Repr::Int);
+            let raw = self.into_temp(raw, Ty::Num, Repr::Int);
+            return Ok((
+                RValue::Binary(BinOp::Ne, raw, Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            ));
         }
 
         // Decided by the operands rather than by the result, a comparison of

@@ -788,7 +788,9 @@ impl<'a> Infer<'a> {
             let t = match p.constraint {
                 Some(c) => {
                     let quiet = std::mem::replace(&mut self.quiet, true);
+                    self.in_type_param_constraint += 1;
                     let t = self.resolve(c);
+                    self.in_type_param_constraint -= 1;
                     self.quiet = quiet;
                     t
                 }
@@ -850,17 +852,30 @@ impl<'a> Infer<'a> {
         for (i, want) in params.iter().enumerate() {
             // An argument left off says nothing about the layout.
             let Some(e) = c.arguments.get(i).and_then(|a| a.as_expression()) else { continue };
-            // An object literal has no layout until its position gives it
-            // one, so the hint builds it at the parameter's.
-            if matches!(e, Expression::ObjectExpression(_)) || !holds_layout(want) {
+            // An object literal (or bare `new Map()` / `new Set()` without type
+            // arguments) has no layout until its position gives it one, so the
+            // hint builds it at the parameter's.
+            if matches!(e.without_parentheses(), Expression::ObjectExpression(_))
+                || matches!(
+                    e.without_parentheses(),
+                    Expression::NewExpression(n)
+                        if n.type_arguments.is_none()
+                            && matches!(n.callee.without_parentheses(), Expression::Identifier(id) if matches!(id.name.as_str(), "Map" | "Set"))
+                )
+                || !holds_layout(want)
+            {
                 continue;
             }
             // Quietly, and at no hint: this is a question about the type the
             // argument already has, and `tc_sig_call` types it for real once
             // the body has been picked.
+            let prev = self.quiet_errors;
             let quiet = std::mem::replace(&mut self.quiet, true);
             let got = self.tc_expr(e, None);
             self.quiet = quiet;
+            if self.quiet_errors > prev || got.refused() {
+                continue;
+            }
             if let Some(with) = self.iterable_override(want, &got) {
                 out.push((i, with));
                 continue;
@@ -1111,6 +1126,17 @@ impl<'a> Infer<'a> {
         let g_params = gparams;
         let g_name = gname;
         let g_file = gfile;
+        let mut ret_hints: HashMap<String, Ty> = HashMap::default();
+        if out.len() < g_params.len()
+            && let (Some(ret), Some(want)) = (decl_ret, ctx)
+            && !want.refused()
+        {
+            let names: Vec<String> = g_params.iter().map(|p| p.name.clone()).collect();
+            let want = want.inner().clone();
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            self.unify_decl_ty(g_file, ret, &want, &names, &mut ret_hints);
+            self.quiet = quiet;
+        }
         // What the check stage inferred for the call: tsc's inference over
         // the same call, the arguments, a function argument's return and the
         // position the call sits in.
@@ -1123,7 +1149,88 @@ impl<'a> Infer<'a> {
                 self.type_params.extend(callee);
             }
             for (name, t) in checked {
-                if g_params.iter().any(|p| p.name == name) && !out.contains_key(&name) {
+                let Some(tp) = g_params.iter().find(|p| p.name == name) else { continue };
+                if out.contains_key(&name) {
+                    continue;
+                }
+                // Check whether a bare `param: P` argument disagrees with the
+                // checker's inferred type argument:
+                // 1) For `dual(n, body)` (intersection return `DataLast & DataFirst`),
+                //    prefer the explicitly-annotated callback's own signature over
+                //    an overloaded contextual signature picked by the checker.
+                // 2) For an unconstrained `P` (e.g. `Result.succeed(e)`), do not
+                //    force a structural narrowing `{ _tag: unknown }` onto an
+                //    argument infer holds as `{}` / `unknown`.
+                let skip_checked = decl_params.iter().enumerate().any(|(idx, param)| {
+                    let Some(ann) = param.type_annotation.as_ref() else { return false };
+                    let bare = matches!(
+                        &ann.type_annotation,
+                        TSType::TSTypeReference(r)
+                            if r.type_arguments.is_none()
+                                && matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name.as_str() == name.as_str())
+                    );
+                    if !bare {
+                        return false;
+                    }
+                    let Some(arg_expr) = arguments.get(idx).and_then(|a| a.as_expression()) else {
+                        return false;
+                    };
+                    let inner_arg = arg_expr.without_parentheses();
+                    let is_annotated_fn = match inner_arg {
+                        Expression::ArrowFunctionExpression(a) => {
+                            a.params.items.iter().all(|p| p.type_annotation.is_some())
+                                && a.params.rest.as_ref().is_none_or(|r| r.type_annotation.is_some())
+                        }
+                        Expression::FunctionExpression(f) => {
+                            f.params.items.iter().all(|p| p.type_annotation.is_some())
+                                && f.params.rest.as_ref().is_none_or(|r| r.type_annotation.is_some())
+                        }
+                        _ => false,
+                    };
+                    if is_annotated_fn
+                        && matches!(t.inner(), Ty::Fn(_))
+                        && matches!(decl_ret, Some(TSType::TSIntersectionType(_)))
+                    {
+                        let prev = self.quiet_errors;
+                        let quiet = std::mem::replace(&mut self.quiet, true);
+                        let arg_ty = self.tc_expr(arg_expr, None);
+                        self.quiet = quiet;
+                        return self.quiet_errors == prev
+                            && !arg_ty.refused()
+                            && matches!(arg_ty.inner(), Ty::Fn(_))
+                            && arg_ty.inner() != t.inner();
+                    }
+                    if matches!(inner_arg, Expression::ArrayExpression(_))
+                        && let Some(rh) = ret_hints.get(&name)
+                        && matches!(rh.inner(), Ty::Tuple(_) | Ty::OpenTuple(_))
+                        && !self.compatible(&t, rh)
+                    {
+                        return true;
+                    }
+                    if tp.constraint.is_none()
+                        && matches!(t.inner(), Ty::Shape(_) | Ty::Iface(_))
+                        && !matches!(
+                            inner_arg,
+                            Expression::ObjectExpression(_)
+                                | Expression::ArrayExpression(_)
+                                | Expression::ArrowFunctionExpression(_)
+                                | Expression::FunctionExpression(_)
+                        )
+                    {
+                        let prev = self.quiet_errors;
+                        let quiet = std::mem::replace(&mut self.quiet, true);
+                        let arg_ty = self.tc_expr(arg_expr, None);
+                        self.quiet = quiet;
+                        let is_wide = matches!(arg_ty.inner(), Ty::Unknown)
+                            || matches!(arg_ty.inner(), Ty::Sum(s) if self.a.sums[*s as usize].members == crate::ty::non_nullish_members());
+                        return self.quiet_errors == prev
+                            && !arg_ty.refused()
+                            && is_wide
+                            && !self.compatible(&arg_ty, &t);
+                    }
+                    false
+                });
+                if !skip_checked {
                     out.insert(name, t);
                 }
             }
@@ -1156,12 +1263,15 @@ impl<'a> Infer<'a> {
                 let Some(cst) = p.constraint else { continue };
                 let save = self.file;
                 self.file = g_file;
+                self.in_type_param_constraint += 1;
                 let t = self.resolve(cst);
+                self.in_type_param_constraint -= 1;
                 self.file = save;
                 if matches!(t.inner(), Ty::Dict(_)) {
                     entry.insert(p.name.clone(), t.clone());
                 }
             }
+            let hints = UnifyHints { decl_file: g_file, entry: &entry, ret_hints: &ret_hints, g_params };
             for (i, param) in decl_params.iter().enumerate() {
                 let Some(ann) = param.type_annotation.as_ref() else { continue };
                 let Some(arg) = arguments.get(i).and_then(|a| a.as_expression()) else {
@@ -1171,9 +1281,7 @@ impl<'a> Infer<'a> {
                     &ann.type_annotation,
                     arg,
                     &names,
-                    g_file,
-                    &entry,
-                    g_params,
+                    &hints,
                     &mut out,
                 );
             }
@@ -1187,7 +1295,7 @@ impl<'a> Infer<'a> {
             if let Some(elem) = decl_rest.and_then(rest_element) {
                 for arg in arguments.iter().skip(decl_params.len()) {
                     let Some(e) = arg.as_expression() else { continue };
-                    self.unify_arg(elem, e, &names, g_file, &entry, g_params, &mut out);
+                    self.unify_arg(elem, e, &names, &hints, &mut out);
                 }
             }
             self.const_ctx = saved;
@@ -1241,7 +1349,9 @@ impl<'a> Infer<'a> {
             if let Some(cst) = p.constraint {
                 let save = self.file;
                 self.file = g_file;
+                self.in_type_param_constraint += 1;
                 let t = self.resolve(cst);
+                self.in_type_param_constraint -= 1;
                 self.file = save;
                 out.insert(p.name.clone(), t);
                 continue;
@@ -1276,7 +1386,9 @@ impl<'a> Infer<'a> {
             self.file = g_file;
             self.type_params.push(out.clone());
             let quiet = std::mem::replace(&mut self.quiet, true);
+            self.in_type_param_constraint += 1;
             let want = self.resolve(cst);
+            self.in_type_param_constraint -= 1;
             self.quiet = quiet;
             self.type_params.pop();
             self.file = save;
@@ -1337,13 +1449,14 @@ impl<'a> Infer<'a> {
     /// because the syntax at the use may itself name a parameter being read.
     fn alias_args(
         &mut self,
+        target_file: FileId,
         n: &str,
         got: &Ty,
         passed: &[&'a TSType<'a>],
         names: &[String],
         out: &mut HashMap<String, Ty>,
     ) {
-        let Some(g) = self.generic_aliases[self.file as usize].get(n).cloned() else {
+        let Some(g) = self.generic_aliases[target_file as usize].get(n).cloned() else {
             return;
         };
         let inner_names: Vec<String> = g.params.iter().map(|p| p.name.clone()).collect();
@@ -1369,11 +1482,12 @@ impl<'a> Infer<'a> {
         want: &'a TSType<'a>,
         arg: &'a Expression<'a>,
         names: &[String],
-        decl_file: FileId,
-        entry: &HashMap<String, Ty>,
-        g_params: &[TypeParam<'a>],
+        hints: &UnifyHints<'_, 'a>,
         out: &mut HashMap<String, Ty>,
     ) {
+        let decl_file = hints.decl_file;
+        let entry = hints.entry;
+        let g_params = hints.g_params;
         // `f(x: T)`: `T` is whatever `x` turned out to be. Typing it with no
         // hint is what a value in a position with no expectation gets anyway.
         if let Some(n) = param_named(want, names) {
@@ -1497,8 +1611,23 @@ impl<'a> Infer<'a> {
                 out.insert(n, t);
                 return;
             }
-            let hint = self.literal_constraint(&n, g_params, decl_file, out);
-            let t = if hint.is_none()
+            let lit_hint = self.literal_constraint(&n, g_params, decl_file, out);
+            let ret_hint = if lit_hint.is_none()
+                && matches!(
+                    arg.without_parentheses(),
+                    Expression::ArrayExpression(_) | Expression::ObjectExpression(_)
+                )
+            {
+                hints
+                    .ret_hints
+                    .get(&n)
+                    .filter(|t| !matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Never | Ty::Error))
+                    .cloned()
+            } else {
+                None
+            };
+            let hint = lit_hint.or_else(|| ret_hint.clone());
+            let mut t = if hint.is_none()
                 && let Expression::StringLiteral(sl) = arg.without_parentheses()
                 && g_params
                     .iter()
@@ -1509,6 +1638,9 @@ impl<'a> Infer<'a> {
             } else {
                 self.tc_expr(arg, hint.as_ref())
             };
+            if ret_hint.is_some() && t.refused() {
+                t = self.tc_expr(arg, None);
+            }
             out.insert(n, t);
             return;
         }
@@ -1518,7 +1650,7 @@ impl<'a> Infer<'a> {
         // it. That is what lets `defineCommand({ args: { ... } })` know its
         // arguments without the literal having a type first.
         if let Expression::ObjectExpression(o) = arg {
-            self.unify_literal(want, o, names, decl_file, entry, g_params, out);
+            self.unify_literal(want, o, names, hints, out);
             return;
         }
         // A function argument, whose body has no type until its position gives
@@ -1625,7 +1757,36 @@ impl<'a> Infer<'a> {
             return;
         }
         // Anything else: what the value turned out to be is matched against
-        // the declared type.
+        // the declared type. When an uninstantiated generic function value
+        // (e.g. `identity`) is passed to a function-typed parameter, avoid
+        // recording its erased `unknown` return/param onto constrained type
+        // parameters so the constraint / other arguments can still infer them.
+        let mut inner_want = want;
+        while let TSType::TSParenthesizedType(p) = inner_want {
+            inner_want = &p.type_annotation;
+        }
+        if matches!(inner_want, TSType::TSFunctionType(_))
+            && self.generic_alias_source(arg, &mut HashSet::default()).is_some()
+        {
+            let got = self.tc_expr(arg, None);
+            let mut probe: HashMap<String, Ty> = HashMap::default();
+            self.unify_decl_ty(decl_file, want, &got, names, &mut probe);
+            for (k, v) in probe {
+                if v == Ty::Unknown
+                    && g_params.iter().any(|p| p.name == k && p.constraint.is_some())
+                {
+                    continue;
+                }
+                match out.get_mut(&k) {
+                    Some(held) if v.is_opt() && *v.inner() == *held => *held = v,
+                    Some(_) => {}
+                    None => {
+                        out.insert(k, v);
+                    }
+                }
+            }
+            return;
+        }
         let got = self.tc_expr(arg, None);
         self.unify_decl_ty(decl_file, want, &got, names, out);
     }
@@ -1661,7 +1822,9 @@ impl<'a> Infer<'a> {
         self.file = decl_file;
         self.type_params.push(out.clone());
         let quiet = std::mem::replace(&mut self.quiet, true);
+        self.in_type_param_constraint += 1;
         let t = self.resolve(cst);
+        self.in_type_param_constraint -= 1;
         self.quiet = quiet;
         self.type_params.pop();
         self.file = save;
@@ -1674,19 +1837,18 @@ impl<'a> Infer<'a> {
         want: &'a TSType<'a>,
         o: &'a ObjectExpression<'a>,
         names: &[String],
-        decl_file: FileId,
-        entry: &HashMap<String, Ty>,
-        g_params: &[TypeParam<'a>],
+        hints: &UnifyHints<'_, 'a>,
         out: &mut HashMap<String, Ty>,
     ) {
+        let decl_file = hints.decl_file;
         match want {
             TSType::TSParenthesizedType(p) => {
-                self.unify_literal(&p.type_annotation, o, names, decl_file, entry, g_params, out);
+                self.unify_literal(&p.type_annotation, o, names, hints, out);
                 return;
             }
             TSType::TSUnionType(u) => {
                 for arm in &u.types {
-                    self.unify_literal(arm, o, names, decl_file, entry, g_params, out);
+                    self.unify_literal(arm, o, names, hints, out);
                 }
                 return;
             }
@@ -1696,7 +1858,7 @@ impl<'a> Infer<'a> {
                     let Some(name) = prop_name(&prop.key) else { continue };
                     let Some(ann) = &prop.type_annotation else { continue };
                     let Some(value) = object_property(o, &name) else { continue };
-                    self.unify_arg(&ann.type_annotation, value, names, decl_file, entry, g_params, out);
+                    self.unify_arg(&ann.type_annotation, value, names, hints, out);
                 }
                 return;
             }
@@ -1744,14 +1906,14 @@ impl<'a> Infer<'a> {
                 .and_then(|p| inner.iter().position(|q| *q == p))
             {
                 let Some(outer) = passed.get(at) else { continue };
-                self.unify_arg(outer, value, names, decl_file, entry, g_params, out);
+                self.unify_arg(outer, value, names, hints, out);
             } else {
                 // Nested type parameters inside a generic interface/alias property
                 // (e.g. `onUnload?: (item: T, ...args: any[]) => void`, `items: T[]`):
                 // unify the property value against `ann` in terms of `inner`, then
                 // map each inferred `inner[i]` back through `passed[i]` into `out`.
                 let mut inner_out = HashMap::default();
-                self.unify_arg(&ann.type_annotation, value, &inner, decl_file, entry, g_params, &mut inner_out);
+                self.unify_arg(&ann.type_annotation, value, &inner, hints, &mut inner_out);
                 for (i, inner_name) in inner.iter().enumerate() {
                     if let Some(bound) = inner_out.get(inner_name)
                         && let Some(outer) = passed.get(i)
@@ -1909,6 +2071,10 @@ impl<'a> Infer<'a> {
                         Some(shape) => shape.fields.clone(),
                         None => return,
                     },
+                    Ty::Fn(f) if let Some(i) = f.properties => match self.a.shapes.get(i as usize) {
+                        Some(shape) => shape.fields.clone(),
+                        None => return,
+                    },
                     Ty::Class(c) => match self.a.classes.get(c) {
                         Some(info) => info.fields.clone(),
                         None => return,
@@ -1951,9 +2117,11 @@ impl<'a> Infer<'a> {
                 }
             }
             TSType::TSTypeReference(r) => {
-                let TSTypeName::IdentifierReference(id) = &r.type_name else { return };
-                let n = id.name.as_str();
-                if names.iter().any(|p| p == n) {
+                let Some((target_file, target_name, is_bare)) = self.resolve_unify_target(&r.type_name) else {
+                    return;
+                };
+                let n = target_name.as_str();
+                if is_bare && names.iter().any(|p| p == n) {
                     // Two arguments may each say what `T` is, one of them with
                     // `undefined` in it, and `T` is then the wider: a cache of
                     // `Promise<View>` beside a loader of `Promise<View |
@@ -1977,21 +2145,21 @@ impl<'a> Infer<'a> {
                 // The built-in containers, matched by name because that is how
                 // they are written.
                 let inner: Vec<Ty> = match (n, got.inner()) {
-                    ("Array" | "ReadonlyArray", Ty::Array(e)) => vec![(**e).clone()],
-                    ("Array" | "ReadonlyArray", Ty::ArrayMin(inner, _)) => match inner.inner() {
+                    ("Array" | "ReadonlyArray", Ty::Array(e)) if is_bare => vec![(**e).clone()],
+                    ("Array" | "ReadonlyArray", Ty::ArrayMin(inner, _)) if is_bare => match inner.inner() {
                         Ty::Array(e) => vec![(**e).clone()],
                         _ => return,
                     },
-                    ("Array" | "ReadonlyArray", Ty::OpenTuple(ot)) => match ot.array.inner() {
+                    ("Array" | "ReadonlyArray", Ty::OpenTuple(ot)) if is_bare => match ot.array.inner() {
                         Ty::Array(e) => vec![(**e).clone()],
                         _ => return,
                     },
-                    ("Promise", Ty::Promise(e)) => vec![(**e).clone()],
-                    ("Set" | "ReadonlySet", Ty::Set(e)) => vec![(**e).clone()],
-                    ("Map" | "ReadonlyMap", Ty::Map(k, v)) => {
+                    ("Promise", Ty::Promise(e)) if is_bare => vec![(**e).clone()],
+                    ("Set" | "ReadonlySet", Ty::Set(e)) if is_bare => vec![(**e).clone()],
+                    ("Map" | "ReadonlyMap", Ty::Map(k, v)) if is_bare => {
                         vec![(**k).clone(), (**v).clone()]
                     }
-                    ("Record", Ty::Dict(v)) => vec![Ty::Str, (**v).clone()],
+                    ("Record", Ty::Dict(v)) if is_bare => vec![Ty::Str, (**v).clone()],
                     // Every other thing `for...of` walks, against the one
                     // shape `Iterable<T>` resolves to. `take(xs: Iterable<A>)`
                     // handed an array had nothing to read `A` off and said it
@@ -2002,7 +2170,7 @@ impl<'a> Infer<'a> {
                         | "AsyncIterable" | "AsyncIterableIterator" | "AsyncIterator"
                         | "AsyncGenerator",
                         _,
-                    ) => match self.iterable_elem(got) {
+                    ) if is_bare => match self.iterable_elem(got) {
                         Some(e) => vec![e],
                         None => return,
                     },
@@ -2012,10 +2180,12 @@ impl<'a> Infer<'a> {
                     // A layout made some other way has no origin to read, and
                     // the alias's own body is then what says: `Box<T> = {
                     // value: T }` against a `{ value: number }` a literal made.
-                    (_, Ty::Shape(i)) => match self.a.shape_origin.get(i) {
+                    (_, Ty::Shape(i) | Ty::Iface(i)) => match self.a.shape_origin.get(i) {
                         Some((from, args)) if from == n => args.clone(),
                         _ => {
-                            self.alias_args(n, got, &passed, names, out);
+                            if !self.shape_iface_args(target_file, n, *i, &passed, names, out) {
+                                self.alias_args(target_file, n, got, &passed, names, out);
+                            }
                             return;
                         }
                     },
@@ -2034,10 +2204,21 @@ impl<'a> Infer<'a> {
                     // `negate(p: Predicate<A>)` handed a `(number) => boolean`
                     // has the declaration's own `(a: X): boolean` to match it
                     // against, and `X` is what the written `A` stands in for.
-                    (_, Ty::Fn(_)) if self.generic_shapes[self.file as usize].contains_key(n) => match self.callable_iface_args(n, got) {
-                        Some(args) => args,
-                        None => return,
-                    },
+                    // A constructor carrying static properties (like a
+                    // `Context.Service` class matched against `Key<I, S>`)
+                    // unifies those static properties against the interface.
+                    (_, Ty::Fn(f)) if self.generic_shapes[target_file as usize].contains_key(n) || f.properties.is_some() => {
+                        if let Some(args) = self.callable_iface_args(target_file, n, got) {
+                            args
+                        } else if let Some(props) = f.properties {
+                            if !self.shape_iface_args(target_file, n, props, &passed, names, out) {
+                                self.alias_args(target_file, n, got, &passed, names, out);
+                            }
+                            return;
+                        } else {
+                            return;
+                        }
+                    }
                     // A generic alias is a rewrite and keeps no layout to
                     // remember what it was made with, so none of the origins
                     // above has anything to say about one. What there is is
@@ -2054,7 +2235,7 @@ impl<'a> Infer<'a> {
                     // body instead walks a recursive alias with nothing to
                     // stop it.
                     _ => {
-                        self.alias_args(n, got, &passed, names, out);
+                        self.alias_args(target_file, n, got, &passed, names, out);
                         return;
                     }
                 };
@@ -2338,7 +2519,11 @@ impl<'a> Infer<'a> {
         }
         self.quiet = quiet;
         self.file = save;
-        let key = self.instantiate_fn(g, args, &[])?;
+        self.erased_depth += 1;
+        let key = self.instantiate_fn(g, args, &[]);
+        self.erased_depth -= 1;
+        let key = key?;
+        self.erased_instance_names.insert(key.clone());
         let sig = self.a.fns.get(&key)?.clone();
         self.a.fn_value.insert((self.scope, node), key);
         Some(Ty::Fn(Arc::new(sig.as_value())))
@@ -2583,6 +2768,7 @@ impl<'a> Infer<'a> {
         self.class_depth += 1;
         self.record_base(g.decl, name);
         self.define_class(g.decl, &g.name, name);
+        self.apply_base_extras(name);
         self.class_depth -= 1;
         self.type_params.pop();
         self.type_params = save_params;
@@ -2851,7 +3037,14 @@ impl<'a> Infer<'a> {
             self.scope = scope;
             self.type_params.push(args);
             let saved_composite = std::mem::replace(&mut self.composite, g.inner.clone());
+            let erased = self.erased_instance_names.contains(&name);
+            if erased {
+                self.erased_depth += 1;
+            }
             self.tc_body_of(body, &name, &sig);
+            if erased {
+                self.erased_depth -= 1;
+            }
             self.composite = saved_composite;
             self.type_params.pop();
             self.scope = save_scope;
@@ -2937,8 +3130,8 @@ impl<'a> Infer<'a> {
     /// interface's own parameter names, and the answers come back in the order
     /// the declaration lists them. That is the same walk a call site makes to
     /// read a type argument off an argument, one level down.
-    fn callable_iface_args(&mut self, name: &str, got: &Ty) -> Option<Vec<Ty>> {
-        let file = self.file as usize;
+    fn callable_iface_args(&mut self, target_file: FileId, name: &str, got: &Ty) -> Option<Vec<Ty>> {
+        let file = target_file as usize;
         let (from, d) = self.generic_shapes[file].get(name).copied()?;
         let params: Vec<crate::infer::TypeParam<'a>> =
             d.type_parameters.as_ref().map(|ps| type_params_of(ps)).unwrap_or_default();
@@ -2977,6 +3170,79 @@ impl<'a> Infer<'a> {
         // only where all of them were found.
         names.iter().map(|n| out.get(n).cloned()).collect()
     }
+
+    /// Match a generic interface `name`'s declared properties against a
+    /// structural layout `shape_idx` (e.g. a `ServiceClass` constructor's
+    /// static `properties` matched against `Context.Key<I, S>`).
+    fn shape_iface_args(
+        &mut self,
+        target_file: FileId,
+        name: &str,
+        shape_idx: u32,
+        passed: &[&'a TSType<'a>],
+        names: &[String],
+        out: &mut HashMap<String, Ty>,
+    ) -> bool {
+        if let Some((from, args)) = self.a.shape_origin.get(&shape_idx).cloned()
+            && from == name
+        {
+            self.unify_nested += 1;
+            for (w, g) in passed.iter().zip(&args) {
+                self.unify_ty(w, g, names, out);
+            }
+            self.unify_nested -= 1;
+            return true;
+        }
+        let file = target_file as usize;
+        let Some((from, d)) = self.generic_shapes[file].get(name).copied() else {
+            return false;
+        };
+        let params: Vec<crate::infer::TypeParam<'a>> =
+            d.type_parameters.as_ref().map(|ps| type_params_of(ps)).unwrap_or_default();
+        if params.is_empty() {
+            return false;
+        }
+        let Some(fields) = self.a.shapes.get(shape_idx as usize).map(|s| s.fields.clone()) else {
+            return false;
+        };
+        let guard_key = (from, name.to_string(), shape_idx);
+        if !self.unifying_shape_ifaces.insert(guard_key.clone()) {
+            return false;
+        }
+        let inner_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        let mut inner: HashMap<String, Ty> = HashMap::default();
+        let save = self.file;
+        self.file = from;
+        for m in &d.body.body {
+            let TSSignature::TSPropertySignature(prop) = m else { continue };
+            let Some(pname) = prop_name(&prop.key).or_else(|| self.key_name(&prop.key)) else {
+                continue;
+            };
+            let Some(ann) = &prop.type_annotation else { continue };
+            let Some(field) = fields.iter().find(|f| f.name == pname) else { continue };
+            let held = field.ty.clone();
+            self.unify_ty(&ann.type_annotation, &held, &inner_names, &mut inner);
+        }
+        self.file = save;
+        self.unifying_shape_ifaces.remove(&guard_key);
+        if inner.is_empty() {
+            return false;
+        }
+        self.unify_nested += 1;
+        for (w, p) in passed.iter().zip(&params) {
+            let Some(t) = inner.get(&p.name).cloned() else { continue };
+            self.unify_ty(w, &t, names, out);
+        }
+        self.unify_nested -= 1;
+        true
+    }
+}
+
+struct UnifyHints<'b, 'a> {
+    decl_file: FileId,
+    entry: &'b HashMap<String, Ty>,
+    ret_hints: &'b HashMap<String, Ty>,
+    g_params: &'b [TypeParam<'a>],
 }
 
 /// Whether a parameter's type holds a layout anywhere a call may hand it a

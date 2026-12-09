@@ -21,7 +21,7 @@ pub struct Checked<'a> {
     pub checker: checker::Checker<'a>,
     /// The checker's file for each unit; an ambient module's view has none,
     /// its declarations being read in the file that wrote them.
-    file_of: Vec<Option<checker::FileId>>,
+    pub(super) file_of: Vec<Option<checker::FileId>>,
     /// The unit each checker file is, `None` for a lib declaration file.
     unit_of: Vec<Option<FileId>>,
     /// Types being lowered, outermost first, which is how a type that holds
@@ -180,7 +180,7 @@ impl<'a> Checked<'a> {
 }
 
 impl<'a> Infer<'a> {
-    fn checked(&mut self) -> &mut Checked<'a> {
+    pub(super) fn checked(&mut self) -> &mut Checked<'a> {
         if self.checked.is_none() {
             self.checked = Some(Box::new(Checked::new(self.graph, self.unchecked_index)));
             self.declare_host();
@@ -528,16 +528,29 @@ impl<'a> Infer<'a> {
             self.err(span, "this type is written where the check stage has no file");
             return Ty::Error;
         };
-        let mut bound: Vec<(String, Ty)> = Vec::new();
-        for scope in self.type_params.iter().rev() {
+        let cur_depth = self.type_params.len();
+        self.any_type_params.retain(|(d, _)| *d <= cur_depth);
+        let mut bound: Vec<(String, Ty, bool)> = Vec::new();
+        for (idx, scope) in self.type_params.iter().enumerate().rev() {
+            let depth = idx + 1;
             for (name, ty) in scope {
-                if !bound.iter().any(|(n, _)| n == name) {
-                    bound.push((name.clone(), ty.clone()));
+                if !bound.iter().any(|(n, _, _)| n == name) {
+                    let is_any = *ty == Ty::Unknown
+                        && self.any_type_params.iter().any(|(d, n)| *d == depth && n == name);
+                    bound.push((name.clone(), ty.clone(), is_any));
                 }
             }
         }
-        let names: Vec<(String, checker::TypeId)> =
-            bound.iter().filter_map(|(n, ty)| self.raise(ty).map(|r| (n.clone(), r))).collect();
+        let names: Vec<(String, checker::TypeId)> = bound
+            .iter()
+            .filter_map(|(n, ty, is_any)| {
+                if *is_any {
+                    self.checked().checker.intrinsic_type("any").map(|r| (n.clone(), r))
+                } else {
+                    self.raise(ty).map(|r| (n.clone(), r))
+                }
+            })
+            .collect();
         let ct = self.checked().checker.type_of_type_node_under(file, t, names);
         match self.lower(span, ct) {
             Ok(ty) => ty,
@@ -606,12 +619,39 @@ impl<'a> Infer<'a> {
         let mut out = Vec::new();
         for p in view.properties {
             let widened = self.checked().checker.get_widened_literal_type(p.t);
-            if let Ok(ty) = self.lower(span, widened) {
-                let ty = match ty {
-                    Ty::Fn(sig) if p.method => Ty::Fn(Arc::new(super::decl::method_receiver(Arc::unwrap_or_clone(sig)))),
-                    ty => ty,
-                };
-                out.push((self.symbol_key(&p.name), ty));
+            match self.lower(span, widened) {
+                Ok(ty) => {
+                    let ty = match ty {
+                        Ty::Fn(sig) if p.method => {
+                            Ty::Fn(Arc::new(super::decl::method_receiver(Arc::unwrap_or_clone(sig))))
+                        }
+                        ty => ty,
+                    };
+                    out.push((self.symbol_key(&p.name), ty));
+                }
+                Err(_) => {
+                    let calls = self.checked().checker.object_view(widened).calls;
+                    if p.method || !calls.is_empty() {
+                        let sig = if let Some(s) = calls.first() {
+                            let mut params = Vec::with_capacity(s.params.len());
+                            for (i, &pt) in s.params.iter().enumerate() {
+                                let fallback = if s.rest && i + 1 == s.params.len() {
+                                    Ty::Array(Arc::new(Ty::Any))
+                                } else {
+                                    Ty::Any
+                                };
+                                params.push(self.lower(span, pt).unwrap_or(fallback));
+                            }
+                            let mut f = FnTy::new(params, Ty::Any);
+                            f.min_args = s.min_args;
+                            f.rest = s.rest;
+                            super::decl::method_receiver(f.spread_tuple_rest())
+                        } else {
+                            super::decl::method_receiver(FnTy::new(Vec::new(), Ty::Any))
+                        };
+                        out.push((self.symbol_key(&p.name), Ty::Fn(Arc::new(sig))));
+                    }
+                }
             }
         }
         out
@@ -1308,10 +1348,15 @@ impl<'a> Infer<'a> {
             }
         }
         // `{}` is every value but `null` and `undefined`, which is what
-        // `NonNullable<unknown>` is: a string or a number is one. Held as an
-        // empty layout, `u!` over an `unknown` read whatever it held as an
-        // object with no fields, and a record there was read as a box.
+        // `NonNullable<unknown>` is: a string or a number is one. When the
+        // checker hands back `NonNullable<unknown>` / `empty_object` from
+        // nullish narrowing or `lib.es5.d.ts`, keep it aligned with
+        // `decl.rs::non_nullable` (`Ty::Sum(non_nullish_members())`), while
+        // keeping user-written empty interfaces/aliases as `Ty::Unknown`.
         if o.properties.is_empty() && o.number_index.is_none() {
+            if self.checked().checker.is_non_nullable_empty_object(t) {
+                return Ok(Ty::Sum(self.intern_sum(crate::ty::non_nullish_members())));
+            }
             return Ok(Ty::Unknown);
         }
         let fields = self.lower_fields(span, &o.properties)?;
@@ -1371,7 +1416,13 @@ impl<'a> Infer<'a> {
         if let Some(top) = self.type_params.last_mut() {
             *top = scope;
         }
+        if !s.type_parameters.is_empty() {
+            self.erased_depth += 1;
+        }
         let r = self.lower_signature_in_scope(span, s);
+        if !s.type_parameters.is_empty() {
+            self.erased_depth -= 1;
+        }
         self.type_params.pop();
         r
     }
@@ -1718,6 +1769,8 @@ impl<'a> Infer<'a> {
                     let views: Vec<_> = parts.into_iter().map(|p| self.checked().checker.view(p)).collect();
                     if let Some(v) = views.iter().find(|v| matches!(v, V::String | V::Number | V::BigInt | V::Boolean | V::EsSymbol | V::StringLiteral(_) | V::NumberLiteral(_) | V::BooleanLiteral(_))) {
                         v.clone()
+                    } else if views.iter().any(|v| matches!(v, V::Reference { name, from_lib: true, .. } if name == "Function")) {
+                        V::Intersection(Vec::new())
                     } else if views.iter().any(|v| matches!(v, V::TypeParameter(_))) {
                         V::TypeParameter(String::new())
                     } else {
@@ -1778,6 +1831,7 @@ impl<'a> Infer<'a> {
         if matches!(declared.inner(), Ty::Any | Ty::Unknown) {
             return match self.lower(span, n) {
                 Ok(t) if !matches!(t.inner(), Ty::Sum(_)) => t,
+                Ok(t @ Ty::Sum(i)) if self.a.sums[i as usize].members == crate::ty::non_nullish_members() => t,
                 _ => declared.clone(),
             };
         }
@@ -1810,6 +1864,31 @@ impl<'a> Infer<'a> {
         let mut impossible = false;
         if tags.is_none() {
             for o in left.objects.clone() {
+                // `typeof x === "function"` narrows a union/sum with zero
+                // function-capable members to `never` (dead branch).
+                let is_fn_narrow = {
+                    let c = &mut self.checked().checker;
+                    match c.view(o) {
+                        V::Reference { name, from_lib: true, .. } if name == "Function" => true,
+                        V::Intersection(parts) => parts.into_iter().any(|p| {
+                            matches!(c.view(p), V::Reference { name, from_lib: true, .. } if name == "Function")
+                        }),
+                        _ => false,
+                    }
+                };
+                if is_fn_narrow {
+                    let mut any_fn = false;
+                    for (i, m) in objects.iter().enumerate() {
+                        if matches!(m.inner(), Ty::Fn(_) | Ty::Described | Ty::Unknown | Ty::Any) {
+                            kept[i] = true;
+                            any_fn = true;
+                        }
+                    }
+                    if !any_fn {
+                        impossible = true;
+                    }
+                    continue;
+                }
                 // `Set<number> & any[]`, an `Array.isArray` over a type no
                 // array is, holds no value.
                 if self.no_value(span, o) {
@@ -2163,18 +2242,21 @@ impl<'a> Infer<'a> {
             if !s.members.iter().any(|m| matches!(m, Ty::Union(v) if demoted.iter().any(|(dv, _)| dv == v))) {
                 continue;
             }
-            let mut flat: Vec<Ty> = Vec::new();
-            for m in &s.members {
-                match m {
-                    Ty::Union(v) if let Some((_, dm)) = demoted.iter().find(|(dv, _)| dv == v) => {
-                        flat.extend(dm.iter().cloned());
-                    }
-                    other => flat.push(other.clone()),
-                }
+            if crate::ty::sum_slots(&s.members).is_none() {
+                continue;
             }
-            flat.sort();
-            flat.dedup();
-            if crate::ty::sum_slots(&flat).is_none() {
+            let (_, _, fits) = super::collapse_demoted_sum(
+                &s.members,
+                |v| demoted.iter().find(|(dv, _)| *dv == v).map(|(_, dm)| dm.clone()),
+                |m| {
+                    if let Ty::Shape(i) = m
+                        && (*i == b || already.contains(i))
+                    {
+                        *m = Ty::Iface(*i);
+                    }
+                },
+            );
+            if !fits {
                 return false;
             }
         }
@@ -2269,7 +2351,7 @@ impl<'a> Infer<'a> {
         let Some(args) = self.checked().checker.inferred_type_arguments(file, call) else { return Vec::new() };
         let mut out = Vec::new();
         for (name, t) in args {
-            if matches!(self.checked().checker.view(t), checker::TypeView::Any) {
+            if matches!(self.checked().checker.view(t), checker::TypeView::Any | checker::TypeView::Unknown) {
                 continue;
             }
             // A function whose parameters lowered to `any` is the check
@@ -2278,7 +2360,7 @@ impl<'a> Infer<'a> {
             // here, it would hand that lambda parameters of `any`.
             let erased = |l: &Ty| matches!(l.inner(), Ty::Fn(f) if f.params.iter().any(|p| matches!(p, Ty::Any)));
             if let Ok(l) = self.lower(span, t)
-                && !matches!(l, Ty::Error | Ty::Any)
+                && !matches!(l, Ty::Error | Ty::Any | Ty::Unknown)
                 && !erased(&l)
             {
                 out.push((name, l));
@@ -2309,12 +2391,17 @@ impl<'a> Infer<'a> {
     /// signature; nothing where that says nothing, `any`, or lowers to no
     /// layout.
     pub(super) fn checked_parameter(&mut self, pattern: &oxc_ast::ast::BindingPattern<'a>) -> Option<Ty> {
-        let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = pattern else { return None };
-        let t = self.checked_type(id.node_id())?;
+        let (node, span) = match pattern {
+            oxc_ast::ast::BindingPattern::BindingIdentifier(id) => (id.node_id(), id.span),
+            oxc_ast::ast::BindingPattern::ArrayPattern(a) => (a.node_id(), a.span),
+            oxc_ast::ast::BindingPattern::ObjectPattern(o) => (o.node_id(), o.span),
+            _ => return None,
+        };
+        let t = self.checked_type(node)?;
         if matches!(self.checked().checker.view(t), checker::TypeView::Any) {
             return None;
         }
-        self.lower(id.span, t).ok().filter(|t| !matches!(t, Ty::Error | Ty::Any))
+        self.lower(span, t).ok().filter(|t| !matches!(t, Ty::Error | Ty::Any))
     }
 
     /// The binding a program's own guard is about, for the builder to keep
@@ -2610,25 +2697,25 @@ impl<'a> Infer<'a> {
                 {
                     let elem = self.raise(e)?;
                     let elems = vec![(elem, false); *min];
-                    self.checked().checker.tuple_of(&elems)
+                    self.checked().checker.open_tuple_of(&elems, elem)
                 } else {
                     self.raise(inner)?
                 }
             }
             Ty::OpenTuple(ot) => {
                 let ot = Arc::clone(ot);
-                let mut elements = Vec::with_capacity(ot.head.len() + 1);
+                let mut head = Vec::with_capacity(ot.head.len());
                 for (i, h) in ot.head.iter().enumerate() {
-                    elements.push((self.raise(h)?, ot.head.is_optional(i)));
+                    head.push((self.raise(h)?, ot.head.is_optional(i)));
                 }
-                if ot.rest != Ty::Never && !ot.head.iter().any(|h| h == &ot.rest) {
-                    elements.push((self.raise(&ot.rest)?, false));
-                }
-                if elements.is_empty() {
+                if ot.rest == Ty::Never {
+                    self.checked().checker.tuple_of(&head)
+                } else if head.is_empty() {
                     let rest = self.raise(&ot.rest)?;
                     self.checked().checker.array_of(rest)
                 } else {
-                    self.checked().checker.tuple_of(&elements)
+                    let rest = self.raise(&ot.rest)?;
+                    self.checked().checker.open_tuple_of(&head, rest)
                 }
             }
             Ty::Dict(v) => {

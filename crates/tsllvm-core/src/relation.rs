@@ -354,12 +354,12 @@ impl TypeRelation<'_> {
         // an array of itself, and Hono's overflowed the stack.
         let cyclic = matches!(
             (got.inner(), want.inner()),
-            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_) | Ty::Union(_) | Ty::Sum(_), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Union(_))
+            (Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Dict(_) | Ty::Union(_) | Ty::Sum(_) | Ty::Fn(_), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Union(_))
                 | (Ty::Array(_) | Ty::Dict(_) | Ty::Sum(_), Ty::Unknown)
                 | (Ty::Sum(_), Ty::Sum(_))
                 | (Ty::Array(_), Ty::Array(_))
                 | (Ty::Dict(_), Ty::Dict(_))
-        ) || matches!((got.inner(), want.inner()), (Ty::Fn(a), Ty::Fn(b)) if (a.properties.is_some() && b.properties.is_some()) || a.overloads.is_some());
+        ) || matches!((got.inner(), want.inner()), (Ty::Fn(a), Ty::Fn(b)) if (a.properties.is_some() && b.properties.is_some()) || a.overloads.is_some() || b.overloads.is_some());
         if !cyclic {
             return self.compatible_inner(got, want);
         }
@@ -646,6 +646,20 @@ impl TypeRelation<'_> {
                         self.compatible(lhs, rhs)
                     })
             }
+            (Ty::ArrayMin(a, am), Ty::ArrayMin(b, bm)) => am >= bm && self.compatible(a, b),
+            (Ty::ArrayMin(a, am), Ty::OpenTuple(b)) => {
+                *am >= b.min_len
+                    && match a.inner() {
+                        Ty::Array(elem) => {
+                            self.compatible(elem, &b.rest)
+                                && b.head.iter().all(|h| self.compatible(elem, h))
+                        }
+                        _ => false,
+                    }
+            }
+            (Ty::ArrayMin(a, _), w) if !matches!(w, Ty::ArrayMin(..) | Ty::OpenTuple(_)) => {
+                self.compatible(a, w)
+            }
             (Ty::OpenTuple(a), Ty::ArrayMin(b, bm)) => {
                 a.min_len >= *bm && self.compatible(&a.array, b)
             }
@@ -664,13 +678,23 @@ impl TypeRelation<'_> {
                     .iter()
                     .all(|f| self.compatible(&f.ty, &want))
             }
-            (Ty::Shape(i), Ty::Union(u)) => {
+            (Ty::Shape(i) | Ty::Iface(i), Ty::Union(u)) => {
+                let is_iface = matches!(got, Ty::Iface(_));
                 let info = &self.a.unions[*u as usize];
                 let tag = info.tag.clone();
                 let numeric = info.numeric;
                 let members = info.members.clone();
-                members.iter().any(|(lit, o)| match o {
-                    FieldOwner::Shape(b) if b == i => true,
+                if members.iter().any(|(lit, o)| match o {
+                    FieldOwner::Shape(b) if b == i => {
+                        if !is_iface {
+                            return true;
+                        }
+                        if !self.no_views && self.can_demote_union_shape(*b) {
+                            self.viewed.borrow_mut().insert(*b);
+                            return true;
+                        }
+                        false
+                    }
                     // A layout narrowed out of another union with the same
                     // discriminant (or a standalone layout whose discriminant
                     // field holds that literal) that widens by prefix into
@@ -716,7 +740,14 @@ impl TypeRelation<'_> {
                             return false;
                         }
                         if self.widens(*i, *b) {
-                            return true;
+                            if !is_iface {
+                                return true;
+                            }
+                            if !self.no_views && self.can_demote_union_shape(*b) {
+                                self.viewed.borrow_mut().insert(*b);
+                                return true;
+                            }
+                            return false;
                         }
                         if self.views(got, *b, false) {
                             if !self.type_level {
@@ -727,7 +758,48 @@ impl TypeRelation<'_> {
                         false
                     }
                     _ => false,
-                })
+                }) {
+                    return true;
+                }
+                // Discriminated-union distribution: a shape whose discriminant
+                // field is a `StrSet` subset of `u`'s tags satisfies `u` when
+                // every tag's corresponding arm shape is satisfied by `sh`.
+                if !is_iface
+                    && !numeric
+                    && let Some(sh) = self.a.shapes.get(*i as usize).cloned()
+                    && let Some((_, disc)) = sh.field(&tag)
+                    && !disc.ty.is_opt()
+                    && let Ty::StrSet(tags) = disc.ty.inner()
+                    && !tags.is_empty()
+                {
+                    return tags.iter().all(|t| {
+                        let Some((_, FieldOwner::Shape(arm_shape))) =
+                            members.iter().find(|(lit, _)| lit == t)
+                        else {
+                            return false;
+                        };
+                        let Some(arm) = self.a.shapes.get(*arm_shape as usize).cloned() else {
+                            return false;
+                        };
+                        if !self.branded(*i, *arm_shape) {
+                            return false;
+                        }
+                        arm.fields.iter().all(|wf| {
+                            if wf.name == tag {
+                                return true;
+                            }
+                            match sh.field(&wf.name) {
+                                Some((_, gf)) => {
+                                    self.compatible(&gf.ty, &wf.ty)
+                                        || (matches!(gf.ty, Ty::Unknown | Ty::Any)
+                                            && self.asserted(&Ty::Unknown, &wf.ty).is_some())
+                                }
+                                None => wf.optional || wf.ty.is_opt(),
+                            }
+                        })
+                    });
+                }
+                false
             }
             // A class is a member the same way a shape is, which is what
             // `type AST = Declaration | Null | ...` needs of every arm.
@@ -914,7 +986,7 @@ impl TypeRelation<'_> {
                     let has = |t: &Ty| ms.iter().any(|m| m == t);
                     (!gn.null || has(&Ty::Null))
                         && (!gn.undef || has(&Ty::Undef))
-                        && ms.iter().any(|m| self.compatible(gi, m))
+                        && (ms.iter().any(|m| self.compatible(gi, m)) || self.compatible(gi, want))
                 }
                 None => false,
             },
@@ -1160,6 +1232,15 @@ impl TypeRelation<'_> {
                 self.viewed.borrow_mut().insert(*a);
                 let _ = self.compatible(got, &Ty::Unknown);
                 let _ = self.compatible(want, &Ty::Unknown);
+                true
+            }
+            // A typed array flowing into `unknown[]` / `any[]` (e.g.
+            // `ArrayLike<unknown>` receiving a `Uint8Array`): `build/expr.rs`
+            // copies each element into a boxed `unknown[]`.
+            (Ty::TypedArray(prim), Ty::Array(e)) if matches!(e.inner(), Ty::Unknown | Ty::Any) => {
+                if !self.type_level && prim.is_big() {
+                    let _ = self.compatible(&Ty::BigInt, &Ty::Unknown);
+                }
                 true
             }
             // In JS units, a TypedArray flowing into a numeric tuple
@@ -1413,27 +1494,26 @@ impl TypeRelation<'_> {
                     return true;
                 }
                 // An overloaded function (such as a `dual` helper) passed to a
-                // callback slot: accept when an overload satisfies the target
-                // signature (or every target overload when the target itself
-                // is overloaded) and the merged return type can be adapted.
+                // callback slot, or a non-overloaded implementation assigned to
+                // an overloaded target signature.
+                let ov_fn = |ov: &crate::infer::Overload, base: &crate::ty::FnTy| {
+                    let mut f = crate::ty::FnTy::with_rest(
+                        ov.params.clone(),
+                        ov.ret.clone(),
+                        ov.min_args,
+                        ov.rest,
+                    );
+                    f.this_param = base.this_param.clone();
+                    f.construct = base.construct;
+                    f.callable_constructor = base.callable_constructor;
+                    f.abstract_construct = base.abstract_construct;
+                    f.properties = base.properties;
+                    Ty::Fn(Arc::new(f))
+                };
                 if let Some(a_idx) = a.overloads
                     && let Some(a_set) = self.a.fn_sets.get(a_idx as usize)
                     && !a_set.is_empty()
                 {
-                    let ov_fn = |ov: &crate::infer::Overload, base: &crate::ty::FnTy| {
-                        let mut f = crate::ty::FnTy::with_rest(
-                            ov.params.clone(),
-                            ov.ret.clone(),
-                            ov.min_args,
-                            ov.rest,
-                        );
-                        f.this_param = base.this_param.clone();
-                        f.construct = base.construct;
-                        f.callable_constructor = base.callable_constructor;
-                        f.abstract_construct = base.abstract_construct;
-                        f.properties = base.properties;
-                        Ty::Fn(Arc::new(f))
-                    };
                     let ret_adapt = b.ret == Ty::Void
                         || b.ret == Ty::Bool
                         || self.compatible(&a.ret, &b.ret)
@@ -1452,6 +1532,28 @@ impl TypeRelation<'_> {
                         if a_set.len() > 1 {
                             return a_set.iter().any(|a_ov| self.compatible(&ov_fn(a_ov, a), want));
                         }
+                    }
+                }
+                if a.overloads.is_none()
+                    && let Some(b_idx) = b.overloads
+                    && let Some(b_set) = self.a.fn_sets.get(b_idx as usize)
+                    && b_set.len() > 1
+                {
+                    let matching: Vec<&crate::infer::Overload> = b_set
+                        .iter()
+                        .filter(|b_ov| {
+                            if b_ov.rest {
+                                a.rest || b_ov.min_args <= a.params.len()
+                            } else {
+                                (a.rest || b_ov.params.len() <= a.params.len())
+                                    && b_ov.params.len() >= a.min_args
+                            }
+                        })
+                        .collect();
+                    if !matching.is_empty()
+                        && matching.iter().all(|b_ov| self.compatible(got, &ov_fn(b_ov, b)))
+                    {
+                        return true;
                     }
                 }
                 false
@@ -1606,6 +1708,16 @@ impl TypeRelation<'_> {
     }
 
     pub(crate) fn views(&self, got: &Ty, b: u32, narrowing: bool) -> bool {
+        self.views_in(got, b, narrowing, &mut FxHashSet::default())
+    }
+
+    fn views_in(
+        &self,
+        got: &Ty,
+        b: u32,
+        narrowing: bool,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> bool {
         if self.no_views {
             return false;
         }
@@ -1626,10 +1738,13 @@ impl TypeRelation<'_> {
         // number in its header, which a witness has not got. Allow viewing `b`
         // only when every union holding `b` (and every `Sum` containing one of
         // those unions) can safely demote to a tagged `Sum` in `apply_views_with`.
-        if self.a.union_shapes.contains(&b) && !self.can_demote_union_shape(b) {
+        if !self.a.viewed.contains(&b)
+            && self.a.union_shapes.contains(&b)
+            && !self.can_demote_union_shape(b)
+        {
             return false;
         }
-        if !self.satisfies_with(got, b, narrowing) {
+        if !self.satisfies_with_in(got, b, narrowing, seen) {
             return false;
         }
         self.viewed.borrow_mut().insert(b);
@@ -1695,37 +1810,118 @@ impl TypeRelation<'_> {
             if !s.members.iter().any(|m| matches!(m, Ty::Union(v) if touches_b(*v))) {
                 continue;
             }
+            if crate::ty::sum_slots(&s.members).is_none() {
+                continue;
+            }
+            let has_desc = s.members.contains(&Ty::Described);
             let mut flat: Vec<Ty> = Vec::new();
             for m in &s.members {
                 match m {
                     Ty::Union(v) => {
                         if let Some((_, members)) = demoted.iter().find(|(id, _)| id == v) {
-                            flat.extend(members.iter().cloned());
+                            for dm in members {
+                                if has_desc
+                                    && matches!(dm, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))
+                                    && crate::ty::boxable(dm)
+                                {
+                                    flat.push(Ty::Described);
+                                } else {
+                                    flat.push(dm.clone());
+                                }
+                            }
                         } else {
                             flat.push(m.clone());
                         }
                     }
-                    Ty::Shape(i) if *i == b || already.contains(i) => flat.push(Ty::Iface(*i)),
+                    Ty::Shape(i) if *i == b || already.contains(i) => {
+                        if has_desc {
+                            flat.push(Ty::Described);
+                        } else {
+                            flat.push(Ty::Iface(*i));
+                        }
+                    }
                     other => flat.push(other.clone()),
                 }
             }
             flat.sort();
             flat.dedup();
             if crate::ty::sum_slots(&flat).is_none() {
-                return false;
+                let mut collapsed: Vec<Ty> = flat
+                    .into_iter()
+                    .map(|m| {
+                        if matches!(m, Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_))
+                            && crate::ty::boxable(&m)
+                        {
+                            Ty::Described
+                        } else {
+                            m
+                        }
+                    })
+                    .collect();
+                collapsed.sort();
+                collapsed.dedup();
+                if crate::ty::sum_slots(&collapsed).is_none() {
+                    return false;
+                }
             }
         }
         true
+    }
+
+    /// Whether shape `s` may be treated as a witness view for erased interface
+    /// assertions (`Primitive` / `Effect` / structural interfaces with methods),
+    /// allowing `apply_views` to convert it to `Ty::Iface(s)` for runtime
+    /// unboxing via `ts_iface_value`.
+    fn can_view_interface(&self, s: u32) -> bool {
+        self.a.viewed.contains(&s)
+            || self.viewed.borrow().contains(&s)
+            || (!self.no_views
+                && self.a.shapes.get(s as usize).is_some_and(|sh| {
+                    !sh.fields.is_empty()
+                        && !sh.null_proto
+                        && sh.brands.is_empty()
+                        && !sh.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
+                        && (sh.iface || sh.fields.iter().any(|f| matches!(f.ty.inner(), Ty::Fn(_))))
+                })
+                && (!self.a.union_shapes.contains(&s) || self.can_demote_union_shape(s)))
     }
 
     /// A result promised by a generic signature can require narrower field
     /// reads than its runtime entry returns. Keep the object behind a view;
     /// each getter checks and converts its field, and writes go back to it.
     pub(crate) fn narrowing_view(&self, got: &Ty, want: &Ty) -> bool {
+        self.narrowing_view_in(got, want, &mut FxHashSet::default())
+    }
+
+    fn narrowing_view_in(
+        &self,
+        got: &Ty,
+        want: &Ty,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> bool {
         self.value_view(got, want);
         let (Ty::Shape(shape) | Ty::Iface(shape)) = want.inner() else { return false };
-        matches!(got.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))
-            && got != want && self.views(got, *shape, true)
+        (matches!(got.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))
+            || matches!(got.inner(), Ty::Dict(v) if matches!(v.inner(), Ty::Unknown | Ty::Any)))
+            && got != want
+            && self.views_in(got, *shape, true, seen)
+    }
+
+    fn contradicts_literal_discriminant(&self, got: &Ty, want: &Ty) -> bool {
+        let (Ty::Shape(w) | Ty::Iface(w)) = want.inner() else { return false };
+        if matches!(got.inner(), Ty::Iface(_))
+            || matches!(got.inner(), Ty::Shape(s) if self.a.shapes.get(*s as usize).is_some_and(|sh| sh.iface))
+        {
+            return false;
+        }
+        let Some(sh) = self.a.shapes.get(*w as usize) else { return false };
+        sh.fields.iter().any(|wf| {
+            matches!(wf.ty.inner(), Ty::StrLit(_) | Ty::BoolLit(_) | Ty::NumSet(_))
+                && self.a.data_member(got, &wf.name).is_some_and(|gt| {
+                    matches!(gt.inner(), Ty::StrLit(_) | Ty::BoolLit(_) | Ty::NumSet(_))
+                        && !self.compatible(&gt, &wf.ty)
+                })
+        })
     }
 
     fn same_iface(&self, got: &Ty, i: u32) -> bool {
@@ -1823,12 +2019,56 @@ impl TypeRelation<'_> {
     /// where the assertion is written, so a value that is not what it was
     /// asserted to be stops the program rather than being read as it.
     pub fn asserted(&self, got: &Ty, want: &Ty) -> Option<Asserted> {
+        self.asserted_in(got, want, &mut FxHashSet::default())
+    }
+
+    fn asserted_in(
+        &self,
+        got: &Ty,
+        want: &Ty,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> Option<Asserted> {
         if got == want || self.compatible(got, want) {
             return Some(Asserted::Widened);
         }
         if literal_narrowing(got, want) {
             return Some(Asserted::Renamed);
         }
+        let cyclic = matches!(
+            (got.inner(), want.inner()),
+            (
+                Ty::Shape(_)
+                    | Ty::Iface(_)
+                    | Ty::Class(_)
+                    | Ty::Dict(_)
+                    | Ty::Union(_)
+                    | Ty::Sum(_)
+                    | Ty::Fn(_),
+                Ty::Shape(_)
+                    | Ty::Iface(_)
+                    | Ty::Class(_)
+                    | Ty::Union(_)
+                    | Ty::Sum(_)
+                    | Ty::Fn(_)
+            )
+        );
+        let key = (got.clone(), want.clone());
+        if cyclic && !seen.insert(key.clone()) {
+            return Some(Asserted::Widened);
+        }
+        let result = self.asserted_inner(got, want, seen);
+        if cyclic {
+            seen.remove(&key);
+        }
+        result
+    }
+
+    fn asserted_inner(
+        &self,
+        got: &Ty,
+        want: &Ty,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> Option<Asserted> {
         // A box read at a promise is any promise the program boxes, each of
         // which settles through the view to what the assertion names, as a
         // promise asserted to another does. A promise of `unknown` settles
@@ -1841,7 +2081,7 @@ impl TypeRelation<'_> {
                 if g == w {
                     continue;
                 }
-                if matches!(**g, Ty::Unknown | Ty::Any) || self.asserted(g, w).is_some() {
+                if matches!(**g, Ty::Unknown | Ty::Any) || self.asserted_in(g, w, seen).is_some() {
                     self.a.value_views.write().unwrap().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
                 }
             }
@@ -1855,21 +2095,24 @@ impl TypeRelation<'_> {
         {
             return Some(Asserted::Instance(base));
         }
-        let each = |from: &Ty, to: &Ty| self.asserted(from, to).map(Box::new);
         match (got, want) {
             (Ty::Indexed { object, .. }, _)
                 if matches!(object.as_ref(), Ty::Iface(_) | Ty::Shape(_) | Ty::Class(_)) =>
             {
-                self.asserted(object, want)
+                self.asserted_in(object, want, seen)
             }
             (Ty::Opt(g, has), Ty::Opt(w, keeps)) if (!has.null || keeps.null) && (!has.undef || keeps.undef) => {
-                each(g, w).map(Asserted::Optional)
+                self.asserted_in(g, w, seen).map(|r| Asserted::Optional(Box::new(r)))
             }
-            (Ty::Opt(g, _), w) if !w.is_opt() => each(g, w).map(Asserted::Present),
-            (g, Ty::Opt(w, _)) if !g.is_opt() => self.asserted(g, w),
-            (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) => each(g, w).map(Asserted::Each),
+            (Ty::Opt(g, _), w) if !w.is_opt() => {
+                self.asserted_in(g, w, seen).map(|r| Asserted::Present(Box::new(r)))
+            }
+            (g, Ty::Opt(w, _)) if !g.is_opt() => self.asserted_in(g, w, seen),
+            (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) => {
+                self.asserted_in(g, w, seen).map(|r| Asserted::Each(Box::new(r)))
+            }
             (Ty::Array(g), Ty::Tuple(parts)) => {
-                parts.iter().map(|part| self.asserted(g, part)).collect::<Option<Vec<_>>>().map(Asserted::Positions)
+                parts.iter().map(|part| self.asserted_in(g, part, seen)).collect::<Option<Vec<_>>>().map(Asserted::Positions)
             }
             (Ty::TypedArray(prim), Ty::Tuple(parts))
                 if self.js_erased && !prim.is_big() && parts.iter().all(|p| p.is_num()) =>
@@ -1882,7 +2125,7 @@ impl TypeRelation<'_> {
             (Ty::Tuple(g), Ty::Tuple(w))
                 if g.len() == w.len() && g.required_count() == g.len() && w.required_count() == w.len() =>
             {
-                g.iter().zip(w.iter()).map(|(from, to)| self.asserted(from, to)).collect::<Option<Vec<_>>>().map(Asserted::Positions)
+                g.iter().zip(w.iter()).map(|(from, to)| self.asserted_in(from, to, seen)).collect::<Option<Vec<_>>>().map(Asserted::Positions)
             }
             // A `Function`, which says nothing of what it takes, asserted to
             // be a function of one signature: it is asked as an `unknown`
@@ -1891,7 +2134,7 @@ impl TypeRelation<'_> {
                 if !self.compatible(got, &Ty::Unknown) {
                     return None;
                 }
-                self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
+                self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
             }
             // A view read as a class that has its members: the object the
             // view is of is asked which class it is.
@@ -1901,7 +2144,7 @@ impl TypeRelation<'_> {
                 if !self.compatible(got, &Ty::Unknown) {
                     return None;
                 }
-                self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
+                self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
             }
             // A view read as a union of types that may stand behind it (e.g.
             // `ShapePrimitive` narrowed to `Circle | Ellipse | RoundedRectangle`):
@@ -1913,15 +2156,69 @@ impl TypeRelation<'_> {
                 if !self.compatible(got, &Ty::Unknown) {
                     return None;
                 }
-                self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
+                self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
             }
+            // A witness view (such as Effect's `Primitive`) asserted to a
+            // sum (such as a demoted `Exit`) whose underlying runtime object
+            // may implement both: prefer a direct narrowing member when one
+            // fits (e.g. `Failure<unknown, unknown>` into demoted `Result`),
+            // otherwise erase through `unknown`.
+            (Ty::Iface(_) | Ty::Shape(_), Ty::Sum(_))
+                if (matches!(got, Ty::Iface(_))
+                    || matches!(got, Ty::Shape(s) if self.can_view_interface(*s)))
+                    && self.compatible(got, &Ty::Unknown)
+                    && self.asserted_in(&Ty::Unknown, want, seen).is_some() =>
+            {
+                if let Some(direct) = self
+                    .members_of(want)
+                    .into_iter()
+                    .filter(|m| !matches!(m, Ty::Described | Ty::Null | Ty::Undef))
+                    .find(|m| self.narrowing_view_in(got, m, seen))
+                {
+                    Some(Asserted::Into(direct, Box::new(Asserted::Widened)))
+                } else {
+                    if let Ty::Shape(s) = got {
+                        self.viewed.borrow_mut().insert(*s);
+                    }
+                    self.asserted_in(&Ty::Unknown, want, seen)
+                        .map(|read| Asserted::Erased(Box::new(read)))
+                }
+            }
+            // An iterable/generator asserted to a `Set`: materialised by
+            // draining the generator into a fresh `Set` in `build/expr.rs`.
+            (Ty::Gen(a, ..), Ty::Set(b)) if self.compatible(a, b) => Some(Asserted::Widened),
             // A promise has nothing to test until it settles, so the test is
             // made where it is awaited: the pair is a value view, which every
             // read of a promise of the asserted type already asks about.
             (Ty::Promise(g), Ty::Promise(w)) => {
-                self.asserted(g, w)?;
+                self.asserted_in(g, w, seen)?;
                 if !self.type_level {
                     self.a.value_views.write().unwrap().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
+                }
+                Some(Asserted::Settled)
+            }
+            // A generator/iterator whose yielded/returned values are narrowed
+            // on consumption: record the generator value view so each step
+            // reads through `read_asserted`.
+            (Ty::Gen(gy, gr, gs), Ty::Gen(wy, wr, ws)) => {
+                self.asserted_in(gy, wy, seen)?;
+                if **wr != Ty::Void && **gr != Ty::Never {
+                    self.asserted_in(gr, wr, seen)?;
+                }
+                if !matches!(**gs, Ty::Any | Ty::Unknown | Ty::Void) && **ws != Ty::Never {
+                    self.asserted_in(ws, gs, seen)?;
+                }
+                if !self.type_level {
+                    let mut vv = self.a.value_views.write().unwrap();
+                    if gy != wy && **gy != Ty::Never && **gy != Ty::Void {
+                        vv.insert((ValueProducer::Generator, (**gy).clone(), (**wy).clone()));
+                    }
+                    if gr != wr && **gr != Ty::Never && **gr != Ty::Void && **wr != Ty::Void {
+                        vv.insert((ValueProducer::Generator, (**gr).clone(), (**wr).clone()));
+                    }
+                    if ws != gs && **ws != Ty::Never && **ws != Ty::Void && **gs != Ty::Void {
+                        vv.insert((ValueProducer::Generator, (**ws).clone(), (**gs).clone()));
+                    }
                 }
                 Some(Asserted::Settled)
             }
@@ -1931,9 +2228,9 @@ impl TypeRelation<'_> {
             (Ty::Sum(_), _)
                 if self.members_of(got).contains(&Ty::Described)
                     && self.compatible(got, &Ty::Unknown)
-                    && self.asserted(&Ty::Unknown, want).is_some() =>
+                    && self.asserted_in(&Ty::Unknown, want, seen).is_some() =>
             {
-                self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
+                self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
             }
             // A function asserted to another signature, `f as (url: string) =>
             // R` over one that takes a flag as well and answers more. The
@@ -1947,11 +2244,11 @@ impl TypeRelation<'_> {
                     && (w.unbounded_rest() || g.required_count() <= w.positional_count())
                     && (0..g.positional_count().max(w.positional_count())).all(|i| {
                         match (g.argument_type(i), w.argument_type(i)) {
-                            (Some(from), Some(to)) => self.compatible(&to, &from) || self.asserted(&to, &from).is_some(),
+                            (Some(from), Some(to)) => self.compatible(&to, &from) || self.asserted_in(&to, &from, seen).is_some(),
                             _ => true,
                         }
                     })
-                    && (w.ret == Ty::Void || self.compatible(&g.ret, &w.ret) || self.asserted(&g.ret, &w.ret).is_some()) =>
+                    && (w.ret == Ty::Void || self.compatible(&g.ret, &w.ret) || self.asserted_in(&g.ret, &w.ret, seen).is_some()) =>
             {
                 Some(Asserted::Widened)
             }
@@ -1966,10 +2263,12 @@ impl TypeRelation<'_> {
             {
                 Some(Asserted::Widened)
             }
-            // A single arm shape/class asserted into a discriminated union
+            // A single arm shape/interface asserted into a discriminated union
             // (e.g. `Success<A, E> as Result<A, never>`): match the arm carrying
-            // the same discriminant and assert into that arm.
-            (Ty::Shape(i), Ty::Union(u)) => {
+            // the same discriminant and assert into that arm; if it is a
+            // witness view with no matching discriminant (e.g. `Primitive` as
+            // `Exit`), erase through `unknown`.
+            (Ty::Shape(i) | Ty::Iface(i), Ty::Union(u)) => {
                 let info = &self.a.unions[*u as usize];
                 let tag = info.tag.clone();
                 let numeric = info.numeric;
@@ -2005,13 +2304,27 @@ impl TypeRelation<'_> {
                             })
                             .cloned()
                     });
-                members.into_iter().find_map(|(lit, owner)| {
+                let direct = members.into_iter().find_map(|(lit, owner)| {
                     if arm_tag.as_deref() != Some(lit.as_str()) {
                         return None;
                     }
                     let arm_ty = self.a.member_ty(&owner);
-                    self.asserted(got, &arm_ty).map(|read| Asserted::Into(arm_ty, Box::new(read)))
-                })
+                    self.asserted_in(got, &arm_ty, seen).map(|read| Asserted::Into(arm_ty, Box::new(read)))
+                });
+                if direct.is_some() {
+                    direct
+                } else if (matches!(got, Ty::Iface(_))
+                    || matches!(got, Ty::Shape(s) if self.can_view_interface(*s)))
+                    && self.compatible(got, &Ty::Unknown)
+                {
+                    let read = self.asserted_in(&Ty::Unknown, want, seen)?;
+                    if let Ty::Shape(s) = got {
+                        self.viewed.borrow_mut().insert(*s);
+                    }
+                    Some(Asserted::Erased(Box::new(read)))
+                } else {
+                    None
+                }
             }
             (Ty::Class(_), Ty::Union(u)) => {
                 let info = &self.a.unions[*u as usize];
@@ -2027,30 +2340,45 @@ impl TypeRelation<'_> {
                         return None;
                     }
                     let arm_ty = self.a.member_ty(&owner);
-                    self.asserted(got, &arm_ty).map(|read| Asserted::Into(arm_ty, Box::new(read)))
+                    self.asserted_in(got, &arm_ty, seen).map(|read| Asserted::Into(arm_ty, Box::new(read)))
                 })
             }
             // A value read as one member of a tagged type, `f as Handler`
             // where the handler is one arm of a union of signatures: the
-            // member it reads as is the one it goes under.
+            // member it reads as is the one it goes under. Prefer a direct
+            // match over an `Erased` fallback so concrete arms (e.g. `SomeImpl`
+            // into `Sum([Iface(None), Iface(Some)])`) always pick their own arm.
             (g, Ty::Sum(_)) if !matches!(g, Ty::Sum(_) | Ty::Union(_) | Ty::Unknown | Ty::Any | Ty::Described) => {
-                self.members_of(want).into_iter()
+                let mut fallback = None;
+                for member in self
+                    .members_of(want)
+                    .into_iter()
                     .filter(|member| !matches!(member, Ty::Described | Ty::Null | Ty::Undef))
-                    .find_map(|member| self.asserted(g, &member).map(|read| Asserted::Into(member, Box::new(read))))
+                {
+                    if let Some(read) = self.asserted_in(g, &member, seen) {
+                        if !matches!(read, Asserted::Erased(_)) {
+                            return Some(Asserted::Into(member, Box::new(read)));
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(Asserted::Into(member, Box::new(read)));
+                        }
+                    }
+                }
+                fallback
             }
             (Ty::Sum(_) | Ty::Union(_), _) => {
                 let members: Vec<(Ty, Asserted)> = self.members_of(got).into_iter()
                     .filter(|member| !matches!(member, Ty::Described | Ty::Null | Ty::Undef))
-                    .filter_map(|member| self.asserted(&member, want).map(|read| (member, read)))
+                    .filter_map(|member| self.asserted_in(&member, want, seen).map(|read| (member, read)))
                     .collect();
                 (!members.is_empty()).then_some(Asserted::Members(members))
             }
-            // A class or layout asserted to a view whose fields narrow what
-            // the object holds (e.g. `Error` as `{ code?: string }` when
-            // `Error.code` widened to `unknown`): the witness getter checks
-            // each narrowed field on read.
-            (Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_), Ty::Shape(_) | Ty::Iface(_))
-                if self.narrowing_view(got, want) =>
+            // A class, layout, or untyped record asserted to a view whose fields
+            // narrow what the object holds (e.g. `Error` as `{ code?: string }`
+            // when `Error.code` widened to `unknown`, or `Record<PropertyKey, any>`
+            // into a struct): the witness getter checks each narrowed field on read.
+            (Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Dict(_), Ty::Shape(_) | Ty::Iface(_))
+                if self.narrowing_view_in(got, want, seen) =>
             {
                 Some(Asserted::Widened)
             }
@@ -2062,7 +2390,9 @@ impl TypeRelation<'_> {
             {
                 if let Ty::Shape(v) = got {
                     if self.no_views
-                        || (self.a.union_shapes.contains(v) && !self.can_demote_union_shape(*v))
+                        || (!self.a.viewed.contains(v)
+                            && self.a.union_shapes.contains(v)
+                            && !self.can_demote_union_shape(*v))
                         || self.a.shapes.get(*v as usize).is_none_or(|sh| {
                             sh.fields.is_empty()
                                 || sh.null_proto
@@ -2076,7 +2406,65 @@ impl TypeRelation<'_> {
                 if !self.compatible(got, &Ty::Unknown) {
                     return None;
                 }
-                self.asserted(&Ty::Unknown, want).map(|read| Asserted::Erased(Box::new(read)))
+                self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
+            }
+            // An `Error` instance asserted to a shape/interface extending
+            // `Error` (e.g. `ServiceNotFoundError` after `Object.assign` /
+            // `Object.defineProperty`): native `Error` fields match and extra
+            // properties are read via `ts_error_get_prop`.
+            (Ty::Class(c), Ty::Shape(s) | Ty::Iface(s))
+                if c == "Error"
+                    && self.a.shapes.get(*s as usize).is_some_and(|sh| {
+                        !sh.fields.is_empty()
+                            && sh.fields.iter().all(|wf| {
+                                if let Some(t) = self.a.data_member(got, &wf.name) {
+                                    self.compatible(&t, &wf.ty) || self.asserted_in(&t, &wf.ty, seen).is_some()
+                                } else if let Some(sig) = self.a.bound_method(got, &wf.name) {
+                                    let mt = Ty::Fn(Arc::new(sig));
+                                    self.compatible(&mt, &wf.ty) || self.asserted_in(&mt, &wf.ty, seen).is_some()
+                                } else {
+                                    !matches!(wf.ty.inner(), Ty::Fn(_))
+                                        && (wf.optional
+                                            || wf.ty.is_opt()
+                                            || self.asserted_in(&Ty::Unknown, &wf.ty, seen).is_some())
+                                }
+                            })
+                    }) =>
+            {
+                Some(Asserted::Widened)
+            }
+            // An object, layout, collection, or union asserted to a structural
+            // interface (e.g. `if (isHash(self)) (self as Hash)[symbol]()`):
+            // erase through `unknown` so the interface witness dispatches via
+            // `described` at runtime.
+            (
+                Ty::Shape(_)
+                | Ty::Iface(_)
+                | Ty::Class(_)
+                | Ty::Map(..)
+                | Ty::Set(_)
+                | Ty::Array(_)
+                | Ty::ArrayMin(..)
+                | Ty::OpenTuple(_)
+                | Ty::Tuple(_)
+                | Ty::Dict(_),
+                Ty::Iface(_) | Ty::Shape(_),
+            ) if (matches!(want, Ty::Iface(_))
+                || matches!(want, Ty::Shape(w) if self.can_view_interface(*w)))
+                && !self.rebrand(got, want)
+                && !self.contradicts_literal_discriminant(got, want)
+                && self.compatible(got, &Ty::Unknown)
+                && self.asserted_in(&Ty::Unknown, want, seen).is_some() =>
+            {
+                if let Ty::Shape(w) = want {
+                    self.viewed.borrow_mut().insert(*w);
+                }
+                if let Ty::Shape(g) = got
+                    && self.can_view_interface(*g)
+                {
+                    self.viewed.borrow_mut().insert(*g);
+                }
+                self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
             }
             _ => None,
         }
@@ -2110,7 +2498,7 @@ impl TypeRelation<'_> {
             // A record of `unknown`s, which is what `"k" in u` leaves an
             // `unknown` as, read at a layout the way the `unknown` would
             // have been.
-            || (matches!(held, Ty::Dict(v) if **v == Ty::Unknown)
+            || (matches!(held, Ty::Dict(v) if matches!(**v, Ty::Unknown | Ty::Any))
                 && !matches!(want.inner(), Ty::Dict(_))
                 && self.a.reads_from_unknown(want))
             // `u as object`, and any sum of members `unknown` has: the tag
@@ -2148,7 +2536,45 @@ impl TypeRelation<'_> {
         self.satisfies_with(got, i, false)
     }
 
+    fn member_for(&self, got: &Ty, name: &str) -> Option<Ty> {
+        if let Some(t) = self.a.data_member(got, name) {
+            return Some(t);
+        }
+        if let Ty::Fn(sig) = got.inner() {
+            if let Some(s) = sig.properties
+                && let Some(sh) = self.a.shapes.get(s as usize)
+                && let Some(t) = sh.field(name).map(|(_, f)| f.ty.clone()).or_else(|| sh.accessed(name))
+            {
+                return Some(t);
+            }
+            if let Some(class) = crate::infer::class_constructed(sig) {
+                let mut cur = Some(class);
+                while let Some(k) = cur {
+                    if let Some(base_sig) = self.a.class_base_signatures.get(&k)
+                        && let Some(s) = base_sig.properties
+                        && let Some(sh) = self.a.shapes.get(s as usize)
+                        && let Some(t) = sh.field(name).map(|(_, f)| f.ty.clone()).or_else(|| sh.accessed(name))
+                    {
+                        return Some(t);
+                    }
+                    cur = self.a.classes.get(&k).and_then(|ci| ci.base.clone());
+                }
+            }
+        }
+        None
+    }
+
     fn satisfies_with(&self, got: &Ty, i: u32, narrowing: bool) -> bool {
+        self.satisfies_with_in(got, i, narrowing, &mut FxHashSet::default())
+    }
+
+    fn satisfies_with_in(
+        &self,
+        got: &Ty,
+        i: u32,
+        narrowing: bool,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> bool {
         let Some(sh) = self.a.shapes.get(i as usize) else {
             return false;
         };
@@ -2185,10 +2611,12 @@ impl TypeRelation<'_> {
                 // through the view lands in the value's own slot, and what
                 // that admits is the value's own type, which is what it
                 // was refused for being wider than before there were views.
-                return match self.a.data_member(got, &f.name) {
+                return match self.member_for(got, &f.name) {
                     Some(t) => self.compatible(&t, &f.ty)
                         || (narrowing
-                            && (self.compatible(&f.ty, &t) || matches!(t, Ty::Void | Ty::Undef))),
+                            && (self.compatible(&f.ty, &t)
+                                || matches!(t, Ty::Void | Ty::Undef)
+                                || self.asserted_in(&t, &f.ty, seen).is_some())),
                     // Absent is `undefined`, which is node's answer for a
                     // name node has not got either and not for one a record
                     // leaves out of what node answers.
@@ -2197,6 +2625,13 @@ impl TypeRelation<'_> {
                     // layout of options for having an `end`.
                     None => {
                         if let Ty::Dict(v) = got.inner()
+                            && narrowing
+                            && matches!(v.inner(), Ty::Unknown | Ty::Any)
+                        {
+                            self.compatible(&f.ty, &Ty::Unknown)
+                                || f.ty.is_opt()
+                                || self.asserted_in(&Ty::Unknown, &f.ty, seen).is_some()
+                        } else if let Ty::Dict(v) = got.inner()
                             && self.js_erased
                             && !narrowing
                         {
@@ -2221,14 +2656,20 @@ impl TypeRelation<'_> {
                     }
                 };
             };
-            if let Some(held) = self.a.data_member(got, &f.name)
+            if let Some(held) = self.member_for(got, &f.name)
                 && matches!(held.inner(), Ty::Fn(_))
             {
                 return self.compatible(&held, &f.ty)
-                    || (narrowing && self.compatible(&f.ty, &held));
+                    || (narrowing
+                        && (self.compatible(&f.ty, &held)
+                            || self.asserted_in(&held, &f.ty, seen).is_some()));
             }
             match self.a.bound_method(got, &f.name) {
-                Some(sig) => self.compatible(&Ty::Fn(Arc::new(sig)), f.ty.inner()),
+                Some(sig) => {
+                    let mt = Ty::Fn(Arc::new(sig));
+                    self.compatible(&mt, f.ty.inner())
+                        || (narrowing && self.asserted_in(&mt, f.ty.inner(), seen).is_some())
+                }
                 // A member the interface declared optional need not be there,
                 // which is the whole of what `flush?(): void` says. What it
                 // does not say is that something else may stand under the
@@ -2237,7 +2678,7 @@ impl TypeRelation<'_> {
                 // and skipped a `?.()` the value should have taken. The same
                 // member declared required is already refused here, so this
                 // only makes the two agree.
-                None => (narrowing && self.a.data_member(got, &f.name) == Some(Ty::Unknown))
+                None => (narrowing && self.member_for(got, &f.name) == Some(Ty::Unknown))
                     || (f.ty.is_opt() && !self.declares(got, &f.name)),
             }
         })

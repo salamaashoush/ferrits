@@ -529,7 +529,9 @@ impl<'a> Infer<'a> {
         let Some(ps) = ps else { return f(self) };
         let scope = self.own_type_params(ps);
         self.type_params.push(scope);
+        self.erased_depth += 1;
         let out = f(self);
+        self.erased_depth -= 1;
         self.type_params.pop();
         out
     }
@@ -604,6 +606,7 @@ impl<'a> Infer<'a> {
         let mut binds: Vec<Ty> = Vec::new();
         for (i, p) in params.items.iter().enumerate() {
             let mut from_default = false;
+            let mut narrow_body: Option<Ty> = None;
             let t = match &p.type_annotation {
                 _ if let Some(t) = forced.as_ref().and_then(|f| f.get(i)) => t.clone(),
                 // Inside a generic function's instance, the position says
@@ -638,6 +641,21 @@ impl<'a> Infer<'a> {
                         Some(c @ Ty::Class(_)) if self.compatible(&c, &t) => c,
                         _ => t,
                     },
+                    Some(erased @ (Ty::Unknown | Ty::Any)) => {
+                        if p.initializer.is_none()
+                            && let Some(concrete) = self.checked_parameter(&p.pattern)
+                            && !matches!(concrete, Ty::Unknown | Ty::Any | Ty::Never | Ty::Error | Ty::Void)
+                            && !concrete.refused()
+                        {
+                            let _ = self.compatible(&concrete, &erased);
+                            narrow_body = Some(concrete.clone());
+                            self.a.checked_param_narrows.insert(
+                                binding_pattern_node_id(&p.pattern),
+                                (erased.clone(), concrete),
+                            );
+                        }
+                        erased
+                    }
                     Some(t) => t,
                     None => match forwarded(params, &body) {
                         Some(declared) => declared.get(i).cloned().unwrap_or(Ty::Unknown),
@@ -700,11 +718,14 @@ impl<'a> Infer<'a> {
                 // `a + (b ?? 100)` read the `0` the call padded with.
                 None if p.optional => {
                     let t = t.opt_with(Nullish::UNDEF);
-                    binds.push(t.clone());
+                    let bind = narrow_body
+                        .map(|c| c.opt_with(Nullish::UNDEF))
+                        .unwrap_or_else(|| t.clone());
+                    binds.push(bind);
                     t
                 }
                 None => {
-                    binds.push(t.clone());
+                    binds.push(narrow_body.unwrap_or_else(|| t.clone()));
                     t
                 }
             };
@@ -1384,5 +1405,14 @@ fn reads_nothing(e: &Expression<'_>) -> bool {
         }
         Expression::TSSatisfiesExpression(s) => reads_nothing(&s.expression),
         _ => false,
+    }
+}
+
+fn binding_pattern_node_id(p: &BindingPattern<'_>) -> NodeId {
+    match p {
+        BindingPattern::BindingIdentifier(b) => b.node_id(),
+        BindingPattern::ObjectPattern(o) => o.node_id(),
+        BindingPattern::ArrayPattern(a) => a.node_id(),
+        BindingPattern::AssignmentPattern(a) => a.node_id(),
     }
 }

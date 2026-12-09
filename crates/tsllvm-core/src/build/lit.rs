@@ -3448,6 +3448,9 @@ impl<'a> Builder<'a> {
         if let Ty::Iface(view) = source_ty.inner() {
             return self.conditional_view_spread(sp, *view, shape, values, spread);
         }
+        if let Ty::Class(_) = source_ty.inner() {
+            return self.conditional_class_spread(sp, &source_ty, shape, values, spread, steps);
+        }
         let Ty::Shape(si) = source_ty.inner().clone() else {
             return err(self.file, sp.span, format!("spreading `{source_ty}` needs a declared layout"));
         };
@@ -3640,6 +3643,97 @@ impl<'a> Builder<'a> {
                 carried.iter().filter(|(j, _)| *j as usize / 32 == w).map(|(j, at)| (j % 32, *at)).collect();
             if !pairs.is_empty() {
                 spread.push((Operand::Copy(Place::Local(*word)), pairs));
+            }
+        }
+        Ok(())
+    }
+
+    /// Conditional spread of an optional class instance (`C | undefined`).
+    fn conditional_class_spread(
+        &mut self,
+        sp: &'a SpreadElement<'a>,
+        source_ty: &Ty,
+        shape: &crate::infer::Shape,
+        values: &mut [Option<Operand>],
+        spread: &mut Vec<(Operand, Vec<(u32, u32)>)>,
+        steps: &mut Vec<crate::mir::LogStep>,
+    ) -> R<()> {
+        let fields = self.a.enumerable_fields(source_ty).unwrap_or_default();
+        let carried: Vec<(u32, u32)> = fields
+            .iter()
+            .enumerate()
+            .filter_map(|(j, f)| shape.fields.iter().position(|g| g.name == f.name).map(|at| (j as u32, at as u32)))
+            .collect();
+        let mut held = Vec::new();
+        for (_, at) in &carried {
+            let want = &shape.fields[*at as usize];
+            let t = self.temp(want.ty.clone(), want.repr);
+            let start = values[*at as usize].clone().unwrap_or_else(|| zero_of(&want.ty, want.repr));
+            self.emit(StmtKind::Assign(Place::Local(t), RValue::Use(start)));
+            held.push(t);
+        }
+        let words: Vec<LocalId> = std::iter::repeat_with(|| {
+            let w = self.temp(Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(w), RValue::Use(Operand::Const(Const::Int(0)))));
+            w
+        })
+        .take(fields.len().div_ceil(32))
+        .collect();
+        let (there, done) = (self.fresh(), self.fresh());
+        let src = match sp.argument.without_parentheses() {
+            Expression::LogicalExpression(l) => {
+                let (rv, t, r) = self.expr(&l.left)?;
+                let test = self.materialise(rv, t.clone(), r);
+                let cond = self.truthy(test, &t);
+                self.terminate(Term::If { cond, then: there, else_: done });
+                self.start(there);
+                let (rv, t, r) = self.expr(&l.right)?;
+                self.materialise(rv, t, r)
+            }
+            other => {
+                let (rv, t, r) = self.expr(other)?;
+                let maybe = self.materialise(rv, t.clone(), r);
+                let absent = self.is_nullish(maybe.clone(), &t);
+                self.terminate(Term::If { cond: absent, then: done, else_: there });
+                self.start(there);
+                let (rv, t, r) = self.convert(RValue::Use(maybe), t, r, source_ty, Repr::F64);
+                self.materialise(rv, t, r)
+            }
+        };
+        for ((j, at), t) in carried.iter().zip(&held) {
+            let name = &fields[*j as usize].name;
+            let want = shape.fields[*at as usize].clone();
+            let Some((rv, ty, r)) = self.named_field_value(&src, source_ty, name, sp.span)? else {
+                return err(self.file, sp.span, format!("spreading `{source_ty}` cannot read `{name}`"));
+            };
+            let (rv, _, _) = self.convert(rv, ty, r, &want.ty, want.repr);
+            self.emit(StmtKind::Assign(Place::Local(*t), rv));
+            let word = words[*j as usize / 32];
+            let bit = Operand::Const(Const::Int(1i64 << (j % 32)));
+            let marked = self.into_temp(
+                RValue::Binary(BinOp::BitOr, Operand::Copy(Place::Local(word)), bit),
+                Ty::Num,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Assign(Place::Local(word), RValue::Use(marked)));
+        }
+        self.terminate(Term::Goto(done));
+        self.start(done);
+        for ((_, at), t) in carried.iter().zip(&held) {
+            values[*at as usize] = Some(Operand::Copy(Place::Local(*t)));
+        }
+        let mut placed: HashMap<usize, u32> = HashMap::default();
+        for (w, word) in words.iter().enumerate() {
+            let pairs: Vec<(u32, u32)> =
+                carried.iter().filter(|(j, _)| *j as usize / 32 == w).map(|(j, at)| (j % 32, *at)).collect();
+            if !pairs.is_empty() {
+                spread.push((Operand::Copy(Place::Local(*word)), pairs));
+                placed.insert(w, spread.len() as u32 - 1);
+            }
+        }
+        for (j, at) in &carried {
+            if let Some(word) = placed.get(&(*j as usize / 32)) {
+                steps.push(crate::mir::LogStep::Carried { word: *word, bit: *j % 32, field: *at });
             }
         }
         Ok(())

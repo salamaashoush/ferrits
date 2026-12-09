@@ -2194,10 +2194,14 @@ impl<'a> Infer<'a> {
             // The call signature and named members belong to the same value.
             // Keep the reserved member layout so heritage can fill it below.
             let outer_shape = self.cur_shape;
+            let outer_defining = self.defining_class.take();
+            let outer_class = self.cur_class.take();
             self.cur_shape = self.shape_by_name[file].get(name).copied();
             let callable = self.call_signature(&d.body.body);
             let brands = self.brands_of(&d.body.body);
             self.cur_shape = outer_shape;
+            self.defining_class = outer_defining;
+            self.cur_class = outer_class;
             if let Some(mut f) = callable {
                 if let Some(&idx) = self.shape_by_name[file].get(name)
                     && (f.properties.is_some() || !d.extends.is_empty())
@@ -2248,12 +2252,16 @@ impl<'a> Infer<'a> {
             let Some(&idx) = self.shape_by_name[file].get(name) else { continue };
             let methods = Self::all_methods(&d.body.body);
             let outer = self.cur_shape.replace(idx);
+            let outer_defining = self.defining_class.take();
+            let outer_class = self.cur_class.take();
             let index_value = self.signature_index(&d.body.body);
             if index_value.is_some() {
                 self.a.shapes[idx as usize].index_value = index_value.clone();
             }
             let mut fields = self.signature_fields(&d.body.body);
             self.cur_shape = outer;
+            self.defining_class = outer_defining;
+            self.cur_class = outer_class;
             let keys = js_key_order(fields.iter().map(|f| f.name.clone()).collect());
             fields.sort_by(layout_cmp);
             let sh = &mut self.a.shapes[idx as usize];
@@ -3293,6 +3301,8 @@ impl<'a> Infer<'a> {
         // made `T` an `unknown` a value of `B` does not fit.
         let mut out: HashMap<String, Ty> =
             params.iter().map(|p| (p.name.clone(), Ty::Unknown)).collect();
+        let depth = self.type_params.len();
+        self.any_type_params.retain(|(d, _)| *d <= depth);
         out = self.bind_own_params(&params, out, true);
         self.bind_own_params(&params, out, false)
     }
@@ -3319,10 +3329,14 @@ impl<'a> Infer<'a> {
                 None | Some(TSType::TSAnyKeyword(_)) => Ty::Unknown,
                 Some(c) => {
                     self.type_params.push(out.clone());
+                    self.erased_depth += 1;
+                    self.in_type_param_constraint += 1;
                     let hush = self.quiet || first;
                     let quiet = std::mem::replace(&mut self.quiet, hush);
                     let t = self.resolve(c);
                     self.quiet = quiet;
+                    self.in_type_param_constraint -= 1;
+                    self.erased_depth -= 1;
                     self.type_params.pop();
                     t
                 }
@@ -3355,6 +3369,7 @@ impl<'a> Infer<'a> {
         let pushed = scope.is_some();
         if let Some(s) = scope {
             self.type_params.push(s);
+            self.erased_depth += 1;
         }
         let ptys = self.param_types(params);
         let r = match ret {
@@ -3362,6 +3377,7 @@ impl<'a> Infer<'a> {
             None => Ty::Void,
         };
         if pushed {
+            self.erased_depth -= 1;
             self.type_params.pop();
         }
         let min = type_min_args(params, ptys.len());
@@ -4520,6 +4536,11 @@ impl<'a> Infer<'a> {
                     let with_spans: Vec<(Span, Ty)> =
                         members.iter().map(|m| (span, m.clone())).collect();
                     self.build_union(span, &with_spans)
+                        .or_else(|| {
+                            let deduped = self.dedup_tagged_union_members(span, &members)?;
+                            let ds: Vec<(Span, Ty)> = deduped.into_iter().map(|m| (span, m)).collect();
+                            self.build_union(span, &ds)
+                        })
                         .unwrap_or_else(|| make_sum(self, members))
                 } else {
                     make_sum(self, members)
@@ -4832,6 +4853,12 @@ impl<'a> Infer<'a> {
             return self.assemble_union(span, values);
         }
         let one = |me: &mut Self, name: &str| -> Ty {
+            if let Ty::OpenTuple(ot) = obj.peel_opt()
+                && let Ok(i) = name.parse::<usize>()
+                && i.to_string() == name
+            {
+                return ot.head.get(i).cloned().unwrap_or_else(|| ot.rest.clone());
+            }
             match obj.inner() {
                 Ty::Class(class) => match me.class_projection_member(obj, name) {
                     Some(member) => member.type_and_repr().0,
@@ -4963,7 +4990,7 @@ impl<'a> Infer<'a> {
                 self.assemble_union(span, u)
             }
             Ty::Str | Ty::Symbol => match obj.inner() {
-                Ty::Dict(v) => (**v).clone().opt(),
+                Ty::Dict(v) => (**v).clone(),
                 Ty::Unknown => Ty::Unknown,
                 Ty::Never => Ty::Never,
                 other => {
@@ -4976,6 +5003,19 @@ impl<'a> Infer<'a> {
             // over an `as const` array is the idiom this exists for, and it is
             // a type-level read rather than one at an index: what comes out is
             // every element the type admits and never the absent case.
+            Ty::NumSet(indices) if matches!(obj.peel_opt(), Ty::OpenTuple(_)) => {
+                let Ty::OpenTuple(ot) = obj.peel_opt() else { unreachable!() };
+                let mut union = UnionParts::default();
+                for &index in indices {
+                    let element = if index >= 0 {
+                        ot.head.get(index as usize).cloned().unwrap_or_else(|| ot.rest.clone())
+                    } else {
+                        ot.rest.clone()
+                    };
+                    self.collect_member(element, &mut union);
+                }
+                self.assemble_union(span, union)
+            }
             Ty::NumSet(indices) if matches!(obj.inner(), Ty::Tuple(_)) => {
                 let Ty::Tuple(items) = obj.inner() else { unreachable!() };
                 let mut union = UnionParts::default();
@@ -5071,33 +5111,102 @@ impl<'a> Infer<'a> {
         if m.name_type.is_some() { return None; }
         let TSType::TSTypeOperatorType(op) = &m.constraint else { return None };
         if op.operator != TSTypeOperatorOperator::Keyof { return None; }
-        let TSType::TSTypeReference(reference) = &op.type_annotation else { return None };
-        if reference.type_arguments.is_some() { return None; }
-        let TSTypeName::IdentifierReference(id) = &reference.type_name else { return None };
-        let source = self.type_params.iter().rev().find_map(|scope| scope.get(id.name.as_str()))?.clone();
-        let keys: Vec<Ty> = match &source {
-            Ty::Array(_) => vec![Ty::Num],
-            Ty::Tuple(items) => (0..items.len()).map(|i| Ty::StrLit(i.to_string())).collect(),
-            _ => return None,
+        let source = match &op.type_annotation {
+            TSType::TSTypeReference(reference) if reference.type_arguments.is_none() => {
+                if let TSTypeName::IdentifierReference(id) = &reference.type_name {
+                    self.type_params
+                        .iter()
+                        .rev()
+                        .find_map(|scope| scope.get(id.name.as_str()))
+                        .cloned()
+                        .unwrap_or_else(|| self.resolve(&op.type_annotation))
+                } else {
+                    self.resolve(&op.type_annotation)
+                }
+            }
+            _ => self.resolve(&op.type_annotation),
         };
-        let mut result = crate::ty::TupleTy::default();
-        for (i, key) in keys.into_iter().enumerate() {
-            let source_optional = matches!(&source, Ty::Tuple(items) if items.is_optional(i));
-            let optional = match m.optional {
-                Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => true,
-                Some(TSMappedTypeModifierOperator::Minus) => false,
-                None => source_optional,
-            };
-            let mut scope = HashMap::default();
-            scope.insert(m.key.name.as_str().to_string(), key);
-            self.type_params.push(scope);
-            let preserve_undefined = matches!(&source, Ty::Tuple(_)) && !source_optional;
-            let value = self.mapped_value(m, preserve_undefined);
-            self.type_params.pop();
-            if matches!(&source, Ty::Array(_)) { return Some(Ty::Array(Arc::new(value))); }
-            result.push(if optional { value.opt() } else { value }, optional);
+        match source.peel_opt() {
+            Ty::Array(_) => {
+                let mut scope = HashMap::default();
+                scope.insert(m.key.name.as_str().to_string(), Ty::Num);
+                self.type_params.push(scope);
+                let value = self.mapped_value(m, false);
+                self.type_params.pop();
+                Some(Ty::Array(Arc::new(value)))
+            }
+            Ty::ArrayMin(_, min) => {
+                let min = *min;
+                let mut scope = HashMap::default();
+                scope.insert(m.key.name.as_str().to_string(), Ty::Num);
+                self.type_params.push(scope);
+                let value = self.mapped_value(m, false);
+                self.type_params.pop();
+                Some(if min > 0 {
+                    Ty::ArrayMin(Arc::new(Ty::Array(Arc::new(value))), min)
+                } else {
+                    Ty::Array(Arc::new(value))
+                })
+            }
+            Ty::Tuple(items) => {
+                let items = items.clone();
+                let mut result = crate::ty::TupleTy::default();
+                for i in 0..items.len() {
+                    let source_optional = items.is_optional(i);
+                    let optional = match m.optional {
+                        Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => true,
+                        Some(TSMappedTypeModifierOperator::Minus) => false,
+                        None => source_optional,
+                    };
+                    let mut scope = HashMap::default();
+                    scope.insert(m.key.name.as_str().to_string(), Ty::StrLit(i.to_string()));
+                    self.type_params.push(scope);
+                    let preserve_undefined = !source_optional;
+                    let value = self.mapped_value(m, preserve_undefined);
+                    self.type_params.pop();
+                    result.push(if optional { value.opt() } else { value }, optional);
+                }
+                Some(Ty::Tuple(result))
+            }
+            Ty::OpenTuple(ot) => {
+                let ot = std::sync::Arc::clone(ot);
+                let mut builder = TupleBuilder::default();
+                for i in 0..ot.head.len() {
+                    let source_optional = ot.head.is_optional(i);
+                    let optional = match m.optional {
+                        Some(TSMappedTypeModifierOperator::True | TSMappedTypeModifierOperator::Plus) => true,
+                        Some(TSMappedTypeModifierOperator::Minus) => false,
+                        None => source_optional,
+                    };
+                    let mut scope = HashMap::default();
+                    scope.insert(m.key.name.as_str().to_string(), Ty::StrLit(i.to_string()));
+                    self.type_params.push(scope);
+                    let preserve_undefined = !source_optional;
+                    let value = self.mapped_value(m, preserve_undefined);
+                    self.type_params.pop();
+                    builder.push(if optional { value.opt() } else { value }, optional);
+                }
+                let mut scope = HashMap::default();
+                scope.insert(m.key.name.as_str().to_string(), Ty::Num);
+                self.type_params.push(scope);
+                let rest_val = self.mapped_value(m, false);
+                self.type_params.pop();
+                let extra_min = ot.min_len.saturating_sub(ot.head.required_count());
+                let spread = if extra_min > 0 {
+                    Ty::ArrayMin(Arc::new(Ty::Array(Arc::new(rest_val))), extra_min)
+                } else {
+                    Ty::Array(Arc::new(rest_val))
+                };
+                if self.spread_into_tuple(&mut builder, &spread).is_err() {
+                    return None;
+                }
+                match self.close_tuple(builder) {
+                    Ok(ty) => Some(ty),
+                    Err((_, fallback)) => Some(Ty::Tuple(fallback)),
+                }
+            }
+            _ => None,
         }
-        Some(Ty::Tuple(result))
     }
 
     fn mapped_keys(&self, keys: &Ty) -> Option<Vec<(Option<String>, Ty)>> {
@@ -5125,7 +5234,10 @@ impl<'a> Infer<'a> {
             TSType::TSTypeOperatorType(op) if op.operator == TSTypeOperatorOperator::Keyof => Some(self.resolve(&op.type_annotation)),
             _ => None,
         };
-        let keys = self.resolve(&m.constraint);
+        let mut keys = self.resolve(&m.constraint);
+        if keys == Ty::Unknown && self.erased_depth > 0 {
+            keys = Ty::Str;
+        }
         let Some(keys) = self.mapped_keys(&keys) else {
             self.err(m.span, format!("a mapped type's keys have to be names, got `{}`", self.a.show(&keys)));
             return Ty::Error;
@@ -5233,6 +5345,7 @@ impl<'a> Infer<'a> {
         let file = home as usize;
 
         if let Some(g) = self.generic_aliases[file].get(name).cloned() {
+            let no_written_args = written.count() == 0;
             let Some(args) = self.bind_type_args(span, name, g.file, &g.params, written)
             else {
                 return Ty::Error;
@@ -5313,7 +5426,9 @@ impl<'a> Infer<'a> {
                 name.to_string(),
                 g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect(),
             );
-            if let Some(ty) = self.instantiations.get(&id) {
+            if let Some(ty) = self.instantiations.get(&id)
+                && !(self.erased_depth > 0 && matches!(ty, Ty::Never))
+            {
                 return match ty {
                     Ty::Shape(i) | Ty::Iface(i) => {
                         if self.a.shapes[*i as usize].fields.is_empty() {
@@ -5377,7 +5492,11 @@ impl<'a> Infer<'a> {
             let save = self.file;
             self.file = g.file;
             self.type_params.push(args);
+            let saved_erased = no_written_args.then(|| std::mem::replace(&mut self.erased_depth, 0));
             let t = self.resolve(g.body);
+            if let Some(erased) = saved_erased {
+                self.erased_depth = erased;
+            }
             self.type_params.pop();
             self.file = save;
             let key_unnamed = self.key_unnamed;
@@ -5410,6 +5529,7 @@ impl<'a> Infer<'a> {
                     && !self.member_read_pending
                     && self.errors.len() == errs_before
                     && answer != Ty::Error
+                    && self.erased_depth == 0
                 {
                     if let Some(log) = &mut self.fresh_instances {
                         log.push(id.clone());
@@ -5423,6 +5543,7 @@ impl<'a> Infer<'a> {
                 && !self.member_read_pending
                 && self.errors.len() == errs_before
                 && t != Ty::Error
+                && self.erased_depth == 0
                 && self.instances_held.values().all(|(_, sum)| sum.is_none());
             let Some(idx) = reserved else {
                 if can_cache {
@@ -5536,6 +5657,8 @@ impl<'a> Infer<'a> {
         // signature once filled, with this reservation holding its members.
         {
             let save = self.file;
+            let save_defining = self.defining_class.take();
+            let save_class = self.cur_class.take();
             self.file = from;
             self.type_params.push(args.clone());
             let outer_unfilled = std::mem::take(&mut self.base_unfilled);
@@ -5565,7 +5688,7 @@ impl<'a> Infer<'a> {
             if let Some(f) = &mut callable
                 && !d.extends.is_empty()
             {
-                let (mut fields, _, _) = self.inherited_fields(&d.extends);
+                let (mut fields, _, _) = self.inherited_fields(&d.extends, idx);
                 if let Some(properties) = f.properties {
                     for own in self.a.shapes[properties as usize].fields.clone() {
                         match fields.iter_mut().find(|field| field.name == own.name) {
@@ -5579,6 +5702,8 @@ impl<'a> Infer<'a> {
                 }
             }
             self.cur_shape = outer_shape;
+            self.cur_class = save_class;
+            self.defining_class = save_defining;
             self.type_params.pop();
             self.file = save;
             let provisional = self.base_unfilled || self.key_unnamed;
@@ -5608,6 +5733,8 @@ impl<'a> Infer<'a> {
         // The body names types in its own file's scope, which is not the
         // scope of whoever wrote the arguments.
         let save = self.file;
+        let save_defining = self.defining_class.take();
+        let save_class = self.cur_class.take();
         self.file = from;
         self.type_params.push(args);
         // The bases, resolved here rather than refused. Inside the scope the
@@ -5617,7 +5744,7 @@ impl<'a> Infer<'a> {
         // plain ones: the arguments do not exist until there is a use.
         let outer_unfilled = std::mem::take(&mut self.base_unfilled);
         let outer_unnamed = std::mem::take(&mut self.key_unnamed);
-        let (inherited, inherited_brands, inherited_index) = self.inherited_fields(&d.extends);
+        let (inherited, inherited_brands, inherited_index) = self.inherited_fields(&d.extends, idx);
         let value = if inherited.is_empty() && inherited_index.is_none() { self.index_value(&d.body.body) } else { None };
         let built = match value {
             Some(v) => Some(Ty::Dict(Arc::new(v))),
@@ -5675,6 +5802,8 @@ impl<'a> Infer<'a> {
         self.base_unfilled = outer_unfilled || self.base_unfilled;
         self.key_unnamed = outer_unnamed || self.key_unnamed;
         self.type_params.pop();
+        self.cur_class = save_class;
+        self.defining_class = save_defining;
         self.file = save;
         self.active_generic_shapes.pop();
         let ty = built.unwrap_or_else(|| self.a.shape_ty(idx));
@@ -5745,7 +5874,11 @@ impl<'a> Infer<'a> {
     /// imported `$ZodType` are both a type reference and neither is a name in
     /// this file's interface table. A clause that does not resolve to a layout
     /// contributes nothing and says so once.
-    fn inherited_fields(&mut self, extends: &'a [TSInterfaceHeritage<'a>]) -> (Vec<Field>, Vec<Ty>, Option<Ty>) {
+    fn inherited_fields(
+        &mut self,
+        extends: &'a [TSInterfaceHeritage<'a>],
+        target_idx: u32,
+    ) -> (Vec<Field>, Vec<Ty>, Option<Ty>) {
         let mut out: Vec<Field> = Vec::new();
         let mut brands: Vec<Ty> = Vec::new();
         let mut index_value = None;
@@ -5763,7 +5896,19 @@ impl<'a> Infer<'a> {
                 self.base_unfilled = true;
             }
             index_value = self.merge_index_value(index_value, self.a.shapes[bi as usize].index_value.clone(), heritage.span);
-            for f in self.a.shapes[bi as usize].fields.clone() {
+            let mut base_fields = self.a.shapes[bi as usize].fields.clone();
+            let base_this = self.this_origins_of(bi);
+            if bi != target_idx && !base_this.is_empty() {
+                let target = self.shape_ty(target_idx);
+                let mut memo = HashMap::default();
+                for f in &mut base_fields {
+                    if self.ty_mentions_any_shape(&f.ty, &base_this, &mut HashSet::default()) {
+                        f.ty = self.rebind_this_shapes(&f.ty, &base_this, &target, &mut memo);
+                    }
+                }
+                self.shapes_with_this.insert(target_idx);
+            }
+            for f in base_fields {
                 match out.iter().position(|b: &Field| b.name == f.name) {
                     Some(i) => out[i] = f,
                     None => out.push(f),
@@ -5888,6 +6033,8 @@ impl<'a> Infer<'a> {
             );
             return None;
         }
+        let next_depth = self.type_params.len() + 1;
+        self.any_type_params.retain(|(d, _)| *d < next_depth);
         let mut out: HashMap<String, Ty> = HashMap::default();
         for (i, p) in params.iter().enumerate() {
             // A default and a constraint are the declaration's own syntax, so
@@ -5899,7 +6046,9 @@ impl<'a> Infer<'a> {
                 let save = me.file;
                 me.file = home;
                 me.type_params.push(out.clone());
+                me.in_type_param_constraint += 1;
                 let ty = me.resolve(t);
+                me.in_type_param_constraint -= 1;
                 me.type_params.pop();
                 me.file = save;
                 ty
@@ -5913,14 +6062,35 @@ impl<'a> Infer<'a> {
                 // declaration accepts. Without this the argument would be
                 // `unknown`, which satisfies no constraint and makes every use
                 // of it inside the body an error about the wrong thing.
-                (true, _, Some(c)) if any => in_scope(self, c, &out),
+                (true, _, Some(c)) if any => {
+                    let c_ty = in_scope(self, c, &out);
+                    let phantom = matches!(
+                        c_ty.inner(),
+                        Ty::Shape(s) | Ty::Iface(s)
+                            if self.a.shapes.get(*s as usize).is_some_and(|sh| {
+                                !sh.fields.is_empty()
+                                    && sh.fields.iter().all(|f| f.name.starts_with('~'))
+                            })
+                    );
+                    if phantom {
+                        self.any_type_params.push((next_depth, p.name.clone()));
+                        Ty::Unknown
+                    } else {
+                        c_ty
+                    }
+                }
                 // The same sentence for a parameter with nothing to fall back
                 // to. What a type argument that does not matter is, when the
                 // declaration says nothing about it, is `unknown`: the type
                 // the parameter already has where no argument is written at
                 // all, and the one the refusal points at. A value that lands
-                // in one still cannot be read without a test.
-                (true, _, None) if any => Ty::Unknown,
+                // in one still cannot be read without a test. Remember that
+                // it came from `any` so conditional types like `Entry<any>`'s
+                // `[R] extends [Request<infer _A, ...>]` evaluate with `any`.
+                (true, _, None) if any => {
+                    self.any_type_params.push((next_depth, p.name.clone()));
+                    Ty::Unknown
+                }
                 (true, _, _) => written.get(self, i).unwrap_or(Ty::Error),
                 // The same thing said as a default rather than at a use.
                 // `E extends Env = any` is a declaration declining to repeat
@@ -6452,6 +6622,674 @@ impl<'a> Infer<'a> {
             return Some(Ty::Union(u as u32));
         }
         Some(Ty::Union(self.a.push_union(UnionInfo { tag, members: list, numeric })))
+    }
+
+    /// Merge duplicate-tag members of a tagged union (such as
+    /// `Result<A, never> | Result<never, E>` where both arms contribute a
+    /// `"Success"` shape and a `"Failure"` shape) so `build_union` produces a
+    /// clean discriminated `Ty::Union` instead of falling back to an inflated
+    /// `Ty::Sum`.
+    fn dedup_tagged_union_members(&mut self, span: Span, members: &[Ty]) -> Option<Vec<Ty>> {
+        if members.len() < 3 {
+            return None;
+        }
+        let owners: Vec<FieldOwner> = members
+            .iter()
+            .map(|t| match t {
+                Ty::Shape(i) => FieldOwner::Shape(*i),
+                Ty::Class(c) => FieldOwner::Class(c.clone()),
+                _ => unreachable!("dedup_tagged_union_members takes object members only"),
+            })
+            .collect();
+        let fields: Vec<&[Field]> = owners.iter().map(|o| self.a.member_fields(o)).collect();
+        let field_of = |at: usize, name: &str| -> Option<&Field> {
+            fields[at].iter().find(|f| f.name == name)
+        };
+        let mut candidates: Vec<String> = fields[0]
+            .iter()
+            .filter(|f| tag_literal(&f.ty).is_some())
+            .map(|f| f.name.clone())
+            .collect();
+        candidates.retain(|name| {
+            let mut distinct: Vec<String> = Vec::new();
+            for at in 0..owners.len() {
+                let Some(f) = field_of(at, name) else { return false };
+                let Some(v) = tag_literal(&f.ty) else { return false };
+                if !distinct.contains(&v) {
+                    distinct.push(v);
+                }
+            }
+            distinct.len() >= 2 && distinct.len() < owners.len()
+        });
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort();
+        let tag = if candidates.iter().any(|c| c == "_tag") {
+            "_tag".to_string()
+        } else {
+            candidates.into_iter().next()?
+        };
+        let mut groups: Vec<(String, Vec<Ty>)> = Vec::new();
+        for (at, m) in members.iter().enumerate() {
+            let v = tag_literal(&field_of(at, &tag)?.ty)?;
+            if let Some((_, g)) = groups.iter_mut().find(|(k, _)| *k == v) {
+                g.push(m.clone());
+            } else {
+                groups.push((v, vec![m.clone()]));
+            }
+        }
+        let mut out: Vec<Ty> = Vec::with_capacity(groups.len());
+        for (_, group) in groups {
+            if group.len() == 1 {
+                out.push(group.into_iter().next()?);
+                continue;
+            }
+            let mut shape_ids: Vec<u32> = Vec::with_capacity(group.len());
+            for m in &group {
+                match m {
+                    Ty::Shape(i) | Ty::Iface(i) => shape_ids.push(*i),
+                    _ => return None,
+                }
+            }
+            out.push(self.merge_same_tag_shapes(span, &shape_ids, 0)?);
+        }
+        Some(out)
+    }
+
+    fn merge_same_tag_shapes(&mut self, span: Span, shape_ids: &[u32], depth: u8) -> Option<Ty> {
+        if depth > 2 || shape_ids.is_empty() {
+            return None;
+        }
+        let first = self.a.shapes.get(shape_ids[0] as usize)?.clone();
+        let shapes: Vec<Shape> = shape_ids
+            .iter()
+            .map(|&i| self.a.shapes.get(i as usize).cloned())
+            .collect::<Option<Vec<_>>>()?;
+        for s in &shapes[1..] {
+            if s.fields.len() != first.fields.len()
+                || s.iface != first.iface
+                || s.index_value != first.index_value
+                || s.brands != first.brands
+            {
+                return None;
+            }
+            if !s.fields.iter().zip(&first.fields).all(|(a, b)| a.name == b.name && a.optional == b.optional) {
+                return None;
+            }
+        }
+        // If one existing shape already subsumes every other shape in the group
+        // (differing only where the others hold `never`), reuse it directly.
+        for (wi, winner) in shapes.iter().enumerate() {
+            let subsumes = shapes.iter().all(|other| {
+                other.fields.iter().zip(&winner.fields).all(|(o, w)| o.ty == w.ty || o.ty == Ty::Never)
+            });
+            if subsumes {
+                return Some(self.a.shape_ty(shape_ids[wi]));
+            }
+        }
+        let mut merged_fields: Vec<Field> = Vec::with_capacity(first.fields.len());
+        for k in 0..first.fields.len() {
+            let mut tys: Vec<Ty> = Vec::with_capacity(shapes.len());
+            for s in &shapes {
+                let t = &s.fields[k].ty;
+                if !tys.contains(t) {
+                    tys.push(t.clone());
+                }
+            }
+            let merged_ty = if tys.len() == 1 {
+                tys.pop()?
+            } else {
+                let non_never: Vec<Ty> = tys.into_iter().filter(|t| *t != Ty::Never).collect();
+                if non_never.is_empty() {
+                    Ty::Never
+                } else if non_never.len() == 1 {
+                    non_never.into_iter().next()?
+                } else if non_never.iter().all(|t| matches!(t.peel_opt(), Ty::Shape(_) | Ty::Iface(_))) {
+                    let mut nullish = crate::ty::Nullish::default();
+                    let mut sub_ids: Vec<u32> = Vec::with_capacity(non_never.len());
+                    for t in &non_never {
+                        if let Some(n) = t.nullish() {
+                            nullish = nullish.union(n);
+                        }
+                        match t.peel_opt() {
+                            Ty::Shape(i) | Ty::Iface(i) => sub_ids.push(*i),
+                            _ => unreachable!(),
+                        }
+                    }
+                    if let Some(sub) = self.merge_same_tag_shapes(span, &sub_ids, depth + 1) {
+                        if nullish.null || nullish.undef {
+                            sub.opt_with(nullish)
+                        } else {
+                            sub
+                        }
+                    } else {
+                        let mut parts = UnionParts::default();
+                        for t in non_never {
+                            self.collect_member(t, &mut parts);
+                        }
+                        self.assemble_union(span, parts)
+                    }
+                } else if non_never.iter().all(|t| matches!(t, Ty::Fn(_))) {
+                    let fns: Vec<&crate::ty::FnTy> = non_never
+                        .iter()
+                        .filter_map(|t| match t {
+                            Ty::Fn(f) => Some(f.as_ref()),
+                            _ => None,
+                        })
+                        .collect();
+                    let f0 = fns[0];
+                    if !fns.iter().all(|f| {
+                        f.params.len() == f0.params.len()
+                            && f.construct == f0.construct
+                            && f.rest == f0.rest
+                            && f.min_args == f0.min_args
+                            && f.this_param == f0.this_param
+                            && f.properties == f0.properties
+                    }) {
+                        return None;
+                    }
+                    let mut mparams = Vec::with_capacity(f0.params.len());
+                    for pi in 0..f0.params.len() {
+                        let mut pts: Vec<Ty> = Vec::new();
+                        for f in &fns {
+                            let pt = &f.params[pi];
+                            if !pts.contains(pt) {
+                                pts.push(pt.clone());
+                            }
+                        }
+                        let non_nev: Vec<Ty> = pts.into_iter().filter(|t| *t != Ty::Never).collect();
+                        let pty = if non_nev.is_empty() {
+                            Ty::Never
+                        } else if non_nev.len() == 1 {
+                            non_nev.into_iter().next()?
+                        } else {
+                            return None;
+                        };
+                        mparams.push(pty);
+                    }
+                    let mut rets: Vec<Ty> = Vec::new();
+                    for f in &fns {
+                        if !rets.contains(&f.ret) {
+                            rets.push(f.ret.clone());
+                        }
+                    }
+                    let non_nev_rets: Vec<Ty> = rets.into_iter().filter(|t| *t != Ty::Never).collect();
+                    let mret = if non_nev_rets.is_empty() {
+                        Ty::Never
+                    } else if non_nev_rets.len() == 1 {
+                        non_nev_rets.into_iter().next()?
+                    } else if depth < 2
+                        && non_nev_rets.iter().all(|t| matches!(t.peel_opt(), Ty::Shape(_) | Ty::Iface(_)))
+                    {
+                        let mut nullish = crate::ty::Nullish::default();
+                        let mut rids: Vec<u32> = Vec::with_capacity(non_nev_rets.len());
+                        for t in &non_nev_rets {
+                            if let Some(n) = t.nullish() {
+                                nullish = nullish.union(n);
+                            }
+                            match t.peel_opt() {
+                                Ty::Shape(i) | Ty::Iface(i) => rids.push(*i),
+                                _ => unreachable!(),
+                            }
+                        }
+                        if let Some(sub) = self.merge_same_tag_shapes(span, &rids, depth + 1) {
+                            if nullish.null || nullish.undef {
+                                sub.opt_with(nullish)
+                            } else {
+                                sub
+                            }
+                        } else {
+                            let mut parts = UnionParts::default();
+                            for t in non_nev_rets {
+                                self.collect_member(t, &mut parts);
+                            }
+                            self.assemble_union(span, parts)
+                        }
+                    } else {
+                        let mut parts = UnionParts::default();
+                        for t in non_nev_rets {
+                            self.collect_member(t, &mut parts);
+                        }
+                        self.assemble_union(span, parts)
+                    };
+                    let mut mf = f0.clone();
+                    mf.params = mparams;
+                    mf.ret = mret;
+                    Ty::Fn(Arc::new(mf))
+                } else {
+                    let mut parts = UnionParts::default();
+                    for t in non_never {
+                        self.collect_member(t, &mut parts);
+                    }
+                    self.assemble_union(span, parts)
+                }
+            };
+            if merged_ty == Ty::Error {
+                return None;
+            }
+            if let Ty::Sum(si) = &merged_ty
+                && crate::ty::sum_slots(&self.a.sums[*si as usize].members).is_none()
+            {
+                return None;
+            }
+            let mut mf = first.fields[k].clone();
+            mf.ty = merged_ty;
+            merged_fields.push(mf);
+        }
+        let idx = self.intern_layout(
+            merged_fields,
+            LayoutOptions {
+                iface: first.iface,
+                index_value: first.index_value,
+                brands: first.brands,
+                spelled: true,
+                ..Default::default()
+            },
+        );
+        if let Some(name) = first.name {
+            self.a.shapes[idx as usize].name.get_or_insert(name);
+        }
+        Some(self.a.shape_ty(idx))
+    }
+
+    /// Resolve a `TSConditionalType`, handling `ReadonlyArray<infer A>`,
+    /// `Iterable<infer A>`, and `NonEmptyReadonlyArray<any>` directly on
+    /// `Ty::ArrayMin`, `Ty::OpenTuple`, and `Ty::Gen`, and guarding erased
+    /// generic bounds against spurious collapse to `Ty::Never`.
+    fn resolve_conditional_type(&mut self, c: &'a TSConditionalType<'a>, t: &'a TSType<'a>) -> Ty {
+        if let Some(direct) = self.try_direct_iterable_conditional(c) {
+            return direct;
+        }
+        let ty = self.checked_type_node(t);
+        if ty == Ty::Never && self.erased_depth > 0 {
+            return self.eval_erased_conditional_fallback(c, t);
+        }
+        ty
+    }
+
+    fn try_direct_iterable_conditional(&mut self, c: &'a TSConditionalType<'a>) -> Option<Ty> {
+        let mut ext = &c.extends_type;
+        loop {
+            match ext {
+                TSType::TSParenthesizedType(p) => ext = &p.type_annotation,
+                TSType::TSTypeOperatorType(o) if o.operator == TSTypeOperatorOperator::Readonly => {
+                    ext = &o.type_annotation;
+                }
+                _ => break,
+            }
+        }
+        let TSType::TSTypeReference(r) = ext else { return None };
+        let rname = match &r.type_name {
+            TSTypeName::IdentifierReference(id) => id.name.as_str(),
+            TSTypeName::QualifiedName(q) => q.right.name.as_str(),
+            TSTypeName::ThisExpression(_) => return None,
+        };
+        let args = r.type_arguments.as_ref()?;
+        if args.params.len() != 1 {
+            return None;
+        }
+        enum Pattern<'b> {
+            ReadonlyArrayInfer(&'b str),
+            IterableInfer(&'b str),
+            NonEmptyArray,
+        }
+        let pattern = match (rname, &args.params[0]) {
+            ("ReadonlyArray" | "Array", TSType::TSInferType(inf)) if inf.type_parameter.constraint.is_none() => {
+                Pattern::ReadonlyArrayInfer(inf.type_parameter.name.name.as_str())
+            }
+            ("Iterable", TSType::TSInferType(inf)) if inf.type_parameter.constraint.is_none() => {
+                Pattern::IterableInfer(inf.type_parameter.name.name.as_str())
+            }
+            ("NonEmptyReadonlyArray" | "NonEmptyArray", TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_)) => {
+                Pattern::NonEmptyArray
+            }
+            _ => return None,
+        };
+        let mark = self.error_mark();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let check_ty = self.resolve(&c.check_type);
+        let errored = self.error_mark() != mark;
+        if errored {
+            self.rollback_errors(mark);
+        }
+        self.quiet = quiet;
+        if errored || check_ty.is_opt() || matches!(check_ty, Ty::Never | Ty::Error | Ty::Unknown | Ty::Any | Ty::Sum(_) | Ty::Union(_)) {
+            return None;
+        }
+        let join_elems = |me: &mut Self, elems: &[Ty], extra: Option<&Ty>| -> Ty {
+            let mut parts = UnionParts::default();
+            for e in elems {
+                me.collect_member(e.clone(), &mut parts);
+            }
+            if let Some(r) = extra {
+                me.collect_member(r.clone(), &mut parts);
+            }
+            me.assemble_union(c.span, parts)
+        };
+        match pattern {
+            Pattern::ReadonlyArrayInfer(infer_name) => {
+                let matched = match &check_ty {
+                    Ty::Array(e) => Some((**e).clone()),
+                    Ty::ArrayMin(inner, _) => match inner.inner() {
+                        Ty::Array(e) => Some((**e).clone()),
+                        _ => None,
+                    },
+                    Ty::OpenTuple(ot) => {
+                        let head: Vec<Ty> = ot.head.iter().cloned().collect();
+                        let rest = ot.rest.clone();
+                        Some(join_elems(self, &head, Some(&rest)))
+                    }
+                    Ty::Tuple(ts) => {
+                        let items: Vec<Ty> = ts.iter().cloned().collect();
+                        Some(join_elems(self, &items, None))
+                    }
+                    Ty::TemplateStrings => Some(Ty::Str),
+                    Ty::Gen(..) | Ty::Iter(..) | Ty::Set(..) | Ty::Map(..) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::TypedArray(_) => {
+                        return Some(self.resolve(&c.false_type));
+                    }
+                    _ => return None,
+                }?;
+                let mut scope = HashMap::default();
+                scope.insert(infer_name.to_string(), matched);
+                self.type_params.push(scope);
+                let out = self.resolve(&c.true_type);
+                self.type_params.pop();
+                Some(out)
+            }
+            Pattern::IterableInfer(infer_name) => {
+                let matched = match &check_ty {
+                    Ty::Array(e) => Some((**e).clone()),
+                    Ty::ArrayMin(inner, _) => match inner.inner() {
+                        Ty::Array(e) => Some((**e).clone()),
+                        _ => None,
+                    },
+                    Ty::OpenTuple(ot) => {
+                        let head: Vec<Ty> = ot.head.iter().cloned().collect();
+                        let rest = ot.rest.clone();
+                        Some(join_elems(self, &head, Some(&rest)))
+                    }
+                    Ty::Tuple(ts) => {
+                        let items: Vec<Ty> = ts.iter().cloned().collect();
+                        Some(join_elems(self, &items, None))
+                    }
+                    Ty::Gen(e, ..) | Ty::Iter(e) | Ty::Set(e) => Some((**e).clone()),
+                    Ty::Map(k, v) => Some(Ty::Tuple(crate::ty::TupleTy::required(vec![(**k).clone(), (**v).clone()]))),
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::TemplateStrings => Some(Ty::Str),
+                    Ty::TypedArray(p) => Some(if matches!(p, crate::ty::Prim::I64 | crate::ty::Prim::U64) {
+                        Ty::BigInt
+                    } else {
+                        Ty::Num
+                    }),
+                    _ => return None,
+                }?;
+                let mut scope = HashMap::default();
+                scope.insert(infer_name.to_string(), matched);
+                self.type_params.push(scope);
+                let out = self.resolve(&c.true_type);
+                self.type_params.pop();
+                Some(out)
+            }
+            Pattern::NonEmptyArray => {
+                let is_non_empty = match &check_ty {
+                    Ty::ArrayMin(_, min) => *min >= 1,
+                    Ty::OpenTuple(ot) => ot.min_len >= 1 || ot.head.required_count() >= 1,
+                    Ty::Tuple(ts) => ts.required_count() >= 1,
+                    Ty::Array(_) | Ty::Gen(..) | Ty::Iter(..) | Ty::Set(_) | Ty::Map(..) => false,
+                    _ => return None,
+                };
+                Some(if is_non_empty {
+                    self.resolve(&c.true_type)
+                } else {
+                    self.resolve(&c.false_type)
+                })
+            }
+        }
+    }
+
+    fn eval_erased_conditional_fallback(&mut self, c: &'a TSConditionalType<'a>, t: &'a TSType<'a>) -> Ty {
+        // Case 1: non-distributive `[P] extends ...` where `P` is bound to a
+        // union constraint (e.g. `Iterable<EffectAny> | Record<PropertyKey, EffectAny>`
+        // or `Option<unknown> | LazyArg<unknown>`). Distribute `P` over its
+        // union arms so reachable branches are preserved instead of `never`.
+        if let TSType::TSTupleType(tup) = &c.check_type
+            && tup.element_types.len() == 1
+            && let Some(TSType::TSTypeReference(r)) = tup.element_types[0].as_ts_type()
+            && r.type_arguments.is_none()
+            && let TSTypeName::IdentifierReference(id) = &r.type_name
+            && let Some(bound_ty) = self
+                .type_params
+                .iter()
+                .rev()
+                .find_map(|sc| sc.get(id.name.as_str()).cloned())
+        {
+            let mut arms: Vec<Ty> = Vec::new();
+            match &bound_ty {
+                Ty::Sum(s) => arms.extend(self.a.sums[*s as usize].members.iter().cloned()),
+                Ty::Union(u) => {
+                    for (_, o) in &self.a.unions[*u as usize].members {
+                        arms.push(self.a.member_ty(o));
+                    }
+                }
+                Ty::Opt(inner, n) => {
+                    arms.push((**inner).clone());
+                    if n.null {
+                        arms.push(Ty::Null);
+                    }
+                    if n.undef {
+                        arms.push(Ty::Undef);
+                    }
+                }
+                _ => {}
+            }
+            if arms.len() >= 2 {
+                let mut parts = UnionParts::default();
+                let mut any_hit = false;
+                for arm in arms {
+                    let mut scope = HashMap::default();
+                    scope.insert(id.name.as_str().to_string(), arm);
+                    self.type_params.push(scope);
+                    let mark = self.error_mark();
+                    let quiet = std::mem::replace(&mut self.quiet, true);
+                    let res = self.checked_type_node(t);
+                    let failed = self.error_mark() != mark;
+                    if failed {
+                        self.rollback_errors(mark);
+                    }
+                    self.quiet = quiet;
+                    self.type_params.pop();
+                    if !failed && !matches!(res, Ty::Never | Ty::Error) {
+                        any_hit = true;
+                        self.collect_member(res, &mut parts);
+                    }
+                }
+                if any_hit {
+                    return self.assemble_union(c.span, parts);
+                }
+            }
+        }
+        // Case 2: check type is an erased wide type (`unknown` / `any`, or `[unknown]`)
+        // or an open structural constraint (`Ty::Shape` / `Ty::Iface`) that failed a
+        // narrower `extends` check solely because the parameter was erased to its bound
+        // (e.g. `Tags<E>`, `ExtractTag<E, K>`, `Cause.Done.Extract<E>`, `ReasonTags<E>`,
+        // `OmitReason<E, T>`).
+        let mark = self.error_mark();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let check_ty = self.resolve(&c.check_type);
+        let check_failed = self.error_mark() != mark;
+        if check_failed {
+            self.rollback_errors(mark);
+        }
+        self.quiet = quiet;
+        let is_wide = !check_failed
+            && (matches!(check_ty.inner(), Ty::Unknown | Ty::Any)
+                || matches!(check_ty.inner(), Ty::Tuple(ts) if ts.len() == 1 && matches!(ts[0].inner(), Ty::Unknown | Ty::Any)));
+        if matches!(c.true_type, TSType::TSNeverKeyword(_)) {
+            if !matches!(c.false_type, TSType::TSNeverKeyword(_)) {
+                let take_false = if is_wide {
+                    true
+                } else {
+                    let emark = self.error_mark();
+                    let equiet = std::mem::replace(&mut self.quiet, true);
+                    let ext_ty = self.resolve(&c.extends_type);
+                    let efailed = self.error_mark() != emark;
+                    if efailed {
+                        self.rollback_errors(emark);
+                    }
+                    self.quiet = equiet;
+                    !efailed && matches!(ext_ty.inner(), Ty::Unknown | Ty::Any)
+                };
+                if take_false {
+                    let fmark = self.error_mark();
+                    let fquiet = std::mem::replace(&mut self.quiet, true);
+                    let false_ty = self.resolve(&c.false_type);
+                    let ffailed = self.error_mark() != fmark;
+                    if ffailed {
+                        self.rollback_errors(fmark);
+                    }
+                    self.quiet = fquiet;
+                    return if !ffailed && !matches!(false_ty, Ty::Never | Ty::Error) {
+                        false_ty
+                    } else {
+                        Ty::Unknown
+                    };
+                }
+            }
+            return Ty::Never;
+        }
+        let check_shape = if !check_failed {
+            match check_ty.inner() {
+                Ty::Shape(s) | Ty::Iface(s) => Some(*s),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if !is_wide && check_shape.is_none() {
+            return Ty::Never;
+        }
+        let mut infers: Vec<(&'a str, Option<&'a TSType<'a>>)> = Vec::new();
+        collect_infer_params(&c.extends_type, &mut infers);
+        let mut scope: HashMap<String, Ty> = HashMap::default();
+        for (name, cst) in infers {
+            let ty = match cst {
+                Some(ct) => {
+                    let m = self.error_mark();
+                    let q = std::mem::replace(&mut self.quiet, true);
+                    let r = self.resolve(ct);
+                    let err = self.error_mark() != m;
+                    if err {
+                        self.rollback_errors(m);
+                    }
+                    self.quiet = q;
+                    if err || matches!(r, Ty::Error | Ty::Never) { Ty::Unknown } else { r }
+                }
+                None => Ty::Unknown,
+            };
+            scope.entry(name.to_string()).or_insert(ty);
+        }
+        let check_param_name = if let TSType::TSTypeReference(r) = &c.check_type
+            && r.type_arguments.is_none()
+            && let TSTypeName::IdentifierReference(id) = &r.type_name
+            && self.type_params.iter().rev().any(|s| s.contains_key(id.name.as_str()))
+        {
+            Some(id.name.as_str())
+        } else {
+            None
+        };
+        if check_shape.is_some()
+            || (matches!(check_ty.inner(), Ty::Unknown | Ty::Any) && check_param_name.is_some())
+        {
+            let ext_pushed = !scope.is_empty();
+            if ext_pushed {
+                self.type_params.push(scope.clone());
+            }
+            let emark = self.error_mark();
+            let equiet = std::mem::replace(&mut self.quiet, true);
+            let ext_ty = self.resolve(&c.extends_type);
+            let efailed = self.error_mark() != emark;
+            if efailed {
+                self.rollback_errors(emark);
+            }
+            self.quiet = equiet;
+            if ext_pushed {
+                self.type_params.pop();
+            }
+            if let Some(s) = check_shape {
+                let ext_shape = if !efailed {
+                    match ext_ty.inner() {
+                        Ty::Shape(e) | Ty::Iface(e) => Some(*e),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let Some(e) = ext_shape else {
+                    return Ty::Never;
+                };
+                let contradicts = {
+                    let cs = &self.a.shapes[s as usize];
+                    let es = &self.a.shapes[e as usize];
+                    cs.fields.iter().any(|cf| {
+                        es.fields.iter().any(|ef| {
+                            cf.name == ef.name
+                                && matches!(
+                                    cf.ty.inner().intersect_primitive(ef.ty.inner()),
+                                    Some(Ty::Never)
+                                )
+                        })
+                    })
+                };
+                if contradicts {
+                    return Ty::Never;
+                }
+                if let Some(param) = check_param_name {
+                    let imark = self.error_mark();
+                    let iquiet = std::mem::replace(&mut self.quiet, true);
+                    let merged = self.intersect(
+                        vec![check_ty.inner().clone(), ext_ty.inner().clone()],
+                        &[c.check_type.span(), c.extends_type.span()],
+                        c.span,
+                    );
+                    let ifailed = self.error_mark() != imark;
+                    if ifailed {
+                        self.rollback_errors(imark);
+                    }
+                    self.quiet = iquiet;
+                    let bound = if !ifailed && !matches!(merged, Ty::Error | Ty::Never) {
+                        merged
+                    } else {
+                        ext_ty
+                    };
+                    scope.entry(param.to_string()).or_insert(bound);
+                }
+            } else if let Some(param) = check_param_name
+                && !efailed
+                && !matches!(ext_ty, Ty::Error | Ty::Never | Ty::Unknown)
+            {
+                scope.entry(param.to_string()).or_insert(ext_ty);
+            }
+        }
+        let pushed = !scope.is_empty();
+        if pushed {
+            self.type_params.push(scope);
+        }
+        let tmark = self.error_mark();
+        let tquiet = std::mem::replace(&mut self.quiet, true);
+        let true_ty = self.resolve(&c.true_type);
+        let tfailed = self.error_mark() != tmark;
+        if tfailed {
+            self.rollback_errors(tmark);
+        }
+        self.quiet = tquiet;
+        if pushed {
+            self.type_params.pop();
+        }
+        if !tfailed && !matches!(true_ty, Ty::Never | Ty::Error) {
+            true_ty
+        } else {
+            Ty::Unknown
+        }
     }
 
     /// Remove nullish alternatives using the same union normalization as `|`.
@@ -8198,6 +9036,49 @@ impl<'a> Infer<'a> {
         Ty::Error
     }
 
+    /// Resolve a `TSTypeName` (bare or qualified, e.g. `Effect.Effect` or
+    /// `Context.Key`) to its declaring `(FileId, name, is_bare)` for generic
+    /// type-argument unification.
+    pub(super) fn resolve_unify_target(&self, tn: &'a TSTypeName<'a>) -> Option<(FileId, String, bool)> {
+        match tn {
+            TSTypeName::IdentifierReference(id) => Some((self.file, id.name.as_str().to_string(), true)),
+            TSTypeName::QualifiedName(_) => {
+                let flat = dotted(tn)?;
+                if let Some((head, rest)) = flat.split_once('.')
+                    && let Some((home, prefix)) = self.lexical_namespace(head)
+                {
+                    return Some((home, format!("{prefix}{rest}"), false));
+                }
+                if self.knows_type(&flat, self.file) {
+                    return Some((self.file, flat, false));
+                }
+                let head = leftmost(tn)?;
+                let mut home = self.namespace_file(head)?;
+                let (_, mut rest) = flat.split_once('.')?;
+                loop {
+                    let (seg, tail) = rest.split_once('.').map_or((rest, None), |(h, t)| (h, Some(t)));
+                    let e = self.export_of(home, seg);
+                    if let Some(tail) = tail {
+                        if let Some((ns_home, prefix)) = e.type_ns {
+                            return Some((ns_home, format!("{prefix}{tail}"), false));
+                        }
+                        if let Some(Dep::File(next)) = e.module {
+                            home = next;
+                            rest = tail;
+                            continue;
+                        }
+                        return None;
+                    }
+                    if let Some((origin, orig_name)) = e.type_origin {
+                        return Some((origin, orig_name, false));
+                    }
+                    return Some((home, seg.to_string(), false));
+                }
+            }
+            TSTypeName::ThisExpression(_) => None,
+        }
+    }
+
     fn named_ty_in_scope(
         &mut self, span: Span, tn: &'a TSTypeName<'a>,
         targs: Option<&'a TSTypeParameterInstantiation<'a>>,
@@ -8783,6 +9664,7 @@ impl<'a> Infer<'a> {
                     // matters most: a homomorphic mapped type over a tuple
                     // maps its elements and stays a tuple, and one built from
                     // three field names is a layout instead.
+                    Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) if self.in_type_param_constraint > 0 => Ty::Num,
                     other @ (Ty::Tuple(_) | Ty::Array(_) | Ty::TypedArray(_)) => {
                         let shown = self.a.show(other).to_string();
                         self.err(
@@ -8839,8 +9721,12 @@ impl<'a> Infer<'a> {
                 self.indexed_access(ix.span, &obj, &key)
             }
             // A conditional type and a template literal type are the check
-            // stage's, decided at the bindings in scope and lowered.
-            TSType::TSConditionalType(_) | TSType::TSTemplateLiteralType(_) => self.checked_type_node(t),
+            // stage's, decided at the bindings in scope and lowered, with a
+            // direct fast-path for `ReadonlyArray`/`Iterable`/`NonEmptyReadonlyArray`
+            // and an erased-bound guard when an open generic bound would
+            // collapse a conditional to `never`.
+            TSType::TSConditionalType(c) => self.resolve_conditional_type(c, t),
+            TSType::TSTemplateLiteralType(_) => self.checked_type_node(t),
             // `{ [K in keyof T]: F<T[K]> }`. One field per key, with `K` bound
             // to that key while its type is resolved, so the body may name it.
             TSType::TSMappedType(m) => self.mapped_type(m),
@@ -11046,6 +11932,15 @@ impl<'a> Infer<'a> {
             self.set_var_ty(sym, Ty::Fn(Arc::new(sig)));
         }
         self.record_base(class, &key);
+        if let Some(proto_parent) = self.local_proto_parents.get(&class.node_id()).cloned() {
+            self.a.proto_parents.insert(key.clone(), proto_parent.clone());
+            let target_idx = self
+                .graph
+                .unit(self.file)
+                .local_node_id(class.node_id())
+                .and_then(|local| self.enclosing_target_shape(local, false));
+            self.align_proto_variance_brands(&key, &proto_parent, target_idx);
+        }
         let local = class.id.as_ref().map_or("", |id| id.name.as_str());
         let deferred = self.deferred_sigs.len();
         self.define_class(class, local, &key);
@@ -11204,8 +12099,16 @@ impl<'a> Infer<'a> {
         }
         // A local class, or an instance of a generic one, extends whatever
         // its heritage evaluates to, which may be a value made at run time.
+        let has_annotated_ctor = matches!(
+            h.expression.without_parentheses(),
+            Expression::Identifier(id)
+                if self.sym_of(id).is_some_and(|s| {
+                    self.a.ctor_values.contains_key(&s)
+                        && self.const_initializers.get(&s).is_some_and(|ci| ci.annotation.is_some())
+                })
+        );
         let runtime_base = if (self.a.local_class_nodes.contains_key(&(self.scope, class.node_id())) || self.a.class_origin.contains_key(name))
-            && self.class_value(&h.expression).is_none()
+            && (self.class_value(&h.expression).is_none() || has_annotated_ctor)
             && self.generic_class_value(&h.expression).is_none()
         {
             self.constructed_base(&h.expression, h.type_arguments.as_deref(), name).0
@@ -11300,7 +12203,17 @@ impl<'a> Infer<'a> {
         key: &str,
     ) -> (Option<String>, bool) {
         let actual = self.resolve_constructor_class(expression);
-        let ty = self.tc_expr(expression, None);
+        let ty = match expression.without_parentheses() {
+            Expression::Identifier(id)
+                if let Some(sym) = self.sym_of(id)
+                    && (self.a.ctor_values.contains_key(&sym)
+                        || self.var_ty_of(sym).is_none_or(|t| matches!(t, Ty::Unknown | Ty::Error)))
+                    && let Some(ann) = self.const_annotation_ty(sym) =>
+            {
+                ann
+            }
+            _ => self.tc_expr(expression, None),
+        };
         if matches!(ty, Ty::Error) {
             return (None, true);
         }
@@ -11767,7 +12680,7 @@ impl<'a> Infer<'a> {
 
     /// The fields a class's base signature declared beyond the class it
     /// answers, made the class's own: `constructed_base` says why.
-    fn apply_base_extras(&mut self, key: &str) {
+    pub(super) fn apply_base_extras(&mut self, key: &str) {
         let Some(extras) = self.base_extras.remove(key) else { return };
         if let Some(c) = self.a.classes.get_mut(key) {
             for f in extras {
@@ -11848,6 +12761,7 @@ impl<'a> Infer<'a> {
         info.polymorphic = true;
         self.a.class_order.push(name.clone());
         self.a.classes.insert(name.clone(), info);
+        self.defined.insert(name.clone());
         name
     }
 
@@ -17887,4 +18801,143 @@ fn parse_native_ret(
         flags = flags.with(NativeFlags::LOOP);
     }
     Ok((ret, flags, sym_override, refused))
+}
+
+fn collect_infer_params<'a>(t: &'a TSType<'a>, out: &mut Vec<(&'a str, Option<&'a TSType<'a>>)>) {
+    match t {
+        TSType::TSInferType(inf) => {
+            out.push((inf.type_parameter.name.name.as_str(), inf.type_parameter.constraint.as_ref()));
+            if let Some(c) = &inf.type_parameter.constraint {
+                collect_infer_params(c, out);
+            }
+        }
+        TSType::TSTypeReference(r) => {
+            if let Some(args) = &r.type_arguments {
+                for a in &args.params {
+                    collect_infer_params(a, out);
+                }
+            }
+        }
+        TSType::TSArrayType(a) => collect_infer_params(&a.element_type, out),
+        TSType::TSParenthesizedType(p) => collect_infer_params(&p.type_annotation, out),
+        TSType::TSTypeOperatorType(o) => collect_infer_params(&o.type_annotation, out),
+        TSType::TSUnionType(u) => {
+            for m in &u.types {
+                collect_infer_params(m, out);
+            }
+        }
+        TSType::TSIntersectionType(i) => {
+            for m in &i.types {
+                collect_infer_params(m, out);
+            }
+        }
+        TSType::TSTupleType(tup) => {
+            for el in &tup.element_types {
+                match el {
+                    TSTupleElement::TSOptionalType(o) => collect_infer_params(&o.type_annotation, out),
+                    TSTupleElement::TSRestType(r) => collect_infer_params(&r.type_annotation, out),
+                    TSTupleElement::TSNamedTupleMember(m) => match &m.element_type {
+                        TSTupleElement::TSOptionalType(o) => collect_infer_params(&o.type_annotation, out),
+                        TSTupleElement::TSRestType(r) => collect_infer_params(&r.type_annotation, out),
+                        other => {
+                            if let Some(ts) = other.as_ts_type() {
+                                collect_infer_params(ts, out);
+                            }
+                        }
+                    },
+                    other => {
+                        if let Some(ts) = other.as_ts_type() {
+                            collect_infer_params(ts, out);
+                        }
+                    }
+                }
+            }
+        }
+        TSType::TSTypeLiteral(lit) => {
+            for m in &lit.members {
+                match m {
+                    TSSignature::TSPropertySignature(p) => {
+                        if let Some(a) = &p.type_annotation {
+                            collect_infer_params(&a.type_annotation, out);
+                        }
+                    }
+                    TSSignature::TSMethodSignature(ms) => {
+                        for p in &ms.params.items {
+                            if let Some(a) = &p.type_annotation {
+                                collect_infer_params(&a.type_annotation, out);
+                            }
+                        }
+                        if let Some(r) = &ms.return_type {
+                            collect_infer_params(&r.type_annotation, out);
+                        }
+                    }
+                    TSSignature::TSCallSignatureDeclaration(cs) => {
+                        for p in &cs.params.items {
+                            if let Some(a) = &p.type_annotation {
+                                collect_infer_params(&a.type_annotation, out);
+                            }
+                        }
+                        if let Some(r) = &cs.return_type {
+                            collect_infer_params(&r.type_annotation, out);
+                        }
+                    }
+                    TSSignature::TSConstructSignatureDeclaration(cs) => {
+                        for p in &cs.params.items {
+                            if let Some(a) = &p.type_annotation {
+                                collect_infer_params(&a.type_annotation, out);
+                            }
+                        }
+                        if let Some(r) = &cs.return_type {
+                            collect_infer_params(&r.type_annotation, out);
+                        }
+                    }
+                    TSSignature::TSIndexSignature(ix) => {
+                        collect_infer_params(&ix.type_annotation.type_annotation, out);
+                    }
+                }
+            }
+        }
+        TSType::TSFunctionType(f) => {
+            for p in &f.params.items {
+                if let Some(a) = &p.type_annotation {
+                    collect_infer_params(&a.type_annotation, out);
+                }
+            }
+            if let Some(r) = &f.params.rest
+                && let Some(a) = &r.type_annotation
+            {
+                collect_infer_params(&a.type_annotation, out);
+            }
+            collect_infer_params(&f.return_type.type_annotation, out);
+        }
+        TSType::TSConstructorType(f) => {
+            for p in &f.params.items {
+                if let Some(a) = &p.type_annotation {
+                    collect_infer_params(&a.type_annotation, out);
+                }
+            }
+            if let Some(r) = &f.params.rest
+                && let Some(a) = &r.type_annotation
+            {
+                collect_infer_params(&a.type_annotation, out);
+            }
+            collect_infer_params(&f.return_type.type_annotation, out);
+        }
+        TSType::TSIndexedAccessType(ix) => {
+            collect_infer_params(&ix.object_type, out);
+            collect_infer_params(&ix.index_type, out);
+        }
+        TSType::TSMappedType(m) => {
+            if let Some(a) = &m.type_annotation {
+                collect_infer_params(a, out);
+            }
+        }
+        TSType::TSConditionalType(c) => {
+            collect_infer_params(&c.check_type, out);
+            collect_infer_params(&c.extends_type, out);
+            collect_infer_params(&c.true_type, out);
+            collect_infer_params(&c.false_type, out);
+        }
+        _ => {}
+    }
 }

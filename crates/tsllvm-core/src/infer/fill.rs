@@ -193,13 +193,13 @@ impl<'a> Infer<'a> {
         } else {
             self.agreed(&args)
         };
-        let from_uses = if field.is_none() && matches!(kind, Empty::Array | Empty::Dict) {
+        let from_uses = if field.is_none() {
             self.container_from_uses(&targets, kind)
         } else {
             None
         };
         let result = match (kind, one, from_uses) {
-            (Empty::Array | Empty::Dict, _, Some(t)) => Some(t),
+            (_, _, Some(t)) => Some(t),
             (Empty::Array, Some(one), _) => Some(Ty::Array(Arc::new(one))),
             (Empty::Set, Some(one), _) => Some(Ty::Set(Arc::new(one))),
             (Empty::Map, Some(one), _) => self.agreed(&vals).map(|v| Ty::Map(Arc::new(one), Arc::new(v))),
@@ -210,29 +210,53 @@ impl<'a> Infer<'a> {
         result
     }
 
-    /// Infer an empty array or dictionary's element/value type from call/new
-    /// argument positions or return statements that expect `T[]` or
-    /// `Record<string, V>` (e.g. `const out = {}; ...; return out;`).
-    fn container_from_uses(&self, targets: &HashSet<SymbolId>, kind: Empty) -> Option<Ty> {
+    /// Infer an empty container's element/key/value type from call/new
+    /// argument positions or return statements that expect `T[]`,
+    /// `Record<string, V>`, `Map<K, V>` / `ReadonlyMap<K, V>`, or `Set<T>`.
+    fn container_from_uses(&mut self, targets: &HashSet<SymbolId>, kind: Empty) -> Option<Ty> {
         let mut found: Option<Ty> = None;
-        let mut record = |ty: &Ty| -> bool {
-            let inner = match (kind, ty.inner()) {
-                (Empty::Array, Ty::Array(elem)) => elem,
-                (Empty::Dict, Ty::Dict(val)) => val,
+        let record = |found: &mut Option<Ty>, ty: &Ty| -> bool {
+            let candidate = match (kind, ty.inner()) {
+                (Empty::Array, Ty::Array(elem)) => {
+                    if matches!(**elem, Ty::Never | Ty::Void) || elem.refused() {
+                        return true;
+                    }
+                    Ty::Array(Arc::clone(elem))
+                }
+                (Empty::Dict, Ty::Dict(val)) => {
+                    if matches!(**val, Ty::Never | Ty::Void) || val.refused() {
+                        return true;
+                    }
+                    Ty::Dict(Arc::clone(val))
+                }
+                (Empty::Set, Ty::Set(elem)) => {
+                    if matches!(**elem, Ty::Never | Ty::Void) || elem.refused() {
+                        return true;
+                    }
+                    Ty::Set(Arc::clone(elem))
+                }
+                (Empty::Map, Ty::Map(k, v)) => {
+                    if matches!(**k, Ty::Never | Ty::Void)
+                        || k.refused()
+                        || matches!(**v, Ty::Never | Ty::Void)
+                        || v.refused()
+                    {
+                        return true;
+                    }
+                    Ty::Map(Arc::clone(k), Arc::clone(v))
+                }
                 _ => return true,
             };
-            if matches!(**inner, Ty::Never | Ty::Void) || inner.refused() {
-                return true;
-            }
-            match &found {
+            match found {
                 None => {
-                    found = Some((**inner).clone());
+                    *found = Some(candidate);
                     true
                 }
-                Some(prev) if prev == inner.as_ref() => true,
+                Some(prev) if *prev == candidate => true,
                 Some(_) => false,
             }
         };
+        let mut generic_param_anns: Vec<(FileId, Vec<String>, &'a TSType<'a>)> = Vec::new();
         for node in self.sem().nodes().iter() {
             match node.kind() {
                 AstKind::NewExpression(n) => {
@@ -244,7 +268,7 @@ impl<'a> Infer<'a> {
                             if !self.sym_of(id).is_some_and(|s| targets.contains(&s)) {
                                 continue;
                             }
-                            if let Some(pt) = ctor.get(at) && !record(pt) {
+                            if let Some(pt) = ctor.get(at) && !record(&mut found, pt) {
                                 return None;
                             }
                         }
@@ -258,7 +282,18 @@ impl<'a> Infer<'a> {
                         }
                         let param_ty = match &c.callee {
                             Expression::Identifier(fn_id) => {
-                                self.fn_sig(fn_id.name.as_str()).and_then(|s| s.params.get(at).cloned())
+                                if let Some(pt) = self.fn_sig(fn_id.name.as_str()).and_then(|s| s.params.get(at).cloned()) {
+                                    Some(pt)
+                                } else {
+                                    if let Some(g) = self.generic_fns[self.file as usize].get(fn_id.name.as_str())
+                                        && let Some(param) = g.decl.params().items.get(at)
+                                        && let Some(ann) = &param.type_annotation
+                                    {
+                                        let pnames = g.params.iter().map(|p| p.name.clone()).collect();
+                                        generic_param_anns.push((g.file, pnames, &ann.type_annotation));
+                                    }
+                                    None
+                                }
                             }
                             Expression::StaticMemberExpression(m) => {
                                 let prop = m.property.name.as_str();
@@ -289,7 +324,7 @@ impl<'a> Infer<'a> {
                             }
                             _ => None,
                         };
-                        if let Some(pt) = param_ty && !record(&pt) {
+                        if let Some(pt) = param_ty && !record(&mut found, &pt) {
                             return None;
                         }
                     }
@@ -302,7 +337,7 @@ impl<'a> Infer<'a> {
                             FnKey::Method(cls, m) => self.a.classes.get(cls).and_then(|ci| ci.methods.get(m)).map(|s| &s.ret),
                             _ => None,
                         })
-                        && !record(ret_ty)
+                        && !record(&mut found, ret_ty)
                     {
                         return None;
                     }
@@ -310,11 +345,25 @@ impl<'a> Infer<'a> {
                 _ => {}
             }
         }
-        found.map(|e| match kind {
-            Empty::Array => Ty::Array(Arc::new(e)),
-            Empty::Dict => Ty::Dict(Arc::new(e)),
-            _ => unreachable!(),
-        })
+        for (g_file, pnames, ann) in generic_param_anns {
+            let save_file = std::mem::replace(&mut self.file, g_file);
+            let scope: HashMap<String, Ty> = pnames.into_iter().map(|n| (n, Ty::Unknown)).collect();
+            self.type_params.push(scope);
+            let quiet = std::mem::replace(&mut self.quiet, true);
+            let mark = self.error_mark();
+            let pt = self.resolve(ann);
+            let failed = self.error_mark() != mark;
+            if failed {
+                self.rollback_errors(mark);
+            }
+            self.quiet = quiet;
+            self.type_params.pop();
+            self.file = save_file;
+            if !failed && !record(&mut found, &pt) {
+                return None;
+            }
+        }
+        found
     }
 
     /// The binding, and every parameter the value is handed to.
@@ -403,10 +452,13 @@ impl<'a> Infer<'a> {
             let t = self.tc_expr(e, None).widen_lits();
             let missed = std::mem::replace(&mut self.probing_fill_miss, prev_miss);
             self.probing_fill = prev_fill;
-            if self.error_mark() != mark || missed {
+            let t = if self.error_mark() != mark || missed {
                 self.rollback_errors(mark);
-                return None;
-            }
+                let ct = self.checked_lowered(e.node_id(), e.span())?;
+                ct.widen_lits()
+            } else {
+                t
+            };
             if matches!(t, Ty::Never | Ty::Void) || t.refused() {
                 return None;
             }
@@ -425,14 +477,18 @@ impl<'a> Infer<'a> {
     /// literal around it interns has to be the same one the checking pass
     /// sees.
     pub(super) fn settled_container(&mut self, node: NodeId, kind: Empty) -> Option<Ty> {
-        if let Some(t) = self.container.get(&node) {
+        if (self.probing || self.scope == 0)
+            && let Some(t) = self.container.get(&node)
+        {
             return Some(t.clone());
         }
-        if !self.probing {
+        if !self.probing && !matches!(kind, Empty::Map | Empty::Set) {
             return None;
         }
         let t = self.filled_with(kind)?;
-        self.container.insert(node, t.clone());
+        if self.probing || self.scope == 0 {
+            self.container.insert(node, t.clone());
+        }
         Some(t)
     }
 
