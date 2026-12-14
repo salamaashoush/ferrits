@@ -62,6 +62,9 @@ impl<'a> Builder<'a> {
         match stmt {
             Statement::VariableDeclaration(d) => self.var_decl(d),
             Statement::ClassDeclaration(class) => {
+                if class.declare {
+                    return Ok(());
+                }
                 let Some(key) = self.a.local_class_nodes.get(&(self.scope, class.node_id())).cloned() else {
                     return err(self.file, class.span, "this class declaration has no layout");
                 };
@@ -2119,11 +2122,11 @@ impl<'a> Builder<'a> {
         self.start(head);
         let (step, step_ty, _) =
             self.call_member_operands(iter, iter_ty, "next", Vec::new(), s.span)?;
-        let (done, _, _) = self.dispatch_steps(step.clone(), &step_ty, Ty::Bool, Repr::Int, s.span, |b, member, finished| {
+        let (done, _, _) = self.dispatch_iter_steps(step.clone(), &step_ty, Ty::Bool, Repr::Int, s.span, |b, member, finished| {
             Ok(match finished {
                 Some(f) => (RValue::Use(Operand::Const(Const::Bool(f))), Ty::Bool, Repr::Int),
                 None => {
-                    let (rv, t, r) = b.step_field(member, "done", s.span)?;
+                    let (rv, t, r) = b.iter_step_field(member, "done", s.span)?;
                     let held = b.materialise(rv, t.clone(), r);
                     (RValue::Use(b.truthy(held, &t)), Ty::Bool, Repr::Int)
                 }
@@ -2132,11 +2135,11 @@ impl<'a> Builder<'a> {
         let done = self.into_temp(done, Ty::Bool, Repr::Int);
         self.terminate(Term::If { cond: done, then: end, else_: body_b });
         self.start(body_b);
-        let (val, _, _) = self.dispatch_steps(step, &step_ty, elem.clone(), Repr::F64, s.span, |b, member, finished| {
+        let (val, _, _) = self.dispatch_iter_steps(step, &step_ty, elem.clone(), Repr::F64, s.span, |b, member, finished| {
             if finished == Some(true) {
                 return Ok((RValue::Use(zero_of(&elem, Repr::F64)), elem.clone(), Repr::F64));
             }
-            b.step_field(member, "value", s.span)
+            b.iter_step_field(member, "value", s.span)
         })?;
         let v = self.materialise(val, elem.clone(), Repr::F64);
         let (v, elem, er) = if s.r#await {
@@ -2760,11 +2763,11 @@ impl<'a> Builder<'a> {
         let step = Operand::Copy(Place::Local(step));
 
         self.start(test);
-        let (done, _, _) = self.dispatch_steps(step.clone(), &step_ty, Ty::Bool, Repr::Int, span, |b, member, finished| {
+        let (done, _, _) = self.dispatch_iter_steps(step.clone(), &step_ty, Ty::Bool, Repr::Int, span, |b, member, finished| {
             Ok(match finished {
                 Some(f) => (RValue::Use(Operand::Const(Const::Bool(f))), Ty::Bool, Repr::Int),
                 None => {
-                    let (rv, t, r) = b.step_field(member, "done", span)?;
+                    let (rv, t, r) = b.iter_step_field(member, "done", span)?;
                     let held = b.materialise(rv, t.clone(), r);
                     (RValue::Use(b.truthy(held, &t)), Ty::Bool, Repr::Int)
                 }
@@ -2774,11 +2777,11 @@ impl<'a> Builder<'a> {
         self.terminate(Term::If { cond: done, then: ended, else_: going });
 
         self.start(going);
-        let (value, _, _) = self.dispatch_steps(step.clone(), &step_ty, elem.clone(), Repr::F64, span, |b, member, finished| {
+        let (value, _, _) = self.dispatch_iter_steps(step.clone(), &step_ty, elem.clone(), Repr::F64, span, |b, member, finished| {
             if finished == Some(true) {
                 return Ok((RValue::Use(zero_of(&elem, Repr::F64)), elem.clone(), Repr::F64));
             }
-            b.step_field(member, "value", span)
+            b.iter_step_field(member, "value", span)
         })?;
         let value = self.materialise(value, elem.clone(), Repr::F64);
         let handed = self.coerce(value, elem.clone(), Repr::F64, Repr::F64);
@@ -2795,60 +2798,16 @@ impl<'a> Builder<'a> {
 
         self.start(ended);
         if let (Some(out), Some((ty, repr))) = (out, result) {
-            let (value, _, _) = self.dispatch_steps(step, &step_ty, ty.clone(), repr, span, |b, member, finished| {
+            let (value, _, _) = self.dispatch_iter_steps(step, &step_ty, ty.clone(), repr, span, |b, member, finished| {
                 if finished == Some(false) {
                     return Ok((RValue::Use(zero_of(&ty, repr)), ty.clone(), repr));
                 }
-                b.step_field(member, "value", span)
+                b.iter_step_field(member, "value", span)
             })?;
             self.emit(StmtKind::Assign(Place::Local(out), value));
             return Ok(Some(Operand::Copy(Place::Local(out))));
         }
         Ok(None)
-    }
-
-    /// An operation on each kind of step a `next` answers, told whether the
-    /// kind says it is done: `Some` where its `done` is a literal, `None`
-    /// where it has to be read.
-    fn dispatch_steps(
-        &mut self, step: Operand, step_ty: &Ty, result: Ty, repr: Repr, span: Span,
-        mut op: impl FnMut(&mut Self, (Operand, Ty), Option<bool>) -> R<(RValue, Ty, Repr)>,
-    ) -> R<(RValue, Ty, Repr)> {
-        let finished = |b: &Self, member: &Ty| -> Option<bool> {
-            let owner = match member {
-                Ty::Shape(i) => FieldOwner::Shape(*i),
-                Ty::Class(c) => FieldOwner::Class(c.clone()),
-                _ => return None,
-            };
-            let fields = b.a.member_fields(&owner);
-            match fields.iter().find(|f| f.name == "done").map(|f| f.ty.clone()) {
-                None => Some(false),
-                Some(t) => match t.inner() {
-                    Ty::BoolLit(true) => Some(true),
-                    Ty::BoolLit(false) | Ty::Undef => Some(false),
-                    _ => None,
-                },
-            }
-        };
-        if self.a.layout_members(step_ty.inner()).is_some() {
-            return self.dispatch_members(step, step_ty.inner(), result, repr, span, |b, value, member| {
-                let f = finished(b, &member);
-                op(b, (value, member), f)
-            });
-        }
-        let f = finished(self, step_ty.inner());
-        let (rv, t, r) = op(self, (step, step_ty.inner().clone()), f)?;
-        Ok(self.convert(rv, t, r, &result, repr))
-    }
-
-    /// `step.name` on one kind of step.
-    fn step_field(&mut self, member: (Operand, Ty), name: &str, span: Span) -> R<(RValue, Ty, Repr)> {
-        let (value, ty) = member;
-        let Some(base) = value.local() else {
-            return err(self.file, span, "a step needs its value in a local");
-        };
-        let (place, fty, frepr) = self.field_place(base, &ty, name, span)?;
-        Ok((RValue::Load(place), fty, frepr))
     }
 
     /// Whatever a `for...of` would walk by index: an array, and the dense

@@ -125,14 +125,14 @@ impl<'a> Builder<'a> {
         let materializer = if mode == 2 {
             let Some(&shape) = self.a.tuple_shape.get(&vec![Ty::Str, value.clone()]) else { return err(self.file, span, "FormData entry tuple was not registered"); };
             let name = format!("ts.formdata.pair.{shape}");
-            if !self.extra.iter().any(|body| body.name == name) {
+            if self.lifted.insert(name.clone()) {
                 let saved = self.swap_out();
+                let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
                 self.body = Body::new(name.clone(), (pair.clone(), Repr::F64));
                 self.vars.clear();
                 self.loops.clear();
                 self.labels.clear();
                 self.unwind.clear();
-                self.unwind_entry.clear();
                 let key = self.body.new_local(Ty::Str, Repr::F64, Some("key".into()));
                 let val = self.body.new_local(value.clone(), Repr::F64, Some("value".into()));
                 self.body.params.extend([key, val]);
@@ -144,6 +144,7 @@ impl<'a> Builder<'a> {
                     length: Operand::Const(Const::Int(2)), on_stack: false }, pair, Repr::F64);
                 self.terminate(Term::Return(Some(tuple)));
                 let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+                self.unwind_entry = saved_unwind_entry;
                 self.swap_in(saved);
                 self.extra.push(body);
             }

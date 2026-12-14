@@ -12,6 +12,8 @@ const MAX_LOCALS: usize = 64;
 const MAX_STATEMENTS: usize = 32;
 const MAX_BLOCKS: usize = 24;
 const SMALL_BODY_COST: usize = MAX_LOCALS + MAX_STATEMENTS + MAX_BLOCKS;
+const MAX_CALLER_COST: usize = 4096;
+const MAX_CALLER_GROWTH: usize = 2048;
 
 struct Template {
     locals: Vec<LocalDecl>,
@@ -183,6 +185,7 @@ fn is_helper(name: &str) -> bool {
 fn eligible(body: &Body) -> bool {
     !body.is_entry && !body.is_worker && !body.is_teardown && !body.is_async && !body.is_generator
         && !body.returns_bits && !body.noinline && !body.is_module_init && !body.lazy_init
+        && !body.small
         && body.env_shape.is_none() && body.coroutine.is_none()
         && !is_helper(&body.name)
         && body.locals.len() <= MAX_LOCALS
@@ -1906,20 +1909,31 @@ fn expand_bodies_with(bodies: &mut [Body], analysis: Option<&Analysis>) {
     let class_calls = analysis.map(|a| ClassCallTable::build(bodies, a));
     let names: HashMap<&str, usize> = bodies.iter().enumerate()
         .map(|(index, body)| (body.name.as_str(), index)).collect();
-    // `is_helper` bodies are never inserted into `templates` or `flows`, so
-    // they can never participate in an inlining cycle. Excluding them from the
-    // dependency graph prevents dispatch hubs like `ts.class.call.*` ->
-    // `ts.any.call_fallback` -> `ts.property.get.*` from forming a giant false
-    // SCC that suppresses inlining of small user wrappers.
+    // `body.small` and `is_helper` bodies are never inserted into `templates`
+    // or `flows`, so they can never participate in an inlining cycle.
+    // Excluding them from the dependency graph prevents dispatch hubs like
+    // `ts.class.call.*` -> `ts.any.call_fallback` -> `ts.property.get.*` from
+    // forming a giant false SCC that suppresses inlining of small user wrappers.
     let edges: Vec<Vec<usize>> = bodies.iter().map(|body| {
-        if is_helper(&body.name) {
+        if body.small || is_helper(&body.name) {
             return Vec::new();
         }
         static_calls(body)
             .filter(|name| !is_helper(name))
             .filter_map(|name| names.get(name).copied())
+            .filter(|&idx| !bodies[idx].small)
             .collect()
     }).collect();
+    let mut devirt_targets = vec![false; bodies.len()];
+    if let Some(table) = &class_calls {
+        for target in table.by_class_key.values() {
+            if let TargetCallee::Static(name) = &target.callee
+                && let Some(&idx) = names.get(name.trim_start_matches('@'))
+            {
+                devirt_targets[idx] = true;
+            }
+        }
+    }
     let cyclic = crate::own::cycles::cyclic_nodes(&edges);
     let mut pending = vec![0; bodies.len()];
     let mut callers = vec![Vec::new(); bodies.len()];
@@ -1934,20 +1948,24 @@ fn expand_bodies_with(bodies: &mut [Body], analysis: Option<&Analysis>) {
     let mut flows = HashMap::default();
     while let Some(index) = ready.pop() {
         let body = &mut bodies[index];
-        // At most double the original MIR plus two existing small-body envelopes.
-        // Only completed acyclic callees are copied, including zero-growth wrappers.
-        let initial = cost(body);
-        let allowance = initial + 2 * SMALL_BODY_COST;
-        let mut budget = allowance;
-        while sweep(body, &templates, &flows, &mut budget) {}
-        debug_assert!(cost(body) <= initial + allowance - budget);
-        if let (Some(table), Some(a)) = (&class_calls, analysis)
-            && !is_helper(&body.name)
-            && devirt_const_key_calls(body, table, a)
-        {
-            while sweep(body, &templates, &flows, &mut budget) {}
+        if !body.small && !is_helper(&body.name) {
+            // At most double the original MIR (capped at MAX_CALLER_GROWTH) plus
+            // two existing small-body envelopes; giant callers are skipped.
+            // Only completed acyclic callees are copied, including zero-growth wrappers.
+            let initial = cost(body);
+            if initial <= MAX_CALLER_COST {
+                let allowance = initial.min(MAX_CALLER_GROWTH) + 2 * SMALL_BODY_COST;
+                let mut budget = allowance;
+                while sweep(body, &templates, &flows, &mut budget) {}
+                debug_assert!(cost(body) <= initial + allowance - budget);
+                if let (Some(table), Some(a)) = (&class_calls, analysis)
+                    && devirt_const_key_calls(body, table, a)
+                {
+                    while sweep(body, &templates, &flows, &mut budget) {}
+                }
+            }
         }
-        if !cyclic[index] {
+        if !cyclic[index] && (!callers[index].is_empty() || devirt_targets[index]) {
             if let Some(template) = template(body) { templates.insert(body.name.clone(), template); }
             if let Some(flow) = flow(body) { flows.insert(body.name.clone(), flow); }
         }
@@ -1961,6 +1979,14 @@ fn expand_bodies_with(bodies: &mut [Body], analysis: Option<&Analysis>) {
 
 pub fn run(bodies: &mut [Body], analysis: &crate::infer::Analysis) {
     expand_bodies_with(bodies, Some(analysis));
-    for body in bodies.iter_mut() { unswitch::run(body); unswitch::masked(body); }
-    for body in bodies { crate::own::scalar::run(body, analysis); }
+    for body in bodies.iter_mut() {
+        if body.small || is_helper(&body.name) { continue; }
+        unswitch::run(body);
+        unswitch::masked(body);
+    }
+    let union_members = crate::own::scalar::UnionMembers::new(analysis);
+    for body in bodies {
+        if body.small || is_helper(&body.name) { continue; }
+        crate::own::scalar::run_with(body, analysis, &union_members);
+    }
 }

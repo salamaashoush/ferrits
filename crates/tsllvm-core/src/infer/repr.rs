@@ -3046,7 +3046,7 @@ impl<'a> Infer<'a> {
         if let Expression::ComputedMemberExpression(m) = &c.callee
             && let Some(name) = crate::infer::well_known_symbol_of(&m.expression)
                 .map(str::to_string)
-                .or_else(|| self.a.key_names.get(&m.expression.node_id()).cloned())
+                .or_else(|| self.a.key_name(self.scope, m.expression.node_id()).map(str::to_string))
         {
             if let Some(cls) = self.class_value(&m.object)
                 && let Some(key) =

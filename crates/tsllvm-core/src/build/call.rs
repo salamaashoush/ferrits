@@ -1700,15 +1700,14 @@ impl<'a> Builder<'a> {
             if ty == Ty::Any { Ty::Unknown } else { ty }
         }).collect();
         let signature = crate::ty::FnTy::new(params, want.clone());
-        let sources: Vec<crate::ty::FnTy> = self.a.described.iter().filter_map(|ty| {
-            let Ty::Fn(source) = ty else { return None };
-            (!source.rest && !source.construct && source.this_param.is_none()
+        let has_source = self.a.described.iter().any(|ty| {
+            let Ty::Fn(source) = ty else { return false };
+            !source.rest && !source.construct && source.this_param.is_none()
                 && source.params.len() <= signature.params.len()
                 && source.params == signature.params[..source.params.len()]
-                && (source.ret == *want || *want == Ty::Unknown))
-                .then(|| (**source).clone())
-        }).collect();
-        if sources.is_empty() { return Ok(None); }
+                && (source.ret == *want || *want == Ty::Unknown)
+        });
+        if !has_source { return Ok(None); }
         let (rv, ty, repr) = self.expr(&c.callee)?;
         let held = self.materialise(rv, ty.clone(), repr);
         let impure = self.rest_impure(c.arguments.iter().map(|arg| arg.as_expression()));
@@ -1728,22 +1727,63 @@ impl<'a> Builder<'a> {
             None => {
                 let name = format!("ts.dynamic.call.{}", self.dynamic_calls.len());
                 self.dynamic_calls.insert(signature.clone(), name.clone());
-                let saved = self.swap_out();
-                let built = self.dynamic_call_body(&name, &signature, &sources);
-                self.swap_in(saved);
-                self.extra.push(built?);
+                if self.defer_witnesses {
+                    self.defer_helper(crate::build::DeferredHelper::DynamicCall {
+                        name: name.clone(),
+                        signature: signature.clone(),
+                    });
+                } else {
+                    let built = self.build_dynamic_call_body(&name, &signature)?;
+                    self.extra.push(built);
+                }
                 name
             }
         };
         Ok(Some((self.user_call(name, args, want.clone(), Repr::F64), want.clone(), Repr::F64)))
     }
 
+    pub(in crate::build) fn build_dynamic_call_body(
+        &mut self, name: &str, signature: &crate::ty::FnTy,
+    ) -> R<Body> {
+        let sources: Vec<crate::ty::FnTy> = self
+            .a
+            .described
+            .iter()
+            .filter_map(|ty| {
+                if !self.desc_allowed(ty) {
+                    return None;
+                }
+                let Ty::Fn(source) = ty else { return None };
+                (!source.rest
+                    && !source.construct
+                    && source.this_param.is_none()
+                    && source.params.len() <= signature.params.len()
+                    && source.params == signature.params[..source.params.len()]
+                    && (source.ret == signature.ret || signature.ret == Ty::Unknown))
+                    .then(|| (**source).clone())
+            })
+            .collect();
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        let built = self.dynamic_call_body(name, signature, &sources);
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        built
+    }
+
     fn dynamic_call_body(
         &mut self, name: &str, input: &crate::ty::FnTy, sources: &[crate::ty::FnTy],
     ) -> R<Body> {
         let fallback = format!("{name}.fallback");
-        let built = self.dynamic_call_fallback(&fallback, input)?;
-        self.extra.push(built);
+        if self.lifted.insert(fallback.clone()) {
+            match self.dynamic_call_fallback(&fallback, input) {
+                Ok(built) => self.extra.push(built),
+                Err(e) => {
+                    self.lifted.remove(&fallback);
+                    return Err(e);
+                }
+            }
+        }
         let (receiver, taken, count) = self.start_adapter_body(name, input, Ty::Unknown, None);
         let receiver = Operand::Copy(Place::Local(receiver));
         let out = self.temp(input.ret.clone(), Repr::F64);
@@ -2492,7 +2532,15 @@ impl<'a> Builder<'a> {
         let Some(this) = &f.this_param else {
             return;
         };
-        if **this == Ty::Any {
+        // A receiver held as a tagged cell (`any`, `unknown`, or a union) is
+        // the object put in that cell: handed over raw, a pointer with no tag
+        // reads back as tag zero, which is `null`. For `this: unknown`, a
+        // receiver that is not boxable (a plain non-described layout on an
+        // object-literal method) still uses the raw-receiver convention
+        // (`this.raw`), where the body reads it via its layout header.
+        if matches!(this.inner(), Ty::Any | Ty::Unknown | Ty::Sum(_))
+            && !matches!(recv_ty.inner(), Ty::Sum(_) if recv_ty == &**this)
+        {
             if self.a.tagged_member_of(&Ty::Unknown, recv_ty.inner()).is_some()
                 || matches!(
                     recv_ty.inner(),
@@ -2502,6 +2550,8 @@ impl<'a> Builder<'a> {
             {
                 let (rv, _, _) = self.convert(RValue::Use(recv), recv_ty.clone(), Repr::F64, this, Repr::F64);
                 args[0] = self.materialise(rv, (**this).clone(), Repr::F64);
+            } else if *this.inner() == Ty::Unknown && !f.any {
+                args[0] = recv;
             } else {
                 args[0] = Operand::Const(Const::Undef);
             }
@@ -2703,7 +2753,7 @@ impl<'a> Builder<'a> {
         }
         let Some(name) = crate::infer::well_known_symbol_of(&m.expression)
             .map(str::to_string)
-            .or_else(|| self.a.key_names.get(&m.expression.node_id()).cloned())
+            .or_else(|| self.a.key_name(self.scope, m.expression.node_id()).map(str::to_string))
         else {
             return Ok(None);
         };
@@ -2932,7 +2982,7 @@ impl<'a> Builder<'a> {
             }
             Ty::Str => Ty::Array(Arc::new(Ty::Str)),
             Ty::TypedArray(p) => Ty::Array(Arc::new(p.elem_ty())),
-            Ty::Unknown => Ty::Array(Arc::new(Ty::Unknown)),
+            Ty::Unknown | Ty::Sum(_) => Ty::Array(Arc::new(Ty::Unknown)),
             Ty::Tuple(_) if mapper.is_some() => {
                 let param = mapper
                     .and_then(|cb| self.node_ty_opt(cb.node_id()))
@@ -2967,6 +3017,11 @@ impl<'a> Builder<'a> {
                 RValue::Array { elem, elem_repr: Repr::F64, items: vec![], on_stack: false }
             }
             Ty::Unknown => self.array_from_unknown(o, ty.clone(), span)?,
+            Ty::Sum(_) => {
+                let (urv, ut, ur) = self.convert(RValue::Use(o), at.clone(), ar, &Ty::Unknown, Repr::F64);
+                let u = self.materialise(urv, ut, ur);
+                self.array_from_unknown(u, ty.clone(), span)?
+            }
             Ty::Tuple(parts) => {
                 let parts = parts.clone();
                 let Some(&tshape) = self.a.tuple_shape.get(parts.as_slice()) else {
@@ -3758,7 +3813,7 @@ impl<'a> Builder<'a> {
     pub(in crate::build) fn fn_as_value(&mut self, key: &str, sig: &FnSig) -> (RValue, Ty, Repr) {
         if let Some(nsig) = self.a.native_fns.get(&sig.ll_name).cloned() {
             let symbol = format!("ts.native.{key}.thunk");
-            if !self.extra.iter().any(|b| b.name == symbol) {
+            if self.lifted.insert(symbol.clone()) {
                 let signature = sig.as_value();
                 let saved = self.swap_out();
                 let (_, taken, _) = self.start_adapter_body(&symbol, &signature, Ty::Undef, None);
@@ -3817,9 +3872,9 @@ impl<'a> Builder<'a> {
             return err(self.file, span, format!("{}.{} is not available as a function value", member.surface, member.name));
         };
         let symbol = format!("ts.api.{}.{}.value", sanitise(member.surface), sanitise(member.name));
-        if !self.extra.iter().any(|body| body.name == symbol) {
+        if self.lifted.insert(symbol.clone()) {
             let saved = self.swap_out();
-            self.unwind_entry.clear();
+            let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
             self.body = Body::new(symbol.clone(), (signature.ret.clone(), Repr::F64));
             // A closure's entry, so it is declared as one: the count every
             // caller of a function value passes comes last whether or not
@@ -3853,8 +3908,12 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Return(Some(value)));
             }
             let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.unwind_entry = saved_unwind_entry;
             self.swap_in(saved);
-            result?;
+            if let Err(e) = result {
+                self.lifted.remove(&symbol);
+                return Err(e);
+            }
             self.extra.push(body);
         }
         let value = self.static_closure(symbol, crate::ty::FunctionKind::NonConstructor);
@@ -4733,6 +4792,14 @@ impl<'a> Builder<'a> {
             // read it: a module of its own, held as a value.
             if let Some(ns) = crate::api::nested_surface(module, name) {
                 return Ok(self.module_word(Dep::Builtin(ns)));
+            }
+            if module == "globalThis" {
+                let rec = self.global_record(&Ty::Unknown)?;
+                let key = Operand::Const(Const::Str(self.intern(name)));
+                let ty = self.node_ty(node);
+                let repr = self.node_repr(node);
+                let rv = self.dict_get(rec, key, &Ty::Unknown, ty.clone(), repr);
+                return Ok((rv, ty, repr));
             }
             return err(self.file, span, format!("`{module}.{name}` is not supported yet in the MIR builder"));
         };
@@ -5642,6 +5709,33 @@ impl<'a> Builder<'a> {
             }
             }
         }
+        // Collapse speculative `Lower::Refused` methods on `Ty::Fn` holders
+        // (e.g. `Function.prototype.toString` inside a dynamic `x.toString()`
+        // dispatch) into one `DescAsk::Word("function")` runtime-trap arm
+        // instead of failing compilation for the entire call site.
+        if results.iter().any(|(h, _)| {
+            matches!(h, Ty::Fn(_))
+                && crate::api::method(h, prop)
+                    .is_some_and(|m| matches!(m.lower, crate::api::Lower::Refused(_)))
+        }) {
+            results.retain(|(h, _)| {
+                !(matches!(h, Ty::Fn(_))
+                    && crate::api::method(h, prop)
+                        .is_some_and(|m| matches!(m.lower, crate::api::Lower::Refused(_))))
+            });
+            let is_fn = self.into_temp(
+                RValue::DescIs { value: recv.clone(), ask: crate::mir::DescAsk::Word("function"), tag },
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (yes_fn, not_fn) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is_fn, then: yes_fn, else_: not_fn });
+            self.start(yes_fn);
+            let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(refuse));
+            self.terminate(Term::Unreachable);
+            self.start(not_fn);
+        }
         // Outlined per-property class-method dispatch when many classes declare
         // `prop`: evaluates arguments once and calls one shared O(1) `DescId`
         // dispatcher `ts.desc.call.<N>` instead of re-lowering arguments per class.
@@ -5742,6 +5836,16 @@ impl<'a> Builder<'a> {
                     self.start(next);
                     continue;
                 };
+                let recv_base = crate::infer::Infer::member_receiver(self.a, holder.inner().widen_lits(), prop);
+                if crate::api::method(&recv_base, prop)
+                    .is_some_and(|m| matches!(m.lower, crate::api::Lower::Refused(_)))
+                {
+                    let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(refuse));
+                    self.terminate(Term::Unreachable);
+                    self.start(next);
+                    continue;
+                }
                 let object = self.into_temp(raw, holder.clone(), Repr::F64);
                 let (rv, got, r) = self.method_on((object, holder, Repr::F64), prop, c, result, Repr::F64, c.span)?;
                 let (rv, _, _) = self.convert(rv, got, r, &ty, repr);
@@ -5789,6 +5893,15 @@ impl<'a> Builder<'a> {
                         self.terminate(Term::Unreachable);
                         continue;
                     };
+                    let recv_base = crate::infer::Infer::member_receiver(self.a, holder.inner().widen_lits(), prop);
+                    if crate::api::method(&recv_base, prop)
+                        .is_some_and(|m| matches!(m.lower, crate::api::Lower::Refused(_)))
+                    {
+                        let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(refuse));
+                        self.terminate(Term::Unreachable);
+                        continue;
+                    }
                     let raw = RValue::SumGet { value: recv.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
                     let object = self.into_temp(raw, holder.clone(), Repr::F64);
                     let (rv, got, r) = self.method_on((object, holder, Repr::F64), prop, c, result, Repr::F64, c.span)?;
@@ -5821,6 +5934,16 @@ impl<'a> Builder<'a> {
                     self.start(next);
                     continue;
                 };
+                let recv_base = crate::infer::Infer::member_receiver(self.a, holder.inner().widen_lits(), prop);
+                if crate::api::method(&recv_base, prop)
+                    .is_some_and(|m| matches!(m.lower, crate::api::Lower::Refused(_)))
+                {
+                    let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(refuse));
+                    self.terminate(Term::Unreachable);
+                    self.start(next);
+                    continue;
+                }
                 let object = self.into_temp(raw, holder.clone(), Repr::F64);
                 let (rv, got, r) = self.method_on((object, holder, Repr::F64), prop, c, result, Repr::F64, c.span)?;
                 let (rv, _, _) = self.convert(rv, got, r, &ty, repr);
@@ -6268,39 +6391,7 @@ impl<'a> Builder<'a> {
             span,
             crate::build::member::DescribedMiss::RuntimeBound,
         )?;
-        let got_l = self.temp(Ty::Unknown, Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(got_l), rv));
-        if self.a.described.iter().any(|t| matches!(t, Ty::Fn(_))) {
-            let is_undef = self.is_undefined(Operand::Copy(Place::Local(got_l)), &Ty::Unknown);
-            let tag = self.desc_tag(&Ty::Unknown);
-            let (check_fn, done) = (self.fresh(), self.fresh());
-            self.terminate(Term::If { cond: is_undef, then: check_fn, else_: done });
-            self.start(check_fn);
-            let is_fn = self.into_temp(
-                RValue::DescIs { value: recv.clone(), ask: crate::mir::DescAsk::Word("function"), tag },
-                Ty::Bool,
-                Repr::Int,
-            );
-            let read_fn_prop = self.fresh();
-            self.terminate(Term::If { cond: is_fn, then: read_fn_prop, else_: done });
-            self.start(read_fn_prop);
-            let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
-            let raw = self.into_temp(
-                RValue::SumGet { value: recv.clone(), ty: fn_ty, slot: crate::ty::SumSlot::Desc },
-                Ty::Fn(Arc::new(crate::ty::FnTy::any_fn())),
-                Repr::F64,
-            );
-            let fp = self.rt_call(
-                "ts_function_property_get",
-                vec![raw, key, Operand::Const(Const::Int(1))],
-                Ty::Unknown,
-                Repr::F64,
-            );
-            self.emit(StmtKind::Assign(Place::Local(got_l), fp));
-            self.terminate(Term::Goto(done));
-            self.start(done);
-        }
-        Ok(Operand::Copy(Place::Local(got_l)))
+        Ok(self.into_temp(rv, Ty::Unknown, Repr::F64))
     }
 
     /// Outlined arity-specialized helper `ts.unknown.fn_call.<n_pos>.<js>` for
@@ -6995,6 +7086,17 @@ impl<'a> Builder<'a> {
                 let Some((_, result)) = results.iter().find(|(m, _)| *m == member) else {
                     return err(b.file, span, format!("`{prop}` was not typed on `{member}`"));
                 };
+                let recv_base = crate::infer::Infer::member_receiver(b.a, member.inner().widen_lits(), &prop);
+                if crate::api::method(&recv_base, &prop)
+                    .is_some_and(|m| matches!(m.lower, crate::api::Lower::Refused(_)))
+                {
+                    let refuse = b.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                    b.emit(StmtKind::Eval(refuse));
+                    b.terminate(Term::Unreachable);
+                    let after = b.fresh();
+                    b.start(after);
+                    return Ok((RValue::Use(zero_of(result, Repr::F64)), result.clone(), Repr::F64));
+                }
                 b.method_on((value, member, Repr::F64), &prop, c, result.clone(), Repr::F64, span)
             });
         }
@@ -7009,6 +7111,17 @@ impl<'a> Builder<'a> {
                         let result = sig.call_result();
                         let result_repr =
                             if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
+                        let recv_base = crate::infer::Infer::member_receiver(b.a, member.inner().widen_lits(), &prop);
+                        if crate::api::method(&recv_base, &prop)
+                            .is_some_and(|m| matches!(m.lower, crate::api::Lower::Refused(_)))
+                        {
+                            let refuse = b.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                            b.emit(StmtKind::Eval(refuse));
+                            b.terminate(Term::Unreachable);
+                            let after = b.fresh();
+                            b.start(after);
+                            return Ok((RValue::Use(zero_of(&result, result_repr)), result, result_repr));
+                        }
                         b.method_on((value, member, Repr::F64), &prop, c, result, result_repr, span)
                     }
                     UnionCallable::Field(ft, is_opt) => {
@@ -7098,6 +7211,17 @@ impl<'a> Builder<'a> {
                                     Repr::F64,
                                 ));
                             }
+                        }
+                        let recv_base = crate::infer::Infer::member_receiver(b.a, member.inner().widen_lits(), &prop);
+                        if crate::api::method(&recv_base, &prop)
+                            .is_some_and(|m| matches!(m.lower, crate::api::Lower::Refused(_)))
+                        {
+                            let refuse = b.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                            b.emit(StmtKind::Eval(refuse));
+                            b.terminate(Term::Unreachable);
+                            let after = b.fresh();
+                            b.start(after);
+                            return Ok((RValue::Use(zero_of(&arm_ret, Repr::F64)), arm_ret, Repr::F64));
                         }
                         b.method_on((value, member, Repr::F64), &prop, c, arm_ret, Repr::F64, span)
                     }
@@ -7468,6 +7592,20 @@ impl<'a> Builder<'a> {
                 // `optional_witness_call`; a plain call is one the checker
                 // let through because a test proved the member there, and the
                 // slot is tested anyway, failing as node's call does.
+                if recv.local().is_none() {
+                    let key = Operand::Const(Const::Str(self.intern(&prop)));
+                    let throws = self.rt_call(
+                        "ts_null_read",
+                        vec![Operand::Const(Const::Int(0)), key],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(throws));
+                    self.terminate(Term::Unreachable);
+                    let after = self.fresh();
+                    self.start(after);
+                    return Ok((RValue::Use(zero_of(&ty, repr)), ty, repr));
+                }
                 if f.ty.is_opt() {
                     let here = self.view_member_present(recv.clone(), *i, &prop);
                     let present = self.fresh();

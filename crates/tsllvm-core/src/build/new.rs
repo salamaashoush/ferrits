@@ -132,26 +132,29 @@ impl<'a> Builder<'a> {
         self.record_fn_meta(&func, &js_name, info.ctor_length as u32, super::FnKind::Class, base_name.as_deref());
         let local = self.a.class_closures.get(class).cloned();
         let env_shape = self.class_environment(class);
-        let base_value = if let Some(local) = &local
+        let base_info = if let Some(local) = &local
             && let Some(heritage) = self.graph.unit(local.file).class_at(local.node)
                 .and_then(|class| class.heritage.as_ref())
         {
-            let (value, ty, repr) = self.expr(&heritage.expression)?;
-            let value = self.materialise(value, ty, repr);
+            let (value, expr_ty, repr) = self.expr(&heritage.expression)?;
+            let value = self.materialise(value, expr_ty.clone(), repr);
             let parent = value.local();
             let base = info.base.as_ref().unwrap();
             let ty = Ty::Fn(Arc::new(self.a.classes[base].constructor_type()));
-            let original = self.rt_call("ts_closure_identity", vec![value], Ty::Undef, Repr::F64);
-            let original = self.into_temp(original, Ty::Undef, Repr::F64);
-            let local = original.local().unwrap();
-            self.body.locals[local as usize].borrows = parent;
-            Some(self.into_temp(RValue::Use(original), ty, Repr::F64))
+            let original = self.reference_identity(value, &expr_ty);
+            if let Some(local) = original.local()
+                && Some(local) != parent
+            {
+                self.body.locals[local as usize].borrows = parent;
+            }
+            let base_op = self.into_temp(RValue::Use(original), ty.clone(), Repr::F64);
+            Some((base_op, ty))
         } else { None };
         let mut env_values = match &local {
             Some(local) => self.capture_values(&local.captures, None, false, true, span)?,
             None => Vec::new(),
         };
-        if let Some(base) = base_value { env_values.insert(CLASS_BASE_SLOT as usize, base); }
+        if let Some((base, _)) = &base_info { env_values.insert(CLASS_BASE_SLOT as usize, base.clone()); }
         // A static kept on the value starts as nothing and is written where
         // the class is evaluated, in the order its initialisers are written.
         if self.a.statics_on_value(class) {
@@ -159,8 +162,17 @@ impl<'a> Builder<'a> {
         }
         self.constructor_entry(class, &info, &sig, env_shape);
         let kind = if local.is_some() { ClosureKind::Class } else { ClosureKind::Static };
-        Ok((RValue::Closure { func, env: env_values, env_shape: env_shape.unwrap_or(0), kind, function_kind: crate::ty::FunctionKind::NonConstructor },
-            Ty::Fn(Arc::new(sig)), Repr::F64))
+        let ctor_ty = Ty::Fn(Arc::new(sig));
+        let closure = RValue::Closure { func, env: env_values, env_shape: env_shape.unwrap_or(0), kind, function_kind: crate::ty::FunctionKind::Ordinary };
+        // ECMA-262 ClassDefinitionEvaluation: a subclass constructor inherits
+        // static properties and prototype-chain members from its superclass
+        // constructor (`Object.setPrototypeOf(Sub, Super)`).
+        if let Some((base, base_ty)) = base_info {
+            let ctor = self.into_temp(closure, ctor_ty.clone(), Repr::F64);
+            self.set_function_prototype(ctor.clone(), base, &base_ty)?;
+            return Ok((RValue::Use(ctor), ctor_ty, Repr::F64));
+        }
+        Ok((closure, ctor_ty, Repr::F64))
     }
 
     /// The entry a class's constructor value carries, built once: it

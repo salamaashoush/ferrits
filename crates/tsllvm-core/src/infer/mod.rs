@@ -700,9 +700,9 @@ impl Analysis {
             return Some(surface.to_string());
         }
         let Expression::Identifier(id) = expression.without_parentheses() else { return None };
-        if self.ext_globals.contains_key(id.name.as_str()) { return None; }
         match symbol(id) {
             Some(symbol) => self.ns_imports.get(&symbol).cloned(),
+            None if self.ext_globals.contains_key(id.name.as_str()) => None,
             None => Some(id.name.to_string()),
         }
     }
@@ -729,6 +729,30 @@ impl Analysis {
         self.scoped_index_key.get(&(scope, node))
             .filter(|_| scope != 0)
             .or_else(|| self.index_key.get(&node))
+    }
+
+    pub fn key_name(&self, scope: u32, node: NodeId) -> Option<&str> {
+        self.scoped_key_names
+            .get(&(scope, node))
+            .filter(|_| scope != 0)
+            .or_else(|| self.key_names.get(&node))
+            .map(String::as_str)
+    }
+
+    pub fn is_conditional_spread(&self, scope: u32, node: NodeId) -> bool {
+        if scope != 0 {
+            self.scoped_conditional_spreads.contains(&(scope, node))
+        } else {
+            self.conditional_spreads.contains(&node)
+        }
+    }
+
+    pub fn is_dynamic_spread(&self, scope: u32, node: NodeId) -> bool {
+        if scope != 0 {
+            self.scoped_dynamic_spreads.contains(&(scope, node))
+        } else {
+            self.dynamic_spreads.contains(&node)
+        }
     }
 
     /// A directly named class value, shared by checking and lowering.
@@ -858,6 +882,33 @@ impl Analysis {
             }
         }
         None
+    }
+
+    /// Every prototype-slot property name reachable from `class` via `ci.proto`,
+    /// `ci.base`, and `proto_parents` (walking the same graph as `proto_slot`).
+    pub fn proto_slot_names(&self, class: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut seen: HashSet<String> = HashSet::default();
+        queue.push_back(class.to_string());
+        while let Some(k) = queue.pop_front() {
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            let Some(ci) = self.classes.get(&k) else { continue };
+            for f in &ci.proto {
+                if !f.name.starts_with('#') && !f.name.starts_with("@@") && !out.contains(&f.name) {
+                    out.push(f.name.clone());
+                }
+            }
+            if let Some(base) = &ci.base {
+                queue.push_back(base.clone());
+            }
+            if let Some(parent) = self.proto_parents.get(&k) {
+                queue.push_back(parent.clone());
+            }
+        }
+        out
     }
 
     /// The global a prototype slot is held in.
@@ -1117,11 +1168,14 @@ impl Analysis {
             },
             _ => return None,
         };
-        let variants = self.layout_members(step.inner()).unwrap_or_else(|| vec![step.inner().clone()]);
+        let variants = self
+            .layout_members(step.inner())
+            .or_else(|| self.tagged_members(step.inner()))
+            .unwrap_or_else(|| vec![step.inner().clone()]);
         let (mut yielded, mut returned) = (Vec::new(), Vec::new());
         for v in &variants {
-            let fields = self.member_fields(&match v {
-                Ty::Shape(i) => FieldOwner::Shape(*i),
+            let fields = self.member_fields(&match v.inner() {
+                Ty::Shape(i) | Ty::Iface(i) => FieldOwner::Shape(*i),
                 Ty::Class(c) => FieldOwner::Class(c.clone()),
                 _ => return None,
             });
@@ -1446,6 +1500,40 @@ impl Analysis {
         }
     }
 
+    /// What a class's own literal discriminants say of a view: `None` where
+    /// the view declares no literal member the class answers with a literal,
+    /// `Some(true)` where every one it declares the class holds as the same
+    /// literal, and `Some(false)` where one of them differs.
+    ///
+    /// The view's literals are erased to `string` once analysis ends, so the
+    /// one it declared is read back from `shape_tags`. A prototype class's
+    /// discriminant is a prototype slot (`SomeImpl`'s `_tag` is `SomeProto`'s),
+    /// which `data_member` reads through.
+    pub fn class_discriminants(&self, class: &Ty, view: &Ty) -> Option<bool> {
+        let (Ty::Class(_), Ty::Shape(i) | Ty::Iface(i)) = (class.inner(), view.inner()) else {
+            return None;
+        };
+        let literal = |t: &Ty| match t.inner() {
+            Ty::StrLit(v) => Some(v.clone()),
+            Ty::NumSet(v) if v.len() == 1 => Some(v[0].to_string()),
+            _ => None,
+        };
+        let mut said = None;
+        for f in &self.shapes.get(*i as usize)?.fields {
+            let Some(want) = literal(&f.ty).or_else(|| self.shape_tags.get(&(*i, f.name.clone())).cloned()) else {
+                continue;
+            };
+            let Some(got) = self.data_member(class, &f.name).and_then(|t| literal(&t)) else {
+                continue;
+            };
+            if got != want {
+                return Some(false);
+            }
+            said = Some(true);
+        }
+        said
+    }
+
     /// The type of a data member a value holds under this name: a field of
     /// a layout, a class or a callable's properties, or a class getter.
     pub fn data_member(&self, got: &Ty, name: &str) -> Option<Ty> {
@@ -1580,10 +1668,29 @@ impl Analysis {
         }
         // The table's own count of required arguments, so a member taking an
         // optional callback, `write(chunk, cb?)`, still satisfies a method
-        // that names only the chunk.
+        // that names only the chunk. For polymorphic `from` rules whose table
+        // placeholders use `_` (`Ty::Void`), erase the placeholder to `unknown`
+        // so generic interface methods like `runInAsyncScope<R>(fn: () => R): R`
+        // match when held behind a witness.
+        let mut params = (m.params)(got.inner());
+        let mut ret = (m.ret)(got.inner());
+        if m.ret_from.is_some() {
+            if ret == Ty::Void {
+                ret = Ty::Unknown;
+            }
+            for p in &mut params {
+                if let Ty::Fn(f) = p
+                    && f.ret == Ty::Void
+                {
+                    let mut erased = (**f).clone();
+                    erased.ret = Ty::Unknown;
+                    *p = Ty::Fn(Arc::new(erased));
+                }
+            }
+        }
         Some(crate::ty::FnTy::with_rest(
-            (m.params)(got.inner()),
-            (m.ret)(got.inner()),
+            params,
+            ret,
             m.min,
             false,
         ))
@@ -1648,6 +1755,7 @@ impl Analysis {
                 member,
                 Ty::Class(_) | Ty::Described | Ty::Null | Ty::Undef | Ty::Map(..) | Ty::Set(_) | Ty::Promise(_)
                     | Ty::Date | Ty::Num | Ty::Bool | Ty::BigInt
+                    | Ty::Module(crate::loader::Dep::Builtin(_) | crate::loader::Dep::File(_))
             ) || crate::ty::has_own_length(member)
                 || crate::ty::builtin(member).is_some()
         };
@@ -2133,14 +2241,20 @@ impl Analysis {
                 .members
                 .iter()
                 .any(|m| matches!(m, Ty::Union(v) if demoted.contains_key(v)));
-            if has_demoted {
-                let (next, newly_desc, _) = collapse_demoted_sum(
+            if has_demoted || crate::ty::sum_slots(&s.members).is_none() {
+                let (next, newly_desc, fits) = collapse_demoted_sum(
                     &s.members,
                     |v| demoted.get(&v).map(|&sum_id| sum_members[sum_id as usize].clone()),
                     |m| rewrite(&viewed, demoted, m),
                 );
-                collapsed_described.extend(newly_desc);
-                s.members = next;
+                if has_demoted || fits {
+                    collapsed_described.extend(newly_desc);
+                    s.members = next;
+                } else {
+                    for m in &mut s.members {
+                        rewrite(&viewed, demoted, m);
+                    }
+                }
             } else {
                 for m in &mut s.members {
                     rewrite(&viewed, demoted, m);
@@ -2153,6 +2267,8 @@ impl Analysis {
             for ty in collapsed_described {
                 push_described_collapsed(ty, &viewed, &view_sources, &view_classes, &mut self.described);
             }
+            self.described.sort();
+            self.described.dedup();
         }
         for (erased, concrete) in self.checked_param_narrows.values_mut() {
             rewrite(&viewed, demoted, erased);
@@ -2532,7 +2648,7 @@ pub fn member_name(a: &Analysis, key: &PropertyKey<'_>) -> Option<String> {
     if let Some(n) = field_name(key) {
         return Some(n);
     }
-    a.key_names.get(&key.as_expression()?.node_id()).cloned()
+    a.key_name(0, key.as_expression()?.node_id()).map(str::to_string)
 }
 
 pub fn sanitise_name(s: &str) -> String {
@@ -3613,6 +3729,7 @@ pub struct Analysis {
     /// builder asks the same question of the same syntax and a second answer
     /// would put the value in a slot the layout reserved for another name.
     pub key_names: HashMap<NodeId, String>,
+    pub scoped_key_names: HashMap<(u32, NodeId), String>,
     pub scoped_var_ty: HashMap<(u32, SymbolId), Ty>,
     /// How a variable declared inside an instantiated body holds its
     /// `number`. A module global is not in here: it is one variable whichever
@@ -3757,10 +3874,12 @@ pub struct Analysis {
     /// nullish, which spreads nothing then. The literal's fields from it are
     /// optional, and the builder copies them only where the value is there.
     pub conditional_spreads: HashSet<NodeId>,
+    pub scoped_conditional_spreads: HashSet<(u32, NodeId)>,
     /// `...(x as any)` in a literal built at a declared layout: a spread of
     /// a value whose properties are not known until the program runs. The
     /// builder asks it for each property the layout declares.
     pub dynamic_spreads: HashSet<NodeId>,
+    pub scoped_dynamic_spreads: HashSet<(u32, NodeId)>,
     /// The views an assertion made, `doc as Manifest`, each with the layout
     /// that was asserted: a spread of such a view copies the object behind
     /// it, which may hold more than either type declares.
@@ -4562,8 +4681,8 @@ pub fn own_entry_symbol(class: &str, method: &str) -> String {
 pub fn slot_thunk_symbol(class: &str, slot: &VSlot) -> String {
     let member = match slot {
         VSlot::Method(m) => symbolic(m),
-        VSlot::Get(n) => format!("get${n}"),
-        VSlot::Set(n) => format!("set${n}"),
+        VSlot::Get(n) => format!("get${}", symbolic(n)),
+        VSlot::Set(n) => format!("set${}", symbolic(n)),
     };
     format!("@ts.{class}.{member}.vt")
 }
@@ -5310,6 +5429,9 @@ pub struct Infer<'a> {
     /// Nesting depth of erased generic type-parameter scopes (signatures/bodies
     /// evaluated at their own type-parameter bounds rather than concrete call arguments).
     erased_depth: u32,
+    /// `type_params` index of the currently-resolving uninstantiated generic
+    /// signature's own erased scope (set only while resolving its return type).
+    erased_sig_scope: Option<usize>,
     /// Nesting depth inside a type-parameter constraint (`T extends ...`).
     in_type_param_constraint: u32,
     /// Type parameters bound to `Ty::Unknown` because an explicit `any` type
@@ -6267,6 +6389,7 @@ fn typed<'a>(
         key_unnamed: false,
         type_params: Vec::new(),
         erased_depth: 0,
+        erased_sig_scope: None,
         in_type_param_constraint: 0,
         any_type_params: Vec::new(),
         erased_instance_names: HashSet::default(),
@@ -7069,6 +7192,24 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
             );
         }
     }
+    for s in &inf.a.sums {
+        if crate::ty::sum_slots(&s.members).is_none() {
+            let (_, newly_desc, fits) = collapse_demoted_sum(
+                &s.members,
+                |v| demoted_members.get(&v).cloned(),
+                |m| {
+                    if let Ty::Shape(i) = m
+                        && viewed.contains(i)
+                    {
+                        *m = Ty::Iface(*i);
+                    }
+                },
+            );
+            if fits {
+                demotion_described.extend(newly_desc);
+            }
+        }
+    }
     if !demotion_described.is_empty() {
         let view_sources = inf.a.view_sources.read().unwrap().clone();
         let view_classes = inf.a.view_classes.read().unwrap().clone();
@@ -7215,8 +7356,22 @@ pub(super) fn collapse_demoted_sum(
     }
     collapsed.sort();
     collapsed.dedup();
-    let fits = crate::ty::sum_slots(&collapsed).is_some();
-    (collapsed, collapsed_described, fits)
+    if crate::ty::sum_slots(&collapsed).is_some() {
+        return (collapsed, collapsed_described, true);
+    }
+    let mut fallback = Vec::with_capacity(collapsed.len());
+    for m in collapsed {
+        if crate::ty::boxable(&m) {
+            collapsed_described.push(m);
+            fallback.push(Ty::Described);
+        } else {
+            fallback.push(m);
+        }
+    }
+    fallback.sort();
+    fallback.dedup();
+    let fits = crate::ty::sum_slots(&fallback).is_some();
+    (fallback, collapsed_described, fits)
 }
 
 fn push_described_collapsed(

@@ -1,5 +1,10 @@
 use super::*;
+use rustc_hash::FxHashSet as HashSet;
 use storage::{FULL, Width};
+
+fn is_candidate(l: &LocalDecl) -> bool {
+    l.ty.is_num() && l.repr == Repr::F64 && !l.boxed && !l.cell && l.borrows.is_none()
+}
 
 fn constant(value: &Operand) -> Option<i64> {
     match value {
@@ -12,8 +17,7 @@ fn constant(value: &Operand) -> Option<i64> {
     }
 }
 
-fn constants(body: &Body, defs: &[Vec<RValue>]) -> Vec<Option<i64>> {
-    let uninitialised = uninitialised_reads(body);
+fn constants(body: &Body, defs: &[Vec<RValue>], uninitialised: &HashSet<LocalId>) -> Vec<Option<i64>> {
     defs.iter().enumerate().map(|(l, defs)| {
         if body.params.contains(&(l as LocalId)) || uninitialised.contains(&(l as LocalId)) { return None; }
         let mut result = None;
@@ -36,13 +40,18 @@ fn operands<'a>(rv: &'a RValue, constants: &[Option<i64>]) -> Option<Vec<&'a Ope
     }
 }
 
-fn bounds(body: &Body, defs: &[Vec<RValue>], constants: &[Option<i64>], returns: &storage::Returns) -> Vec<Option<Width>> {
+fn bounds(
+    body: &Body,
+    defs: &[Vec<RValue>],
+    constants: &[Option<i64>],
+    returns: &storage::Returns,
+    uninitialised: &HashSet<LocalId>,
+) -> Vec<Option<Width>> {
     let mut widths = storage::bounds(body, returns);
-    let candidate: Vec<bool> = body.locals.iter().map(|l| l.ty.is_num() && l.repr == Repr::F64
-        && !l.boxed && !l.cell && l.borrows.is_none()).collect();
+    let candidate: Vec<bool> = body.locals.iter().map(is_candidate).collect();
     for (l, width) in widths.iter_mut().enumerate() { if candidate[l] { *width = None; } }
     for &l in &body.params { widths[l as usize] = Some(FULL); }
-    for l in uninitialised_reads(body) { widths[l as usize] = Some(FULL); }
+    for &l in uninitialised { widths[l as usize] = Some(FULL); }
     for finish_cycles in [false, true] {
         if finish_cycles { for width in &mut widths { if width.is_none() { *width = Some(FULL); } } }
         loop {
@@ -87,46 +96,80 @@ fn compute(rv: &RValue, raw: &[Option<LocalId>]) -> RValue {
 }
 
 pub(super) fn run(body: &mut Body, returns: &storage::Returns) {
-    let has_conv = body.blocks.iter().any(|block| {
-        block.stmts.iter().any(|stmt| {
-            matches!(
-                &stmt.kind,
-                StmtKind::Assign(_, RValue::Call { func: Callee::Runtime("ts_bigint_from_f64" | "ts_f64_wrap_i64"), .. })
-                | StmtKind::Eval(RValue::Call { func: Callee::Runtime("ts_bigint_from_f64" | "ts_f64_wrap_i64"), .. })
-            )
-        }) || matches!(
-            &block.term,
-            Term::Call { func: Callee::Runtime("ts_bigint_from_f64" | "ts_f64_wrap_i64"), .. }
-        )
-    });
+    let mut has_conv = false;
+    let mut needs_bounds = false;
+    let mut needs_f64_bounds = false;
+    let mut inspect = |func: &Callee, args: &[Operand]| {
+        if matches!(func, Callee::Runtime("ts_bigint_from_f64" | "ts_f64_wrap_i64"))
+            && let [arg] = args
+        {
+            has_conv = true;
+            if let Some(l) = arg.local() {
+                needs_bounds = true;
+                if is_candidate(&body.locals[l as usize]) {
+                    needs_f64_bounds = true;
+                }
+            }
+        }
+    };
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StmtKind::Assign(_, RValue::Call { func, args }) | StmtKind::Eval(RValue::Call { func, args }) = &stmt.kind {
+                inspect(func, args);
+            }
+        }
+        if let Term::Call { func, args, .. } = &block.term {
+            inspect(func, args);
+        }
+    }
     if !has_conv {
         return;
     }
-    let defs = super::wide::definitions(body);
-    let constants = constants(body, &defs);
-    let widths = bounds(body, &defs, &constants, returns);
+    let (defs, constants, widths) = if needs_f64_bounds {
+        let defs = super::wide::definitions(body);
+        let uninitialised = uninitialised_reads(body);
+        let constants = constants(body, &defs, &uninitialised);
+        let widths = bounds(body, &defs, &constants, returns, &uninitialised);
+        (defs, constants, widths)
+    } else if needs_bounds {
+        (Vec::new(), Vec::new(), storage::bounds(body, returns))
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    let mut any_conv = false;
     let mut needed = vec![false; body.locals.len()];
     for block in &body.blocks {
         for stmt in &block.stmts {
             if let StmtKind::Assign(_, RValue::Call { func, args }) | StmtKind::Eval(RValue::Call { func, args }) = &stmt.kind
-                && let Some(l) = conversion(func, args, &widths).and_then(Operand::local)
-            { needed[l as usize] = true; }
-        }
-        if let Term::Call { func, args, .. } = &block.term
-            && let Some(l) = conversion(func, args, &widths).and_then(Operand::local)
-        { needed[l as usize] = true; }
-    }
-    loop {
-        let mut changed = false;
-        for (l, defs) in defs.iter().enumerate().filter(|(l, _)| body.locals[*l].repr == Repr::F64) {
-            if !needed[l] { continue; }
-            for rv in defs {
-                for input in operands(rv, &constants).expect("exact definition") {
-                    if let Some(l) = input.local() { changed |= !needed[l as usize]; needed[l as usize] = true; }
-                }
+                && let Some(arg) = conversion(func, args, &widths)
+            {
+                any_conv = true;
+                if let Some(l) = arg.local() { needed[l as usize] = true; }
             }
         }
-        if !changed { break; }
+        if let Term::Call { func, args, .. } = &block.term
+            && let Some(arg) = conversion(func, args, &widths)
+        {
+            any_conv = true;
+            if let Some(l) = arg.local() { needed[l as usize] = true; }
+        }
+    }
+    if !any_conv {
+        return;
+    }
+    if needs_f64_bounds {
+        loop {
+            let mut changed = false;
+            for (l, defs) in defs.iter().enumerate().filter(|(l, _)| body.locals[*l].repr == Repr::F64) {
+                if !needed[l] { continue; }
+                for rv in defs {
+                    for input in operands(rv, &constants).expect("exact definition") {
+                        if let Some(l) = input.local() { changed |= !needed[l as usize]; needed[l as usize] = true; }
+                    }
+                }
+            }
+            if !changed { break; }
+        }
     }
     let raw: Vec<Option<LocalId>> = (0..needed.len()).map(|l| {
         (needed[l] && body.locals[l].repr == Repr::F64).then(|| body.new_local(Ty::Num, Repr::Int, None))

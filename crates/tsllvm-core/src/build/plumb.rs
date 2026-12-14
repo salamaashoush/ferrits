@@ -47,6 +47,7 @@ impl<'a> Builder<'a> {
             object_readers: HashMap::default(),
             view_unboxers: HashMap::default(),
             fn_unboxers: HashMap::default(),
+            fn_to_erased_helper: None,
             deferred_ctor_unboxers: Vec::new(),
             any_method_caller: None,
             any_call_fallback: None,
@@ -61,10 +62,23 @@ impl<'a> Builder<'a> {
             shared_vt_stubs: HashSet::default(),
             shared_vt_values: HashMap::default(),
             shared_vt_walks: HashMap::default(),
+            shared_vt_methods: HashMap::default(),
+            shared_vt_getters: HashMap::default(),
+            shared_vt_undef_getters: HashMap::default(),
+            shared_vt_setters: HashMap::default(),
+            shared_vt_prop_reads: HashMap::default(),
+            shared_vt_has_named: HashMap::default(),
+            shared_vt_present: HashMap::default(),
+            shared_vt_delete: HashMap::default(),
+            shared_vt_layouts: HashMap::default(),
+            shared_vt_absent_entries: HashMap::default(),
+            shared_vt_absent_props: HashMap::default(),
             unknown_adder: None,
             tagged_numberers: HashMap::default(),
             container_readers: HashMap::default(),
             boxed_fields_readers: HashMap::default(),
+            spread_own_layout_helpers: HashMap::default(),
+            shape_spread_by_id_helper: None,
             instance_props_reader: None,
             ctor_of_helpers: HashMap::default(),
             ctor_name_helpers: HashMap::default(),
@@ -88,8 +102,11 @@ impl<'a> Builder<'a> {
             json_reviver: None,
             json_reviver_ctx: None,
             described_inspector: None,
+            inspect_fn_helper: None,
+            unwrap_ifaces_helper: None,
             class_inspectors: HashMap::default(),
             layout_inspectors: HashMap::default(),
+            layout_own_inspectors: HashMap::default(),
             value_inspectors: HashMap::default(),
             ins_joins: Vec::new(),
             value_inspecting: None,
@@ -102,6 +119,12 @@ impl<'a> Builder<'a> {
             view_callbacks: HashMap::default(),
             collection_queries: HashMap::default(),
             prototype_setter: None,
+            map_proto_getter_name: None,
+            assign_described: None,
+            own_symbols_helper: None,
+            shape_own_has: HashMap::default(),
+            boxed_member_stores: HashMap::default(),
+            ctor_of_unknown_helper: None,
             constructor_thunks: std::collections::BTreeSet::new(),
             class_envs: HashMap::default(),
             discard: false,
@@ -126,8 +149,11 @@ impl<'a> Builder<'a> {
             defer_witnesses: false,
             cached_described_ids,
             cached_described_index,
+            fresh_descs: Vec::new(),
             deferred_helpers: Vec::new(),
             live_descs_filter: None,
+            live_shapes_filter: None,
+            live_classes_filter: None,
             live_desc_class_ancestors: HashSet::default(),
             addend_kind_helper: None,
             obj_to_string_helper: None,
@@ -167,6 +193,10 @@ impl<'a> Builder<'a> {
             json_replacer_body: false,
             json_defining: None,
             json_writers: HashMap::default(),
+            json_own_layout_writers: HashMap::default(),
+            json_layout_writers: HashMap::default(),
+            json_class_writers: HashMap::default(),
+            json_value_writers: HashMap::default(),
             json_plainers: HashMap::default(),
             json_walks: [false; 2],
         }
@@ -388,7 +418,7 @@ impl<'a> Builder<'a> {
             return Some(n);
         }
         let e = key.as_expression()?;
-        self.a.key_names.get(&e.node_id()).cloned()
+        self.a.key_name(self.scope, e.node_id()).map(str::to_string)
     }
 
     /// Resolve a known field and evaluate its index exactly once. A literal
@@ -1182,7 +1212,11 @@ impl<'a> Builder<'a> {
             .iter()
             .flat_map(|v| v.iter())
             .copied()
-            .filter(|w| *w != shape && matches!(self.a.shape_ty(*w), Ty::Shape(_)))
+            .filter(|w| {
+                *w != shape
+                    && matches!(self.a.shape_ty(*w), Ty::Shape(_))
+                    && self.live_shapes_filter.as_ref().is_none_or(|live| live.contains(w))
+            })
             .collect();
         let Some(base) = v.local().filter(|_| !wider.is_empty()) else {
             return visit(self, v.clone(), shape);

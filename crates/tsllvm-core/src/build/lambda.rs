@@ -306,13 +306,47 @@ impl<'a> Builder<'a> {
         }
 
         // A member of a family is a closure over the family's environment,
-        // which whoever is building the family has laid out already.
+        // which whoever is building the family has laid out already. A named
+        // function expression that refers to itself forms a one-member family
+        // of its own so its environment carries the founder slot ahead of its
+        // captures.
+        let func = lam.ll_name.trim_start_matches('@').to_string();
         let family = self.family.take();
-        let (env_shape, env_values) = match &family {
+        let self_refs = if family.is_none() {
+            self.a.family_refs.get(&(self.scope, node)).cloned().filter(|r| !r.is_empty())
+        } else {
+            None
+        };
+        let (env_shape, mut env_values) = match &family {
             Some(family) => (family.env_shape, Vec::new()),
             None => self.capture_environment(
                 &lam.captures, lam.captures_this.as_ref(), lam.captures_arguments, false, span,
             )?,
+        };
+        let (self_family, closure_kind) = if let Some(refs) = self_refs {
+            let head = crate::mir::FAMILY_HEAD as usize + 2;
+            let raw = || crate::mir::EnvSlot { ll: "ptr", ty: Ty::Undef, cell: false };
+            let slots = &mut self.envs[env_shape as usize];
+            for _ in 0..head {
+                slots.insert(0, raw());
+            }
+            let mut prefix = vec![Operand::Const(Const::Undef); head - 1];
+            prefix.push(Operand::Const(Const::Global("ts_family_env_drop")));
+            prefix.extend(env_values);
+            env_values = prefix;
+            self.used_rt.insert("ts_family_env_drop");
+            let fam = std::rc::Rc::new(Family {
+                env_shape,
+                members: vec![FamilyMember {
+                    sym: refs[0],
+                    func: func.clone(),
+                    kind: lam.function_kind,
+                }],
+                captures: lam.captures.clone(),
+            });
+            (Some((fam, refs)), ClosureKind::Founder)
+        } else {
+            (None, ClosureKind::Fresh)
         };
 
         let fresh = self.lifted.insert(lam.ll_name.clone());
@@ -347,10 +381,14 @@ impl<'a> Builder<'a> {
             // A nested function is not the replacer, whatever it is nested in.
             let replacer = std::mem::replace(&mut self.json_replacer_body, self.a.json_replacers.contains(&node));
             let answering = std::mem::replace(&mut self.json_answering, false);
-            let named = family.as_ref().map(|family| {
-                let named = self.a.family_refs.get(&(self.scope, node)).cloned().unwrap_or_default();
-                (std::rc::Rc::clone(family), named)
-            });
+            let named = match (&family, self_family) {
+                (Some(family), _) => {
+                    let named = self.a.family_refs.get(&(self.scope, node)).cloned().unwrap_or_default();
+                    Some((std::rc::Rc::clone(family), named))
+                }
+                (None, Some(self_fam)) => Some(self_fam),
+                (None, None) => None,
+            };
             let built = self.build_lambda_body(&lam, env_shape, params, body, frame, named);
             self.json_replacer_body = replacer;
             self.json_answering = answering;
@@ -378,10 +416,10 @@ impl<'a> Builder<'a> {
         let ty = Ty::Fn(Arc::new(sig));
         Ok((
             RValue::Closure {
-                func: lam.ll_name.trim_start_matches('@').to_string(),
+                func,
                 env: env_values,
                 env_shape,
-                kind: ClosureKind::Fresh,
+                kind: closure_kind,
                 function_kind: lam.function_kind,
             },
             ty,
@@ -502,24 +540,6 @@ impl<'a> Builder<'a> {
                 self.early_cell(*sym);
             }
             let Some(&l) = self.vars.get(sym) else {
-                // A named function expression referring to itself is a capture
-                // of a binding nothing wrote: the name lives in the function's
-                // own scope and stands for the closure being built, so the
-                // environment would have to hold a pointer to itself. Nothing
-                // here builds that yet, and saying which construct it is beats
-                // the general message, which points at a capture the reader
-                // cannot see.
-                if matches!(self.a.var_ty.get(sym), Some(crate::ty::Ty::Fn(_)))
-                    && !self.a.is_global.contains(sym)
-                {
-                    return err(
-                        self.file,
-                        span,
-                        "a named function expression cannot refer to itself yet: \
-                         declare it with `function name(...)`, or assign it to a \
-                         `const` and call that",
-                    );
-                }
                 return err(self.file, span, "a capture from an enclosing scope is not supported yet in the MIR builder");
             };
             let ty = self.body.ty_of(l).clone();
@@ -1027,6 +1047,7 @@ impl<'a> Builder<'a> {
         env_shape: u32,
         family: Option<&(std::rc::Rc<Family>, Vec<SymbolId>)>,
     ) -> R<()> {
+        let base = family.map_or(0, |(f, _)| f.captures_at() as usize);
         // The receiver, out of the slot after the captures, into the local
         // `this` reads from. Set before the captures so a body that reads both
         // sees them in the order the environment holds them.
@@ -1036,7 +1057,7 @@ impl<'a> Builder<'a> {
                 Place::Local(l),
                 RValue::Load(Place::Field {
                     base: env,
-                    index: lam.captures.len() as u32,
+                    index: (base + lam.captures.len()) as u32,
                     owner: FieldOwner::Env(env_shape),
                 }),
             ));
@@ -1050,7 +1071,7 @@ impl<'a> Builder<'a> {
                 Place::Local(l),
                 RValue::Load(Place::Field {
                     base: env,
-                    index: (lam.captures.len() + usize::from(lam.captures_this.is_some())) as u32,
+                    index: (base + lam.captures.len() + usize::from(lam.captures_this.is_some())) as u32,
                     owner: FieldOwner::Env(env_shape),
                 }),
             ));
@@ -2039,6 +2060,41 @@ impl<'a> Builder<'a> {
     /// what JavaScript gives a parameter nothing filled; one whose type has no
     /// `undefined` in it stops the program, on the same terms an `x as T` on
     /// an `unknown` does.
+    /// Canonicalize a non-constructor `FnTy` for adapter/unboxer cache keys:
+    /// strip properties, overloads, and optionally the `any` flag, and normalize
+    /// `Ty::Any -> Ty::Unknown` in parameter and return positions while keeping
+    /// `rest`, `construct`, `min_args`, bare `...args: any` rest, and `this_param`
+    /// verbatim (`fn_adapter_body` distinguishes `Some(Ty::Any)` from `Some(Ty::Unknown)`).
+    pub(in crate::build) fn canonical_fn_key(
+        sig: &crate::ty::FnTy,
+        strip_any_flag: bool,
+    ) -> crate::ty::FnTy {
+        fn norm_ty(ty: &Ty) -> Ty {
+            match ty {
+                Ty::Any => Ty::Unknown,
+                Ty::Opt(inner, n) => norm_ty(inner).opt_with(*n),
+                Ty::Array(elem) => Ty::Array(Arc::new(norm_ty(elem))),
+                Ty::Dict(val) => Ty::Dict(Arc::new(norm_ty(val))),
+                _ => ty.clone(),
+            }
+        }
+        let mut out = sig.clone();
+        out.properties = None;
+        out.overloads = None;
+        if strip_any_flag {
+            out.any = false;
+        }
+        let fixed = out.params.len() - usize::from(out.rest);
+        for (i, p) in out.params.iter_mut().enumerate() {
+            if out.rest && i == fixed && matches!(p.peel_opt(), Ty::Any) {
+                continue;
+            }
+            *p = norm_ty(p);
+        }
+        out.ret = norm_ty(&out.ret);
+        out
+    }
+
     pub(in crate::build) fn fn_adapter(
         &mut self,
         rv: RValue,
@@ -2048,15 +2104,20 @@ impl<'a> Builder<'a> {
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
         let inner = self.materialise(rv, Ty::Fn(Arc::new(src.clone())), Repr::F64);
+        let (src_key, dst_key) = if src.construct || dst.construct {
+            (src, dst)
+        } else {
+            (Self::canonical_fn_key(&src, true), Self::canonical_fn_key(&dst, true))
+        };
         // Minimum arity and receiver types change the adapter body even when
         // `FnTy` equality (which only tracks `this_param.is_some()`) matches.
         let key = (
-            src.clone(),
-            dst.clone(),
-            src.min_args,
-            dst.min_args,
-            src.this_param.as_deref().cloned(),
-            dst.this_param.as_deref().cloned(),
+            src_key.clone(),
+            dst_key.clone(),
+            src_key.min_args,
+            dst_key.min_args,
+            src_key.this_param.as_deref().cloned(),
+            dst_key.this_param.as_deref().cloned(),
         );
         let (func, env_shape) = match self.fn_adapters.get(&key) {
             Some(p) => p.clone(),
@@ -2064,7 +2125,7 @@ impl<'a> Builder<'a> {
                 let env_shape = self.envs.len() as u32;
                 self.envs.push(vec![crate::mir::EnvSlot {
                     ll: "ptr",
-                    ty: Ty::Fn(Arc::new(src.clone())),
+                    ty: Ty::Fn(Arc::new(src_key.clone())),
                     cell: false,
                 }]);
                 let func = format!("ts.fnadapt.{}", self.fn_adapters.len());
@@ -2073,7 +2134,7 @@ impl<'a> Builder<'a> {
                 // rather than for a second one without end.
                 self.fn_adapters.insert(key, (func.clone(), env_shape));
                 let saved = self.swap_out();
-                let built = self.fn_adapter_body(&func, &src, &dst, env_shape);
+                let built = self.fn_adapter_body(&func, &src_key, &dst_key, env_shape);
                 self.swap_in(saved);
                 self.extra.push(built);
                 (func, env_shape)
@@ -2614,6 +2675,36 @@ impl<'a> Builder<'a> {
         std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)))
     }
 
+    /// Convert a freshly allocated `TsMap` (`Record<string, unknown>`) created
+    /// by constructor adaptation to a target receiver or return type, keeping
+    /// the live map (with its prototype chain) intact whenever `want` is
+    /// `any`, `unknown`, `Iface`, `Dict`, or a `Sum` carrying one.
+    fn adapt_constructed_obj(
+        &mut self,
+        obj: Operand,
+        dict_ty: &Ty,
+        want: &Ty,
+    ) -> (RValue, Ty, Repr) {
+        if matches!(want.inner(), Ty::Any | Ty::Unknown | Ty::Iface(_) | Ty::Dict(_))
+            || (matches!(want.inner(), Ty::Sum(_))
+                && self.tagged_member_for(want.inner(), dict_ty).is_some())
+        {
+            self.convert(RValue::Use(obj), dict_ty.clone(), Repr::F64, want, Repr::F64)
+        } else if matches!(want.inner(), Ty::Sum(_))
+            && let Some(iface_member) = self.a.tagged_members(want.inner()).and_then(|ms| {
+                ms.into_iter().find(|m| matches!(m.inner(), Ty::Iface(_)))
+            })
+        {
+            let (iv, it, ir) =
+                self.convert(RValue::Use(obj), dict_ty.clone(), Repr::F64, &iface_member, Repr::F64);
+            self.convert(iv, it, ir, want, Repr::F64)
+        } else {
+            let (unk, _, _) =
+                self.convert(RValue::Use(obj), dict_ty.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            self.adapt_one(unk, Ty::Unknown, want, Repr::F64)
+        }
+    }
+
     /// A closure adapter loads its target from the environment and shares
     /// argument and result conversion with structural witness entries.
     fn fn_adapter_body(
@@ -2623,6 +2714,158 @@ impl<'a> Builder<'a> {
         dst: &crate::ty::FnTy,
         env_shape: u32,
     ) -> Body {
+        // Adapting a regular JS function into a constructor signature (`new (...) => R`):
+        // implement ECMA-262 `[[Construct]]` by creating a fresh `TsMap`, attaching
+        // `callee.prototype` via `ts_map_set_proto`, invoking `callee` with the new
+        // object as `this`, and returning the call result iff it is a JS object.
+        if dst.construct && !src.construct {
+            let (env, _this_local, taken, count) =
+                self.start_adapter_body_with(func, dst, Ty::Undef, Some(env_shape), None);
+            let callee = self.into_temp(
+                RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
+                Ty::Fn(Arc::new(src.clone())),
+                Repr::F64,
+            );
+            let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+            let obj_rv = self.dict_new(&Ty::Unknown, dict_ty.clone());
+            let obj = self.into_temp(obj_rv, dict_ty.clone(), Repr::F64);
+            let proto_key = Operand::Const(Const::Str(self.intern("prototype")));
+            let proto_rv = self.rt_call(
+                "ts_function_property_get",
+                vec![callee.clone(), proto_key, Operand::Const(Const::Int(1))],
+                Ty::Unknown,
+                Repr::F64,
+            );
+            let proto = self.into_temp(proto_rv, Ty::Unknown, Repr::F64);
+            let get_cb = Operand::Const(Const::FnRef(self.map_proto_getter()));
+            let has_cb = match self.property_has_getter(&Ty::Unknown, true) {
+                Ok(name) => Operand::Const(Const::FnRef(name)),
+                Err(e) => {
+                    self.record(e);
+                    Operand::Const(Const::Undef)
+                }
+            };
+            let set_p = self.rt_call(
+                "ts_map_set_proto",
+                vec![obj.clone(), proto, get_cb, has_cb],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(set_p));
+            let input = AdapterInput { sig: dst, taken: &taken, count };
+            let mut given = self.adapter_arguments(&input, src, &[]);
+            let stashed_this = if let Some(src_this) = &src.this_param {
+                let (rv, ty, repr) = self.adapt_constructed_obj(obj.clone(), &dict_ty, src_this);
+                let this_arg = self.materialise(rv, ty, repr);
+                given.insert(0, this_arg);
+                false
+            } else {
+                let (boxed_rv, _, _) = self.convert(
+                    RValue::Use(obj.clone()),
+                    dict_ty.clone(),
+                    Repr::F64,
+                    &Ty::Unknown,
+                    Repr::F64,
+                );
+                let boxed_obj = self.materialise(boxed_rv, Ty::Unknown, Repr::F64);
+                let set_t = self.rt_call(
+                    "ts_method_this_set",
+                    vec![callee.clone(), boxed_obj],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(set_t));
+                true
+            };
+            let ret = src.ret.clone();
+            let call_rv = self.closure_call_n(
+                Callee::Closure(callee),
+                given,
+                Operand::Copy(Place::Local(count)),
+                ret.clone(),
+                Repr::F64,
+            );
+            let always_prim = matches!(
+                ret.inner(),
+                Ty::Void
+                    | Ty::Never
+                    | Ty::Undef
+                    | Ty::Null
+                    | Ty::Num
+                    | Ty::NumSet(_)
+                    | Ty::Str
+                    | Ty::StrLit(_)
+                    | Ty::StrSet(_)
+                    | Ty::Bool
+                    | Ty::BoolLit(_)
+                    | Ty::BigInt
+                    | Ty::Symbol
+                    | Ty::UniqueSym(_)
+            );
+            if always_prim {
+                if crate::mir::rc_managed(&ret) {
+                    let _ = self.into_temp(call_rv, ret, Repr::F64);
+                } else {
+                    self.emit(StmtKind::Eval(call_rv));
+                }
+                if stashed_this {
+                    let clear_t = self.rt_call("ts_method_this_clear", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(clear_t));
+                }
+                if dst.ret == Ty::Void || dst.ret == Ty::Never {
+                    self.terminate(Term::Return(None));
+                    return std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+                }
+                let (out_rv, out_ty, out_r) = self.adapt_constructed_obj(obj, &dict_ty, &dst.ret);
+                let out = self.into_temp(out_rv, out_ty, out_r);
+                self.terminate(Term::Return(Some(out)));
+                return std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            }
+            let inner_is_obj = matches!(
+                ret.inner(),
+                Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_) | Ty::Dict(_) | Ty::Fn(_) | Ty::Array(_) | Ty::Tuple(_)
+            );
+            if !ret.is_opt() && inner_is_obj {
+                if stashed_this {
+                    let res = self.into_temp(call_rv, ret.clone(), Repr::F64);
+                    let clear_t = self.rt_call("ts_method_this_clear", vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(clear_t));
+                    return self.finish_adapter_body(RValue::Use(res), ret, Repr::F64, &dst.ret);
+                }
+                return self.finish_adapter_body(call_rv, ret, Repr::F64, &dst.ret);
+            }
+            let res = self.into_temp(call_rv, ret.clone(), Repr::F64);
+            if stashed_this {
+                let clear_t = self.rt_call("ts_method_this_clear", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(clear_t));
+            }
+            if dst.ret == Ty::Void || dst.ret == Ty::Never {
+                self.terminate(Term::Return(None));
+                return std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            }
+            let (ret_res, ret_obj) = (self.fresh(), self.fresh());
+            if ret.is_opt() && inner_is_obj {
+                let is_null = self.is_nullish(res.clone(), &ret);
+                self.terminate(Term::If { cond: is_null, then: ret_obj, else_: ret_res });
+            } else {
+                let (res_unk_rv, _, _) =
+                    self.convert(RValue::Use(res.clone()), ret.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                let res_unk = self.materialise(res_unk_rv, Ty::Unknown, Repr::F64);
+                let is_obj_rv = self.rt_call("ts_is_js_object", vec![res_unk], Ty::Bool, Repr::Int);
+                let is_obj = self.into_temp(is_obj_rv, Ty::Bool, Repr::Int);
+                self.terminate(Term::If { cond: is_obj, then: ret_res, else_: ret_obj });
+            }
+            self.start(ret_res);
+            let (rv, _, _) = self.adapt_one(RValue::Use(res), ret, &dst.ret, Repr::F64);
+            let out = self.into_temp(rv, dst.ret.clone(), Repr::F64);
+            self.terminate(Term::Return(Some(out)));
+            self.start(ret_obj);
+            let (rv, out_ty, out_r) = self.adapt_constructed_obj(obj, &dict_ty, &dst.ret);
+            let out = self.into_temp(rv, out_ty, out_r);
+            self.terminate(Term::Return(Some(out)));
+            return std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        }
+
         let is_boxed_this = |t: &Ty| {
             matches!(t, Ty::Any)
                 || matches!(t, Ty::Opt(inner, _) if matches!(**inner, Ty::Any))
@@ -2630,7 +2873,11 @@ impl<'a> Builder<'a> {
         };
         let this = dst.this_param.as_ref().map(|t| {
             if is_boxed_this(t)
-                || (src.this_param.as_deref() == Some(&Ty::Any) && **t != Ty::Unknown)
+                || (src.this_param.as_deref() == Some(&Ty::Any)
+                    && !matches!(t.inner(), Ty::Unknown | Ty::Iface(_)))
+                || (src.this_param.is_none()
+                    && !matches!(t.inner(), Ty::Unknown | Ty::Iface(_))
+                    && t.is_ptr())
             {
                 (**t).clone()
             } else {
@@ -2646,8 +2893,8 @@ impl<'a> Builder<'a> {
         let input = AdapterInput { sig: dst, taken: &taken, count };
         let mut given = self.adapter_arguments(&input, src, &[]);
         // A target taking a receiver is handed the one this was called
-        // with, or `undefined` where the slot passes none, which is what a
-        // method called off its object reads.
+        // with, or any pending method `this` stashed via `ts_method_this_set`
+        // for this callee, falling back to `undefined` when called unbound.
         if let Some(src_this) = &src.this_param {
             let recv = match this_local {
                 Some(l) => {
@@ -2693,6 +2940,22 @@ impl<'a> Builder<'a> {
                     }
                 }
                 None => {
+                    let raw_rv = self.rt_call(
+                        "ts_method_this_take",
+                        vec![callee.clone()],
+                        Ty::Unknown,
+                        Repr::F64,
+                    );
+                    let raw = self.into_temp(raw_rv, Ty::Unknown, Repr::F64);
+                    let absent = self.into_temp(
+                        RValue::Binary(BinOp::Eq, raw.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (none, some, join) = (self.fresh(), self.fresh(), self.fresh());
+                    let slot = self.body.new_local((**src_this).clone(), Repr::F64, Some("this_t".into()));
+                    self.terminate(Term::If { cond: absent, then: none, else_: some });
+                    self.start(none);
                     if **src_this == Ty::Any {
                         let (rv, _, _) = self.convert(
                             RValue::Use(Operand::Const(Const::Undef)),
@@ -2701,17 +2964,98 @@ impl<'a> Builder<'a> {
                             src_this,
                             Repr::F64,
                         );
-                        self.materialise(rv, (**src_this).clone(), Repr::F64)
+                        self.emit(StmtKind::Assign(Place::Local(slot), rv));
                     } else {
-                        Operand::Const(Const::Undef)
+                        self.emit(StmtKind::Assign(
+                            Place::Local(slot),
+                            RValue::Use(zero_of(src_this, Repr::F64)),
+                        ));
                     }
+                    self.terminate(Term::Goto(join));
+                    self.start(some);
+                    if **src_this == Ty::Any || **src_this == Ty::Unknown {
+                        self.emit(StmtKind::Assign(Place::Local(slot), RValue::Use(raw)));
+                    } else {
+                        let (rv, _, _) = self.adapt_one(RValue::Use(raw), Ty::Unknown, src_this, Repr::F64);
+                        self.emit(StmtKind::Assign(Place::Local(slot), rv));
+                    }
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    Operand::Copy(Place::Local(slot))
                 }
             };
             given.insert(0, recv);
         }
+        // When the caller passed a receiver (`dst.this_param.is_some()`) to a
+        // callee whose static signature has `this_param: None`, `callee` may
+        // itself be an adapter wrapping a `this`-taking method. Stash the
+        // receiver in the runtime method-`this` slot across the call so an
+        // inner adapter can recover it via `ts_method_this_take`.
+        let mut stashed_this = false;
+        if src.this_param.is_none()
+            && let Some(l) = this_local
+        {
+            let dt = self.body.locals[l as usize].ty.clone();
+            let can_box = self.a.tagged_member_of(&Ty::Unknown, dt.inner()).is_some()
+                || matches!(dt.inner(), Ty::Unknown | Ty::Any | Ty::Iface(_) | Ty::Sum(_))
+                || self.a.described.contains(dt.inner());
+            if dt != Ty::Undef && dt != Ty::Void && dt != Ty::Never && can_box {
+                let raw = Operand::Copy(Place::Local(l));
+                if matches!(dt, Ty::Any)
+                    || matches!(&dt, Ty::Opt(inner, _) if matches!(**inner, Ty::Any))
+                {
+                    let set_t = self.rt_call(
+                        "ts_method_this_set",
+                        vec![callee.clone(), raw],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(set_t));
+                } else {
+                    let absent = self.into_temp(
+                        RValue::Binary(BinOp::Eq, raw.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (skip, present) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: absent, then: skip, else_: present });
+                    self.start(present);
+                    let (boxed_rv, _, _) =
+                        self.convert(RValue::Use(raw), dt, Repr::F64, &Ty::Unknown, Repr::F64);
+                    let boxed_this = self.materialise(boxed_rv, Ty::Unknown, Repr::F64);
+                    let set_t = self.rt_call(
+                        "ts_method_this_set",
+                        vec![callee.clone(), boxed_this],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(set_t));
+                    self.terminate(Term::Goto(skip));
+                    self.start(skip);
+                }
+                stashed_this = true;
+            }
+        }
         let ret = src.ret.clone();
-        let rv = self.closure_call_n(Callee::Closure(callee), given,
-            Operand::Copy(Place::Local(count)), ret.clone(), Repr::F64);
+        let rv = self.closure_call_n(
+            Callee::Closure(callee),
+            given,
+            Operand::Copy(Place::Local(count)),
+            ret.clone(),
+            Repr::F64,
+        );
+        if stashed_this {
+            let rv = if ret == Ty::Void || ret == Ty::Never {
+                self.emit(StmtKind::Eval(rv));
+                RValue::Use(Operand::Const(Const::Undef))
+            } else {
+                let res = self.into_temp(rv, ret.clone(), Repr::F64);
+                RValue::Use(res)
+            };
+            let clear_t = self.rt_call("ts_method_this_clear", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(clear_t));
+            return self.finish_adapter_body(rv, ret, Repr::F64, &dst.ret);
+        }
         self.finish_adapter_body(rv, ret, Repr::F64, &dst.ret)
     }
 }

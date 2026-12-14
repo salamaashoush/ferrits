@@ -1025,35 +1025,32 @@ impl<'a> Builder<'a> {
         {
             return err(self.file, a.span, format!("`{name}` is a method of this view and cannot be assigned"));
         }
-        let (rv, ty, repr) = if a.operator == AssignmentOperator::Assign {
-            self.expr_as(&a.right, &field.ty, field.repr)?
-        } else {
-            let (rv, ty, repr) = if matches!(base, Ty::Fn(_)) {
-                self.function_property_get(receiver.clone(), &name, &field.ty, Repr::F64)
+        let field_ty = field.ty;
+        let field_repr = field.repr;
+        let read = &mut |b: &mut Self| -> R<(RValue, Ty, Repr)> {
+            if matches!(base, Ty::Fn(_)) {
+                Ok(b.function_property_get(receiver.clone(), &name, &field_ty, Repr::F64))
             } else if dynamic {
-                let Ty::Iface(view) = base else { unreachable!("a property receiver") };
-                self.view_property_get(receiver.clone(), view, &name)
+                let Ty::Iface(view) = &base else { unreachable!("a property receiver") };
+                Ok(b.view_property_get(receiver.clone(), *view, &name))
             } else {
-                self.member_value(receiver.clone(), &base, &name, &field.ty)?
-            };
-            let old = self.materialise(rv, ty, repr);
-            let (value, ty, repr) = self.compound_value(a, old, &field.ty, repr, &field.ty, field.repr)?;
-            (RValue::Use(value), ty, repr)
+                b.member_value(receiver.clone(), &base, &name, &field_ty)
+            }
         };
-        let value = self.materialise(rv, ty.clone(), repr);
-        if matches!(base, Ty::Fn(_)) {
-            self.function_property_set(receiver, &name, RValue::Use(value.clone()), ty.clone(), repr);
-        } else if dynamic {
-            let Ty::Iface(view) = base else { unreachable!("a property receiver") };
-            let (stored, st, sr) = self.convert(RValue::Use(value.clone()), ty.clone(), repr, &Ty::Unknown, Repr::F64);
-            let stored = self.materialise(stored, st, sr);
-            self.view_property_set(receiver, view, &name, stored);
-        } else {
-            let (stored, st, sr) = self.convert(RValue::Use(value.clone()), ty.clone(), repr, &field.ty, field.repr);
-            let stored = self.materialise(stored, st, sr);
-            self.member_store(receiver, &base, &name, &field.ty, stored)?;
-        }
-        Ok(Some((RValue::Use(value), ty, repr)))
+        let write = &mut |b: &mut Self, value: Operand| -> R<()> {
+            if matches!(base, Ty::Fn(_)) {
+                b.function_property_set(receiver.clone(), &name, RValue::Use(value), field_ty.clone(), field_repr);
+            } else if dynamic {
+                let Ty::Iface(view) = &base else { unreachable!("a property receiver") };
+                let (stored, st, sr) = b.convert(RValue::Use(value), field_ty.clone(), field_repr, &Ty::Unknown, Repr::F64);
+                let stored = b.materialise(stored, st, sr);
+                b.view_property_set(receiver.clone(), *view, &name, stored);
+            } else {
+                b.member_store(receiver.clone(), &base, &name, &field_ty, value)?;
+            }
+            Ok(())
+        };
+        self.through_accessor(a, (field_ty.clone(), field_repr), read, write).map(Some)
     }
 
     /// `view[k] = v` where `k` is one of a set of the view's members: the

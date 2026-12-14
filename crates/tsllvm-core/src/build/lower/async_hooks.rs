@@ -9,7 +9,7 @@
 //! the store visible to whoever catches it.
 
 use super::super::*;
-use super::Cx;
+use super::{Args, Cx, Passed};
 
 /// Which of the three this is, and so which two helpers it drives.
 ///
@@ -85,7 +85,6 @@ fn body_of<'a>(
 /// The shared middle: install, call, restore twice.
 fn scoped<'a>(
     b: &mut Builder<'a>,
-    cx: &Cx<'a>,
     enter: RValue,
     leave: &'static str,
     callee: Operand,
@@ -135,12 +134,10 @@ fn scoped<'a>(
     }
 
     b.start(after);
-    let _ = cx;
     Ok((RValue::Use(out), ret, repr))
 }
 
-/// `als.run(store, fn, ...args)`, `als.exit(fn, ...args)` and
-/// `resource.runInAsyncScope(fn, thisArg, ...args)`.
+/// `als.run(store, fn, ...args)` and `als.exit(fn, ...args)`.
 pub fn run<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let (enter, leave) = helpers(cx.name());
     let recv = cx.receiver(b)?;
@@ -152,11 +149,11 @@ pub fn run<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 Some(ops) => b.rt_call(enter, vec![recv, store, ops], Ty::Undef, Repr::F64),
                 None => b.rt_call("ts_als_enter_num", vec![recv, store], Ty::Undef, Repr::F64),
             };
-            scoped(b, &cx, rv, leave, callee, args, ret)
+            scoped(b, rv, leave, callee, args, ret)
         }
         // `exit` is `run` with no binding: the context goes back to the empty
         // one, so a `getStore` inside answers `undefined` for every storage.
-        "exit" => {
+        _ => {
             let (callee, args, ret) = body_of(b, &cx, 0)?;
             let rv = b.rt_call(
                 "ts_als_exit",
@@ -165,25 +162,39 @@ pub fn run<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
                 Repr::F64,
             );
             let _ = recv;
-            scoped(b, &cx, rv, leave, callee, args, ret)
-        }
-        // Node's second argument is the `this` a body is called with. A
-        // function here has no receiver to bind one to, so it is refused by
-        // name rather than accepted and dropped, which would run the body with
-        // a `this` the program asked for and did not get.
-        _ => {
-            if cx.call.arguments.len() > 1 {
-                return err(
-                    b.file,
-                    cx.span,
-                    "`runInAsyncScope`'s `this` argument is not built: a function here has no receiver to bind one to",
-                );
-            }
-            let (callee, args, ret) = body_of(b, &cx, 0)?;
-            let rv = b.rt_call(enter, vec![recv], Ty::Undef, Repr::F64);
-            scoped(b, &cx, rv, leave, callee, args, ret)
+            scoped(b, rv, leave, callee, args, ret)
         }
     }
+}
+
+/// `resource.runInAsyncScope(fn)` via `Lower::Args` so direct calls and
+/// structural interface witnesses (e.g. `AsyncContext`) share one lowering.
+pub fn run_in_async_scope<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let recv = cx.receiver(b)?;
+    if cx.passed.len() > 1 {
+        return err(
+            b.file,
+            cx.span,
+            "`runInAsyncScope`'s `this` argument is not built: a function here has no receiver to bind one to",
+        );
+    }
+    let Some(arg0) = cx.passed.first() else {
+        return err(b.file, cx.span, "`runInAsyncScope` needs a function to run");
+    };
+    let (rv, ty, repr) = match arg0 {
+        Passed::Written(e) => b.expr(e)?,
+        Passed::Held(op, ty, repr) => (RValue::Use(op.clone()), ty.clone(), *repr),
+    };
+    let Ty::Fn(f) = ty.inner().clone() else {
+        return err(
+            b.file,
+            cx.span,
+            format!("`runInAsyncScope` takes a function to run, and this is a `{ty}`"),
+        );
+    };
+    let callee = b.materialise(rv, ty, repr);
+    let rv = b.rt_call("ts_async_resource_enter", vec![recv], Ty::Undef, Repr::F64);
+    scoped(b, rv, "ts_async_resource_leave", callee, Vec::new(), f.ret.clone())
 }
 
 /// `als.getStore()`, whose answer is the store's own type rather than a

@@ -1176,7 +1176,10 @@ impl<'a> Builder<'a> {
                 call0(self, "ts_ins_end");
             }
             Ty::Class(class) => self.ins_class_called(o, &class)?,
-            Ty::Fn(_) => self.ins_function(o)?,
+            Ty::Fn(_) => {
+                let helper = self.inspect_fn_helper()?;
+                self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(helper), args: vec![o] }));
+            }
             // node's own classes, printed by the runtime that holds what each
             // field reads: a body is described rather than made, so printing
             // a response leaves it to be read.
@@ -1207,6 +1210,10 @@ impl<'a> Builder<'a> {
             Ty::AudioValue => word(self, "AudioValue {}"),
             Ty::MediaValue => word(self, "MediaValue {}"),
             Ty::Promise(_) => word(self, "Promise { <pending> }"),
+            // A generator object prints as node's does: its tag and no
+            // properties of its own.
+            Ty::Gen(..) => word(self, "Object [Generator] {}"),
+            Ty::AsyncGen(_) => word(self, "Object [AsyncGenerator] {}"),
             Ty::PortEvent(_) => word(self, "MessageEvent {}"),
             Ty::Error | Ty::Never => word(self, "undefined"),
             other if crate::ty::builtin(&other).is_some() => {
@@ -1718,15 +1725,54 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The function that prints a single layout's own fields without
+    /// dispatching over widened layouts.
+    fn layout_own_inspector(&mut self, shape: u32) -> R<String> {
+        if let Some(name) = self.layout_own_inspectors.get(&shape) {
+            return Ok(name.clone());
+        }
+        let name = format!("ts.inspect.own_layout.{shape}");
+        self.layout_own_inspectors.insert(shape, name.clone());
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body.small = true;
+        let input = self.body.new_local(Ty::Shape(shape), Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let value = Operand::Copy(Place::Local(input));
+        let built = self.ins_layout(&value, shape);
+        self.terminate(Term::Return(None));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        if let Err(e) = built {
+            self.layout_own_inspectors.remove(&shape);
+            return Err(e);
+        }
+        self.extra.push(body);
+        Ok(name)
+    }
+
     /// The function that prints a layout's value, written the first time it
     /// is asked for: what a `String` object's record is printed by, from the
     /// runtime's inspector, as well as every print of the layout here.
     pub(in crate::build) fn layout_inspector(&mut self, shape: u32) -> R<String> {
+        let has_wider = self
+            .a
+            .widened
+            .get(&shape)
+            .is_some_and(|w| w.iter().any(|&id| id != shape && matches!(self.a.shape_ty(id), Ty::Shape(_))));
+        if !has_wider {
+            return self.layout_own_inspector(shape);
+        }
         let key = shape;
         let name = if let Some(name) = self.layout_inspectors.get(&key) { name.clone() } else {
             let name = format!("ts.inspect.layout.{}", self.layout_inspectors.len());
             self.layout_inspectors.insert(key, name.clone());
             let saved = self.swap_out();
+            let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
             self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
             self.body.small = true;
             let input = self.body.new_local(Ty::Shape(shape), Repr::F64, None);
@@ -1734,11 +1780,20 @@ impl<'a> Builder<'a> {
             let entry = self.fresh();
             self.start_entry(entry);
             let value = Operand::Copy(Place::Local(input));
-            let built = self.each_widened(&value, shape, |b, value, layout| b.ins_layout(&value, layout));
+            let built = self.each_widened(&value, shape, |b, value, layout| {
+                let own = b.layout_own_inspector(layout)?;
+                let call = b.user_call(own, vec![value], Ty::Void, Repr::Int);
+                b.emit(StmtKind::Eval(call));
+                Ok(())
+            });
             self.terminate(Term::Return(None));
             let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.unwind_entry = saved_unwind_entry;
             self.swap_in(saved);
-            built?;
+            if let Err(e) = built {
+                self.layout_inspectors.remove(&key);
+                return Err(e);
+            }
             self.extra.push(body);
             name
         };
@@ -1806,8 +1861,42 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The function that prints any function value, emitted once and called
+    /// from every `Ty::Fn(_)` inspection site.
+    fn inspect_fn_helper(&mut self) -> R<String> {
+        if let Some(name) = &self.inspect_fn_helper {
+            return Ok(name.clone());
+        }
+        let name = "ts.inspect.fn".to_string();
+        self.inspect_fn_helper = Some(name.clone());
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        let saved_ins_joins = std::mem::take(&mut self.ins_joins);
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body.small = true;
+        let any_fn = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
+        let input = self.body.new_local(any_fn, Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = self.ins_closing(|b| b.ins_function(Operand::Copy(Place::Local(input))));
+        self.terminate(Term::Return(None));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.ins_joins = saved_ins_joins;
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        if let Err(e) = built {
+            self.inspect_fn_helper = None;
+            return Err(e);
+        }
+        self.extra.push(body);
+        Ok(name)
+    }
+
     pub(in crate::build) fn build_inspect_described_body(&mut self, name: &str) -> R<Body> {
         let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        let saved_ins_joins = std::mem::take(&mut self.ins_joins);
         self.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
         self.body.small = true;
         let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
@@ -1817,6 +1906,8 @@ impl<'a> Builder<'a> {
         let built = self.inspect_described_body(Operand::Copy(Place::Local(input)));
         self.terminate(Term::Return(None));
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.ins_joins = saved_ins_joins;
+        self.unwind_entry = saved_unwind_entry;
         self.swap_in(saved);
         built?;
         Ok(body)
@@ -1824,12 +1915,51 @@ impl<'a> Builder<'a> {
 
     fn inspect_described_body(&mut self, value: Operand) -> R<()> {
         let join = self.fresh();
+        let default = self.fresh();
         // What a box holds is printed as the type it went in as, which for a
         // class is then its own class's walk: a thrown `TypeError` caught as
         // `unknown` prints as one, and a function as `[Function: f]`.
-        self.desc_switch(&value, None, join, |b, ty| inspectable(b.a, ty, 8), |b, raw, ty| {
-            b.ins_one(raw, ty, Repr::F64)
-        })?;
+        // All `Ty::Fn(_)` types share one switch target calling `ts.inspect.fn`
+        // (matching on `DescId`, independent of the caller sum's tag bits).
+        let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
+        let matched: Vec<(usize, Ty)> = self
+            .described_ids_slice()
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| self.desc_allowed(ty) && inspectable(self.a, ty, 8))
+            .map(|(i, ty)| (i, ty.clone()))
+            .collect();
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+        let mut fn_block: Option<BlockId> = None;
+        for (i, ty) in matched {
+            if matches!(ty, Ty::Fn(_)) {
+                let b = *fn_block.get_or_insert_with(|| self.fresh());
+                arms.push((Const::Int(i as i64), b));
+            } else {
+                let b = self.fresh();
+                arms.push((Const::Int(i as i64), b));
+                plan.push((b, ty));
+            }
+        }
+        self.terminate(Term::Switch { scrutinee: id, arms, default });
+        if let Some(b) = fn_block {
+            self.start(b);
+            let any_fn = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
+            let raw = RValue::SumGet { value: value.clone(), ty: any_fn.clone(), slot: crate::ty::SumSlot::Desc };
+            let raw = self.into_temp(raw, any_fn, Repr::F64);
+            let helper = self.inspect_fn_helper()?;
+            self.emit(StmtKind::Eval(RValue::Call { func: Callee::Static(helper), args: vec![raw] }));
+            self.terminate(Term::Goto(join));
+        }
+        for (b, ty) in plan {
+            self.start(b);
+            let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
+            let raw = self.into_temp(raw, ty.clone(), Repr::F64);
+            self.ins_one(raw, &ty, Repr::F64)?;
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
         let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Goto(join));
@@ -3124,8 +3254,9 @@ impl<'a> Builder<'a> {
     /// a name nor a primitive: `util.inspect` of it. One for the program.
     fn style_received(&mut self) -> R<Operand> {
         let name = "ts.style.received";
-        if !self.extra.iter().any(|body| body.name == name) {
+        if self.lifted.insert(name.to_string()) {
             let saved = self.swap_out();
+            let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
             self.body = Body::new(name.to_string(), (Ty::Str, Repr::F64));
             let value = self.body.new_local(Ty::Unknown, Repr::F64, None);
             self.body.params.push(value);
@@ -3136,8 +3267,12 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Return(Some(shown.clone())));
             }
             let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            self.unwind_entry = saved_unwind_entry;
             self.swap_in(saved);
-            shown?;
+            if let Err(e) = shown {
+                self.lifted.remove(name);
+                return Err(e);
+            }
             self.extra.push(body);
         }
         Ok(Operand::Const(Const::FnRef(name.to_string())))

@@ -1011,6 +1011,11 @@ typedef struct {
 } TsClosureRef;
 
 void *ts_closure_identity(void *p);
+int32_t ts_is_js_object(void *v);
+void ts_method_this_set(void *callee, void *recv);
+void *ts_method_this_take(void *callee);
+void ts_method_this_clear(void);
+void tsi_method_this_clear(void);
 int32_t ts_class_is(void *value, void *entry);
 void *ts_class_base(void *value);
 void tsi_function_properties_finish(void);
@@ -1375,6 +1380,7 @@ typedef struct TsIface {
 } TsIface;
 void ts_require_property_receiver(void *value);
 void *ts_iface_identity(void *w);
+void *ts_unknown_identity(void *p);
 void *ts_iface_value(void *w);
 void ts_iface_drop(void *p);
 extern const TsElemOps ts_elem_iface;

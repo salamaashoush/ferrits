@@ -26,7 +26,7 @@ impl<'a> Builder<'a> {
         }
         for f in self.code_files() {
             self.file = f;
-            let lazy_lib = self.is_pure_node_lib(f);
+            let lazy_lib = self.is_pure_node_lib(f) || self.is_lazy_side_effect_free_pkg(f);
             let body = &self.graph.unit(f).program.body;
             let register_binding = |me: &mut Self, id: &'a BindingIdentifier<'a>, literal_init: Option<&'a Expression<'a>>| {
                 let Some(sym) = me.sym_of(id) else { return };
@@ -189,7 +189,8 @@ impl<'a> Builder<'a> {
             }
             let body = &self.graph.unit(f).program.body;
             for stmt in crate::loader::top_level(body) {
-                if let Some((_, name)) = stmt.as_class()
+                if let Some((class, name)) = stmt.as_class()
+                    && !class.declare
                     && let Some(key) = self.a.class_scope.get(f as usize).and_then(|scope| scope.get(name))
                 {
                     worker_classes.insert(key.clone());
@@ -427,7 +428,8 @@ impl<'a> Builder<'a> {
         }
         let mut scanned_bodies: usize = 0;
         let mut dirty_bodies: Vec<usize> = Vec::new();
-        let mut materialized_helpers: Vec<(DeferredHelper, usize, usize)> = Vec::new();
+        type HelperStamp = (usize, usize, usize, usize);
+        let mut materialized_helpers: Vec<(DeferredHelper, usize, HelperStamp)> = Vec::new();
 
         let phase = std::env::var_os("TSLLVM_PHASES").is_some();
         let mut settle_round: usize = 0;
@@ -477,6 +479,7 @@ impl<'a> Builder<'a> {
                             desc_list.push(ty);
                         }
                     }
+                    self.fresh_descs = desc_list[self.cached_described_ids.len()..].to_vec();
                 }
             }
             for (&pair, fallback) in &self.recast_pairs {
@@ -539,34 +542,10 @@ impl<'a> Builder<'a> {
 
             // Build effective `allowed_descs` filter for this round so deferred
             // described-switching helpers only emit arms for reachable types.
-            let mut allowed_descs: HashSet<i64> = live.descs.clone();
-            for c in &live.classes {
-                if let Some(&id) = self.cached_described_index.get(&Ty::Class(c.clone())) {
-                    allowed_descs.insert(id);
-                }
-            }
-            for &s in &live.shapes {
-                if let Some(&id) = self.cached_described_index.get(&Ty::Shape(s)) {
-                    allowed_descs.insert(id);
-                }
-            }
-            for &i in &live.live_ifaces {
-                if let Some(&id) = self.cached_described_index.get(&Ty::Iface(i)) {
-                    allowed_descs.insert(id);
-                }
-            }
+            let allowed_descs: HashSet<i64> = live.descs.clone();
             let mut class_ancestors: HashSet<String> = HashSet::default();
-            for c in &live.classes {
-                let mut cur = Some(c.as_str());
-                while let Some(name) = cur {
-                    if !class_ancestors.insert(name.to_string()) {
-                        break;
-                    }
-                    cur = self.a.classes.get(name).and_then(|ci| ci.base.as_deref());
-                }
-            }
             for &id in &allowed_descs {
-                if let Some(Ty::Class(c)) = self.cached_described_ids.get(id as usize) {
+                if let Some(Ty::Class(c)) = desc_list.get(id as usize) {
                     let mut cur = Some(c.as_str());
                     while let Some(name) = cur {
                         if !class_ancestors.insert(name.to_string()) {
@@ -576,13 +555,21 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            let filter_len = allowed_descs.len();
+            let fn_desc_count = allowed_descs
+                .iter()
+                .filter(|&&id| matches!(desc_list.get(id as usize), Some(Ty::Fn(_))))
+                .count();
+            let filter_lens = (allowed_descs.len(), live.shapes.len(), live.classes.len(), fn_desc_count);
             if self.a.napi_addons.is_empty() {
                 self.live_descs_filter = Some(allowed_descs);
                 self.live_desc_class_ancestors = class_ancestors;
+                self.live_shapes_filter = Some(live.shapes.clone());
+                self.live_classes_filter = Some(live.classes.clone());
             } else {
                 self.live_descs_filter = None;
                 self.live_desc_class_ancestors.clear();
+                self.live_shapes_filter = None;
+                self.live_classes_filter = None;
             }
 
             let mut changed = false;
@@ -624,8 +611,10 @@ impl<'a> Builder<'a> {
                 }
             }
 
-            // 5. Materialize deferred described-switching helpers whose symbol is live.
-            if !self.deferred_helpers.is_empty() {
+            // 5. Materialize deferred described-switching helpers whose symbol is live
+            //    once Steps 1-4 have stabilized so `live.shapes` and `live.classes`
+            //    already include shapes/classes reachable through views and detached methods.
+            if !changed && !self.deferred_helpers.is_empty() {
                 let mut ready = Vec::new();
                 let mut pending = Vec::new();
                 for h in std::mem::take(&mut self.deferred_helpers) {
@@ -637,11 +626,21 @@ impl<'a> Builder<'a> {
                 }
                 self.deferred_helpers = pending;
                 for h in ready {
+                    let extra_before = self.extra.len();
                     match self.materialize_deferred_helper(&h) {
                         Ok(body) => {
+                            let extra_delta = self.extra.len().saturating_sub(extra_before);
+                            if phase && (body.blocks.len() > 2000 || extra_delta > 20) {
+                                eprintln!(
+                                    "      step5 heavy helper: {} (blocks={}, +extra={})",
+                                    h.name(),
+                                    body.blocks.len(),
+                                    extra_delta,
+                                );
+                            }
                             let idx = bodies.len();
                             bodies.push(body);
-                            materialized_helpers.push((h, idx, filter_len));
+                            materialized_helpers.push((h, idx, filter_lens));
                             changed = true;
                         }
                         Err(e) => self.record(e),
@@ -656,22 +655,132 @@ impl<'a> Builder<'a> {
             }
 
             // 6. Once this round has no new views/recasts/witnesses/detached/helpers,
-            //    re-materialize any previously built helper whose `allowed_descs`
-            //    set grew on later rounds so every materialized helper has the
-            //    exact final set of live `desc_id`s.
+            //    re-materialize any previously built helper whose `allowed_descs`,
+            //    `live.shapes`, or `live.classes` set grew on later rounds so every
+            //    materialized helper has the exact final set of live arms.
             if !changed && self.live_descs_filter.is_some() {
-                for (h, idx, prev_len) in &mut materialized_helpers {
-                    if *prev_len < filter_len {
+                let mut rebuilt_count = 0usize;
+                let step6_extra_before = self.extra.len();
+                for (h, idx, prev_lens) in &mut materialized_helpers {
+                    let needs_rebuild = match h {
+                        DeferredHelper::LayoutReader { document: true, .. } => false,
+                        DeferredHelper::DescRestGetter { mode: 0, .. } => {
+                            prev_lens.0 < filter_lens.0 || prev_lens.1 < filter_lens.1
+                        }
+                        DeferredHelper::DescRestGetter { .. } => false,
+                        DeferredHelper::TaggedConvert { pair: (from, _, to, _, _, _), .. } => {
+                            let needs_shapes = matches!(to.inner(), Ty::Dict(_))
+                                && (matches!(from.inner(), Ty::Shape(s) if self.a.widened.contains_key(s))
+                                    || self.a.tagged_members(from.inner()).is_some_and(|ms| {
+                                        ms.iter().any(|m| {
+                                            matches!(m.inner(), Ty::Shape(s) if self.a.widened.contains_key(s))
+                                        })
+                                    }));
+                            needs_shapes && prev_lens.1 < filter_lens.1
+                        }
+                        DeferredHelper::ViewUnbox { of, .. } => {
+                            let has_desc = matches!(of.inner(), Ty::Unknown | Ty::Any)
+                                || self
+                                    .a
+                                    .tagged_members(of.inner())
+                                    .is_some_and(|ms| ms.contains(&Ty::Described));
+                            has_desc && prev_lens.0 < filter_lens.0
+                        }
+                        DeferredHelper::UnknownAsSum { sum, .. } => {
+                            let has_obj = self.a.sums[*sum as usize]
+                                .members
+                                .iter()
+                                .any(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_)));
+                            let has_multi_fn = self.a.sums[*sum as usize]
+                                .members
+                                .iter()
+                                .filter(|m| matches!(m.inner(), Ty::Fn(_)))
+                                .count()
+                                > 1;
+                            (has_obj
+                                && (prev_lens.0 < filter_lens.0
+                                    || prev_lens.1 < filter_lens.1
+                                    || prev_lens.2 < filter_lens.2
+                                    || prev_lens.3 < filter_lens.3))
+                                || (has_multi_fn
+                                    && (prev_lens.0 < filter_lens.0
+                                        || prev_lens.3 < filter_lens.3))
+                        }
+                        DeferredHelper::TaggedStringer { ty, .. }
+                        | DeferredHelper::TaggedNumberer { ty, .. } => {
+                            let has_desc = matches!(ty.inner(), Ty::Unknown | Ty::Any)
+                                || self
+                                    .a
+                                    .tagged_members(ty.inner())
+                                    .is_some_and(|ms| ms.contains(&Ty::Described));
+                            has_desc && prev_lens.0 < filter_lens.0
+                        }
+                        DeferredHelper::FnUnbox { .. }
+                        | DeferredHelper::FnToErased { .. }
+                        | DeferredHelper::UnknownFnCall { .. }
+                        | DeferredHelper::DynamicCall { .. } => prev_lens.3 < filter_lens.3,
+                        DeferredHelper::JsonLayoutWriter { .. } => prev_lens.1 < filter_lens.1,
+                        DeferredHelper::OwnSymbols { .. }
+                        | DeferredHelper::DescHasField { .. }
+                        | DeferredHelper::ShapeSpreadById { .. } => {
+                            prev_lens.0 < filter_lens.0 || prev_lens.1 < filter_lens.1
+                        }
+                        DeferredHelper::MapProtoGetter { .. } => {
+                            prev_lens.0 < filter_lens.0 || prev_lens.2 < filter_lens.2
+                        }
+                        DeferredHelper::LayoutReader { document: false, .. }
+                        | DeferredHelper::UnionReader { .. }
+                        | DeferredHelper::BoxedRecord { .. }
+                        | DeferredHelper::BoxedInstanceProps { .. }
+                        | DeferredHelper::SpreadUnknown { .. }
+                        | DeferredHelper::AddendKind { .. }
+                        | DeferredHelper::UnknownSetter { .. }
+                        | DeferredHelper::UnknownIdxSetter { .. }
+                        | DeferredHelper::UnknownIdxNumSetter { .. }
+                        | DeferredHelper::DescMemberGetter { .. }
+                        | DeferredHelper::DescribedReader { .. }
+                        | DeferredHelper::ProtoOfUnknown { .. }
+                        | DeferredHelper::ObjToString { .. }
+                        | DeferredHelper::InspectDescribed { .. }
+                        | DeferredHelper::JsonDescribedWriter { .. }
+                        | DeferredHelper::DynamicProtoSetter { .. }
+                        | DeferredHelper::AssignDescribed { .. }
+                        | DeferredHelper::BoxedIterator { .. }
+                        | DeferredHelper::BoxedMemberStore { .. }
+                        | DeferredHelper::CtorOfUnknown { .. }
+                        | DeferredHelper::DescClassCall { .. }
+                        | DeferredHelper::AnyMethodCaller { .. }
+                        | DeferredHelper::UnwrapIfaces { .. } => prev_lens.0 < filter_lens.0,
+                    };
+                    if needs_rebuild {
+                        let extra_before = self.extra.len();
                         match self.materialize_deferred_helper(h) {
                             Ok(rebuilt) => {
+                                let extra_delta = self.extra.len().saturating_sub(extra_before);
+                                if phase && (rebuilt.blocks.len() > 2000 || extra_delta > 20) {
+                                    eprintln!(
+                                        "      step6 heavy helper: {} (blocks={}, +extra={})",
+                                        h.name(),
+                                        rebuilt.blocks.len(),
+                                        extra_delta,
+                                    );
+                                }
                                 bodies[*idx] = rebuilt;
-                                *prev_len = filter_len;
+                                *prev_lens = filter_lens;
                                 dirty_bodies.push(*idx);
+                                rebuilt_count += 1;
                                 changed = true;
                             }
                             Err(e) => self.record(e),
                         }
                     }
+                }
+                if phase && rebuilt_count > 0 {
+                    eprintln!(
+                        "      step6 rebuild: rebuilt={} +extra={}",
+                        rebuilt_count,
+                        self.extra.len().saturating_sub(step6_extra_before),
+                    );
                 }
                 if !self.extra.is_empty() {
                     round_extra += self.extra.len();
@@ -700,7 +809,7 @@ impl<'a> Builder<'a> {
                     materialized_helpers.push((
                         DeferredHelper::FnUnbox { name, of, target, wr: Repr::F64 },
                         idx,
-                        filter_len,
+                        filter_lens,
                     ));
                     changed = true;
                 }
@@ -728,6 +837,8 @@ impl<'a> Builder<'a> {
         }
         self.live_descs_filter = None;
         self.live_desc_class_ancestors.clear();
+        self.live_shapes_filter = None;
+        self.live_classes_filter = None;
     }
 
     fn materialize_deferred_helper(&mut self, helper: &DeferredHelper) -> R<Body> {
@@ -747,6 +858,9 @@ impl<'a> Builder<'a> {
         match helper {
             DeferredHelper::FnUnbox { name, of, target, wr } => {
                 self.build_fn_unbox_body(name, of, target, *wr).into_helper_body()
+            }
+            DeferredHelper::FnToErased { name } => {
+                self.build_fn_to_erased_body(name).into_helper_body()
             }
             DeferredHelper::ViewUnbox { name, of, shape, wr } => {
                 self.build_view_unbox_body(name, of, *shape, *wr).into_helper_body()
@@ -784,6 +898,9 @@ impl<'a> Builder<'a> {
             DeferredHelper::SpreadUnknown { name, target } => {
                 self.build_spread_unknown_body(name, target).into_helper_body()
             }
+            DeferredHelper::ShapeSpreadById { name } => {
+                self.build_shape_spread_by_id_body(name).into_helper_body()
+            }
             DeferredHelper::TaggedStringer { name, ty } => {
                 self.build_tagged_stringer_body(name, ty).into_helper_body()
             }
@@ -819,6 +936,39 @@ impl<'a> Builder<'a> {
             }
             DeferredHelper::JsonDescribedWriter { name, compact } => {
                 self.build_json_described_writer_body(name, *compact).into_helper_body()
+            }
+            DeferredHelper::JsonLayoutWriter { name, shape, compact } => {
+                self.build_json_layout_writer_body(name, *shape, *compact).into_helper_body()
+            }
+            DeferredHelper::DynamicProtoSetter { name } => {
+                self.build_dynamic_prototype_setter_body(name).into_helper_body()
+            }
+            DeferredHelper::AssignDescribed { name } => {
+                self.build_assign_described_body(name).into_helper_body()
+            }
+            DeferredHelper::OwnSymbols { name } => {
+                self.build_own_symbols_body(name).into_helper_body()
+            }
+            DeferredHelper::TaggedNumberer { name, ty } => {
+                self.build_tagged_numberer_body(name, ty).into_helper_body()
+            }
+            DeferredHelper::BoxedIterator { name, elem } => {
+                self.build_boxed_iterator_body(name, elem).into_helper_body()
+            }
+            DeferredHelper::DynamicCall { name, signature } => {
+                self.build_dynamic_call_body(name, signature).into_helper_body()
+            }
+            DeferredHelper::BoxedMemberStore { name, member } => {
+                self.build_boxed_member_store_body(name, member).into_helper_body()
+            }
+            DeferredHelper::CtorOfUnknown { name } => {
+                self.build_ctor_of_unknown_body(name).into_helper_body()
+            }
+            DeferredHelper::UnwrapIfaces { name } => {
+                self.build_unwrap_ifaces_body(name).into_helper_body()
+            }
+            DeferredHelper::MapProtoGetter { name } => {
+                self.build_map_proto_getter_body(name).into_helper_body()
             }
         }
     }
@@ -1061,7 +1211,7 @@ impl<'a> Builder<'a> {
         };
         for top in crate::loader::top_level(&unit.program.body) {
             if let Some((c, _)) = top.as_class() {
-                if !pure_class(c) {
+                if !c.declare && !pure_class(c) {
                     return false;
                 }
                 continue;
@@ -1081,11 +1231,128 @@ impl<'a> Builder<'a> {
                 | Statement::TSGlobalDeclaration(_)
                 | Statement::TSExternalModuleDeclaration(_) => {}
                 Statement::VariableDeclaration(v) if pure_var(v) => {}
-                Statement::ClassDeclaration(c) if pure_class(c) => {}
+                Statement::ClassDeclaration(c) if c.declare || pure_class(c) => {}
                 _ => return false,
             }
         }
         true
+    }
+
+    /// Whether `f` declares any non-ambient top-level class with a `static { ... }` block.
+    fn has_static_block(&self, f: FileId) -> bool {
+        let unit = self.graph.unit(f);
+        let has_sb = |c: &oxc_ast::ast::Class<'_>| {
+            !c.declare && c.body.body.iter().any(|el| matches!(el, oxc_ast::ast::ClassElement::StaticBlock(_)))
+        };
+        for top in crate::loader::top_level(&unit.program.body) {
+            if let Some((c, _)) = top.as_class()
+                && has_sb(c)
+            {
+                return true;
+            }
+            if let Some(Statement::ClassDeclaration(c)) = top.as_stmt()
+                && has_sb(c)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `f` belongs to a dependency package whose `package.json`
+    /// explicitly marks `f` side-effect-free and is safe to defer as a
+    /// demand-driven `lazy_init` body.
+    fn is_lazy_side_effect_free_pkg(&self, f: FileId) -> bool {
+        !self.a.target.browser
+            && self.graph.unit_is_side_effect_free(f)
+            && !self.a.wasm.iter().any(|w| w.importer == Some(f))
+            && !self.has_static_block(f)
+    }
+
+    /// Whether a freshly built module-init body mutates function properties or
+    /// prototypes on a global binding that this body itself does not write
+    /// (i.e. a class or function imported from another module).
+    fn mutates_external_fn_props(body: &Body) -> bool {
+        let mut written_globals: HashSet<&str> = HashSet::default();
+        let mut def_count: Vec<u32> = vec![0; body.locals.len()];
+        let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; body.locals.len()];
+        for (b, blk) in body.blocks.iter().enumerate() {
+            let b = b as BlockId;
+            for (i, st) in blk.stmts.iter().enumerate() {
+                if let StmtKind::Assign(Place::Global(g), _) = &st.kind {
+                    written_globals.insert(g.as_str());
+                } else if let StmtKind::Assign(Place::Local(l), _) = &st.kind {
+                    def_count[*l as usize] += 1;
+                    def_loc[*l as usize] = Some((b, i));
+                }
+            }
+            match &blk.term {
+                Term::Call { dest: Some(Place::Global(g)), .. }
+                | Term::Await { dest: Some(Place::Global(g)), .. } => {
+                    written_globals.insert(g.as_str());
+                }
+                Term::Call { dest: Some(Place::Local(l)), .. }
+                | Term::Await { dest: Some(Place::Local(l)), .. } => {
+                    def_count[*l as usize] += 1;
+                }
+                _ => {}
+            }
+        }
+        let traces_external_global = |start: &Operand| -> bool {
+            let mut cur_local = match start {
+                Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)) => {
+                    return !written_globals.contains(g.as_str());
+                }
+                Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
+                _ => return false,
+            };
+            let mut seen: HashSet<LocalId> = HashSet::default();
+            loop {
+                if !seen.insert(cur_local) || def_count[cur_local as usize] != 1 {
+                    return false;
+                }
+                let Some((db, di)) = def_loc[cur_local as usize] else { return false };
+                let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
+                    return false;
+                };
+                match rv {
+                    RValue::Load(Place::Global(g))
+                    | RValue::Use(Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g))) => {
+                        return !written_globals.contains(g.as_str());
+                    }
+                    RValue::Load(Place::Local(src))
+                    | RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))) => {
+                        cur_local = *src;
+                    }
+                    _ => return false,
+                }
+            }
+        };
+        let is_fn_prop_mut = |func: &Callee, args: &[Operand]| -> bool {
+            matches!(
+                func,
+                Callee::Runtime("ts_function_property_set" | "ts_function_property_set_prototype")
+            ) && args.first().is_some_and(&traces_external_global)
+        };
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                match &st.kind {
+                    StmtKind::Assign(_, RValue::Call { func, args })
+                    | StmtKind::Eval(RValue::Call { func, args })
+                        if is_fn_prop_mut(func, args) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Term::Call { func, args, .. } = &blk.term
+                && is_fn_prop_mut(func, args)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Emit the top-level statements of one file into `self.body`.
@@ -1097,6 +1364,9 @@ impl<'a> Builder<'a> {
             // A class body is evaluated where it is written, and what that
             // runs is its static initialisers.
             if let Some((class, name)) = top.as_class() {
+                if class.declare {
+                    continue;
+                }
                 // A generic class runs its static initialisers once, into
                 // the instantiation that holds them for every other.
                 let home = || {
@@ -1165,8 +1435,10 @@ impl<'a> Builder<'a> {
     fn top_level_statements(&mut self, files: &[FileId]) -> R<()> {
         let split_files = files.len() > 1 && !self.a.target.browser;
         for f in files.iter().copied() {
-            let pure_node = self.body.is_entry && !self.a.target.browser && self.is_pure_node_lib(f);
-            if split_files || pure_node {
+            let is_node = self.is_pure_node_lib(f);
+            let lazy_pkg = !is_node && self.is_lazy_side_effect_free_pkg(f);
+            let pure_node = self.body.is_entry && !self.a.target.browser && is_node;
+            if split_files || pure_node || lazy_pkg {
                 if let Some(existing) = self.file_inits.get(&f) {
                     if let Some(init_name) = existing.clone() {
                         let call = self.user_call(init_name, vec![], Ty::Void, Repr::Int);
@@ -1174,7 +1446,6 @@ impl<'a> Builder<'a> {
                     }
                     continue;
                 }
-                let is_node = self.is_pure_node_lib(f);
                 let init_name = if is_node {
                     format!("ts.init.node.{f}")
                 } else {
@@ -1186,6 +1457,8 @@ impl<'a> Builder<'a> {
                 if is_node {
                     self.body.lazy_init = true;
                     self.body.small = true;
+                } else if lazy_pkg {
+                    self.body.lazy_init = true;
                 }
                 let entry = self.fresh();
                 self.start_entry(entry);
@@ -1196,9 +1469,12 @@ impl<'a> Builder<'a> {
                 if !self.dead {
                     self.terminate(Term::Return(None));
                 }
-                let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+                let mut built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
                 self.swap_in(saved);
                 res?;
+                if lazy_pkg && !empty && Self::mutates_external_fn_props(&built) {
+                    built.lazy_init = false;
+                }
                 if empty {
                     self.file_inits.insert(f, None);
                 } else {
@@ -1793,6 +2069,9 @@ impl<'a> Builder<'a> {
     fn classes_of(&mut self, body: &'a [Statement<'a>]) -> R<Vec<Body>> {
         let mut out = Vec::new();
         for (class, name) in crate::loader::top_level(body).iter().filter_map(|t| t.as_class()) {
+            if class.declare {
+                continue;
+            }
             let Some(cname) = self.class_key(name).cloned() else { continue };
             let built = self.one_class(class, &cname);
             out.extend(self.kept(built).unwrap_or_default());
@@ -1905,7 +2184,7 @@ impl<'a> Builder<'a> {
             let save_scope = self.scope;
             self.file = inst.file;
             self.scope = inst.scope;
-            let found = self.generic_class_decl(inst.node);
+            let found = self.generic_class_decl(inst.node).filter(|c| !c.declare);
             let built = found.map(|c| self.one_class(c, &inst.key));
             if let Some(r) = built {
                 out.extend(self.kept(r).unwrap_or_default());
@@ -2011,7 +2290,7 @@ impl<'a> Builder<'a> {
                     // An accessor is an ordinary method under a mangled name.
                     // Reading or writing the property becomes a call to it.
                     MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
-                        let Some(pname) = crate::infer::prop_name(&m.key) else { continue };
+                        let Some(pname) = crate::infer::member_name(self.a, &m.key) else { continue };
                         let is_get = m.kind == MethodDefinitionKind::Get;
                         let table = if is_get {
                             info.getters.get(&pname).cloned()
@@ -2020,8 +2299,9 @@ impl<'a> Builder<'a> {
                         };
                         let Some(sig) = table else { continue };
                         let want = format!(
-                            "@ts.{cname}.{}{pname}",
-                            if is_get { "get$" } else { "set$" }
+                            "@ts.{cname}.{}{}",
+                            if is_get { "get$" } else { "set$" },
+                            crate::infer::symbolic(&pname),
                         );
                         if sig.ll_name != want {
                             continue;

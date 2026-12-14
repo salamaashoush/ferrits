@@ -551,7 +551,42 @@ impl<'a> Infer<'a> {
                 }
             })
             .collect();
-        let ct = self.checked().checker.type_of_type_node_under(file, t, names);
+        let ct = if let Some(erased_idx) = self.erased_sig_scope
+            && self.instances_open.is_empty()
+        {
+            let mut concrete_bound: Vec<(String, Ty, bool)> = Vec::new();
+            for (idx, scope) in self.type_params.iter().enumerate().rev() {
+                if idx == erased_idx {
+                    continue;
+                }
+                let depth = idx + 1;
+                for (name, ty) in scope {
+                    if !concrete_bound.iter().any(|(n, _, _)| n == name) {
+                        let is_any = *ty == Ty::Unknown
+                            && self.any_type_params.iter().any(|(d, n)| *d == depth && n == name);
+                        concrete_bound.push((name.clone(), ty.clone(), is_any));
+                    }
+                }
+            }
+            let concrete_names: Vec<(String, checker::TypeId)> = concrete_bound
+                .iter()
+                .filter_map(|(n, ty, is_any)| {
+                    if *is_any {
+                        self.checked().checker.intrinsic_type("any").map(|r| (n.clone(), r))
+                    } else {
+                        self.raise(ty).map(|r| (n.clone(), r))
+                    }
+                })
+                .collect();
+            let raw = self.checked().checker.type_of_type_node_under(file, t, concrete_names);
+            if self.checked().checker.flags(raw).intersects(checker::TypeFlags::CONDITIONAL) {
+                raw
+            } else {
+                self.checked().checker.type_of_type_node_under(file, t, names)
+            }
+        } else {
+            self.checked().checker.type_of_type_node_under(file, t, names)
+        };
         match self.lower(span, ct) {
             Ok(ty) => ty,
             Err(why) => {
@@ -1010,6 +1045,12 @@ impl<'a> Infer<'a> {
         // What no instance binds is read at its constraint, as a written
         // generic signature's parameters are (`own_type_params`).
         if self.checked().checker.could_contain_type_variables(t) {
+            if self.erased_sig_scope.is_some()
+                && self.instances_open.is_empty()
+                && self.checked().checker.flags(t).intersects(checker::TypeFlags::CONDITIONAL)
+            {
+                return self.lower_erased_conditional(span, t);
+            }
             let bound = self.bound_names();
             let at = self.checked().checker.instantiate_by_names(t, &bound);
             let at = self.checked().checker.instantiate_at_constraints(at);
@@ -1021,6 +1062,39 @@ impl<'a> Infer<'a> {
         let r = self.lower_view(span, t);
         self.checked().lowering.pop();
         r
+    }
+
+    /// Lower a deferred conditional type under an uninstantiated generic
+    /// signature (`erased_depth > 0`) without collapsing it against erased
+    /// bounds: distributive conditionals narrow through their check
+    /// constraint, and non-distributive ones expand to the union of both
+    /// branches (`default_constraint_of_conditional_type`), falling back to
+    /// `Ty::Unknown` if unrepresentable.
+    fn lower_erased_conditional(&mut self, span: Span, t: checker::TypeId) -> Result<Ty, String> {
+        if self.checked().lowering.contains(&t) {
+            self.lower_cycle_hits += 1;
+            return Ok(Ty::Unknown);
+        }
+        self.checked().lowering.push(t);
+        let mark = self.error_mark();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let res = if let Some(c) = self.checked().checker.base_constraint_of_type(t)
+            && c != t
+        {
+            self.lower(span, c)
+        } else {
+            self.lower_view(span, t)
+        };
+        let failed = self.error_mark() != mark;
+        if failed {
+            self.rollback_errors(mark);
+        }
+        self.quiet = quiet;
+        self.checked().lowering.pop();
+        match res {
+            Ok(ty) if !failed && ty != Ty::Error => Ok(ty),
+            _ => Ok(Ty::Unknown),
+        }
     }
 
     /// The type parameters infer has bound where it is typing, raised into
@@ -1257,6 +1331,7 @@ impl<'a> Infer<'a> {
             // is the instance's own binding.
             V::TypeParameter(n) => match self.type_params.iter().rev().find_map(|s| s.get(&n)) {
                 Some(t) => t.clone(),
+                None if self.erased_depth > 0 => Ty::Unknown,
                 None => return Err(format!("`{n}` is a type parameter with no binding")),
             },
             V::Other(shown) => return Err(format!("`{shown}` has no representation here")),
@@ -1404,6 +1479,11 @@ impl<'a> Infer<'a> {
     /// written one's are (`own_type_params`): a closure has one entry, so a
     /// generic one is read at the widest it admits.
     fn lower_signature(&mut self, span: Span, s: &checker::SignatureView) -> Result<FnTy, String> {
+        let outer_bound = if !s.type_parameters.is_empty() && self.erased_depth == 0 {
+            self.bound_names()
+        } else {
+            Vec::new()
+        };
         let mut scope: rustc_hash::FxHashMap<String, Ty> = s.type_parameters.iter().map(|(n, _)| (n.clone(), Ty::Unknown)).collect();
         self.type_params.push(scope.clone());
         for (n, c) in &s.type_parameters {
@@ -1419,7 +1499,7 @@ impl<'a> Infer<'a> {
         if !s.type_parameters.is_empty() {
             self.erased_depth += 1;
         }
-        let r = self.lower_signature_in_scope(span, s);
+        let r = self.lower_signature_in_scope(span, s, &outer_bound);
         if !s.type_parameters.is_empty() {
             self.erased_depth -= 1;
         }
@@ -1427,12 +1507,28 @@ impl<'a> Infer<'a> {
         r
     }
 
-    fn lower_signature_in_scope(&mut self, span: Span, s: &checker::SignatureView) -> Result<FnTy, String> {
+    fn lower_signature_in_scope(
+        &mut self,
+        span: Span,
+        s: &checker::SignatureView,
+        outer_bound: &[(String, checker::TypeId)],
+    ) -> Result<FnTy, String> {
         let mut params = Vec::with_capacity(s.params.len());
         for p in &s.params {
             params.push(self.lower(span, *p)?);
         }
-        let ret = self.lower(span, s.ret)?;
+        let ret = if !s.type_parameters.is_empty()
+            && self.checked().checker.flags(s.ret).intersects(checker::TypeFlags::CONDITIONAL)
+        {
+            let at = self.checked().checker.instantiate_by_names(s.ret, outer_bound);
+            if self.checked().checker.flags(at).intersects(checker::TypeFlags::CONDITIONAL) {
+                self.lower_erased_conditional(span, at)?
+            } else {
+                self.lower(span, at)?
+            }
+        } else {
+            self.lower(span, s.ret)?
+        };
         let mut f = FnTy::new(params, ret);
         f.min_args = s.min_args;
         f.rest = s.rest;

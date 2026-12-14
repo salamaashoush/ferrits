@@ -1001,7 +1001,7 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     };
     let mut sources = Vec::new();
     for (n, s) in args.iter().enumerate().skip(1) {
-        let Ty::Shape(si) = s.inner() else {
+        let (Ty::Shape(si) | Ty::Iface(si)) = s.inner() else {
             return Err(format!(
                 "`Object.assign`'s argument {n} needs an object with a declared layout, got `{s}`"
             ));

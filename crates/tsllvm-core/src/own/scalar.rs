@@ -26,9 +26,32 @@ use crate::ty::{Repr, Ty};
 /// A record's layout and the type and representation of each field.
 type Layout = (FieldOwner, Vec<(Ty, Repr)>);
 
+/// Precomputed set of shapes and classes that appear in any discriminated union.
+pub struct UnionMembers<'a> {
+    shapes: HashSet<u32>,
+    classes: HashSet<&'a str>,
+}
+
+impl<'a> UnionMembers<'a> {
+    pub fn new(a: &'a Analysis) -> Self {
+        let mut shapes = HashSet::default();
+        let mut classes = HashSet::default();
+        for u in &a.unions {
+            for (_, m) in &u.members {
+                match m {
+                    FieldOwner::Shape(i) => { shapes.insert(*i); }
+                    FieldOwner::Class(c) => { classes.insert(c.as_str()); }
+                    _ => {}
+                }
+            }
+        }
+        Self { shapes, classes }
+    }
+}
+
 /// The layout a record of this type is, where its fields are plain values
 /// and nothing about the layout is its own beyond them.
-fn plain_layout(a: &Analysis, ty: &Ty) -> Option<Layout> {
+fn plain_layout(a: &Analysis, unions: &UnionMembers<'_>, ty: &Ty) -> Option<Layout> {
     let plain = |fs: &[crate::infer::Field]| {
         fs.iter().all(|f| !f.optional && !crate::own::table::runtime_counts(&f.ty) && !matches!(f.ty.inner(), Ty::Unknown))
     };
@@ -40,13 +63,13 @@ fn plain_layout(a: &Analysis, ty: &Ty) -> Option<Layout> {
                 && sh.key_orders.len() <= 1
                 && crate::infer::shape_presence_words(a, *i) == 0
                 && !a.widened_layout(*i)
-                && !a.unions.iter().any(|u| u.members.iter().any(|(_, m)| *m == FieldOwner::Shape(*i)));
+                && !unions.shapes.contains(i);
             simple.then(|| (FieldOwner::Shape(*i), sh.fields.iter().map(|f| (f.ty.clone(), f.repr)).collect()))
         }
         Ty::Class(c) => {
             let info = a.classes.get(c)?;
             let simple = info.base.is_none() && !info.polymorphic && info.presence_words == 0 && !info.open && plain(&info.fields)
-                && !a.unions.iter().any(|u| u.members.iter().any(|(_, m)| *m == FieldOwner::Class(c.clone())));
+                && !unions.classes.contains(c.as_str());
             simple.then(|| (FieldOwner::Class(c.clone()), info.fields.iter().map(|f| (f.ty.clone(), f.repr)).collect()))
         }
         _ => None,
@@ -119,14 +142,32 @@ pub fn run(body: &mut Body, a: &Analysis) {
     if body.is_async || body.is_generator || body.coroutine.is_some() {
         return;
     }
+    if !body.locals.iter().any(|d| matches!(d.ty, Ty::Shape(_) | Ty::Class(_))) {
+        return;
+    }
+    let unions = UnionMembers::new(a);
+    run_with(body, a, &unions);
+}
+
+pub fn run_with(body: &mut Body, a: &Analysis, unions: &UnionMembers<'_>) {
+    if body.is_async || body.is_generator || body.coroutine.is_some() {
+        return;
+    }
+    if !body.locals.iter().any(|d| matches!(d.ty, Ty::Shape(_) | Ty::Class(_))) {
+        return;
+    }
     let n = body.locals.len();
     let layout: Vec<Option<Layout>> = body
         .locals
         .iter()
         .enumerate()
         .map(|(l, d)| {
-            let own = !d.boxed && !d.cell && d.borrows.is_none() && !body.params.contains(&(l as LocalId));
-            if own { plain_layout(a, &d.ty) } else { None }
+            let own = matches!(d.ty, Ty::Shape(_) | Ty::Class(_))
+                && !d.boxed
+                && !d.cell
+                && d.borrows.is_none()
+                && !body.params.contains(&(l as LocalId));
+            if own { plain_layout(a, unions, &d.ty) } else { None }
         })
         .collect();
     if layout.iter().all(Option::is_none) {

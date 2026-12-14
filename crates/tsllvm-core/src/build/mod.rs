@@ -76,6 +76,16 @@ struct SavedState<'a> {
 /// silently does not happen.
 pub(in crate::build) use stmt::is_using;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::build) enum FnMatch {
+    /// Any boxed function (single-function target).
+    Any,
+    /// Compatible non-rest functions matching the target's exact positional arity.
+    SameArity,
+    /// All compatible functions for this target signature.
+    Adapt,
+}
+
 #[derive(Clone)]
 enum Cleanup<'x> {
     Finally { block: &'x BlockStatement<'x>, unwind_depth: usize },
@@ -313,6 +323,7 @@ pub(in crate::build) struct MethodDecl<'a> {
 #[derive(Clone)]
 pub(in crate::build) enum DeferredHelper {
     FnUnbox { name: String, of: Ty, target: crate::ty::FnTy, wr: Repr },
+    FnToErased { name: String },
     ViewUnbox { name: String, of: Ty, shape: u32, wr: Repr },
     TaggedConvert { name: String, pair: (Ty, Repr, Ty, Repr, bool, bool) },
     UnknownFnCall { name: String, n_pos: usize },
@@ -325,6 +336,7 @@ pub(in crate::build) enum DeferredHelper {
     BoxedRecord { name: String, include_instances: bool },
     BoxedInstanceProps { name: String },
     SpreadUnknown { name: String, target: Ty },
+    ShapeSpreadById { name: String },
     TaggedStringer { name: String, ty: Ty },
     AddendKind { name: String },
     UnknownSetter { name: String },
@@ -337,12 +349,24 @@ pub(in crate::build) enum DeferredHelper {
     ObjToString { name: String },
     InspectDescribed { name: String },
     JsonDescribedWriter { name: String, compact: bool },
+    JsonLayoutWriter { name: String, shape: u32, compact: bool },
+    DynamicProtoSetter { name: String },
+    AssignDescribed { name: String },
+    OwnSymbols { name: String },
+    TaggedNumberer { name: String, ty: Ty },
+    BoxedIterator { name: String, elem: Ty },
+    DynamicCall { name: String, signature: crate::ty::FnTy },
+    BoxedMemberStore { name: String, member: String },
+    CtorOfUnknown { name: String },
+    UnwrapIfaces { name: String },
+    MapProtoGetter { name: String },
 }
 
 impl DeferredHelper {
     pub(in crate::build) fn name(&self) -> &str {
         match self {
             DeferredHelper::FnUnbox { name, .. }
+            | DeferredHelper::FnToErased { name, .. }
             | DeferredHelper::ViewUnbox { name, .. }
             | DeferredHelper::TaggedConvert { name, .. }
             | DeferredHelper::UnknownFnCall { name, .. }
@@ -355,6 +379,7 @@ impl DeferredHelper {
             | DeferredHelper::BoxedRecord { name, .. }
             | DeferredHelper::BoxedInstanceProps { name, .. }
             | DeferredHelper::SpreadUnknown { name, .. }
+            | DeferredHelper::ShapeSpreadById { name, .. }
             | DeferredHelper::TaggedStringer { name, .. }
             | DeferredHelper::AddendKind { name, .. }
             | DeferredHelper::UnknownSetter { name, .. }
@@ -366,7 +391,18 @@ impl DeferredHelper {
             | DeferredHelper::ProtoOfUnknown { name, .. }
             | DeferredHelper::ObjToString { name, .. }
             | DeferredHelper::InspectDescribed { name, .. }
-            | DeferredHelper::JsonDescribedWriter { name, .. } => name,
+            | DeferredHelper::JsonDescribedWriter { name, .. }
+            | DeferredHelper::JsonLayoutWriter { name, .. }
+            | DeferredHelper::DynamicProtoSetter { name, .. }
+            | DeferredHelper::AssignDescribed { name, .. }
+            | DeferredHelper::OwnSymbols { name, .. }
+            | DeferredHelper::TaggedNumberer { name, .. }
+            | DeferredHelper::BoxedIterator { name, .. }
+            | DeferredHelper::DynamicCall { name, .. }
+            | DeferredHelper::BoxedMemberStore { name, .. }
+            | DeferredHelper::CtorOfUnknown { name, .. }
+            | DeferredHelper::UnwrapIfaces { name, .. }
+            | DeferredHelper::MapProtoGetter { name, .. } => name,
         }
     }
 }
@@ -585,6 +621,7 @@ pub struct Builder<'a> {
     /// emitted once per `(source_ty, target_sig)` pair instead of inlining a
     /// switch over every described function type at every call site.
     fn_unboxers: HashMap<(Ty, crate::ty::FnTy, Option<Ty>), String>,
+    fn_to_erased_helper: Option<String>,
     /// Deferred constructor `ts.unbox.fn.*` bodies settled once all call sites
     /// have registered their `fn_adapters` and `witnesses`.
     deferred_ctor_unboxers: Vec<(String, Ty, crate::ty::FnTy)>,
@@ -614,6 +651,17 @@ pub struct Builder<'a> {
     shared_vt_stubs: HashSet<String>,
     shared_vt_values: HashMap<Ty, String>,
     shared_vt_walks: HashMap<(Ty, u8), String>,
+    shared_vt_methods: HashMap<(Ty, String, crate::ty::FnTy, usize), String>,
+    shared_vt_getters: HashMap<(Ty, String, Ty, bool), String>,
+    shared_vt_undef_getters: HashMap<Ty, String>,
+    shared_vt_setters: HashMap<(Ty, String, Ty, u8), String>,
+    shared_vt_prop_reads: HashMap<(Ty, String), String>,
+    shared_vt_has_named: HashMap<(Ty, String, bool), String>,
+    shared_vt_present: HashMap<(Ty, String), String>,
+    shared_vt_delete: HashMap<(Ty, String), String>,
+    shared_vt_layouts: HashMap<(Ty, u32), String>,
+    shared_vt_absent_entries: HashMap<(String, u8, Ty), String>,
+    shared_vt_absent_props: HashMap<(String, u8, u32), String>,
     /// Outlined `ts.unknown.add` and `ts.to_num.N` helpers so dynamic arithmetic
     /// never inlines a switch over every described type at each operator.
     unknown_adder: Option<String>,
@@ -636,6 +684,12 @@ pub struct Builder<'a> {
     /// `ts.unknown.fields` and its layouts-only twin, by whether instances
     /// are among what they open, once something has asked for each.
     boxed_fields_readers: HashMap<bool, String>,
+    /// Per-layout own-field spread helpers `ts.unknown.spread_own.s<id>`,
+    /// emitting a single layout's entries without `each_widened`.
+    spread_own_layout_helpers: HashMap<u32, String>,
+    /// Shared `ts.shape.spread_by_id` dispatcher switching once on `UnionIndex`
+    /// over live described shapes and their widened layouts.
+    shape_spread_by_id_helper: Option<String>,
     /// The function that copies a value of one layout into another, by the
     /// pair, which a spread followed by plain properties is made from.
     layout_copiers: HashMap<(u32, u32), String>,
@@ -670,6 +724,8 @@ pub struct Builder<'a> {
     unknown_idx_setter: Option<String>,
     unknown_idx_num_setter: Option<String>,
     described_inspector: Option<String>,
+    inspect_fn_helper: Option<String>,
+    unwrap_ifaces_helper: Option<String>,
     /// The function that prints an instance of each class, by whether the
     /// class is the value's own or one it may derive from and the walk's
     /// own state: emitted once and called from
@@ -679,6 +735,7 @@ pub struct Builder<'a> {
     /// place repeated the inner one's whole walk at every place it is held,
     /// and a box that may hold any of them was every walk at every depth.
     layout_inspectors: HashMap<u32, String>,
+    layout_own_inspectors: HashMap<u32, String>,
     /// And for every other value made of others, an array, a map, a sum: the
     /// printer is emitted once a type and called from each place.
     /// `value_inspecting` is the type the body being emitted prints, which
@@ -709,6 +766,12 @@ pub struct Builder<'a> {
     view_callbacks: HashMap<(Ty, crate::api::map::Walk), String>,
     collection_queries: HashMap<Ty, String>,
     prototype_setter: Option<String>,
+    map_proto_getter_name: Option<String>,
+    assign_described: Option<String>,
+    own_symbols_helper: Option<String>,
+    shape_own_has: HashMap<u32, String>,
+    boxed_member_stores: HashMap<String, String>,
+    ctor_of_unknown_helper: Option<String>,
     constructor_thunks: std::collections::BTreeSet<String>,
     class_envs: HashMap<String, u32>,
     /// The witness tables the program needs, by the symbol each is emitted
@@ -730,12 +793,18 @@ pub struct Builder<'a> {
     /// from `Ty` to `desc_id` (`i as i64`).
     cached_described_ids: Vec<Ty>,
     cached_described_index: HashMap<Ty, i64>,
+    /// Types only the builder boxes, past the end of `cached_described_ids`:
+    /// their ids are the emitter's to number, so a described switch asks for
+    /// each by `DescIs` rather than by an id it does not have.
+    fresh_descs: Vec<Ty>,
     /// Helpers queued while `defer_witnesses` is true and materialized in
     /// `settle_live_witnesses` only when their symbol is reachable.
     deferred_helpers: Vec<DeferredHelper>,
     /// When set during `settle_live_witnesses`, `desc_switch` and related
     /// described-type dispatchers emit arms only for `desc_id`s in this set.
     live_descs_filter: Option<HashSet<i64>>,
+    live_shapes_filter: Option<HashSet<u32>>,
+    live_classes_filter: Option<HashSet<String>>,
     /// All live classes and their ancestor classes for the current settle round,
     /// allowing O(1) checks of whether a `Ty::Class(base)` has any live subclass.
     live_desc_class_ancestors: HashSet<String>,
@@ -804,6 +873,10 @@ pub struct Builder<'a> {
     /// has been reached.
     json_defining: Option<Ty>,
     json_writers: HashMap<(Ty, bool), String>,
+    json_own_layout_writers: HashMap<(u32, bool), String>,
+    json_layout_writers: HashMap<(u32, bool), String>,
+    json_class_writers: HashMap<(String, bool), String>,
+    json_value_writers: HashMap<(Ty, bool), String>,
     /// The function that makes each recursive type plain for a replacer, and
     /// whether each of the two replacer walks has been emitted.
     json_plainers: HashMap<Ty, String>,

@@ -347,15 +347,12 @@ impl Run for Check {
             }
             _ => Some(Toolchain::select(opts.target.clone())),
         };
-        let allocator = Allocator::default();
-        let graph = driver::load(&self.file, &allocator, &opts);
-        let analysis = driver::analyze(&graph, &opts);
-        let module = driver::module(&graph, &analysis, &self.file, &opts);
+        let (module, target_triple) = driver::check_owned(&self.file, &opts);
         driver::refusals(&module.rt_decl_index(), opts.target.as_deref());
         if let Some(tc) = tc.as_ref() {
             driver::verify_native(&module, &opts, tc);
         } else if !module.native_abi_probes.is_empty() && tsllvm::toolchain::wasi_sdk().is_some() {
-            let tc = Toolchain::select(graph.compilation.target.triple);
+            let tc = Toolchain::select(target_triple);
             driver::verify_native(&module, &opts, &tc);
         }
         eprintln!("{}: ok", self.file.display());

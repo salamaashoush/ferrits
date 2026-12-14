@@ -384,6 +384,64 @@ pub fn build_for_link(input: &Path, opts: &Options) -> (Module, Toolchain) {
     (module, tc)
 }
 
+/// Loads, checks, lowers initial MIR, drops the parser allocator and AST graph
+/// early, and finishes MIR/IR emission for `tsllvm check`.
+pub fn check_owned(input: &Path, opts: &Options) -> (Module, Option<String>) {
+    let allocator = Allocator::default();
+    let graph = load(input, &allocator, opts);
+    let target_triple = graph.compilation.target.triple.clone();
+    let analysis = analyze(&graph, opts);
+    let t1 = std::time::Instant::now();
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+    let artifacts = match build_mir_initial(&graph, &analysis, phase) {
+        Ok(a) => a,
+        Err(unreported) => {
+            for e in &unreported {
+                report(&graph, e);
+            }
+            std::process::exit(1);
+        }
+    };
+    let module_name = input.file_name().unwrap().to_string_lossy().to_string();
+    let module = if analysis.wasm.is_empty() {
+        // Free the parser arena, ASTs, source buffers, and oxc semantic tables
+        // BEFORE storage, inlining, RC, cycle analysis, and IR emission allocate.
+        drop(graph);
+        drop(allocator);
+        llvm_backend::elf_link::trim_heap();
+        match finish_mir_and_emit(&analysis, artifacts, &module_name, opts, None) {
+            Ok(m) => m,
+            Err(unreported) => {
+                for e in &unreported {
+                    eprintln!("tsllvm: {}", e.msg);
+                }
+                std::process::exit(1);
+            }
+        }
+    } else {
+        let res = finish_mir_and_emit(&analysis, artifacts, &module_name, opts, None);
+        match res {
+            Ok(m) => {
+                drop(graph);
+                drop(allocator);
+                m
+            }
+            Err(unreported) => {
+                for e in &unreported {
+                    report(&graph, e);
+                }
+                std::process::exit(1);
+            }
+        }
+    };
+    if phase {
+        eprintln!("total mir and ir: {} ms", t1.elapsed().as_millis());
+    }
+    drop(analysis);
+    llvm_backend::elf_link::trim_heap();
+    (module, target_triple)
+}
+
 fn module_impl(
     graph: &loader::Graph<'_>,
     analysis: &infer::Analysis,
@@ -2107,7 +2165,8 @@ fn fold_bodies_parallel(bodies: &mut Vec<mir::Body>, strings: &mut Vec<String>, 
     let strings_bytes: usize =
         strings.iter().map(|s| s.len() + std::mem::size_of::<String>()).sum();
     let mem_cap = (64 * 1024 * 1024 / strings_bytes.max(1)).max(1);
-    let threads = (n / 32).min(cores).min(mem_cap).clamp(1, 24);
+    let max_threads = if n > 4096 { 8 } else { 24 };
+    let threads = (n / 32).min(cores).min(mem_cap).clamp(1, max_threads);
     if threads <= 1 {
         for body in bodies {
             crate::fold::run(body, strings, ptr_bytes);
@@ -2349,6 +2408,7 @@ fn finish_mir_and_emit(
     let ts = std::time::Instant::now();
     crate::fold::globals(&mut bodies, &mut strings, analysis.target.ptr_bytes);
     crate::inline::run(&mut bodies, analysis);
+    llvm_backend::elf_link::trim_heap();
     if phase {
         eprintln!("  inline: {} ms", ts.elapsed().as_millis());
     }
@@ -2358,6 +2418,7 @@ fn finish_mir_and_emit(
     crate::integer::run(&mut bodies, &strings);
     direct.resize(bodies.len(), 0);
     fold_bodies_parallel(&mut bodies, &mut strings, analysis.target.ptr_bytes);
+    llvm_backend::elf_link::trim_heap();
     if phase {
         eprintln!("  fold+int: {} ms", ts.elapsed().as_millis());
     }
@@ -2541,6 +2602,7 @@ fn finish_mir_and_emit(
     if phase {
         eprintln!("  cycles: {} ms", tc.elapsed().as_millis());
     }
+    llvm_backend::elf_link::trim_heap();
     if std::env::var_os("TSLLVM_CYCLES").is_some() {
         eprintln!(
             "cyclic: {} candidate, {} traced",
@@ -2596,6 +2658,7 @@ fn finish_mir_and_emit(
     }
     e.set_wasm(wasm, wasm_inits);
     e.live_classes = std::sync::Arc::new(live.classes);
+    e.live_shapes = Some(std::sync::Arc::new(live.shapes));
     e.globals_of(&global_defs);
 
     #[cfg(tsllvm_has_llvm)]
@@ -2683,8 +2746,7 @@ fn finish_mir_and_emit(
     #[cfg(not(tsllvm_has_llvm))]
     let _ = (direct_cg, has_addons);
 
-    let ir = e.module(&bodies, module_name);
-    drop(bodies);
+    let ir = e.module_consuming(bodies, module_name);
     let mut rt_symbols = e.runtime_symbols();
     drop(e);
     drop(strings);

@@ -35,6 +35,12 @@ pub(crate) fn function_property_needs_descriptor(name: &str) -> bool {
         || find("Object.prototype", name).is_some()
 }
 
+/// Intrinsic properties that cannot be written to a function's dynamic
+/// own-property store without full descriptor support.
+pub(crate) fn function_property_write_needs_descriptor(name: &str) -> bool {
+    matches!(name, "name" | "length" | "caller" | "arguments" | "__proto__")
+}
+
 /// One argument to the runtime helper.
 #[derive(Clone, Copy, Debug)]
 pub enum Arg {

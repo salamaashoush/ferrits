@@ -1152,6 +1152,11 @@ impl<'a> Funcs<'a> {
                     && let Some(f) = nodes.first()
                 {
                     self.propertied.push(*f);
+                } else if *name == "ts_map_set_proto"
+                    && let Some(&p) = nodes.get(1)
+                    && p != NONE
+                {
+                    self.propertied.push(p);
                 }
                 let own = crate::rt::find(name).map_or(crate::rt::Own::DEFAULT, |r| r.own);
                 self.helper(b, args, &nodes, dest, dest_ty, own);

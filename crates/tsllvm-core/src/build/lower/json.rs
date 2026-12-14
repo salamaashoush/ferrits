@@ -307,30 +307,12 @@ impl<'a> Builder<'a> {
         if let Ty::Indexed { object, .. } = ty {
             return self.json_write(w, v, object, repr, span);
         }
-        // A type that can hold itself is written by a function of its own
-        // rather than where the call is, the walk written out in place having
-        // nowhere to stop. The one occurrence that is the function's own body
-        // is the exception, which `json_defining` marks.
-        if matches!(ty, Ty::Shape(_) | Ty::Class(_) | Ty::Sum(_)) && self.json_recursive(ty) {
-            if self.json_defining.as_ref() == Some(ty) {
-                self.json_defining = None;
-            } else {
-                let writer = self.json_writer(ty, span)?;
-                let key = if self.json_takes_key(ty) { self.json_key_operand() } else { Operand::Const(Const::Undef) };
-                let call = self.user_call(writer, vec![w.clone(), v, key], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(call));
-                return Ok(());
-            }
-        }
         let call = match ty {
             Ty::Num | Ty::NumSet(_) => {
                 let d = self.coerce(v, Ty::Num, repr, Repr::F64);
                 self.rt_call("ts_json_num", vec![w.clone(), d], Ty::Void, Repr::Int)
             }
-            // The standard's answers for what has no document of its own: a
-            // `BigInt` is a `TypeError`, and the rest are objects with no own
-            // enumerable property to list and no `toJSON`, their state being
-            // internal slots.
+            // A `BigInt` is a `TypeError` under `JSON.stringify`.
             Ty::BigInt => {
                 let call = self.rt_call("ts_json_bigint", vec![w.clone()], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(call));
@@ -338,15 +320,6 @@ impl<'a> Builder<'a> {
                 let dead = self.fresh();
                 self.start(dead);
                 return Ok(());
-            }
-            Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex | Ty::RegExp | Ty::Headers
-            | Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::DataView | Ty::Blob | Ty::File
-            | Ty::ReadableStream(_) | Ty::WritableStream(_) | Ty::TransformStream(..)
-            | Ty::FormData(_) | Ty::SearchParams | Ty::Signal | Ty::HttpParser
-            | Ty::Iter(_) | Ty::AsyncGen(_) => {
-                let open = self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(open));
-                self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
             }
             // A function and a symbol are `null` where a value has to be
             // written, which is an array's element; a property holding one is
@@ -373,6 +346,13 @@ impl<'a> Builder<'a> {
             // type is known.
             Ty::Date => {
                 self.rt_call("ts_json_date", vec![w.clone(), v], Ty::Void, Repr::Int)
+            }
+            // `URL.prototype.toJSON` returns `href`, which `JSON.stringify`
+            // writes as a JSON string.
+            Ty::Url => {
+                let href = self.rt_call("ts_url_href", vec![v], Ty::Str, Repr::F64);
+                let href = self.into_temp(href, Ty::Str, Repr::F64);
+                self.rt_call("ts_json_str", vec![w.clone(), href], Ty::Void, Repr::Int)
             }
             // An array of scalars goes over whole: the runtime writes the
             // open, every element and the close with one reservation, which is
@@ -428,19 +408,16 @@ impl<'a> Builder<'a> {
             // An object with the indices as names, which surprises people and
             // is what both engines print.
             Ty::TypedArray(_) => return self.json_list(w, v, &Ty::Num, true, span),
-            Ty::Tuple(items) => {
-                let items = items.clone();
-                let Some(base) = v.local() else {
-                    return err(self.file, span, "writing this tuple is not supported yet in the MIR builder");
-                };
-                let open =
-                    self.rt_call("ts_json_arr_open", vec![w.clone()], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(open));
-                self.walk_tuple(&v, &items, |b, _, ty, load| {
-                    let field = b.borrow_temp(load, ty.clone(), Repr::F64, base);
-                    b.json_write(w, field, ty, Repr::F64, span)
-                })?;
-                self.rt_call("ts_json_arr_close", vec![w.clone()], Ty::Void, Repr::Int)
+            Ty::Tuple(_) => {
+                let writer = self.json_value_writer(ty, self.json_compact)?;
+                let call = self.user_call(
+                    writer,
+                    vec![w.clone(), v, Operand::Const(Const::Undef)],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(call));
+                return Ok(());
             }
             // The order is the one the literal was written in rather than the
             // one the layout holds. Those differ because a layout is shared
@@ -449,7 +426,9 @@ impl<'a> Builder<'a> {
             // of writes the one this value was.
             Ty::Shape(idx) => {
                 let idx = *idx;
-                self.each_widened(&v, idx, |b, value, layout| b.json_layout(w, &value, layout, span))?;
+                let writer = self.json_layout_writer(idx, self.json_compact)?;
+                let call = self.user_call(writer, vec![w.clone(), v], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
                 return Ok(());
             }
             // An `unknown` is the one type this cannot write out here: two of
@@ -490,60 +469,16 @@ impl<'a> Builder<'a> {
                 return Ok(());
             }
             // A discriminated union writes whichever member the layout number
-            // in its header says it is.
-            Ty::Union(_) => {
-                let of = ty.clone();
-                self.dispatch_members(v, &of, Ty::Void, Repr::Int, span, |b, value, member| {
-                    b.json_write(w, value, &member, Repr::F64, span)?;
-                    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
-                })?;
-                return Ok(());
-            }
-            // A tagged value is whichever of its shapes the tag says, so this
-            // is a switch and one arm per shape.
-            Ty::Sum(_) => {
-                let of = ty.clone();
-                let members = self.a.tagged_members(&of).unwrap_or_default();
-                // `undefined` is the null pointer, and the standard drops a
-                // property whose value is one. Nothing here can drop the key
-                // that was already written, so it writes `null`, which is what
-                // `JSON.stringify` does for an array element too.
-                let tag = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
-                let join = self.fresh();
-                let mut arms: Vec<(Const, BlockId)> = Vec::new();
-                let mut plan: Vec<(BlockId, Ty)> = Vec::new();
-                for m in &members {
-                    let Some((_, t)) = self.a.slot_of(&of, m) else { continue };
-                    let b = self.fresh();
-                    arms.push((Const::Int(i64::from(t)), b));
-                    plan.push((b, m.clone()));
-                }
-                let default = self.fresh();
-                self.terminate(Term::Switch { scrutinee: tag, arms, default });
-                for (b, m) in plan {
-                    self.start(b);
-                    if m == Ty::Null {
-                        let call =
-                            self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int);
-                        self.emit(StmtKind::Eval(call));
-                    } else {
-                        // A member comes out of the cell in the form it went
-                        // in, and a `number` goes in as a double.
-                        let mr = Repr::F64;
-                        let inner = self.into_temp(
-                            self.sum_get(&of, &m, v.clone()),
-                            m.clone(),
-                            mr,
-                        );
-                        self.json_write(w, inner, &m, mr, span)?;
-                    }
-                    self.terminate(Term::Goto(join));
-                }
-                self.start(default);
-                let call = self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int);
+            // in its header says it is, via an outlined per-type writer.
+            Ty::Union(_) | Ty::Sum(_) => {
+                let writer = self.json_value_writer(ty, self.json_compact)?;
+                let key = if self.json_takes_key(ty) {
+                    self.json_key_operand()
+                } else {
+                    Operand::Const(Const::Undef)
+                };
+                let call = self.user_call(writer, vec![w.clone(), v, key], Ty::Void, Repr::Int);
                 self.emit(StmtKind::Eval(call));
-                self.terminate(Term::Goto(join));
-                self.start(join);
                 return Ok(());
             }
             // A record's keys are only known at run time, so this walks the
@@ -632,60 +567,16 @@ impl<'a> Builder<'a> {
             // assign them in. A `#private` field is not a property, so nothing
             // writes it.
             Ty::Class(cname) => {
-                let Some(ci) = self.a.classes.get(cname).cloned() else {
-                    return err(self.file, span, format!("unknown class `{cname}`"));
+                let cname = cname.clone();
+                let writer = self.json_class_writer(&cname, self.json_compact)?;
+                let key = if self.json_takes_key(ty) {
+                    self.json_key_operand()
+                } else {
+                    Operand::Const(Const::Undef)
                 };
-                // A class with a `toJSON` writes what that answers, which is
-                // the standard's rule and how a class says what it looks
-                // like serialised. Through the vtable, so a subclass's own
-                // answer is the one written.
-                if let Some(sig) = ci.methods.get("toJSON").filter(|s| crate::infer::json_to_json(s)).cloned() {
-                    let slot = crate::infer::VSlot::Method("toJSON".into());
-                    let callee = self.method_callee(cname, &slot, v.clone(), &sig.ll_name);
-                    let mut args = vec![v];
-                    // The name the value is written under, which is what the
-                    // standard hands `toJSON`: `""` for the document itself
-                    // and the index as a string for an element.
-                    let keyed = !sig.rest && !sig.params.is_empty();
-                    if keyed {
-                        let key = self.json_key_operand();
-                        let (key, _, _) = self.convert(RValue::Use(key), Ty::Str, Repr::F64, &sig.params[0], sig.param_repr[0]);
-                        let key = self.materialise(key, sig.params[0].clone(), sig.param_repr[0]);
-                        args.push(key);
-                    }
-                    if !sig.rest && !sig.params.is_empty() {
-                        self.pad_argument_slots(&mut args, &sig.params, &sig.param_repr);
-                        args.push(Operand::Const(Const::Int(i64::from(keyed))));
-                    }
-                    let rv = self.call_with(callee, args, sig.ret.clone(), sig.ret_repr);
-                    let out = self.into_temp(rv, sig.ret.clone(), sig.ret_repr);
-                    return self.json_write(w, out, &sig.ret, sig.ret_repr, span);
-                }
-                let Some(base) = v.local() else {
-                    return err(self.file, span, "writing this object is not supported yet in the MIR builder");
-                };
-                let open =
-                    self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
-                self.emit(StmtKind::Eval(open));
-                let mut lead = self.json_compact.then_some("");
-                for (i, f) in ci.fields.iter().enumerate() {
-                    if !ci.json_field(&f.name) || json_field_unwritten(&f.ty) {
-                        continue;
-                    }
-                    let f = f.clone();
-                    let skips = self.json_field_may_be_absent(&f.ty);
-                    self.json_field(
-                        w,
-                        base,
-                        i as u32,
-                        FieldOwner::Class(cname.clone()),
-                        &f,
-                        lead,
-                        span,
-                    )?;
-                    lead = if skips { None } else { lead.map(|_| ",") };
-                }
-                self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
+                let call = self.user_call(writer, vec![w.clone(), v, key], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                return Ok(());
             }
             // A view is read through a table, and what JSON writes is every
             // property the value it holds has, which is the value's own type:
@@ -700,6 +591,60 @@ impl<'a> Builder<'a> {
             // properties of an array, which JSON leaves out.
             Ty::MatchResult => return self.json_list(w, v, &Ty::Str.opt(), false, span),
             Ty::TemplateStrings => return self.json_list(w, v, &Ty::Str, false, span),
+            Ty::Arguments => return self.json_list(w, v, &Ty::Unknown, true, span),
+            // Builtins and internal-slot objects with no own enumerable
+            // property to list and no special `toJSON`: `{}`.
+            other
+                if crate::ty::builtin(other).is_some()
+                    || matches!(
+                        other,
+                        Ty::Map(..)
+                            | Ty::Set(_)
+                            | Ty::Promise(_)
+                            | Ty::Regex
+                            | Ty::ReadableStream(_)
+                            | Ty::StreamReader(_)
+                            | Ty::StreamController(_)
+                            | Ty::WritableStream(_)
+                            | Ty::StreamWriter(_)
+                            | Ty::TransformStream(..)
+                            | Ty::TransformController(_)
+                            | Ty::Iter(_)
+                            | Ty::AsyncGen(_)
+                            | Ty::Gen(..)
+                            | Ty::AsyncLocalStorage(_)
+                            | Ty::Worker(..)
+                            | Ty::MessagePort(..)
+                            | Ty::MessageChannel(..)
+                            | Ty::PortEvent(_)
+                            | Ty::Error
+                            | Ty::Never
+                    ) =>
+            {
+                let open = self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(open));
+                self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
+            }
+            // Builtin namespaces with no value properties (`console`, `Math`,
+            // `JSON`, `Reflect`, `Atomics`, `Intl`, ...) write as `{}`.
+            Ty::Module(crate::loader::Dep::Builtin(module))
+                if *module != "globalThis"
+                    && !crate::api::all().any(|m| m.surface == *module && m.is_property) =>
+            {
+                let open = self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(open));
+                self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int)
+            }
+            // Other module namespaces (e.g. `globalThis`, `process`, file
+            // modules) stop safely at runtime if reached via a witness walk.
+            Ty::Module(_) => {
+                let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                self.terminate(Term::Unreachable);
+                let dead = self.fresh();
+                self.start(dead);
+                return Ok(());
+            }
             other => {
                 return err(
                     self.file,
@@ -915,28 +860,81 @@ impl<'a> Builder<'a> {
     }
 
     /// Whether a value of this type can hold another of the same type, which
-    /// is what decides that its writer is a function.
+    /// is what decides that its writer keeps the path of open objects.
     pub(in crate::build) fn json_recursive(&self, ty: &Ty) -> bool {
-        fn reaches(b: &Builder<'_>, from: &Ty, target: &Ty, seen: &mut Vec<Ty>) -> bool {
+        fn reaches(b: &Builder<'_>, from: &Ty, target: &Ty, seen: &mut HashSet<Ty>) -> bool {
             let from = from.inner();
-            if from == target { return true; }
-            if seen.contains(from) { return false; }
+            if from == target {
+                return true;
+            }
             match from {
-                Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) => reaches(b, e, target, seen),
+                Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) => {
+                    reaches(b, e, target, seen)
+                }
+                Ty::ArrayMin(a, _) => reaches(b, a, target, seen),
+                Ty::OpenTuple(o) => reaches(b, &o.array, target, seen),
+                Ty::Indexed { object, .. } => reaches(b, object, target, seen),
                 Ty::Tuple(items) => items.iter().any(|i| reaches(b, i, target, seen)),
                 Ty::Sum(u) => {
-                    seen.push(from.clone());
-                    b.a.sums[*u as usize].members.clone().iter().any(|m| reaches(b, m, target, seen))
+                    if !seen.insert(from.clone()) {
+                        return false;
+                    }
+                    b.a.sums[*u as usize]
+                        .members
+                        .iter()
+                        .any(|m| reaches(b, m, target, seen))
                 }
-                Ty::Union(u) => b.a.unions[*u as usize].members.clone().iter().any(|(_, owner)| reaches(b, &b.a.member_ty(owner), target, seen)),
-                Ty::Shape(_) | Ty::Class(_) => {
-                    seen.push(from.clone());
+                Ty::Union(u) => {
+                    if !seen.insert(from.clone()) {
+                        return false;
+                    }
+                    b.a.unions[*u as usize]
+                        .members
+                        .iter()
+                        .any(|(_, owner)| reaches(b, &b.a.member_ty(owner), target, seen))
+                }
+                Ty::Shape(idx) => {
+                    if !seen.insert(from.clone()) {
+                        return false;
+                    }
+                    b.json_members(from).iter().any(|t| reaches(b, t, target, seen))
+                        || b.a.widened.get(idx).is_some_and(|ws| {
+                            ws.iter().any(|w| {
+                                *w != *idx
+                                    && matches!(b.a.shape_ty(*w), Ty::Shape(_))
+                                    && reaches(b, &Ty::Shape(*w), target, seen)
+                            })
+                        })
+                }
+                Ty::Class(_) => {
+                    if !seen.insert(from.clone()) {
+                        return false;
+                    }
                     b.json_members(from).iter().any(|t| reaches(b, t, target, seen))
                 }
                 _ => false,
             }
         }
-        self.json_members(ty).iter().any(|t| reaches(self, t, ty, &mut Vec::new()))
+        let mut seen = HashSet::default();
+        if self.json_members(ty).iter().any(|t| reaches(self, t, ty, &mut seen)) {
+            return true;
+        }
+        if let Ty::Shape(idx) = ty
+            && let Some(ws) = self.a.widened.get(idx)
+        {
+            for w in ws.iter() {
+                if *w != *idx
+                    && matches!(self.a.shape_ty(*w), Ty::Shape(_))
+                    && self
+                        .json_members(&Ty::Shape(*w))
+                        .iter()
+                        .any(|t| reaches(self, t, ty, &mut seen))
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The types a layout or a class writes: its properties', or what its
@@ -944,6 +942,13 @@ impl<'a> Builder<'a> {
     fn json_members(&self, ty: &Ty) -> Vec<Ty> {
         match ty {
             Ty::Sum(u) => self.a.sums.get(*u as usize).map(|s| s.members.clone()).unwrap_or_default(),
+            Ty::Union(u) => self
+                .a
+                .unions
+                .get(*u as usize)
+                .map(|u| u.members.iter().map(|(_, owner)| self.a.member_ty(owner)).collect())
+                .unwrap_or_default(),
+            Ty::Tuple(items) => items.iter().cloned().collect(),
             Ty::Shape(i) => self.a.shapes.get(*i as usize).map(|s| s.fields.iter().map(|f| f.ty.clone()).collect()).unwrap_or_default(),
             Ty::Class(c) => {
                 let Some(ci) = self.a.classes.get(c) else { return Vec::new() };
@@ -957,8 +962,39 @@ impl<'a> Builder<'a> {
     }
 
     fn json_takes_key(&self, ty: &Ty) -> bool {
-        let Ty::Class(c) = ty else { return false };
-        self.a.classes.get(c).and_then(|ci| ci.methods.get("toJSON")).is_some_and(|s| !s.params.is_empty())
+        fn check(b: &Builder<'_>, ty: &Ty, seen: &mut HashSet<Ty>) -> bool {
+            let ty = ty.inner();
+            match ty {
+                Ty::Class(c) => b
+                    .a
+                    .classes
+                    .get(c)
+                    .and_then(|ci| ci.methods.get("toJSON"))
+                    .is_some_and(|s| {
+                        crate::infer::json_to_json(s) && !s.rest && !s.params.is_empty()
+                    }),
+                Ty::Sum(u) => {
+                    if !seen.insert(ty.clone()) {
+                        return false;
+                    }
+                    b.a.sums
+                        .get(*u as usize)
+                        .is_some_and(|s| s.members.iter().any(|m| check(b, m, seen)))
+                }
+                Ty::Union(u) => {
+                    if !seen.insert(ty.clone()) {
+                        return false;
+                    }
+                    b.a.unions.get(*u as usize).is_some_and(|u| {
+                        u.members
+                            .iter()
+                            .any(|(_, owner)| check(b, &b.a.member_ty(owner), seen))
+                    })
+                }
+                _ => false,
+            }
+        }
+        check(self, ty, &mut HashSet::default())
     }
 
     /// The name the value being written is held under, as a string.
@@ -974,56 +1010,423 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The function that writes one recursive type, which keeps the path of
-    /// what it has open so that a value holding itself is node's `TypeError`
-    /// and not a stack that runs out.
-    fn json_writer(&mut self, ty: &Ty, span: Span) -> R<String> {
-        let memo = (ty.clone(), self.json_compact);
-        if let Some(name) = self.json_writers.get(&memo) { return Ok(name.clone()); }
-        let name = format!("ts.json.write.{}", self.json_writers.len());
-        self.json_writers.insert(memo, name.clone());
-        let compact = self.json_compact;
+    /// The function that writes a single layout's own fields without
+    /// dispatching over widened layouts.
+    fn json_own_layout_writer(&mut self, layout: u32, compact: bool) -> R<String> {
+        let key = (layout, compact);
+        if let Some(name) = self.json_own_layout_writers.get(&key) {
+            return Ok(name.clone());
+        }
+        let name = if compact {
+            format!("ts.json.own_layout.{layout}.c")
+        } else {
+            format!("ts.json.own_layout.{layout}")
+        };
+        self.json_own_layout_writers.insert(key, name.clone());
+        let span = self.span;
+        let recursive = self.json_recursive(&Ty::Shape(layout));
         let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
         self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body.small = true;
         let w = self.body.new_local(Ty::Undef, Repr::F64, None);
-        let v = self.body.new_local(ty.clone(), Repr::F64, None);
-        let key = self.body.new_local(Ty::Str.opt(), Repr::F64, None);
-        self.body.params.extend([w, v, key]);
+        let v = self.body.new_local(Ty::Shape(layout), Repr::F64, None);
+        self.body.params.extend([w, v]);
         let entry = self.fresh();
         self.start_entry(entry);
         let outer = (
             std::mem::replace(&mut self.json_compact, compact),
-            std::mem::replace(&mut self.json_tracking, true),
-            std::mem::replace(&mut self.json_key, JsonKey::Held(Operand::Copy(Place::Local(key)))),
-            self.json_defining.replace(ty.clone()),
+            std::mem::replace(&mut self.json_tracking, recursive),
+            std::mem::replace(&mut self.json_key, JsonKey::Root),
+            self.json_defining.take(),
         );
-        let w = Operand::Copy(Place::Local(w));
-        let v = Operand::Copy(Place::Local(v));
-        let ctor = match ty {
-            Ty::Class(c) => c.rsplit('.').next().unwrap_or(c).to_string(),
-            _ => "Object".to_string(),
-        };
-        let ctor = Operand::Const(Const::Str(self.intern(&ctor)));
-        // A sum is no object of its own: what it holds is, and an array or a
-        // record among its members opens itself where it is written, so only
-        // a layout or a class is entered here.
-        let object = !matches!(ty, Ty::Sum(_));
-        if object {
-            let enter = self.rt_call("ts_json_enter", vec![w.clone(), v.clone(), ctor], Ty::Void, Repr::Int);
+        let w_op = Operand::Copy(Place::Local(w));
+        let v_op = Operand::Copy(Place::Local(v));
+        if recursive {
+            let ctor = Operand::Const(Const::Str(self.intern("Object")));
+            let enter = self.rt_call(
+                "ts_json_enter",
+                vec![w_op.clone(), v_op.clone(), ctor],
+                Ty::Void,
+                Repr::Int,
+            );
             self.emit(StmtKind::Eval(enter));
         }
-        let built = self.json_write(&w, v, ty, Repr::F64, span);
-        if object {
-            let leave = self.rt_call("ts_json_leave", vec![w], Ty::Void, Repr::Int);
+        let built = self.json_layout(&w_op, &v_op, layout, span);
+        if recursive {
+            let leave = self.rt_call("ts_json_leave", vec![w_op], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(leave));
         }
         self.terminate(Term::Return(None));
         (self.json_compact, self.json_tracking, self.json_key, self.json_defining) = outer;
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
         self.swap_in(saved);
-        built?;
+        if let Err(e) = built {
+            self.json_own_layout_writers.remove(&key);
+            return Err(e);
+        }
         self.extra.push(body);
         Ok(name)
+    }
+
+    /// The function that writes a layout's value, dispatching over any
+    /// widened layouts it may hold.
+    fn json_layout_writer(&mut self, shape: u32, compact: bool) -> R<String> {
+        let has_wider = self.a.widened.get(&shape).is_some_and(|w| {
+            w.iter().any(|&x| x != shape && matches!(self.a.shape_ty(x), Ty::Shape(_)))
+        });
+        if !has_wider {
+            return self.json_own_layout_writer(shape, compact);
+        }
+        let key = (shape, compact);
+        if let Some(name) = self.json_layout_writers.get(&key) {
+            return Ok(name.clone());
+        }
+        let name = if compact {
+            format!("ts.json.layout.{shape}.c")
+        } else {
+            format!("ts.json.layout.{shape}")
+        };
+        self.json_layout_writers.insert(key, name.clone());
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::JsonLayoutWriter {
+                name: name.clone(),
+                shape,
+                compact,
+            });
+            return Ok(name);
+        }
+        match self.build_json_layout_writer_body(&name, shape, compact) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.json_layout_writers.remove(&key);
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_json_layout_writer_body(
+        &mut self,
+        name: &str,
+        shape: u32,
+        compact: bool,
+    ) -> R<Body> {
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        let prev_compact = std::mem::replace(&mut self.json_compact, compact);
+        self.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
+        self.body.small = true;
+        let w = self.body.new_local(Ty::Undef, Repr::F64, None);
+        let v = self.body.new_local(Ty::Shape(shape), Repr::F64, None);
+        self.body.params.extend([w, v]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let w_op = Operand::Copy(Place::Local(w));
+        let v_op = Operand::Copy(Place::Local(v));
+        let built = self.each_widened(&v_op, shape, |b, val, layout| {
+            let own = b.json_own_layout_writer(layout, compact)?;
+            let call = b.user_call(own, vec![w_op.clone(), val], Ty::Void, Repr::Int);
+            b.emit(StmtKind::Eval(call));
+            Ok(())
+        });
+        self.terminate(Term::Return(None));
+        self.json_compact = prev_compact;
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        built?;
+        Ok(body)
+    }
+
+    /// Outlined JSON writer for one class type.
+    fn json_class_writer(&mut self, cname: &str, compact: bool) -> R<String> {
+        let key = (cname.to_string(), compact);
+        if let Some(name) = self.json_class_writers.get(&key) {
+            return Ok(name.clone());
+        }
+        let id = self.json_class_writers.len();
+        let name = if compact {
+            format!("ts.json.class.{id}.c")
+        } else {
+            format!("ts.json.class.{id}")
+        };
+        self.json_class_writers.insert(key.clone(), name.clone());
+        let span = self.span;
+        let ty = Ty::Class(cname.to_string());
+        let recursive = self.json_recursive(&ty);
+        let takes_key = self.json_takes_key(&ty);
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body.small = true;
+        self.body.requires_class = Some(cname.to_string());
+        let w = self.body.new_local(Ty::Undef, Repr::F64, None);
+        let v = self.body.new_local(ty, Repr::F64, None);
+        let k = self.body.new_local(Ty::Str.opt(), Repr::F64, None);
+        self.body.params.extend([w, v, k]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let outer = (
+            std::mem::replace(&mut self.json_compact, compact),
+            std::mem::replace(&mut self.json_tracking, recursive),
+            std::mem::replace(
+                &mut self.json_key,
+                if takes_key {
+                    JsonKey::Held(Operand::Copy(Place::Local(k)))
+                } else {
+                    JsonKey::Root
+                },
+            ),
+            self.json_defining.take(),
+        );
+        let w_op = Operand::Copy(Place::Local(w));
+        let v_op = Operand::Copy(Place::Local(v));
+        if recursive {
+            let ctor_name = cname.rsplit('.').next().unwrap_or(cname).to_string();
+            let ctor = Operand::Const(Const::Str(self.intern(&ctor_name)));
+            let enter = self.rt_call(
+                "ts_json_enter",
+                vec![w_op.clone(), v_op.clone(), ctor],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(enter));
+        }
+        let built = self.json_class_body(&w_op, v_op, cname, span);
+        if recursive {
+            let leave = self.rt_call("ts_json_leave", vec![w_op], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(leave));
+        }
+        self.terminate(Term::Return(None));
+        (self.json_compact, self.json_tracking, self.json_key, self.json_defining) = outer;
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        if let Err(e) = built {
+            self.json_class_writers.remove(&key);
+            return Err(e);
+        }
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    fn json_class_body(&mut self, w: &Operand, v: Operand, cname: &str, span: Span) -> R<()> {
+        let Some(ci) = self.a.classes.get(cname).cloned() else {
+            return err(self.file, span, format!("unknown class `{cname}`"));
+        };
+        // A class with a `toJSON` writes what that answers, which is
+        // the standard's rule and how a class says what it looks
+        // like serialised. Through the vtable, so a subclass's own
+        // answer is the one written.
+        if let Some(sig) = ci.methods.get("toJSON").filter(|s| crate::infer::json_to_json(s)).cloned() {
+            let slot = crate::infer::VSlot::Method("toJSON".into());
+            let callee = self.method_callee(cname, &slot, v.clone(), &sig.ll_name);
+            let mut args = vec![v];
+            // The name the value is written under, which is what the
+            // standard hands `toJSON`: `""` for the document itself
+            // and the index as a string for an element.
+            let keyed = !sig.rest && !sig.params.is_empty();
+            if keyed {
+                let key = self.json_key_operand();
+                let (key, _, _) = self.convert(RValue::Use(key), Ty::Str, Repr::F64, &sig.params[0], sig.param_repr[0]);
+                let key = self.materialise(key, sig.params[0].clone(), sig.param_repr[0]);
+                args.push(key);
+            }
+            if !sig.rest && !sig.params.is_empty() {
+                self.pad_argument_slots(&mut args, &sig.params, &sig.param_repr);
+                args.push(Operand::Const(Const::Int(i64::from(keyed))));
+            }
+            let rv = self.call_with(callee, args, sig.ret.clone(), sig.ret_repr);
+            let out = self.into_temp(rv, sig.ret.clone(), sig.ret_repr);
+            return self.json_write(w, out, &sig.ret, sig.ret_repr, span);
+        }
+        let Some(base) = v.local() else {
+            return err(self.file, span, "writing this object is not supported yet in the MIR builder");
+        };
+        let open = self.rt_call("ts_json_obj_open", vec![w.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(open));
+        let mut lead = self.json_compact.then_some("");
+        for (i, f) in ci.fields.iter().enumerate() {
+            if !ci.json_field(&f.name) || json_field_unwritten(&f.ty) {
+                continue;
+            }
+            let f = f.clone();
+            let skips = self.json_field_may_be_absent(&f.ty);
+            self.json_field(
+                w,
+                base,
+                i as u32,
+                FieldOwner::Class(cname.to_string()),
+                &f,
+                lead,
+                span,
+            )?;
+            lead = if skips { None } else { lead.map(|_| ",") };
+        }
+        let close = self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(close));
+        Ok(())
+    }
+
+    /// Outlined JSON writer for composite types (`Sum`, `Union`, `Tuple`).
+    fn json_value_writer(&mut self, ty: &Ty, compact: bool) -> R<String> {
+        let key = (ty.clone(), compact);
+        if let Some(name) = self.json_value_writers.get(&key) {
+            return Ok(name.clone());
+        }
+        let id = self.json_value_writers.len();
+        let name = if compact {
+            format!("ts.json.val.{id}.c")
+        } else {
+            format!("ts.json.val.{id}")
+        };
+        self.json_value_writers.insert(key.clone(), name.clone());
+        let span = self.span;
+        let recursive = self.json_recursive(ty);
+        let takes_key = self.json_takes_key(ty);
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.clone(), (Ty::Void, Repr::Int));
+        self.body.small = true;
+        let w = self.body.new_local(Ty::Undef, Repr::F64, None);
+        let v = self.body.new_local(ty.clone(), Repr::F64, None);
+        let k = self.body.new_local(Ty::Str.opt(), Repr::F64, None);
+        self.body.params.extend([w, v, k]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let outer = (
+            std::mem::replace(&mut self.json_compact, compact),
+            std::mem::replace(&mut self.json_tracking, recursive),
+            std::mem::replace(
+                &mut self.json_key,
+                if takes_key {
+                    JsonKey::Held(Operand::Copy(Place::Local(k)))
+                } else {
+                    JsonKey::Root
+                },
+            ),
+            self.json_defining.take(),
+        );
+        let w_op = Operand::Copy(Place::Local(w));
+        let v_op = Operand::Copy(Place::Local(v));
+        let is_tuple = matches!(ty, Ty::Tuple(_));
+        if recursive && is_tuple {
+            let ctor = Operand::Const(Const::Str(self.intern("Array")));
+            let enter = self.rt_call(
+                "ts_json_enter",
+                vec![w_op.clone(), v_op.clone(), ctor],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(enter));
+        }
+        let built = match ty {
+            Ty::Tuple(items) => self.json_tuple_body(&w_op, v_op, items, span),
+            Ty::Union(_) => self.json_union_body(&w_op, v_op, ty, span),
+            Ty::Sum(_) => self.json_sum_body(&w_op, v_op, ty, span),
+            _ => unreachable!("json_value_writer called on unexpected type {ty}"),
+        };
+        if recursive && is_tuple {
+            let leave = self.rt_call("ts_json_leave", vec![w_op], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(leave));
+        }
+        self.terminate(Term::Return(None));
+        (self.json_compact, self.json_tracking, self.json_key, self.json_defining) = outer;
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        if let Err(e) = built {
+            self.json_value_writers.remove(&key);
+            return Err(e);
+        }
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    fn json_tuple_body(
+        &mut self,
+        w: &Operand,
+        v: Operand,
+        items: &crate::ty::TupleTy,
+        span: Span,
+    ) -> R<()> {
+        let Some(base) = v.local() else {
+            return err(self.file, span, "writing this tuple is not supported yet in the MIR builder");
+        };
+        let open = self.rt_call("ts_json_arr_open", vec![w.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(open));
+        let tracked = self.json_tracking;
+        self.walk_tuple(&v, items, |b, idx, ty, load| {
+            if tracked {
+                let at = b.rt_call(
+                    "ts_json_at",
+                    vec![w.clone(), Operand::Const(Const::Int(idx as i64))],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                b.emit(StmtKind::Eval(at));
+            }
+            let field = b.borrow_temp(load, ty.clone(), Repr::F64, base);
+            let outer = std::mem::replace(&mut b.json_key, JsonKey::Name(idx.to_string()));
+            let written = b.json_write(w, field, ty, Repr::F64, span);
+            b.json_key = outer;
+            written
+        })?;
+        let close = self.rt_call("ts_json_arr_close", vec![w.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(close));
+        Ok(())
+    }
+
+    fn json_union_body(&mut self, w: &Operand, v: Operand, of: &Ty, span: Span) -> R<()> {
+        self.dispatch_members(v, of, Ty::Void, Repr::Int, span, |b, value, member| {
+            b.json_write(w, value, &member, Repr::F64, span)?;
+            Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+        })?;
+        Ok(())
+    }
+
+    fn json_sum_body(&mut self, w: &Operand, v: Operand, of: &Ty, span: Span) -> R<()> {
+        let members = self.a.tagged_members(of).unwrap_or_default();
+        // `undefined` is the null pointer, and the standard drops a
+        // property whose value is one. Nothing here can drop the key
+        // that was already written, so it writes `null`, which is what
+        // `JSON.stringify` does for an array element too.
+        let tag = self.into_temp(RValue::SumTag(v.clone()), Ty::Num, Repr::Int);
+        let join = self.fresh();
+        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+        let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+        for m in &members {
+            let Some((_, t)) = self.a.slot_of(of, m) else { continue };
+            let b = self.fresh();
+            arms.push((Const::Int(i64::from(t)), b));
+            plan.push((b, m.clone()));
+        }
+        let default = self.fresh();
+        self.terminate(Term::Switch { scrutinee: tag, arms, default });
+        for (b, m) in plan {
+            self.start(b);
+            if m == Ty::Null {
+                let call = self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+            } else {
+                // A member comes out of the cell in the form it went
+                // in, and a `number` goes in as a double.
+                let mr = Repr::F64;
+                let inner = self.into_temp(self.sum_get(of, &m, v.clone()), m.clone(), mr);
+                self.json_write(w, inner, &m, mr, span)?;
+            }
+            self.terminate(Term::Goto(join));
+        }
+        self.start(default);
+        let call = self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(())
     }
 }
 
@@ -1210,6 +1613,7 @@ impl<'a> Builder<'a> {
         let types = self.a.json_described.clone();
         let span = self.span;
         let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
         // Asked with no writer, it answers whether the box has a document at
         // all, before the walk writes the key a property would sit under: a
         // function and a symbol have none, and the standard leaves the
@@ -1223,30 +1627,96 @@ impl<'a> Builder<'a> {
         self.start_entry(entry);
         // The writer's own state decides every separator here, since this is
         // reached from inside a walk this body cannot see the start of.
-        let prev_compact = std::mem::replace(&mut self.json_compact, compact);
+        let outer = (
+            std::mem::replace(&mut self.json_compact, compact),
+            std::mem::replace(&mut self.json_tracking, false),
+            std::mem::replace(&mut self.json_key, JsonKey::Root),
+            self.json_defining.take(),
+        );
         let built = (|| -> R<()> {
             let (w, value) = (Operand::Copy(Place::Local(w)), Operand::Copy(Place::Local(value)));
             let probe = self.into_temp(RValue::Binary(BinOp::Eq, w.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
             let (asked, write) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: probe, then: asked, else_: write });
             self.start(asked);
-            let unwritten = self.fresh();
-            self.desc_switch(&value, None, unwritten, |_, ty| json_field_unwritten(ty), |_, _, _| Ok(()))?;
+            let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
+            let written = self.fresh();
+            let mut unwritten: Option<BlockId> = None;
+            let unwritten_ids: Vec<i64> = self
+                .described_ids_slice()
+                .iter()
+                .enumerate()
+                .filter(|(_, ty)| self.desc_allowed(ty) && json_field_unwritten(ty))
+                .map(|(i, _)| i as i64)
+                .collect();
+            let arms: Vec<(Const, BlockId)> = if unwritten_ids.is_empty() {
+                Vec::new()
+            } else {
+                let bb = self.fresh();
+                unwritten = Some(bb);
+                unwritten_ids.into_iter().map(|i| (Const::Int(i), bb)).collect()
+            };
+            self.terminate(Term::Switch { scrutinee: id, arms, default: written });
+            self.start(written);
             self.terminate(Term::Return(Some(Operand::Const(Const::Bool(true)))));
-            self.start(unwritten);
-            self.terminate(Term::Return(Some(Operand::Const(Const::Bool(false)))));
+            if let Some(bb) = unwritten {
+                self.start(bb);
+                self.terminate(Term::Return(Some(Operand::Const(Const::Bool(false)))));
+            }
             self.start(write);
-            let join = self.fresh();
-            self.desc_switch(&value, None, join, |_, ty| types.contains(ty) || json_field_unwritten(ty), |b, raw, ty| b.json_write(&w, raw, ty, Repr::F64, span))?;
+            let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
+            let (join, default) = (self.fresh(), self.fresh());
+            let matched: Vec<(usize, Ty)> = self
+                .described_ids_slice()
+                .iter()
+                .enumerate()
+                .filter(|(_, ty)| {
+                    self.desc_allowed(ty) && (types.contains(ty) || json_field_unwritten(ty))
+                })
+                .map(|(i, ty)| (i, ty.clone()))
+                .collect();
+            let mut arms: Vec<(Const, BlockId)> = Vec::new();
+            let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+            let mut write_null: Option<BlockId> = None;
+            for (i, ty) in matched {
+                if json_field_unwritten(&ty) {
+                    let bb = *write_null.get_or_insert_with(|| self.fresh());
+                    arms.push((Const::Int(i as i64), bb));
+                } else {
+                    let b = self.fresh();
+                    arms.push((Const::Int(i as i64), b));
+                    plan.push((b, ty));
+                }
+            }
+            self.terminate(Term::Switch { scrutinee: id, arms, default });
+            if let Some(bb) = write_null {
+                self.start(bb);
+                let call = self.rt_call("ts_json_null", vec![w.clone()], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(call));
+                self.terminate(Term::Goto(join));
+            }
+            for (b, ty) in plan {
+                self.start(b);
+                let raw = RValue::SumGet {
+                    value: value.clone(),
+                    ty: ty.clone(),
+                    slot: crate::ty::SumSlot::Desc,
+                };
+                let raw = self.into_temp(raw, ty.clone(), Repr::F64);
+                self.json_write(&w, raw, &ty, Repr::F64, span)?;
+                self.terminate(Term::Goto(join));
+            }
+            self.start(default);
             let refuse = self.rt_call("ts_unknown_opaque", vec![], Ty::Void, Repr::Int);
             self.emit(StmtKind::Eval(refuse));
             self.terminate(Term::Goto(join));
             self.start(join);
             Ok(())
         })();
-        self.json_compact = prev_compact;
+        (self.json_compact, self.json_tracking, self.json_key, self.json_defining) = outer;
         self.terminate(Term::Return(Some(Operand::Const(Const::Bool(true)))));
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
         self.swap_in(saved);
         built?;
         Ok(body)

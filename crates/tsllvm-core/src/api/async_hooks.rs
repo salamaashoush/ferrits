@@ -72,7 +72,7 @@ members! {
 
     "AsyncResource.prototype" {
         rest runInAsyncScope((Fn() -> _)) -> _ from body_ty =
-            Lower::Custom(crate::build::lower::async_hooks::run);
+            Lower::Args(crate::build::lower::async_hooks::run_in_async_scope);
 
         // Declared and not built. `bind` answers a *function* carrying this
         // resource's context, and a function here is a code pointer and an

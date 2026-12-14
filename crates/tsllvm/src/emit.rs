@@ -214,6 +214,9 @@ pub struct Emitter<'a> {
     /// what `--emit-mir` and anything else that skips the walk leave it as;
     /// `live` reads that as "everything".
     pub live_classes: Arc<rustc_hash::FxHashSet<String>>,
+    /// Live shape layouts constructed anywhere in reachable code, from
+    /// `mir::reachable_bodies`. `None` until set (read as "all shapes live").
+    pub live_shapes: Option<Arc<HashSet<u32>>>,
     /// The bodies `mir::reachable_bodies` kept. Unused vtable slots emit
     /// `null` rather than referencing pruned bodies, and virtual call
     /// speculation considers only live implementations.
@@ -524,6 +527,7 @@ impl<'a> Emitter<'a> {
             views: Arc::new(std::collections::BTreeMap::new()),
             recasts: Arc::new(std::collections::BTreeMap::new()),
             live_classes: Arc::new(rustc_hash::FxHashSet::default()),
+            live_shapes: None,
             live_bodies: Arc::new(rustc_hash::FxHashSet::default()),
             live_builtins: None,
             live_descs: None,
@@ -833,6 +837,21 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn module(&mut self, bodies: &[Body], module_name: &str) -> String {
+        self.module_inner(bodies, None, module_name)
+    }
+
+    pub fn module_consuming(&mut self, mut bodies: Vec<Body>, module_name: &str) -> String {
+        let mut owned = std::mem::take(&mut bodies);
+        self.module_inner(&[], Some(&mut owned), module_name)
+    }
+
+    fn module_inner(&mut self, shared_bodies: &[Body], owned_bodies: Option<&mut Vec<Body>>, module_name: &str) -> String {
+        let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+        let t_emit = std::time::Instant::now();
+        let bodies: &[Body] = match owned_bodies.as_deref() {
+            Some(v) => v.as_slice(),
+            None => shared_bodies,
+        };
         self.precompute_descendants();
         self.precompute_bound_slots();
         self.used_str_char_code_at = reaches_helper(bodies, |name| name == "ts_str_char_code_at");
@@ -1220,6 +1239,7 @@ impl<'a> Emitter<'a> {
             crate::infer::Infer::method_impls(a, class, m)
         };
         self.unwinding = Arc::new(crate::mir::unwinding_bodies(bodies, &seeds, &virt));
+        let reaches_audio_worklet = reaches_helper(bodies, |n| n == "ts_audio_worklet_node");
         for name in self.fn_thunks.clone() {
             m.push_str(&self.fn_thunk(&name));
         }
@@ -1235,23 +1255,54 @@ impl<'a> Emitter<'a> {
                     })
                 })
             });
+        let max_workers = if bodies.len() > 4096 { 8 } else { 24 };
         let worker_count = if can_parallel {
-            std::thread::available_parallelism().map_or(1, |n| n.get()).min(24)
+            std::thread::available_parallelism().map_or(1, |n| n.get()).min(max_workers)
         } else {
             1
         };
+        if phase {
+            eprintln!("    emit/prep: {} ms (head={} bytes, workers={worker_count})", t_emit.elapsed().as_millis(), m.len());
+        }
         if worker_count > 1 {
-            self.emit_bodies_parallel(bodies, worker_count, &live_envs, &mut m);
-        } else {
-            for b in bodies {
-                let text = self.function(b);
-                // A body can ask for a constant while it is being written, and the
-                // constant cannot go inside it, so it lands here.
-                for g in std::mem::take(&mut self.pending_globals) {
-                    m.push_str(&g);
+            match owned_bodies {
+                Some(owned) => {
+                    self.emit_bodies_parallel_mut(owned, worker_count, &live_envs, &mut m);
                 }
-                m.push_str(&text);
+                None => {
+                    self.emit_bodies_parallel(shared_bodies, worker_count, &live_envs, &mut m);
+                }
             }
+        } else {
+            match owned_bodies {
+                Some(owned) => {
+                    for b in owned.iter_mut() {
+                        let text = self.function(b);
+                        b.blocks = Vec::new();
+                        b.locals = Vec::new();
+                        for g in std::mem::take(&mut self.pending_globals) {
+                            m.push_str(&g);
+                        }
+                        m.push_str(&text);
+                    }
+                    owned.clear();
+                    owned.shrink_to_fit();
+                }
+                None => {
+                    for b in shared_bodies {
+                        let text = self.function(b);
+                        // A body can ask for a constant while it is being written, and the
+                        // constant cannot go inside it, so it lands here.
+                        for g in std::mem::take(&mut self.pending_globals) {
+                            m.push_str(&g);
+                        }
+                        m.push_str(&text);
+                    }
+                }
+            }
+        }
+        if phase {
+            eprintln!("    emit/bodies: {} ms ({} bytes)", t_emit.elapsed().as_millis(), m.len());
         }
         // Emit post-body helpers, globals, and metadata into a small tail
         // buffer, then append with `reserve_exact` so a large module buffer
@@ -1395,11 +1446,11 @@ impl<'a> Emitter<'a> {
         // under the box's id, which is the table `ts_clone_unknown` reads. An
         // `AudioWorkletNode`'s `processorOptions` is one such clone, made by
         // the runtime rather than by a walk written here.
-        if self.reaches_unknown(self.clone_roots.clone()) || reaches_helper(bodies, |n| n == "ts_audio_worklet_node") {
+        if self.reaches_unknown(self.clone_roots.clone()) || reaches_audio_worklet {
             let mut entries = Vec::new();
             let desc_types = Arc::clone(&self.desc_types);
             for ty in desc_types.as_ref() {
-                if crate::infer::crossable(self.a, ty).is_ok() {
+                if self.desc_live(ty) && crate::infer::crossable(self.a, ty).is_ok() {
                     let sym = self.clone_symbol(ty);
                     self.clone_roots.push(ty.clone());
                     self.unknown_roots.push(ty.clone());
@@ -1557,6 +1608,25 @@ impl<'a> Emitter<'a> {
         for g in std::mem::take(&mut self.pending_globals) {
             m.push_str(&g);
         }
+        if phase {
+            eprintln!("    emit/drops: {} ms (tail={} bytes)", t_emit.elapsed().as_millis(), m.len());
+        }
+        self.drop_dedup = Arc::new(Default::default());
+        self.fin_dedup = Arc::new(Default::default());
+        self.drops.clear();
+        self.finalizes.clear();
+        self.cells.clear();
+        self.clones.clear();
+        self.shares.clear();
+        self.clone_exacts.clear();
+        self.publishes.clear();
+        self.publish_exacts.clear();
+        self.publish_refusals.clear();
+        self.retains.clear();
+        self.eops.clear();
+        self.desc_tests.clear();
+        self.vdrops.clear();
+        self.memo_free = std::collections::HashSet::new();
 
         // String literals actually referenced by the emitted module, in
         // read-only memory with a count of zero so releases leave them alone.
@@ -1579,7 +1649,7 @@ impl<'a> Emitter<'a> {
             );
         }
 
-        m.push_str(&self.globals);
+        m.push_str(&std::mem::take(&mut self.globals));
         if self.word_division_used { m.push_str(integer::WORD_DIVISION); }
         m.push_str(&rt::declarations(&self.used_rt));
         for d in &self.intrinsics {
@@ -1660,6 +1730,30 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(m, "!{ty} = !{{!\"{name}\", !0}}");
             let _ = writeln!(m, "!{} = !{{!{ty}, !{ty}, i64 0}}", tbaa_tag(*n));
         }
+        self.tbaa = Arc::new(Default::default());
+        self.used_strings.clear();
+        self.static_strings.clear();
+        self.witnesses = Arc::new(Default::default());
+        self.views = Arc::new(Default::default());
+        self.recasts = Arc::new(Default::default());
+        self.live_bodies = Arc::new(Default::default());
+        self.fn_meta = Vec::new();
+        self.envs = Arc::new(Default::default());
+        self.frames = Arc::new(Default::default());
+        self.descendants_cache = Arc::new(Default::default());
+        self.unwinding = Arc::new(Default::default());
+        self.integer_returns = Arc::new(Default::default());
+        self.narrow = Arc::new(Default::default());
+        m.shrink_to_fit();
+        llvm_backend::elf_link::trim_heap();
+        if phase {
+            eprintln!(
+                "    emit/tail: {} ms (head_and_bodies={} bytes, tail={} bytes)",
+                t_emit.elapsed().as_millis(),
+                head_and_bodies.len(),
+                m.len(),
+            );
+        }
         head_and_bodies.reserve_exact(m.len());
         head_and_bodies.push_str(&m);
         drop(m);
@@ -1671,6 +1765,150 @@ impl<'a> Emitter<'a> {
     /// LPT-balanced waves so peak RAM stays bounded by one wave rather than
     /// duplicating the entire module text, while preserving exact original body
     /// order for bit-for-bit reproducibility.
+    fn emit_bodies_parallel_mut(
+        &mut self,
+        bodies: &mut Vec<Body>,
+        worker_count: usize,
+        live_envs: &BTreeSet<u32>,
+        m: &mut String,
+    ) {
+        self.pre_seed_dedup(live_envs);
+        self.pre_seed_tbaa(bodies);
+
+        let mut workers: Vec<Emitter<'a>> =
+            std::iter::repeat_with(|| self.fork_worker()).take(worker_count).collect();
+        let mut emitted_deferred: HashSet<String> = HashSet::default();
+        let native_classes = crate::own::table::native_classes_handle();
+
+        let waves = if bodies.len() > 4096 { 16 } else { 8 };
+        let wave_len = if bodies.len() > 2048 {
+            bodies.len().div_ceil(waves)
+        } else {
+            bodies.len()
+        };
+        let mut wave_chunks: Vec<String> = Vec::with_capacity(waves);
+
+        for wave in bodies.chunks_mut(wave_len.max(1)) {
+            let mut order: Vec<(usize, usize)> = wave
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let weight: usize = b.blocks.iter().map(|blk| blk.stmts.len() + 2).sum();
+                    (i, weight.max(1))
+                })
+                .collect();
+            order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut bins: Vec<Vec<usize>> = vec![Vec::new(); worker_count];
+            let mut loads = vec![0usize; worker_count];
+            for (idx, weight) in order {
+                let mut best = 0;
+                for w in 1..worker_count {
+                    if loads[w] < loads[best] {
+                        best = w;
+                    }
+                }
+                bins[best].push(idx);
+                loads[best] += weight;
+            }
+            for bin in &mut bins {
+                bin.sort_unstable();
+            }
+
+            let mut worker_outputs: Vec<Vec<(usize, String, Vec<Ty>)>> = vec![Vec::new(); worker_count];
+            {
+                let wave_ref: &[Body] = &*wave;
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for ((worker, bin), out_slot) in workers
+                        .iter_mut()
+                        .zip(bins.iter())
+                        .zip(worker_outputs.iter_mut())
+                    {
+                        let nc = std::sync::Arc::clone(&native_classes);
+                        handles.push(scope.spawn(move || {
+                            crate::own::table::with_native_classes(nc, || {
+                                out_slot.reserve(bin.len());
+                                for &idx in bin {
+                                    worker.clone_roots.clear();
+                                    let text = worker.function(&wave_ref[idx]);
+                                    let roots = std::mem::take(&mut worker.clone_roots);
+                                    out_slot.push((idx, text, roots));
+                                }
+                            });
+                        }));
+                    }
+                    for h in handles {
+                        h.join().expect("parallel body emitter thread panicked");
+                    }
+                });
+            }
+            // Release this wave's MIR memory immediately before storing IR text.
+            for b in wave.iter_mut() {
+                b.blocks = Vec::new();
+                b.locals = Vec::new();
+            }
+            drop(bins);
+
+            let mut ordered_texts: Vec<String> = vec![String::new(); wave.len()];
+            let mut ordered_roots: Vec<Vec<Ty>> = vec![Vec::new(); wave.len()];
+            let mut wave_bytes = 0usize;
+            for chunk in worker_outputs {
+                for (idx, text, roots) in chunk {
+                    wave_bytes += text.len();
+                    ordered_texts[idx] = text;
+                    ordered_roots[idx] = roots;
+                }
+            }
+            for roots in ordered_roots {
+                self.clone_roots.extend(roots);
+            }
+
+            let mut wave_deferred: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            for worker in &mut workers {
+                for (k, v) in std::mem::take(&mut worker.deferred_globals) {
+                    if !emitted_deferred.contains(&k) {
+                        wave_deferred.entry(k).or_insert(v);
+                    }
+                }
+            }
+            for k in wave_deferred.keys() {
+                emitted_deferred.insert(k.clone());
+            }
+            let deferred_bytes: usize = wave_deferred.values().map(String::len).sum();
+            let mut chunk_str = String::with_capacity(deferred_bytes + wave_bytes);
+            for def in wave_deferred.into_values() {
+                chunk_str.push_str(&def);
+                drop(def);
+            }
+            for text in ordered_texts {
+                chunk_str.push_str(&text);
+                drop(text);
+            }
+            wave_chunks.push(chunk_str);
+            llvm_backend::elf_link::trim_heap();
+        }
+
+        bodies.clear();
+        bodies.shrink_to_fit();
+        for worker in workers {
+            self.merge_worker(worker);
+        }
+        llvm_backend::elf_link::trim_heap();
+
+        let total_wave_bytes: usize = wave_chunks.iter().map(String::len).sum();
+        m.reserve_exact(total_wave_bytes);
+        for chunk in wave_chunks {
+            m.push_str(&chunk);
+            drop(chunk);
+        }
+        debug_assert!(
+            self.missed_tbaa.is_empty(),
+            "parallel emit missed TBAA names: {:?}",
+            self.missed_tbaa
+        );
+    }
+
     fn emit_bodies_parallel(
         &mut self,
         bodies: &[Body],
@@ -1799,11 +2037,14 @@ impl<'a> Emitter<'a> {
     }
 
     fn pre_seed_dedup(&mut self, live_envs: &BTreeSet<u32>) {
+        let shape_count = self.live_shapes.as_ref().map_or(self.a.shapes.len(), |s| s.len());
         let mut owners: Vec<FieldOwner> = Vec::with_capacity(
-            self.a.shapes.len() + self.a.class_order.len() + live_envs.len() + 16,
+            shape_count + self.a.class_order.len() + live_envs.len() + 16,
         );
         for i in 0..self.a.shapes.len() as u32 {
-            owners.push(FieldOwner::Shape(i));
+            if self.shape_live(i) {
+                owners.push(FieldOwner::Shape(i));
+            }
         }
         for (i, _) in tuple_layouts(self.a) {
             owners.push(FieldOwner::Tuple(i));
@@ -2026,6 +2267,7 @@ impl<'a> Emitter<'a> {
             views: Arc::clone(&self.views),
             recasts: Arc::clone(&self.recasts),
             live_classes: Arc::clone(&self.live_classes),
+            live_shapes: self.live_shapes.as_ref().map(Arc::clone),
             live_bodies: Arc::clone(&self.live_bodies),
             live_builtins: self.live_builtins.clone(),
             live_descs: self.live_descs.clone(),
@@ -3227,6 +3469,7 @@ impl<'a> Emitter<'a> {
         let identity = match table.receiver.inner() {
             Ty::Fn(_) => Some("ts_closure_identity"),
             Ty::Iface(_) => Some("ts_iface_identity"),
+            Ty::Unknown | Ty::Any => Some("ts_unknown_identity"),
             _ => None,
         };
         slots.push(match identity {
@@ -3254,7 +3497,7 @@ impl<'a> Emitter<'a> {
             args.push("ptr %this".to_string());
         }
         for (i, (ty, r)) in sig.params.iter().zip(&sig.param_repr).enumerate() {
-            let outer = if ty.is_num() { "double" } else { ty.ll() };
+            let outer = if ty.is_num() { "double" } else { ty.ll_held(Repr::F64) };
             decls.push(format!("{outer} %p{i}"));
             if ty.is_num() && *r == Repr::Int {
                 let _ = writeln!(pre, "  %c{i} = fptosi double %p{i} to i64");
@@ -3288,7 +3531,7 @@ impl<'a> Emitter<'a> {
             decls.join(", ")
         );
         b.push_str(&pre);
-        if ret == Ty::Void {
+        if matches!(ret, Ty::Void | Ty::Never) {
             let _ = writeln!(b, "  call void @{sym}({})", args.join(", "));
             let _ = writeln!(b, "  ret void");
         } else {
@@ -3316,6 +3559,10 @@ impl<'a> Emitter<'a> {
     /// the reachability walk leave behind: they emit what they always did.
     fn live(&self, class: &str) -> bool {
         self.live_classes.is_empty() || self.live_classes.contains(class)
+    }
+
+    fn shape_live(&self, id: u32) -> bool {
+        self.live_shapes.as_ref().is_none_or(|live| live.contains(&id))
     }
 
     fn precompute_descendants(&mut self) {
@@ -5829,7 +6076,12 @@ impl<'a> Emitter<'a> {
                 }
             }
             FieldOwner::Shape(i) => {
-                if self.a.widened.get(i).is_some_and(|ws| ws.iter().any(|w| w != i)) {
+                if self
+                    .a
+                    .widened
+                    .get(i)
+                    .is_some_and(|ws| ws.iter().any(|w| w != i && self.shape_live(*w)))
+                {
                     return None;
                 }
             }
@@ -6017,7 +6269,7 @@ impl<'a> Emitter<'a> {
         // own release: the relation put them there by the prefix rule, and
         // releasing one as this layout would free the wrong size and leave
         // the fields past the prefix undropped.
-        let wider: Vec<(u32, String)> = match owner {
+        let wider_ids: Vec<u32> = match owner {
             FieldOwner::Shape(i) => self
                 .a
                 .widened
@@ -6026,11 +6278,14 @@ impl<'a> Emitter<'a> {
                 .unwrap_or(&[])
                 .iter()
                 .copied()
-                .filter(|w| w != i)
-                .map(|w| (w, self.layout_drop(&FieldOwner::Shape(w))))
+                .filter(|w| w != i && self.shape_live(*w))
                 .collect(),
             _ => Vec::new(),
         };
+        let wider: Vec<(u32, String)> = wider_ids
+            .into_iter()
+            .map(|w| (w, self.layout_drop(&FieldOwner::Shape(w))))
+            .collect();
         let saved = std::mem::take(&mut self.body);
         let saved_tmp = std::mem::replace(&mut self.tmp, 0);
 
@@ -7670,8 +7925,16 @@ impl<'a> Emitter<'a> {
     /// union whose count has not reached zero decrements exactly once.
     fn union_drop_body(&mut self, union: u32) -> String {
         let sym = drop_symbol(&FieldOwner::Union(union));
-        let members: Vec<FieldOwner> =
-            self.a.union_arms(union).into_iter().map(|(_, layout, _)| layout).collect();
+        let members: Vec<FieldOwner> = self
+            .a
+            .union_arms(union)
+            .into_iter()
+            .filter_map(|(_, layout, member)| {
+                let keep = layout == member
+                    || !matches!(layout, FieldOwner::Shape(w) if !self.shape_live(w));
+                keep.then_some(layout)
+            })
+            .collect();
         let drops: Vec<(u32, String)> = members
             .iter()
             .filter_map(|m| self.a.layout_id(m).map(|id| (id, self.layout_drop(m))))
@@ -9167,7 +9430,7 @@ impl<'a> Emitter<'a> {
                 .iter()
                 .flat_map(|v| v.iter())
                 .copied()
-                .filter(|w| w != shape && matches!(self.a.shape_ty(*w), Ty::Shape(_)))
+                .filter(|w| w != shape && self.shape_live(*w) && matches!(self.a.shape_ty(*w), Ty::Shape(_)))
                 .filter(|w| self.optional_field(&FieldOwner::Shape(*w), index) && self.presence_slot(&FieldOwner::Shape(*w)).is_some())
                 .collect(),
             _ => Vec::new(),
@@ -9889,7 +10152,10 @@ impl<'a> Emitter<'a> {
             }
             RValue::Closure { func, env, env_shape, kind, function_kind } => {
                 let prototype = match function_kind {
-                    crate::ty::FunctionKind::Ordinary => want.as_ref().map_or(-1, |(ty, _)| self.desc_id(ty)),
+                    crate::ty::FunctionKind::Ordinary => want.as_ref().map_or(-2, |(ty, _)| {
+                        let id = self.desc_id(ty);
+                        if id >= 0 && self.desc_live(ty) { id } else { -2 }
+                    }),
                     crate::ty::FunctionKind::Generator => -2,
                     crate::ty::FunctionKind::Arrow | crate::ty::FunctionKind::NonConstructor => -1,
                 };
@@ -10023,7 +10289,10 @@ impl<'a> Emitter<'a> {
             }
             RValue::Member { of, through, slot, env_shape, func, function_kind } => {
                 let prototype = match function_kind {
-                    crate::ty::FunctionKind::Ordinary => want.as_ref().map_or(-1, |(ty, _)| self.desc_id(ty)),
+                    crate::ty::FunctionKind::Ordinary => want.as_ref().map_or(-2, |(ty, _)| {
+                        let id = self.desc_id(ty);
+                        if id >= 0 && self.desc_live(ty) { id } else { -2 }
+                    }),
                     crate::ty::FunctionKind::Generator => -2,
                     crate::ty::FunctionKind::Arrow | crate::ty::FunctionKind::NonConstructor => -1,
                 };
@@ -10465,7 +10734,7 @@ impl<'a> Emitter<'a> {
                         if self.is_inline_desc(ty) {
                             (bare, "ptr".into())
                         } else if !self.layout_to_desc.is_empty()
-                            && matches!(ty.inner(), Ty::Class(_) | Ty::Shape(_))
+                            && matches!(ty.inner(), Ty::Class(_) | Ty::Shape(_) | Ty::Described)
                         {
                             let t = self.t();
                             self.line_fmt(format_args!("{t} = call ptr @ts.desc.unbox(ptr {bare})"));
@@ -12664,17 +12933,30 @@ pub(crate) fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Ve
     ids
 }
 
+fn ty_eq_hash(t: &Ty) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    t.hash(&mut h);
+    h.finish()
+}
+
 /// The symbol for one question asked of a described box.
 fn desc_is_symbol(ask: &crate::mir::DescAsk, tag: u8) -> String {
     match ask {
         crate::mir::DescAsk::Class(c) => format!("ts.desc.is.{c}.{tag}"),
-        crate::mir::DescAsk::Exact(t) => format!("ts.desc.exact.{}.{tag}", sanitise_ty(&format!("{t}"))),
+        crate::mir::DescAsk::Exact(t) => format!(
+            "ts.desc.exact.{}.{:016x}.{tag}",
+            sanitise_ty(&format!("{t}")),
+            ty_eq_hash(t),
+        ),
         crate::mir::DescAsk::ArrayBufferView => format!("ts.desc.arraybuffer.view.{tag}"),
         // Through `sanitise_ty` because a builtin that carries a type spells
         // itself with angle brackets, which is not a symbol.
-        crate::mir::DescAsk::Builtin(t) => {
-            format!("ts.desc.is.builtin.{}.{tag}", sanitise_ty(&format!("{t}")))
-        }
+        crate::mir::DescAsk::Builtin(t) => format!(
+            "ts.desc.is.builtin.{}.{:016x}.{tag}",
+            sanitise_ty(&format!("{t}")),
+            ty_eq_hash(t),
+        ),
         crate::mir::DescAsk::Word(w) => format!("ts.desc.word.is.{w}.{tag}"),
     }
 }

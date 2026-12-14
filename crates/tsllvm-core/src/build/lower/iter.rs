@@ -11,20 +11,36 @@ impl<'a> Builder<'a> {
         let name = if let Some(name) = self.boxed_iterators.get(&Ty::Unknown) { name.clone() } else {
             let name = "ts.iter.boxed.from".to_string();
             self.boxed_iterators.insert(Ty::Unknown, name.clone());
-            let saved = self.swap_out();
-            self.body = Body::new(name.clone(), (result.clone(), Repr::F64));
-            let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
-            self.body.params.push(input);
-            let entry = self.fresh();
-            self.start_entry(entry);
-            let built = self.boxed_iterator_body(Operand::Copy(Place::Local(input)));
-            let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
-            self.swap_in(saved);
-            built?;
-            self.extra.push(body);
+            if self.defer_witnesses {
+                self.defer_helper(crate::build::DeferredHelper::BoxedIterator {
+                    name: name.clone(),
+                    elem: Ty::Any,
+                });
+            } else {
+                let body = self.build_boxed_iterator_body(&name, &Ty::Any)?;
+                self.extra.push(body);
+            }
             name
         };
         Ok(self.into_temp(RValue::Call { func: Callee::Static(name), args: vec![value] }, result, Repr::F64))
+    }
+
+    pub(in crate::build) fn build_boxed_iterator_body(&mut self, name: &str, elem: &Ty) -> R<Body> {
+        let result = Ty::Iter(Arc::new(elem.clone()));
+        let saved = self.swap_out();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        self.body = Body::new(name.to_string(), (result, Repr::F64));
+        self.body.small = true;
+        let input = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        self.body.params.push(input);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = self.boxed_iterator_body(Operand::Copy(Place::Local(input)), elem);
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = saved_unwind_entry;
+        self.swap_in(saved);
+        built?;
+        Ok(body)
     }
 
     /// `Array.from(value)` over an `unknown`/`any` value: throws `TypeError`
@@ -72,14 +88,22 @@ impl<'a> Builder<'a> {
             .a
             .described
             .iter()
-            .filter(|ty| match ty {
-                Ty::Tuple(_) | Ty::Gen(..) | Ty::Iter(_) | Ty::Map(..) | Ty::Set(_) | Ty::TypedArray(_) => true,
-                Ty::Class(name) => self
-                    .a
-                    .classes
-                    .get(name)
-                    .is_some_and(|class| class.methods.contains_key(crate::infer::ITERATOR)),
-                _ => false,
+            .filter(|ty| {
+                self.desc_or_subclass_allowed(ty)
+                    && match ty {
+                        Ty::Tuple(_)
+                        | Ty::Gen(..)
+                        | Ty::Iter(_)
+                        | Ty::Map(..)
+                        | Ty::Set(_)
+                        | Ty::TypedArray(_) => true,
+                        Ty::Class(name) => self
+                            .a
+                            .classes
+                            .get(name)
+                            .is_some_and(|class| class.methods.contains_key(crate::infer::ITERATOR)),
+                        _ => false,
+                    }
             })
             .cloned()
             .collect();
@@ -115,31 +139,19 @@ impl<'a> Builder<'a> {
         Ok(RValue::Use(Operand::Copy(Place::Local(out))))
     }
 
-    fn boxed_iterator_body(&mut self, value: Operand) -> R<()> {
-        let mut types = vec![Ty::Str, Ty::Array(Arc::new(Ty::Unknown))];
-        types.extend(self.a.described.iter().filter(|ty| matches!(ty,
-            Ty::Tuple(_) | Ty::Gen(..) | Ty::Iter(_) | Ty::Map(..) | Ty::Set(_) | Ty::Class(_) | Ty::TypedArray(_)
-        )).cloned());
-        for ty in types {
-            if let Ty::Class(name) = &ty {
-                let iterable = self.a.classes.get(name).is_some_and(|class|
-                    class.methods.contains_key(crate::infer::ITERATOR));
-                if !iterable { continue; }
-            }
-            let direct = matches!(ty, Ty::Str | Ty::Array(_));
-            let test = if direct {
-                let (_, tag) = self.a.slot_of(&Ty::Unknown, &ty).expect("unknown iterable tag");
-                let tag_value = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
-                RValue::Binary(BinOp::Eq, tag_value, Operand::Const(Const::Int(i64::from(tag))))
-            } else {
-                RValue::DescIs { value: value.clone(), ask: DescAsk::Exact(ty.clone()), tag: self.desc_tag(&Ty::Unknown) }
-            };
+    fn boxed_iterator_body(&mut self, value: Operand, elem: &Ty) -> R<()> {
+        let result = Ty::Iter(Arc::new(elem.clone()));
+        let out = self.temp(result.clone(), Repr::F64);
+        let join = self.fresh();
+        for ty in [Ty::Str, Ty::Array(Arc::new(Ty::Unknown))] {
+            let (slot, tag) = self.a.slot_of(&Ty::Unknown, &ty).expect("unknown iterable tag");
+            let tag_value = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+            let test = RValue::Binary(BinOp::Eq, tag_value, Operand::Const(Const::Int(i64::from(tag))));
             let test = self.into_temp(test, Ty::Bool, Repr::Int);
             let found = self.fresh();
             let next = self.fresh();
             self.terminate(Term::If { cond: test, then: found, else_: next });
             self.start(found);
-            let slot = if direct { self.a.slot_of(&Ty::Unknown, &ty).unwrap().0 } else { crate::ty::SumSlot::Desc };
             let raw = self.into_temp(RValue::SumGet { value: value.clone(), ty: ty.clone(), slot }, ty.clone(), Repr::F64);
             let (raw, ty) = match ty {
                 Ty::Str => {
@@ -147,44 +159,96 @@ impl<'a> Builder<'a> {
                     let rv = self.rt_call("ts_str_chars", vec![raw], ty.clone(), Repr::F64);
                     (self.into_temp(rv, ty.clone(), Repr::F64), ty)
                 }
-                Ty::Class(name) => {
-                    let Some((iterator, _, ty)) = self.iteration_method(&raw, &name, false)? else {
-                        return err(self.file, self.span, format!("boxed iteration over `{name}` needs an iterator method"));
-                    };
-                    (iterator, ty)
-                }
                 ty => (raw, ty),
             };
-            if matches!(ty, Ty::Map(..) | Ty::Set(_)) {
-                let callback = self.boxed_map_callback(&ty)?;
-                let result = Ty::Iter(Arc::new(Ty::Any));
-                let rv = self.rt_call("ts_map_iter", vec![raw, Operand::Const(Const::FnRef(callback)),
-                    Operand::Const(Const::ValueOps(Ty::Unknown))], result.clone(), Repr::F64);
-                let out = self.into_temp(rv, result, Repr::F64);
-                self.terminate(Term::Return(Some(out)));
-                self.start(next);
-                continue;
-            }
             let callback = self.boxed_iterator_callback(&ty)?;
-            let close = match ty {
-                Ty::Gen(..) => Some("ts_gen_close"),
-                Ty::Iter(_) => Some("ts_iter_close"),
-                _ => None,
-            };
-            let close = if let Some(close) = close {
-                self.used_rt.insert(close);
-                Operand::Const(Const::FnRef(close.into()))
-            } else { Operand::Const(Const::Undef) };
-            let result = Ty::Iter(Arc::new(Ty::Any));
-            let rv = self.rt_call("ts_iter_adapt", vec![raw, Operand::Const(Const::ValueOps(ty)),
-                Operand::Const(Const::FnRef(callback)), close, Operand::Const(Const::ValueOps(Ty::Unknown))], result.clone(), Repr::F64);
-            let out = self.into_temp(rv, result, Repr::F64);
-            self.terminate(Term::Return(Some(out)));
+            let rv = self.rt_call(
+                "ts_iter_adapt",
+                vec![
+                    raw,
+                    Operand::Const(Const::ValueOps(ty)),
+                    Operand::Const(Const::FnRef(callback)),
+                    Operand::Const(Const::Undef),
+                    Operand::Const(Const::ValueOps(Ty::Unknown)),
+                ],
+                result.clone(),
+                Repr::F64,
+            );
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
             self.start(next);
         }
+        self.desc_switch(
+            &value,
+            Some(&Ty::Unknown),
+            join,
+            |me, ty| match ty {
+                Ty::Tuple(_) | Ty::Gen(..) | Ty::Iter(_) | Ty::Map(..) | Ty::Set(_) | Ty::TypedArray(_) => true,
+                Ty::Class(name) => me
+                    .a
+                    .classes
+                    .get(name)
+                    .is_some_and(|class| class.methods.contains_key(crate::infer::ITERATOR)),
+                _ => false,
+            },
+            |me, raw, ty| {
+                let (raw, ty) = match ty {
+                    Ty::Class(name) => {
+                        let Some((iterator, _, ty)) = me.iteration_method(&raw, name, false)? else {
+                            return err(me.file, me.span, format!("boxed iteration over `{name}` needs an iterator method"));
+                        };
+                        (iterator, ty)
+                    }
+                    ty => (raw, ty.clone()),
+                };
+                if matches!(ty, Ty::Map(..) | Ty::Set(_)) {
+                    let callback = me.boxed_map_callback(&ty)?;
+                    let rv = me.rt_call(
+                        "ts_map_iter",
+                        vec![
+                            raw,
+                            Operand::Const(Const::FnRef(callback)),
+                            Operand::Const(Const::ValueOps(Ty::Unknown)),
+                        ],
+                        result.clone(),
+                        Repr::F64,
+                    );
+                    me.emit(StmtKind::Assign(Place::Local(out), rv));
+                    return Ok(());
+                }
+                let callback = me.boxed_iterator_callback(&ty)?;
+                let close = match ty {
+                    Ty::Gen(..) => Some("ts_gen_close"),
+                    Ty::Iter(_) => Some("ts_iter_close"),
+                    _ => None,
+                };
+                let close = if let Some(close) = close {
+                    me.used_rt.insert(close);
+                    Operand::Const(Const::FnRef(close.into()))
+                } else {
+                    Operand::Const(Const::Undef)
+                };
+                let rv = me.rt_call(
+                    "ts_iter_adapt",
+                    vec![
+                        raw,
+                        Operand::Const(Const::ValueOps(ty)),
+                        Operand::Const(Const::FnRef(callback)),
+                        close,
+                        Operand::Const(Const::ValueOps(Ty::Unknown)),
+                    ],
+                    result.clone(),
+                    Repr::F64,
+                );
+                me.emit(StmtKind::Assign(Place::Local(out), rv));
+                Ok(())
+            },
+        )?;
         let rv = self.rt_call("ts_not_iterable", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(rv));
         self.terminate(Term::Unreachable);
+        self.start(join);
+        self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
         Ok(())
     }
 

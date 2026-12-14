@@ -3197,7 +3197,11 @@ impl<'a> Infer<'a> {
                 _ => return None,
             },
         };
-        self.a.key_names.insert(e.node_id(), name.clone());
+        if self.scope != 0 {
+            self.a.scoped_key_names.insert((self.scope, e.node_id()), name.clone());
+        } else {
+            self.a.key_names.insert(e.node_id(), name.clone());
+        }
         Some(name)
     }
 
@@ -3454,7 +3458,7 @@ impl<'a> Infer<'a> {
                     t
                 }
             };
-            out.insert(p.name, t);
+            out.insert(p.name, if t == Ty::Error { Ty::Unknown } else { t });
         }
         out
     }
@@ -3485,10 +3489,18 @@ impl<'a> Infer<'a> {
             self.erased_depth += 1;
         }
         let ptys = self.param_types(params);
+        let saved_erased_scope = if pushed {
+            Some(self.erased_sig_scope.replace(self.type_params.len() - 1))
+        } else {
+            None
+        };
         let r = match ret {
             Some(t) => self.resolve(t),
             None => Ty::Void,
         };
+        if let Some(prev) = saved_erased_scope {
+            self.erased_sig_scope = prev;
+        }
         if pushed {
             self.erased_depth -= 1;
             self.type_params.pop();
@@ -6048,7 +6060,7 @@ impl<'a> Infer<'a> {
         settled: &HashMap<String, Ty>,
         t: Ty,
     ) -> Ty {
-        if t != Ty::Unknown {
+        if !matches!(t, Ty::Unknown | Ty::Any | Ty::Error) {
             return t;
         }
         let Some(c) = p.constraint else { return t };
@@ -12937,11 +12949,31 @@ impl<'a> Infer<'a> {
                 continue;
             }
             self.file = file;
+            let saved_method = match &which {
+                DeferredSig::Method(class, _) => {
+                    let saved_tparams = self.class_args.get(class).cloned().map(|args| {
+                        let prev = self.type_params.len();
+                        self.type_params.push(args);
+                        prev
+                    });
+                    let saved_defining = self.defining_class.replace(class.clone());
+                    self.this_sym.push(Ty::Class(class.clone()));
+                    Some((saved_tparams, saved_defining))
+                }
+                DeferredSig::Fn(_) => None,
+            };
             let params = self.param_types(&f.params);
             let declared = match &f.return_type {
                 Some(a) => self.resolve(&a.type_annotation),
                 None => Ty::Void,
             };
+            if let Some((saved_tparams, saved_defining)) = saved_method {
+                self.this_sym.pop();
+                self.defining_class = saved_defining;
+                if let Some(prev) = saved_tparams {
+                    self.type_params.truncate(prev);
+                }
+            }
             let ret = if f.generator { Ty::Void } else { unwrap_async(declared, f.r#async) };
             let sig = match which {
                 DeferredSig::Fn(name) => self.a.fns.get_mut(&name),
@@ -12995,7 +13027,7 @@ impl<'a> Infer<'a> {
                 // thirty-three of those, and refusing them stopped programs
                 // that name no stream. What the class does not inherit is
                 // answered where a member is read, by name.
-                if self.graph.unit(self.file).declaration {
+                if self.graph.unit(self.file).declaration || class.declare {
                     continue;
                 }
                 self.err(heritage.expression.span(), "this base constructor needs a concrete instance layout");
@@ -13004,13 +13036,16 @@ impl<'a> Infer<'a> {
             self.flattened.remove(&key);
             self.set_base(&key, &base);
             self.apply_base_extras(&key);
-            self.register_class_closure(&key, Vec::new(), None, true);
+            if !class.declare {
+                self.register_class_closure(&key, Vec::new(), None, true);
+            }
         }
         // A directly named subclass still inherits the evaluated constructor
         // of its base. Give the entire derived chain a definition-time value.
         loop {
-            let derived: Vec<String> = self.class_sources.iter().filter(|(key, (file, _, _))| {
+            let derived: Vec<String> = self.class_sources.iter().filter(|(key, (file, _, class))| {
                 self.evaluated.contains(file)
+                    && !class.declare
                     && !self.a.class_closures.contains_key(*key)
                     && self.a.classes.get(*key).and_then(|c| c.base.as_ref())
                         .is_some_and(|base| self.a.class_closures.contains_key(base))
@@ -13077,6 +13112,12 @@ impl<'a> Infer<'a> {
             // vtable holds null and only a subclass that writes one makes the
             // class instantiable.
             let mut abstract_members: Vec<VSlot> = Vec::new();
+            enum ThisDefaultMember<'a> {
+                Ctor { f: &'a Function<'a>, defer_js: bool },
+                Method { mname: String, f: &'a Function<'a>, defer_js: bool, already_deferred: bool },
+                Setter { pname: String, f: &'a Function<'a> },
+            }
+            let mut this_default_members: Vec<ThisDefaultMember<'a>> = Vec::new();
             let saved_defining = self.defining_class.replace(name.to_string());
             // A method declared without a body beside one that has a body is
             // an overload signature, not an abstract member: the set says
@@ -13413,7 +13454,9 @@ impl<'a> Infer<'a> {
                                 if let Some(sc) = own {
                                     self.type_params.push(sc);
                                 }
+                                self.this_sym.push(Ty::Class(name.clone()));
                                 let params = self.param_types(&f.params);
+                                self.this_sym.pop();
                                 let ret = match &f.return_type {
                                     Some(a) => unwrap_async(self.resolve(&a.type_annotation), f.r#async),
                                     None => Ty::Void,
@@ -13446,22 +13489,36 @@ impl<'a> Infer<'a> {
                         let defer_js = is_js
                             && f.body.is_some()
                             && matches!(m.kind, MethodDefinitionKind::Method | MethodDefinitionKind::Constructor);
-                        let ((params, ret_ann, min_args, missing), again) = self.provisionally(|me| match me.declared_member(declared, &name, m) {
-                            Some((p, r, min)) => (p, r, min, Vec::new()),
-                            None => {
-                                let mut missing = Vec::new();
-                                let p = if defer_js {
-                                    me.param_types_where(&f.params, &mut missing)
-                                } else {
-                                    me.param_types(&f.params)
-                                };
-                                let r = f
-                                    .return_type
-                                    .as_ref()
-                                    .map(|a| me.resolve(&a.type_annotation));
-                                (p, r, required_args(&f.params), missing)
-                            }
-                        });
+                        let ((params, ret_ann, min_args, missing, deferred_this_params), again) =
+                            self.provisionally(|me| match me.declared_member(declared, &name, m) {
+                                Some((p, r, min)) => (p, r, min, Vec::new(), false),
+                                None => {
+                                    let mut missing = Vec::new();
+                                    let (p, deferred) = if f.body.is_some() && params_need_this_retry(&f.params) {
+                                        (
+                                            vec![
+                                                Ty::Error;
+                                                f.params.items.len() + usize::from(f.params.rest.is_some())
+                                            ],
+                                            true,
+                                        )
+                                    } else {
+                                        me.this_sym.push(Ty::Class(name.clone()));
+                                        let p = if defer_js {
+                                            me.param_types_where(&f.params, &mut missing)
+                                        } else {
+                                            me.param_types(&f.params)
+                                        };
+                                        me.this_sym.pop();
+                                        (p, false)
+                                    };
+                                    let r = f
+                                        .return_type
+                                        .as_ref()
+                                        .map(|a| me.resolve(&a.type_annotation));
+                                    (p, r, required_args(&f.params), missing, deferred)
+                                }
+                            });
                         if again
                             && m.kind == MethodDefinitionKind::Method
                             && let Some(mname) = self.key_name(&m.key)
@@ -13533,6 +13590,9 @@ impl<'a> Infer<'a> {
                                 if !missing.is_empty() {
                                     self.defer_ctor_params(name.clone(), missing);
                                 }
+                                if deferred_this_params {
+                                    this_default_members.push(ThisDefaultMember::Ctor { f, defer_js });
+                                }
                                 ctor = Some(params);
                             }
                             MethodDefinitionKind::Method => {
@@ -13582,7 +13642,9 @@ impl<'a> Infer<'a> {
                                         abstract_members.push(VSlot::Method(mname.clone()));
                                     }
                                 }
-                                if f.body.as_ref().is_some_and(|b| crate::infer::closure::reads_receiver(b)) {
+                                if f.body.as_ref().is_some_and(|b| crate::infer::closure::reads_receiver(b))
+                                    || params_read_this(&f.params)
+                                {
                                     self.a.methods_reading_this.insert(format!("@ts.{name}.{}", symbolic(&mname)));
                                 }
                                 if returns_this(f) {
@@ -13591,6 +13653,14 @@ impl<'a> Infer<'a> {
                                 let ll_name = format!("@ts.{name}.{}", symbolic(&mname));
                                 if !missing.is_empty() {
                                     self.defer_method_params(ll_name.clone(), missing);
+                                }
+                                if deferred_this_params {
+                                    this_default_members.push(ThisDefaultMember::Method {
+                                        mname: mname.clone(),
+                                        f,
+                                        defer_js,
+                                        already_deferred: again,
+                                    });
                                 }
                                 methods.insert(
                                     mname.clone(),
@@ -13651,8 +13721,9 @@ impl<'a> Infer<'a> {
                                     is_generator: false,
                                     yields: Ty::Void, sent: Ty::Unknown,
                                     ll_name: format!(
-                                        "@ts.{name}.{}{pname}",
-                                        if is_get { "get$" } else { "set$" }
+                                        "@ts.{name}.{}{}",
+                                        if is_get { "get$" } else { "set$" },
+                                        symbolic(&pname),
                                     ),
                                     params,
                                     ret,
@@ -13663,6 +13734,12 @@ impl<'a> Infer<'a> {
                                 if is_get {
                                     getters.insert(pname, sig);
                                 } else {
+                                    if deferred_this_params {
+                                        this_default_members.push(ThisDefaultMember::Setter {
+                                            pname: pname.clone(),
+                                            f,
+                                        });
+                                    }
                                     setters.insert(pname, sig);
                                 }
                             }
@@ -13773,7 +13850,7 @@ impl<'a> Infer<'a> {
                                         is_generator: false,
                                         yields: Ty::Void,
                                         sent: Ty::Unknown,
-                                        ll_name: format!("@ts.{name}.get${mname}"),
+                                        ll_name: format!("@ts.{name}.get${}", symbolic(&mname)),
                                         params: vec![],
                                         ret,
                                         param_repr: vec![],
@@ -13799,7 +13876,7 @@ impl<'a> Infer<'a> {
                                         is_generator: false,
                                         yields: Ty::Void,
                                         sent: Ty::Unknown,
-                                        ll_name: format!("@ts.{name}.set${mname}"),
+                                        ll_name: format!("@ts.{name}.set${}", symbolic(&mname)),
                                         params,
                                         ret: Ty::Void,
                                         param_repr: vec![Repr::F64; n],
@@ -14138,6 +14215,91 @@ impl<'a> Infer<'a> {
             if let Some(iv) = class_index_value {
                 c.index_value = Some(iv);
                 c.open = true;
+            }
+            // Re-resolve parameter lists whose default initialisers reference
+            // `this` now that this class's own fields, getters, setters, and
+            // methods are committed to `self.a.classes[&name]` (while class
+            // type parameters are still in scope).
+            if !this_default_members.is_empty() {
+                let saved_defining = self.defining_class.replace(name.clone());
+                self.this_sym.push(Ty::Class(name.clone()));
+                for item in this_default_members {
+                    match item {
+                        ThisDefaultMember::Ctor { f, defer_js } => {
+                            let mut missing = Vec::new();
+                            let params = if defer_js {
+                                self.param_types_where(&f.params, &mut missing)
+                            } else {
+                                self.param_types(&f.params)
+                            };
+                            if !missing.is_empty() {
+                                self.defer_ctor_params(name.clone(), missing);
+                            }
+                            if let Some(c) = self.a.classes.get_mut(&name) {
+                                for (i, prm) in f.params.items.iter().enumerate() {
+                                    if !is_param_property(prm) {
+                                        continue;
+                                    }
+                                    let BindingPattern::BindingIdentifier(id) = &prm.pattern else {
+                                        continue;
+                                    };
+                                    let ty = params.get(i).cloned().unwrap_or(Ty::Num);
+                                    let ty = if prm.initializer.is_some() { ty.without_undef() } else { ty };
+                                    if let Some(field) = c.fields.iter_mut().find(|fl| fl.name == id.name.as_str()) {
+                                        field.ty = ty;
+                                    }
+                                }
+                                c.ctor_repr = vec![Repr::Int; params.len()];
+                                c.ctor = Some(params);
+                            }
+                        }
+                        ThisDefaultMember::Method { mname, f, defer_js, already_deferred } => {
+                            let mark = self.error_mark();
+                            let ((params, missing), again) = self.provisionally(|me| {
+                                let mut missing = Vec::new();
+                                let p = if defer_js {
+                                    me.param_types_where(&f.params, &mut missing)
+                                } else {
+                                    me.param_types(&f.params)
+                                };
+                                (p, missing)
+                            });
+                            let failed = self.error_mark() != mark;
+                            if !again && failed && class.heritage.is_some() && !self.initializers_ready {
+                                self.rollback_errors(mark);
+                                if !already_deferred {
+                                    self.deferred_sigs.push((DeferredSig::Method(name.clone(), mname), self.file, f));
+                                }
+                                continue;
+                            }
+                            if again && !already_deferred {
+                                self.deferred_sigs.push((DeferredSig::Method(name.clone(), mname.clone()), self.file, f));
+                            }
+                            let ll_name = if let Some(sig) = self.a.classes.get_mut(&name).and_then(|c| c.methods.get_mut(&mname)) {
+                                sig.params = params;
+                                sig.rest = super::argument_tail(&mut sig.params, f.params.rest.is_some(), sig.reads_arguments);
+                                sig.param_repr = vec![Repr::Int; sig.params.len()];
+                                Some(sig.ll_name.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(ll_name) = ll_name && !missing.is_empty() {
+                                self.defer_method_params(ll_name, missing);
+                            }
+                        }
+                        ThisDefaultMember::Setter { pname, f } => {
+                            let params = self.param_types(&f.params);
+                            if let Some(sig) = self.a.classes.get_mut(&name).and_then(|c| c.setters.get_mut(&pname)) {
+                                let n = params.len();
+                                sig.params = params;
+                                sig.param_repr = vec![Repr::F64; n];
+                                sig.min_args = n;
+                            }
+                        }
+                    }
+                }
+                self.this_sym.pop();
+                self.defining_class = saved_defining;
             }
         }
         self.defining.remove(&name);
@@ -18572,6 +18734,36 @@ pub(super) fn method_receiver(mut sig: crate::ty::FnTy) -> crate::ty::FnTy {
         sig.this_param = Some(Arc::new(Ty::Unknown));
     }
     sig
+}
+
+fn expr_reads_this(expr: &Expression<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Seen {
+        found: bool,
+    }
+    impl<'b> Visit<'b> for Seen {
+        fn visit_this_expression(&mut self, _: &ThisExpression) {
+            self.found = true;
+        }
+        fn visit_super(&mut self, _: &Super) {
+            self.found = true;
+        }
+        fn visit_function(&mut self, _: &Function<'b>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_class(&mut self, _: &Class<'b>) {}
+    }
+    let mut seen = Seen { found: false };
+    seen.visit_expression(expr);
+    seen.found
+}
+
+fn params_read_this(params: &FormalParameters<'_>) -> bool {
+    params.items.iter().any(|p| p.initializer.as_deref().is_some_and(expr_reads_this))
+}
+
+fn params_need_this_retry(params: &FormalParameters<'_>) -> bool {
+    params.items.iter().any(|p| {
+        p.type_annotation.is_none() && p.initializer.as_deref().is_some_and(expr_reads_this)
+    })
 }
 
 /// Collect every `this.<prop> = ...` (or `??=` / `||=`) write inside a JS

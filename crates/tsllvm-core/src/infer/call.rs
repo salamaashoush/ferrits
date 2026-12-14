@@ -1168,15 +1168,10 @@ impl<'a> Infer<'a> {
             | Ty::Null | Ty::Undef | Ty::TypedArray(_) | Ty::RawJson => None,
             // What the standard answers without a document of their own: a
             // `BigInt` throws, a function and a symbol are left out of an
-            // object and `null` in an array, and these four are objects with
-            // no property of their own to list.
+            // object and `null` in an array, and these are objects with no
+            // own enumerable properties or array-likes handled specially.
             Ty::BigInt | Ty::Fn(_) | Ty::Symbol | Ty::UniqueSym(_) | Ty::Void
-            | Ty::Map(..) | Ty::Set(_) | Ty::Promise(_) | Ty::Regex | Ty::RegExp | Ty::Headers | Ty::MatchResult | Ty::TemplateStrings => None,
-            // Objects whose state is internal slots and none of it an own
-            // enumerable property, and with no `toJSON`: `{}`.
-            Ty::ArrayBuffer | Ty::SharedArrayBuffer | Ty::DataView | Ty::Blob | Ty::File
-            | Ty::ReadableStream(_) | Ty::WritableStream(_) | Ty::TransformStream(..)
-            | Ty::FormData(_) | Ty::SearchParams => None,
+            | Ty::MatchResult | Ty::TemplateStrings | Ty::Arguments => None,
             // A view is written as the value it holds, by that value's own
             // writer, which the view's tables carry an entry for.
             Ty::Iface(_) => None,
@@ -1274,11 +1269,46 @@ impl<'a> Infer<'a> {
                 seen.pop();
                 found
             }
-            // A `Date` has a `toJSON`, so the standard does *not* make it
-            // `{}`: `JSON.stringify(new Date(0))` is the ISO string in every
-            // engine. The catch-all below used to claim otherwise and refuse
-            // it, which is the one builtin that claim is wrong about.
-            Ty::Date => None,
+            // A `Date` and a `URL` have `toJSON` (ISO string and `href`).
+            Ty::Date | Ty::Url => None,
+            // Builtins and internal-slot objects with no own enumerable
+            // properties write as `{}`.
+            other
+                if crate::ty::builtin(other).is_some()
+                    || matches!(
+                        other,
+                        Ty::Map(..)
+                            | Ty::Set(_)
+                            | Ty::Promise(_)
+                            | Ty::Regex
+                            | Ty::ReadableStream(_)
+                            | Ty::StreamReader(_)
+                            | Ty::StreamController(_)
+                            | Ty::WritableStream(_)
+                            | Ty::StreamWriter(_)
+                            | Ty::TransformStream(..)
+                            | Ty::TransformController(_)
+                            | Ty::Iter(_)
+                            | Ty::AsyncGen(_)
+                            | Ty::Gen(..)
+                            | Ty::AsyncLocalStorage(_)
+                            | Ty::Worker(..)
+                            | Ty::MessagePort(..)
+                            | Ty::MessageChannel(..)
+                            | Ty::PortEvent(_)
+                            | Ty::Never
+                    ) =>
+            {
+                None
+            }
+            // Builtin namespaces with no value properties (`console`, `Math`,
+            // `JSON`, `Reflect`, `Atomics`, `Intl`, ...) write as `{}`.
+            Ty::Module(crate::loader::Dep::Builtin(module))
+                if *module != "globalThis"
+                    && !crate::api::all().any(|m| m.surface == *module && m.is_property) =>
+            {
+                None
+            }
             // Whatever was refused was refused where it was written, and a
             // second sentence here names a type nobody wrote.
             Ty::Error => None,
@@ -7933,7 +7963,11 @@ impl<'a> Infer<'a> {
             self.collect_member(t, &mut parts);
         }
         if let [name] = names.as_slice() {
-            self.a.key_names.insert(m.expression.node_id(), name.clone());
+            if self.scope != 0 {
+                self.a.scoped_key_names.insert((self.scope, m.expression.node_id()), name.clone());
+            } else {
+                self.a.key_names.insert(m.expression.node_id(), name.clone());
+            }
             return results.pop().map(|(_, _, t)| t);
         }
         let out = self.assemble_union(c.span, parts);

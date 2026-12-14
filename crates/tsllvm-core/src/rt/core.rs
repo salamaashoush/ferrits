@@ -128,6 +128,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_function_props_record", "ptr", &["ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_function_property_has", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
     rt("ts_function_property_query", "i32", &["ptr", "ptr"], Flag::UNKNOWN),
+    rt("ts_fn_has_properties", "i32", &["ptr"], Flag::NOUNWIND),
     rt("ts_function_property_keys", "ptr", &["ptr"], Flag::NONE),
     rt("ts_function_property_values", "ptr", &["ptr"], Flag::UNKNOWN),
     rt("ts_function_property_prototype_child", "ptr", &["ptr"], Flag::NOUNWIND),
@@ -142,6 +143,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     // A witness: the value that crossed into a structural type, and letting go
     // of one. Slot zero holds the element operations for that value.
     rt("ts_iface_identity", "ptr", &["ptr"], Flag::NOUNWIND),
+    rt("ts_unknown_identity", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_iface_value", "ptr", &["ptr"], Flag::NONE),
     rt("ts_iface_drop", "void", &["ptr"], Flag::NOUNWIND),
     // A tagged value compared with one of its members, for the two members
@@ -186,6 +188,10 @@ pub(super) static MEMBERS: &[Rt] = &[
     // Runtime iterability check (`Symbol.iterator in v`), Proxy constructor,
     // and dynamic own-property side-table on `Error` instances.
     rt("ts_val_has_iterator", "i32", &["ptr"], f3(Flag::NOUNWIND, Flag::UNKNOWN, Flag::READONLY)),
+    rt("ts_is_js_object", "i32", &["ptr"], f3(Flag::NOUNWIND, Flag::UNKNOWN, Flag::READONLY)),
+    rt("ts_method_this_set", "void", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_method_this_take", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_method_this_clear", "void", &[], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_proxy_new", "ptr", &["ptr", "ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_error_set_prop", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
     rt("ts_error_get_prop", "ptr", &["ptr", "ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),

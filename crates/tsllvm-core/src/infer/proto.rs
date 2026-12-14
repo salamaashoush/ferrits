@@ -390,6 +390,10 @@ impl<'a> Infer<'a> {
                             self.a.proto_parents.insert(class.clone(), parent_class);
                         }
                     }
+                    for acc in self.proto_object_accessors(init) {
+                        self.install_proto_accessor(&class, &acc);
+                        self.proto_plan.accessors.push((class.clone(), acc));
+                    }
                     let mut slots = self.checked_properties(binding, Span::default());
                     let lits = self.proto_object_literals(init, 0);
                     if !lits.is_empty() {
@@ -528,6 +532,51 @@ impl<'a> Infer<'a> {
                 });
             }
         }
+    }
+
+    /// Extract `get`/`set` accessor definitions written directly on a
+    /// prototype object literal (e.g. `const Proto = { get mapUnsafe() { ... } }`).
+    fn proto_object_accessors(&mut self, init: NodeId) -> Vec<ProtoAccessor> {
+        let mut out: Vec<ProtoAccessor> = Vec::new();
+        let unit = self.graph.unit(self.file);
+        let Some(local) = unit.local_node_id(init) else {
+            return out;
+        };
+        let AstKind::ObjectExpression(obj) = unit.semantic.nodes().kind(local) else {
+            return out;
+        };
+        for prop in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                continue;
+            };
+            let is_get = match p.kind {
+                PropertyKind::Get => true,
+                PropertyKind::Set => false,
+                PropertyKind::Init => continue,
+            };
+            let Expression::FunctionExpression(fe) = p.value.without_parentheses() else {
+                continue;
+            };
+            let Some(name) = self.key_name(&p.key) else {
+                continue;
+            };
+            let fnode = fe.node_id();
+            if let Some(existing) = out.iter_mut().find(|a| a.name == name) {
+                if is_get {
+                    existing.getter = Some(fnode);
+                } else {
+                    existing.setter = Some(fnode);
+                }
+            } else {
+                out.push(ProtoAccessor {
+                    file: self.file,
+                    name,
+                    getter: is_get.then_some(fnode),
+                    setter: (!is_get).then_some(fnode),
+                });
+            }
+        }
+        out
     }
 
     /// Extract literal property types (string/boolean/integer literals, including
@@ -706,6 +755,13 @@ impl<'a> Infer<'a> {
     /// Propagate prototype descriptor getters/setters down `proto_parents`
     /// chains so instances (`OverlayProto.object`, `SomeImpl`, etc.) inherit
     /// accessors defined on their prototype class.
+    ///
+    /// Each instance class gets an accessor of its own, compiled from the same
+    /// function with `this` that class: the body runs on whatever object it is
+    /// read through, and an instance is laid out nothing like its prototype.
+    /// One body with `this` the prototype read `this.value` off a class that
+    /// has no `value`, which folded to `undefined`, and was handed instances of
+    /// every class under it as though they were that one.
     fn propagate_proto_accessors(&mut self) {
         let children: Vec<String> = self.a.proto_parents.keys().cloned().collect();
         for child in children {
@@ -727,20 +783,51 @@ impl<'a> Infer<'a> {
                 else {
                     continue;
                 };
-                let Some(info) = self.a.classes.get_mut(&child) else { break };
-                for (name, sig) in getters {
-                    if info.field(&name).is_none()
-                        && !info.getters.contains_key(&name)
-                        && !info.methods.contains_key(&name)
-                    {
-                        info.getters.insert(name, sig);
+                // The function each inherited accessor was written as, where
+                // the ancestor holds it as a mixin member of its own.
+                let written = |me: &Self, kind: MixinMemberKind, name: &str| -> Option<MixinMember> {
+                    me.a.class_mixins.get(&ancestor)?.iter()
+                        .find(|m| m.kind == kind && m.name == name)
+                        .cloned()
+                };
+                let mut own: Vec<(String, Option<MixinMember>, bool, FnSig)> = Vec::new();
+                {
+                    let Some(info) = self.a.classes.get(&child) else { break };
+                    for (name, sig) in &getters {
+                        if info.field(name).is_none()
+                            && !info.getters.contains_key(name)
+                            && !info.methods.contains_key(name)
+                        {
+                            own.push((name.clone(), written(self, MixinMemberKind::Get, name), true, sig.clone()));
+                        }
+                    }
+                    for (name, sig) in &setters {
+                        if info.field(name).is_none()
+                            && !info.setters.contains_key(name)
+                            && !info.methods.contains_key(name)
+                        {
+                            own.push((name.clone(), written(self, MixinMemberKind::Set, name), false, sig.clone()));
+                        }
                     }
                 }
-                for (name, sig) in setters {
-                    if info.field(&name).is_none()
-                        && !info.setters.contains_key(&name)
-                        && !info.methods.contains_key(&name)
-                    {
+                for (name, member, is_get, mut sig) in own {
+                    // An accessor the ancestor only inherited, with no
+                    // function of its own here to compile again, stays shared.
+                    if let Some(member) = member {
+                        let half = if is_get { "get" } else { "set" };
+                        sig.ll_name = format!("@ts.{child}.{half}${}", crate::infer::symbolic(&name));
+                        self.proto_plan.accessors.push((child.clone(), ProtoAccessor {
+                            file: member.file,
+                            name: name.clone(),
+                            getter: is_get.then_some(member.node),
+                            setter: (!is_get).then_some(member.node),
+                        }));
+                        self.a.class_mixins.entry(child.clone()).or_default().push(member);
+                    }
+                    let Some(info) = self.a.classes.get_mut(&child) else { break };
+                    if is_get {
+                        info.getters.insert(name, sig);
+                    } else {
                         info.setters.insert(name, sig);
                     }
                 }
@@ -1141,7 +1228,21 @@ impl<'a> Infer<'a> {
                     for p in &o.properties {
                         let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
                         let (Some(name), false) = (p.key.static_name(), p.method) else { continue };
-                        if let Some(t) = self.checked_literal(p.value.node_id(), p.value.span()) {
+                        let val = crate::infer::cast_inner(&p.value);
+                        let lit = self.checked_literal(val.node_id(), val.span()).or_else(|| match val {
+                            Expression::StringLiteral(s) => Some(Ty::StrLit(s.value.as_str().to_string())),
+                            Expression::BooleanLiteral(b) => Some(Ty::BoolLit(b.value)),
+                            Expression::NumericLiteral(n)
+                                if n.value.fract() == 0.0
+                                    && n.value.is_finite()
+                                    && n.value >= i64::MIN as f64
+                                    && n.value <= i64::MAX as f64 =>
+                            {
+                                Some(Ty::NumSet(vec![n.value as i64]))
+                            }
+                            _ => None,
+                        });
+                        if let Some(t) = lit {
                             literal.push((name.to_string(), t));
                         }
                     }

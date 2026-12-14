@@ -213,7 +213,7 @@ pub fn returns(bodies: &[Body]) -> Returns {
         return returns;
     }
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let max_threads = cores.clamp(1, 16);
+    let max_threads = cores.clamp(1, if candidates.len() > 4096 { 8 } else { 16 });
     let uninits: Vec<Vec<LocalId>> = if candidates.len() >= 128 && max_threads > 1 {
         let threads = (candidates.len() / 64).min(max_threads).max(1);
         let chunk_len = candidates.len().div_ceil(threads);

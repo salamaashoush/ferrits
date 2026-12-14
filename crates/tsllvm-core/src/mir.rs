@@ -670,34 +670,936 @@ pub struct ReachInput<'a> {
     pub collect_rt_builtins: &'a dyn Fn(&str, &mut HashSet<Ty>),
 }
 
-type PureLocalCheck<'a> = dyn Fn(LocalId, &mut Vec<(BlockId, usize)>) -> bool + 'a;
 type WaitingInits = HashMap<String, Vec<(String, Option<(usize, BlockId)>)>>;
 
-/// Whether `rv` on the RHS of a top-level global store is a pure single-use
-/// tree of static closures / constants / aggregates (with no side effects).
-fn is_pure_global_rhs(
-    rv: &RValue,
-    is_pure_local: &PureLocalCheck<'_>,
-    chain: &mut Vec<(BlockId, usize)>,
-) -> bool {
-    match rv {
-        RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => true,
-        RValue::Use(Operand::Const(_)) => true,
-        RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))) => {
-            is_pure_local(*src, chain)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefLoc {
+    Stmt(BlockId, usize),
+    TermCall(BlockId),
+}
+
+/// Pure, non-throwing, non-mutating runtime helpers safe inside pure bodies
+/// and pure top-level global initialisers.
+fn is_pure_rt(name: &str) -> bool {
+    matches!(
+        name,
+        "ts_alloc"
+            | "ts_alloc_raw"
+            | "ts_free"
+            | "ts_obj_dup"
+            | "ts_obj_drop"
+            | "ts_obj_release"
+            | "ts_box_drop"
+            | "ts_str_dup"
+            | "ts_str_drop"
+            | "ts_str_concat"
+            | "ts_str_concat_n"
+            | "ts_str_eq"
+            | "ts_str_loose_eq"
+            | "ts_str_cmp"
+            | "ts_str_new"
+            | "ts_str_new_lit"
+            | "ts_str_u16_len"
+            | "ts_str_slice"
+            | "ts_str_substring"
+            | "ts_str_upper"
+            | "ts_str_lower"
+            | "ts_str_trim"
+            | "ts_str_index_of"
+            | "ts_str_starts_with"
+            | "ts_str_ends_with"
+            | "ts_str_includes"
+            | "ts_str_char_code_at"
+            | "ts_str_char_at"
+            | "ts_str_to_num"
+            | "ts_array_new"
+            | "ts_array_dup"
+            | "ts_array_drop"
+            | "ts_array_slice"
+            | "ts_array_concat"
+            | "ts_map_new"
+            | "ts_map_dup"
+            | "ts_map_drop"
+            | "ts_map_size"
+            | "ts_map_is_empty"
+            | "ts_map_has_str"
+            | "ts_map_is_null_proto"
+            | "ts_dict_from_map"
+            | "ts_dict_has_sym"
+            | "ts_symbol_new"
+            | "ts_symbol_for"
+            | "ts_symbol_well_known"
+            | "ts_symbol_dup"
+            | "ts_symbol_drop"
+            | "ts_symbol_description"
+            | "ts_symbol_has_description"
+            | "ts_symbol_key_for"
+            | "ts_symbol_to_string"
+            | "ts_iface_new"
+            | "ts_iface_dup"
+            | "ts_iface_drop"
+            | "ts_iface_identity"
+            | "ts_unknown_identity"
+            | "ts_closure_new"
+            | "ts_closure_dup"
+            | "ts_closure_drop"
+            | "ts_closure_identity"
+            | "ts_closure_member"
+            | "ts_family_env_drop"
+            | "ts_f64_wrap_i64"
+            | "ts_unknown_dup"
+            | "ts_unknown_drop"
+            | "ts_sum_eq"
+            | "ts_sum_eq_str"
+            | "ts_sum_eq_num"
+            | "ts_class_is"
+            | "ts_object_prototype"
+    )
+}
+
+/// Runtime helpers that allocate a fresh heap object (never aliasing caller
+/// parameters or module globals).
+fn is_fresh_alloc_rt(name: &str) -> bool {
+    matches!(
+        name,
+        "ts_alloc"
+            | "ts_alloc_raw"
+            | "ts_map_new"
+            | "ts_array_new"
+            | "ts_array_slice"
+            | "ts_array_concat"
+            | "ts_closure_new"
+            | "ts_symbol_new"
+            | "ts_str_new"
+            | "ts_str_new_lit"
+            | "ts_str_concat"
+            | "ts_str_concat_n"
+            | "ts_dict_from_map"
+    )
+}
+
+/// Runtime helpers that mutate ONLY `args[0]` without throwing when `args[0]`
+/// is a freshly-allocated local owned by the current body.
+fn is_pure_fresh_mutator_rt(name: &str) -> bool {
+    matches!(
+        name,
+        "ts_function_property_set"
+            | "ts_function_property_set_prototype"
+            | "ts_map_set_str"
+            | "ts_map_set_str_hint"
+            | "ts_map_set_int"
+            | "ts_map_set_f64"
+            | "ts_map_set_null_proto"
+            | "ts_map_extend"
+            | "ts_dict_set_sym"
+    )
+}
+
+fn collect_local_defs(body: &Body) -> (Vec<u32>, Vec<u32>, Vec<Option<DefLoc>>) {
+    let n = body.locals.len();
+    let mut use_count = vec![0u32; n];
+    let mut def_count = vec![0u32; n];
+    let mut def_loc: Vec<Option<DefLoc>> = vec![None; n];
+    for (b, blk) in body.blocks.iter().enumerate() {
+        let b = b as BlockId;
+        for (i, st) in blk.stmts.iter().enumerate() {
+            let (reads, write) = statement_effects(&st.kind);
+            for l in reads {
+                use_count[l as usize] += 1;
+            }
+            if let Some(w) = write {
+                def_count[w as usize] += 1;
+                def_loc[w as usize] = Some(DefLoc::Stmt(b, i));
+            }
         }
-        RValue::Object { fields, spread, .. } if spread.is_empty() => fields.iter().all(|f| match f {
-            Operand::Const(_) => true,
-            Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => is_pure_local(*src, chain),
-            _ => false,
-        }),
-        RValue::Array { items, .. } | RValue::Tuple { items, .. } => items.iter().all(|item| match item {
-            Operand::Const(_) => true,
-            Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => is_pure_local(*src, chain),
-            _ => false,
-        }),
+        for l in terminator_reads(&blk.term) {
+            use_count[l as usize] += 1;
+        }
+        match &blk.term {
+            Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } => match p {
+                Place::Field { base, .. } | Place::Cell(base) => {
+                    use_count[*base as usize] += 1;
+                }
+                Place::Index { base, index } => {
+                    use_count[*base as usize] += 1;
+                    if let Some(l) = index.local() {
+                        use_count[l as usize] += 1;
+                    }
+                }
+                Place::Local(_) | Place::Global(_) => {}
+            },
+            _ => {}
+        }
+        if let Some(w) = terminator_writes(&blk.term) {
+            def_count[w as usize] += 1;
+            if matches!(&blk.term, Term::Call { dest: Some(Place::Local(_)), .. }) {
+                def_loc[w as usize] = Some(DefLoc::TermCall(b));
+            }
+        }
+    }
+    (use_count, def_count, def_loc)
+}
+
+/// Maps every single-write module global initialised to an empty-env closure
+/// (directly or through single-write global aliases) to that closure's bare
+/// function symbol name.
+fn build_global_static_fns<'a>(bodies: &'a [Body]) -> HashMap<&'a str, &'a str> {
+    let mut write_count: HashMap<&'a str, u32> = HashMap::default();
+    for body in bodies {
+        if body.is_teardown {
+            continue;
+        }
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                if let StmtKind::Assign(Place::Global(g), _) = &st.kind {
+                    *write_count.entry(g.as_str()).or_insert(0) += 1;
+                }
+            }
+            if let Term::Call { dest: Some(Place::Global(g)), .. }
+                | Term::Await { dest: Some(Place::Global(g)), .. } = &blk.term
+            {
+                *write_count.entry(g.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut direct: HashMap<&'a str, &'a str> = HashMap::default();
+    let mut aliases: HashMap<&'a str, &'a str> = HashMap::default();
+    for body in bodies {
+        if body.is_teardown || !(body.is_entry || body.is_worker || body.lazy_init || body.is_module_init) {
+            continue;
+        }
+        let (_, def_count, def_loc) = collect_local_defs(body);
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                let StmtKind::Assign(Place::Global(g), rv) = &st.kind else { continue };
+                if write_count.get(g.as_str()).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                let mut cur_rv = rv;
+                let mut seen: HashSet<LocalId> = HashSet::default();
+                loop {
+                    match cur_rv {
+                        RValue::Closure {
+                            func,
+                            env,
+                            kind: ClosureKind::Static | ClosureKind::Fresh,
+                            ..
+                        } if env.is_empty() => {
+                            direct.insert(g.as_str(), func.trim_start_matches('@'));
+                            break;
+                        }
+                        RValue::Use(Operand::Copy(Place::Global(src)) | Operand::Move(Place::Global(src)))
+                        | RValue::Load(Place::Global(src)) => {
+                            aliases.insert(g.as_str(), src.as_str());
+                            break;
+                        }
+                        RValue::Use(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)))
+                        | RValue::Load(Place::Local(l)) => {
+                            if !seen.insert(*l) || def_count[*l as usize] != 1 {
+                                break;
+                            }
+                            let Some(DefLoc::Stmt(db, di)) = def_loc[*l as usize] else { break };
+                            let StmtKind::Assign(Place::Local(_), next_rv) =
+                                &body.blocks[db as usize].stmts[di].kind
+                            else {
+                                break;
+                            };
+                            cur_rv = next_rv;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    let alias_keys: Vec<&'a str> = aliases.keys().copied().collect();
+    for start in alias_keys {
+        let mut cur = start;
+        let mut seen: HashSet<&'a str> = HashSet::default();
+        while seen.insert(cur) {
+            if let Some(&func) = direct.get(cur) {
+                direct.insert(start, func);
+                break;
+            }
+            let Some(&next) = aliases.get(cur) else { break };
+            cur = next;
+        }
+    }
+    direct
+}
+
+fn resolve_callee<'a>(
+    callee: &'a Callee,
+    body: &'a Body,
+    def_count: &[u32],
+    def_loc: &[Option<DefLoc>],
+    global_static_fn: &HashMap<&str, &'a str>,
+) -> Option<&'a str> {
+    match callee {
+        Callee::Static(name) | Callee::Lambda { func: name, .. } => Some(name.trim_start_matches('@')),
+        Callee::Closure(op) => {
+            let mut cur_local = match op {
+                Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)) => {
+                    return global_static_fn.get(g.as_str()).copied();
+                }
+                Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
+                _ => return None,
+            };
+            let mut seen: HashSet<LocalId> = HashSet::default();
+            loop {
+                if !seen.insert(cur_local) || def_count[cur_local as usize] != 1 {
+                    return None;
+                }
+                let Some(DefLoc::Stmt(db, di)) = def_loc[cur_local as usize] else { return None };
+                let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
+                    return None;
+                };
+                match rv {
+                    RValue::Closure {
+                        func,
+                        env,
+                        kind: ClosureKind::Static | ClosureKind::Fresh,
+                        ..
+                    } if env.is_empty() => return Some(func.trim_start_matches('@')),
+                    RValue::Load(Place::Global(g))
+                    | RValue::Use(Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g))) => {
+                        return global_static_fn.get(g.as_str()).copied();
+                    }
+                    RValue::Load(Place::Local(src))
+                    | RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))) => {
+                        cur_local = *src;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn const_as_exact_int(c: &Const) -> Option<i64> {
+    match c {
+        Const::Int(n) => Some(*n),
+        Const::F64(bits) => {
+            let v = f64::from_bits(*bits);
+            if v.is_finite() && v.fract() == 0.0 && v >= (i64::MIN as f64) && v <= (i64::MAX as f64) {
+                Some(v as i64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_const_int(
+    op: &Operand,
+    body: &Body,
+    def_count: &[u32],
+    def_loc: &[Option<DefLoc>],
+) -> Option<i64> {
+    let mut cur_local = match op {
+        Operand::Const(c) => return const_as_exact_int(c),
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
+        _ => return None,
+    };
+    let mut seen: HashSet<LocalId> = HashSet::default();
+    loop {
+        if !seen.insert(cur_local) || def_count[cur_local as usize] != 1 {
+            return None;
+        }
+        let Some(DefLoc::Stmt(db, di)) = def_loc[cur_local as usize] else { return None };
+        let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
+            return None;
+        };
+        let next_op = match rv {
+            RValue::Use(inner)
+            | RValue::SumNew { value: inner, .. }
+            | RValue::SumRetag { value: inner, .. }
+            | RValue::Cast { val: inner, .. }
+            | RValue::Box(inner, _) => inner,
+            RValue::Load(Place::Local(src)) => {
+                cur_local = *src;
+                continue;
+            }
+            _ => return None,
+        };
+        match next_op {
+            Operand::Const(c) => return const_as_exact_int(c),
+            Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => cur_local = *src,
+            _ => return None,
+        }
+    }
+}
+
+fn is_arg0_alias(
+    op: &Operand,
+    arg0_param: LocalId,
+    body: &Body,
+    def_count: &[u32],
+    def_loc: &[Option<DefLoc>],
+) -> bool {
+    let mut cur_local = match op {
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
+        _ => return false,
+    };
+    let mut seen: HashSet<LocalId> = HashSet::default();
+    loop {
+        if cur_local == arg0_param {
+            return true;
+        }
+        if !seen.insert(cur_local) || def_count[cur_local as usize] != 1 {
+            return false;
+        }
+        let Some(DefLoc::Stmt(db, di)) = def_loc[cur_local as usize] else { return false };
+        let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
+            return false;
+        };
+        match rv {
+            RValue::Load(Place::Local(src))
+            | RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src))) => {
+                cur_local = *src;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// If `cond` is a direct `===` / `ts_sum_eq` test comparing `arg0_param`
+/// against an exact integer constant `k`, return `Some(k)`.
+fn extract_arg0_eq_const(
+    cond: &Operand,
+    arg0_param: LocalId,
+    body: &Body,
+    def_count: &[u32],
+    def_loc: &[Option<DefLoc>],
+) -> Option<i64> {
+    let (Operand::Copy(Place::Local(cl)) | Operand::Move(Place::Local(cl))) = cond else {
+        return None;
+    };
+    if def_count[*cl as usize] != 1 {
+        return None;
+    }
+    let Some(DefLoc::Stmt(db, di)) = def_loc[*cl as usize] else { return None };
+    let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
+        return None;
+    };
+    let check_pair = |a: &Operand, b: &Operand| -> Option<i64> {
+        if is_arg0_alias(a, arg0_param, body, def_count, def_loc) {
+            extract_const_int(b, body, def_count, def_loc)
+        } else if is_arg0_alias(b, arg0_param, body, def_count, def_loc) {
+            extract_const_int(a, body, def_count, def_loc)
+        } else {
+            None
+        }
+    };
+    match rv {
+        RValue::Binary(BinOp::Eq, a, b) => check_pair(a, b),
+        RValue::Call { func: Callee::Runtime("ts_sum_eq" | "ts_sum_eq_num"), args } if args.len() >= 2 => {
+            check_pair(&args[0], &args[1])
+        }
+        _ => None,
+    }
+}
+
+/// Whether `arg0` at a call site is provably NOT equal to any integer in
+/// `forbidden` (a closure/function value, or a finite numeric constant outside
+/// `forbidden`).
+fn arg0_avoids_forbidden(
+    arg0: Option<&Operand>,
+    forbidden: &[i64],
+    body: &Body,
+    def_count: &[u32],
+    def_loc: &[Option<DefLoc>],
+    global_static_fn: &HashMap<&str, &str>,
+) -> bool {
+    let Some(start) = arg0 else { return false };
+    let mut cur_local = match start {
+        Operand::Const(Const::Int(n)) => return !forbidden.contains(n),
+        Operand::Const(Const::F64(bits)) => {
+            let v = f64::from_bits(*bits);
+            return v.is_finite() && !forbidden.iter().any(|&k| v == (k as f64));
+        }
+        Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)) => {
+            return global_static_fn.contains_key(g.as_str());
+        }
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
+        _ => return false,
+    };
+    let mut seen: HashSet<LocalId> = HashSet::default();
+    loop {
+        if !seen.insert(cur_local) || def_count[cur_local as usize] != 1 {
+            return false;
+        }
+        let Some(DefLoc::Stmt(db, di)) = def_loc[cur_local as usize] else { return false };
+        let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
+            return false;
+        };
+        let next_op = match rv {
+            RValue::Closure { .. } | RValue::Member { .. } => return true,
+            RValue::Load(Place::Global(g)) => return global_static_fn.contains_key(g.as_str()),
+            RValue::Use(inner)
+            | RValue::SumNew { value: inner, .. }
+            | RValue::SumRetag { value: inner, .. }
+            | RValue::Cast { val: inner, .. }
+            | RValue::Box(inner, _) => inner,
+            RValue::Load(Place::Local(src)) => {
+                cur_local = *src;
+                continue;
+            }
+            _ => return false,
+        };
+        match next_op {
+            Operand::Const(Const::Int(n)) => return !forbidden.contains(n),
+            Operand::Const(Const::F64(bits)) => {
+                let v = f64::from_bits(*bits);
+                return v.is_finite() && !forbidden.iter().any(|&k| v == (k as f64));
+            }
+            Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)) => {
+                return global_static_fn.contains_key(g.as_str());
+            }
+            Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => cur_local = *src,
+            _ => return false,
+        }
+    }
+}
+
+fn binop_is_pure(op: BinOp, rhs: &Operand, body: &Body) -> bool {
+    if !matches!(op, BinOp::Div | BinOp::Rem) {
+        return true;
+    }
+    match rhs {
+        Operand::Const(Const::F64(_)) => true,
+        Operand::Const(Const::Int(n)) => *n != 0,
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+            body.locals.get(*l as usize).is_some_and(|d| d.repr == Repr::F64)
+        }
         _ => false,
     }
+}
+
+struct PureSummary<'a> {
+    /// Unconditionally pure, non-throwing, terminating bodies.
+    pure_bodies: HashSet<&'a str>,
+    /// Pure, non-throwing, terminating class constructors whose only non-fresh
+    /// mutations are writes to `this` (`params[0]`). Only pure when called on a
+    /// freshly-allocated instance.
+    pure_ctors: HashSet<&'a str>,
+    /// Bodies (e.g. `Function.dual`) that are pure, non-throwing, and
+    /// terminating whenever JS arg 0 avoids all listed exact integer values.
+    const_arg0_pure: HashMap<&'a str, Vec<i64>>,
+}
+
+struct BodyPurityMeta<'a> {
+    bi: usize,
+    name: &'a str,
+    def_count: Vec<u32>,
+    def_loc: Vec<Option<DefLoc>>,
+    is_param: Vec<bool>,
+    arg0_param: Option<LocalId>,
+    is_ctor: bool,
+}
+
+type Arg0Guard<'a> = (LocalId, &'a [bool], &'a [u32], &'a [Option<DefLoc>]);
+
+fn check_acyclic_pure(
+    body: &Body,
+    block_pure: &[bool],
+    normal_succs: &[Vec<BlockId>],
+    arg0_guard: Option<Arg0Guard<'_>>,
+) -> Option<Vec<i64>> {
+    let nb = body.blocks.len();
+    let mut state = vec![0u8; nb];
+    let mut stack: Vec<(BlockId, Vec<BlockId>, usize)> = Vec::new();
+    let mut forbidden: Vec<i64> = Vec::new();
+
+    let edges_for = |u: BlockId, forbidden: &mut Vec<i64>| -> Vec<BlockId> {
+        if let Some((arg0_param, can_reach_impure, def_count, def_loc)) = arg0_guard {
+            let blk = &body.blocks[u as usize];
+            match &blk.term {
+                Term::If { cond, then, else_ } if can_reach_impure[*then as usize] => {
+                    if let Some(k) = extract_arg0_eq_const(cond, arg0_param, body, def_count, def_loc) {
+                        forbidden.push(k);
+                        return vec![*else_];
+                    }
+                }
+                Term::Switch { scrutinee, arms, default }
+                    if is_arg0_alias(scrutinee, arg0_param, body, def_count, def_loc) =>
+                {
+                    let mut out = Vec::with_capacity(arms.len() + 1);
+                    for (c, target) in arms {
+                        if can_reach_impure[*target as usize]
+                            && let Some(k) = const_as_exact_int(c)
+                        {
+                            forbidden.push(k);
+                        } else {
+                            out.push(*target);
+                        }
+                    }
+                    out.push(*default);
+                    return out;
+                }
+                _ => {}
+            }
+        }
+        normal_succs[u as usize].clone()
+    };
+
+    if !block_pure[ENTRY as usize] {
+        return None;
+    }
+    state[ENTRY as usize] = 1;
+    let init_edges = edges_for(ENTRY, &mut forbidden);
+    stack.push((ENTRY, init_edges, 0));
+
+    while let Some((u, succs, idx)) = stack.last_mut() {
+        if *idx < succs.len() {
+            let v = succs[*idx];
+            *idx += 1;
+            match state[v as usize] {
+                1 => return None,
+                2 => {}
+                _ => {
+                    if !block_pure[v as usize] {
+                        return None;
+                    }
+                    state[v as usize] = 1;
+                    let next_edges = edges_for(v, &mut forbidden);
+                    stack.push((v, next_edges, 0));
+                }
+            }
+        } else {
+            let done_u = *u;
+            state[done_u as usize] = 2;
+            stack.pop();
+        }
+    }
+    Some(forbidden)
+}
+
+/// Bottom-up whole-program purity fixpoint over non-entry, non-async bodies.
+/// Every body in the returned sets is proven non-throwing, terminating (acyclic
+/// CFG and non-recursive), free of global writes, and free of mutations to
+/// caller-owned heap state.
+fn compute_pure_bodies<'a>(
+    bodies: &'a [Body],
+    global_static_fn: &HashMap<&'a str, &'a str>,
+) -> PureSummary<'a> {
+    let mut metas: Vec<BodyPurityMeta<'a>> = Vec::new();
+    for (bi, b) in bodies.iter().enumerate() {
+        if b.is_entry
+            || b.is_worker
+            || b.is_teardown
+            || b.is_async
+            || b.is_generator
+            || b.is_module_init
+            || b.lazy_init
+            || b.blocks.is_empty()
+        {
+            continue;
+        }
+        let (_, def_count, def_loc) = collect_local_defs(b);
+        let mut is_param = vec![false; b.locals.len()];
+        for &p in &b.params {
+            if (p as usize) < is_param.len() {
+                is_param[p as usize] = true;
+            }
+        }
+        let name = b.name.trim_start_matches('@');
+        let is_ctor = b.self_class.is_some() && name.ends_with(".ctor") && !b.params.is_empty();
+        let arg0_param = if b.self_class.is_some() {
+            None
+        } else {
+            let candidate = if b.env_shape.is_some() {
+                b.params.get(1).copied()
+            } else {
+                b.params.first().copied()
+            };
+            candidate.filter(|&p| {
+                Some(p) != b.argc
+                    && def_count[p as usize] == 0
+                    && !b.locals[p as usize].boxed
+            })
+        };
+        metas.push(BodyPurityMeta { bi, name, def_count, def_loc, is_param, arg0_param, is_ctor });
+    }
+
+    let mut pure_bodies: HashSet<&'a str> = HashSet::default();
+    let mut pure_ctors: HashSet<&'a str> = HashSet::default();
+    let mut const_arg0_pure: HashMap<&'a str, Vec<i64>> = HashMap::default();
+
+    const MAX_ITERS: usize = 16;
+    for _ in 0..MAX_ITERS {
+        let mut changed = false;
+        for meta in &metas {
+            if pure_bodies.contains(meta.name) || (meta.is_ctor && pure_ctors.contains(meta.name)) {
+                continue;
+            }
+            let body = &bodies[meta.bi];
+            let nl = body.locals.len();
+            let this_param = meta.is_ctor.then(|| body.params[0]);
+
+            // Compute locals proven freshly allocated inside `body`.
+            let mut fresh = vec![false; nl];
+            for (l, slot) in fresh.iter_mut().enumerate() {
+                if meta.is_param[l] || meta.def_count[l] != 1 {
+                    continue;
+                }
+                match meta.def_loc[l] {
+                    Some(DefLoc::Stmt(db, di)) => {
+                        if let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind {
+                            let is_fresh = match rv {
+                                RValue::Object { .. }
+                                | RValue::Array { .. }
+                                | RValue::Tuple { .. }
+                                | RValue::Closure { .. }
+                                | RValue::NewCell(_)
+                                | RValue::Box(..)
+                                | RValue::IfaceNew { .. }
+                                | RValue::ConcatN(_)
+                                | RValue::New { ctor: false, .. } => true,
+                                RValue::New { class, ctor: true, .. } => {
+                                    let ctor = format!("ts.{class}.ctor");
+                                    pure_ctors.contains(ctor.as_str()) || pure_bodies.contains(ctor.as_str())
+                                }
+                                RValue::Call { func: Callee::Runtime(rt), .. } => is_fresh_alloc_rt(rt),
+                                _ => false,
+                            };
+                            if is_fresh {
+                                *slot = true;
+                            }
+                        }
+                    }
+                    Some(DefLoc::TermCall(db)) => {
+                        if let Term::Call { func: Callee::Runtime(rt), .. } = &body.blocks[db as usize].term
+                            && is_fresh_alloc_rt(rt)
+                        {
+                            *slot = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            loop {
+                let mut fchanged = false;
+                for l in 0..nl {
+                    if fresh[l] || meta.is_param[l] || meta.def_count[l] != 1 {
+                        continue;
+                    }
+                    let Some(DefLoc::Stmt(db, di)) = meta.def_loc[l] else { continue };
+                    let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
+                        continue;
+                    };
+                    let src = match rv {
+                        RValue::Use(Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)))
+                        | RValue::Load(Place::Local(s))
+                        | RValue::SumNew { value: Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)), .. }
+                        | RValue::SumRetag { value: Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)), .. } => {
+                            Some(*s)
+                        }
+                        _ => None,
+                    };
+                    if let Some(s) = src
+                        && fresh[s as usize]
+                    {
+                        fresh[l] = true;
+                        fchanged = true;
+                    }
+                }
+                if !fchanged {
+                    break;
+                }
+            }
+
+            let is_fresh_or_ctor_this = |l: LocalId| -> bool {
+                fresh[l as usize] || this_param == Some(l)
+            };
+            let place_write_pure = |p: &Place| -> bool {
+                match p {
+                    Place::Local(_) => true,
+                    Place::Field { base, .. } => is_fresh_or_ctor_this(*base),
+                    Place::Index { base, .. } | Place::Cell(base) => fresh[*base as usize],
+                    Place::Global(_) => false,
+                }
+            };
+            let call_pure = |func: &'a Callee, args: &'a [Operand]| -> bool {
+                match func {
+                    Callee::Runtime(rt) => {
+                        is_pure_rt(rt)
+                            || (is_pure_fresh_mutator_rt(rt)
+                                && args.first().is_some_and(|a| {
+                                    matches!(
+                                        a,
+                                        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))
+                                            if fresh[*l as usize]
+                                    )
+                                }))
+                    }
+                    Callee::Intrinsic(..) => true,
+                    _ => {
+                        let Some(target) =
+                            resolve_callee(func, body, &meta.def_count, &meta.def_loc, global_static_fn)
+                        else {
+                            return false;
+                        };
+                        if pure_bodies.contains(target) {
+                            return true;
+                        }
+                        if pure_ctors.contains(target)
+                            && args.first().is_some_and(|a| {
+                                matches!(
+                                    a,
+                                    Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))
+                                        if is_fresh_or_ctor_this(*l)
+                                )
+                            })
+                        {
+                            return true;
+                        }
+                        const_arg0_pure.get(target).is_some_and(|forb| {
+                            arg0_avoids_forbidden(
+                                args.first(),
+                                forb,
+                                body,
+                                &meta.def_count,
+                                &meta.def_loc,
+                                global_static_fn,
+                            )
+                        })
+                    }
+                }
+            };
+            let rv_pure = |rv: &'a RValue| -> bool {
+                match rv {
+                    RValue::Use(_)
+                    | RValue::Unary(..)
+                    | RValue::Cast { .. }
+                    | RValue::Array { .. }
+                    | RValue::Object { .. }
+                    | RValue::Tuple { .. }
+                    | RValue::Load(_)
+                    | RValue::Len(_)
+                    | RValue::Closure { .. }
+                    | RValue::Member { .. }
+                    | RValue::NewCell(_)
+                    | RValue::Box(..)
+                    | RValue::Unbox(..)
+                    | RValue::ToBits(_)
+                    | RValue::FromBits(..)
+                    | RValue::IsInstance { .. }
+                    | RValue::IsExactClass { .. }
+                    | RValue::UnionTag { .. }
+                    | RValue::UnionIndex(_)
+                    | RValue::SumNew { .. }
+                    | RValue::SumTag(_)
+                    | RValue::DescIs { .. }
+                    | RValue::DescWord(_)
+                    | RValue::DescId(_)
+                    | RValue::SumGet { .. }
+                    | RValue::SumRetag { .. }
+                    | RValue::IfaceNew { .. }
+                    | RValue::IfaceIdentity(_)
+                    | RValue::ConcatN(_) => true,
+                    RValue::Binary(op, _, rhs) => binop_is_pure(*op, rhs, body),
+                    RValue::New { class, ctor, .. } => {
+                        if !*ctor {
+                            true
+                        } else {
+                            let cname = format!("ts.{class}.ctor");
+                            pure_ctors.contains(cname.as_str()) || pure_bodies.contains(cname.as_str())
+                        }
+                    }
+                    RValue::Call { func, args } => call_pure(func, args),
+                    _ => false,
+                }
+            };
+
+            let nb = body.blocks.len();
+            let mut block_pure = vec![false; nb];
+            let mut normal_succs: Vec<Vec<BlockId>> = Vec::with_capacity(nb);
+            for (bi_blk, blk) in body.blocks.iter().enumerate() {
+                let stmts_ok = blk.stmts.iter().all(|st| match &st.kind {
+                    StmtKind::Assign(p, rv) => place_write_pure(p) && rv_pure(rv),
+                    StmtKind::Eval(rv) => rv_pure(rv),
+                    StmtKind::Dup(_) | StmtKind::Drop(_) | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => true,
+                });
+                let term_ok = match &blk.term {
+                    Term::Goto(_) | Term::If { .. } | Term::Switch { .. } | Term::Return(_) | Term::Unreachable => {
+                        true
+                    }
+                    Term::Call { func, args, dest, .. } => {
+                        dest.as_ref().is_none_or(&place_write_pure) && call_pure(func, args)
+                    }
+                    Term::Await { .. } | Term::Yield { .. } | Term::Park | Term::Throw { .. } | Term::Resume => false,
+                };
+                let ok = stmts_ok && term_ok;
+                block_pure[bi_blk] = ok;
+                let succs = match &blk.term {
+                    Term::Call { ret, .. } if ok => vec![*ret],
+                    other => other.successors(),
+                };
+                normal_succs.push(succs);
+            }
+
+            if check_acyclic_pure(body, &block_pure, &normal_succs, None).is_some() {
+                if meta.is_ctor {
+                    pure_ctors.insert(meta.name);
+                } else {
+                    pure_bodies.insert(meta.name);
+                    const_arg0_pure.remove(meta.name);
+                }
+                changed = true;
+                continue;
+            }
+
+            if !meta.is_ctor
+                && let Some(arg0_param) = meta.arg0_param
+            {
+                let mut rev: Vec<Vec<BlockId>> = vec![Vec::new(); nb];
+                for (u, succs) in normal_succs.iter().enumerate() {
+                    for &v in succs {
+                        rev[v as usize].push(u as BlockId);
+                    }
+                }
+                let mut can_reach_impure = vec![false; nb];
+                let mut bfs: Vec<BlockId> = Vec::new();
+                for (u, &ok) in block_pure.iter().enumerate() {
+                    if !ok {
+                        can_reach_impure[u] = true;
+                        bfs.push(u as BlockId);
+                    }
+                }
+                while let Some(v) = bfs.pop() {
+                    for &p in &rev[v as usize] {
+                        if !can_reach_impure[p as usize] {
+                            can_reach_impure[p as usize] = true;
+                            bfs.push(p);
+                        }
+                    }
+                }
+                if let Some(mut forbidden) = check_acyclic_pure(
+                    body,
+                    &block_pure,
+                    &normal_succs,
+                    Some((arg0_param, &can_reach_impure, &meta.def_count, &meta.def_loc)),
+                ) && !forbidden.is_empty()
+                    && forbidden.len() <= 8
+                {
+                    forbidden.sort_unstable();
+                    forbidden.dedup();
+                    if const_arg0_pure.get(meta.name) != Some(&forbidden) {
+                        const_arg0_pure.insert(meta.name, forbidden);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    PureSummary { pure_bodies, pure_ctors, const_arg0_pure }
 }
 
 fn operand_ty_of<'a, 'b: 'a>(
@@ -760,8 +1662,13 @@ fn ty_may_hide_builtin(ty: &Ty) -> bool {
 
 #[derive(Default)]
 struct FnPropDescs {
-    live: bool,
-    deferred: Vec<Ty>,
+    /// Function/sum types whose closure may reach `ts_function_property_get`
+    /// (and thus lazily box itself via `closure->prototype_desc`).
+    receivers: HashSet<Ty>,
+    /// Wrapper edges `wrapper_ty -> inner_ty` (from `ClosureKind::Adapter`,
+    /// `SumNew`, `SumGet`, `SumRetag`) so marking a wrapper propagates to the
+    /// underlying `Ty::Fn` whose `prototype_desc` is read via `ts_closure_identity`.
+    edges: HashMap<Ty, Vec<Ty>>,
 }
 
 pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
@@ -797,43 +1704,139 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
         lazy_inits.insert(body.name.trim_start_matches('@'), written);
     }
 
-    // In `main` / worker / `lazy_init` bodies, pure global initialisers
-    // (empty-env static closures, or pure single-use `Object`/`Array`/`Tuple`
-    // trees of them such as `stream.promises`) have no observable effect unless
-    // some live block reads that global. Defer their edges until the global is read.
+    // In `main` / worker / `lazy_init` / `is_module_init` bodies, pure global
+    // initialisers (constants, global re-export aliases, closures, aggregates,
+    // pure runtime helpers, and calls to whole-program pure bodies) have no
+    // observable effect unless some live block reads that global. Defer their
+    // edges until the global is read, and record the exact dead set for
+    // `prune_dead_guards`.
+    let global_static_fn = build_global_static_fns(bodies);
+    let pure_summary = compute_pure_bodies(bodies, &global_static_fn);
     let mut deferred_stmts: HashMap<(usize, BlockId, usize), String> = HashMap::default();
+    let mut deferred_term_calls: HashMap<(usize, BlockId), String> = HashMap::default();
     let mut skip_old_reads: HashSet<(usize, BlockId, usize)> = HashSet::default();
     for (bi, body) in bodies.iter().enumerate() {
         if body.is_teardown || !(body.is_entry || body.is_worker || body.lazy_init || body.is_module_init) {
             continue;
         }
-        let mut use_count: Vec<u32> = vec![0; body.locals.len()];
-        let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; body.locals.len()];
-        let mut def_count: Vec<u32> = vec![0; body.locals.len()];
-        for (b, blk) in body.blocks.iter().enumerate() {
-            let b = b as BlockId;
-            for (i, st) in blk.stmts.iter().enumerate() {
-                let (reads, write) = statement_effects(&st.kind);
-                for l in reads {
-                    use_count[l as usize] += 1;
+        let (use_count, def_count, def_loc) = collect_local_defs(body);
+        let post_rc = body
+            .blocks
+            .iter()
+            .any(|blk| blk.stmts.iter().any(|s| matches!(s.kind, StmtKind::Dup(_) | StmtKind::Drop(_))));
+
+        let push_pure_op = |op: &Operand, stack: &mut Vec<LocalId>| -> bool {
+            match op {
+                Operand::Const(_) => true,
+                Operand::Copy(Place::Global(_)) | Operand::Move(Place::Global(_)) => !post_rc,
+                Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => {
+                    stack.push(*src);
+                    true
                 }
-                if let Some(w) = write {
-                    def_count[w as usize] += 1;
-                    def_loc[w as usize] = Some((b, i));
+                _ => false,
+            }
+        };
+        let check_pure_call = |func: &Callee, args: &[Operand], stack: &mut Vec<LocalId>| -> bool {
+            if post_rc {
+                return false;
+            }
+            let callee_ok = match func {
+                Callee::Runtime(rt) => is_pure_rt(rt),
+                Callee::Intrinsic(..) => true,
+                _ => {
+                    let Some(target) =
+                        resolve_callee(func, body, &def_count, &def_loc, &global_static_fn)
+                    else {
+                        return false;
+                    };
+                    pure_summary.pure_bodies.contains(target)
+                        || pure_summary.const_arg0_pure.get(target).is_some_and(|forb| {
+                            arg0_avoids_forbidden(
+                                args.first(),
+                                forb,
+                                body,
+                                &def_count,
+                                &def_loc,
+                                &global_static_fn,
+                            )
+                        })
                 }
+            };
+            if !callee_ok {
+                return false;
             }
-            for l in terminator_reads(&blk.term) {
-                use_count[l as usize] += 1;
+            match func {
+                Callee::Closure(op) | Callee::Lambda { closure: op, .. } if !push_pure_op(op, stack) => {
+                    return false;
+                }
+                _ => {}
             }
-            if let Some(w) = terminator_writes(&blk.term) {
-                def_count[w as usize] += 1;
+            args.iter().all(|a| push_pure_op(a, stack))
+        };
+        let check_pure_rv = |rv: &RValue, stack: &mut Vec<LocalId>| -> bool {
+            match rv {
+                RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => true,
+                RValue::Closure {
+                    kind: ClosureKind::Static | ClosureKind::Adapter | ClosureKind::Fresh,
+                    env,
+                    ..
+                } if !post_rc => env.iter().all(|o| push_pure_op(o, stack)),
+                RValue::Use(op) => push_pure_op(op, stack),
+                RValue::Load(Place::Local(src)) => {
+                    stack.push(*src);
+                    true
+                }
+                RValue::Load(Place::Global(_)) => !post_rc,
+                RValue::Object { fields, spread, .. } => {
+                    if post_rc {
+                        spread.is_empty() && fields.iter().all(|f| push_pure_op(f, stack))
+                    } else {
+                        fields
+                            .iter()
+                            .chain(spread.iter().map(|(o, _)| o))
+                            .all(|o| push_pure_op(o, stack))
+                    }
+                }
+                RValue::Array { items, .. } => items.iter().all(|o| push_pure_op(o, stack)),
+                RValue::Tuple { items, length, .. } => {
+                    push_pure_op(length, stack) && items.iter().all(|o| push_pure_op(o, stack))
+                }
+                RValue::SumNew { value: o, .. }
+                | RValue::SumRetag { value: o, .. }
+                | RValue::Cast { val: o, .. }
+                | RValue::Box(o, _)
+                | RValue::NewCell(o)
+                | RValue::IfaceNew { value: o, .. }
+                | RValue::Unary(_, o)
+                | RValue::ToBits(o)
+                | RValue::FromBits(o, _)
+                    if !post_rc =>
+                {
+                    push_pure_op(o, stack)
+                }
+                RValue::Binary(op, a, b) if !post_rc => {
+                    binop_is_pure(*op, b, body) && push_pure_op(a, stack) && push_pure_op(b, stack)
+                }
+                RValue::ConcatN(parts) if !post_rc => parts.iter().all(|o| push_pure_op(o, stack)),
+                RValue::New { class, args, ctor, .. } if !post_rc => {
+                    let ctor_ok = if !*ctor {
+                        true
+                    } else {
+                        let cname = format!("ts.{class}.ctor");
+                        pure_summary.pure_ctors.contains(cname.as_str())
+                            || pure_summary.pure_bodies.contains(cname.as_str())
+                    };
+                    ctor_ok && args.iter().all(|o| push_pure_op(o, stack))
+                }
+                RValue::Call { func, args } => check_pure_call(func, args, stack),
+                _ => false,
             }
-        }
-        // Check if local `l` is a pure single-use tree of static closures /
-        // constants / aggregates (only before RC inserts Dup/Drop on it).
-        let is_pure_local = |start: LocalId, out: &mut Vec<(BlockId, usize)>| -> bool {
-            let mut stack = vec![start];
-            let mut seen = HashSet::default();
+        };
+        let drain_pure_chain = |stack: &mut Vec<LocalId>,
+                                chain_stmts: &mut Vec<(BlockId, usize)>,
+                                chain_terms: &mut Vec<BlockId>|
+         -> bool {
+            let mut seen: HashSet<LocalId> = HashSet::default();
             while let Some(l) = stack.pop() {
                 if !seen.insert(l) {
                     continue;
@@ -841,56 +1844,51 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                 if def_count[l as usize] != 1 || use_count[l as usize] != 1 {
                     return false;
                 }
-                let Some((db, di)) = def_loc[l as usize] else { return false };
-                let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
-                    return false;
-                };
-                match rv {
-                    RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => {
-                        out.push((db, di));
-                    }
-                    RValue::Use(Operand::Const(_)) => {
-                        out.push((db, di));
-                    }
-                    RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)))
-                    | RValue::Load(Place::Local(src)) => {
-                        out.push((db, di));
-                        stack.push(*src);
-                    }
-                    RValue::Object { fields, spread, .. } if spread.is_empty() => {
-                        out.push((db, di));
-                        for f in fields {
-                            match f {
-                                Operand::Const(_) => {}
-                                Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => stack.push(*src),
-                                _ => return false,
-                            }
+                match def_loc[l as usize] {
+                    Some(DefLoc::Stmt(db, di)) => {
+                        let StmtKind::Assign(Place::Local(_), rv) =
+                            &body.blocks[db as usize].stmts[di].kind
+                        else {
+                            return false;
+                        };
+                        if !check_pure_rv(rv, stack) {
+                            return false;
                         }
+                        chain_stmts.push((db, di));
                     }
-                    RValue::Array { items, .. } | RValue::Tuple { items, .. } => {
-                        out.push((db, di));
-                        for item in items {
-                            match item {
-                                Operand::Const(_) => {}
-                                Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => stack.push(*src),
-                                _ => return false,
-                            }
+                    Some(DefLoc::TermCall(db)) if !post_rc => {
+                        let Term::Call { func, args, dest: Some(Place::Local(_)), .. } =
+                            &body.blocks[db as usize].term
+                        else {
+                            return false;
+                        };
+                        if !check_pure_call(func, args, stack) {
+                            return false;
                         }
+                        chain_terms.push(db);
                     }
                     _ => return false,
                 }
             }
             true
         };
+
         for (b, blk) in body.blocks.iter().enumerate() {
             let b = b as BlockId;
             for (i, st) in blk.stmts.iter().enumerate() {
                 let StmtKind::Assign(Place::Global(g), rv) = &st.kind else { continue };
-                let mut chain: Vec<(BlockId, usize)> = Vec::new();
-                if is_pure_global_rhs(rv, &is_pure_local, &mut chain) {
+                let mut stack: Vec<LocalId> = Vec::new();
+                let mut chain_stmts: Vec<(BlockId, usize)> = Vec::new();
+                let mut chain_terms: Vec<BlockId> = Vec::new();
+                if check_pure_rv(rv, &mut stack)
+                    && drain_pure_chain(&mut stack, &mut chain_stmts, &mut chain_terms)
+                {
                     deferred_stmts.insert((bi, b, i), g.clone());
-                    for (cb, ci) in chain {
+                    for (cb, ci) in chain_stmts {
                         deferred_stmts.insert((bi, cb, ci), g.clone());
+                    }
+                    for tb in chain_terms {
+                        deferred_term_calls.insert((bi, tb), g.clone());
                     }
                     // Ignore the `tmp = @g` read that exists solely for `drop tmp`
                     // of the overwritten slot after `own::count`.
@@ -911,6 +1909,22 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         })
                     {
                         skip_old_reads.insert((bi, b, i - 1));
+                    }
+                }
+            }
+            if let Term::Call { func, args, dest: Some(Place::Global(g)), .. } = &blk.term {
+                let mut stack: Vec<LocalId> = Vec::new();
+                let mut chain_stmts: Vec<(BlockId, usize)> = Vec::new();
+                let mut chain_terms: Vec<BlockId> = Vec::new();
+                if check_pure_call(func, args, &mut stack)
+                    && drain_pure_chain(&mut stack, &mut chain_stmts, &mut chain_terms)
+                {
+                    deferred_term_calls.insert((bi, b), g.clone());
+                    for (cb, ci) in chain_stmts {
+                        deferred_stmts.insert((bi, cb, ci), g.clone());
+                    }
+                    for tb in chain_terms {
+                        deferred_term_calls.insert((bi, tb), g.clone());
                     }
                 }
             }
@@ -948,6 +1962,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     let mut waiting_desc_class: HashMap<String, Vec<(usize, BlockId)>> = HashMap::default();
     let mut waiting_desc: HashMap<i64, Vec<(usize, BlockId)>> = HashMap::default();
     let mut waiting_global: HashMap<String, Vec<(usize, BlockId, usize)>> = HashMap::default();
+    let mut waiting_term_global: HashMap<String, Vec<(usize, BlockId)>> = HashMap::default();
     let mut waiting_init: WaitingInits = HashMap::default();
     let mut waiting_view_class: HashMap<String, Vec<String>> = HashMap::default();
     let mut waiting_view_shape: HashMap<u32, Vec<String>> = HashMap::default();
@@ -1076,16 +2091,48 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     };
 
     let mut fn_prop_descs = FnPropDescs::default();
-    let wake_fn_prop_descs = |fn_prop_descs: &mut FnPropDescs,
-                              classes: &HashSet<String>,
-                              boxed_class_bases: &mut HashSet<String>,
-                              live_descs: &mut HashSet<i64>,
-                              pending_descs: &mut Vec<i64>| {
-        if !fn_prop_descs.live {
-            fn_prop_descs.live = true;
-            for ty in fn_prop_descs.deferred.drain(..) {
-                mark_desc_ty(&ty, classes, boxed_class_bases, live_descs, pending_descs);
+    let mut desc_unboxed: HashSet<(usize, LocalId)> = HashSet::default();
+    let is_desc_unboxed = |bi: usize, op: &Operand, desc_unboxed: &HashSet<(usize, LocalId)>| -> bool {
+        matches!(op, Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) if desc_unboxed.contains(&(bi, *l)))
+    };
+    let mark_fn_prop_receiver = |ty: &Ty,
+                                 fn_prop_descs: &mut FnPropDescs,
+                                 classes: &HashSet<String>,
+                                 boxed_class_bases: &mut HashSet<String>,
+                                 live_descs: &mut HashSet<i64>,
+                                 pending_descs: &mut Vec<i64>| {
+        let mut stack = vec![ty.inner().clone()];
+        while let Some(t) = stack.pop() {
+            if !fn_prop_descs.receivers.insert(t.clone()) {
+                continue;
             }
+            mark_desc_ty(&t, classes, boxed_class_bases, live_descs, pending_descs);
+            if let Some(nexts) = fn_prop_descs.edges.get(&t) {
+                for next in nexts {
+                    if !fn_prop_descs.receivers.contains(next) {
+                        stack.push(next.clone());
+                    }
+                }
+            }
+        }
+    };
+    let record_fn_prop_edge = |wrapper: &Ty,
+                               inner: &Ty,
+                               fn_prop_descs: &mut FnPropDescs,
+                               classes: &HashSet<String>,
+                               boxed_class_bases: &mut HashSet<String>,
+                               live_descs: &mut HashSet<i64>,
+                               pending_descs: &mut Vec<i64>| {
+        let (w, i) = (wrapper.inner(), inner.inner());
+        if w == i {
+            return;
+        }
+        let list = fn_prop_descs.edges.entry(w.clone()).or_default();
+        if !list.contains(i) {
+            list.push(i.clone());
+        }
+        if fn_prop_descs.receivers.contains(w) {
+            mark_fn_prop_receiver(i, fn_prop_descs, classes, boxed_class_bases, live_descs, pending_descs);
         }
     };
 
@@ -1095,8 +2142,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                                   live_descs: &mut HashSet<i64>,
                                   pending_descs: &mut Vec<i64>,
                                   builtins: &mut HashSet<Ty>,
-                                  callback_checked: &mut HashSet<String>,
-                                  fn_prop_descs: &mut FnPropDescs| {
+                                  callback_checked: &mut HashSet<String>| {
         match c {
             Const::ValueOps(t) | Const::ElemOps(t) => {
                 mark_desc_ty(t, classes, boxed_class_bases, live_descs, pending_descs);
@@ -1104,9 +2150,6 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                 (input.collect_builtins)(t, builtins);
             }
             Const::FnRef(f) => mark_callback(f, callback_checked, builtins),
-            Const::Global(g) if matches!(*g, "ts_function_property_get" | "ts_function_props_record") => {
-                wake_fn_prop_descs(fn_prop_descs, classes, boxed_class_bases, live_descs, pending_descs);
-            }
             _ => {}
         }
     };
@@ -1117,18 +2160,19 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                                  live_descs: &mut HashSet<i64>,
                                  pending_descs: &mut Vec<i64>,
                                  builtins: &mut HashSet<Ty>,
-                                 callback_checked: &mut HashSet<String>,
-                                 fn_prop_descs: &mut FnPropDescs| {
+                                 callback_checked: &mut HashSet<String>| {
         if let Operand::Const(c) = op {
-            collect_const_meta(c, classes, boxed_class_bases, live_descs, pending_descs, builtins, callback_checked, fn_prop_descs);
+            collect_const_meta(c, classes, boxed_class_bases, live_descs, pending_descs, builtins, callback_checked);
         }
     };
 
     let mut woken_stmts: Vec<(usize, BlockId, usize)> = Vec::new();
+    let mut woken_terms: Vec<(usize, BlockId)> = Vec::new();
     let mut live_witness_syms: Vec<String> = Vec::new();
     let mut live_witnesses_by_view: HashMap<u32, Vec<String>> = HashMap::default();
     let mut live_bound_slots: HashSet<(Option<u32>, u32)> = HashSet::default();
-    let mut iface_value_live = false;
+    let mut erased_views: HashSet<u32> = HashSet::default();
+    let mut erased_views_wildcard = false;
     let wake_witness_slot = |sym: &str,
                              slot: u32,
                              live: &mut HashSet<String>,
@@ -1156,7 +2200,9 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     };
     let note_callee_witness = |body: &Body,
                                func: &Callee,
-                               iface_value_live: &mut bool,
+                               args: &[Operand],
+                               erased_views: &mut HashSet<u32>,
+                               erased_views_wildcard: &mut bool,
                                live_witness_syms: &[String],
                                live_witnesses_by_view: &HashMap<u32, Vec<String>>,
                                live_bound_slots: &mut HashSet<(Option<u32>, u32)>,
@@ -1167,14 +2213,37 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                                live: &mut HashSet<String>,
                                queue: &mut Vec<String>| {
         match func {
-            Callee::Runtime(rt) if *rt == "ts_iface_value" && !*iface_value_live => {
-                *iface_value_live = true;
-                for sym in live_witness_syms {
-                    if let Some(table) = input.witnesses.get(sym.as_str())
-                        && let Some(val) = table.value.as_deref()
+            Callee::Runtime(rt) if *rt == "ts_iface_value" => {
+                let view = args
+                    .first()
+                    .and_then(|arg| operand_ty_of(body, arg, input.global_tys, input.field_ty))
+                    .and_then(|t| match t.inner() {
+                        Ty::Iface(v) => Some(*v),
+                        _ => None,
+                    });
+                if let Some(v) = view {
+                    if erased_views.insert(v)
+                        && !*erased_views_wildcard
+                        && let Some(syms) = live_witnesses_by_view.get(&v)
                     {
-                        push_sym(val.trim_start_matches('@').to_string(), live, queue);
-                        mark_desc_ty(&table.receiver, classes, boxed_class_bases, live_descs, pending_descs);
+                        for sym in syms {
+                            if let Some(table) = input.witnesses.get(sym.as_str())
+                                && let Some(val) = table.value.as_deref()
+                            {
+                                push_sym(val.trim_start_matches('@').to_string(), live, queue);
+                                mark_desc_ty(&table.receiver, classes, boxed_class_bases, live_descs, pending_descs);
+                            }
+                        }
+                    }
+                } else if !*erased_views_wildcard {
+                    *erased_views_wildcard = true;
+                    for sym in live_witness_syms {
+                        if let Some(table) = input.witnesses.get(sym.as_str())
+                            && let Some(val) = table.value.as_deref()
+                        {
+                            push_sym(val.trim_start_matches('@').to_string(), live, queue);
+                            mark_desc_ty(&table.receiver, classes, boxed_class_bases, live_descs, pending_descs);
+                        }
                     }
                 }
             }
@@ -1204,8 +2273,10 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
     let wake_global = |g: &str,
                        live_globals: &mut HashSet<String>,
                        waiting_global: &mut HashMap<String, Vec<(usize, BlockId, usize)>>,
+                       waiting_term_global: &mut HashMap<String, Vec<(usize, BlockId)>>,
                        waiting_init: &mut WaitingInits,
                        woken_stmts: &mut Vec<(usize, BlockId, usize)>,
+                       woken_terms: &mut Vec<(usize, BlockId)>,
                        live: &mut HashSet<String>,
                        queue: &mut Vec<String>,
                        visited: &mut [Vec<bool>],
@@ -1218,6 +2289,9 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
             if let Some(ws) = waiting_global.remove(g) {
                 woken_stmts.extend(ws);
             }
+            if let Some(wt) = waiting_term_global.remove(g) {
+                woken_terms.extend(wt);
+            }
             if let Some(inits) = waiting_init.remove(g) {
                 for (init_name, unwind) in inits {
                     push_sym(init_name, live, queue);
@@ -1228,6 +2302,83 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
             }
         }
     };
+
+    macro_rules! scan_term_call {
+        ($bi:expr, $body:expr, $func:expr, $args:expr, $dest:expr, $names:expr, $vcs:expr, $greads:expr) => {{
+            note_callee_witness(
+                $body,
+                $func,
+                $args,
+                &mut erased_views,
+                &mut erased_views_wildcard,
+                &live_witness_syms,
+                &live_witnesses_by_view,
+                &mut live_bound_slots,
+                &classes,
+                &mut boxed_class_bases,
+                &mut live_descs,
+                &mut pending_descs,
+                &mut live,
+                &mut queue,
+            );
+            callee_names($func, &mut $names, &mut $vcs);
+            callee_global_reads($func, &mut $greads);
+            for a in $args {
+                operand_names(a, &mut $names);
+                operand_global_reads(a, &mut $greads);
+                scan_operand_meta(
+                    a,
+                    &classes,
+                    &mut boxed_class_bases,
+                    &mut live_descs,
+                    &mut pending_descs,
+                    &mut builtins,
+                    &mut callback_checked,
+                );
+            }
+            if let Some(p) = $dest {
+                place_names(p, &mut $names);
+                place_global_reads(p, false, &mut $greads);
+            }
+            if matches!($func, Callee::Runtime(_) | Callee::Native(_) | Callee::Foreign { .. }) {
+                let pt = $dest.as_ref().and_then(|p| place_ty_of($body, p, input.global_tys, input.field_ty));
+                if let Some(pt) = pt {
+                    (input.collect_builtins)(pt, &mut builtins);
+                    mark_container_descs(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                    if *pt.inner() == Ty::BigInt {
+                        mark_desc_ty(&Ty::BigInt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                    }
+                }
+                if let Callee::Runtime(rt_name) = $func {
+                    if matches!(*rt_name, "ts_function_property_get" | "ts_function_props_record")
+                        && let Some(arg0) = $args.first()
+                        && !is_desc_unboxed($bi, arg0, &desc_unboxed)
+                        && let Some(at) = operand_ty_of($body, arg0, input.global_tys, input.field_ty)
+                    {
+                        mark_fn_prop_receiver(at, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                    } else if *rt_name == "ts_function_property_set_prototype" {
+                        for arg in $args.iter().take(2) {
+                            if !is_desc_unboxed($bi, arg, &desc_unboxed)
+                                && let Some(at) = operand_ty_of($body, arg, input.global_tys, input.field_ty)
+                            {
+                                mark_fn_prop_receiver(at, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                            }
+                        }
+                    } else if *rt_name == "ts_map_set_proto" {
+                        if let Some(arg1) = $args.get(1)
+                            && !is_desc_unboxed($bi, arg1, &desc_unboxed)
+                            && let Some(at) = operand_ty_of($body, arg1, input.global_tys, input.field_ty)
+                        {
+                            mark_fn_prop_receiver(at, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                        }
+                    }
+                    if pt.is_none_or(ty_may_hide_builtin) {
+                        (input.collect_rt_builtins)(rt_name, &mut builtins);
+                    }
+                }
+            }
+        }};
+    }
 
     macro_rules! scan_one_stmt {
         ($bi:expr, $st:expr, $skip_read:expr) => {{
@@ -1242,44 +2393,61 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                             pending_classes.push(class.clone());
                         }
                     }
-                    RValue::SumNew { desc: Some(t), value, .. } => {
-                        mark_desc_ty(t, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
-                        scan_operand_meta(value, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
+                    RValue::SumNew { desc, value, .. } => {
+                        if let Some(t) = desc {
+                            mark_desc_ty(t, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                        } else if let Some(p) = dest
+                            && let Some(pt) = place_ty_of(body, p, input.global_tys, input.field_ty)
+                            && let Some(vt) = operand_ty_of(body, value, input.global_tys, input.field_ty)
+                            && matches!(vt.inner(), Ty::Fn(_))
+                        {
+                            record_fn_prop_edge(pt, vt, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                        }
+                        scan_operand_meta(value, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                     }
-                    RValue::Closure { func, env, function_kind, .. } => {
+                    RValue::SumGet { value, slot, .. } => {
+                        if matches!(slot, crate::ty::SumSlot::Desc) {
+                            if let Some(Place::Local(l)) = dest {
+                                desc_unboxed.insert(($bi, *l));
+                            }
+                        } else if let Some(p) = dest
+                            && let Some(pt) = place_ty_of(body, p, input.global_tys, input.field_ty)
+                            && matches!(pt.inner(), Ty::Fn(_))
+                            && let Some(vt) = operand_ty_of(body, value, input.global_tys, input.field_ty)
+                        {
+                            record_fn_prop_edge(pt, vt, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                        }
+                    }
+                    RValue::SumRetag { value, .. } => {
+                        if let Some(p) = dest
+                            && let Some(pt) = place_ty_of(body, p, input.global_tys, input.field_ty)
+                            && let Some(vt) = operand_ty_of(body, value, input.global_tys, input.field_ty)
+                        {
+                            record_fn_prop_edge(pt, vt, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                        }
+                    }
+                    RValue::Closure { func, env, kind, .. } => {
                         mark_callback(func, &mut callback_checked, &mut builtins);
                         for o in env {
-                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
+                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                         }
-                        if matches!(function_kind, crate::ty::FunctionKind::Ordinary)
+                        if *kind == ClosureKind::Adapter
                             && let Some(p) = dest
                             && let Some(pt) = place_ty_of(body, p, input.global_tys, input.field_ty)
+                            && let Some(inner) = env.first().and_then(|o| operand_ty_of(body, o, input.global_tys, input.field_ty))
                         {
-                            if fn_prop_descs.live {
-                                mark_desc_ty(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
-                            } else {
-                                fn_prop_descs.deferred.push(pt.clone());
-                            }
+                            record_fn_prop_edge(pt, inner, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                         }
                     }
-                    RValue::Member { func, of, function_kind, .. } => {
+                    RValue::Member { func, of, .. } => {
                         mark_callback(func, &mut callback_checked, &mut builtins);
-                        scan_operand_meta(of, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
-                        if matches!(function_kind, crate::ty::FunctionKind::Ordinary)
-                            && let Some(p) = dest
-                            && let Some(pt) = place_ty_of(body, p, input.global_tys, input.field_ty)
-                        {
-                            if fn_prop_descs.live {
-                                mark_desc_ty(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
-                            } else {
-                                fn_prop_descs.deferred.push(pt.clone());
-                            }
-                        }
+                        scan_operand_meta(of, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                     }
-                    RValue::Array { items, .. } => {
+                    RValue::Array { elem, items, .. } => {
                         for o in items {
-                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
+                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                         }
+                        mark_desc_ty(elem, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                         if let Some(p) = dest
                             && let Some(pt) = place_ty_of(body, p, input.global_tys, input.field_ty)
                         {
@@ -1290,7 +2458,9 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         note_callee_witness(
                             body,
                             func,
-                            &mut iface_value_live,
+                            args,
+                            &mut erased_views,
+                            &mut erased_views_wildcard,
                             &live_witness_syms,
                             &live_witnesses_by_view,
                             &mut live_bound_slots,
@@ -1302,7 +2472,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                             &mut queue,
                         );
                         for o in args {
-                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
+                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                         }
                         if matches!(func, Callee::Runtime(_) | Callee::Native(_) | Callee::Foreign { .. }) {
                             let pt = dest.as_ref().and_then(|p| place_ty_of(body, p, input.global_tys, input.field_ty));
@@ -1314,8 +2484,27 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                                 }
                             }
                             if let Callee::Runtime(rt_name) = func {
-                                if matches!(*rt_name, "ts_function_property_get" | "ts_function_props_record") {
-                                    wake_fn_prop_descs(&mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                                if matches!(*rt_name, "ts_function_property_get" | "ts_function_props_record")
+                                    && let Some(arg0) = args.first()
+                                    && !is_desc_unboxed($bi, arg0, &desc_unboxed)
+                                    && let Some(at) = operand_ty_of(body, arg0, input.global_tys, input.field_ty)
+                                {
+                                    mark_fn_prop_receiver(at, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                                } else if *rt_name == "ts_function_property_set_prototype" {
+                                    for arg in args.iter().take(2) {
+                                        if !is_desc_unboxed($bi, arg, &desc_unboxed)
+                                            && let Some(at) = operand_ty_of(body, arg, input.global_tys, input.field_ty)
+                                        {
+                                            mark_fn_prop_receiver(at, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                                        }
+                                    }
+                                } else if *rt_name == "ts_map_set_proto" {
+                                    if let Some(arg1) = args.get(1)
+                                        && !is_desc_unboxed($bi, arg1, &desc_unboxed)
+                                        && let Some(at) = operand_ty_of(body, arg1, input.global_tys, input.field_ty)
+                                    {
+                                        mark_fn_prop_receiver(at, &mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
+                                    }
                                 }
                                 if pt.is_none_or(ty_may_hide_builtin) {
                                     (input.collect_rt_builtins)(rt_name, &mut builtins);
@@ -1324,7 +2513,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         }
                     }
                     RValue::Use(o) => {
-                        scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
+                        scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                     }
                     RValue::Object { shape, fields, spread, .. } => {
                         if live_shapes.insert(*shape)
@@ -1335,12 +2524,12 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                             }
                         }
                         for o in fields.iter().chain(spread.iter().map(|(o, _)| o)) {
-                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
+                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                         }
                     }
                     RValue::Tuple { items, .. } => {
                         for o in items {
-                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
+                            scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                         }
                     }
                     _ => {}
@@ -1357,7 +2546,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                     check_rv(rv, Some(p));
                 }
                 StmtKind::Eval(rv) => {
-                    if body.is_entry
+                    if (body.is_entry || body.is_worker)
                         && let RValue::Call { func: Callee::Static(cname), .. } = rv
                         && let Some(written) = lazy_inits.get(cname.trim_start_matches('@'))
                     {
@@ -1394,8 +2583,10 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                     &g,
                     &mut live_globals,
                     &mut waiting_global,
+                    &mut waiting_term_global,
                     &mut waiting_init,
                     &mut woken_stmts,
+                    &mut woken_terms,
                     &mut live,
                     &mut queue,
                     &mut visited,
@@ -1410,6 +2601,44 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
         if let Some((bi, b, i)) = woken_stmts.pop() {
             let st = &bodies[bi].blocks[b as usize].stmts[i];
             scan_one_stmt!(bi, st, false);
+            continue;
+        }
+        if let Some((bi, b)) = woken_terms.pop() {
+            let body = &bodies[bi];
+            let blk = &body.blocks[b as usize];
+            if let Term::Call { func, args, dest, unwind, .. } = &blk.term {
+                let mut names = Vec::new();
+                let mut vcs = Vec::new();
+                let mut greads = Vec::new();
+                scan_term_call!(bi, body, func, args, dest, names, vcs, greads);
+                for n in names {
+                    push_sym(n, &mut live, &mut queue);
+                }
+                for vc in vcs {
+                    if vslots.insert(vc.clone()) {
+                        pending_vslots.push(vc);
+                    }
+                }
+                for g in greads {
+                    wake_global(
+                        &g,
+                        &mut live_globals,
+                        &mut waiting_global,
+                        &mut waiting_term_global,
+                        &mut waiting_init,
+                        &mut woken_stmts,
+                        &mut woken_terms,
+                        &mut live,
+                        &mut queue,
+                        &mut visited,
+                        &mut block_queue,
+                        &mut builtins,
+                    );
+                }
+                if let Some(u) = unwind {
+                    push_block(bi, *u, &mut visited, &mut block_queue);
+                }
+            }
             continue;
         }
         if let Some((bi, b)) = block_queue.pop() {
@@ -1431,7 +2660,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
             let mut deferred_lazy_call = false;
             match &blk.term {
                 Term::Call { func, args, dest, ret, unwind } => {
-                    if body.is_entry
+                    if (body.is_entry || body.is_worker)
                         && let Callee::Static(cname) = func
                         && let Some(written) = lazy_inits.get(cname.trim_start_matches('@'))
                     {
@@ -1449,50 +2678,14 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         }
                         push_block(bi, *ret, &mut visited, &mut block_queue);
                         deferred_lazy_call = true;
+                    } else if let Some(g) = deferred_term_calls.get(&(bi, b))
+                        && !live_globals.contains(g)
+                    {
+                        waiting_term_global.entry(g.clone()).or_default().push((bi, b));
+                        push_block(bi, *ret, &mut visited, &mut block_queue);
+                        deferred_lazy_call = true;
                     } else {
-                        note_callee_witness(
-                            body,
-                            func,
-                            &mut iface_value_live,
-                            &live_witness_syms,
-                            &live_witnesses_by_view,
-                            &mut live_bound_slots,
-                            &classes,
-                            &mut boxed_class_bases,
-                            &mut live_descs,
-                            &mut pending_descs,
-                            &mut live,
-                            &mut queue,
-                        );
-                        callee_names(func, &mut names, &mut vcs);
-                        callee_global_reads(func, &mut greads);
-                        for a in args {
-                            operand_names(a, &mut names);
-                            operand_global_reads(a, &mut greads);
-                            scan_operand_meta(a, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
-                        }
-                        if let Some(p) = dest {
-                            place_names(p, &mut names);
-                            place_global_reads(p, false, &mut greads);
-                        }
-                        if matches!(func, Callee::Runtime(_) | Callee::Native(_) | Callee::Foreign { .. }) {
-                            let pt = dest.as_ref().and_then(|p| place_ty_of(body, p, input.global_tys, input.field_ty));
-                            if let Some(pt) = pt {
-                                (input.collect_builtins)(pt, &mut builtins);
-                                mark_container_descs(pt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
-                                if *pt.inner() == Ty::BigInt {
-                                    mark_desc_ty(&Ty::BigInt, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
-                                }
-                            }
-                            if let Callee::Runtime(rt_name) = func {
-                                if matches!(*rt_name, "ts_function_property_get" | "ts_function_props_record") {
-                                    wake_fn_prop_descs(&mut fn_prop_descs, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
-                                }
-                                if pt.is_none_or(ty_may_hide_builtin) {
-                                    (input.collect_rt_builtins)(rt_name, &mut builtins);
-                                }
-                            }
-                        }
+                        scan_term_call!(bi, body, func, args, dest, names, vcs, greads);
                     }
                 }
                 Term::Await { promise, dest, .. } => {
@@ -1517,7 +2710,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                 Term::Throw { value: o, .. } => {
                     operand_names(o, &mut names);
                     operand_global_reads(o, &mut greads);
-                    scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
+                    scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                     if let Some(ot) = operand_ty_of(body, o, input.global_tys, input.field_ty) {
                         mark_desc_ty(ot, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                     }
@@ -1525,7 +2718,7 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                 Term::Return(Some(o)) | Term::Yield { value: o, .. } => {
                     operand_names(o, &mut names);
                     operand_global_reads(o, &mut greads);
-                    scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked, &mut fn_prop_descs);
+                    scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                 }
                 Term::Return(None) | Term::Goto(_) | Term::Park | Term::Resume | Term::Unreachable => {}
             }
@@ -1542,8 +2735,10 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                     &g,
                     &mut live_globals,
                     &mut waiting_global,
+                    &mut waiting_term_global,
                     &mut waiting_init,
                     &mut woken_stmts,
+                    &mut woken_terms,
                     &mut live,
                     &mut queue,
                     &mut visited,
@@ -1654,7 +2849,8 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         }
                     }
                 }
-                if iface_value_live
+                if (erased_views_wildcard
+                    || table.view.is_some_and(|v| erased_views.contains(&v)))
                     && let Some(val) = table.value.as_deref()
                 {
                     push_sym(val.trim_start_matches('@').to_string(), &mut live, &mut queue);
@@ -1831,16 +3027,46 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
             live.remove(body.name.trim_start_matches('@'));
         }
     }
+    // Record deferred pure statements and `Term::Call`s whose target global was
+    // never read by any live body so `prune_dead_guards` deletes the exact same
+    // set (even after unreachable pure callees are retained out of `bodies`).
+    let mut dead_deferred_stmts: HashMap<String, HashSet<(BlockId, usize)>> = HashMap::default();
+    for ((bi, b, i), g) in &deferred_stmts {
+        if !live_globals.contains(g) {
+            let name = bodies[*bi].name.trim_start_matches('@');
+            if live.contains(name) {
+                dead_deferred_stmts
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert((*b, *i));
+            }
+        }
+    }
+    let mut dead_deferred_terms: HashMap<String, HashSet<BlockId>> = HashMap::default();
+    for ((bi, b), g) in &deferred_term_calls {
+        if !live_globals.contains(g) {
+            let name = bodies[*bi].name.trim_start_matches('@');
+            if live.contains(name) {
+                dead_deferred_terms
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(*b);
+            }
+        }
+    }
     Reached {
         bodies: live,
         classes,
         shapes: live_shapes,
         live_ifaces: live_witnesses_by_view.keys().copied().collect(),
-        iface_value_live,
+        erased_views,
+        erased_views_wildcard,
         globals: live_globals,
         builtins,
         descs: live_descs,
         bound_slots: live_bound_slots,
+        dead_deferred_stmts,
+        dead_deferred_terms,
     }
 }
 
@@ -1942,108 +3168,12 @@ pub fn prune_dead_guards(
     };
     for body in bodies.iter_mut() {
         let mut folded_branch = false;
-        // Identify dead pure local chains feeding unread globals in entry/worker/
-        // lazy_init bodies (before RC inserts Dup/Drop) as well as bare static closures.
-        let mut dead_stmts: HashSet<(BlockId, usize)> = HashSet::default();
-        if !body.is_teardown && (body.is_entry || body.is_worker || body.lazy_init || body.is_module_init) {
-            let mut use_count: Vec<u32> = vec![0; body.locals.len()];
-            let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; body.locals.len()];
-            let mut def_count: Vec<u32> = vec![0; body.locals.len()];
-            for (b, blk) in body.blocks.iter().enumerate() {
-                let b = b as BlockId;
-                for (i, st) in blk.stmts.iter().enumerate() {
-                    let (reads, write) = statement_effects(&st.kind);
-                    for l in reads {
-                        use_count[l as usize] += 1;
-                    }
-                    if let Some(w) = write {
-                        def_count[w as usize] += 1;
-                        def_loc[w as usize] = Some((b, i));
-                    }
-                }
-                for l in terminator_reads(&blk.term) {
-                    use_count[l as usize] += 1;
-                }
-                if let Some(w) = terminator_writes(&blk.term) {
-                    def_count[w as usize] += 1;
-                }
-            }
-            let is_pure_local = |start: LocalId, out: &mut Vec<(BlockId, usize)>| -> bool {
-                let mut stack = vec![start];
-                let mut seen = HashSet::default();
-                while let Some(l) = stack.pop() {
-                    if !seen.insert(l) {
-                        continue;
-                    }
-                    if def_count[l as usize] != 1 || use_count[l as usize] != 1 {
-                        return false;
-                    }
-                    let Some((db, di)) = def_loc[l as usize] else { return false };
-                    let StmtKind::Assign(Place::Local(_), rv) = &body.blocks[db as usize].stmts[di].kind else {
-                        return false;
-                    };
-                    match rv {
-                        RValue::Closure { kind: ClosureKind::Static, env, .. } if env.is_empty() => {
-                            out.push((db, di));
-                        }
-                        RValue::Use(Operand::Const(_)) => {
-                            out.push((db, di));
-                        }
-                        RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)))
-                        | RValue::Load(Place::Local(src)) => {
-                            out.push((db, di));
-                            stack.push(*src);
-                        }
-                        RValue::Object { fields, spread, .. } if spread.is_empty() => {
-                            out.push((db, di));
-                            for f in fields {
-                                match f {
-                                    Operand::Const(_) => {}
-                                    Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => stack.push(*src),
-                                    _ => return false,
-                                }
-                            }
-                        }
-                        RValue::Array { items, .. } | RValue::Tuple { items, .. } => {
-                            out.push((db, di));
-                            for item in items {
-                                match item {
-                                    Operand::Const(_) => {}
-                                    Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)) => stack.push(*src),
-                                    _ => return false,
-                                }
-                            }
-                        }
-                        _ => return false,
-                    }
-                }
-                true
-            };
-            for (b, blk) in body.blocks.iter().enumerate() {
-                let b = b as BlockId;
-                for (i, st) in blk.stmts.iter().enumerate() {
-                    if body.is_entry
-                        && let StmtKind::Eval(RValue::Call { func: Callee::Static(cname), .. }) = &st.kind
-                        && !live.bodies.contains(cname.trim_start_matches('@'))
-                    {
-                        dead_stmts.insert((b, i));
-                        continue;
-                    }
-                    let StmtKind::Assign(Place::Global(g), rv) = &st.kind else { continue };
-                    if live.globals.contains(g) {
-                        continue;
-                    }
-                    let mut chain = Vec::new();
-                    if is_pure_global_rhs(rv, &is_pure_local, &mut chain) {
-                        dead_stmts.insert((b, i));
-                        dead_stmts.extend(chain);
-                    }
-                }
-            }
-        }
+        let bare_name = body.name.trim_start_matches('@');
+        let dead_stmts = live.dead_deferred_stmts.get(bare_name);
+        let dead_terms = live.dead_deferred_terms.get(bare_name);
         for (b, blk) in body.blocks.iter_mut().enumerate() {
             let b = b as BlockId;
-            if !dead_stmts.is_empty() {
+            if let Some(dead_stmts) = dead_stmts {
                 let mut idx = 0usize;
                 blk.stmts.retain(|_| {
                     let keep = !dead_stmts.contains(&(b, idx));
@@ -2059,6 +3189,13 @@ pub fn prune_dead_guards(
                         if !live.bodies.contains(cname.trim_start_matches('@'))
                 )
             });
+            if dead_terms.is_some_and(|dt| dt.contains(&b))
+                && let Term::Call { ret, .. } = &blk.term
+            {
+                blk.term = Term::Goto(*ret);
+                folded_branch = true;
+                continue;
+            }
             if let Term::Call { func: Callee::Static(cname), ret, dest: None, .. } = &blk.term
                 && !live.bodies.contains(cname.trim_start_matches('@'))
             {
@@ -2127,11 +3264,14 @@ pub struct Reached {
     pub classes: HashSet<String>,
     pub shapes: HashSet<u32>,
     pub live_ifaces: HashSet<u32>,
-    pub iface_value_live: bool,
+    pub erased_views: HashSet<u32>,
+    pub erased_views_wildcard: bool,
     pub globals: HashSet<String>,
     pub builtins: HashSet<Ty>,
     pub descs: HashSet<i64>,
     pub bound_slots: HashSet<(Option<u32>, u32)>,
+    pub dead_deferred_stmts: HashMap<String, HashSet<(BlockId, usize)>>,
+    pub dead_deferred_terms: HashMap<String, HashSet<BlockId>>,
 }
 
 /// Compact surviving witness tables to dense live slots (`0..K-1`) per view.

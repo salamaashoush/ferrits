@@ -272,6 +272,19 @@ impl<'a> Infer<'a> {
             ("Object", "assign") => {
                 let results: Vec<u32> =
                     types.get(&c.node_id()).into_iter().flatten().flat_map(|t| self.layouts_of(t)).collect();
+                // A view source may carry properties beyond its declared type,
+                // so the merged result layout needs an overflow store, mirroring
+                // a spread of a view in `key_log_literal`.
+                let view_source = args.iter().skip(1).any(|arg| {
+                    types.get(&arg.node_id()).into_iter().flatten().any(|t| match t.inner() {
+                        Ty::Iface(_) => true,
+                        Ty::Shape(i) => self.viewed.borrow().contains(i),
+                        _ => false,
+                    })
+                });
+                if view_source {
+                    opens.extend(results.iter().copied());
+                }
                 let mut earlier: Vec<u32> = Vec::new();
                 for (at, arg) in args.iter().enumerate() {
                     let sources: Vec<u32> =

@@ -100,6 +100,20 @@ fn convert(body: &mut Body, fact: Fact, span: oxc_span::Span, out: &mut Vec<Stmt
 }
 
 pub(super) fn run(body: &mut Body, returns: &storage::Returns) {
+    let has_wrap = body.blocks.iter().any(|block| {
+        block.stmts.iter().any(|stmt| {
+            matches!(
+                &stmt.kind,
+                StmtKind::Assign(
+                    Place::Local(_),
+                    RValue::Call { func: Callee::Runtime("ts_f64_wrap_i64"), .. }
+                )
+            )
+        })
+    });
+    if !has_wrap {
+        return;
+    }
     let widths = storage::bounds(body, returns);
     for index in 0..body.blocks.len() {
         let mut facts = HashMap::default();

@@ -373,9 +373,17 @@ impl<'a> Builder<'a> {
             let rv = self.closure_call_n(Callee::Closure(recv), args, packed.count, ret.clone(), Repr::F64);
             return Ok((rv, ret, Repr::F64));
         }
-        let elem = match lt.inner() {
-            Ty::Array(e) => (**e).clone(),
-            Ty::Arguments => Ty::Unknown,
+        let (held, elem) = match lt.inner() {
+            Ty::Array(e) => {
+                let elem = (**e).clone();
+                (self.materialise(rv, lt, lr), elem)
+            }
+            Ty::Arguments => (self.materialise(rv, lt, lr), Ty::Unknown),
+            Ty::Unknown | Ty::Any => {
+                let (rv, lt, lr) = self.convert(rv, lt, lr, &Ty::Unknown, Repr::F64);
+                let args = self.materialise(rv, lt, lr);
+                (self.apply_args_from_unknown(args)?, Ty::Unknown)
+            }
             other => {
                 let shown = self.a.show(other);
                 return err(
@@ -388,7 +396,6 @@ impl<'a> Builder<'a> {
                 );
             }
         };
-        let held = self.materialise(rv, lt, lr);
         let Some(base) = held.local() else {
             return err(self.file, list.span(), "`apply`'s array needs a local");
         };
@@ -454,6 +461,163 @@ impl<'a> Builder<'a> {
             Repr::F64,
         );
         Ok((rv, ret, Repr::F64))
+    }
+
+    /// Normalize a dynamic `unknown`/`any` argument list for `Function.prototype.apply`
+    /// into an `unknown[]` local: `null`/`undefined` produce an empty array,
+    /// `arguments` unboxes directly as its backing `unknown[]`, arrays/tuples under
+    /// the array tag copy through `ts_array_unknown_at`, and described `MatchResult`
+    /// or typed arrays unpack by index.
+    fn apply_args_from_unknown(&mut self, value: Operand) -> R<Operand> {
+        let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
+        let out = self.temp(arr_ty.clone(), Repr::F64);
+        let done = self.fresh();
+
+        let is_nullish = self.is_nullish(value.clone(), &Ty::Unknown);
+        let nullish_b = self.fresh();
+        let non_nullish = self.fresh();
+        self.terminate(Term::If { cond: is_nullish, then: nullish_b, else_: non_nullish });
+        self.start(nullish_b);
+        let empty = RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new(), on_stack: false };
+        self.emit(StmtKind::Assign(Place::Local(out), empty));
+        self.terminate(Term::Goto(done));
+        self.start(non_nullish);
+
+        if self.a.described.contains(&Ty::Arguments) {
+            let test = RValue::DescIs {
+                value: value.clone(),
+                ask: crate::mir::DescAsk::Exact(Ty::Arguments),
+                tag: self.desc_tag(&Ty::Unknown),
+            };
+            let is_args = self.into_temp(test, Ty::Bool, Repr::Int);
+            let args_b = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond: is_args, then: args_b, else_: next });
+            self.start(args_b);
+            let raw = RValue::SumGet {
+                value: value.clone(),
+                ty: Ty::Arguments,
+                slot: crate::ty::SumSlot::Desc,
+            };
+            self.emit(StmtKind::Assign(Place::Local(out), raw));
+            self.terminate(Term::Goto(done));
+            self.start(next);
+        }
+
+        if let Some((slot, tag)) = self.a.slot_of(&Ty::Unknown, &arr_ty) {
+            let seen = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+            let is_arr = self.into_temp(
+                RValue::Binary(BinOp::Eq, seen, Operand::Const(Const::Int(i64::from(tag)))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let arr_b = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond: is_arr, then: arr_b, else_: next });
+            self.start(arr_b);
+            let raw = self.into_temp(
+                RValue::SumGet { value: value.clone(), ty: arr_ty.clone(), slot },
+                arr_ty.clone(),
+                Repr::F64,
+            );
+            let copied = self.into_temp(
+                RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+                arr_ty.clone(),
+                Repr::F64,
+            );
+            self.each_index(&raw, |b, index| {
+                let elem = b.rt_call("ts_array_unknown_at", vec![raw.clone(), index], Ty::Unknown, Repr::F64);
+                let elem = b.into_temp(elem, Ty::Unknown, Repr::F64);
+                b.push_array(&copied, elem, &Ty::Unknown, Repr::F64);
+                Ok(())
+            })?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
+            self.terminate(Term::Goto(done));
+            self.start(next);
+        }
+
+        if self.a.described.contains(&Ty::MatchResult) {
+            let test = RValue::DescIs {
+                value: value.clone(),
+                ask: crate::mir::DescAsk::Exact(Ty::MatchResult),
+                tag: self.desc_tag(&Ty::Unknown),
+            };
+            let is_match = self.into_temp(test, Ty::Bool, Repr::Int);
+            let match_b = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond: is_match, then: match_b, else_: next });
+            self.start(match_b);
+            let groups = self.into_temp(
+                RValue::SumGet { value: value.clone(), ty: Ty::MatchResult, slot: crate::ty::SumSlot::Desc },
+                Ty::MatchResult,
+                Repr::F64,
+            );
+            let base = groups.local().expect("`into_temp` answers a local");
+            let copied = self.into_temp(
+                RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+                arr_ty.clone(),
+                Repr::F64,
+            );
+            self.each_index(&groups, |b, index| {
+                let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                let (rv, ty, repr) = b.convert(load, Ty::Str.opt(), Repr::F64, &Ty::Unknown, Repr::F64);
+                let elem = b.materialise(rv, ty, repr);
+                b.push_array(&copied, elem, &Ty::Unknown, Repr::F64);
+                Ok(())
+            })?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
+            self.terminate(Term::Goto(done));
+            self.start(next);
+        }
+
+        let typed_arrays: Vec<crate::ty::Prim> = self
+            .a
+            .described
+            .iter()
+            .filter_map(|ty| match ty {
+                Ty::TypedArray(kind) => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        for kind in typed_arrays {
+            let ta_ty = Ty::TypedArray(kind);
+            let test = RValue::DescIs {
+                value: value.clone(),
+                ask: crate::mir::DescAsk::Exact(ta_ty.clone()),
+                tag: self.desc_tag(&Ty::Unknown),
+            };
+            let is_ta = self.into_temp(test, Ty::Bool, Repr::Int);
+            let ta_b = self.fresh();
+            let next = self.fresh();
+            self.terminate(Term::If { cond: is_ta, then: ta_b, else_: next });
+            self.start(ta_b);
+            let ta = self.into_temp(
+                RValue::SumGet { value: value.clone(), ty: ta_ty.clone(), slot: crate::ty::SumSlot::Desc },
+                ta_ty,
+                Repr::F64,
+            );
+            let base = ta.local().expect("`into_temp` answers a local");
+            let copied = self.into_temp(
+                RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+                arr_ty.clone(),
+                Repr::F64,
+            );
+            self.each_index(&ta, |b, index| {
+                let load = RValue::Load(Place::Index { base, index: Box::new(index) });
+                let (rv, elem_ty, repr) = b.elem_after_load(kind, load);
+                let (rv, ty, repr) = b.convert(rv, elem_ty, repr, &Ty::Unknown, Repr::F64);
+                let elem = b.materialise(rv, ty, repr);
+                b.push_array(&copied, elem, &Ty::Unknown, Repr::F64);
+                Ok(())
+            })?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
+            self.terminate(Term::Goto(done));
+            self.start(next);
+        }
+
+        self.stop_asserting();
+        self.start(done);
+        Ok(Operand::Copy(Place::Local(out)))
     }
 }
 

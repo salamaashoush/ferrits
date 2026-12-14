@@ -49,6 +49,10 @@ void tsi_map_persist(TsMap *m);
 void tsi_map_null_proto(TsMap *m);
 int32_t ts_map_is_null_proto(const TsMap *m);
 void ts_map_set_null_proto(TsMap *m);
+void ts_map_set_proto(TsMap *m, void *proto, void *get_cb, void *has_cb);
+void *ts_map_get_proto(TsMap *m);
+int32_t ts_map_proto_has(TsMap *m, TsString *name);
+int32_t tsi_map_proto_has_sym(TsMap *m, void *sym);
 void ts_map_adopt_values(TsMap *m, const TsElemOps *vops);
 // The slot a key already has, or NULL. Unlike `insert` it neither adds an
 // entry nor releases the value that is there, which is what a caller that

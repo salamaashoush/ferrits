@@ -656,12 +656,18 @@ impl<'a> Infer<'a> {
                 let defining = self.defining_class.replace(cname.to_string());
                 self.type_params.push(outer.clone());
                 self.type_params.push(args.clone());
+                if !m.r#static {
+                    self.this_sym.push(Ty::Class(cname.to_string()));
+                }
                 let mparams = self.param_types(&f.params);
                 let declared = match &f.return_type {
                     Some(a) => self.resolve(&a.type_annotation),
                     None => Ty::Void,
                 };
                 let predicate = self.predicate_of(f.return_type.as_deref(), &f.params);
+                if !m.r#static {
+                    self.this_sym.pop();
+                }
                 self.type_params.pop();
                 self.type_params.pop();
                 self.defining_class = defining;
@@ -1357,7 +1363,7 @@ impl<'a> Infer<'a> {
                 let t = self.resolve(cst);
                 self.in_type_param_constraint -= 1;
                 self.file = save;
-                out.insert(p.name.clone(), t);
+                out.insert(p.name.clone(), if t == Ty::Error { Ty::Unknown } else { t });
                 continue;
             }
             // Nothing inferred it, the check stage included, which `tsc`
@@ -1645,7 +1651,9 @@ impl<'a> Infer<'a> {
             if ret_hint.is_some() && t.refused() {
                 t = self.tc_expr(arg, None);
             }
-            out.insert(n, t);
+            if !t.refused() {
+                out.insert(n, t);
+            }
             return;
         }
 
@@ -2133,11 +2141,13 @@ impl<'a> Infer<'a> {
                     // At the top an absence is the parameter's own, `x?: T`;
                     // inside a type argument it is what `T` holds.
                     let found = if self.unify_nested > 0 { got.clone() } else { got.inner().clone() };
-                    match out.get_mut(n) {
-                        Some(held) if found.is_opt() && *found.inner() == *held => *held = found,
-                        Some(_) => {}
-                        None => {
-                            out.insert(n.to_string(), found);
+                    if !found.refused() {
+                        match out.get_mut(n) {
+                            Some(held) if found.is_opt() && *found.inner() == *held => *held = found,
+                            Some(_) => {}
+                            None => {
+                                out.insert(n.to_string(), found);
+                            }
                         }
                     }
                     return;

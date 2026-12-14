@@ -1653,6 +1653,20 @@ void *ts_iface_identity(void *p) {
   return identity ? identity(w->data) : w->data;
 }
 
+void *ts_unknown_identity(void *p) {
+  if (!p || p == tsi_null) return p;
+  uintptr_t w = (uintptr_t)p;
+  int kind = tsi_unknown_slot[w & 7];
+  void *bare = (void *)(w & ~(uintptr_t)7);
+  if (kind == TSI_UNK_DESC) {
+    int64_t id;
+    desc_parts(bare, &id, &bare);
+    return tsi_desc_identity(bare, id);
+  }
+  if (kind == TSI_UNK_REC || kind == TSI_UNK_ARR) return bare;
+  return p;
+}
+
 // Return an owned tagged value through the receiver's normal conversion.
 void *ts_iface_value(void *p) {
   if (!p || p == tsi_null) return p;
@@ -2120,6 +2134,11 @@ int32_t ts_function_property_query(void *value, TsString *name) {
   }
 }
 
+int32_t ts_fn_has_properties(void *value) {
+  TsClosureRef *closure = function_property_receiver(value);
+  return closure && closure->properties != NULL ? 1 : 0;
+}
+
 void ts_function_property_set_prototype(void *value, void *parent,
                                        const TsElemOps *ops, TsPropertyGet get,
                                        TsPropertyHas has) {
@@ -2249,6 +2268,8 @@ void *ts_proto_of_unknown(void *u) {
         return tsi_unknown(tsi_null, TSI_UNK_NULL);
       if (is_builtin_proto_map(t, bare))
         return ts_object_prototype();
+      void *custom = ts_map_get_proto((TsMap *)bare);
+      if (custom) return custom;
       if (ts_map_is_null_proto((const TsMap *)bare))
         return tsi_unknown(tsi_null, TSI_UNK_NULL);
       return ts_object_prototype();
@@ -2333,6 +2354,7 @@ enum { NULL_READ, NULL_WRITE, NULL_IN };
 // other value `undefined`, as node reads a property a value lacks. `null` and
 // `undefined` throw the read's `TypeError`. The value is borrowed and what
 // comes back is a reference of the caller's own.
+void *ts_map_property_get(void *value, TsString *name, int64_t argc);
 void *ts_unknown_member(void *value, TsString *key);
 void *ts_unknown_member(void *value, TsString *key) {
   const int slot = value ? tsi_unknown_slot[(uintptr_t)value & 7] : TSI_UNK_NULL;
@@ -2340,18 +2362,8 @@ void *ts_unknown_member(void *value, TsString *key) {
   void *bare = (void *)((uintptr_t)value & ~(uintptr_t)7);
   const int length = strcmp(tsi_cstr(key), "length") == 0;
   switch (slot) {
-    case TSI_UNK_REC: {
-      TsMap *m = bare;
-      if (tsi_map_vops(m) && tsi_map_vops(m)->any != TSI_ANY_UNKNOWN && ts_map_values_boxable(m)) {
-        uint64_t *at = ts_map_slot(m, 0, key);
-        return at ? (void *)(uintptr_t)ts_map_slot_unknown(m, at) : NULL;
-      }
-      tsi_unknown_record_check(bare);
-      uint64_t *at = ts_map_slot((TsMap *)bare, 0, key);
-      void *held = at ? tsi_word_ptr(*at) : NULL;
-      if (held) tsi_unknown_ops->dup(held);
-      return held;
-    }
+    case TSI_UNK_REC:
+      return ts_map_property_get(bare, key, 1);
     case TSI_UNK_ARR:
       return length ? tsi_unknown_num((double)((TsArray *)bare)->len) : NULL;
     case TSI_UNK_STR:
@@ -2378,7 +2390,67 @@ TS_ELEM_OPS(ts_elem_region, void, ts_region_dup, ts_region_free);
 
 extern const TsElemOps *const tsi_desc_ops[];
 extern const int32_t tsi_desc_count;
+extern const TsElemOps ts_elem_symbol;
 int32_t ts_dict_has_sym(TsMap *m, void *sym);
+
+int32_t ts_is_js_object(void *v) {
+  if (!v || v == tsi_null || !tsi_unknown_ready()) return 0;
+#if TSI_NUM_INLINE
+  if ((uintptr_t)v & TSI_NUM_MARK) return 0;
+#endif
+  const int slot = tsi_unknown_slot[(uintptr_t)v & 7];
+  switch (slot) {
+    case TSI_UNK_REC:
+    case TSI_UNK_ARR:
+      return 1;
+    case TSI_UNK_DESC: {
+      void *bare = (void *)((uintptr_t)v & ~(uintptr_t)7);
+      int64_t id = -1;
+      void *held = NULL;
+      tsi_desc_unpack(bare, &id, &held);
+      if (!held) return 0;
+      if (id == tsi_bigint_desc) return 0;
+      const TsElemOps *ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+      if (ops == &ts_elem_bigint || ops == &ts_elem_symbol) return 0;
+      return 1;
+    }
+    default:
+      return 0;
+  }
+}
+
+static _Thread_local void *tsi_method_id = NULL;
+static _Thread_local void *tsi_method_this = NULL;
+
+void ts_method_this_set(void *callee, void *recv) {
+  if (recv && tsi_unknown_ops && tsi_unknown_ops->dup) tsi_unknown_ops->dup(recv);
+  void *old = tsi_method_this;
+  tsi_method_id = callee ? ts_closure_identity(callee) : NULL;
+  tsi_method_this = recv;
+  if (old && tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop(old);
+}
+
+void *ts_method_this_take(void *callee) {
+  void *id = callee ? ts_closure_identity(callee) : NULL;
+  if (id != NULL && tsi_method_id == id) {
+    void *v = tsi_method_this;
+    tsi_method_id = NULL;
+    tsi_method_this = NULL;
+    return v;
+  }
+  return NULL;
+}
+
+void tsi_method_this_clear(void) {
+  void *old = tsi_method_this;
+  tsi_method_id = NULL;
+  tsi_method_this = NULL;
+  if (old && tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop(old);
+}
+
+void ts_method_this_clear(void) {
+  tsi_method_this_clear();
+}
 
 static int32_t dict_has_iterator(TsMap *m) {
   if (!m) return 0;
@@ -2392,7 +2464,10 @@ static int32_t dict_has_iterator(TsMap *m) {
     .rc = TS_RC_PERSISTENT, .kind = TS_STR_FLAT, .len = 21,
     .data = "@@sym:Symbol.iterator", .u16len = 21, .hash = 0
   };
-  return ts_map_slot_str(m, &k_sym) != NULL;
+  if (ts_map_slot_str(m, &k_sym) != NULL) return 1;
+  if (tsi_map_proto_has_sym(m, ts_symbol_well_known(3))) return 1;
+  if (ts_map_proto_has(m, &k_iter) == 1) return 1;
+  return ts_map_proto_has(m, &k_sym) == 1;
 }
 
 static int32_t ops_val_has_iterator(const TsElemOps *ops, void *held) {

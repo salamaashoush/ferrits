@@ -409,12 +409,29 @@ impl<'a> Builder<'a> {
         } else {
             (src, got)
         };
-        let Ty::Array(elem) = got.inner().clone() else {
-            return err(
-                self.file,
-                span,
-                format!("a `{ty}` is built from an array or another collection, not from a `{got}`"),
-            );
+        if let Ty::Tuple(items) = got.inner().clone()
+            && self.a.tuple_shape.contains_key(items.as_slice())
+        {
+            let src = if src.local().is_some() {
+                src
+            } else {
+                self.into_temp(RValue::Use(src), got.clone(), Repr::F64)
+            };
+            self.walk_tuple(&src, &items, |b, _, elem_ty, load| {
+                let item = b.materialise(load, elem_ty.clone(), Repr::F64);
+                b.collection_store_entry(recv, item, elem_ty.clone(), Repr::F64, (is_set, kty, vty), span)
+            })?;
+            return Ok(());
+        }
+        let elem = match got.inner().clone() {
+            Ty::Array(elem) | Ty::ArrayMin(elem, _) => elem,
+            _ => {
+                return err(
+                    self.file,
+                    span,
+                    format!("a `{ty}` is built from an array or another collection, not from a `{got}`"),
+                );
+            }
         };
         // A payload the runtime produced is doubles whatever the program
         // decided, so reading it at the program's element representation would
@@ -451,47 +468,7 @@ impl<'a> Builder<'a> {
         let er = self.a.elem_repr(&elem);
         let item =
             self.into_temp(RValue::Load(Place::Index { base, index: at() }), elem.clone(), er);
-        if is_set {
-            let key = self.map_key_from(RValue::Use(item), elem, er, kty, false);
-            self.map_store(recv.clone(), key, None);
-        } else {
-            let Ty::Tuple(items) = elem.inner().clone() else {
-                return err(self.file, span, "a `Map`'s entries are `[key, value]` pairs");
-            };
-            if items.len() != 2 {
-                return err(self.file, span, "a `Map`'s entries are `[key, value]` pairs");
-            }
-            let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
-                return err(self.file, span, "this tuple type has no layout");
-            };
-            let Some(pair) = item.local() else {
-                return err(self.file, span, "this pair is not supported yet in the MIR builder");
-            };
-            let kr = self.a.elem_repr(&items[0]);
-            let vr = self.a.elem_repr(&items[1]);
-            let k = self.into_temp(
-                RValue::Load(Place::Field {
-                    base: pair,
-                    index: 0,
-                    owner: FieldOwner::Tuple(shape),
-                }),
-                items[0].clone(),
-                kr,
-            );
-            let v = self.into_temp(
-                RValue::Load(Place::Field {
-                    base: pair,
-                    index: 1,
-                    owner: FieldOwner::Tuple(shape),
-                }),
-                items[1].clone(),
-                vr,
-            );
-            let key = self.map_key_from(RValue::Use(k), items[0].clone(), kr, kty, false);
-            let (vo, vt, vr2) = self.convert(RValue::Use(v), items[1].clone(), vr, vty, Repr::F64);
-            let vo = self.materialise(vo, vt, vr2);
-            self.map_store(recv.clone(), key, Some(vo));
-        }
+        self.collection_store_entry(recv, item, elem, er, (is_set, kty, vty), span)?;
         self.emit(StmtKind::Assign(
             Place::Local(idx),
             RValue::Binary(
@@ -502,6 +479,59 @@ impl<'a> Builder<'a> {
         ));
         self.terminate(Term::Goto(head));
         self.start(exit);
+        Ok(())
+    }
+
+    fn collection_store_entry(
+        &mut self,
+        recv: &Operand,
+        item: Operand,
+        elem: Ty,
+        er: Repr,
+        (is_set, kty, vty): (bool, &Ty, &Ty),
+        span: Span,
+    ) -> R<()> {
+        if is_set {
+            let key = self.map_key_from(RValue::Use(item), elem, er, kty, false);
+            self.map_store(recv.clone(), key, None);
+            return Ok(());
+        }
+        let Ty::Tuple(items) = elem.inner().clone() else {
+            return err(self.file, span, "a `Map`'s entries are `[key, value]` pairs");
+        };
+        if items.len() != 2 {
+            return err(self.file, span, "a `Map`'s entries are `[key, value]` pairs");
+        }
+        let Some(&shape) = self.a.tuple_shape.get(items.as_slice()) else {
+            return err(self.file, span, "this tuple type has no layout");
+        };
+        let Some(pair) = item.local() else {
+            return err(self.file, span, "this pair is not supported yet in the MIR builder");
+        };
+        let kr = self.a.elem_repr(&items[0]);
+        let vr = self.a.elem_repr(&items[1]);
+        let k = self.into_temp(
+            RValue::Load(Place::Field {
+                base: pair,
+                index: 0,
+                owner: FieldOwner::Tuple(shape),
+            }),
+            items[0].clone(),
+            kr,
+        );
+        let v = self.into_temp(
+            RValue::Load(Place::Field {
+                base: pair,
+                index: 1,
+                owner: FieldOwner::Tuple(shape),
+            }),
+            items[1].clone(),
+            vr,
+        );
+        let key = self.map_key_from(RValue::Use(k), items[0].clone(), kr, kty, false);
+        let (vo, vt, vr2) = self.convert(RValue::Use(v), items[1].clone(), vr, vty, Repr::F64);
+        let vo = self.materialise(vo, vt, vr2);
+        self.map_store(recv.clone(), key, Some(vo));
         Ok(())
     }
 

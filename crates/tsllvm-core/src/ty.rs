@@ -2510,6 +2510,11 @@ pub fn abi_same(a: &Ty, b: &Ty, t: crate::target::Target) -> bool {
     if let (Ty::Fn(a), Ty::Fn(b)) = (a.inner(), b.inner()) {
         return fn_abi_same(a, b, t);
     }
+    // `any` and `unknown` (and `Opt` wrapping either) share the identical
+    // `TsValue` tagged representation.
+    if matches!(a.inner(), Ty::Unknown) && matches!(b.inner(), Ty::Unknown) {
+        return true;
+    }
     let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown | Ty::Any);
     if tagged(a) || tagged(b) {
         // Two cells number their members differently, so the same pointer
@@ -2544,6 +2549,11 @@ pub fn member_word_same(a: &Ty, b: &Ty, t: crate::target::Target) -> bool {
 }
 
 pub fn fn_abi_same(a: &FnTy, b: &FnTy, t: crate::target::Target) -> bool {
+    // Converting a non-constructor function to a constructor type must always
+    // go through an adapter that allocates `this` and links the prototype.
+    if b.construct && !a.construct {
+        return false;
+    }
     // A body may declare fewer parameters than the slot passes and the extra
     // ones are simply ignored, which is what a JavaScript callback does and
     // what the calling convention already gives: `t.addEventListener("z", f)`
@@ -2560,16 +2570,23 @@ pub fn fn_abi_same(a: &FnTy, b: &FnTy, t: crate::target::Target) -> bool {
     };
     // Rest containers must agree in layout and element representation, not
     // merely in being pointers. A tuple and an array have different headers.
-    let rest_layout = !a.rest || !b.rest || a.params.last() == b.params.last();
+    let rest_layout = !a.rest
+        || !b.rest
+        || match (a.params.last(), b.params.last()) {
+            (Some(x), Some(y)) if x == y => true,
+            (Some(Ty::Array(xe)), Some(Ty::Array(ye))) => {
+                matches!(xe.inner(), Ty::Unknown) && matches!(ye.inner(), Ty::Unknown)
+            }
+            _ => false,
+        };
     // A receiver is a parameter ahead of the rest, so an entry taking one
     // and an entry taking none are two ABIs however the parameters agree.
-    // `Function` is called with its arguments packed, whatever it holds.
-    a.any == b.any
-        && match (&a.this_param, &b.this_param) {
-            (None, None) => true,
-            (Some(x), Some(y)) => abi_same(x, y, t),
-            _ => false,
-        }
+    let this_same = match (&a.this_param, &b.this_param) {
+        (None, None) => true,
+        (Some(x), Some(y)) => abi_same(x, y, t),
+        _ => false,
+    };
+    this_same
         && a.rest == b.rest
         && rest_layout
         && widths

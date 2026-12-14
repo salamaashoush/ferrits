@@ -317,6 +317,11 @@ pub struct Graph<'a> {
     pub config: crate::config::Config,
     pub compilation: crate::compilation::Compilation,
     pub timing: Timing,
+    /// Per-unit flag indicating that the unit belongs to a dependency package
+    /// whose `package.json` explicitly declares `"sideEffects": false` or a
+    /// `"sideEffects": [...]` pattern list that does not match this unit's
+    /// package-relative path.
+    side_effect_free: Vec<bool>,
 }
 
 impl<'a> Graph<'a> {
@@ -331,6 +336,15 @@ impl<'a> Graph<'a> {
 
     pub fn unit(&self, f: FileId) -> &Unit<'a> {
         &self.units[f as usize]
+    }
+
+    /// Whether `f` is inside a dependency package whose `package.json`
+    /// explicitly declares `"sideEffects": false` or a `"sideEffects": [...]`
+    /// array with no pattern matching `f`. Returns `false` for the entry file,
+    /// user source files in the entry's package, embedded `lib/` files, ambient
+    /// declarations, and any package without an explicit `"sideEffects"` field.
+    pub fn unit_is_side_effect_free(&self, f: FileId) -> bool {
+        self.side_effect_free.get(f as usize).copied().unwrap_or(false)
     }
 
     /// Every file a `new Worker(...)` names, once each and in a stable order.
@@ -1279,6 +1293,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
                 config,
                 compilation,
                 timing: l.timing,
+                side_effect_free: Vec::new(),
             },
             l.errors,
         );
@@ -1427,6 +1442,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
                 config,
                 compilation,
                 timing: l.timing,
+                side_effect_free: Vec::new(),
             },
             l.errors,
         );
@@ -1487,31 +1503,70 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
                 config,
                 compilation,
                 timing: l.timing,
+                side_effect_free: Vec::new(),
             },
             errs,
         );
     }
     match sorted {
-        Ok((order, cycle, cuts)) => (
-            Graph {
-                entry,
-                per_thread: per_thread(&l.units, &cuts),
-                no_unchecked_indexed_access: ts.no_unchecked_indexed_access,
-                workers_by_value,
-                units: l.units,
-                order,
-                cycle,
-                cuts,
-                wasm: l.wasm,
-                addons: l.addons,
-                native_groups,
-                native_bindings,
-                config,
-                compilation,
-                timing: l.timing,
-            },
-            Vec::new(),
-        ),
+        Ok((order, cycle, cuts)) => {
+            let runtime_root = absolute(&crate::runtime_dir());
+            let entry_pkg_root = l
+                .units
+                .get(entry as usize)
+                .and_then(|u| u.path.parent())
+                .map(Path::to_path_buf)
+                .and_then(|p| l.cached_package_root(&p));
+            let side_effect_free: Vec<bool> = (0..l.units.len())
+                .map(|i| {
+                    let fid = i as FileId;
+                    if fid == entry {
+                        return false;
+                    }
+                    let u = &l.units[i];
+                    if u.ambient.is_some()
+                        || u.declaration
+                        || u.path.starts_with(&runtime_root)
+                        || u.path.extension().is_some_and(|e| e == WASM_EXT || e == NODE_EXT)
+                    {
+                        return false;
+                    }
+                    let path = u.path.clone();
+                    let Some(parent) = path.parent() else {
+                        return false;
+                    };
+                    let Some(pkg_root) = l.cached_package_root(parent) else {
+                        return false;
+                    };
+                    if entry_pkg_root.as_deref() == Some(pkg_root.as_path()) {
+                        return false;
+                    }
+                    let se = l.cached_side_effects(&pkg_root);
+                    !exact_path_has_side_effects_in_pkg(&pkg_root, &path, &se)
+                })
+                .collect();
+            (
+                Graph {
+                    entry,
+                    per_thread: per_thread(&l.units, &cuts),
+                    no_unchecked_indexed_access: ts.no_unchecked_indexed_access,
+                    workers_by_value,
+                    units: l.units,
+                    order,
+                    cycle,
+                    cuts,
+                    wasm: l.wasm,
+                    addons: l.addons,
+                    native_groups,
+                    native_bindings,
+                    config,
+                    compilation,
+                    timing: l.timing,
+                    side_effect_free,
+                },
+                Vec::new(),
+            )
+        }
         Err(e) => (
             Graph {
                 units: l.units,
@@ -1529,6 +1584,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
                 config,
                 compilation,
                 timing: l.timing,
+                side_effect_free: Vec::new(),
             },
             vec![e],
         ),

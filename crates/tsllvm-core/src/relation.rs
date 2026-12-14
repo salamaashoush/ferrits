@@ -210,6 +210,9 @@ impl TypeRelation<'_> {
             if !self.type_level && matches!(want.inner(), Ty::Promise(_)) {
                 self.asserted(&Ty::Unknown, want.inner());
             }
+            if !self.type_level && !self.no_views {
+                self.mark_viewed_interfaces(want);
+            }
             return *want != Ty::Never;
         }
         if *got == Ty::Never {
@@ -1872,6 +1875,37 @@ impl TypeRelation<'_> {
     /// assertions (`Primitive` / `Effect` / structural interfaces with methods),
     /// allowing `apply_views` to convert it to `Ty::Iface(s)` for runtime
     /// unboxing via `ts_iface_value`.
+    /// Mark method-bearing structural interfaces narrowed out of `any`/`unknown`
+    /// (directly, inside a union, or as a function's return type) as `viewed`
+    /// (`Ty::Iface`) so they are held behind a witness rather than copied into
+    /// a closed struct (`Ty::Shape`), which would strip subtype fields,
+    /// prototypes, and function identity (e.g. `Context.Service` / `Reference`).
+    fn mark_viewed_interfaces(&self, want: &Ty) {
+        let mut stack = vec![want.clone()];
+        let mut visited = FxHashSet::default();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            match cur.inner() {
+                Ty::Shape(w) if self.can_view_interface(*w) => {
+                    self.viewed.borrow_mut().insert(*w);
+                }
+                Ty::Sum(id) => {
+                    if let Some(sum) = self.a.sums.get(*id as usize) {
+                        for m in &sum.members {
+                            stack.push(m.clone());
+                        }
+                    }
+                }
+                Ty::Fn(sig) => {
+                    stack.push(sig.ret.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn can_view_interface(&self, s: u32) -> bool {
         self.a.viewed.contains(&s)
             || self.viewed.borrow().contains(&s)
@@ -1879,7 +1913,6 @@ impl TypeRelation<'_> {
                 && self.a.shapes.get(s as usize).is_some_and(|sh| {
                     !sh.fields.is_empty()
                         && !sh.null_proto
-                        && sh.brands.is_empty()
                         && !sh.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
                         && (sh.iface || sh.fields.iter().any(|f| matches!(f.ty.inner(), Ty::Fn(_))))
                 })
@@ -1900,6 +1933,23 @@ impl TypeRelation<'_> {
         seen: &mut FxHashSet<(Ty, Ty)>,
     ) -> bool {
         self.value_view(got, want);
+        if matches!(got.inner(), Ty::Unknown | Ty::Any) && !self.type_level && !self.no_views {
+            self.mark_viewed_interfaces(want);
+            return matches!(want.inner(), Ty::Shape(w) if self.viewed.borrow().contains(w));
+        }
+        // Generic factory call returning a function (directly or in an
+        // overload union, e.g. `Context.Service<Self, Shape>()`): keep
+        // method-bearing interfaces returned by the instantiated function as
+        // `Ty::Iface` witnesses rather than closed struct copies.
+        if matches!(want.inner(), Ty::Fn(_))
+            && (matches!(got.inner(), Ty::Fn(_))
+                || matches!(got.inner(), Ty::Sum(id) if self.a.sums[*id as usize].members.iter().any(|m| matches!(m.inner(), Ty::Fn(_)))))
+            && !self.type_level
+            && !self.no_views
+        {
+            self.mark_viewed_interfaces(want);
+            return false;
+        }
         let (Ty::Shape(shape) | Ty::Iface(shape)) = want.inner() else { return false };
         (matches!(got.inner(), Ty::Shape(_) | Ty::Class(_) | Ty::Iface(_))
             || matches!(got.inner(), Ty::Dict(v) if matches!(v.inner(), Ty::Unknown | Ty::Any)))
@@ -2102,6 +2152,9 @@ impl TypeRelation<'_> {
                     self.a.value_views.write().unwrap().insert((ValueProducer::Promise, (**g).clone(), (**w).clone()));
                 }
             }
+        }
+        if matches!(got, Ty::Unknown | Ty::Any) && !self.type_level && !self.no_views {
+            self.mark_viewed_interfaces(want);
         }
         if self.tag_names(got, want) {
             return Some(Asserted::Tagged);
@@ -2367,11 +2420,21 @@ impl TypeRelation<'_> {
             // into `Sum([Iface(None), Iface(Some)])`) always pick their own arm.
             (g, Ty::Sum(_)) if !matches!(g, Ty::Sum(_) | Ty::Union(_) | Ty::Unknown | Ty::Any | Ty::Described) => {
                 let mut fallback = None;
-                for member in self
+                let candidates: Vec<Ty> = self
                     .members_of(want)
                     .into_iter()
                     .filter(|member| !matches!(member, Ty::Described | Ty::Null | Ty::Undef))
-                {
+                    // A class whose literal discriminant names another arm is
+                    // never read as this one, however it would be erased into
+                    // it: `FailureImpl` under `Success<never, undefined> |
+                    // Failure<never, undefined>` is the `Failure`.
+                    .filter(|member| self.a.class_discriminants(g, member) != Some(false))
+                    .collect();
+                // An arm the class's discriminants name outright comes first.
+                let named = candidates.iter().position(|m| self.a.class_discriminants(g, m) == Some(true));
+                let ordered = named.into_iter().map(|i| candidates[i].clone())
+                    .chain(candidates.iter().enumerate().filter(|(i, _)| Some(*i) != named).map(|(_, m)| m.clone()));
+                for member in ordered {
                     if let Some(read) = self.asserted_in(g, &member, seen) {
                         if !matches!(read, Asserted::Erased(_)) {
                             return Some(Asserted::Into(member, Box::new(read)));
@@ -2481,6 +2544,15 @@ impl TypeRelation<'_> {
                 {
                     self.viewed.borrow_mut().insert(*g);
                 }
+                self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
+            }
+            // A view whose runtime object may be a function (e.g. Effect's
+            // `Context.Service` / `Reference` wrapping `KeyClass`) asserted to
+            // a function signature: erase through `unknown` and unbox.
+            (Ty::Iface(_), Ty::Fn(_))
+                if self.compatible(got, &Ty::Unknown)
+                    && self.asserted_in(&Ty::Unknown, want, seen).is_some() =>
+            {
                 self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
             }
             _ => None,
@@ -2603,17 +2675,19 @@ impl TypeRelation<'_> {
             return !narrowing && sh.fields.iter().all(|f| self.module_lacks(module, i, f).is_none());
         }
         // A type whose members are all optional is `tsc`'s weak type, and a
-        // primitive sharing none of its names is not one of it: TS2559. Taken
-        // as one, `number | DOMPointInit` held its number as a witness of the
-        // interface and the module did not assemble.
-        let primitive = matches!(
+        // primitive or builtin object sharing none of its names is not one of
+        // it: TS2559. Taken as one, `number | DOMPointInit` held its number as
+        // a witness of the interface and `Buffer` / `Promise` matched options
+        // bags like `SetKeepAliveOptions` / `ListenOptions` / `NetConnectOpts`.
+        let weak_subject = matches!(
             got.inner().widen_lits(),
             Ty::Num | Ty::Str | Ty::Bool | Ty::BigInt | Ty::Symbol
-        );
+        ) || crate::api::surface_of(&got.inner().widen_lits()).is_some();
         if !narrowing
-            && primitive
+            && weak_subject
             && !sh.fields.is_empty()
-            && sh.fields.iter().all(|f| f.ty.is_opt())
+            && sh.index_value.is_none()
+            && sh.fields.iter().all(|f| f.optional || f.ty.is_opt())
             && !sh.fields.iter().any(|f| self.declares(got, &f.name))
         {
             return false;

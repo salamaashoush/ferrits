@@ -1543,6 +1543,11 @@ typedef struct TsMap {
   // NULL for string-only dicts/maps so they pay zero extra allocations and
   // symbol keys never appear in `Object.keys` or `for...in`.
   struct TsMap *symbols;
+  // Dynamic prototype chain link for objects created via `new fn()` /
+  // `Object.create(proto)` / `Object.setPrototypeOf(obj, proto)`, stored as an
+  // owned tagged `unknown` value (`NULL` means default `%Object.prototype%` or
+  // null-proto when bit 0 of `flags` is set).
+  void *proto;
   MapEntry inline_entries[TS_MAP_INLINE];
   uint32_t inline_index[2 * TS_MAP_INLINE];
 } TsMap;
@@ -1860,7 +1865,14 @@ static int32_t map_kind(int32_t key_kind, const TsElemOps *kops,
 }
 
 void tsi_map_null_proto(TsMap *m) { __atomic_fetch_or(&m->flags, 1u, __ATOMIC_RELAXED); }
-void ts_map_set_null_proto(TsMap *m) { tsi_map_null_proto(m); }
+void ts_map_set_null_proto(TsMap *m) {
+  if (!m) return;
+  if (m->proto) {
+    if (tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop(m->proto);
+    m->proto = NULL;
+  }
+  tsi_map_null_proto(m);
+}
 int32_t ts_map_is_null_proto(const TsMap *m) { return (int32_t)(__atomic_load_n(&m->flags, __ATOMIC_RELAXED) & 1u); }
 
 // A table made to hold nothing, a record of `never`, taking the operations
@@ -1870,7 +1882,12 @@ void ts_map_adopt_values(TsMap *m, const TsElemOps *vops) {
   if (m->vops == vops) return;
   if (m->len != 0 || (m->symbols && m->symbols->len != 0)) trap("a record of nothing holds something");
   m->vops = vops;
-  m->kind = (int32_t)((uint32_t)map_kind(m->key_kind, m->kops, vops) | ((uint32_t)m->kind & TS_IN_REGION));
+  uint32_t keep = (uint32_t)m->kind & TS_IN_REGION;
+  if (m->proto && m->rc != TS_RC_PERSISTENT && tsi_unknown_ops
+      && tsi_child_of(m->proto, tsi_unknown_ops->child)) {
+    keep |= TS_TRACED;
+  }
+  m->kind = (int32_t)((uint32_t)map_kind(m->key_kind, m->kops, vops) | keep);
   if (m->symbols) ts_map_adopt_values(m->symbols, vops);
 }
 
@@ -1890,6 +1907,7 @@ TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops
   m->property_get = NULL;
   m->query = NULL;
   m->symbols = NULL;
+  m->proto = NULL;
   m->poisoned = 0;
   m->iterators = 0;
   if (key_kind == TS_MAP_KEY_STR) {
@@ -1927,6 +1945,10 @@ static void map_region_release(void *p) {
     ts_map_drop(m->symbols);
     m->symbols = NULL;
   }
+  if (m->proto) {
+    if (tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop(m->proto);
+    m->proto = NULL;
+  }
 }
 
 TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops, int32_t closed) {
@@ -1942,6 +1964,7 @@ TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, cons
   m->property_get = NULL;
   m->query = NULL;
   m->symbols = NULL;
+  m->proto = NULL;
   m->poisoned = 0;
   m->iterators = 0;
   // The region's bytes arrive zeroed, so the inline entries are ready for
@@ -2813,6 +2836,7 @@ void ts_map_dup(TsMap *m) {
 // buffering empty maps and transient primitive-valued records.
 static inline int map_has_traced_child(const TsMap *m) {
   if (m->symbols && child_is_live_traced((TsCounted *)m->symbols)) return 1;
+  if (m->proto && tsi_unknown_ops && unknown_is_live_traced(m->proto, tsi_unknown_ops->child)) return 1;
   if (m->len == 0) return 0;
   if (m->used > 16) return 1;
   if (__builtin_expect(!m->poisoned && m->key_kind == TS_MAP_KEY_STR && m->vops && m->vops->any == TSI_ANY_UNKNOWN, 1)) {
@@ -2853,7 +2877,7 @@ __attribute__((noinline)) static void map_maybe_buffer(TsMap *m) {
 __attribute__((noinline)) static void map_free(TsMap *m) {
   MapEntry *entries = m->entries;
   const int64_t used = m->used;
-  if (__builtin_expect(used == 0 && !m->symbols && !((uint32_t)m->kind & TS_BUFFERED)
+  if (__builtin_expect(used == 0 && !m->symbols && !m->proto && !((uint32_t)m->kind & TS_BUFFERED)
                        && (!entries || entries == m->inline_entries)
                        && (m->index == map_no_index || m->index == m->inline_index), 0)) {
 #ifdef TS_RC_CHECK
@@ -2924,6 +2948,10 @@ __attribute__((noinline)) static void map_free(TsMap *m) {
     ts_map_drop(m->symbols);
     m->symbols = NULL;
   }
+  if (m->proto) {
+    if (tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop(m->proto);
+    m->proto = NULL;
+  }
   if ((uint32_t)m->kind & TS_BUFFERED) {
     tsi_cycle_free((TsCounted *)m);
   } else if (__builtin_expect((!m->entries || m->entries == m->inline_entries)
@@ -2965,6 +2993,7 @@ void tsi_map_free_blocks(TsMap *m) {
   m->entries = NULL;
   m->index = NULL;
   m->symbols = NULL;
+  m->proto = NULL;
 #ifdef TS_RC_CHECK
   memset(m, TS_POISON, sizeof(TsMap));
 #endif
@@ -2973,6 +3002,7 @@ void tsi_map_free_blocks(TsMap *m) {
 
 void tsi_map_trace(TsMap *m, TsTrace *t) {
   if (m->symbols) tsi_trace_push(t, (TsCounted *)m->symbols);
+  if (m->proto && tsi_unknown_ops) tsi_trace_push(t, tsi_child_of(m->proto, tsi_unknown_ops->child));
   for (int64_t i = 0; i < m->used; i++) {
     MapEntry *e = &m->entries[i];
     if (!e->live) continue;
@@ -3005,6 +3035,10 @@ void tsi_map_release(TsMap *m) {
   if (m->symbols) {
     map_release_untraced(m->symbols, &ts_elem_map);
     m->symbols = NULL;
+  }
+  if (m->proto) {
+    map_release_untraced(m->proto, tsi_unknown_ops);
+    m->proto = NULL;
   }
 }
 
@@ -3042,12 +3076,79 @@ int32_t ts_map_values_are(TsMap *m, const TsElemOps *vops) {
   return m->vops == vops;
 }
 
-void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
-  (void)argc;
-  TsMap *m = value;
-  if (m->property_get) return m->property_get(m, name, 1);
-  uint64_t *slot = ts_map_slot(m, 0, name);
-  if (!slot) return NULL;
+typedef void *(*TsMapProtoGet)(void *proto, TsString *name, void *receiver);
+static TsMapProtoGet map_proto_get_cb = NULL;
+static TsPropertyHas map_proto_has_cb = NULL;
+
+static inline TsMap *map_proto_as_rec(void *u) {
+  if (!u || !tsi_unknown_ready()) return NULL;
+#if TSI_NUM_INLINE
+  if ((uintptr_t)u & TSI_NUM_MARK) return NULL;
+#endif
+  if (tsi_unknown_slot[(uintptr_t)u & 7] != TSI_UNK_REC) return NULL;
+  return (TsMap *)((uintptr_t)u & ~(uintptr_t)7);
+}
+
+void ts_map_set_proto(TsMap *m, void *proto, void *get_cb, void *has_cb) {
+  if (get_cb) __atomic_store_n(&map_proto_get_cb, (TsMapProtoGet)get_cb, __ATOMIC_RELAXED);
+  if (has_cb) __atomic_store_n(&map_proto_has_cb, (TsPropertyHas)has_cb, __ATOMIC_RELAXED);
+  if (!m) return;
+  if (!ts_is_js_object(proto)) return;
+  void *cur = proto;
+  for (;;) {
+    TsMap *pm = map_proto_as_rec(cur);
+    if (!pm) break;
+    if (pm == m) tsi_throw_named("TypeError", "Cyclic __proto__ value");
+    cur = pm->proto;
+  }
+  if (tsi_unknown_ops && tsi_unknown_ops->dup) tsi_unknown_ops->dup(proto);
+  if (m->proto && tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop(m->proto);
+  m->proto = proto;
+  __atomic_fetch_and(&m->flags, ~1u, __ATOMIC_RELAXED);
+  if (m->rc != TS_RC_PERSISTENT && tsi_unknown_ops
+      && tsi_child_of(proto, tsi_unknown_ops->child)) {
+    m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
+  }
+}
+
+void *ts_map_get_proto(TsMap *m) {
+  if (!m || !m->proto) return NULL;
+  if (tsi_unknown_ops && tsi_unknown_ops->dup) tsi_unknown_ops->dup(m->proto);
+  return m->proto;
+}
+
+int32_t ts_map_proto_has(TsMap *m, TsString *name) {
+  if (!m || !m->proto) return -1;
+  void *cur = m->proto;
+  for (;;) {
+    TsMap *pm = map_proto_as_rec(cur);
+    if (!pm) break;
+    if (ts_map_has_str(pm, name)) return 1;
+    if (pm->proto) {
+      cur = pm->proto;
+      continue;
+    }
+    return ts_map_is_null_proto(pm) ? 0 : -1;
+  }
+  if (!cur) return -1;
+  TsPropertyHas cb = __atomic_load_n(&map_proto_has_cb, __ATOMIC_RELAXED);
+  if (cb) return cb(cur, name, 1) != 0 ? 1 : 0;
+  return 0;
+}
+
+int32_t tsi_map_proto_has_sym(TsMap *m, void *sym) {
+  if (!m || !m->proto) return 0;
+  void *cur = m->proto;
+  for (;;) {
+    TsMap *pm = map_proto_as_rec(cur);
+    if (!pm) break;
+    if (pm->symbols && ts_map_slot(pm->symbols, 0, (TsString *)sym) != NULL) return 1;
+    cur = pm->proto;
+  }
+  return 0;
+}
+
+static void *map_read_property_slot(TsMap *m, uint64_t *slot) {
   if (m->vops && m->vops->any != TSI_ANY_UNKNOWN && ts_map_values_boxable(m))
     return (void *)(uintptr_t)ts_map_slot_unknown(m, slot);
   tsi_unknown_record_check(m);
@@ -3055,6 +3156,34 @@ void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
   memcpy(&result, slot, sizeof result);
   if (m->vops->dup) m->vops->dup(result);
   return result;
+}
+
+void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
+  (void)argc;
+  TsMap *m = value;
+  if (m->property_get) return m->property_get(m, name, 1);
+  uint64_t *slot = ts_map_slot(m, 0, name);
+  if (slot) return map_read_property_slot(m, slot);
+  if (__builtin_expect(m->proto != NULL, 0)) {
+    void *cur = m->proto;
+    for (;;) {
+      TsMap *pm = map_proto_as_rec(cur);
+      if (!pm) break;
+      uint64_t *pslot = ts_map_slot(pm, 0, name);
+      if (pslot) return map_read_property_slot(pm, pslot);
+      cur = pm->proto;
+    }
+    if (cur) {
+      TsMapProtoGet cb = __atomic_load_n(&map_proto_get_cb, __ATOMIC_RELAXED);
+      if (cb) {
+        // `tsi_unknown` only tags the pointer without allocating or altering RC,
+        // and `cb` borrows `recv` under the standard calling convention.
+        void *recv = tsi_unknown(m, TSI_UNK_REC);
+        return cb(cur, name, recv);
+      }
+    }
+  }
+  return NULL;
 }
 // The same table under a second name, because a `Record<string, T>` and a
 // `Map<K, V>` are one runtime object under two types and only the first is
@@ -3154,6 +3283,7 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   d->property_get = m->property_get;
   d->query = m->query;
   d->symbols = NULL;
+  d->proto = NULL;
   d->iterators = 0;
   d->poisoned = 0;
   d->entries = NULL;
@@ -4016,6 +4146,23 @@ void *ts_array_unknown_at(void *value, int64_t index) {
   uint64_t out = 0;
   ts_array_unknown_next(value, index, &out);
   return (void *)(uintptr_t)out;
+}
+
+// Convert any `TsArray` to a `TsArray` of `unknown` slots (zero-copy dup when
+// the array already holds `TSI_ANY_UNKNOWN` elements, boxing elements otherwise).
+TsArray *ts_array_as_unknown(TsArray *a) {
+  if (a && a->eops && a->eops->any == TSI_ANY_UNKNOWN) {
+    ts_array_dup(a);
+    return a;
+  }
+  TsArray *out = ts_array_new(TS_PTR, a ? a->len : 0, tsi_unknown_ops);
+  if (a) {
+    for (int64_t i = 0; i < a->len; i++) {
+      void *v = ts_array_unknown_at(a, i);
+      ts_store_ptr(ts_array_push_slot(out), v);
+    }
+  }
+  return out;
 }
 
 [[noreturn]] void ts_not_iterable(void) { tsi_throw_named("TypeError", "value is not iterable"); }

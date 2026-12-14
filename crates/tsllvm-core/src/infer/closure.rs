@@ -550,6 +550,22 @@ impl<'a> Infer<'a> {
         // rather than captured from the frame around.
         this_param: Option<Ty>,
     ) -> Ty {
+        self.tc_lambda_named(node, params, body, ret_ann, is_async, hint, function_kind, this_param, None)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn tc_lambda_named(
+        &mut self,
+        node: NodeId,
+        params: &'a FormalParameters<'a>,
+        body: LamBody<'a>,
+        ret_ann: Option<&'a TSTypeAnnotation<'a>>,
+        is_async: bool,
+        hint: Option<&Ty>,
+        function_kind: crate::ty::FunctionKind,
+        this_param: Option<Ty>,
+        self_sym: Option<SymbolId>,
+    ) -> Ty {
         let is_arrow = function_kind == crate::ty::FunctionKind::Arrow;
         let forced = self.forced_params.take();
         // Contextual typing: `xs.map(x => x * 2)` gets `x: number` from the
@@ -899,6 +915,47 @@ impl<'a> Infer<'a> {
             Some(Ty::Awaitable(t)) => Some((**t).clone()),
             _ => None,
         };
+        let names = body.reads_arguments();
+        let reads_arguments = !is_arrow && names;
+        let mut min = match (spread, &hint_fn) {
+            (Some(_), Some(f)) => f.min_args.max(crate::infer::decl::type_min_args(params, ptys.len())),
+            _ => crate::infer::decl::type_min_args(params, ptys.len()),
+        };
+        // In JS units, untyped functions routinely implement default parameters
+        // via body checks (`void 0 === t && (t = 0)`) after transpilation;
+        // trailing `any`/optional parameters accept omitted arguments as `undefined`.
+        if self.graph.unit(self.file).program.source_type.is_javascript()
+            && hint_fn.is_none()
+            && spread.is_none()
+        {
+            while min > 0 {
+                let p_ann = params.items.get(min - 1).and_then(|it| it.type_annotation.as_ref());
+                let p_ty = ptys.get(min - 1);
+                if p_ann.is_none() && p_ty.is_some_and(|t| matches!(t, Ty::Any) || t.is_opt()) {
+                    min -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let rest = super::argument_tail(&mut ptys, params.rest.is_some() && spread.is_none(), reads_arguments);
+        // A named function expression binds its own name inside its own body.
+        // Pre-bind with contextual parameters before `body_return_ty` so
+        // recursive calls inside an unannotated body see the function's
+        // parameter types and `void` (which `join_returns` ignores).
+        if declared_ret.is_none()
+            && let Some(sym) = self_sym
+        {
+            let prelim_outer = match (is_generator, is_async) {
+                (true, false) => Ty::Gen(Arc::new(yields.clone()), Arc::new(Ty::Void), Arc::new(sent.clone())),
+                (true, true) => Ty::AsyncGen(Arc::new(yields.clone())),
+                (false, true) => Ty::Promise(Arc::new(Ty::Void)),
+                (false, false) => Ty::Void,
+            };
+            let mut prelim_fty = crate::ty::FnTy::with_rest(ptys.clone(), prelim_outer, min, rest);
+            prelim_fty.this_param = this_param.clone().map(Arc::new);
+            self.set_var_ty(sym, Ty::Fn(Arc::new(prelim_fty)));
+        }
         let ret = match declared_ret {
             Some(t) => t,
             None => match &body {
@@ -937,6 +994,13 @@ impl<'a> Infer<'a> {
             (false, true) => Ty::Promise(Arc::new(inner_ret.clone())),
             (false, false) => inner_ret.clone(),
         };
+        // Bind (or update) the named function expression's own symbol with its
+        // finalized signature before checking its body.
+        if let Some(sym) = self_sym {
+            let mut self_fty = crate::ty::FnTy::with_rest(ptys.clone(), outer_ret.clone(), min, rest);
+            self_fty.this_param = this_param.clone().map(Arc::new);
+            self.set_var_ty(sym, Ty::Fn(Arc::new(self_fty)));
+        }
         // The same check a named function gets. Without it a lambda whose
         // return type came from the hint rather than from its own body -- which
         // is every callback -- could fall off the end, and the builder emits an
@@ -966,30 +1030,6 @@ impl<'a> Infer<'a> {
 
         let n = self.lambda_n;
         self.lambda_n += 1;
-        let names = body.reads_arguments();
-        let reads_arguments = !is_arrow && names;
-        let mut min = match (spread, &hint_fn) {
-            (Some(_), Some(f)) => f.min_args.max(crate::infer::decl::type_min_args(params, ptys.len())),
-            _ => crate::infer::decl::type_min_args(params, ptys.len()),
-        };
-        // In JS units, untyped functions routinely implement default parameters
-        // via body checks (`void 0 === t && (t = 0)`) after transpilation;
-        // trailing `any`/optional parameters accept omitted arguments as `undefined`.
-        if self.graph.unit(self.file).program.source_type.is_javascript()
-            && hint_fn.is_none()
-            && spread.is_none()
-        {
-            while min > 0 {
-                let p_ann = params.items.get(min - 1).and_then(|it| it.type_annotation.as_ref());
-                let p_ty = ptys.get(min - 1);
-                if p_ann.is_none() && p_ty.is_some_and(|t| matches!(t, Ty::Any) || t.is_opt()) {
-                    min -= 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        let rest = super::argument_tail(&mut ptys, params.rest.is_some() && spread.is_none(), reads_arguments);
         let np = ptys.len();
         let scope = self.scope;
         self.a.lambdas.insert(
@@ -1084,6 +1124,16 @@ impl<'a> Infer<'a> {
             let named: Vec<SymbolId> = caps.iter().copied().filter(|c| family.contains(c)).collect();
             caps.retain(|c| !family.contains(c));
             self.a.family_refs.insert((self.scope, node), named);
+        } else if let Some(sym) = self_sym {
+            // A self-referential named function expression forms a one-member
+            // family so its environment carries the founder slot ahead of its
+            // captures; non-self-referential ones stay plain `ClosureKind::Fresh`.
+            if caps.contains(&sym) {
+                caps.retain(|c| *c != sym);
+                self.a.family_refs.insert((self.scope, node), vec![sym]);
+            } else {
+                self.a.family_refs.remove(&(self.scope, node));
+            }
         }
         // A captured variable that is also assigned must be shared, not copied,
         // so it moves into a heap cell that both frames point at. Assigned

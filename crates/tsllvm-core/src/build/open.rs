@@ -1719,7 +1719,16 @@ impl<'a> Builder<'a> {
                             &whole,
                             None,
                             join,
-                            |_, t| matches!(t, Ty::Shape(_) | Ty::Class(_) | Ty::TypedArray(_) | Ty::Fn(_)),
+                            |_, t| {
+                                matches!(
+                                    t,
+                                    Ty::Shape(_)
+                                        | Ty::Class(_)
+                                        | Ty::TypedArray(_)
+                                        | Ty::Fn(_)
+                                        | Ty::Module(crate::loader::Dep::Builtin("globalThis"))
+                                )
+                            },
                             |b, object, holder| {
                                 match holder {
                                     Ty::TypedArray(prim) if !prim.is_big() => {
@@ -1812,6 +1821,16 @@ impl<'a> Builder<'a> {
                                         let call = b.rt_call(
                                             "ts_function_property_set",
                                             vec![object, key.clone(), value.clone(), Operand::Const(Const::ElemOps(Ty::Unknown))],
+                                            Ty::Void,
+                                            Repr::Int,
+                                        );
+                                        b.emit(StmtKind::Eval(call));
+                                    }
+                                    Ty::Module(crate::loader::Dep::Builtin("globalThis")) => {
+                                        let rec = b.global_record(&Ty::Unknown)?;
+                                        let call = b.rt_call(
+                                            "ts_map_set_str_unknown",
+                                            vec![rec, key.clone(), value.clone()],
                                             Ty::Void,
                                             Repr::Int,
                                         );

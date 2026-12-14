@@ -1549,6 +1549,9 @@ impl<'a> Infer<'a> {
                 {
                     return got;
                 }
+                if matches!(want, Ty::Any) {
+                    let _ = self.compatible(&got, &Ty::Unknown);
+                }
                 // A widening is an assignment written the other way round: a
                 // member as its sum, a subclass as its base, anything as an
                 // `unknown`. The conversion is the one an assignment would
@@ -1625,7 +1628,7 @@ impl<'a> Infer<'a> {
                     && !self.rebrand(&got, &want)
                     && !self.narrows_from_any(&got, &want)
                     && !self.asserted_layout(&got, &want)
-                    && !(matches!(got.inner(), Ty::Iface(_) | Ty::Shape(_)) && self.compatible(&want, &got))
+                    && !(matches!(got.inner(), Ty::Iface(_) | Ty::Shape(_)) && !matches!(want, Ty::Any) && self.compatible(&want, &got))
                     // Everything else an assertion reads is one rule, which
                     // the builder asks again to make the reading.
                     && self.type_relation().asserted(&got, &want).is_none()
@@ -3231,27 +3234,10 @@ impl<'a> Infer<'a> {
                 // A named function expression binds its own name inside its
                 // own body, which is how `function fact(n) { ... fact(n-1) }`
                 // recurses without anything outside it having a name for it.
-                // The binding is made from the signature rather than from what
-                // `tc_lambda` works out, because the body being typed is what
-                // needs it and `tc_lambda` is what types the body.
-                //
-                // The MIR builder cannot lower the call yet -- a closure
-                // referring to itself is an environment holding a pointer to
-                // itself -- and it refuses there by name. Typing it here is
-                // what makes that refusal the one a reader sees, instead of
-                // "`number` is not callable" from a symbol nothing had bound.
-                if let Some(id) = &f.id
-                    && let Some(sym) = self.binding_sym(id)
-                    && !self.a.var_ty.contains_key(&sym)
-                {
-                    let params = self.param_types(&f.params);
-                    let ret = match &f.return_type {
-                        Some(a) => self.resolve(&a.type_annotation),
-                        None => Ty::Void,
-                    };
-                    let t = Ty::Fn(Arc::new(crate::ty::FnTy::new(params, ret)));
-                    self.a.var_ty.insert(sym, t);
-                }
+                // `tc_lambda_named` binds `self_sym` once contextual parameter
+                // types and the return type are resolved, and records a
+                // one-member family when the body references itself.
+                let self_sym = f.id.as_ref().and_then(|id| self.binding_sym(id));
                 // A receiver the function declares, or the one the position
                 // calls it with where its body reads `this`: a reviver is
                 // handed the holder of each value, and says so by nothing but
@@ -3263,7 +3249,7 @@ impl<'a> Infer<'a> {
                     _ => None,
                 });
                 self.in_own_type_params(f.type_parameters.as_deref(), |me| {
-                    me.tc_lambda(
+                    me.tc_lambda_named(
                         e.node_id(),
                         &f.params,
                         LamBody::Block(b),
@@ -3272,6 +3258,7 @@ impl<'a> Infer<'a> {
                         hint,
                         GenericSyntax::Fn(f).function_kind(),
                         this_param,
+                        self_sym,
                     )
                 })
             }
@@ -3633,7 +3620,11 @@ impl<'a> Infer<'a> {
                         let ObjectPropertyKind::SpreadProperty(sp) = prop else { continue };
                         let (from, conditional) = self.spread_source(&sp.argument, want.as_ref());
                         if conditional {
-                            self.a.conditional_spreads.insert(sp.argument.node_id());
+                            if self.scope != 0 {
+                                self.a.scoped_conditional_spreads.insert((self.scope, sp.argument.node_id()));
+                            } else {
+                                self.a.conditional_spreads.insert(sp.argument.node_id());
+                            }
                         }
                         spread_types.push((at_prop, from.clone()));
                         if let Ty::Class(name) = from.inner() {
@@ -3659,7 +3650,11 @@ impl<'a> Infer<'a> {
                         if self.spreads_whatever(&from)
                             && let Some(w) = named.as_ref()
                         {
-                            self.a.dynamic_spreads.insert(sp.argument.node_id());
+                            if self.scope != 0 {
+                                self.a.scoped_dynamic_spreads.insert((self.scope, sp.argument.node_id()));
+                            } else {
+                                self.a.dynamic_spreads.insert(sp.argument.node_id());
+                            }
                             for declared in &w.fields {
                                 if !fields.iter().any(|g| g.name == declared.name) {
                                     fields.push(declared.clone());
@@ -3697,7 +3692,11 @@ impl<'a> Infer<'a> {
                                     && let Some(w) = named.as_ref()
                                     && self.compatible(&from, &Ty::Unknown)
                                 {
-                                    self.a.dynamic_spreads.insert(sp.argument.node_id());
+                                    if self.scope != 0 {
+                                        self.a.scoped_dynamic_spreads.insert((self.scope, sp.argument.node_id()));
+                                    } else {
+                                        self.a.dynamic_spreads.insert(sp.argument.node_id());
+                                    }
                                     for declared in &w.fields {
                                         if !fields.iter().any(|g| g.name == declared.name) {
                                             fields.push(declared.clone());
@@ -3734,7 +3733,11 @@ impl<'a> Infer<'a> {
                         // mark it as a conditional spread so the builder guards on
                         // nullishness and marks unoverwritten fields optional.
                         let conditional = if from.is_opt() {
-                            self.a.conditional_spreads.insert(sp.argument.node_id());
+                            if self.scope != 0 {
+                                self.a.scoped_conditional_spreads.insert((self.scope, sp.argument.node_id()));
+                            } else {
+                                self.a.conditional_spreads.insert(sp.argument.node_id());
+                            }
                             true
                         } else {
                             conditional
@@ -4651,7 +4654,20 @@ impl<'a> Infer<'a> {
             Ty::Fn(sig) => sig.this_param.as_deref().filter(|t| **t != Ty::Unknown).cloned(),
             _ => None,
         });
-        let this_param = self.declared_this(f).or(contextual).unwrap_or_else(|| this_ty.clone());
+        // An explicit `this: void` / `this: unknown` parameter, or a method
+        // whose body never reads `this`, must not force `this_ty` onto the
+        // receiver: prototype objects (`Object.setPrototypeOf(fn, Proto)`)
+        // invoke such methods with arbitrary receivers, and forcing `this_ty`
+        // would emit a runtime receiver cast in `fn_adapter_body`.
+        let this_param = if let Some(tp) = self.declared_this(f) {
+            tp
+        } else if f.this_param.is_some() {
+            Ty::Unknown
+        } else if !crate::infer::closure::reads_this(&LamBody::Block(b)) {
+            contextual.unwrap_or(Ty::Unknown)
+        } else {
+            contextual.unwrap_or_else(|| this_ty.clone())
+        };
         self.in_own_type_params(f.type_parameters.as_deref(), |me| {
             me.tc_lambda(
                 f.node_id(),
@@ -5486,7 +5502,7 @@ impl<'a> Infer<'a> {
                 }
                 if let Some(receiver) = self.cast_property_member(&m.object, m.node_id()) {
                     if matches!(receiver.inner(), Ty::Fn(_)) {
-                        self.check_function_property(m.property.name.as_str(), m.span);
+                        self.check_function_property_write(m.property.name.as_str(), m.span);
                     }
                     return Ty::Unknown;
                 }
@@ -5604,7 +5620,7 @@ impl<'a> Infer<'a> {
                 if let Some(receiver) = self.cast_property_member(&m.object, m.node_id()) {
                     let (_, name) = self.keyed_name(&m.expression);
                     if let Some(name) = name {
-                        if matches!(receiver.inner(), Ty::Fn(_)) { self.check_function_property(&name, m.span); }
+                        if matches!(receiver.inner(), Ty::Fn(_)) { self.check_function_property_write(&name, m.span); }
                         return Ty::Unknown;
                     }
                     // No statically known key (e.g. `(cont as any)[symbol] = cont`):
@@ -6846,6 +6862,13 @@ impl<'a> Infer<'a> {
         // or inherited methods. Do not report those existing properties as
         // absent until their descriptors participate in this lookup.
         if crate::api::function_property_needs_descriptor(name)
+        {
+            self.err(span, "intrinsic function properties require their property descriptors");
+        }
+    }
+
+    fn check_function_property_write(&mut self, name: &str, span: Span) {
+        if crate::api::function_property_write_needs_descriptor(name)
         {
             self.err(span, "intrinsic function properties require their property descriptors");
         }

@@ -159,6 +159,7 @@ void ts_exc_release(void *hdr) {
 // no cleanup clause, so what it caught is thrown again from here and the
 // search for a handler starts over one frame further out.
 [[noreturn]] void ts_exc_rethrow(void *hdr) {
+  tsi_method_this_clear();
 #ifdef __wasm__
   __builtin_wasm_throw(0, hdr);
 #else
@@ -555,6 +556,7 @@ void *tsi_error_strings(const char *type, TsString *name, TsString *message) {
 }
 
 [[noreturn]] void ts_throw(void *exc, const TsElemOps *ops) {
+  tsi_method_this_clear();
   tsi_exc = exc;
   tsi_exc_ops = ops;
   TsExc *e = aligned_alloc(16, TS_EXC_BLOCK);
