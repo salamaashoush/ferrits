@@ -8,6 +8,18 @@ typedef struct TsIter TsIter;
 typedef struct TsMap TsMap;
 
 TsArray *ts_array_new(int64_t elem_size, int64_t len, const TsElemOps *eops);
+TsArray *ts_array_view_new(TsArray *backing,
+                           void *(*read_ptr)(TsArray *, int64_t),
+                           void (*write_ptr)(TsArray *, int64_t, void *),
+                           const TsElemOps *eops);
+int64_t ts_array_view_len(TsArray *a);
+void *ts_array_view_get(TsArray *a, int64_t index);
+void ts_array_view_set(TsArray *a, int64_t index, void *val);
+void ts_array_view_push(TsArray *a, void *val);
+void ts_array_view_unshift(TsArray *a, void *val);
+void ts_array_view_insert(TsArray *a, double at, void *val);
+void *ts_array_view_pop(TsArray *a);
+void *ts_array_view_shift(TsArray *a);
 void ts_array_dup(TsArray *a);
 void ts_array_drop(TsArray *a);
 void *ts_array_push_slot(TsArray *a);

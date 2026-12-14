@@ -2181,6 +2181,25 @@ impl TypeRelation<'_> {
             (Ty::Array(g), Ty::Array(w)) | (Ty::Dict(g), Ty::Dict(w)) => {
                 self.asserted_in(g, w, seen).map(|r| Asserted::Each(Box::new(r)))
             }
+            (Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_), Ty::ArrayMin(w_arr, min)) => {
+                let g_arr = match got {
+                    Ty::ArrayMin(a, _) => a.as_ref(),
+                    Ty::OpenTuple(o) => &o.array,
+                    _ => got,
+                };
+                self.asserted_in(g_arr, w_arr, seen).map(|r| Asserted::MinLen(*min, Box::new(r)))
+            }
+            (Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_), Ty::OpenTuple(w_ot)) => {
+                let g_arr = match got {
+                    Ty::ArrayMin(a, _) => a.as_ref(),
+                    Ty::OpenTuple(o) => &o.array,
+                    _ => got,
+                };
+                self.asserted_in(g_arr, &w_ot.array, seen)
+                    .map(|r| Asserted::MinLen(w_ot.min_len, Box::new(r)))
+            }
+            (Ty::ArrayMin(g_arr, _), Ty::Array(_)) => self.asserted_in(g_arr, want, seen),
+            (Ty::OpenTuple(g_ot), Ty::Array(_)) => self.asserted_in(&g_ot.array, want, seen),
             (Ty::Array(g), Ty::Tuple(parts)) => {
                 parts.iter().map(|part| self.asserted_in(g, part, seen)).collect::<Option<Vec<_>>>().map(Asserted::Positions)
             }
@@ -2546,6 +2565,23 @@ impl TypeRelation<'_> {
                 }
                 self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
             }
+            // A view (or interface shape before `apply_views`) whose underlying
+            // runtime object may be an instance of `Class` (e.g. `Fiber<A, E>`
+            // as `FiberImpl<A, E>` where `FiberImpl` has a single self-erased
+            // layout `FiberImpl$unknown.unknown`): erase through `unknown` and
+            // check the class tag at runtime.
+            (Ty::Iface(_) | Ty::Shape(_), Ty::Class(_))
+                if self.narrowing_view_in(want, got, seen)
+                    && self.compatible(got, &Ty::Unknown)
+                    && self.asserted_in(&Ty::Unknown, want, seen).is_some() =>
+            {
+                if let Ty::Shape(g) = got
+                    && self.can_view_interface(*g)
+                {
+                    self.viewed.borrow_mut().insert(*g);
+                }
+                self.asserted_in(&Ty::Unknown, want, seen).map(|read| Asserted::Erased(Box::new(read)))
+            }
             // A view whose runtime object may be a function (e.g. Effect's
             // `Context.Service` / `Reference` wrapping `KeyClass`) asserted to
             // a function signature: erase through `unknown` and unbox.
@@ -2630,25 +2666,7 @@ impl TypeRelation<'_> {
             return Some(t);
         }
         if let Ty::Fn(sig) = got.inner() {
-            if let Some(s) = sig.properties
-                && let Some(sh) = self.a.shapes.get(s as usize)
-                && let Some(t) = sh.field(name).map(|(_, f)| f.ty.clone()).or_else(|| sh.accessed(name))
-            {
-                return Some(t);
-            }
-            if let Some(class) = crate::infer::class_constructed(sig) {
-                let mut cur = Some(class);
-                while let Some(k) = cur {
-                    if let Some(base_sig) = self.a.class_base_signatures.get(&k)
-                        && let Some(s) = base_sig.properties
-                        && let Some(sh) = self.a.shapes.get(s as usize)
-                        && let Some(t) = sh.field(name).map(|(_, f)| f.ty.clone()).or_else(|| sh.accessed(name))
-                    {
-                        return Some(t);
-                    }
-                    cur = self.a.classes.get(&k).and_then(|ci| ci.base.clone());
-                }
-            }
+            return self.a.fn_property_member(sig, name);
         }
         None
     }
@@ -3207,6 +3225,9 @@ pub(crate) enum Asserted {
     Members(Vec<(Ty, Asserted)>),
     /// Each element of an array and each value of a record.
     Each(Box<Asserted>),
+    /// An array asserted to a minimum-length array or open tuple: length
+    /// tested at run time, then the underlying array read as the target's.
+    MinLen(usize, Box<Asserted>),
     /// An array read as a tuple: long enough for the positions that have to
     /// be there, and each of those read as its own position's type. The
     /// tuple is made of what was read, as one read out of an `unknown` is.
@@ -3228,6 +3249,7 @@ impl Asserted {
             | Asserted::Erased(_)
             | Asserted::Members(_)
             | Asserted::Each(_)
+            | Asserted::MinLen(..)
             | Asserted::Positions(_)
             | Asserted::Settled
             | Asserted::Into(..) => true,

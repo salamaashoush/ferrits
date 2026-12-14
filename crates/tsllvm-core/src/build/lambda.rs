@@ -1713,7 +1713,7 @@ impl<'a> Builder<'a> {
             };
             let Some(fbody) = &decl.def.value.body else { continue };
             let sig = self.a.classes[&decl.class].methods[&decl.member].clone();
-            let (file, scope) = (self.file, self.scope);
+            let (file, scope, span) = (self.file, self.scope, self.span);
             self.file = decl.file;
             self.scope = decl.scope;
             self.detached = true;
@@ -1730,6 +1730,7 @@ impl<'a> Builder<'a> {
             };
             self.file = file;
             self.scope = scope;
+            self.span = span;
             out.extend(self.kept(spawner).flatten());
         }
         Ok(out)
@@ -2157,6 +2158,12 @@ impl<'a> Builder<'a> {
         to: &Ty,
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
+        // A contravariant `never` parameter (e.g. `(e: never) => Effect` called
+        // through erased `any`/`unknown` dispatch) carries a tagged `unknown`
+        // pointer at runtime; unbox it instead of zeroing the argument.
+        if from == Ty::Never && *to != Ty::Never {
+            return self.adapt_one(rv, Ty::Unknown, to, wr);
+        }
         if matches!(to, Ty::Unknown | Ty::Any)
             && matches!(from.inner(), Ty::Array(_) | Ty::Iface(_))
         {
@@ -2221,7 +2228,12 @@ impl<'a> Builder<'a> {
                 let out = if self.same_array_repr(fe, te) {
                     held
                 } else {
-                    match self.array_convert(&held, fe, te) {
+                    let res = if **fe != Ty::Never && self.is_ptr_array_elem(te) {
+                        self.array_view(&held, fe, te)
+                    } else {
+                        self.array_convert(&held, fe, te)
+                    };
+                    match res {
                         Ok(arr) => arr,
                         Err(e) => {
                             self.record(e);
@@ -2362,6 +2374,18 @@ impl<'a> Builder<'a> {
         required: bool,
         repr: Repr,
     ) -> Operand {
+        self.adapter_argument_with_callee(input, index, want, required, repr, None)
+    }
+
+    fn adapter_argument_with_callee(
+        &mut self,
+        input: &AdapterInput<'_>,
+        index: usize,
+        want: &Ty,
+        required: bool,
+        repr: Repr,
+        callee: Option<&Operand>,
+    ) -> Operand {
         let fixed = input.fixed();
         let raw = if index < fixed {
             Some((RValue::Use(Operand::Copy(Place::Local(input.taken[index]))),
@@ -2390,30 +2414,117 @@ impl<'a> Builder<'a> {
         let has = self.into_temp(RValue::Binary(BinOp::Gt,
             Operand::Copy(Place::Local(input.count)), Operand::Const(Const::Int(index as i64))),
             Ty::Bool, Repr::Int);
-        self.guarded_argument(raw, want, repr, has, required)
+        self.guarded_argument_with_callee(raw, want, repr, has, required, callee.map(|c| (c, index)))
     }
 
     pub(in crate::build) fn guarded_argument(
         &mut self, raw: Option<(RValue, Ty, Repr)>, want: &Ty, repr: Repr,
         has: Operand, required: bool,
     ) -> Operand {
+        self.guarded_argument_with_callee(raw, want, repr, has, required, None)
+    }
+
+    fn guarded_argument_with_callee(
+        &mut self, raw: Option<(RValue, Ty, Repr)>, want: &Ty, repr: Repr,
+        has: Operand, required: bool, callee: Option<(&Operand, usize)>,
+    ) -> Operand {
         let out = self.temp(want.clone(), repr);
+        // When forwarding an `unknown` element into a `never` parameter slot
+        // (contravariant erased adapter), retain ownership in a dominating
+        // `Ty::Unknown` local borrowed by `out` so `own/` releases it after the
+        // call instead of leaking the `ts_array_unknown_at` reference.
+        let keep_unknown = (*want == Ty::Never
+            && raw.as_ref().is_some_and(|(_, from, _)| matches!(from, Ty::Unknown | Ty::Any)))
+        .then(|| {
+            let keep = self.temp(Ty::Unknown, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(keep), RValue::Use(Operand::Const(Const::Undef))));
+            self.body.locals[out as usize].borrows = Some(keep);
+            keep
+        });
+        // A TypeScript callback typed `(a: A, b: B) => R` may at runtime hold
+        // a shorter closure `(a) => R` (`fn.length <= index`) that ignores
+        // parameter `index` (e.g. `Effect.callback(() => {})` called with
+        // `(resume, controller?.signal)` where `signal` is `undefined`).
+        let check_ignored = callee.filter(|_| {
+            !want.is_opt() && !matches!(want, Ty::Unknown | Ty::Any | Ty::Void | Ty::Undef | Ty::Never)
+        });
         let missing = self.fresh();
         let present = self.fresh();
         let join = self.fresh();
         self.terminate(Term::If { cond: has, then: present, else_: missing });
         self.start(missing);
         if required && !matches!(want.inner(), Ty::Unknown | Ty::Void | Ty::Undef) {
-            let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(refuse));
+            if let Some((callee_op, param_index)) = check_ignored {
+                self.fn_meta_used = true;
+                let len = self.rt_call("ts_fn_length", vec![callee_op.clone()], Ty::Num, Repr::F64);
+                let len = self.into_temp(len, Ty::Num, Repr::F64);
+                let ignored = self.into_temp(
+                    RValue::Binary(
+                        BinOp::Le,
+                        len,
+                        Operand::Const(Const::F64((param_index as f64).to_bits())),
+                    ),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (skip_miss, fail_miss) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: ignored, then: skip_miss, else_: fail_miss });
+                self.start(fail_miss);
+                let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+                self.terminate(Term::Goto(skip_miss));
+                self.start(skip_miss);
+            } else {
+                let refuse = self.rt_call("ts_fn_missing_arg", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(refuse));
+            }
         }
         self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(want, repr))));
         self.terminate(Term::Goto(join));
         self.start(present);
         if let Some((raw, from, rr)) = raw {
             let (raw, _, _) = self.convert(raw, from.clone(), rr, &from, Repr::F64);
-            let (rv, _, _) = self.adapt_one(raw, from, want, repr);
-            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            let raw = if let Some(keep) = keep_unknown {
+                self.emit(StmtKind::Assign(Place::Local(keep), raw));
+                RValue::Use(Operand::Copy(Place::Local(keep)))
+            } else {
+                raw
+            };
+            if let Some((callee_op, param_index)) = check_ignored
+                && matches!(from, Ty::Unknown | Ty::Any)
+            {
+                let val = self.materialise(raw, from.clone(), Repr::F64);
+                let is_undef = self.into_temp(
+                    RValue::Binary(BinOp::Eq, val.clone(), Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (undef_bb, adapt_bb, skip_bb) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is_undef, then: undef_bb, else_: adapt_bb });
+                self.start(undef_bb);
+                self.fn_meta_used = true;
+                let len = self.rt_call("ts_fn_length", vec![callee_op.clone()], Ty::Num, Repr::F64);
+                let len = self.into_temp(len, Ty::Num, Repr::F64);
+                let ignored = self.into_temp(
+                    RValue::Binary(
+                        BinOp::Le,
+                        len,
+                        Operand::Const(Const::F64((param_index as f64).to_bits())),
+                    ),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                self.terminate(Term::If { cond: ignored, then: skip_bb, else_: adapt_bb });
+                self.start(skip_bb);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(want, repr))));
+                self.terminate(Term::Goto(join));
+                self.start(adapt_bb);
+                let (rv, _, _) = self.adapt_one(RValue::Use(val), from, want, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+            } else {
+                let (rv, _, _) = self.adapt_one(raw, from, want, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+            }
         } else {
             // The destination's ABI has no slot for an extra argument. Its
             // type allows only optional source parameters in this position.
@@ -2642,11 +2753,28 @@ impl<'a> Builder<'a> {
         src: &crate::ty::FnTy,
         reprs: &[Repr],
     ) -> Vec<Operand> {
+        self.adapter_arguments_with_callee(input, src, reprs, None)
+    }
+
+    fn adapter_arguments_with_callee(
+        &mut self,
+        input: &AdapterInput<'_>,
+        src: &crate::ty::FnTy,
+        reprs: &[Repr],
+        callee: Option<&Operand>,
+    ) -> Vec<Operand> {
         let fixed = src.params.len() - usize::from(src.rest);
         let mut given = Vec::new();
         for (i, want) in src.params.iter().enumerate().take(fixed) {
-            given.push(self.adapter_argument(input, i, want,
-                i < src.min_args && !want.is_opt(), reprs.get(i).copied().unwrap_or(Repr::F64)));
+            let prior_all_required = src.params[..i].iter().all(|p| !p.is_opt());
+            given.push(self.adapter_argument_with_callee(
+                input,
+                i,
+                want,
+                i < src.min_args && !want.is_opt(),
+                reprs.get(i).copied().unwrap_or(Repr::F64),
+                if prior_all_required { callee } else { None },
+            ));
         }
         if src.rest {
             given.push(self.adapter_rest(input, fixed, &src.params[fixed]));
@@ -2891,7 +3019,7 @@ impl<'a> Builder<'a> {
             Ty::Fn(Arc::new(src.clone())), Repr::F64,
         );
         let input = AdapterInput { sig: dst, taken: &taken, count };
-        let mut given = self.adapter_arguments(&input, src, &[]);
+        let mut given = self.adapter_arguments_with_callee(&input, src, &[], Some(&callee));
         // A target taking a receiver is handed the one this was called
         // with, or any pending method `this` stashed via `ts_method_this_set`
         // for this callee, falling back to `undefined` when called unbound.

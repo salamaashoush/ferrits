@@ -15,5 +15,6 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_symbol_key_for", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_symbol_description", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_symbol_has_description", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_symbol_prop_key", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_symbol_to_string", "ptr", &["ptr"], Flag::NOUNWIND).own(Own::UNTOUCHED),
 ];

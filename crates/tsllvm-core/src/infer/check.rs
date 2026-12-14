@@ -4673,7 +4673,8 @@ impl<'a> Infer<'a> {
                     Ty::Unknown => {
                         if matches!(arr, Ty::Any) { Ty::Any } else { Ty::Unknown }
                     }
-                    Ty::Shape(_) | Ty::Iface(_) if self.a.iterator_of(&arr).is_some() => {
+                    Ty::Shape(_) | Ty::Iface(_) | Ty::Fn(_) if self.a.iterator_of(&arr).is_some() => {
+                        self.record_fn_iterator_receiver(&arr);
                         let iterator = self.a.iterator_of(&arr).unwrap();
                         match iterator.inner() {
                             Ty::Gen(e, ..) | Ty::Iter(e) => (**e).clone(),

@@ -116,6 +116,8 @@ impl<'a> Builder<'a> {
             fn_meta: std::collections::BTreeMap::new(),
             fn_meta_used: false,
             boxed_iterators: HashMap::default(),
+            array_views: HashMap::default(),
+            adapted_array_targets: HashSet::default(),
             view_callbacks: HashMap::default(),
             collection_queries: HashMap::default(),
             prototype_setter: None,
@@ -1111,10 +1113,19 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
         let join = self.fresh();
         let record = self.rest_record(object, shape, join)?;
-        let slot = self.rt_call_args("ts_map_slot_str", vec![record, key]);
+        let slot = self.rt_call_args("ts_map_slot_str", vec![record.clone(), key.clone()]);
         self.used_rt.insert("ts_map_slot_str");
         let slot = self.into_temp(slot, Ty::Undef, Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(out), RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef))));
+        let own = self.into_temp(RValue::Binary(BinOp::Ne, slot, Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+        let (hit, check_proto) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: own, then: hit, else_: check_proto });
+        self.start(hit);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+        self.terminate(Term::Goto(join));
+        self.start(check_proto);
+        let ph = self.rt_call("ts_map_proto_has", vec![record, key], Ty::Num, Repr::Int);
+        let ph = self.into_temp(ph, Ty::Num, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Binary(BinOp::Eq, ph, Operand::Const(Const::Int(1)))));
         self.terminate(Term::Goto(join));
         self.start(join);
         Ok(Operand::Copy(Place::Local(out)))
@@ -1131,14 +1142,9 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// Read `key` directly out of an overflow rest dict (`Dict<Unknown>`) into
-    /// `out` (already initialised to `undefined` of type `Ty::Unknown`) and
-    /// branch to `join`.
-    ///
-    /// Overflow rest dicts are always created with `dict_new(&Ty::Unknown, ...)`
-    /// (never widened typed records or poisoned entries), so we load the
-    /// `Ty::Unknown` slot directly from `ts_map_slot_str` instead of emitting
-    /// `dict_get`'s widened-check CFG.
+    /// Read `key` out of an overflow rest dict (`Dict<Unknown>`) — checking
+    /// own entries and any dynamic prototype attached via `ts_map_set_proto` —
+    /// into `out` and branch to `join`.
     pub(in crate::build) fn rest_dict_read_into(
         &mut self,
         dict: Operand,
@@ -1146,23 +1152,13 @@ impl<'a> Builder<'a> {
         out: LocalId,
         join: BlockId,
     ) {
-        let call = self.rt_call("ts_map_slot_str", vec![dict.clone(), key], Ty::Num, Repr::Int);
-        let slot = self.slot_temp(Ty::Unknown, Repr::F64, &dict);
-        self.emit(StmtKind::Assign(Place::Local(slot), call));
-        let found = self.into_temp(
-            RValue::Binary(
-                BinOp::Ne,
-                Operand::Copy(Place::Local(slot)),
-                Operand::Const(Const::Undef),
-            ),
-            Ty::Bool,
-            Repr::Int,
+        let rv = self.rt_call(
+            "ts_map_property_get",
+            vec![dict, key, Operand::Const(Const::Int(1))],
+            Ty::Unknown,
+            Repr::F64,
         );
-        let hit = self.fresh();
-        self.terminate(Term::If { cond: found, then: hit, else_: join });
-        self.start(hit);
-        let val = self.into_temp(RValue::Load(Place::Cell(slot)), Ty::Unknown, Repr::F64);
-        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(val)));
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
         self.terminate(Term::Goto(join));
     }
 

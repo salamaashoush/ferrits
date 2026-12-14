@@ -4106,7 +4106,7 @@ impl<'a> Infer<'a> {
                         continue;
                     }
                     let decls = overloads.get(&name).cloned().unwrap_or_default();
-                    let sigs: Vec<crate::ty::FnTy> = decls
+                    let mut pairs: Vec<(crate::ty::FnTy, Option<crate::infer::GenericMember<'a>>)> = decls
                         .iter()
                         .map(|d| {
                             let mut sig = self.declared_signature(
@@ -4117,29 +4117,37 @@ impl<'a> Infer<'a> {
                             if let Some(this) = self.declared_receiver(d.this_param.as_deref()) {
                                 sig.this_param = Some(Arc::new(this));
                             }
-                            sig
+                            let generic = self.generic_member(
+                                d.type_parameters.as_deref(),
+                                &d.params,
+                                d.return_type.as_ref().map(|a| &a.type_annotation),
+                            );
+                            (sig, generic)
                         })
                         .collect();
-                    let mut sigs = sigs;
                     // When an interface method has multiple overloads and some
                     // reference unsupported/errored types (e.g. WebGL overloads
                     // beside 2D/WebGPU overloads on `ICanvas.getContext`), drop
                     // the errored overloads so the valid ones remain callable.
-                    if sigs.len() > 1 {
-                        let valid: Vec<_> = sigs
+                    if pairs.len() > 1 {
+                        let valid: Vec<_> = pairs
                             .iter()
-                            .filter(|s| {
+                            .filter(|(s, _)| {
                                 !self.ty_has_error(&s.ret)
                                     && !s.params.iter().any(|p| self.ty_has_error(p))
                             })
                             .cloned()
                             .collect();
                         if !valid.is_empty() {
-                            sigs = valid;
+                            pairs = valid;
                         }
                     }
-                    let one = sigs.len() == 1;
-                    let widest = if one { sigs.pop() } else { self.widest_signature(sigs) };
+                    let (mut sigs, generics): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+                    let widest = match sigs.len() {
+                        0 => None,
+                        1 if generics[0].is_none() => sigs.pop(),
+                        _ => self.widest_signature(sigs),
+                    };
                     let Some(sig) = widest else {
                         self.err(
                             m2.span,
@@ -4149,6 +4157,11 @@ impl<'a> Infer<'a> {
                         );
                         continue;
                     };
+                    if generics.iter().any(Option::is_some)
+                        && let Some(set) = sig.overloads
+                    {
+                        self.generic_sets.insert(set, generics);
+                    }
                     // `setup?(ctx): void` is optional the same way
                     // `setup?: (ctx) => void` is. Dropping the mark made
                     // every literal that left one out miss a required
@@ -12904,6 +12917,7 @@ impl<'a> Infer<'a> {
         info.polymorphic = true;
         self.a.class_order.push(name.clone());
         self.a.classes.insert(name.clone(), info);
+        self.a.shape_classes.insert(name.clone());
         self.defined.insert(name.clone());
         name
     }

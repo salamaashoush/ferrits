@@ -1215,6 +1215,11 @@ impl<'a> Builder<'a> {
             Ty::Gen(..) => word(self, "Object [Generator] {}"),
             Ty::AsyncGen(_) => word(self, "Object [AsyncGenerator] {}"),
             Ty::PortEvent(_) => word(self, "MessageEvent {}"),
+            Ty::Module(crate::loader::Dep::Builtin(name)) => {
+                let label = format!("Object [{name}] {{}}");
+                word(self, &label);
+            }
+            Ty::Module(_) => word(self, "[Module] {}"),
             Ty::Error | Ty::Never => word(self, "undefined"),
             other if crate::ty::builtin(&other).is_some() => {
                 let label = format!("{other} {{}}");

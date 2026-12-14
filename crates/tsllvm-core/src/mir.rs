@@ -2227,10 +2227,10 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         && let Some(syms) = live_witnesses_by_view.get(&v)
                     {
                         for sym in syms {
-                            if let Some(table) = input.witnesses.get(sym.as_str())
-                                && let Some(val) = table.value.as_deref()
-                            {
-                                push_sym(val.trim_start_matches('@').to_string(), live, queue);
+                            if let Some(table) = input.witnesses.get(sym.as_str()) {
+                                if let Some(val) = table.value.as_deref() {
+                                    push_sym(val.trim_start_matches('@').to_string(), live, queue);
+                                }
                                 mark_desc_ty(&table.receiver, classes, boxed_class_bases, live_descs, pending_descs);
                             }
                         }
@@ -2238,10 +2238,10 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                 } else if !*erased_views_wildcard {
                     *erased_views_wildcard = true;
                     for sym in live_witness_syms {
-                        if let Some(table) = input.witnesses.get(sym.as_str())
-                            && let Some(val) = table.value.as_deref()
-                        {
-                            push_sym(val.trim_start_matches('@').to_string(), live, queue);
+                        if let Some(table) = input.witnesses.get(sym.as_str()) {
+                            if let Some(val) = table.value.as_deref() {
+                                push_sym(val.trim_start_matches('@').to_string(), live, queue);
+                            }
                             mark_desc_ty(&table.receiver, classes, boxed_class_bases, live_descs, pending_descs);
                         }
                     }
@@ -2849,11 +2849,12 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
                         }
                     }
                 }
-                if (erased_views_wildcard
-                    || table.view.is_some_and(|v| erased_views.contains(&v)))
-                    && let Some(val) = table.value.as_deref()
+                if erased_views_wildcard
+                    || table.view.is_some_and(|v| erased_views.contains(&v))
                 {
-                    push_sym(val.trim_start_matches('@').to_string(), &mut live, &mut queue);
+                    if let Some(val) = table.value.as_deref() {
+                        push_sym(val.trim_start_matches('@').to_string(), &mut live, &mut queue);
+                    }
                     mark_desc_ty(&table.receiver, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs);
                 }
                 let slots: Vec<u32> = live_bound_slots
@@ -5008,6 +5009,182 @@ pub fn ask_widened_arrays(body: &mut Body) {
             let StmtKind::Assign(_, rv) = &mut stmt.kind else { unreachable!("matched above") };
             *rv = call;
         }
+    }
+    for l in owned {
+        let local = &mut body.locals[l as usize];
+        local.borrowed = false;
+        local.borrows = None;
+    }
+}
+
+/// Routes operations on `Array<T>` through `ts_array_view_*` for any element
+/// type `T` that crossed a live `TS_ARRAY_VIEW` boundary.
+///
+/// Normal `Array<T>` values hit a single-branch fast path, and unaffected
+/// element types pay zero overhead.
+pub fn ask_adapted_arrays(body: &mut Body, targets: &rustc_hash::FxHashSet<Ty>) {
+    if targets.is_empty() {
+        return;
+    }
+    let array_elem = |ty: &Ty| -> Option<Ty> {
+        match ty.inner() {
+            Ty::Array(e) => Some((**e).clone()),
+            Ty::ArrayMin(arr, _) => match arr.inner() {
+                Ty::Array(e) => Some((**e).clone()),
+                _ => None,
+            },
+            Ty::OpenTuple(o) => match o.array.inner() {
+                Ty::Array(e) => Some((**e).clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let is_adapted = |body: &Body, base: LocalId| -> Option<Ty> {
+        let elem = array_elem(&body.locals.get(base as usize)?.ty)?;
+        targets.contains(&elem).then_some(elem)
+    };
+    let local_of = |op: &Operand| -> Option<LocalId> {
+        match op {
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => Some(*l),
+            _ => None,
+        }
+    };
+    let mut owned: Vec<LocalId> = Vec::new();
+    for b in 0..body.blocks.len() {
+        let old_stmts = std::mem::take(&mut body.blocks[b].stmts);
+        let mut new_stmts = Vec::with_capacity(old_stmts.len());
+        let mut iter = old_stmts.into_iter().peekable();
+        while let Some(stmt) = iter.next() {
+            let span = stmt.span;
+            // Pattern 1: `slot = ts_array_{push,unshift,insert}_slot(base, ...)` + `*slot = val`
+            if let StmtKind::Assign(
+                Place::Local(slot),
+                RValue::Call {
+                    func: Callee::Runtime(name @ ("ts_array_push_slot" | "ts_array_unshift_slot" | "ts_array_insert_slot")),
+                    ref args,
+                },
+            ) = stmt.kind
+                && let Some(base) = args.first().and_then(local_of)
+                && let Some(elem) = is_adapted(body, base)
+                && iter.peek().is_some_and(|next| {
+                    matches!(&next.kind, StmtKind::Assign(Place::Cell(c), _) if *c == slot)
+                })
+            {
+                let next_stmt = iter.next().expect("peeked");
+                let StmtKind::Assign(_, val_rv) = next_stmt.kind else { unreachable!() };
+                let val_op = match val_rv {
+                    RValue::Use(op) => op,
+                    other => {
+                        let tmp = body.new_temp(elem, Repr::F64);
+                        new_stmts.push(Stmt { span: next_stmt.span, kind: StmtKind::Assign(Place::Local(tmp), other) });
+                        Operand::Copy(Place::Local(tmp))
+                    }
+                };
+                let (view_fn, mut call_args) = match name {
+                    "ts_array_push_slot" => ("ts_array_view_push", vec![args[0].clone()]),
+                    "ts_array_unshift_slot" => ("ts_array_view_unshift", vec![args[0].clone()]),
+                    "ts_array_insert_slot" => ("ts_array_view_insert", vec![args[0].clone(), args[1].clone()]),
+                    _ => unreachable!(),
+                };
+                call_args.push(val_op);
+                new_stmts.push(Stmt {
+                    span,
+                    kind: StmtKind::Eval(RValue::Call { func: Callee::Runtime(view_fn), args: call_args }),
+                });
+                continue;
+            }
+            // Pattern 2: `slot = ts_array_{pop,shift}_slot(base)` + `to = Move/Copy(*slot)`
+            if let StmtKind::Assign(
+                Place::Local(slot),
+                RValue::Call {
+                    func: Callee::Runtime(name @ ("ts_array_pop_slot" | "ts_array_shift_slot")),
+                    ref args,
+                },
+            ) = stmt.kind
+                && let Some(base) = args.first().and_then(local_of)
+                && is_adapted(body, base).is_some()
+                && iter.peek().is_some_and(|next| {
+                    matches!(
+                        &next.kind,
+                        StmtKind::Assign(_, RValue::Use(Operand::Move(Place::Cell(c)) | Operand::Copy(Place::Cell(c))))
+                        if *c == slot
+                    )
+                })
+            {
+                let next_stmt = iter.next().expect("peeked");
+                let StmtKind::Assign(to, _) = next_stmt.kind else { unreachable!() };
+                if let Place::Local(l) = to {
+                    owned.push(l);
+                }
+                let view_fn = if name == "ts_array_pop_slot" { "ts_array_view_pop" } else { "ts_array_view_shift" };
+                new_stmts.push(Stmt {
+                    span: next_stmt.span,
+                    kind: StmtKind::Assign(
+                        to,
+                        RValue::Call { func: Callee::Runtime(view_fn), args: vec![args[0].clone()] },
+                    ),
+                });
+                continue;
+            }
+            // Pattern 3: `to = Len(base)`
+            if let StmtKind::Assign(to, RValue::Len(op)) = &stmt.kind
+                && let Some(base) = local_of(op)
+                && is_adapted(body, base).is_some()
+            {
+                new_stmts.push(Stmt {
+                    span,
+                    kind: StmtKind::Assign(
+                        to.clone(),
+                        RValue::Call { func: Callee::Runtime("ts_array_view_len"), args: vec![op.clone()] },
+                    ),
+                });
+                continue;
+            }
+            // Pattern 4: `to = Load(Index { base, index })`
+            if let StmtKind::Assign(to, RValue::Load(Place::Index { base, index })) = &stmt.kind
+                && is_adapted(body, *base).is_some()
+            {
+                if let Place::Local(l) = to {
+                    owned.push(*l);
+                }
+                new_stmts.push(Stmt {
+                    span,
+                    kind: StmtKind::Assign(
+                        to.clone(),
+                        RValue::Call {
+                            func: Callee::Runtime("ts_array_view_get"),
+                            args: vec![Operand::Copy(Place::Local(*base)), (**index).clone()],
+                        },
+                    ),
+                });
+                continue;
+            }
+            // Pattern 5: `Index { base, index } = rv`
+            if let StmtKind::Assign(Place::Index { base, .. }, _) = &stmt.kind
+                && let Some(elem) = is_adapted(body, *base)
+            {
+                let StmtKind::Assign(Place::Index { base, index }, rv) = stmt.kind else { unreachable!() };
+                let val_op = match rv {
+                    RValue::Use(op) => op,
+                    other => {
+                        let tmp = body.new_temp(elem, Repr::F64);
+                        new_stmts.push(Stmt { span, kind: StmtKind::Assign(Place::Local(tmp), other) });
+                        Operand::Copy(Place::Local(tmp))
+                    }
+                };
+                new_stmts.push(Stmt {
+                    span,
+                    kind: StmtKind::Eval(RValue::Call {
+                        func: Callee::Runtime("ts_array_view_set"),
+                        args: vec![Operand::Copy(Place::Local(base)), *index, val_op],
+                    }),
+                });
+                continue;
+            }
+            new_stmts.push(stmt);
+        }
+        body.blocks[b].stmts = new_stmts;
     }
     for l in owned {
         let local = &mut body.locals[l as usize];

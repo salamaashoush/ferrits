@@ -2121,7 +2121,7 @@ impl<'a> Builder<'a> {
         self.terminate(Term::Goto(head));
         self.start(head);
         let (step, step_ty, _) =
-            self.call_member_operands(iter, iter_ty, "next", Vec::new(), s.span)?;
+            self.call_protocol_member(iter, iter_ty, "next", Vec::new(), s.span)?;
         let (done, _, _) = self.dispatch_iter_steps(step.clone(), &step_ty, Ty::Bool, Repr::Int, s.span, |b, member, finished| {
             Ok(match finished {
                 Some(f) => (RValue::Use(Operand::Const(Const::Bool(f))), Ty::Bool, Repr::Int),
@@ -2655,7 +2655,7 @@ impl<'a> Builder<'a> {
                 result.map(|(ty, repr)| self.undefined_as(&ty, repr)).transpose()
             }
             Ty::Never => Ok(None),
-            Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_) if self.a.iterator_of(&ity).is_some() => {
+            Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_) | Ty::Fn(_) if self.a.iterator_of(&ity).is_some() => {
                 self.delegate_protocol(subject, &ity, span, result)
             }
             Ty::Unknown => {
@@ -2670,64 +2670,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// `recv.name(...values)` on a value of the program's own already in
-    /// hand: a class's method, a view's bound entry, or a closure a layout
-    /// holds, called with what the method's own `this` is.
-    fn call_member_operands(
-        &mut self, recv: Operand, recv_ty: &Ty, name: &str, values: Vec<(Operand, Ty, Repr)>, span: Span,
-    ) -> R<(Operand, Ty, Repr)> {
-        match recv_ty.inner() {
-            Ty::Class(c) => {
-                let c = c.clone();
-                let Some(sig) = self.a.classes.get(&c).and_then(|ci| ci.methods.get(name)).cloned() else {
-                    return err(self.file, span, format!("`{c}` has no method `{name}`"));
-                };
-                let member = crate::infer::VSlot::Method(name.to_string());
-                let out = sig.call_result();
-                let repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
-                let func = match self.virtual_slot(&c, &member) {
-                    Some(slot) => Callee::Virtual { recv: recv.clone(), class: c.clone(), slot },
-                    None => Callee::Static(self.exact_impl(&c, &member).unwrap_or_else(|| sig.ll_name.clone())),
-                };
-                let packed = self.pack_operands(values, span, &sig.params, &sig.param_repr, sig.rest)?;
-                let mut args = self.named_arguments(packed, &sig);
-                args.insert(0, recv);
-                let rv = self.call_with(func, args, out.clone(), repr);
-                Ok((self.materialise(rv, out.clone(), repr), out, repr))
-            }
-            Ty::Iface(i) | Ty::Shape(i) => {
-                let i = *i;
-                let Some((slot, field)) = self.a.shapes.get(i as usize).and_then(|sh| sh.field(name)).map(|(k, f)| (k as u32, f.clone())) else {
-                    return err(self.file, span, format!("`{recv_ty}` has no method `{name}`"));
-                };
-                let Ty::Fn(sig) = field.ty.inner().clone() else {
-                    return err(self.file, span, format!("`{name}` on `{recv_ty}` is not a method"));
-                };
-                let reprs = vec![Repr::F64; sig.params.len()];
-                let packed = self.pack_operands(values, span, &sig.params, &reprs, sig.rest)?;
-                let mut args = packed.values;
-                self.pad_closure_args(&mut args, &sig.params);
-                let func = if matches!(recv_ty.inner(), Ty::Iface(_)) {
-                    // A view's entry is bound to its value already.
-                    Callee::Bound { witness: recv, slot }
-                } else {
-                    let Some(base) = recv.local() else {
-                        return err(self.file, span, "a method call needs its receiver in a local");
-                    };
-                    let held = RValue::Load(Place::Field { base, index: slot, owner: FieldOwner::Shape(i) });
-                    let f = self.into_temp(held, field.ty.clone(), field.repr);
-                    if sig.this_param.is_some() {
-                        args.insert(0, recv);
-                    }
-                    Callee::Closure(f)
-                };
-                let rv = self.closure_call_n(func, args, packed.count, sig.ret.clone(), Repr::F64);
-                Ok((self.materialise(rv, sig.ret.clone(), Repr::F64), sig.ret.clone(), Repr::F64))
-            }
-            other => err(self.file, span, format!("calling `{name}` on `{other}` is not supported yet in the MIR builder")),
-        }
-    }
-
     /// `yield*` over a value whose iterator is an object of the program's
     /// own: `[Symbol.iterator]()` once, then `next(received)` until a step is
     /// done, handing each step's `value` over and answering the last one's.
@@ -2736,7 +2678,7 @@ impl<'a> Builder<'a> {
     fn delegate_protocol(
         &mut self, subject: Operand, ity: &Ty, span: Span, result: Option<(Ty, Repr)>,
     ) -> R<Option<Operand>> {
-        let (iterator, ity_iter, _) = self.call_member_operands(subject, ity, crate::infer::ITERATOR, Vec::new(), span)?;
+        let (iterator, ity_iter, _) = self.call_protocol_member(subject, ity, crate::infer::ITERATOR, Vec::new(), span)?;
         if matches!(ity_iter.inner(), Ty::Gen(..) | Ty::Iter(_)) {
             return self.delegate_to(iterator, ity_iter, span, result);
         }
@@ -2755,7 +2697,7 @@ impl<'a> Builder<'a> {
             Some(t) => vec![(self.undefined_as(t, Repr::F64)?, t.clone(), Repr::F64)],
             None => Vec::new(),
         };
-        let (first, first_ty, first_repr) = self.call_member_operands(iterator.clone(), &ity_iter, "next", undefined, span)?;
+        let (first, first_ty, first_repr) = self.call_protocol_member(iterator.clone(), &ity_iter, "next", undefined, span)?;
         let step_ty = first_ty;
         let step = self.temp(step_ty.clone(), first_repr);
         self.emit(StmtKind::Assign(Place::Local(step), RValue::Use(first)));
@@ -2790,7 +2732,7 @@ impl<'a> Builder<'a> {
             Some(t) => vec![(self.take_sent(t, Repr::F64)?, t.clone(), Repr::F64)],
             None => Vec::new(),
         };
-        let (next, next_ty, next_repr) = self.call_member_operands(iterator, &ity_iter, "next", args, span)?;
+        let (next, next_ty, next_repr) = self.call_protocol_member(iterator, &ity_iter, "next", args, span)?;
         let (rv, _, _) = self.convert(RValue::Use(next), next_ty, next_repr, &step_ty, first_repr);
         let Some(held) = step.local() else { return err(self.file, span, "a step is held in a local") };
         self.emit(StmtKind::Assign(Place::Local(held), rv));
@@ -3126,9 +3068,9 @@ impl<'a> Builder<'a> {
                 let elem = if matches!(subject_ty, Ty::Any) { Ty::Any } else { Ty::Unknown };
                 return self.for_of_sync(s, d, iterator, elem, SyncIterator::Iterator);
             }
-            Ty::Shape(_) | Ty::Iface(_) if self.a.iterator_of(&subject_ty).is_some() => {
+            Ty::Shape(_) | Ty::Iface(_) | Ty::Fn(_) if self.a.iterator_of(&subject_ty).is_some() => {
                 let (iterator, ity_iter, _) =
-                    self.call_member_operands(subject, &subject_ty, crate::infer::ITERATOR, Vec::new(), s.span)?;
+                    self.call_protocol_member(subject, &subject_ty, crate::infer::ITERATOR, Vec::new(), s.span)?;
                 return match ity_iter.inner().clone() {
                     Ty::Gen(e, ..) => self.for_of_sync(s, d, iterator, Arc::unwrap_or_clone(e), SyncIterator::Generator),
                     Ty::Iter(e) => self.for_of_sync(s, d, iterator, Arc::unwrap_or_clone(e), SyncIterator::Iterator),

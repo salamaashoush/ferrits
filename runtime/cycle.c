@@ -263,6 +263,7 @@ __attribute__((noinline)) static int traceable_by_kind(const TsCounted *h) {
   switch (h->kind & TS_KIND_MASK) {
   case TS_OBJ_ARRAY: {
     const TsArray *a = as_array(h);
+    if ((uint32_t)h->kind & TS_ARRAY_VIEW) return 1;
     // A published array is immortal and walked by nobody; a layout and a
     // table say the same by losing `TS_TRACED` when they are published.
     return a->eops && a->eops->child != TS_CHILD_NONE && !a->owner
@@ -363,6 +364,11 @@ static void children(TsCounted *h, TsTrace *t) {
   }
   case TS_OBJ_ARRAY: {
     TsArray *a = as_array(h);
+    if ((uint32_t)a->kind & TS_ARRAY_VIEW) {
+      TsArrayView *v = (TsArrayView *)(void *)a;
+      if (v->backing) tsi_trace_push(t, (TsCounted *)v->backing);
+      return;
+    }
     for (int64_t i = 0; i < a->len; i++)
       tsi_trace_push(t, tsi_child_of(ts_load_ptr(a->data + i * a->elem_size), a->eops->child));
     return;
@@ -673,6 +679,13 @@ static void release_white(TsCounted *h) {
   }
   if (is_array(h)) {
     TsArray *a = as_array(h);
+    if ((uint32_t)a->kind & TS_ARRAY_VIEW) {
+      TsArrayView *v = (TsArrayView *)(void *)a;
+      TsArray *backing = v->backing;
+      v->backing = NULL;
+      if (backing && !doomed((TsCounted *)backing)) ts_array_drop(backing);
+      return;
+    }
     for (int64_t i = 0; i < a->len; i++) {
       void *e = ts_load_ptr(a->data + i * a->elem_size);
       TsCounted *c = tsi_child_of(e, a->eops->child);

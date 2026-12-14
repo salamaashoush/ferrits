@@ -70,19 +70,26 @@ TsSymbol *ts_symbol_new(TsString *desc, int32_t has_desc) {
   return symbol_alloc(has_desc ? desc : NULL, NULL);
 }
 
+static const char *const well_known_names[] = {
+    "Symbol.asyncIterator", "Symbol.hasInstance", "Symbol.isConcatSpreadable",
+    "Symbol.iterator", "Symbol.match", "Symbol.matchAll", "Symbol.replace",
+    "Symbol.search", "Symbol.species", "Symbol.split", "Symbol.toPrimitive",
+    "Symbol.toStringTag", "Symbol.unscopables", "Symbol.dispose",
+    "Symbol.asyncDispose"};
+static const char *const well_known_prop_keys[] = {
+    "@@asyncIterator", "@@hasInstance", "@@isConcatSpreadable",
+    "@@iterator", "@@match", "@@matchAll", "@@replace",
+    "@@search", "@@species", "@@split", "@@toPrimitive",
+    "@@toStringTag", "@@unscopables", "@@dispose",
+    "@@asyncDispose"};
+static TsSymbol well_known_symbols[sizeof(well_known_names) / sizeof(well_known_names[0])];
+
 TsSymbol *ts_symbol_well_known(int64_t index) {
-  static const char *names[] = {
-      "Symbol.asyncIterator", "Symbol.hasInstance", "Symbol.isConcatSpreadable",
-      "Symbol.iterator", "Symbol.match", "Symbol.matchAll", "Symbol.replace",
-      "Symbol.search", "Symbol.species", "Symbol.split", "Symbol.toPrimitive",
-      "Symbol.toStringTag", "Symbol.unscopables", "Symbol.dispose",
-      "Symbol.asyncDispose"};
-  static TsSymbol symbols[sizeof(names) / sizeof(names[0])];
-  TsSymbol *s = &symbols[index];
+  TsSymbol *s = &well_known_symbols[index];
   if (!s->desc) {
     s->rc = TS_RC_PERSISTENT;
     s->kind = TS_OBJ_SYMBOL;
-    s->desc = ts_str_new_lit(names[index]);
+    s->desc = ts_str_new_lit(well_known_names[index]);
   }
   return s;
 }
@@ -132,6 +139,22 @@ TsString *ts_symbol_description(TsSymbol *s) {
   if (!s || !s->desc) return NULL;
   ts_str_dup(s->desc);
   return s->desc;
+}
+
+TsString *ts_symbol_prop_key(TsSymbol *s) {
+  if (!s) return NULL;
+  size_t count = sizeof(well_known_symbols) / sizeof(well_known_symbols[0]);
+  if (s >= &well_known_symbols[0] && s < &well_known_symbols[count]) {
+    size_t idx = (size_t)(s - &well_known_symbols[0]);
+    return ts_str_new_lit(well_known_prop_keys[idx]);
+  }
+  if (s->key) {
+    TsString *prefix = ts_str_new_lit("@@sym:");
+    TsString *out = ts_str_concat(prefix, s->key);
+    ts_str_drop(prefix);
+    return out;
+  }
+  return NULL;
 }
 
 int32_t ts_symbol_has_description(TsSymbol *s) {

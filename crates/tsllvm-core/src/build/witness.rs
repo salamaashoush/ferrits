@@ -184,7 +184,7 @@ impl<'a> Builder<'a> {
             0 => {
                 let Ty::Fn(target) = field.ty.inner() else { return };
                 let preserve_this = source.is_none();
-                if preserve_this && held != Some(Ty::Unknown) {
+                if preserve_this && !matches!(held.as_ref().map(Ty::inner), Some(Ty::Unknown | Ty::Any)) {
                     return;
                 }
                 let canon_target = Self::canonical_vt_fn(target, preserve_this);
@@ -1087,8 +1087,9 @@ impl<'a> Builder<'a> {
         {
             let built = self.shape_from(target, None, |b, field| {
                 if let Some(held) = b.a.data_member(receiver, &field.name) {
-                    let (rv, t, r) = b.member_value(recv.clone(), receiver, &field.name, &held)?;
-                    return Ok((b.materialise(rv, t.clone(), r), t, r));
+                    let (rv, t, _r) = b.member_value(recv.clone(), receiver, &field.name, &held)?;
+                    let (rv, ty, repr) = b.adapt_one(rv, t, &field.ty, field.repr);
+                    return Ok((b.materialise(rv, ty.clone(), repr), ty, repr));
                 }
                 let key = Operand::Const(Const::Str(b.intern(&field.name)));
                 let value = b.rest_value(&recv, own, key)?;
@@ -1136,8 +1137,8 @@ impl<'a> Builder<'a> {
                 let present = self.is_present(base, &owner, index as u32).expect("a removable member has a bit");
                 self.terminate(Term::If { cond: present, then: there, else_: gone });
                 self.start(there);
-                let (rv, ty, repr) = self.member_value(recv, receiver, member, held)?;
-                let (rv, _, _) = self.convert(rv, ty, repr, want, Repr::F64);
+                let (rv, ty, _repr) = self.member_value(recv, receiver, member, held)?;
+                let (rv, _, _) = self.adapt_one(rv, ty, want, Repr::F64);
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
                 self.start(gone);
@@ -1186,7 +1187,7 @@ impl<'a> Builder<'a> {
                 self.start(there);
                 let (rv, t, r) = self.convert(RValue::Use(read), held, Repr::F64, v, Repr::F64);
                 let value = self.materialise(rv, t, r);
-                let (rv, _, _) = self.convert(RValue::Use(value), (**v).clone(), Repr::F64, want, Repr::F64);
+                let (rv, _, _) = self.adapt_one(RValue::Use(value), (**v).clone(), want, Repr::F64);
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
                 self.start(join);

@@ -166,7 +166,7 @@ impl<'a> Infer<'a> {
                     _ => None,
                 }
             }),
-            Ty::Shape(_) | Ty::Iface(_) => {
+            Ty::Shape(_) | Ty::Iface(_) | Ty::Fn(_) => {
                 let iter = self.a.iterator_of(t)?;
                 match iter.inner() {
                     Ty::Gen(e, ..) | Ty::Iter(e) => Some((**e).clone()),
@@ -1157,6 +1157,9 @@ impl<'a> Infer<'a> {
             for (name, t) in checked {
                 let Some(tp) = g_params.iter().find(|p| p.name == name) else { continue };
                 if out.contains_key(&name) {
+                    continue;
+                }
+                if t == Ty::Never && tp.default.is_some() {
                     continue;
                 }
                 // Check whether a bare `param: P` argument disagrees with the
@@ -2591,9 +2594,22 @@ impl<'a> Infer<'a> {
         g: &GenericClass<'a>,
         args: HashMap<String, Ty>,
     ) -> Option<String> {
+        let mut args = args;
+        // A class whose own non-static member signatures name itself at
+        // `any`/`unknown` (e.g. `FiberImpl<A = any, E = any>` declaring
+        // `_parent: FiberImpl<any, any>` and `_children: Set<FiberImpl<any, any>>`)
+        // shares one erased layout across those parameters so `this` and
+        // self-typed fields have identical runtime representations.
+        let self_erased = self.self_erased_class_params(g.file, g.decl, &g.name, &g.params);
+        let mut any_self_erased = false;
+        for (p, erase) in g.params.iter().zip(self_erased) {
+            if erase && args.contains_key(&p.name) {
+                args.insert(p.name.clone(), Ty::Unknown);
+                any_self_erased = true;
+            }
+        }
         let key: Vec<Ty> =
             g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
-        let mut args = args;
         // A parameter no value reaches picks nothing: every instance at it is
         // one class, typed at the parameter's constraint.
         let phantom = self.phantom_params(g.file, GenericDecl::Class(g.decl), &g.params);
@@ -2691,6 +2707,9 @@ impl<'a> Infer<'a> {
         // Filed before the members are read, so a class holding one of itself
         // finds the name rather than instantiating again.
         self.class_instances.insert(id, name.clone());
+        if any_self_erased {
+            self.self_erased_classes.insert(name.clone());
+        }
         if super::decl::declares_statics(g.decl) {
             let decl = (g.file, g.decl.node_id());
             match self.a.static_home.get(&decl) {
@@ -3356,6 +3375,22 @@ impl<'a> GenericDecl<'a> {
 }
 
 impl<'a> Infer<'a> {
+    fn self_erased_class_params(
+        &mut self,
+        file: FileId,
+        decl: &'a Class<'a>,
+        name: &str,
+        params: &[TypeParam<'a>],
+    ) -> Vec<bool> {
+        let key = (file, decl.node_id());
+        if let Some(known) = self.self_erased.get(&key) {
+            return known.clone();
+        }
+        let out = self_erased_params(decl, name, params);
+        self.self_erased.insert(key, out.clone());
+        out
+    }
+
     /// Which of a generic declaration's type parameters reach no value: each
     /// is written only inside type arguments, at positions of other generic
     /// declarations that are themselves of this kind. Hono's `S`, the schema
@@ -3517,4 +3552,95 @@ fn context_sensitive(e: &Expression<'_>) -> bool {
         _ => return false,
     };
     params.items.iter().any(|p| p.type_annotation.is_none())
+}
+
+/// Which type parameters of a generic class are erased by self-references in
+/// its own non-static member signatures (e.g. `class FiberImpl<A = any, E = any>`
+/// declaring `_parent: FiberImpl<any, any>`, `_children: Set<FiberImpl<any, any>>`,
+/// or bare `FiberImpl` with defaulted `any`s).
+fn self_erased_params(decl: &Class<'_>, name: &str, params: &[TypeParam<'_>]) -> Vec<bool> {
+    if params.is_empty() {
+        return Vec::new();
+    }
+    fn is_erased(ty: &TSType<'_>) -> bool {
+        let mut cur = ty;
+        while let TSType::TSParenthesizedType(p) = cur {
+            cur = &p.type_annotation;
+        }
+        matches!(cur, TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_))
+    }
+    let default_erased: Vec<bool> = params
+        .iter()
+        .map(|p| p.default.is_some_and(is_erased))
+        .collect();
+
+    struct SelfRefWalk<'s, 'p> {
+        name: &'s str,
+        default_erased: &'p [bool],
+        erased: Vec<bool>,
+    }
+    impl<'b> oxc_ast_visit::Visit<'b> for SelfRefWalk<'_, '_> {
+        fn visit_ts_type_reference(&mut self, it: &TSTypeReference<'b>) {
+            if let TSTypeName::IdentifierReference(id) = &it.type_name
+                && id.name == self.name
+            {
+                match &it.type_arguments {
+                    Some(args) => {
+                        for (i, slot) in self.erased.iter_mut().enumerate() {
+                            if self.default_erased[i]
+                                && args.params.get(i).is_none_or(is_erased)
+                            {
+                                *slot = true;
+                            }
+                        }
+                    }
+                    None => {
+                        for (i, slot) in self.erased.iter_mut().enumerate() {
+                            if self.default_erased[i] {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+            }
+            oxc_ast_visit::walk::walk_ts_type_reference(self, it);
+        }
+    }
+
+    let mut walk = SelfRefWalk {
+        name,
+        default_erased: &default_erased,
+        erased: vec![false; params.len()],
+    };
+    for el in &decl.body.body {
+        match el {
+            ClassElement::PropertyDefinition(pd) if !pd.r#static => {
+                if let Some(ann) = &pd.type_annotation {
+                    oxc_ast_visit::Visit::visit_ts_type(&mut walk, &ann.type_annotation);
+                }
+            }
+            ClassElement::MethodDefinition(m) if !m.r#static => {
+                if let Some(this) = &m.value.this_param
+                    && let Some(ann) = &this.type_annotation
+                {
+                    oxc_ast_visit::Visit::visit_ts_type(&mut walk, &ann.type_annotation);
+                }
+                for param in &m.value.params.items {
+                    if let Some(ann) = &param.type_annotation {
+                        oxc_ast_visit::Visit::visit_ts_type(&mut walk, &ann.type_annotation);
+                    }
+                }
+                if let Some(rest) = &m.value.params.rest
+                    && let Some(ann) = &rest.type_annotation
+                {
+                    oxc_ast_visit::Visit::visit_ts_type(&mut walk, &ann.type_annotation);
+                }
+                if let Some(ret) = &m.value.return_type {
+                    oxc_ast_visit::Visit::visit_ts_type(&mut walk, &ret.type_annotation);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk.erased
 }

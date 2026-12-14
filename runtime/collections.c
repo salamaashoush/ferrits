@@ -443,7 +443,8 @@ void ts_array_drop(TsArray *a) {
     // collector would make first, made here so that an array already waiting
     // costs no call. A compiled checker's arrays of types were released
     // millions of times between collections, each a call that returned.
-    if (tsi_rc_read(&a->rc) > 0 && !((uint32_t)a->kind & TS_BUFFERED) && !a->owner && a->eops && a->eops->child)
+    if (tsi_rc_read(&a->rc) > 0 && !((uint32_t)a->kind & TS_BUFFERED) && !a->owner
+        && (((uint32_t)a->kind & TS_ARRAY_VIEW) || (a->eops && a->eops->child)))
       array_maybe_buffer(a);
     return;
   }
@@ -573,6 +574,14 @@ TsArray *ts_template_strings_raw(TsArray *a) {
 // Normal release and cycle collection both arrive after releasing elements.
 // Keeping block cleanup here also preserves buffered roots until collection.
 void tsi_array_free_blocks(TsArray *a) {
+  if ((uint32_t)a->kind & TS_ARRAY_VIEW) {
+    TsArrayView *v = (TsArrayView *)(void *)a;
+#ifdef TS_RC_CHECK
+    memset(v, TS_POISON, sizeof(TsArrayView));
+#endif
+    tsi_bump_free(v, sizeof(TsArrayView));
+    return;
+  }
   if ((uint32_t)a->kind & TS_ARRAY_MATCH) {
     tsi_match_free_blocks(a);
     return;
@@ -608,6 +617,19 @@ void tsi_array_free_blocks(TsArray *a) {
 }
 
 __attribute__((noinline)) static void array_free(TsArray *a) {
+  if ((uint32_t)a->kind & TS_ARRAY_VIEW) {
+    a->rc = 0;
+    TsArrayView *v = (TsArrayView *)(void *)a;
+    TsArray *backing = v->backing;
+    v->backing = NULL;
+    if (backing) ts_array_drop(backing);
+    if ((uint32_t)a->kind & TS_BUFFERED) {
+      tsi_cycle_free((TsCounted *)a);
+    } else {
+      tsi_array_free_blocks(a);
+    }
+    return;
+  }
   // Whether the collector may be holding it: traced now, or buffered while
   // its operations traced, which a table handed over since (`ts_array_holds`)
   // need not still say. One in the buffer is the collector's to give back.
@@ -1084,7 +1106,159 @@ int64_t ts_array_search_until(double from, int64_t len) {
   return (int64_t)t + 1;
 }
 
+void *ts_array_pop_slot(TsArray *a);
+void *ts_array_shift_slot(TsArray *a);
+void *ts_array_unshift_slot(TsArray *a);
+void *ts_array_insert_slot(TsArray *a, double at);
+
+static inline TsArray *array_unwrap(TsArray *a) {
+  while (a && ((uint32_t)a->kind & TS_ARRAY_VIEW)) {
+    a = ((TsArrayView *)(void *)a)->backing;
+  }
+  return a;
+}
+
+TsArray *ts_array_view_new(TsArray *backing,
+                           void *(*read_ptr)(TsArray *, int64_t),
+                           void (*write_ptr)(TsArray *, int64_t, void *),
+                           const TsElemOps *eops) {
+  if (!backing) return NULL;
+  TsArrayView *v = tsi_bump_k(sizeof(TsArrayView), TS_K_ARRAY_HDR);
+  v->base.rc = 1;
+  v->base.kind = (int32_t)(TS_OBJ_ARRAY | TS_ARRAY_VIEW);
+  v->base.len = 0;
+  v->base.cap = 0;
+  v->base.elem_size = TS_PTR;
+  v->base.data = tsi_no_payload;
+  v->base.eops = eops;
+  v->base.owner = NULL;
+  v->backing = backing;
+  v->read_ptr = read_ptr;
+  v->write_ptr = write_ptr;
+  ts_array_dup(backing);
+  return &v->base;
+}
+
+int64_t ts_array_view_len(TsArray *a) {
+  TsArray *raw = array_unwrap(a);
+  return raw ? raw->len : 0;
+}
+
+void *ts_array_view_get(TsArray *a, int64_t index) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    TsArrayView *v = (TsArrayView *)(void *)a;
+    return v->read_ptr(v->backing, index);
+  }
+  void *val = ts_load_ptr(a->data + index * a->elem_size);
+  if (a->eops && a->eops->dup && elem_needs_rc_any(a->eops->any, val)) {
+    a->eops->dup(val);
+  }
+  return val;
+}
+
+void ts_array_view_set(TsArray *a, int64_t index, void *val) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    TsArrayView *v = (TsArrayView *)(void *)a;
+    v->write_ptr(v->backing, index, val);
+    return;
+  }
+  if (index < 0) return;
+  if (a->eops && a->eops->dup && elem_needs_rc_any(a->eops->any, val)) {
+    a->eops->dup(val);
+  }
+  if (index >= a->len) {
+    while (a->len < index) {
+      void *z = ts_array_push_slot(a);
+      memset(z, 0, (size_t)a->elem_size);
+    }
+    ts_store_ptr(ts_array_push_slot(a), val);
+    return;
+  }
+  char *at = a->data + index * a->elem_size;
+  if (a->eops && a->eops->drop) {
+    void *old = ts_load_ptr(at);
+    if (elem_needs_rc_any(a->eops->any, old)) a->eops->drop(old);
+  }
+  ts_store_ptr(at, val);
+}
+
+void ts_array_view_push(TsArray *a, void *val) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    TsArrayView *v = (TsArrayView *)(void *)a;
+    v->write_ptr(v->backing, -1, val);
+    return;
+  }
+  if (a->eops && a->eops->dup && elem_needs_rc_any(a->eops->any, val)) {
+    a->eops->dup(val);
+  }
+  ts_store_ptr(ts_array_push_slot(a), val);
+}
+
+void ts_array_view_unshift(TsArray *a, void *val) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    TsArrayView *v = (TsArrayView *)(void *)a;
+    v->write_ptr(v->backing, -2, val);
+    return;
+  }
+  if (a->eops && a->eops->dup && elem_needs_rc_any(a->eops->any, val)) {
+    a->eops->dup(val);
+  }
+  ts_store_ptr(ts_array_unshift_slot(a), val);
+}
+
+void ts_array_view_insert(TsArray *a, double at, void *val) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    TsArrayView *v = (TsArrayView *)(void *)a;
+    int64_t idx = tsi_clamp_index(at, ts_array_view_len(v->backing));
+    v->write_ptr(v->backing, -3 - idx, val);
+    return;
+  }
+  if (a->eops && a->eops->dup && elem_needs_rc_any(a->eops->any, val)) {
+    a->eops->dup(val);
+  }
+  ts_store_ptr(ts_array_insert_slot(a, at), val);
+}
+
+void *ts_array_view_pop(TsArray *a) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    TsArrayView *v = (TsArrayView *)(void *)a;
+    TsArray *raw = array_unwrap(v->backing);
+    if (!raw || raw->len == 0) return NULL;
+    void *res = v->read_ptr(v->backing, raw->len - 1);
+    void *slot = ts_array_pop_slot(raw);
+    if (raw->eops && raw->eops->drop) {
+      void *old = ts_load_ptr(slot);
+      if (elem_needs_rc_any(raw->eops->any, old)) raw->eops->drop(old);
+    }
+    return res;
+  }
+  return ts_load_ptr(ts_array_pop_slot(a));
+}
+
+void *ts_array_view_shift(TsArray *a) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    TsArrayView *v = (TsArrayView *)(void *)a;
+    TsArray *raw = array_unwrap(v->backing);
+    if (!raw || raw->len == 0) return NULL;
+    void *res = v->read_ptr(v->backing, 0);
+    void *slot = ts_array_shift_slot(raw);
+    if (raw->eops && raw->eops->drop) {
+      void *old = ts_load_ptr(slot);
+      if (elem_needs_rc_any(raw->eops->any, old)) raw->eops->drop(old);
+    }
+    return res;
+  }
+  return ts_load_ptr(ts_array_shift_slot(a));
+}
+
 TsArray *ts_array_slice(TsArray *a, double from, double to, int32_t has_to) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    TsArrayView *v = (TsArrayView *)(void *)a;
+    TsArray *sliced = ts_array_slice(v->backing, from, to, has_to);
+    TsArray *wrapped = ts_array_view_new(sliced, v->read_ptr, v->write_ptr, a->eops);
+    ts_array_drop(sliced);
+    return wrapped;
+  }
   int64_t f = tsi_clamp_index(from, a->len);
   int64_t t = has_to && !index_absent(to) ? tsi_clamp_index(to, a->len) : a->len;
   if (t < f) t = f;
@@ -1119,6 +1293,7 @@ TsArray *ts_array_concat(TsArray *a, TsArray *b) {
 }
 
 void ts_array_reverse(TsArray *a) {
+  a = array_unwrap(a);
   char tmp[16];
   int64_t es = a->elem_size;
   for (int64_t i = 0, j = a->len - 1; i < j; i++, j--) {
@@ -1159,6 +1334,13 @@ void *ts_array_unshift_slot(TsArray *a) {
 // exactly one array holds it either side.
 TsArray *ts_array_splice(TsArray *a, double start, double count,
                          int32_t has_count) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    TsArrayView *v = (TsArrayView *)(void *)a;
+    TsArray *removed = ts_array_splice(v->backing, start, count, has_count);
+    TsArray *wrapped = ts_array_view_new(removed, v->read_ptr, v->write_ptr, a->eops);
+    ts_array_drop(removed);
+    return wrapped;
+  }
   int64_t es = a->elem_size;
   int64_t f = tsi_clamp_index(start, a->len);
   int64_t n = has_count ? (int64_t)trunc(count) : a->len - f;
@@ -1177,6 +1359,7 @@ TsArray *ts_array_splice(TsArray *a, double start, double count,
 // `types.splice(i, 0, t)` is how a sorted list takes an insert, and the empty
 // array each one made was most of what checking a program allocated.
 void ts_array_splice_drop(TsArray *a, double start, double count, int32_t has_count) {
+  a = array_unwrap(a);
   int64_t es = a->elem_size;
   int64_t f = tsi_clamp_index(start, a->len);
   int64_t n = has_count ? (int64_t)trunc(count) : a->len - f;
@@ -1208,6 +1391,7 @@ void *ts_array_insert_slot(TsArray *a, double at) {
 // otherwise release a value it is about to read.
 void ts_array_copy_within(TsArray *a, double target, double start, double end,
                           int32_t has_end) {
+  a = array_unwrap(a);
   int64_t es = a->elem_size;
   int64_t t = tsi_clamp_index(target, a->len);
   int64_t f = tsi_clamp_index(start, a->len);
@@ -1817,7 +2001,10 @@ static uint32_t map_hash(TsMap *m, double kn, TsString *ks) {
       if (bits == TS_OPT_NUM_UNDEF || bits == TS_OPT_NUM_NULL) return (uint32_t)bits;
       return tsi_hash_number(kn);
     }
-    if (m->kops == &ts_elem_closure) return addr_hash(ts_closure_identity(ks));
+    if (m->kops && (m->kops == &ts_elem_closure || m->kops->drop == ts_closure_drop))
+      return addr_hash(ts_closure_identity(ks));
+    if (m->kops && (m->kops == &ts_elem_iface || m->kops->drop == ts_iface_drop))
+      return addr_hash(ts_iface_identity(ks));
     // A `bigint` key is its value, as a number's is: `m.get(5n + 5n)` finds
     // what `m.set(10n, ...)` put there.
     if (m->kops == &ts_elem_bigint) return tsi_bigint_hash((const TsBigInt *)ks);
@@ -1838,8 +2025,10 @@ static int map_eq(TsMap *m, MapEntry *e, double kn, TsString *ks) {
       if (a == TS_OPT_NUM_UNDEF || a == TS_OPT_NUM_NULL || b == TS_OPT_NUM_UNDEF || b == TS_OPT_NUM_NULL) return 0;
       return e->kn == kn || (isnan(e->kn) && isnan(kn));
     }
-    if (m->kops == &ts_elem_closure)
+    if (m->kops && (m->kops == &ts_elem_closure || m->kops->drop == ts_closure_drop))
       return ts_closure_identity(e->ks) == ts_closure_identity(ks);
+    if (m->kops && (m->kops == &ts_elem_iface || m->kops->drop == ts_iface_drop))
+      return ts_iface_identity(e->ks) == ts_iface_identity(ks);
     if (m->kops == &ts_elem_bigint) return ts_bigint_cmp((TsBigInt *)e->ks, (TsBigInt *)ks) == 0;
     int64_t slots = map_sum(m);
     if (!slots) return e->ks == ks;
@@ -4050,6 +4239,7 @@ void ts_array_store_num(TsArray *a, int64_t index, double v) {
 }
 
 void ts_array_store_unknown(TsArray *a, int64_t index, void *value) {
+  a = array_unwrap(a);
   uint64_t stored = 0;
   if (index < 0 || index > a->len) tsi_throw_named("RangeError", "an array written past its end through a name that takes any");
   if (!unknown_into_slot(a->eops, value, &stored)) unknown_slot_refused();
@@ -4067,13 +4257,14 @@ void ts_array_store_unknown(TsArray *a, int64_t index, void *value) {
 
 // `list.push(value)` the same way.
 void ts_array_push_unknown(TsArray *a, void *value) {
+  a = array_unwrap(a);
   uint64_t stored = 0;
   if (!unknown_into_slot(a->eops, value, &stored)) unknown_slot_refused();
   memcpy(ts_array_push_slot(a), &stored, (size_t)a->elem_size);
 }
 
 int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out) {
-  TsArray *array = value;
+  TsArray *array = array_unwrap((TsArray *)value);
   if (position >= array->len) return 0;
   const TsElemOps *ops = array->eops;
   if (__builtin_expect(ops && ops->any == TSI_ANY_UNKNOWN && array->elem_size == TS_PTR, 1)) {
@@ -4151,6 +4342,7 @@ void *ts_array_unknown_at(void *value, int64_t index) {
 // Convert any `TsArray` to a `TsArray` of `unknown` slots (zero-copy dup when
 // the array already holds `TSI_ANY_UNKNOWN` elements, boxing elements otherwise).
 TsArray *ts_array_as_unknown(TsArray *a) {
+  a = array_unwrap(a);
   if (a && a->eops && a->eops->any == TSI_ANY_UNKNOWN) {
     ts_array_dup(a);
     return a;
@@ -4306,7 +4498,17 @@ static void iter_clear_current(TsIter *it) {
 /// snapshot `Map.keys()` builds has no other owner once the expression that
 /// produced it has been consumed, and iterating a freed one is the bug this
 /// exists to prevent.
+static int64_t array_view_iter_next(void *value, int64_t position, uint64_t *out) {
+  TsArray *a = (TsArray *)value;
+  if (position >= ts_array_view_len(a)) return 0;
+  *out = (uint64_t)(uintptr_t)ts_array_view_get(a, position);
+  return 1;
+}
+
 TsIter *ts_iter_new(TsArray *a) {
+  if (__builtin_expect(((uint32_t)a->kind & TS_ARRAY_VIEW) != 0, 0)) {
+    return ts_iter_adapt(a, &ts_elem_array, array_view_iter_next, NULL, a->eops);
+  }
   TsIter *it = tsi_bump_k(sizeof(TsIter), TS_K_MISC);
   it->rc = 1;
   it->kind = TS_OBJ_ITER;

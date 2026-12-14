@@ -3196,7 +3196,9 @@ impl<'a> Emitter<'a> {
                 self.lands_in = None;
                 self.into_region = None;
                 // A void local has no slot, so nothing can be written to it.
-                let void_dest = place_ty(b, place).is_some_and(|(t, _)| matches!(t, Ty::Void | Ty::Never));
+                // `Ty::Never` locals DO have a `ptr` alloca slot (line 2465) and
+                // may carry a value across contravariant function adapters.
+                let void_dest = place_ty(b, place).is_some_and(|(t, _)| t == Ty::Void);
                 if ll != "void" && !void_dest {
                     // Store at the destination's type, not the value's. With
                     // opaque pointers an i64 written into a slot holding a

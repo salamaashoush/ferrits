@@ -1564,7 +1564,13 @@ impl<'a> Infer<'a> {
             // narrowed; a store into one is not a test, and only a union is
             // narrowed by what was assigned to it.
             let c = &mut self.checked().checker;
-            if matches!(c.view(n), checker::TypeView::Unknown) && c.declared_type_at(file, node).is_some_and(|d| matches!(c.view(d), checker::TypeView::Unknown)) {
+            if (matches!(c.view(n), checker::TypeView::Unknown)
+                && c.declared_type_at(file, node)
+                    .is_some_and(|d| matches!(c.view(d), checker::TypeView::Unknown)))
+                || (matches!(c.view(n), checker::TypeView::Never)
+                    && c.declared_type_at(file, node)
+                        .is_some_and(|d| matches!(c.view(d), checker::TypeView::Never)))
+            {
                 return Some(Ty::Unknown);
             }
             if let Some(t) = self.narrow_unknown(file, node) {
@@ -2707,6 +2713,27 @@ impl<'a> Infer<'a> {
     }
 
     fn raise_one(&mut self, t: &Ty) -> Option<checker::TypeId> {
+        // A plain or generic `interface` raises directly to the check stage's
+        // own declaration + type arguments even while its own fields are still
+        // being populated (e.g. `Effect<A, E, R>` resolving `[Symbol.iterator]`
+        // -> `EffectIterator<Effect<A, E, R>>` -> `Success<Effect<A, E, R>>`),
+        // preserving symbol properties, overloaded inherited methods, and
+        // nominal/guard identity.
+        if let Ty::Shape(i) | Ty::Iface(i) = t
+            && !self.checked().raising.contains(t)
+            && let Some((unit, node, args)) = self.shape_declaration(*i)
+            && let Some(file) = self.checked().file_of.get(unit as usize).copied().flatten()
+        {
+            self.checked().raising.push(t.clone());
+            let raised_args = args.iter().map(|a| self.raise(a)).collect::<Option<Vec<_>>>();
+            self.checked().raising.pop();
+            if let Some(raised_args) = raised_args
+                && let Some(tid) = self.checked().checker.class_instance_type(file, node, raised_args)
+            {
+                self.checked().standing_for.insert(tid, t.clone());
+                return Some(tid);
+            }
+        }
         let c = &mut self.checked().checker;
         let intrinsic = |c: &checker::Checker<'_>, n: &str| c.intrinsic_type(n);
         Some(match t {
@@ -2878,32 +2905,16 @@ impl<'a> Infer<'a> {
                 self.checked().checker.class_instance_type(file, node, args)?
             }
             Ty::Shape(_) | Ty::Iface(_) | Ty::Indexed { .. }
-                if matches!(t.inner(), Ty::Shape(i) | Ty::Iface(i) if !self.a.member_fields(&crate::mir::FieldOwner::Shape(*i)).is_empty()) =>
+                if matches!(
+                    t.inner(),
+                    Ty::Shape(i) | Ty::Iface(i)
+                        if !self.a.member_fields(&crate::mir::FieldOwner::Shape(*i)).is_empty()
+                ) =>
             {
                 let i = match t.inner() {
                     Ty::Shape(i) | Ty::Iface(i) => *i,
                     _ => unreachable!(),
                 };
-                // A plain or generic `interface` raises directly to the check
-                // stage's own declaration + type arguments, preserving symbol
-                // properties (`[Symbol.iterator]`), overloaded inherited
-                // methods (`Pipeable.pipe`), and nominal/guard identity
-                // (`isTimeZone`, `[Arg] extends [Effect<infer A, E, R>]`).
-                if matches!(t, Ty::Shape(_) | Ty::Iface(_))
-                    && !self.checked().raising.contains(t)
-                    && let Some((unit, node, args)) = self.shape_declaration(i)
-                    && let Some(file) = self.checked().file_of.get(unit as usize).copied().flatten()
-                {
-                    self.checked().raising.push(t.clone());
-                    let raised_args = args.iter().map(|a| self.raise(a)).collect::<Option<Vec<_>>>();
-                    self.checked().raising.pop();
-                    if let Some(raised_args) = raised_args
-                        && let Some(tid) = self.checked().checker.class_instance_type(file, node, raised_args)
-                    {
-                        self.checked().standing_for.insert(tid, t.clone());
-                        return Some(tid);
-                    }
-                }
                 let pending = self.interface_pending(i)
                     || self.active_generic_shapes.iter().any(|(_, _, idx)| *idx == i)
                     || self.deferred_joins.iter().any(|j| j.at == i);

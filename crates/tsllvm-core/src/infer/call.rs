@@ -6888,67 +6888,17 @@ impl<'a> Infer<'a> {
         if recv.inner() == &Ty::Library && prop == "registerCallback" {
             return self.tc_ffi_callback(c, m.span);
         }
-        // `return(v)` and `throw(e)`, which resume a generator to leave or to
-        // throw at its `yield`, and answer the step that comes of it.
-        if let Ty::Gen(t, r, _) = &recv
-            && (prop == "return" || prop == "throw")
-        {
-            let end = r.generator_end();
-            if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
-                if prop == "return" {
-                    let got = self.tc_expr(arg, Some(&end));
-                    self.check_assign(arg.span(), &got, &end);
-                } else {
-                    self.tc_expr(arg, None);
-                }
-            }
-            return self.native_step_type(t, end);
+        // `return(v)`, `throw(e)`, and `next(v)` on generators, async generators,
+        // and iterators (shared with dynamic `described` calls via `tc_iter_or_gen_method`).
+        if let Some(t) = self.tc_iter_or_gen_method(c, m, &prop, &recv) {
+            return t;
         }
-        // An async generator's end carries nothing here, `AsyncGenerator`
-        // keeping no type for what its body returns, so a `return(v)` whose
-        // `v` is something has nowhere to put it and is refused.
-        if let Ty::AsyncGen(t) = &recv
-            && (prop == "return" || prop == "throw")
+        if matches!(recv, Ty::AsyncGen(_) | Ty::Gen(..) | Ty::Iter(_))
+            && (!matches!(recv, Ty::Iter(_)) || crate::api::method(&recv, &prop).is_none())
         {
-            if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
-                let got = self.tc_expr(arg, None);
-                if prop == "return" && !matches!(got.inner(), Ty::Undef | Ty::Void) {
-                    self.err(arg.span(), "`return` with a value is not supported on an async generator: nothing here carries what its body returns");
-                }
-            }
-            return Ty::Promise(Arc::new(self.native_step_type(t, Ty::Undef)));
-        }
-        if let Ty::AsyncGen(t) | Ty::Gen(t, ..) | Ty::Iter(t) = &recv {
-            if prop == "next" {
-                if matches!(recv, Ty::AsyncGen(_)) && !c.arguments.is_empty() {
-                    self.err(m.span, "`next` with an argument is not supported on an async generator: nothing here reads what its `yield` is sent");
-                }
-                // `next(v)` is what the `yield` it resumes evaluates to, and
-                // the step that ends it carries what the body returned.
-                let returned = match &recv {
-                    Ty::Gen(_, r, n) => {
-                        let n = (**n).clone();
-                        if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
-                            let got = self.tc_expr(arg, Some(&n));
-                            self.check_assign(arg.span(), &got, &n);
-                        }
-                        r.generator_end()
-                    }
-                    _ => Ty::Undef,
-                };
-                let step = self.native_step_type(t, returned);
-                return if matches!(recv, Ty::AsyncGen(_)) {
-                    Ty::Promise(Arc::new(step))
-                } else {
-                    step
-                };
-            }
-            // Iterator helpers are resolved by the common method table below.
-            if !matches!(recv, Ty::Iter(_)) || crate::api::method(&recv, &prop).is_none() {
-                self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
-                || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
-                return Ty::Error;
-            }
+            self.err(m.span, crate::api::receiver_refusal(&recv, &prop).unwrap_or_else(
+            || format!("`{}` has no method `{prop}`", self.a.show(&recv))));
+            return Ty::Error;
         }
         // A pattern's own members, and the string members that take one.
         // They are not in the table because what they lower to is the
@@ -7168,7 +7118,7 @@ impl<'a> Infer<'a> {
             if let Some(set) = ft.overloads
                 && !(self.errors.len() > args_errors
                     && self.a.fn_sets.get(set as usize).is_some_and(|s| s.len() == 1))
-                && let Ok(Some((i, inst))) = self.overload_call_fits(c, set, None)
+                && let Ok(Some((i, inst))) = self.overload_call_fits(c, set, hint)
             {
                 let answer = match inst {
                     Some(inst) => Some(inst.ret),
@@ -8035,6 +7985,8 @@ impl<'a> Infer<'a> {
             for t in &index.non_class_described {
                 let has = match t {
                     Ty::Promise(_) => reaction,
+                    Ty::Gen(..) | Ty::AsyncGen(_) => matches!(prop, "next" | "return" | "throw"),
+                    Ty::Iter(_) => prop == "next" || crate::api::method(t, prop).is_some(),
                     _ => crate::api::method(t, prop).is_some(),
                 };
                 if has {
@@ -8327,6 +8279,9 @@ impl<'a> Infer<'a> {
                 self.promise_reaction_ty(c, m, prop, &value, None)
             }
             _ => {
+                if let Some(t) = self.tc_iter_or_gen_method(c, m, prop, holder) {
+                    return t;
+                }
                 if let Some(t) = self.tc_regex_call(holder, prop, c, c.span) {
                     return t;
                 }
@@ -8334,6 +8289,71 @@ impl<'a> Infer<'a> {
                 self.tc_table_method(c, member, holder, prop)
             }
         }
+    }
+
+    fn tc_iter_or_gen_method(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        m: &'a StaticMemberExpression<'a>,
+        prop: &str,
+        recv: &Ty,
+    ) -> Option<Ty> {
+        if let Ty::Gen(t, r, _) = recv
+            && (prop == "return" || prop == "throw")
+        {
+            let end = r.generator_end();
+            if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
+                if prop == "return" {
+                    let got = self.tc_expr(arg, Some(&end));
+                    self.check_assign(arg.span(), &got, &end);
+                } else {
+                    self.tc_expr(arg, None);
+                }
+            }
+            return Some(self.native_step_type(t, end));
+        }
+        if let Ty::AsyncGen(t) = recv
+            && (prop == "return" || prop == "throw")
+        {
+            if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
+                let got = self.tc_expr(arg, None);
+                if prop == "return" && !matches!(got.inner(), Ty::Undef | Ty::Void) {
+                    self.err(
+                        arg.span(),
+                        "`return` with a value is not supported on an async generator: nothing here carries what its body returns",
+                    );
+                }
+            }
+            return Some(Ty::Promise(Arc::new(self.native_step_type(t, Ty::Undef))));
+        }
+        if let Ty::AsyncGen(t) | Ty::Gen(t, ..) | Ty::Iter(t) = recv
+            && prop == "next"
+        {
+            if matches!(recv, Ty::AsyncGen(_)) && !c.arguments.is_empty() {
+                self.err(
+                    m.span,
+                    "`next` with an argument is not supported on an async generator: nothing here reads what its `yield` is sent",
+                );
+            }
+            let returned = match recv {
+                Ty::Gen(_, r, n) => {
+                    let n = (**n).clone();
+                    if let Some(arg) = c.arguments.first().and_then(|a| a.as_expression()) {
+                        let got = self.tc_expr(arg, Some(&n));
+                        self.check_assign(arg.span(), &got, &n);
+                    }
+                    r.generator_end()
+                }
+                _ => Ty::Undef,
+            };
+            let step = self.native_step_type(t, returned);
+            return Some(if matches!(recv, Ty::AsyncGen(_)) {
+                Ty::Promise(Arc::new(step))
+            } else {
+                step
+            });
+        }
+        None
     }
 
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
@@ -9386,26 +9406,24 @@ impl<'a> Infer<'a> {
             });
             if let Some(member) = member
                 && let Some((c, _, hint)) = generic
+                && let Some(inst) = self.generic_member_fit(c, args, &member, o, hint, decided)
             {
-                if let Some(inst) = self.generic_member_fit(c, args, &member, o, hint, decided) {
-                    let got: Vec<Ty> = args
-                        .iter()
-                        .enumerate()
-                        .map(|(j, e)| {
-                            let fixed = inst.params.len() - usize::from(inst.rest);
-                            let want = match (inst.rest, inst.params.last().map(Ty::inner)) {
-                                (true, Some(Ty::Array(elem))) if j >= fixed => Some((**elem).clone()),
-                                (true, Some(Ty::Tuple(items))) if j >= fixed => items.get(j - fixed).cloned(),
-                                _ => inst.params.get(j).cloned(),
-                            };
-                            self.tc_expr(e, want.as_ref())
-                        })
-                        .collect();
-                    hit = Some((i, Some(inst)));
-                    shown = got;
-                    break;
-                }
-                continue;
+                let got: Vec<Ty> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(j, e)| {
+                        let fixed = inst.params.len() - usize::from(inst.rest);
+                        let want = match (inst.rest, inst.params.last().map(Ty::inner)) {
+                            (true, Some(Ty::Array(elem))) if j >= fixed => Some((**elem).clone()),
+                            (true, Some(Ty::Tuple(items))) if j >= fixed => items.get(j - fixed).cloned(),
+                            _ => inst.params.get(j).cloned(),
+                        };
+                        self.tc_expr(e, want.as_ref())
+                    })
+                    .collect();
+                hit = Some((i, Some(inst)));
+                shown = got;
+                break;
             }
             if !o.takes(args.len()) {
                 continue;
@@ -9635,9 +9653,48 @@ impl<'a> Infer<'a> {
                         other => Some(other.clone()),
                     }),
                 };
+                let generic_fn_fits = match (got.inner(), want.inner()) {
+                    (Ty::Fn(g), Ty::Fn(w))
+                        if (!got.is_opt() || want.is_opt())
+                            && !g.construct
+                            && !w.construct =>
+                    {
+                        let params_ok = decided
+                            || ((w.unbounded_rest() || g.required_count() <= w.positional_count())
+                                && (0..g.positional_count().max(w.positional_count())).all(|k| {
+                                    match (g.argument_type(k), w.argument_type(k)) {
+                                        (Some(gp), Some(wp)) => {
+                                            self.compatible(&wp, &gp) || self.compatible(&gp, &wp)
+                                        }
+                                        _ => true,
+                                    }
+                                }));
+                        params_ok
+                            && (w.ret == Ty::Void
+                                || self.compatible(&g.ret, &w.ret)
+                                || self.type_relation().asserted(&g.ret, &w.ret).is_some()
+                                || (w.ret != Ty::Never
+                                    && g.overloads.is_some_and(|set| {
+                                        self.generic_sets
+                                            .get(&set)
+                                            .is_some_and(|ms| ms.iter().any(Option::is_some))
+                                    })
+                                    && self.compatible(&w.ret, &g.ret)))
+                    }
+                    _ => false,
+                };
+                let slot_fits = slot.is_some_and(|slot| {
+                    self.compatible(&got, &slot)
+                        || (generic_fn_fits
+                            && matches!(
+                                (got.inner(), slot.inner()),
+                                (Ty::Fn(g), Ty::Fn(s)) if !g.construct && !s.construct
+                            )
+                            && self.compatible(&got, &Ty::Unknown))
+                });
                 (decided || self.errors.len() == clean)
-                    && self.compatible(&got, &want)
-                    && slot.is_some_and(|slot| self.compatible(&got, &slot))
+                    && (self.compatible(&got, &want) || generic_fn_fits)
+                    && slot_fits
             });
             self.quiet = quiet;
             fits.then_some(crate::infer::Instantiated {

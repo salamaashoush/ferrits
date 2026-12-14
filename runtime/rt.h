@@ -184,6 +184,10 @@ static inline void tsi_rc_share(int32_t *rc) {
 // set even if the array later grows to an external payload so freeing the
 // header returns `sizeof(TsHeapArray)` to the right size class.
 #define TS_ARRAY_INLINE (16u << TS_ID_SHIFT)
+// The sixth says the array is a live coercing view over a backing `TsArray *`,
+// adapting element reads and writes on the fly so mutations through typed views
+// (e.g. `Deferred<A, E>.resumes.push(...)`) update the backing array in place.
+#define TS_ARRAY_VIEW (32u << TS_ID_SHIFT)
 // Where the collector has got to with this object, in Bacon and Rajan's
 // colours: black is in use, gray is being trial-decremented, white is provably
 // garbage, and purple is a candidate waiting in the buffer.
@@ -993,6 +997,13 @@ typedef struct TsArray {
   TsView *owner;
 } TsArray;
 
+typedef struct TsArrayView {
+  TsArray base;
+  TsArray *backing;
+  void *(*read_ptr)(TsArray *backing, int64_t index);
+  void (*write_ptr)(TsArray *backing, int64_t index, void *val);
+} TsArrayView;
+
 // A closure carries the release for the environment it captured, because the
 // function type says nothing about what a lambda closed over. NULL means the
 // environment belongs to someone else, which is how `new Promise` hands its
@@ -1382,6 +1393,7 @@ void ts_require_property_receiver(void *value);
 void *ts_iface_identity(void *w);
 void *ts_unknown_identity(void *p);
 void *ts_iface_value(void *w);
+int32_t ts_iface_is_wrapped(void *w);
 void ts_iface_drop(void *p);
 extern const TsElemOps ts_elem_iface;
 void ts_closure_drop(void *p);

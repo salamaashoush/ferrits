@@ -6890,30 +6890,36 @@ impl<'a> Builder<'a> {
                         Ty::Class(cls)
                             if !b.a.unbuilt_classes.contains(cls)
                                 && b.a.classes.get(cls).is_some_and(|ci| !ci.methods.is_empty())
-                    )
+                    ) || matches!(t, Ty::Gen(..) | Ty::Iter(_))
                 },
-                |b, object, holder| {
-                    let Ty::Class(cls) = holder else { return Ok(()) };
-                    let Some((caller, target_cls)) = b.class_method_caller(cls)? else {
-                        return Ok(());
-                    };
-                    let (cv, ct, cr) = b.convert(
-                        RValue::Use(object),
-                        Ty::Class(cls.clone()),
-                        Repr::F64,
-                        &Ty::Class(target_cls),
-                        Repr::F64,
-                    );
-                    let target_obj = b.materialise(cv, ct, cr);
-                    let rv = b.user_call(
-                        caller,
-                        vec![target_obj, recv.clone(), key.clone(), args_op.clone(), count.clone(), msg.clone()],
-                        Ty::Unknown,
-                        Repr::F64,
-                    );
-                    let res = b.materialise(rv, Ty::Unknown, Repr::F64);
-                    b.terminate(Term::Return(Some(res)));
-                    Ok(())
+                |b, object, holder| match holder {
+                    Ty::Class(cls) => {
+                        let Some((caller, target_cls)) = b.class_method_caller(cls)? else {
+                            return Ok(());
+                        };
+                        let (cv, ct, cr) = b.convert(
+                            RValue::Use(object),
+                            Ty::Class(cls.clone()),
+                            Repr::F64,
+                            &Ty::Class(target_cls),
+                            Repr::F64,
+                        );
+                        let target_obj = b.materialise(cv, ct, cr);
+                        let rv = b.user_call(
+                            caller,
+                            vec![target_obj, recv.clone(), key.clone(), args_op.clone(), count.clone(), msg.clone()],
+                            Ty::Unknown,
+                            Repr::F64,
+                        );
+                        let res = b.materialise(rv, Ty::Unknown, Repr::F64);
+                        b.terminate(Term::Return(Some(res)));
+                        Ok(())
+                    }
+                    Ty::Gen(elem, returned, sent) => {
+                        b.emit_any_gen_method_dispatch(object, (elem, returned, sent), &key, args_l, &count)
+                    }
+                    Ty::Iter(elem) => b.emit_any_iter_method_dispatch(object, elem, &key),
+                    _ => Ok(()),
                 },
             )?;
             self.terminate(Term::Goto(fb_blk));
@@ -6927,6 +6933,138 @@ impl<'a> Builder<'a> {
         self.swap_in(saved);
         built?;
         Ok(body)
+    }
+
+    /// Dynamic `next` / `return` / `throw` dispatch on a boxed `Ty::Gen`
+    /// inside `ts.any.call_method`. Unmatched keys leave the current block
+    /// open so `desc_switch` jumps cleanly to the fallback block.
+    fn emit_any_gen_method_dispatch(
+        &mut self,
+        object: Operand,
+        generator: (&Ty, &Ty, &Ty),
+        key: &Operand,
+        args_l: LocalId,
+        count: &Operand,
+    ) -> R<()> {
+        let (elem, returned, sent) = generator;
+        let next_lit = Operand::Const(Const::Str(self.intern("next")));
+        let is_next = self.rt_call("ts_str_eq", vec![key.clone(), next_lit], Ty::Bool, Repr::Int);
+        let is_next = self.into_temp(is_next, Ty::Bool, Repr::Int);
+        let (hit_next, after_next) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: is_next, then: hit_next, else_: after_next });
+        self.start(hit_next);
+        {
+            let has_arg = self.into_temp(
+                RValue::Binary(BinOp::Gt, count.clone(), Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (send_b, step_b) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: has_arg, then: send_b, else_: step_b });
+            self.start(send_b);
+            let arg0 = self.into_temp(
+                RValue::Load(Place::Index { base: args_l, index: Box::new(Operand::Const(Const::Int(0))) }),
+                Ty::Unknown,
+                Repr::F64,
+            );
+            // Forward the raw `Ty::Unknown` word when `sent` is `never`/`any`/`unknown`/`void`
+            // (e.g. `Effect.gen` declares `Generator<Eff, AEff, never>` and forwards it via
+            // `ts_gen_forward_sent` into `Effect[Symbol.iterator]`'s `yield this`).
+            if matches!(sent.inner(), Ty::Never | Ty::Any | Ty::Unknown | Ty::Void) {
+                self.send_to(object.clone(), arg0, &Ty::Unknown, Repr::F64);
+            } else {
+                let (rv, t, r) = self.adapt_one(RValue::Use(arg0), Ty::Unknown, sent, Repr::F64);
+                let val = self.materialise(rv, t.clone(), r);
+                self.send_to(object.clone(), val, &t, r);
+            }
+            self.terminate(Term::Goto(step_b));
+            self.start(step_b);
+            let call = self.rt_call("ts_gen_next", vec![object.clone()], Ty::Bool, Repr::Int);
+            let res = self.gen_step_unknown(object.clone(), call, elem, returned)?;
+            self.terminate(Term::Return(Some(res)));
+        }
+        self.start(after_next);
+
+        for (method, how) in [("return", 1i64), ("throw", 2i64)] {
+            let lit = Operand::Const(Const::Str(self.intern(method)));
+            let eq = self.rt_call("ts_str_eq", vec![key.clone(), lit], Ty::Bool, Repr::Int);
+            let eq = self.into_temp(eq, Ty::Bool, Repr::Int);
+            let (hit, after) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: eq, then: hit, else_: after });
+            self.start(hit);
+            let has_arg = self.into_temp(
+                RValue::Binary(BinOp::Gt, count.clone(), Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let bits_l = self.temp(Ty::Num, Repr::Int);
+            let ops_l = self.temp(Ty::Undef, Repr::F64);
+            let (with_arg, no_arg, join_arg) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: has_arg, then: with_arg, else_: no_arg });
+
+            self.start(with_arg);
+            let arg0 = self.into_temp(
+                RValue::Load(Place::Index { base: args_l, index: Box::new(Operand::Const(Const::Int(0))) }),
+                Ty::Unknown,
+                Repr::F64,
+            );
+            if arg0.local().is_some_and(|l| crate::own::table::runtime_counts(&self.body.locals[l as usize].ty)) {
+                self.emit(StmtKind::Dup(arg0.clone()));
+            }
+            let bits = self.into_temp(RValue::ToBits(arg0), Ty::Num, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(bits_l), RValue::Use(bits)));
+            self.emit(StmtKind::Assign(
+                Place::Local(ops_l),
+                RValue::Use(Operand::Const(Const::ValueOps(Ty::Unknown))),
+            ));
+            self.terminate(Term::Goto(join_arg));
+
+            self.start(no_arg);
+            self.emit(StmtKind::Assign(Place::Local(bits_l), RValue::Use(Operand::Const(Const::Int(0)))));
+            self.emit(StmtKind::Assign(
+                Place::Local(ops_l),
+                RValue::Use(Operand::Const(Const::ValueOps(Ty::Undef))),
+            ));
+            self.terminate(Term::Goto(join_arg));
+
+            self.start(join_arg);
+            let call = self.rt_call(
+                "ts_gen_resume",
+                vec![
+                    object.clone(),
+                    Operand::Const(Const::Int(how)),
+                    Operand::Copy(Place::Local(bits_l)),
+                    Operand::Copy(Place::Local(ops_l)),
+                ],
+                Ty::Bool,
+                Repr::Int,
+            );
+            let res = self.gen_step_unknown(object.clone(), call, elem, returned)?;
+            self.terminate(Term::Return(Some(res)));
+            self.start(after);
+        }
+        Ok(())
+    }
+
+    /// Dynamic `next` dispatch on a boxed `Ty::Iter` inside
+    /// `ts.any.call_method`. Unmatched keys leave the current block open so
+    /// `desc_switch` jumps cleanly to the fallback block.
+    fn emit_any_iter_method_dispatch(
+        &mut self,
+        object: Operand,
+        elem: &Ty,
+        key: &Operand,
+    ) -> R<()> {
+        let next_lit = Operand::Const(Const::Str(self.intern("next")));
+        let is_next = self.rt_call("ts_str_eq", vec![key.clone(), next_lit], Ty::Bool, Repr::Int);
+        let is_next = self.into_temp(is_next, Ty::Bool, Repr::Int);
+        let (hit_next, after_next) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: is_next, then: hit_next, else_: after_next });
+        self.start(hit_next);
+        let res = self.iter_step_unknown(object, elem);
+        self.terminate(Term::Return(Some(res)));
+        self.start(after_next);
+        Ok(())
     }
 
     /// Class methods and callable fields reachable through every member of an

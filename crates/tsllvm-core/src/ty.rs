@@ -1756,7 +1756,10 @@ impl Ty {
             Ty::Bool | Ty::BoolLit(_) => (1, 1),
             // Runtime containers without element operations use eight-byte slots.
             Ty::Void => (8, 8),
-            Ty::Never => (0, 1),
+            // `ll()` maps `Ty::Never` to `ptr` (an 8-byte/ptr-sized LLVM struct
+            // field), so its layout size/alignment must match `ptr` or `ts_alloc`
+            // under-allocates structs carrying a `never` field.
+            Ty::Never => (t.ptr_bytes, t.ptr_bytes),
             Ty::Num | Ty::NumSet(_) => match r {
                 Repr::Int | Repr::F64 => (8, 8),
             },

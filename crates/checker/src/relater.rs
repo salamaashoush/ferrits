@@ -2439,8 +2439,16 @@ impl Checker<'_> {
         }
         let mut result = TRUE;
         let (so, to) = (self.object_flags(source), self.object_flags(target));
+        let same_symbol = self.ty(source).symbol.is_some() && self.ty(source).symbol == self.ty(target).symbol;
+        let same_target = matches!(
+            (&self.ty(source).data, &self.ty(target).data),
+            (
+                TypeData::Object(ObjectKind::Anonymous { target: Some(a), .. }),
+                TypeData::Object(ObjectKind::Anonymous { target: Some(b), .. }),
+            ) if a == b
+        );
         let same_instantiated =
-            so.intersects(ObjectFlags::INSTANTIATED) && to.intersects(ObjectFlags::INSTANTIATED) && self.ty(source).symbol == self.ty(target).symbol;
+            so.intersects(ObjectFlags::INSTANTIATED) && to.intersects(ObjectFlags::INSTANTIATED) && (same_symbol || same_target);
         let same_reference =
             so.intersects(ObjectFlags::REFERENCE) && to.intersects(ObjectFlags::REFERENCE) && self.reference_target(source) == self.reference_target(target);
         if same_instantiated || same_reference {

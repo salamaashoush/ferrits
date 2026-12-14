@@ -1183,6 +1183,13 @@ impl<'a> Builder<'a> {
             if let Some(member) = crate::api::find(&c, prop).filter(|m| m.has_value()) {
                 return self.api_as_value(member, m.span);
             }
+            if self.a.static_member(&c, prop).is_some() {
+                let (crv, cty, crepr) = self.constructor_value(&c, m.span)?;
+                let ctor = self.materialise(crv, cty, crepr);
+                let want = self.node_ty(node);
+                let wr = self.node_repr(node);
+                return self.function_property_read(ctor, prop, &want, wr);
+            }
             return err(self.file, m.span, format!("`{c}` has no static `{prop}`"));
         }
         if matches!(&m.object, Expression::ImportMeta(_)) {

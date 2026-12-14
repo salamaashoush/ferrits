@@ -101,6 +101,26 @@ impl<'a> Builder<'a> {
                 let read = self.read_asserted(plan, value, got, repr, member, Repr::F64)?;
                 self.convert(RValue::Use(read), member.clone(), Repr::F64, want, wr)
             }
+            Asserted::MinLen(least, inner) => {
+                if *least > 0 {
+                    let len = self.into_temp(RValue::Len(value.clone()), Ty::Num, Repr::Int);
+                    let short = self.into_temp(
+                        RValue::Binary(BinOp::Lt, len, Operand::Const(Const::Int(*least as i64))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    self.stop_where(short);
+                }
+                let read = self.read_asserted(
+                    inner,
+                    value,
+                    unwrap_seq(got),
+                    Repr::F64,
+                    unwrap_seq(want),
+                    Repr::F64,
+                )?;
+                (RValue::Use(read), want.clone(), Repr::F64)
+            }
         };
         let (rv, ty, r) = self.convert(rv, ty, r, want, wr);
         Ok(self.materialise(rv, ty, r))
@@ -188,7 +208,7 @@ impl<'a> Builder<'a> {
     /// asserted type holds there.
     fn read_each(&mut self, element: &Asserted, value: Operand, got: &Ty, want: &Ty) -> R<Operand> {
         let source = self.materialise(RValue::Use(value), got.clone(), Repr::F64);
-        match (got, want) {
+        match (unwrap_seq(got), unwrap_seq(want)) {
             (Ty::Array(from), Ty::Array(to)) => {
                 let Some(base) = source.local() else {
                     return err(self.file, self.span, "this array is not supported yet in the MIR builder");
@@ -355,11 +375,20 @@ impl<'a> Builder<'a> {
             Asserted::Members(members) => {
                 matches!(got, Ty::Union(_)) && members.iter().all(|(member, read)| self.held_alike(read, member, want))
             }
-            Asserted::Each(element) => match (got, want) {
+            Asserted::Each(element) => match (unwrap_seq(got), unwrap_seq(want)) {
                 (Ty::Array(from), Ty::Array(to)) => self.elem_r(from) == self.elem_r(to) && self.held_alike(element, from, to),
                 (Ty::Dict(from), Ty::Dict(to)) => self.held_alike(element, from, to),
                 _ => false,
             },
+            Asserted::MinLen(_, inner) => self.held_alike(inner, unwrap_seq(got), unwrap_seq(want)),
         }
+    }
+}
+
+fn unwrap_seq(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::ArrayMin(a, _) => a.as_ref(),
+        Ty::OpenTuple(o) => &o.array,
+        other => other,
     }
 }

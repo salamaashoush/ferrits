@@ -264,21 +264,78 @@ impl<'a> Builder<'a> {
         Ok(self.finish_adapter_body(rv, ret, Repr::F64, &out.ret))
     }
 
+    /// Evaluate argument zero when `f`'s static signature has `this_param: None`
+    /// and box it to `unknown` when it can be stashed in the runtime method-`this`
+    /// slot for adapters wrapping a `this`-taking method (e.g. `all.call(op, fiber)`).
+    fn applied_stashed_this(&mut self, cx: &Cx<'a>) -> R<Option<Operand>> {
+        let first = cx.call.arguments.first().and_then(|a| a.as_expression());
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        if matches!(first.without_parentheses(), Expression::NullLiteral(_))
+            || (self.this_local.is_none()
+                && matches!(first.without_parentheses(), Expression::ThisExpression(_)))
+        {
+            return Ok(None);
+        }
+        let (rv, t, r) = self.expr(first)?;
+        let can_box = !matches!(t.inner(), Ty::Null | Ty::Undef | Ty::Void | Ty::Never)
+            && (self.a.tagged_member_of(&Ty::Unknown, t.inner()).is_some()
+                || matches!(t.inner(), Ty::Unknown | Ty::Any | Ty::Iface(_) | Ty::Sum(_))
+                || self.a.described.contains(t.inner()));
+        if !can_box {
+            self.into_temp(rv, t, r);
+            return Ok(None);
+        }
+        let (boxed_rv, _, _) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+        Ok(Some(self.materialise(boxed_rv, Ty::Unknown, Repr::F64)))
+    }
+
+    fn call_with_optional_stashed_this(
+        &mut self,
+        recv: Operand,
+        args: Vec<Operand>,
+        count: Operand,
+        ret: Ty,
+        stashed_this: Option<Operand>,
+    ) -> (RValue, Ty, Repr) {
+        if let Some(boxed_this) = stashed_this {
+            let set_t = self.rt_call(
+                "ts_method_this_set",
+                vec![recv.clone(), boxed_this],
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(set_t));
+            let call_rv = self.closure_call_n(Callee::Closure(recv), args, count, ret.clone(), Repr::F64);
+            let out_rv = if ret == Ty::Void || ret == Ty::Never {
+                self.emit(StmtKind::Eval(call_rv));
+                RValue::Use(Operand::Const(Const::Undef))
+            } else {
+                let res = self.into_temp(call_rv, ret.clone(), Repr::F64);
+                RValue::Use(res)
+            };
+            let clear_t = self.rt_call("ts_method_this_clear", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(clear_t));
+            (out_rv, ret, Repr::F64)
+        } else {
+            let rv = self.closure_call_n(Callee::Closure(recv), args, count, ret.clone(), Repr::F64);
+            (rv, ret, Repr::F64)
+        }
+    }
+
     /// `f.call(this, a, b)`, which is `f(a, b)`.
     pub(in crate::build) fn function_call(
         &mut self,
         cx: Cx<'a>,
     ) -> R<(RValue, Ty, Repr)> {
         let (recv, sig) = self.applied_callee(&cx)?;
-        let receiver = match &sig.this_param {
+        let (receiver, stashed_this) = match &sig.this_param {
             Some(this) => {
                 let (held, ty) = self.applied_receiver(&cx, this)?;
-                Some(if **this == Ty::Unknown { self.receiver_word(held, &ty) } else { held })
+                (Some(if **this == Ty::Unknown { self.receiver_word(held, &ty) } else { held }), None)
             }
-            None => {
-                self.applied_this(&cx)?;
-                None
-            }
+            None => (None, self.applied_stashed_this(&cx)?),
         };
         let written = cx.call.arguments.len().saturating_sub(1);
         // A spread stands for however many arguments it holds, so the count
@@ -293,19 +350,20 @@ impl<'a> Builder<'a> {
             if let Some(r) = receiver {
                 args.insert(0, r);
             }
-            let ret = sig.ret.clone();
-            let rv = self.closure_call_n(Callee::Closure(recv), args, packed.count, ret.clone(), Repr::F64);
-            return Ok((rv, ret, Repr::F64));
+            return Ok(self.call_with_optional_stashed_this(recv, args, packed.count, sig.ret, stashed_this));
         }
         // A rest takes what is left as one array, which is what a direct call
         // through the same signature packs.
         if sig.rest {
             let mut args: Vec<Operand> = receiver.into_iter().collect();
             args.extend(self.rest_of_call(&cx, &sig)?);
-            let ret = sig.ret.clone();
-            let rv =
-                self.closure_call(Callee::Closure(recv), args, written, ret.clone(), Repr::F64);
-            return Ok((rv, ret, Repr::F64));
+            return Ok(self.call_with_optional_stashed_this(
+                recv,
+                args,
+                Operand::Const(Const::Int(written as i64)),
+                sig.ret,
+                stashed_this,
+            ));
         }
         let mut args: Vec<Operand> = receiver.into_iter().collect();
         for (i, want) in sig.params.iter().enumerate() {
@@ -317,9 +375,13 @@ impl<'a> Builder<'a> {
                 None => args.push(zero_of(want, Repr::F64)),
             }
         }
-        let ret = sig.ret.clone();
-        let rv = self.closure_call(Callee::Closure(recv), args, written, ret.clone(), Repr::F64);
-        Ok((rv, ret, Repr::F64))
+        Ok(self.call_with_optional_stashed_this(
+            recv,
+            args,
+            Operand::Const(Const::Int(written as i64)),
+            sig.ret,
+            stashed_this,
+        ))
     }
 
     /// `f.apply(this, args)`, which is `f(args[0], ..., args[n-1])` at the
@@ -334,20 +396,17 @@ impl<'a> Builder<'a> {
         cx: Cx<'a>,
     ) -> R<(RValue, Ty, Repr)> {
         let (recv, sig) = self.applied_callee(&cx)?;
-        let receiver = match &sig.this_param {
+        let (receiver, stashed_this) = match &sig.this_param {
             Some(this) => {
                 let (held, ty) = self.applied_receiver(&cx, this)?;
-                Some(if **this == Ty::Unknown { self.receiver_word(held, &ty) } else { held })
+                (Some(if **this == Ty::Unknown { self.receiver_word(held, &ty) } else { held }), None)
             }
-            None => {
-                self.applied_this(&cx)?;
-                None
-            }
+            None => (None, self.applied_stashed_this(&cx)?),
         };
         let Some(list) = cx.call.arguments.get(1).and_then(|a| a.as_expression()) else {
             return err(self.file, cx.span, "`apply` takes the arguments as an array");
         };
-        self.apply_callee_with(recv, &sig, receiver, list, cx.span)
+        self.apply_callee_with_stashed(recv, &sig, receiver, stashed_this, list, cx.span)
     }
 
     pub(in crate::build) fn apply_callee_with(
@@ -355,6 +414,18 @@ impl<'a> Builder<'a> {
         recv: Operand,
         sig: &crate::ty::FnTy,
         receiver: Option<Operand>,
+        list: &'a Expression<'a>,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        self.apply_callee_with_stashed(recv, sig, receiver, None, list, span)
+    }
+
+    fn apply_callee_with_stashed(
+        &mut self,
+        recv: Operand,
+        sig: &crate::ty::FnTy,
+        receiver: Option<Operand>,
+        stashed_this: Option<Operand>,
         list: &'a Expression<'a>,
         span: Span,
     ) -> R<(RValue, Ty, Repr)> {
@@ -369,9 +440,7 @@ impl<'a> Builder<'a> {
             if let Some(r) = receiver {
                 args.insert(0, r);
             }
-            let ret = sig.ret.clone();
-            let rv = self.closure_call_n(Callee::Closure(recv), args, packed.count, ret.clone(), Repr::F64);
-            return Ok((rv, ret, Repr::F64));
+            return Ok(self.call_with_optional_stashed_this(recv, args, packed.count, sig.ret.clone(), stashed_this));
         }
         let (held, elem) = match lt.inner() {
             Ty::Array(e) => {
@@ -436,9 +505,7 @@ impl<'a> Builder<'a> {
                 let lent = self.rt_call("ts_array_lend", vec![held], sig.params[fixed].clone(), Repr::F64);
                 let lent = self.into_temp(lent, sig.params[fixed].clone(), Repr::F64);
                 args.push(lent);
-                let ret = sig.ret.clone();
-                let rv = self.closure_call_n(Callee::Closure(recv), args, len, ret.clone(), Repr::F64);
-                return Ok((rv, ret, Repr::F64));
+                return Ok(self.call_with_optional_stashed_this(recv, args, len, sig.ret.clone(), stashed_this));
             }
             let rest = self.into_temp(
                 RValue::Array { elem: (**rest_elem).clone(), elem_repr: rest_repr, items: Vec::new(), on_stack: false },
@@ -452,15 +519,7 @@ impl<'a> Builder<'a> {
             })?;
             args.push(rest);
         }
-        let ret = sig.ret.clone();
-        let rv = self.closure_call_n(
-            Callee::Closure(recv),
-            args,
-            len,
-            ret.clone(),
-            Repr::F64,
-        );
-        Ok((rv, ret, Repr::F64))
+        Ok(self.call_with_optional_stashed_this(recv, args, len, sig.ret.clone(), stashed_this))
     }
 
     /// Normalize a dynamic `unknown`/`any` argument list for `Function.prototype.apply`

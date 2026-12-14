@@ -360,6 +360,8 @@ pub(in crate::build) enum DeferredHelper {
     CtorOfUnknown { name: String },
     UnwrapIfaces { name: String },
     MapProtoGetter { name: String },
+    ArrayViewGet { name: String, from: Ty, to: Ty },
+    ArrayViewSet { name: String, from: Ty, to: Ty },
 }
 
 impl DeferredHelper {
@@ -402,7 +404,9 @@ impl DeferredHelper {
             | DeferredHelper::BoxedMemberStore { name, .. }
             | DeferredHelper::CtorOfUnknown { name, .. }
             | DeferredHelper::UnwrapIfaces { name, .. }
-            | DeferredHelper::MapProtoGetter { name, .. } => name,
+            | DeferredHelper::MapProtoGetter { name, .. }
+            | DeferredHelper::ArrayViewGet { name, .. }
+            | DeferredHelper::ArrayViewSet { name, .. } => name,
         }
     }
 }
@@ -834,6 +838,11 @@ pub struct Builder<'a> {
     string_index: HashMap<String, u32>,
     /// Runtime helpers this module calls, so only those are declared.
     pub used_rt: std::collections::BTreeSet<&'static str>,
+    /// Live coercing array-view helpers `(read_fn, write_fn)`, keyed by `(from, to)`.
+    array_views: HashMap<(Ty, Ty), (String, String)>,
+    /// Target element types that received a live `TS_ARRAY_VIEW`, so
+    /// `mir::ask_adapted_arrays` routes operations on `Array<to>` through `ts_array_view_*`.
+    pub adapted_array_targets: HashSet<Ty>,
     taken_globals: HashSet<String>,
     /// Globals a static field lives in, named by the class that declared it,
     /// with how each is held and what it holds.

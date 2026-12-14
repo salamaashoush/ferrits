@@ -214,7 +214,17 @@ impl Checker<'_> {
     pub(crate) fn clone_inference_context(&mut self, ctx: Option<InferenceContextId>, extra_flags: u8) -> Option<InferenceContextId> {
         let ctx = ctx?;
         let c = self.inference_context(ctx).clone();
-        let infos: Vec<InfoId> = c.inferences.iter().map(|i| self.new_info(self.info(*i).clone())).collect();
+        let infos: Vec<InfoId> = c
+            .inferences
+            .iter()
+            .map(|i| {
+                let mut cloned = self.info(*i).clone();
+                if !cloned.is_fixed {
+                    cloned.inferred = None;
+                }
+                self.new_info(cloned)
+            })
+            .collect();
         Some(self.new_inference_context_worker(infos, c.signature, c.flags | extra_flags, c.compare))
     }
 

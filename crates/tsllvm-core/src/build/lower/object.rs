@@ -2687,6 +2687,9 @@ impl<'a> Builder<'a> {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut cur = Some(class.to_string());
         while let Some(c) = cur {
+            if self.a.shape_classes.contains(&c) || self.a.unbuilt_classes.contains(&c) {
+                break;
+            }
             let Some(info) = self.a.classes.get(&c) else { break };
             for f in &info.statics {
                 if !f.name.starts_with('#') && !f.name.starts_with("@@") && seen.insert(f.name.clone()) {

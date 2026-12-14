@@ -894,6 +894,96 @@ impl<'a> Builder<'a> {
         let answer = self.step_answer(&ty, done, value, &elem, None)?;
         Ok((answer, ty, Repr::F64))
     }
+
+    /// Build `{ value, done }` as a `Record<string, unknown>` boxed into
+    /// `Ty::Unknown`, shared by dynamic `Generator` and `Iterator` steps.
+    fn step_dict_unknown(&mut self, value: Operand, done: Operand) -> Operand {
+        let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+        let made = self.dict_new(&Ty::Unknown, dict_ty.clone());
+        let obj = self.into_temp(made, dict_ty.clone(), Repr::F64);
+        let k_value = Operand::Const(Const::Str(self.intern("value")));
+        self.dict_set(obj.clone(), k_value, value);
+        let (done_rv, _, _) = self.convert(RValue::Use(done), Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
+        let done_u = self.materialise(done_rv, Ty::Unknown, Repr::F64);
+        let k_done = Operand::Const(Const::Str(self.intern("done")));
+        self.dict_set(obj.clone(), k_done, done_u);
+        let (boxed, _, _) = self.convert(RValue::Use(obj), dict_ty, Repr::F64, &Ty::Unknown, Repr::F64);
+        self.materialise(boxed, Ty::Unknown, Repr::F64)
+    }
+
+    /// One dynamic step (`next`/`return`/`throw`) of a boxed `Ty::Gen`,
+    /// returning `{ value, done }` as a `Record<string, unknown>` boxed into
+    /// `Ty::Unknown`.
+    pub(in crate::build) fn gen_step_unknown(
+        &mut self,
+        recv: Operand,
+        call: RValue,
+        elem: &Ty,
+        returned: &Ty,
+    ) -> R<Operand> {
+        let got = self.into_temp(call, Ty::Bool, Repr::Int);
+        let done = self.into_temp(RValue::Unary(UnOp::Not, got.clone()), Ty::Bool, Repr::Int);
+        let val = self.temp(Ty::Unknown, Repr::F64);
+        let (some, fin, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: got, then: some, else_: fin });
+
+        self.start(some);
+        if is_non_boxable_step_ty(elem) {
+            self.emit(StmtKind::Assign(Place::Local(val), RValue::Use(Operand::Const(Const::Undef))));
+        } else {
+            let call = self.rt_call("ts_gen_value", vec![recv.clone()], Ty::Num, Repr::Int);
+            let bits = self.into_temp(call, Ty::Num, Repr::Int);
+            let raw = self.unpack_generator_value(recv.clone(), bits, elem, Repr::F64)?;
+            let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(val), conv));
+        }
+        self.terminate(Term::Goto(join));
+
+        self.start(fin);
+        if is_non_boxable_step_ty(returned) {
+            self.emit(StmtKind::Assign(Place::Local(val), RValue::Use(Operand::Const(Const::Undef))));
+        } else {
+            let result = self.generator_result(recv, returned, &Ty::Unknown, Repr::F64)?;
+            self.emit(StmtKind::Assign(Place::Local(val), RValue::Use(result)));
+        }
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        Ok(self.step_dict_unknown(Operand::Copy(Place::Local(val)), done))
+    }
+
+    /// One dynamic `next()` step of a boxed `Ty::Iter`, returning
+    /// `{ value, done }` as a `Record<string, unknown>` boxed into `Ty::Unknown`.
+    pub(in crate::build) fn iter_step_unknown(&mut self, recv: Operand, elem: &Ty) -> Operand {
+        let (slot, done) = self.iterator_step(recv, elem);
+        let val = self.temp(Ty::Unknown, Repr::F64);
+        let (some, fin, join) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: done.clone(), then: fin, else_: some });
+
+        self.start(some);
+        if is_non_boxable_step_ty(elem) {
+            self.emit(StmtKind::Assign(Place::Local(val), RValue::Use(Operand::Const(Const::Undef))));
+        } else {
+            let raw = self.into_temp(RValue::Load(Place::Cell(slot)), elem.clone(), Repr::F64);
+            let (conv, _, _) = self.convert(RValue::Use(raw), elem.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(val), conv));
+        }
+        self.terminate(Term::Goto(join));
+
+        self.start(fin);
+        self.emit(StmtKind::Assign(Place::Local(val), RValue::Use(Operand::Const(Const::Undef))));
+        self.terminate(Term::Goto(join));
+
+        self.start(join);
+        self.step_dict_unknown(Operand::Copy(Place::Local(val)), done)
+    }
+}
+
+fn is_non_boxable_step_ty(ty: &Ty) -> bool {
+    matches!(
+        ty.inner(),
+        Ty::Void | Ty::Never | Ty::Error | Ty::Module(_) | Ty::Awaitable(_)
+    )
 }
 
 impl<'a> Builder<'a> {

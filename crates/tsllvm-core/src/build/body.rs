@@ -751,6 +751,12 @@ impl<'a> Builder<'a> {
                         | DeferredHelper::DescClassCall { .. }
                         | DeferredHelper::AnyMethodCaller { .. }
                         | DeferredHelper::UnwrapIfaces { .. } => prev_lens.0 < filter_lens.0,
+                        DeferredHelper::ArrayViewGet { from, to, .. }
+                        | DeferredHelper::ArrayViewSet { from, to, .. } => {
+                            (matches!(from.inner(), Ty::Unknown | Ty::Any)
+                                || matches!(to.inner(), Ty::Unknown | Ty::Any))
+                                && prev_lens.0 < filter_lens.0
+                        }
                     };
                     if needs_rebuild {
                         let extra_before = self.extra.len();
@@ -969,6 +975,12 @@ impl<'a> Builder<'a> {
             }
             DeferredHelper::MapProtoGetter { name } => {
                 self.build_map_proto_getter_body(name).into_helper_body()
+            }
+            DeferredHelper::ArrayViewGet { name, from, to } => {
+                self.build_array_view_get(name, from, to).into_helper_body()
+            }
+            DeferredHelper::ArrayViewSet { name, from, to } => {
+                self.build_array_view_set(name, from, to).into_helper_body()
             }
         }
     }

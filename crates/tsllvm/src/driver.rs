@@ -182,6 +182,11 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     if analysis.arrays_widened.load(std::sync::atomic::Ordering::Relaxed) {
         all.iter_mut().for_each(crate::mir::ask_widened_arrays);
     }
+    if !b.adapted_array_targets.is_empty() {
+        for body in &mut all {
+            crate::mir::ask_adapted_arrays(body, &b.adapted_array_targets);
+        }
+    }
     let mut program = crate::own::count::Program::new(analysis, &b.envs, &frames, &b.global_types(), &all, mutable_fields);
     program.infer_answers(&all, &crate::own::count::indirect_entries(analysis, &all, &b.witnesses));
     let unwinding = may_unwind(analysis, &all);
@@ -2256,6 +2261,7 @@ struct MirArtifacts {
     views: std::collections::BTreeMap<u32, Vec<mir::ViewArm>>,
     recasts: mir::Recasts,
     str_index_used: bool,
+    adapted_array_targets: rustc_hash::FxHashSet<crate::ty::Ty>,
     global_types: Vec<(String, crate::ty::Ty)>,
     global_defs: Vec<(String, &'static str, String, bool)>,
     icu: icu::Needs,
@@ -2338,6 +2344,7 @@ fn build_mir_initial(
         views: std::mem::take(&mut b.views),
         recasts: std::mem::take(&mut b.recasts),
         str_index_used: b.str_index_used,
+        adapted_array_targets: std::mem::take(&mut b.adapted_array_targets),
         global_types,
         global_defs,
         icu: b.icu.clone(),
@@ -2377,6 +2384,7 @@ fn finish_mir_and_emit(
         mut views,
         mut recasts,
         str_index_used,
+        adapted_array_targets,
         global_types,
         global_defs,
         icu,
@@ -2449,6 +2457,11 @@ fn finish_mir_and_emit(
     let tr = std::time::Instant::now();
     if analysis.arrays_widened.load(std::sync::atomic::Ordering::Relaxed) {
         bodies.iter_mut().for_each(crate::mir::ask_widened_arrays);
+    }
+    if !adapted_array_targets.is_empty() {
+        for body in &mut bodies {
+            crate::mir::ask_adapted_arrays(body, &adapted_array_targets);
+        }
     }
     let tr_new = std::time::Instant::now();
     let mut program = crate::own::count::Program::new(analysis, &envs, &frames, &global_types, &bodies, mutable_fields);

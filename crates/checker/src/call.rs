@@ -116,7 +116,7 @@ impl<'a> Checker<'a> {
             if let Some(Some(s)) = self.resolved_signatures.get(&key) {
                 result = *s;
             }
-            if self.flow.loop_stack.is_empty() {
+            if mode == CheckMode::NORMAL && self.flow.loop_stack.is_empty() {
                 self.resolved_signatures.insert(key, Some(result));
             } else {
                 match cached {
@@ -124,6 +124,11 @@ impl<'a> Checker<'a> {
                     None => self.resolved_signatures.remove(&key),
                 };
             }
+        } else {
+            match cached {
+                Some(c) => self.resolved_signatures.insert(key, c),
+                None => self.resolved_signatures.remove(&key),
+            };
         }
         result
     }
@@ -403,6 +408,7 @@ impl<'a> Checker<'a> {
             if !self.has_correct_type_argument_arity(candidate, type_argument_count) || !self.has_correct_arity(&s.args, candidate) {
                 continue;
             }
+            let mut arg_check_mode = s.arg_check_mode;
             let mut check_candidate;
             let mut context: Option<InferenceContextId> = None;
             let type_params = self.signature(candidate).type_parameters.clone();
@@ -416,9 +422,9 @@ impl<'a> Checker<'a> {
                         let ctx = self.new_inference_context(&type_params, Some(candidate), IF_NONE, None);
                         context = Some(ctx);
                         let inferred =
-                            self.infer_type_arguments(f, s.node, candidate, &s.args.clone(), s.arg_check_mode | CheckMode::SKIP_GENERIC_FUNCTIONS, ctx);
+                            self.infer_type_arguments(f, s.node, candidate, &s.args.clone(), arg_check_mode | CheckMode::SKIP_GENERIC_FUNCTIONS, ctx);
                         if self.inference_context(ctx).flags & IF_SKIPPED_GENERIC_FUNCTION != 0 {
-                            s.arg_check_mode = s.arg_check_mode | CheckMode::SKIP_GENERIC_FUNCTIONS;
+                            arg_check_mode = arg_check_mode | CheckMode::SKIP_GENERIC_FUNCTIONS;
                         }
                         inferred
                     }
@@ -431,20 +437,20 @@ impl<'a> Checker<'a> {
             } else {
                 check_candidate = candidate;
             }
-            if !self.is_signature_applicable(f, s.node, &s.args.clone(), check_candidate, relation, s.arg_check_mode) {
+            if !self.is_signature_applicable(f, s.node, &s.args.clone(), check_candidate, relation, arg_check_mode) {
                 continue;
             }
-            if s.arg_check_mode != CheckMode::NORMAL {
-                s.arg_check_mode = CheckMode::NORMAL;
+            if arg_check_mode != CheckMode::NORMAL {
+                arg_check_mode = CheckMode::NORMAL;
                 if let Some(ctx) = context {
-                    let inferred = self.infer_type_arguments(f, s.node, candidate, &s.args.clone(), s.arg_check_mode, ctx);
+                    let inferred = self.infer_type_arguments(f, s.node, candidate, &s.args.clone(), arg_check_mode, ctx);
                     let inferred_type_parameters = self.inference_context(ctx).inferred_type_parameters.clone();
                     check_candidate = self.get_signature_instantiation_ex(candidate, inferred, &inferred_type_parameters);
                     if self.get_non_array_rest_type(candidate).is_some() && !self.has_correct_arity(&s.args, check_candidate) {
                         continue;
                     }
                 }
-                if !self.is_signature_applicable(f, s.node, &s.args.clone(), check_candidate, relation, s.arg_check_mode) {
+                if !self.is_signature_applicable(f, s.node, &s.args.clone(), check_candidate, relation, arg_check_mode) {
                     continue;
                 }
             }

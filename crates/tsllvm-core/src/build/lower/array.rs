@@ -1892,7 +1892,7 @@ impl<'a> Builder<'a> {
     /// Each element is read and stored the way one written out by hand is, so
     /// the counting is the one `rc.rs` already inserts for a store.
     /// `value` into the slot that opens at the front of `recv`.
-    fn unshift_one(&mut self, recv: &Operand, value: Operand, elem: &Ty, elem_repr: Repr) {
+    pub(in crate::build) fn unshift_one(&mut self, recv: &Operand, value: Operand, elem: &Ty, elem_repr: Repr) {
         self.require_unknown_slots(recv);
         let slot = self.slot_temp(elem.clone(), elem_repr, recv);
         let call = self.rt_call("ts_array_unshift_slot", vec![recv.clone()], elem.clone(), elem_repr);

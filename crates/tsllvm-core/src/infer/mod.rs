@@ -1134,8 +1134,34 @@ impl Analysis {
         publish_key(t.inner()).is_some_and(|k| reach.contains(&k))
     }
 
+    /// A property attached to a callable's `properties` shape, or inherited
+    /// along its constructed class's `class_base_signatures` chain.
+    pub(crate) fn fn_property_member(&self, sig: &crate::ty::FnTy, name: &str) -> Option<Ty> {
+        if let Some(s) = sig.properties
+            && let Some(sh) = self.shapes.get(s as usize)
+            && let Some(t) = sh.field(name).map(|(_, f)| f.ty.clone()).or_else(|| sh.accessed(name))
+        {
+            return Some(t);
+        }
+        if let Some(class) = class_constructed(sig) {
+            let mut cur = Some(class);
+            while let Some(k) = cur {
+                if let Some(base_sig) = self.class_base_signatures.get(&k)
+                    && let Some(s) = base_sig.properties
+                    && let Some(sh) = self.shapes.get(s as usize)
+                    && let Some(t) = sh.field(name).map(|(_, f)| f.ty.clone()).or_else(|| sh.accessed(name))
+                {
+                    return Some(t);
+                }
+                cur = self.classes.get(&k).and_then(|ci| ci.base.clone());
+            }
+        }
+        None
+    }
+
     /// What `[Symbol.iterator]()` answers on a value of the program's own: a
-    /// class's method or a layout's member, callable without arguments.
+    /// class's method, a layout's member, or a callable object's static or
+    /// attached property, callable without arguments.
     pub fn iterator_of(&self, subject: &Ty) -> Option<Ty> {
         match subject.inner() {
             Ty::Class(c) => {
@@ -1146,6 +1172,28 @@ impl Analysis {
                 Ty::Fn(f) if f.min_args == 0 => Some(f.ret.clone()),
                 _ => None,
             },
+            Ty::Fn(sig) => {
+                if let Some(member) = class_constructed(sig).and_then(|c| self.static_member(&c, ITERATOR)) {
+                    return match member {
+                        StaticMember::Method(key) => {
+                            let s = self.fns.get(&key)?;
+                            (s.min_args == 0).then(|| s.call_result())
+                        }
+                        StaticMember::Field(_, f) => match f.ty.inner() {
+                            Ty::Fn(f) if f.min_args == 0 => Some(f.ret.clone()),
+                            _ => None,
+                        },
+                        StaticMember::Getter(g) => match g.ret.inner() {
+                            Ty::Fn(f) if f.min_args == 0 => Some(f.ret.clone()),
+                            _ => None,
+                        },
+                    };
+                }
+                match self.fn_property_member(sig, ITERATOR)?.inner() {
+                    Ty::Fn(f) if f.min_args == 0 => Some(f.ret.clone()),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -1284,6 +1332,9 @@ impl Analysis {
             let base = self.classes.get(&k)?.base.clone();
             let k = self.static_level(&k).to_string();
             let ci = self.classes.get(&k)?;
+            if self.shape_classes.contains(&k) || self.unbuilt_classes.contains(&k) {
+                return None;
+            }
             if let Some(f) = ci.r#static(name) {
                 return Some(match self.static_slot(&k, name) {
                     Some(slot) => StaticTarget::Slot {
@@ -1510,7 +1561,7 @@ impl Analysis {
     /// discriminant is a prototype slot (`SomeImpl`'s `_tag` is `SomeProto`'s),
     /// which `data_member` reads through.
     pub fn class_discriminants(&self, class: &Ty, view: &Ty) -> Option<bool> {
-        let (Ty::Class(_), Ty::Shape(i) | Ty::Iface(i)) = (class.inner(), view.inner()) else {
+        let (Ty::Class(c), Ty::Shape(i) | Ty::Iface(i)) = (class.inner(), view.inner()) else {
             return None;
         };
         let literal = |t: &Ty| match t.inner() {
@@ -1523,7 +1574,11 @@ impl Analysis {
             let Some(want) = literal(&f.ty).or_else(|| self.shape_tags.get(&(*i, f.name.clone())).cloned()) else {
                 continue;
             };
-            let Some(got) = self.data_member(class, &f.name).and_then(|t| literal(&t)) else {
+            let Some(got) = self
+                .data_member(class, &f.name)
+                .and_then(|t| literal(&t))
+                .or_else(|| self.class_tags.get(&(c.clone(), f.name.clone())).cloned())
+            else {
                 continue;
             };
             if got != want {
@@ -2218,6 +2273,8 @@ impl Analysis {
                 rewrite(&viewed, demoted, p);
             }
             rewrite(&viewed, demoted, &mut l.ret);
+            rewrite(&viewed, demoted, &mut l.yields);
+            rewrite(&viewed, demoted, &mut l.sent);
             if let Some(t) = &mut l.captures_this {
                 rewrite(&viewed, demoted, t);
             }
@@ -3171,6 +3228,10 @@ pub struct Analysis {
     /// `erase_literal_types`, used by `union_arms` for standalone widened
     /// shapes and by `discriminants_agree` for post-erasure `Sum` dispatch.
     pub shape_tags: HashMap<(u32, String), String>,
+    /// Literal tag field values recorded per `(class_name, field_name)` before
+    /// `erase_literal_types`, so `class_discriminants` still knows a class's
+    /// literal `_tag` (e.g. `Fail extends ReasonBase<"Fail">`) after erasure.
+    pub class_tags: HashMap<(String, String), String>,
     /// Every class that is a member of a discriminated union, sorted.
     ///
     /// A shape's layout number is its index, which the builder and the
@@ -3944,6 +4005,10 @@ pub struct Analysis {
     /// and nothing runs: no call dispatches to one, and none of their bodies
     /// is built.
     pub unbuilt_classes: HashSet<String>,
+    /// Synthetic base classes created by `class_for_shape` for dynamic factory
+    /// heritage (`class X extends factory(...)`). Their declared statics live
+    /// on the runtime base constructor closure rather than static globals.
+    pub shape_classes: HashSet<String>,
     /// `class_order` with those classes still in it, for laying out structs.
     pub layout_order: Vec<String>,
 }
@@ -5271,6 +5336,8 @@ pub struct Infer<'a> {
     /// Which type parameters of each generic declaration reach no value, by
     /// the file and the declaration's node: `phantom_params`.
     phantoms: HashMap<(FileId, NodeId), Vec<bool>>,
+    self_erased: HashMap<(FileId, NodeId), Vec<bool>>,
+    self_erased_classes: HashSet<String>,
     deferred_layouts: Vec<(GenericClass<'a>, HashMap<String, Ty>, String)>,
     /// Instances laid out while a base was still unread, by `record_base`
     /// naming `R<Uint8Array>` before `define_class` reached the base: laid
@@ -5857,7 +5924,9 @@ impl<'a> Infer<'a> {
                         exact_classes.push(cls.clone());
                     }
                 }
-                Ty::Promise(_) | Ty::Tuple(_) => non_class_described.push(t.clone()),
+                Ty::Promise(_) | Ty::Tuple(_) | Ty::Gen(..) | Ty::AsyncGen(_) | Ty::Iter(_) => {
+                    non_class_described.push(t.clone())
+                }
                 _ => {
                     if !crate::api::surfaces_for(t).is_empty() {
                         non_class_described.push(t.clone());
@@ -6342,6 +6411,8 @@ fn typed<'a>(
         reading_callables: 0,
         reading_unused_alias: false,
         phantoms: HashMap::default(),
+        self_erased: HashMap::default(),
+        self_erased_classes: HashSet::default(),
         deferred_layouts: Vec::new(),
         relayouts: Vec::new(),
         class_instances: HashMap::default(),
@@ -7069,6 +7140,25 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
             if let Some(lit) = decl::tag_literal(&f.ty) {
                 inf.a.shape_tags.insert((i as u32, f.name.clone()), lit);
             }
+        }
+    }
+    let class_names: Vec<String> = inf.a.classes.keys().cloned().collect();
+    for c in class_names {
+        let mut tags: Vec<(String, String)> = Vec::new();
+        if let Some(ci) = inf.a.classes.get(&c) {
+            for f in &ci.fields {
+                if let Some(lit) = decl::tag_literal(f.ty.inner()) {
+                    tags.push((f.name.clone(), lit));
+                }
+            }
+            for (gname, g) in &ci.getters {
+                if let Some(lit) = decl::tag_literal(g.ret.inner()) {
+                    tags.push((gname.clone(), lit));
+                }
+            }
+        }
+        for (name, lit) in tags {
+            inf.a.class_tags.insert((c.clone(), name), lit);
         }
     }
     erase_literal_types(&mut inf.a);

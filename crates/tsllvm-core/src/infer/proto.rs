@@ -147,7 +147,7 @@ impl<'a> Infer<'a> {
                 if let Some(init) = ctor.init {
                     self.a.ctor_inits.insert(init);
                 }
-                self.proto_plan.ctors.push((f, ctor.function, class));
+                self.proto_plan.ctors.push((f, ctor.function, ctor.init, class));
             }
             for node in sem.nodes().iter() {
                 let AstKind::VariableDeclarator(d) = node.kind() else { continue };
@@ -259,13 +259,36 @@ impl<'a> Infer<'a> {
         // A function whose `prototype` the program sets is a class: `new F`
         // makes an object of it and runs `F` with the object as `this`, and
         // its fields are what `F` writes there.
-        for (file, function, class) in std::mem::take(&mut self.proto_plan.ctors) {
+        for (file, function, init, class) in std::mem::take(&mut self.proto_plan.ctors) {
             self.file = file;
+            // When the constructor carries a construct-signature cast (e.g.
+            // `as unknown as { new<A, E>(): Deferred<A, E>; prototype: any }`),
+            // read its declared instance type so `this.resumes = undefined`
+            // keeps the interface's exact field type (`Array<Fn> | undefined`)
+            // rather than widening to `unknown` (which would copy arrays on
+            // every view read and lose in-place `.push(...)` mutations).
+            let declared_ret: Option<Ty> = init.and_then(|init_node| {
+                let local = self.graph.unit(file).local_node_id(init_node)?;
+                let span = self.sem().nodes().kind(local).span();
+                let ty = self.checked_lowered(init_node, span)?;
+                match ty.inner() {
+                    Ty::Fn(sig) if sig.construct => Some(sig.ret.clone()),
+                    _ => None,
+                }
+            });
             let mut absent = false;
             let mut fields = Vec::new();
             for w in self.constructor_writes(function) {
                 absent |= !w.always;
-                let ty = if w.always { w.ty } else { w.ty.opt() };
+                let base = if matches!(w.ty, Ty::Undef | Ty::Null | Ty::Never) {
+                    declared_ret
+                        .as_ref()
+                        .and_then(|ret| self.a.data_member(ret, &w.name))
+                        .unwrap_or(Ty::Unknown)
+                } else {
+                    w.ty
+                };
+                let ty = if w.always { base } else { base.opt() };
                 fields.push(Field { optional: !w.always, name: w.name, ty, repr: Repr::F64 });
             }
             if absent {
@@ -300,6 +323,7 @@ impl<'a> Infer<'a> {
                 absent |= !w.always;
                 let ty = match w.lit {
                     Some(lit) if prototype => lit,
+                    _ if !prototype && matches!(w.ty, Ty::Undef | Ty::Null | Ty::Never) => Ty::Unknown,
                     _ => w.ty,
                 };
                 let ty = if w.always { ty } else { ty.opt() };
@@ -2699,8 +2723,9 @@ pub(super) struct Plan {
     /// Prototype objects: the binding, the class of its slots, and where it
     /// is declared.
     protos: Vec<(SymbolId, String, FileId, NodeId, NodeId)>,
-    /// Constructor functions: the file, the function's node and its class.
-    ctors: Vec<(FileId, NodeId, String)>,
+    /// Constructor functions: the file, the function's node, optional outer cast
+    /// node, and its class.
+    ctors: Vec<(FileId, NodeId, Option<NodeId>, String)>,
     /// Prototype descriptor accessors to type-check once bodies are walked.
     accessors: Vec<(String, ProtoAccessor)>,
 }

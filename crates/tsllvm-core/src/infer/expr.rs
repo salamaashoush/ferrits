@@ -448,6 +448,70 @@ impl<'a> Infer<'a> {
         }
     }
 
+    pub(super) fn record_fn_iterator_receiver(&self, subject: &Ty) {
+        if let Ty::Fn(sig) = subject.inner()
+            && super::class_constructed(sig)
+                .and_then(|c| self.a.static_member(&c, super::ITERATOR))
+                .is_none()
+            && let Some(t) = self.a.fn_property_member(sig, super::ITERATOR)
+            && let Ty::Fn(f) = t.inner()
+            && let Some(tp) = f.this_param.as_deref()
+            && !self.compatible(subject, tp)
+        {
+            let _ = self.compatible(subject, &Ty::Unknown);
+        }
+    }
+
+    fn ty_mentions_erased_class(&self, t: &Ty) -> bool {
+        fn walk(
+            a: &super::Analysis,
+            erased: &HashSet<String>,
+            t: &Ty,
+            seen_shapes: &mut rustc_hash::FxHashSet<u32>,
+            depth: usize,
+        ) -> bool {
+            if depth > 4 {
+                return false;
+            }
+            match t.inner() {
+                Ty::Class(c) => erased.contains(c),
+                Ty::Shape(s) | Ty::Iface(s) => {
+                    if !seen_shapes.insert(*s) {
+                        return false;
+                    }
+                    a.shapes.get(*s as usize).is_some_and(|sh| {
+                        sh.fields
+                            .iter()
+                            .any(|f| walk(a, erased, &f.ty, seen_shapes, depth + 1))
+                    })
+                }
+                Ty::Array(e)
+                | Ty::Set(e)
+                | Ty::Dict(e)
+                | Ty::Promise(e)
+                | Ty::Iter(e)
+                | Ty::AsyncGen(e) => walk(a, erased, e, seen_shapes, depth + 1),
+                Ty::Gen(y, r, s) => {
+                    walk(a, erased, y, seen_shapes, depth + 1)
+                        || walk(a, erased, r, seen_shapes, depth + 1)
+                        || walk(a, erased, s, seen_shapes, depth + 1)
+                }
+                Ty::Fn(f) => {
+                    walk(a, erased, &f.ret, seen_shapes, depth + 1)
+                        || f.params
+                            .iter()
+                            .any(|p| walk(a, erased, p, seen_shapes, depth + 1))
+                }
+                Ty::Tuple(ts) => ts
+                    .iter()
+                    .any(|item| walk(a, erased, item, seen_shapes, depth + 1)),
+                _ => false,
+            }
+        }
+        !self.self_erased_classes.is_empty()
+            && walk(&self.a, &self.self_erased_classes, t, &mut rustc_hash::FxHashSet::default(), 0)
+    }
+
     /// What `yield* subject` hands over, one at a time, and what it is worth
     /// once `subject` is done: a generator's `return`, the `value` of the
     /// step that ends an iterator of the program's own, and `undefined` for a
@@ -476,8 +540,9 @@ impl<'a> Infer<'a> {
                 }
                 Some(((**t).clone(), Ty::Undef))
             }
-            Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_) => {
+            Ty::Class(_) | Ty::Iface(_) | Ty::Shape(_) | Ty::Fn(_) => {
                 let iterator = self.a.iterator_of(subject)?;
+                self.record_fn_iterator_receiver(subject);
                 if matches!(iterator.inner(), Ty::Gen(..) | Ty::Iter(_)) {
                     return self.delegated(&iterator, span);
                 }
@@ -566,7 +631,27 @@ impl<'a> Infer<'a> {
             && let Some(ct) = self.checked_type(id)
         {
             let is_any = self.checked_is_any(ct);
+            let erased_class_narrow = (!t.is_opt() || h.is_opt())
+                && self.ty_mentions_erased_class(&t)
+                && matches!(h.inner(), Ty::Iface(_) | Ty::Shape(_))
+                && match self.enclosing_return_fn(id) {
+                    Some(fn_node) => {
+                        let unit = self.file;
+                        let ret_ct = self.checked.as_deref_mut().and_then(|ch| {
+                            let file = (*ch.file_of.get(unit as usize)?)?;
+                            ch.checker.body_return_type(file, fn_node)
+                        });
+                        ret_ct.is_none_or(|rc| {
+                            self.checked
+                                .as_deref_mut()
+                                .is_some_and(|ch| ch.checker.is_type_assignable_to(ct, rc))
+                        })
+                    }
+                    None => true,
+                }
+                && self.type_relation().narrowing_view(&t, h);
             let any_via_checked = is_any
+                || erased_class_narrow
                 || ((!t.is_opt() || h.is_opt()) && {
                     let has_any = self.checked_contains_any(ct);
                     if let Some(fn_node) = self.enclosing_return_fn(id) {
@@ -1622,9 +1707,6 @@ impl<'a> Infer<'a> {
                     && !unwrapping
                     && !indexed
                     && !crate::ty::reads_unknown_slots(&got, &want)
-                    // `parts as [Bin, Bin, ...Bin[]]`: the same array, its
-                    // length tested where the assertion is written.
-                    && !matches!((&got, &want), (g @ Ty::Array(_), Ty::ArrayMin(w, _)) if crate::relation::literal_narrowing(g, w))
                     && !self.rebrand(&got, &want)
                     && !self.narrows_from_any(&got, &want)
                     && !self.asserted_layout(&got, &want)

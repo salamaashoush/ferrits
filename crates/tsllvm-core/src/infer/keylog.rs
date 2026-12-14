@@ -47,6 +47,18 @@ impl<'a> Infer<'a> {
         for t in std::mem::take(&mut *self.order_reads.borrow_mut()) {
             self.read_layouts(&t, &mut opens, &mut Vec::new());
         }
+        // Any function boxed into `unknown` (`self.a.described`) may be called
+        // through `ts.fn.to_erased`, which reads each parameter out of `unknown`:
+        // its parameter layouts must stay `open` so excess properties (e.g.
+        // `Context.Reference = Service as any` passing `{ defaultValue }` through
+        // `Service`'s `{ fiberCached?: boolean }`) are preserved rather than stripped.
+        for d in self.a.described.clone() {
+            if let Ty::Fn(sig) = d.inner() {
+                for p in &sig.params {
+                    self.read_layouts(p, &mut opens, &mut Vec::new());
+                }
+            }
+        }
         // And a layout asserted to another, whose members past its own are
         // read out of what it keeps.
         opens.extend(self.asserted_views.borrow().iter().map(|(asserted, _)| *asserted));
@@ -486,6 +498,12 @@ impl<'a> Infer<'a> {
                 for i in self.layouts_of(t) {
                     self.read_layouts(&Ty::Shape(i), marks, seen);
                 }
+            }
+            Ty::Fn(sig) => {
+                for p in &sig.params {
+                    self.read_layouts(p, marks, seen);
+                }
+                self.read_layouts(&sig.ret, marks, seen);
             }
             _ => {}
         }

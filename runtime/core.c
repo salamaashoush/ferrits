@@ -1011,6 +1011,7 @@ int32_t ts_unknown_cmp(void *a, void *b) {
 // and answers its elements.
 void tsi_unknown_array_check(const void *bare) {
   const TsArray *a = bare;
+  while (a && ((uint32_t)a->kind & TS_ARRAY_VIEW)) a = ((const TsArrayView *)(const void *)a)->backing;
   if (a && a->eops && a->eops->any == TSI_ANY_UNKNOWN) return;
   tsi_throw_named("TypeError",
                   "this array reached the `unknown` from a typed value, so its "
@@ -1673,6 +1674,12 @@ void *ts_iface_value(void *p) {
   TsIface *w = p;
   void *(*value)(void *, int64_t) = (void *(*)(void *, int64_t))w->vt[2];
   return value(w->data, 0);
+}
+
+int32_t ts_iface_is_wrapped(void *p) {
+  if (!p || p == tsi_null) return 0;
+  TsIface *w = p;
+  return w->vt[1] == (void *)ts_unknown_identity ? 1 : 0;
 }
 
 void ts_iface_drop(void *p) {
