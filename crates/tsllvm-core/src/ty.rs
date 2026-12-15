@@ -1297,8 +1297,15 @@ impl<'s> ArgumentTypes<'s> {
     }
 
     pub fn required_count(self) -> usize {
-        self.rest_type().filter(|rest| rest.minimum_len() > 0).map_or(self.min_args, |rest|
-            self.min_args.max(self.fixed_count() + rest.minimum_len()))
+        if let Some(rest) = self.rest_type().filter(|rest| rest.minimum_len() > 0) {
+            return self.min_args.max(self.fixed_count() + rest.minimum_len());
+        }
+        let mut min = self.min_args;
+        let fixed = self.fixed_count();
+        while min > 0 && min <= fixed && matches!(self.params.get(min - 1), Some(Ty::Void)) {
+            min -= 1;
+        }
+        min
     }
 
     pub fn maximum_count(self) -> Option<usize> {
@@ -2116,10 +2123,10 @@ impl Ty {
             }
 
             // Erasing a minimum length preserves the array and its aliases.
-            (Ty::ArrayMin(a, _), w) if !matches!(w, Ty::ArrayMin(..) | Ty::OpenTuple(_)) => a.assignable_to(w),
+            (Ty::ArrayMin(a, _), w) if !matches!(w, Ty::ArrayMin(..) | Ty::OpenTuple(_) | Ty::Opt(..) | Ty::Awaitable(_) | Ty::Sum(_)) => a.assignable_to(w),
             // A source must guarantee every required position in the target.
             (Ty::ArrayMin(a, am), Ty::ArrayMin(b, bm)) => am >= bm && a.assignable_to(b),
-            (Ty::OpenTuple(a), w) if !matches!(w, Ty::OpenTuple(_) | Ty::ArrayMin(..)) => a.array.assignable_to(w),
+            (Ty::OpenTuple(a), w) if !matches!(w, Ty::OpenTuple(_) | Ty::ArrayMin(..) | Ty::Opt(..) | Ty::Awaitable(_) | Ty::Sum(_)) => a.array.assignable_to(w),
             (Ty::OpenTuple(a), Ty::ArrayMin(b, bm)) => a.min_len >= *bm && a.array.assignable_to(b),
             (Ty::OpenTuple(a), Ty::OpenTuple(b)) => {
                 a.min_len >= b.min_len
@@ -2144,6 +2151,7 @@ impl Ty {
 
             (Ty::Null, w) => w.nullish().is_some_and(|n| n.null),
             (Ty::Undef, w) => w.nullish().is_some_and(|n| n.undef),
+            (Ty::Void, w) if *w != Ty::Undef && w.nullish().is_some_and(|n| n.undef) => true,
             // A `Buffer` is a `Uint8Array`, which `compatible_inner` in the
             // checker already says. Both relations are read, and the builder
             // reads this one: `tagged_member_for` asks it which member of a
@@ -2154,6 +2162,9 @@ impl Ty {
             // `const c: string | Uint8Array = Buffer.from("hello world")`
             // answered 0 for `c.length` and leaked the buffer.
             (Ty::TypedArray(Prim::U8B), Ty::TypedArray(Prim::U8)) => true,
+            // A `File` is a `Blob`: same `TsBlob` header with `name` and
+            // `lastModified` beside it, matching `compatible_inner`.
+            (Ty::File, Ty::Blob) => true,
             // A `RegExpMatchArray` is an `Array<string>`, and is one here word
             // for word: the array is its first field, and releasing one as an
             // array reaches the rest through `TS_ARRAY_MATCH`.
@@ -2189,7 +2200,15 @@ impl Ty {
             },
             (s, Ty::Opt(w, _)) => s.assignable_to(w),
             // Either the value or a promise of it, which is the whole of what
-            // the type means.
+            // the type means. A callback answering `Promise<void> | undefined`
+            // (e.g. a `ReadableStream` `cancel`) also fits `void | Promise<void>`.
+            (Ty::Opt(p, n), Ty::Awaitable(w))
+                if !n.null
+                    && **w == Ty::Void
+                    && matches!(**p, Ty::Promise(ref inner) if **inner == Ty::Void) =>
+            {
+                true
+            }
             (Ty::Promise(p), Ty::Awaitable(w)) => p.assignable_to(w),
             (s, Ty::Awaitable(w)) => s.assignable_to(w),
             // A function may answer something more specific than the position
@@ -3324,6 +3343,41 @@ pub fn builtin_named(name: &str) -> Option<Ty> {
         .or_else(|| Prim::from_name(name).map(Ty::TypedArray))
 }
 
+/// The instance type constructed by a global builtin constructor (`RegExp`,
+/// `URL`, `Uint8Array`, `File`, `FormData`, `URLSearchParams`, `Date`, etc.).
+pub fn builtin_ctor_instance(name: &str) -> Option<Ty> {
+    if name == "AbortController" {
+        return Some(Ty::Controller);
+    }
+    builtin_named(name)
+}
+
+/// The `'static` constructor name for any builtin constructor accepted by
+/// [`builtin_ctor_instance`], without allocating or leaking.
+pub fn builtin_ctor_name(name: &str) -> Option<&'static str> {
+    if name == "BigInt" {
+        return None;
+    }
+    match name {
+        "Promise" => return Some("Promise"),
+        "Map" => return Some("Map"),
+        "Set" => return Some("Set"),
+        "Worker" => return Some("Worker"),
+        "MessagePort" => return Some("MessagePort"),
+        "MessageChannel" => return Some("MessageChannel"),
+        "AbortController" => return Some("AbortController"),
+        _ => {}
+    }
+    if let Some(ctor) = BUILTINS.iter().find_map(|b| {
+        b.surface
+            .and_then(|s| s.strip_suffix(".prototype"))
+            .filter(|&n| n == name)
+    }) {
+        return Some(ctor);
+    }
+    Prim::from_name(name).map(Prim::name)
+}
+
 /// Whether a value of this type answers `instanceof` against that builtin.
 ///
 /// Equality, with the one subtyping JavaScript has here: node's `Buffer` is a
@@ -3712,8 +3766,8 @@ pub fn describable(elem: &Ty) -> bool {
 /// say, so the array is rebuilt of `unknown`s. A record or a class read at
 /// another type is the same kind of copy, named in `contract.md`.
 pub fn widens_by_copy(elem: &Ty) -> bool {
-    matches!(elem.inner(), Ty::Iface(_) | Ty::Tuple(_) | Ty::RegExp)
-        || (matches!(elem, Ty::Sum(_)) && !describable(elem))
+    matches!(elem.inner(), Ty::Iface(_) | Ty::Tuple(_))
+        || (!describable(elem) && (boxable(elem.inner()) || matches!(elem.inner(), Ty::Sum(_) | Ty::BoolLit(_))))
 }
 
 /// Whether a value of this type is an object, which has a `constructor`.

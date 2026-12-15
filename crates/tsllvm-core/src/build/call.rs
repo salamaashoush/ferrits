@@ -687,15 +687,31 @@ impl<'a> Builder<'a> {
             }
             other => other,
         };
-        if let Callee::Bound { witness, slot } = &func {
-            if let Some(local) = witness.local()
-                && let Ty::Iface(view) = self.body.ty_of(local).inner()
-            {
-                self.request_view_entry(*view, *slot);
-            } else {
-                self.refuse("a bound call requires a structural view receiver");
+        let func = match func {
+            Callee::Bound { witness, slot } => {
+                if let Some(local) = witness.local()
+                    && let Ty::Iface(view) = self.body.ty_of(local).inner()
+                {
+                    let view = *view;
+                    self.request_view_entry(view, slot);
+                    let witness = if self.a.aliased_views.read().unwrap().contains(&view) {
+                        self.ensure_views(view);
+                        self.into_temp(
+                            RValue::ViewOf { value: witness, view },
+                            Ty::Iface(view),
+                            Repr::F64,
+                        )
+                    } else {
+                        witness
+                    };
+                    Callee::Bound { witness, slot }
+                } else {
+                    self.refuse("a bound call requires a structural view receiver");
+                    Callee::Bound { witness, slot }
+                }
             }
-        }
+            other => other,
+        };
         match self.unwind_target() {
             None => RValue::Call { func, args },
             Some(unwind) => {
@@ -1288,9 +1304,6 @@ impl<'a> Builder<'a> {
             let Some(base) = recv.local() else {
                 return err(self.file, c.span, "a property defined on an instance needs the instance in a local");
             };
-            let Some((index, field)) = self.a.classes.get(&class).and_then(|ci| ci.field(&name)).map(|(i, f)| (i, f.clone())) else {
-                return err(self.file, c.span, format!("`{class}` has no field `{name}`"));
-            };
             let value = descriptor.properties.iter().find_map(|p| match p {
                 ObjectPropertyKind::ObjectProperty(pr) if crate::infer::prop_name(&pr.key).as_deref() == Some("value") => Some(&pr.value),
                 _ => None,
@@ -1298,13 +1311,30 @@ impl<'a> Builder<'a> {
             let Some(value) = value else {
                 return err(self.file, c.span, "a property defined on an instance needs a `value`");
             };
-            let (rv, t, r) = self.expr_as(value, &field.ty, field.repr)?;
-            let v = self.materialise(rv, t, r);
-            self.emit(StmtKind::Assign(
-                Place::Field { base, index: index as u32, owner: FieldOwner::Class(class) },
-                RValue::Use(v),
-            ));
-            return Ok((RValue::Use(recv), tt, tr));
+            if let Some((index, field)) = self.a.classes.get(&class).and_then(|ci| ci.field(&name)).map(|(i, f)| (i, f.clone())) {
+                let (rv, t, r) = self.expr_as(value, &field.ty, field.repr)?;
+                let v = self.materialise(rv, t, r);
+                self.emit(StmtKind::Assign(
+                    Place::Field { base, index: index as u32, owner: FieldOwner::Class(class) },
+                    RValue::Use(v),
+                ));
+                return Ok((RValue::Use(recv), tt, tr));
+            }
+            if let Some(getter_ty) = self.a.getter_own_defines.get(&(class.clone(), name.clone())).cloned() {
+                let (rv, t, r) = self.expr_as(value, &getter_ty, Repr::F64)?;
+                let (urv, ut, ur) = self.convert(rv, t, r, &Ty::Unknown, Repr::F64);
+                let boxed = self.materialise(urv, ut, ur);
+                let key = Operand::Const(Const::Str(self.intern(&name)));
+                let set = self.rt_call(
+                    "ts_error_set_prop",
+                    vec![recv.clone(), key, boxed],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(set));
+                return Ok((RValue::Use(recv), tt, tr));
+            }
+            return err(self.file, c.span, format!("`{class}` has no field `{name}`"));
         }
 
         // Before the member walk below, because the receiver of `bind` is
@@ -2062,6 +2092,9 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> R<Option<(RValue, Ty, Repr)>> {
+        if name == "Array" {
+            return Ok(Some(self.build_array_ctor(&c.arguments, ty, c.span)?));
+        }
         let Some(entry) = crate::api::find("", name) else { return Ok(None) };
         if let Some(why) = entry.lower.unbuilt_global(name) {
             return err(self.file, c.span, why);
@@ -3339,9 +3372,12 @@ impl<'a> Builder<'a> {
         if let Some(module) = self.module_of(&m.object) {
             // A `const` holding a function is a value in a module slot, so
             // the call is the indirect one below rather than the direct
-            // one a declaration takes. `infer` decides that with the same
-            // helper, so the two cannot disagree about which it is.
-            if crate::infer::module_value_fn(self.a, module, &prop) {
+            // one a declaration takes — unless `infer` resolved a direct
+            // generic instantiation in `call_target` for a generic-annotated
+            // `const` (such as `Struct.lambda<L>(...)`).
+            if !self.a.call_target.contains_key(&(self.scope, c.node_id()))
+                && crate::infer::module_value_fn(self.a, module, &prop)
+            {
                 return self.value_call(c);
             }
             return self.module_call(module, &prop, c, ty, repr);
@@ -4524,7 +4560,7 @@ impl<'a> Builder<'a> {
             let Some(name) = p.key.static_name() else { continue };
             let Some(at) = names.iter().position(|n| *n == name.as_ref()) else { continue };
             let (rv, fty, repr) = self.expr(&p.value)?;
-            if matches!(&fty, Ty::Fn(f) if matches!(f.ret, Ty::Promise(_))) {
+            if matches!(fty.inner(), Ty::Fn(f) if matches!(f.ret.inner(), Ty::Promise(_))) {
                 answers |= 1 << at;
             }
             parts[at] = self.materialise(rv, fty, repr);
@@ -4532,25 +4568,101 @@ impl<'a> Builder<'a> {
         Ok((parts, answers))
     }
 
-    /// One number off an options literal, or zero where it was not written.
-    /// The runtime is what turns zero into the standard's default of one, so
-    /// there is one place that decides it rather than two.
-    pub(in crate::build) fn literal_num(&mut self, arg: Option<&'a Argument<'a>>, key: &str) -> R<Operand> {
-        let zero = Operand::Const(Const::F64(0f64.to_bits()));
-        let Some(Expression::ObjectExpression(o)) = arg.and_then(|a| a.as_expression()) else {
-            return Ok(zero);
-        };
-        for p in &o.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
-            let Some(name) = p.key.static_name() else { continue };
-            if name != key {
-                continue;
+    /// One numeric option off an options expression (literal or held value),
+    /// or `default` where the options argument or field is absent or nullish.
+    pub(in crate::build) fn option_num_or(
+        &mut self,
+        arg: Option<&'a Expression<'a>>,
+        key: &str,
+        default: f64,
+    ) -> R<Operand> {
+        let fallback = Operand::Const(Const::F64(default.to_bits()));
+        let Some(e) = arg else { return Ok(fallback) };
+        if let Expression::ObjectExpression(o) = e.without_parentheses()
+            && o.properties
+                .iter()
+                .all(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().is_some()))
+        {
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+                let Some(name) = p.key.static_name() else { continue };
+                if name != key {
+                    continue;
+                }
+                let (rv, ty, repr) = self.expr(&p.value)?;
+                if matches!(ty.inner(), Ty::Undef | Ty::Null | Ty::Void) {
+                    let _ = self.materialise(rv, ty, repr);
+                    return Ok(fallback);
+                }
+                if ty.is_opt() {
+                    let read = self.materialise(rv, ty.clone(), repr);
+                    let out = self.temp(Ty::Num, Repr::F64);
+                    let (present, missing, join) = (self.fresh(), self.fresh(), self.fresh());
+                    let absent = self.is_nullish(read.clone(), &ty);
+                    self.terminate(Term::If { cond: absent, then: missing, else_: present });
+                    self.start(present);
+                    let (cv, _, _) = self.convert(RValue::Use(read), ty, repr, &Ty::Num, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(out), cv));
+                    self.terminate(Term::Goto(join));
+                    self.start(missing);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(fallback)));
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    return Ok(Operand::Copy(Place::Local(out)));
+                }
+                let (cv, _, _) = self.convert(rv, ty, repr, &Ty::Num, Repr::F64);
+                return Ok(self.materialise(cv, Ty::Num, Repr::F64));
             }
-            let (rv, ty, repr) = self.expr(&p.value)?;
-            let (rv, _, _) = self.convert(rv, ty, repr, &Ty::Num, Repr::F64);
+            return Ok(fallback);
+        }
+        let (rv, ty, repr) = self.expr(e)?;
+        if matches!(ty.inner(), Ty::Undef | Ty::Null | Ty::Void) {
+            let _ = self.materialise(rv, ty, repr);
+            return Ok(fallback);
+        }
+        let value = self.into_temp(rv, ty.clone(), repr);
+        if !matches!(ty.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_)) {
+            return Ok(fallback);
+        }
+        let Some(member_ty) = self.a.data_member(ty.inner(), key) else {
+            return Ok(fallback);
+        };
+        if matches!(member_ty.inner(), Ty::Undef | Ty::Null | Ty::Void) {
+            return Ok(fallback);
+        }
+        if !ty.is_opt() && !member_ty.is_opt() {
+            let (rv, got, r) = self.member_value(value, ty.inner(), key, &member_ty)?;
+            let (rv, _, _) = self.convert(rv, got, r, &Ty::Num, Repr::F64);
             return Ok(self.materialise(rv, Ty::Num, Repr::F64));
         }
-        Ok(zero)
+        let out = self.temp(Ty::Num, Repr::F64);
+        let (missing, join) = (self.fresh(), self.fresh());
+        let mut here = value.clone();
+        if ty.is_opt() {
+            let absent = self.is_nullish(value.clone(), &ty);
+            let present = self.fresh();
+            self.terminate(Term::If { cond: absent, then: missing, else_: present });
+            self.start(present);
+            let (rv, got, r) =
+                self.convert(RValue::Use(value), ty.clone(), Repr::F64, ty.inner(), Repr::F64);
+            here = self.into_temp(rv, got, r);
+        }
+        let (rv, got, r) = self.member_value(here, ty.inner(), key, &member_ty)?;
+        let read = self.into_temp(rv, got.clone(), r);
+        if got.is_opt() {
+            let absent = self.is_nullish(read.clone(), &got);
+            let present = self.fresh();
+            self.terminate(Term::If { cond: absent, then: missing, else_: present });
+            self.start(present);
+        }
+        let (rv, _, _) = self.convert(RValue::Use(read), got, r, &Ty::Num, Repr::F64);
+        self.emit(StmtKind::Assign(Place::Local(out), rv));
+        self.terminate(Term::Goto(join));
+        self.start(missing);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(fallback)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
     }
 
 
@@ -4754,6 +4866,13 @@ impl<'a> Builder<'a> {
                 return self.module_property(Dep::Builtin(module), &member, span, node);
             }
             Dep::File(f) => {
+                // A generic function or generic alias instantiated for this
+                // value site takes precedence over the erased module variable.
+                if let Some(key) = self.a.fn_value.get(&(self.scope, node)).cloned()
+                    && let Some(sig) = self.a.fns.get(&key).cloned()
+                {
+                    return Ok(self.fn_as_value(&key, &sig));
+                }
                 let e = self.a.exports[f as usize].get(name).cloned().unwrap_or_default();
                 if let Some(sym) = e.var {
                     if let Some((g, ty, repr)) = self.globals.get(&sym).cloned() {
@@ -4773,12 +4892,6 @@ impl<'a> Builder<'a> {
                 if let Some(k) = e.func {
                     let sig = self.a.fns[&k].clone();
                     return Ok(self.fn_as_value(&k, &sig));
-                }
-                // A generic one, under the name its erased instantiation took.
-                if let Some(key) = self.a.fn_value.get(&(self.scope, node)).cloned()
-                    && let Some(sig) = self.a.fns.get(&key).cloned()
-                {
-                    return Ok(self.fn_as_value(&key, &sig));
                 }
                 return err(
                     self.file,
@@ -4996,7 +5109,10 @@ impl<'a> Builder<'a> {
         // named the member and the builder answered that `Temporal` is not
         // supported, which is the disagreement the pairing exists to prevent.
         if let Expression::Identifier(id) = e {
-            let shadowed = self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
+            let shadowed = self.sym_of_ref(id).is_some_and(|s| {
+                self.a.var_ty.contains_key(&s) || self.fn_key(id.name.as_str()).is_some()
+            }) || self.class_value(e).is_some()
+                || self.enum_value(e).is_some();
             // And the same exception: a global whose surface is a `lib/`
             // module is that module, whatever the table still names under it.
             if !shadowed && self.namespace_file(id).is_none()
@@ -6916,9 +7032,29 @@ impl<'a> Builder<'a> {
                         Ok(())
                     }
                     Ty::Gen(elem, returned, sent) => {
-                        b.emit_any_gen_method_dispatch(object, (elem, returned, sent), &key, args_l, &count)
+                        let caller = b.gen_method_caller(elem, returned, sent)?;
+                        let rv = b.user_call(
+                            caller,
+                            vec![object, recv.clone(), key.clone(), args_op.clone(), count.clone(), msg.clone()],
+                            Ty::Unknown,
+                            Repr::F64,
+                        );
+                        let res = b.materialise(rv, Ty::Unknown, Repr::F64);
+                        b.terminate(Term::Return(Some(res)));
+                        Ok(())
                     }
-                    Ty::Iter(elem) => b.emit_any_iter_method_dispatch(object, elem, &key),
+                    Ty::Iter(elem) => {
+                        let caller = b.iter_method_caller(elem)?;
+                        let rv = b.user_call(
+                            caller,
+                            vec![object, recv.clone(), key.clone(), args_op.clone(), count.clone(), msg.clone()],
+                            Ty::Unknown,
+                            Repr::F64,
+                        );
+                        let res = b.materialise(rv, Ty::Unknown, Repr::F64);
+                        b.terminate(Term::Return(Some(res)));
+                        Ok(())
+                    }
                     _ => Ok(()),
                 },
             )?;
@@ -6933,6 +7069,100 @@ impl<'a> Builder<'a> {
         self.swap_in(saved);
         built?;
         Ok(body)
+    }
+
+    /// Outlined cached dispatcher `ts.gen.call.<N>` for dynamic `next` / `return` /
+    /// `throw` calls on one boxed `Ty::Gen(elem, returned, sent)` type.
+    fn gen_method_caller(&mut self, elem: &Ty, returned: &Ty, sent: &Ty) -> R<String> {
+        let cache_key = format!("\0gen:{:?}", (elem, returned, sent));
+        if let Some(name) = self.class_method_callers.get(&cache_key) {
+            return Ok(name.clone());
+        }
+        let fallback = self.any_call_fallback()?;
+        let name = format!("ts.gen.call.{}", self.class_method_callers.len());
+        self.class_method_callers.insert(cache_key.clone(), name.clone());
+        let gen_ty = Ty::Gen(Arc::new(elem.clone()), Arc::new(returned.clone()), Arc::new(sent.clone()));
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body.small = true;
+        let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
+        let obj_l = self.body.new_local(gen_ty, Repr::F64, None);
+        let recv_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let key_l = self.body.new_local(Ty::Str, Repr::F64, None);
+        let args_l = self.body.new_local(arr_ty, Repr::F64, None);
+        let count_l = self.body.new_local(Ty::Num, Repr::Int, None);
+        let msg_l = self.body.new_local(Ty::Str, Repr::F64, None);
+        self.body.params.extend([obj_l, recv_l, key_l, args_l, count_l, msg_l]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let object = Operand::Copy(Place::Local(obj_l));
+            let recv = Operand::Copy(Place::Local(recv_l));
+            let key = Operand::Copy(Place::Local(key_l));
+            let args_op = Operand::Copy(Place::Local(args_l));
+            let count = Operand::Copy(Place::Local(count_l));
+            let msg = Operand::Copy(Place::Local(msg_l));
+            self.emit_any_gen_method_dispatch(object, (elem, returned, sent), &key, args_l, &count)?;
+            let fb = self.user_call(fallback, vec![recv, key, args_op, count, msg], Ty::Unknown, Repr::F64);
+            let res = self.materialise(fb, Ty::Unknown, Repr::F64);
+            self.terminate(Term::Return(Some(res)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        if let Err(e) = built {
+            self.class_method_callers.remove(&cache_key);
+            return Err(e);
+        }
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    /// Outlined cached dispatcher `ts.iter.call.<N>` for dynamic `next` calls on
+    /// one boxed `Ty::Iter(elem)` type.
+    fn iter_method_caller(&mut self, elem: &Ty) -> R<String> {
+        let cache_key = format!("\0iter:{elem:?}");
+        if let Some(name) = self.class_method_callers.get(&cache_key) {
+            return Ok(name.clone());
+        }
+        let fallback = self.any_call_fallback()?;
+        let name = format!("ts.iter.call.{}", self.class_method_callers.len());
+        self.class_method_callers.insert(cache_key.clone(), name.clone());
+        let iter_ty = Ty::Iter(Arc::new(elem.clone()));
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body.small = true;
+        let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
+        let obj_l = self.body.new_local(iter_ty, Repr::F64, None);
+        let recv_l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let key_l = self.body.new_local(Ty::Str, Repr::F64, None);
+        let args_l = self.body.new_local(arr_ty, Repr::F64, None);
+        let count_l = self.body.new_local(Ty::Num, Repr::Int, None);
+        let msg_l = self.body.new_local(Ty::Str, Repr::F64, None);
+        self.body.params.extend([obj_l, recv_l, key_l, args_l, count_l, msg_l]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let object = Operand::Copy(Place::Local(obj_l));
+            let recv = Operand::Copy(Place::Local(recv_l));
+            let key = Operand::Copy(Place::Local(key_l));
+            let args_op = Operand::Copy(Place::Local(args_l));
+            let count = Operand::Copy(Place::Local(count_l));
+            let msg = Operand::Copy(Place::Local(msg_l));
+            self.emit_any_iter_method_dispatch(object, elem, &key)?;
+            let fb = self.user_call(fallback, vec![recv, key, args_op, count, msg], Ty::Unknown, Repr::F64);
+            let res = self.materialise(fb, Ty::Unknown, Repr::F64);
+            self.terminate(Term::Return(Some(res)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        if let Err(e) = built {
+            self.class_method_callers.remove(&cache_key);
+            return Err(e);
+        }
+        self.extra.push(body);
+        Ok(name)
     }
 
     /// Dynamic `next` / `return` / `throw` dispatch on a boxed `Ty::Gen`
@@ -7492,6 +7722,18 @@ impl<'a> Builder<'a> {
                 let e = (**elem).clone();
                 return self.array_method(&prop, recv, &e, c, ty, repr, m_span);
             }
+            Ty::ArrayMin(arr, _) => {
+                if let Ty::Array(elem) = arr.inner() {
+                    let e = (**elem).clone();
+                    return self.array_method(&prop, recv, &e, c, ty, repr, m_span);
+                }
+            }
+            Ty::OpenTuple(o) => {
+                if let Ty::Array(elem) = o.array.inner() {
+                    let e = (**elem).clone();
+                    return self.array_method(&prop, recv, &e, c, ty, repr, m_span);
+                }
+            }
             Ty::TypedArray(_) => {
                 return self.bytes_method(&prop, recv, c, ty, repr, m_span);
             }
@@ -7836,6 +8078,42 @@ impl<'a> Builder<'a> {
             let after = self.fresh();
             self.start(after);
             return Ok((RValue::Use(zero_of(&ty, repr)), ty, repr));
+        }
+        if described_recv && matches!(base, Ty::Sum(_)) {
+            let mut results: Vec<crate::infer::DescribedArm> = Vec::new();
+            if let Ty::Sum(u) = base
+                && let Some(sum) = self.a.sums.get(u as usize)
+            {
+                let is_array_higher_order = matches!(
+                    prop.as_str(),
+                    "map"
+                        | "flatMap"
+                        | "filter"
+                        | "forEach"
+                        | "reduce"
+                        | "reduceRight"
+                        | "find"
+                        | "findLast"
+                        | "findIndex"
+                        | "findLastIndex"
+                        | "some"
+                        | "every"
+                        | "sort"
+                        | "toSorted"
+                );
+                for m in &sum.members {
+                    if let Ty::Array(elem) = m
+                        && (is_array_higher_order || crate::api::method(m, &prop).is_some())
+                    {
+                        results.push((Ty::Array(Arc::clone(elem)), Some(ty.clone())));
+                    } else if matches!(m, Ty::Str) && crate::api::method(&Ty::Str, &prop).is_some() {
+                        results.push((Ty::Str, Some(ty.clone())));
+                    }
+                }
+            }
+            let (urv, ut, ur) = self.convert(RValue::Use(recv), ot, recv_repr, &Ty::Unknown, Repr::F64);
+            let unk_recv = self.materialise(urv, ut, ur);
+            return self.described_call((unk_recv, &Ty::Unknown), &prop, c, results, ty, repr);
         }
         err(self.file, m_span, format!("calling `{prop}` on {base} is not supported yet in the MIR builder"))
     }

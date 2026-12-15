@@ -691,11 +691,32 @@ impl<'a> Checker<'a> {
         count == 0 || (count >= min && count <= params.len())
     }
 
+    /// `hasDefaultTypeParameter`: whether a type parameter carries a syntactic
+    /// default, without eagerly evaluating that default (evaluating a circular
+    /// default such as `interface Union<A extends AST = AST>` while resolving
+    /// `AST` collapses `AST` to `error`).
+    pub(crate) fn has_type_parameter_default(&self, mut tp: TypeId) -> bool {
+        loop {
+            if !self.flags(tp).intersects(TypeFlags::TYPE_PARAMETER) {
+                return false;
+            }
+            if let TypeData::TypeParameter { target: Some(target), .. } = self.ty(tp).data {
+                tp = target;
+                continue;
+            }
+            return self.ty(tp).symbol.is_some_and(|s| {
+                self.symbols.get(s).declarations.iter().any(|d| {
+                    matches!(self.kind(*d), AstKind::TSTypeParameter(p) if p.default.is_some())
+                })
+            });
+        }
+    }
+
     /// `getMinTypeArgumentCount`.
     pub(crate) fn min_type_argument_count(&mut self, params: &[TypeId]) -> usize {
         let mut min = 0;
         for (i, p) in params.iter().enumerate() {
-            if self.default_of_type_parameter(*p).is_none() {
+            if !self.has_type_parameter_default(*p) {
                 min = i + 1;
             }
         }

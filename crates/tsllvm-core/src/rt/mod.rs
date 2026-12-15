@@ -130,7 +130,7 @@ pub fn any_kind(t: &crate::ty::Ty, int_repr: bool) -> i32 {
             }
         }
         Ty::Bool => 5,
-        Ty::Array(_) => 6,
+        Ty::Array(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) => 6,
         Ty::Dict(_) => 7,
         // An object the compiler laid out: the slot is its pointer, and what
         // says which type is the described id its operations carry beside

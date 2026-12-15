@@ -56,9 +56,20 @@ pub(super) static MEMBERS: &[Rt] = &[
     // record holding two, whose counting pair travels as the last argument.
     rt("ts_subtle_generate", "ptr", &["ptr", "ptr", "double", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_generate_into", "ptr", &["ptr", "ptr", "double", "i32", "ptr", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_subtle_generate_pair", "ptr",
        &["ptr", "ptr", "ptr", "double", "double", "i32", "ptr", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_generate_pair_into", "ptr",
+       &["ptr", "ptr", "ptr", "double", "double", "i32", "ptr", "ptr", "i32"],
+       f(Flag::NOUNWIND, Flag::LOOP)),
+
+    // Dynamic dispatch helpers for `crypto.subtle` behind `SubtleCrypto`.
+    rt("ts_subtle_alg_of", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_subtle_format_of", "double", &["ptr"], Flag::NOUNWIND),
+    rt("ts_subtle_reject", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_subtle_bytes_to_u32", "double", &["ptr"], Flag::NOUNWIND),
 
     rt("ts_subtle_import_secret", "ptr", &["ptr", "ptr", "ptr", "i32", "ptr"],
        f(Flag::NOUNWIND, Flag::LOOP)),
@@ -81,6 +92,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     // there is no shape here for it to be unable to name.
     rt("ts_cryptokey_usages", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_cryptokey_length", "i64", &["ptr"], Flag::NOUNWIND),
+    rt("ts_cryptokey_algorithm_obj", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::UNKNOWN)),
+    rt("ts_cryptokey_public_exponent", "ptr", &["ptr"], Flag::NOUNWIND),
     // Wrap and unwrap, one per cipher family and, for the unwrap, per kind of
     // key that comes out: a program unwrapping an AES key must not link the
     // parser `run_import_pkey` reaches.

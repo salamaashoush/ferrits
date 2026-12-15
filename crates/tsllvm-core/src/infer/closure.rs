@@ -467,9 +467,10 @@ impl<'a> Infer<'a> {
         self.join_returns(func, found)
     }
 
-    /// The one type a body's `return`s answer. One whose value is `void` is a
-    /// call to a function that answers nothing, or to this one while its own
-    /// answer is still being read, and says nothing about the rest.
+    /// The one type a body's `return`s answer. A bare `return`, a path off the
+    /// end, or a `return voidExpr` beside valued returns widens the result with
+    /// `undefined`; `never` (including self-recursion placeholders) contributes
+    /// nothing unless no valued or void return exists.
     ///
     /// Where two disagree the answer is their union as the check stage forms
     /// it, which widens object literals against each other the way `tsc`
@@ -483,10 +484,13 @@ impl<'a> Infer<'a> {
         };
         let valued: Vec<Ty> = found
             .iter()
-            .filter(|(bare, t)| !bare && !matches!(t, Ty::Error | Ty::Void))
+            .filter(|(bare, t)| !bare && !matches!(t, Ty::Error | Ty::Void | Ty::Never))
             .map(|(_, t)| t.clone())
             .collect();
-        let Some(mut joined) = valued.first().cloned() else { return Some(first) };
+        let has_void = found.iter().any(|(bare, t)| *bare || *t == Ty::Void);
+        let Some(mut joined) = valued.first().cloned() else {
+            return Some(if has_void { Ty::Void } else { first });
+        };
         for t in &valued[1..] {
             if *t == Ty::Any {
                 joined = Ty::Any;
@@ -507,7 +511,7 @@ impl<'a> Infer<'a> {
             }
             joined = self.either(Span::default(), &joined, t);
         }
-        if found.iter().any(|(bare, _)| *bare) && !joined.is_opt() {
+        if has_void && !joined.nullish().is_some_and(|n| n.undef) {
             joined = joined.opt();
         }
         Some(joined)
@@ -745,6 +749,12 @@ impl<'a> Infer<'a> {
                     t
                 }
             };
+            if let BindingPattern::BindingIdentifier(id) = &p.pattern
+                && let Some(s) = self.binding_sym(id)
+                && let Some(bound) = binds.last()
+            {
+                self.set_var_ty(s, bound.clone());
+            }
             ptys.push(t);
         }
         // The rest, which is a field of its own on the parameter list rather
@@ -1001,32 +1011,6 @@ impl<'a> Infer<'a> {
             self_fty.this_param = this_param.clone().map(Arc::new);
             self.set_var_ty(sym, Ty::Fn(Arc::new(self_fty)));
         }
-        // The same check a named function gets. Without it a lambda whose
-        // return type came from the hint rather than from its own body -- which
-        // is every callback -- could fall off the end, and the builder emits an
-        // `unreachable` there. `p.catch(() => {})` on a `Promise<number>` is
-        // the shape that reaches it: the hint says the handler answers with a
-        // number, the body answers with nothing, and the reaction reads a
-        // double that was never written.
-        // A declared return that admits the absence is one a body may fall
-        // off the end of: `void | Promise<void>` is what a `run(ctx)` handler
-        // answers, and TypeScript reads a `void` in a union the same way.
-        let voidable = crate::infer::check::voidable_ret(&inner_ret);
-        if !voidable
-            && !is_generator
-            && let LamBody::Block(b) = &body
-        {
-            let answered = {
-                let ex = self.exhaustive_in(self.file);
-                always_returns(&b.statements, &ex)
-            };
-            if !answered {
-                self.err(
-                    b.span,
-                    format!("not all code paths return a value; this function has to answer with a `{inner_ret}`"),
-                );
-            }
-        }
 
         let n = self.lambda_n;
         self.lambda_n += 1;
@@ -1083,7 +1067,24 @@ impl<'a> Infer<'a> {
         let prev_hinted =
             std::mem::replace(&mut self.ret_hinted, ret_ann.is_none() && inner_ret == Ty::Bool);
         match &body {
-            LamBody::Block(b) => self.tc_seq(&b.statements),
+            LamBody::Block(b) => {
+                self.tc_seq(&b.statements);
+                // The same check a named function gets, run after `tc_seq` so
+                // exhaustive switches inside the body have already been recorded.
+                let voidable = crate::infer::check::voidable_ret(&inner_ret);
+                if !voidable && !is_generator {
+                    let answered = {
+                        let ex = self.exhaustive_in(self.file);
+                        always_returns(&b.statements, &ex)
+                    };
+                    if !answered {
+                        self.err(
+                            b.span,
+                            format!("not all code paths return a value; this function has to answer with a `{inner_ret}`"),
+                        );
+                    }
+                }
+            }
             LamBody::Expr(e) => {
                 let got = self.tc_expr(e, Some(&inner_ret));
                 let adopted = is_async && !is_generator && self.adopted_return(&got, &inner_ret);
@@ -1179,8 +1180,32 @@ impl<'a> Infer<'a> {
         // apart. A named function has read this since `collect_fns`; a lambda
         // answered `params.len()`, so `f()` on `(n: number = 5) => n * 2` was
         // refused for taking too few.
-        let mut fty = crate::ty::FnTy::with_rest(ptys, outer_ret, min, rest);
+        let mut fty = crate::ty::FnTy::with_rest(ptys, outer_ret.clone(), min, rest);
         fty.this_param = this_param.map(Arc::new);
+        if self.erased_depth > 0
+            && (ret_ann.is_some() || outer_ret == Ty::Void)
+            && let Some(local) = self.graph.unit(self.file).local_node_id(node)
+        {
+            let tps = match self.graph.unit(self.file).semantic.nodes().kind(local) {
+                oxc_ast::AstKind::ArrowFunctionExpression(f) => f.type_parameters.as_deref(),
+                oxc_ast::AstKind::Function(f) if f.r#type == FunctionType::FunctionExpression => {
+                    f.type_parameters.as_deref()
+                }
+                _ => None,
+            };
+            if tps.is_some() {
+                let own = self.type_params.pop();
+                self.attach_generic_signature(
+                    &mut fty,
+                    tps,
+                    params,
+                    ret_ann.map(|a| &a.type_annotation),
+                );
+                if let Some(own) = own {
+                    self.type_params.push(own);
+                }
+            }
+        }
         Ty::Fn(Arc::new(fty))
     }
 }

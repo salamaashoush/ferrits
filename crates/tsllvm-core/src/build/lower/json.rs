@@ -42,6 +42,23 @@ impl<'a> Builder<'a> {
     ) -> R<(RValue, Ty, Repr)> {
         let (rv, vty, vrepr) = self.expr(e)?;
         let v = self.materialise(rv, vty.clone(), vrepr);
+        // Evaluate a non-literal-nullish replacer ONCE, in JS left-to-right
+        // argument order (before `space`).
+        let evaluated_replacer = match replacer {
+            Some(r)
+                if !matches!(r.without_parentheses(), Expression::NullLiteral(_))
+                    && !matches!(
+                        r.without_parentheses(),
+                        Expression::Identifier(id)
+                            if id.name == "undefined" && self.sym_of_ref(id).is_none()
+                    ) =>
+            {
+                let (rrv, rty, rrepr) = self.expr(r)?;
+                let rop = self.materialise(rrv, rty.clone(), rrepr);
+                Some((rop, rty, rrepr))
+            }
+            _ => None,
+        };
         // The spacing, which is a number, a string, `undefined`/`null`, or a
         // union of those, and goes over as both so the runtime needs no tag
         // for which it was.
@@ -67,33 +84,230 @@ impl<'a> Builder<'a> {
                 Some(Ty::Undef | Ty::Null)
             ) || matches!(sp, Expression::NumericLiteral(n) if n.value < 1.0),
         };
-        // A value that may be absent at the top answers `undefined` rather
-        // than a document, which is the one place the writer's own `null` is
-        // the wrong answer: it is a value position everywhere else and this is
-        // not one. The checker gives the call `string | undefined` for it, and
-        // the two sides meet in a slot.
         let spacing = Spacing { num, text, compact };
         // A replacer decides the document a value at a time, so it has a walk
-        // of its own; `null` and `undefined` there are no replacer at all.
-        if let Some(replacer) = replacer
-            && !matches!(self.node_ty(replacer.node_id()).inner(), Ty::Null | Ty::Undef | Ty::Void)
-        {
-            let Spacing { num, text, .. } = spacing;
-            let w = self.rt_call("ts_json_begin", vec![num, text], Ty::Undef, Repr::F64);
-            let w = self.into_temp(w, Ty::Undef, Repr::F64);
-            let outer = std::mem::replace(&mut self.json_compact, false);
-            let written = self.json_replaced(&w, v, &vty, vrepr, replacer, span);
-            self.json_compact = outer;
-            written?;
-            return Ok((self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64), Ty::Str, Repr::F64));
+        // of its own; `null`, `undefined`, and non-callable non-array values
+        // are no replacer at all.
+        if let Some(rep) = evaluated_replacer {
+            return self.json_stringify_with_replacer(
+                (v, &vty, vrepr),
+                rep,
+                &spacing,
+                span,
+                answers_absent,
+            );
         }
+        self.json_stringify_plain(v, &vty, vrepr, &spacing, span, answers_absent)
+    }
+
+    /// Dispatch a `JSON.stringify` call with an already-evaluated replacer
+    /// operand: static fast paths for nullish / function / allowlist, runtime
+    /// nullish check for optionals, tag dispatch for sums, and runtime
+    /// array/function checks for `unknown`/`any`.
+    fn json_stringify_with_replacer(
+        &mut self,
+        (v, vty, vrepr): (Operand, &Ty, Repr),
+        (r_op, r_ty, r_repr): (Operand, Ty, Repr),
+        spacing: &Spacing,
+        span: Span,
+        answers_absent: bool,
+    ) -> R<(RValue, Ty, Repr)> {
+        if matches!(r_ty.inner(), Ty::Null | Ty::Undef | Ty::Void) {
+            return self.json_stringify_plain(v, vty, vrepr, spacing, span, answers_absent);
+        }
+        let out_ty = if answers_absent || vty.nullish().is_some_and(|n| n.undef) {
+            Ty::Str.opt()
+        } else {
+            Ty::Str
+        };
+        if r_ty.is_opt() {
+            let slot = self.temp(out_ty.clone(), Repr::F64);
+            let missing = self.is_nullish(r_op.clone(), &r_ty);
+            let (absent, present, after) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: missing, then: absent, else_: present });
+            self.start(absent);
+            let (rv, ty, r) = self.json_stringify_plain(v.clone(), vty, vrepr, spacing, span, answers_absent)?;
+            let (rv, _, _) = self.convert(rv, ty, r, &out_ty, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(slot), rv));
+            self.terminate(Term::Goto(after));
+            self.start(present);
+            let inner = r_ty.peel_opt().clone();
+            let ir = if inner.is_num() {
+                Repr::F64
+            } else if inner.is_bool() {
+                Repr::Int
+            } else {
+                r_repr
+            };
+            let (urv, uty, ur) = self.convert(RValue::Use(r_op), r_ty, r_repr, &inner, ir);
+            let unwrapped = self.materialise(urv, uty, ur);
+            let (rv, ty, r) = self.json_stringify_with_replacer(
+                (v, vty, vrepr),
+                (unwrapped, inner, ur),
+                spacing,
+                span,
+                answers_absent,
+            )?;
+            let (rv, _, _) = self.convert(rv, ty, r, &out_ty, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(slot), rv));
+            self.terminate(Term::Goto(after));
+            self.start(after);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(slot))), out_ty, Repr::F64));
+        }
+        if matches!(r_ty.inner(), Ty::Fn(_)) {
+            return self.json_stringify_replaced(spacing, answers_absent, |b, w| {
+                b.json_replaced_fn(w, (v, vty, vrepr), (r_op, r_ty, r_repr), span)
+            });
+        }
+        if matches!(r_ty.inner(), Ty::Array(_) | Ty::Tuple(_)) {
+            return self.json_stringify_replaced(spacing, answers_absent, |b, w| {
+                b.json_replaced_allowlist(w, (v, vty, vrepr), (r_op, r_ty, r_repr), span)
+            });
+        }
+        match r_ty.inner() {
+            Ty::Sum(_) => {
+                let slot = self.temp(out_ty.clone(), Repr::F64);
+                let missing = self.is_nullish(r_op.clone(), &r_ty);
+                let (absent, tagged, after) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: missing, then: absent, else_: tagged });
+                self.start(absent);
+                let (rv, ty, r) = self.json_stringify_plain(v.clone(), vty, vrepr, spacing, span, answers_absent)?;
+                let (rv, _, _) = self.convert(rv, ty, r, &out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(slot), rv));
+                self.terminate(Term::Goto(after));
+                self.start(tagged);
+                let (rv, ty, r) = self.dispatch_members(
+                    r_op,
+                    &r_ty,
+                    out_ty.clone(),
+                    Repr::F64,
+                    span,
+                    |b, member_op, member_ty| {
+                        b.json_stringify_with_replacer(
+                            (v.clone(), vty, vrepr),
+                            (member_op, member_ty, Repr::F64),
+                            spacing,
+                            span,
+                            answers_absent,
+                        )
+                    },
+                )?;
+                let (rv, _, _) = self.convert(rv, ty, r, &out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(slot), rv));
+                self.terminate(Term::Goto(after));
+                self.start(after);
+                Ok((RValue::Use(Operand::Copy(Place::Local(slot))), out_ty, Repr::F64))
+            }
+            Ty::Any | Ty::Unknown => {
+                let slot = self.temp(out_ty.clone(), Repr::F64);
+                let after = self.fresh();
+                let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
+                if let Some(is_arr) = self.narrow_test(&r_op, &Ty::Unknown, &arr_ty) {
+                    let (as_arr, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: is_arr, then: as_arr, else_: next });
+                    self.start(as_arr);
+                    let list = self.narrowed_slot(RValue::Use(r_op.clone()), &arr_ty, Repr::F64)?;
+                    let (rv, ty, r) = self.json_stringify_replaced(spacing, answers_absent, |b, w| {
+                        b.json_replaced_allowlist(w, (v.clone(), vty, vrepr), (list, arr_ty, Repr::F64), span)
+                    })?;
+                    let (rv, _, _) = self.convert(rv, ty, r, &out_ty, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(slot), rv));
+                    self.terminate(Term::Goto(after));
+                    self.start(next);
+                }
+                let cb_ty = crate::api::json::holder_callback();
+                if let Some(is_fn) = self.narrow_test(&r_op, &Ty::Unknown, &cb_ty) {
+                    let (as_fn, next) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: is_fn, then: as_fn, else_: next });
+                    self.start(as_fn);
+                    let cb = self.narrowed_slot(RValue::Use(r_op), &cb_ty, Repr::F64)?;
+                    let (rv, ty, r) = self.json_stringify_replaced(spacing, answers_absent, |b, w| {
+                        b.json_replaced_fn(w, (v.clone(), vty, vrepr), (cb, cb_ty, Repr::F64), span)
+                    })?;
+                    let (rv, _, _) = self.convert(rv, ty, r, &out_ty, Repr::F64);
+                    self.emit(StmtKind::Assign(Place::Local(slot), rv));
+                    self.terminate(Term::Goto(after));
+                    self.start(next);
+                }
+                let (rv, ty, r) = self.json_stringify_plain(v, vty, vrepr, spacing, span, answers_absent)?;
+                let (rv, _, _) = self.convert(rv, ty, r, &out_ty, Repr::F64);
+                self.emit(StmtKind::Assign(Place::Local(slot), rv));
+                self.terminate(Term::Goto(after));
+                self.start(after);
+                Ok((RValue::Use(Operand::Copy(Place::Local(slot))), out_ty, Repr::F64))
+            }
+            // Per ECMA-262 §25.5.2, a non-callable, non-array replacer is ignored.
+            _ => self.json_stringify_plain(v, vty, vrepr, spacing, span, answers_absent),
+        }
+    }
+
+    /// Run a replacer walk over a freshly opened JSON writer, always closing
+    /// the writer via `ts_json_end`, and returning `undefined` or trapping via
+    /// `ts_json_absent` when the root produced no document (`written == false`).
+    fn json_stringify_replaced(
+        &mut self,
+        spacing: &Spacing,
+        answers_absent: bool,
+        run: impl FnOnce(&mut Self, &Operand) -> R<Operand>,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Spacing { num, text, .. } = spacing.clone();
+        let w = self.rt_call("ts_json_begin", vec![num, text], Ty::Undef, Repr::F64);
+        let w = self.into_temp(w, Ty::Undef, Repr::F64);
+        let outer = std::mem::replace(&mut self.json_compact, false);
+        let written = run(self, &w);
+        self.json_compact = outer;
+        let written = written?;
+        let doc = self.rt_call("ts_json_end", vec![w], Ty::Str, Repr::F64);
+        let doc = self.into_temp(doc, Ty::Str, Repr::F64);
+        if matches!(written, Operand::Const(Const::Bool(true))) {
+            return Ok((RValue::Use(doc), Ty::Str, Repr::F64));
+        }
+        if answers_absent {
+            let out = Ty::Str.opt();
+            let slot = self.temp(out.clone(), Repr::F64);
+            let (keep, gone, after) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: written, then: keep, else_: gone });
+            self.start(keep);
+            self.emit(StmtKind::Assign(Place::Local(slot), RValue::Use(doc)));
+            self.terminate(Term::Goto(after));
+            self.start(gone);
+            self.emit(StmtKind::Assign(
+                Place::Local(slot),
+                RValue::Use(Operand::Const(Const::Undef)),
+            ));
+            self.terminate(Term::Goto(after));
+            self.start(after);
+            Ok((RValue::Use(Operand::Copy(Place::Local(slot))), out, Repr::F64))
+        } else {
+            let (keep, stop) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: written, then: keep, else_: stop });
+            self.start(stop);
+            let call = self.rt_call("ts_json_absent", vec![], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(call));
+            self.terminate(Term::Unreachable);
+            self.start(keep);
+            Ok((RValue::Use(doc), Ty::Str, Repr::F64))
+        }
+    }
+
+    /// Write a JSON document with no replacer, respecting `answers_absent` for
+    /// values that may have no JSON representation at the top level.
+    fn json_stringify_plain(
+        &mut self,
+        v: Operand,
+        vty: &Ty,
+        vrepr: Repr,
+        spacing: &Spacing,
+        span: Span,
+        answers_absent: bool,
+    ) -> R<(RValue, Ty, Repr)> {
         // A value that may hold something with no document, where the call
         // is held as a `string`: `undefined` is what node answers, and a
         // string cannot be it, so that value stops.
         let open = matches!(vty.inner(), Ty::Unknown | Ty::Any)
             || matches!(vty.inner(), Ty::Sum(i) if self.a.sums[*i as usize].members.contains(&Ty::Described));
         if open && !answers_absent && !vty.nullish().is_some_and(|n| n.undef)
-            && let Some(missing) = self.json_value_absent(&v, &vty, vrepr, span)?
+            && let Some(missing) = self.json_value_absent(&v, vty, vrepr, span)?
         {
             let (stop, write) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: missing, then: stop, else_: write });
@@ -107,7 +321,7 @@ impl<'a> Builder<'a> {
         if optional {
             let out = Ty::Str.opt();
             let slot = self.temp(out.clone(), Repr::F64);
-            let missing = match self.json_value_absent(&v, &vty, vrepr, span)? {
+            let missing = match self.json_value_absent(&v, vty, vrepr, span)? {
                 Some(missing) => missing,
                 None => self.nullish_test(v.clone(), crate::ty::Nullish::UNDEF),
             };
@@ -120,13 +334,13 @@ impl<'a> Builder<'a> {
             ));
             self.terminate(Term::Goto(after));
             self.start(here);
-            let doc = self.json_document(v, &vty, vrepr, &spacing, span)?;
+            let doc = self.json_document(v, vty, vrepr, spacing, span)?;
             self.emit(StmtKind::Assign(Place::Local(slot), doc));
             self.terminate(Term::Goto(after));
             self.start(after);
             return Ok((RValue::Use(Operand::Copy(Place::Local(slot))), out, Repr::F64));
         }
-        let out = self.json_document(v, &vty, vrepr, &spacing, span)?;
+        let out = self.json_document(v, vty, vrepr, spacing, span)?;
         Ok((out, Ty::Str, Repr::F64))
     }
 

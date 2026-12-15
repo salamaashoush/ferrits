@@ -425,11 +425,13 @@ impl<'a> Infer<'a> {
         self.bind_params(body.params(), &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name.to_string()));
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+        let prev_inferring = self.inferring_member.replace(sig.ll_name.clone());
         self.this_sym.extend(sig.receiver.clone());
         let found = match body_syntax {
             LamBody::Block(block) => self.body_return_ty(body.node_id(), &block.statements, None),
             LamBody::Expr(expr) => Some(self.tc_expr(expr, None)),
         };
+        self.inferring_member = prev_inferring;
         if sig.receiver.is_some() {
             self.this_sym.pop();
         }
@@ -2652,6 +2654,34 @@ impl<'a> Infer<'a> {
     /// Separate from `tc_class_body` for the reason `tc_body_of` is separate
     /// from `tc_function`: an instantiation names a member the declaration
     /// does not, so what the body is checked against comes from the caller.
+    fn method_this_ty(&mut self, cname: &str, f: &'a Function<'a>, sig: &FnSig) -> Ty {
+        let class_ty = Ty::Class(cname.to_string());
+        let Some(tp) = f.this_param.as_deref() else {
+            return class_ty;
+        };
+        let needs_own_params = f.type_parameters.as_deref().is_some_and(|tps| {
+            self.type_params.last().is_none_or(|scope| {
+                tps.params.iter().any(|p| !scope.contains_key(p.name.name.as_str()))
+            })
+        });
+        let declared = if needs_own_params {
+            self.in_own_type_params(f.type_parameters.as_deref(), |me| {
+                me.declared_receiver(Some(tp))
+            })
+        } else {
+            self.declared_receiver(Some(tp))
+        };
+        let Some(declared) = declared else {
+            return class_ty;
+        };
+        if declared == class_ty || declared.refused() {
+            return class_ty;
+        }
+        self.type_relation().narrowing_view(&class_ty, &declared);
+        self.a.method_this.insert(sig.ll_name.clone(), declared.clone());
+        declared
+    }
+
     pub(super) fn tc_method_body(
         &mut self,
         m: &'a MethodDefinition<'a>,
@@ -2662,7 +2692,8 @@ impl<'a> Infer<'a> {
         let f = &m.value;
         let Some(b) = &f.body else { return };
         self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
-        self.this_sym.push(Ty::Class(cname.to_string()));
+        let this_ty = self.method_this_ty(cname, f, sig);
+        self.this_sym.push(this_ty);
         self.cur_class = Some(cname.to_string());
         self.bind_params(&f.params, &sig.params);
         let prev = self
@@ -2862,6 +2893,10 @@ impl<'a> Infer<'a> {
                         return;
                     }
                     self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
+                    let this_ty = self.method_this_ty(&cname, f, &sig);
+                    if let Some(top) = self.this_sym.last_mut() {
+                        *top = this_ty;
+                    }
                     self.bind_params(&f.params, &sig.params);
                     let prev = self.cur_fn.replace(FnKey::Method(cname, mname));
                     // What a generator member hands over, which is what its
@@ -2998,8 +3033,17 @@ impl<'a> Infer<'a> {
         // Array identity includes its element storage. Relabelling an erased
         // array changes neither its cells nor the operations that release
         // them; a copied conversion would also break aliases and mutations.
+        fn unwrap_array_storage(ty: &Ty) -> Ty {
+            match ty {
+                Ty::Opt(inner, n) => unwrap_array_storage(inner).opt_with(*n),
+                Ty::Array(elem) => Ty::Array(Arc::new(unwrap_array_storage(elem))),
+                Ty::ArrayMin(arr, _) => unwrap_array_storage(arr),
+                Ty::OpenTuple(o) => unwrap_array_storage(&o.array),
+                other => other.clone(),
+            }
+        }
         if matches!((from.inner(), to.inner()), (Ty::Array(_), Ty::Array(_)))
-            && !self.compatible_strict(from, to)
+            && !self.compatible_strict(&unwrap_array_storage(from), &unwrap_array_storage(to))
         {
             self.err(span, "narrowing this generic array result requires a shared view of its element storage");
             return;
@@ -3064,7 +3108,7 @@ impl<'a> Infer<'a> {
                 return false;
             }
         }
-        self.compatible(sub, sup)
+        self.type_relation().compatible_strict_any(sub, sup)
     }
 
     /// An `unknown` where a type is wanted, which is what `any` lets a
@@ -3556,6 +3600,9 @@ impl<'a> Infer<'a> {
             self.observe_iface_methods(got, want);
         }
         if !self.compatible(got, want) {
+            if self.prepare_file_module_view(got, want, span) && self.compatible(got, want) {
+                return;
+            }
             if let (Ty::Class(a), Ty::Class(b)) = (got.inner(), want.inner())
                 && self.a.class_origin.contains_key(a)
                 && self.a.class_origin.get(a).map(|(g, _)| g) == self.a.class_origin.get(b).map(|(g, _)| g)
@@ -3650,6 +3697,16 @@ impl<'a> Infer<'a> {
                 self.err(span, format!("expected `{w}`, found `{g}`: {why}"));
                 return;
             }
+            if let (Ty::Module(crate::loader::Dep::File(file)), Ty::Iface(i) | Ty::Shape(i)) =
+                (got.inner(), want.inner())
+                && let Some(why) = self.a.shapes[*i as usize]
+                    .fields
+                    .iter()
+                    .find_map(|f| self.type_relation().file_module_lacks(*file, *i, f))
+            {
+                self.err(span, format!("expected `{w}`, found `{g}`: {why}"));
+                return;
+            }
             // Two object types print a few members each and stop, so the one
             // that does not fit is named: it is what a reader can act on.
             if let Some(why) = self.member_out_of_place(got, want) {
@@ -3658,6 +3715,102 @@ impl<'a> Infer<'a> {
             }
             self.err(span, format!("expected `{w}`, found `{g}`"));
         }
+    }
+
+    /// Resolve exported members of any file module in `got` against the fields
+    /// of a target structural shape or interface view in `want`, ensuring const
+    /// bindings are typed and generic functions are instantiated for the field's
+    /// signature before re-checking assignability.
+    fn prepare_file_module_view(&mut self, got: &Ty, want: &Ty, span: Span) -> bool {
+        let mut views: Vec<u32> = Vec::new();
+        match want.inner() {
+            Ty::Shape(v) | Ty::Iface(v) => views.push(*v),
+            Ty::Sum(_) => {
+                if let Some(members) = self.a.tagged_members(want.inner()) {
+                    for m in members {
+                        if let Ty::Shape(v) | Ty::Iface(v) = m.inner() {
+                            views.push(*v);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if views.is_empty() {
+            return false;
+        }
+        let mut files: Vec<FileId> = Vec::new();
+        match got.inner() {
+            Ty::Module(Dep::File(f)) => files.push(*f),
+            Ty::Sum(_) => {
+                if let Some(members) = self.a.tagged_members(got.inner()) {
+                    for m in members {
+                        if let Ty::Module(Dep::File(f)) = m.inner() {
+                            files.push(*f);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if files.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for view in views {
+            let Some(fields) = self.a.shapes.get(view as usize).map(|s| s.fields.clone()) else {
+                continue;
+            };
+            for &f in &files {
+                for fld in &fields {
+                    if self.a.file_module_members.contains_key(&(f, view, fld.name.clone())) {
+                        continue;
+                    }
+                    self.reached(f, &fld.name, span);
+                    if let Some((module, member)) = self.builtin_reexport(f, &fld.name) {
+                        self.a.file_module_members.insert(
+                            (f, view, fld.name.clone()),
+                            crate::infer::FileModuleMember::Builtin(module, member),
+                        );
+                        changed = true;
+                        continue;
+                    }
+                    let e = self.export_of(f, &fld.name);
+                    if let Some(v) = e.var {
+                        self.ensure_const_type(v);
+                        self.a.file_module_members.insert(
+                            (f, view, fld.name.clone()),
+                            crate::infer::FileModuleMember::Var(v),
+                        );
+                        changed = true;
+                    } else if let Some(k) = e.func {
+                        self.a.file_module_members.insert(
+                            (f, view, fld.name.clone()),
+                            crate::infer::FileModuleMember::Func(k),
+                        );
+                        changed = true;
+                    } else if let Some(g) = e.generic_fn {
+                        let sentinel = NodeId::from_usize(0);
+                        let prev = self.a.fn_value.remove(&(self.scope, sentinel));
+                        let instantiated = self.generic_as_value(&g, sentinel, Some(&fld.ty));
+                        let key = self.a.fn_value.remove(&(self.scope, sentinel));
+                        if let Some(prev) = prev {
+                            self.a.fn_value.insert((self.scope, sentinel), prev);
+                        }
+                        if instantiated.is_some()
+                            && let Some(key) = key
+                        {
+                            self.a.file_module_members.insert(
+                                (f, view, fld.name.clone()),
+                                crate::infer::FileModuleMember::Func(key),
+                            );
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// The first member of an object type that keeps a value of another
@@ -3788,6 +3941,26 @@ impl<'a> Infer<'a> {
                 true
             }
             (Ty::Dict(g), Ty::Dict(w)) => self.satisfies_bound(g, w, d + 1),
+            (Ty::Module(crate::loader::Dep::Builtin(name)), Ty::Fn(b)) if b.construct => {
+                let Some(inst) = crate::ty::builtin_ctor_instance(name) else {
+                    return false;
+                };
+                if !self.satisfies_bound(&inst, &b.ret, d + 1) {
+                    return false;
+                }
+                if let Some(props) = b.properties {
+                    let fields = self.a.shapes[props as usize].fields.clone();
+                    return fields.iter().all(|f| {
+                        f.optional
+                            || f.ty.is_opt()
+                            || f.ty == Ty::Unknown
+                            || (f.name == "prototype" && self.satisfies_bound(&inst, &f.ty, d + 1))
+                            || crate::api::find(name, &f.name).is_some()
+                            || crate::api::property(name, &f.name).is_some()
+                    });
+                }
+                true
+            }
             // A union meets a bound where every member does, and a bound that
             // is a union is met by any of its members: `SchemaAST.Union<X>`
             // satisfies `AST` through the `Union<AST>` in it, the two being
@@ -3804,6 +3977,15 @@ impl<'a> Infer<'a> {
                     (Some(class), Some(props)) => {
                         let fields = self.a.shapes[props as usize].fields.clone();
                         fields.iter().all(|f| {
+                            if a.construct && f.name == "prototype" && self.compatible(&a.ret, &f.ty) {
+                                return true;
+                            }
+                            if a.construct
+                                && (crate::api::find(&class, &f.name).is_some()
+                                    || crate::api::property(&class, &f.name).is_some())
+                            {
+                                return true;
+                            }
                             let have = match self.a.static_member(&class, &f.name) {
                                 Some(crate::infer::StaticMember::Field(_, sf)) => Some(sf.ty),
                                 Some(crate::infer::StaticMember::Getter(g)) => Some(g.ret),
@@ -3814,7 +3996,7 @@ impl<'a> Infer<'a> {
                             };
                             match have {
                                 Some(t) => self.satisfies_bound(&t, &f.ty, d + 1),
-                                None => f.ty.is_opt(),
+                                None => f.ty.is_opt() || f.ty == Ty::Unknown,
                             }
                         })
                     }
@@ -3852,12 +4034,35 @@ impl<'a> Infer<'a> {
                 | Ty::AsyncGen(g),
                 Ty::AsyncGen(w),
             ) => self.satisfies_bound(g, w, d + 1),
-            // A class whose `[Symbol.asyncIterator]` hands over `T`s is an
-            // `AsyncIterable<T>` to a bound, a `Readable` among them.
-            (Ty::Class(c), Ty::AsyncGen(w)) => match self.a.iterator_method(c, true) {
-                Some((_, e)) => self.satisfies_bound(&e, w, d + 1),
-                None => false,
-            },
+            // A class or structural type whose `[Symbol.asyncIterator]` hands
+            // over `T`s is an `AsyncIterable<T>` to a bound, a `Readable` among
+            // them.
+            (Ty::Class(_) | Ty::Shape(_) | Ty::Iface(_), Ty::AsyncGen(w)) => {
+                if let Ty::Class(c) = got.inner()
+                    && let Some((_, e)) = self.a.iterator_method(c, true)
+                {
+                    return self.satisfies_bound(&e, w, d + 1);
+                }
+                let Some(iter_ty) = self.a.async_iterator_of(got) else { return false };
+                let elem = match iter_ty.inner() {
+                    Ty::AsyncGen(e) => Some((**e).clone()),
+                    Ty::Class(it) => self.a.protocol_element(it, true),
+                    Ty::Shape(i) | Ty::Iface(i) => self
+                        .a
+                        .shapes
+                        .get(*i as usize)
+                        .and_then(|s| s.field("next"))
+                        .and_then(|(_, f)| match f.ty.inner() {
+                            Ty::Fn(f) if f.min_args == 0 => match f.ret.inner() {
+                                Ty::Promise(r) | Ty::Awaitable(r) => self.a.iterator_result_value(r),
+                                _ => None,
+                            },
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                elem.is_some_and(|e| self.satisfies_bound(&e, w, d + 1))
+            }
             // `Iterable<T>` is what a generator's type is spelled as here, and
             // as a bound it asks only that the value be walked for `T`s:
             // `S extends Iterable<unknown>` handed an array, a `Set` or a
@@ -3994,6 +4199,19 @@ impl<'a> Infer<'a> {
                         }
                     }
                 }
+                if out.is_none() {
+                    let rel = self.type_relation();
+                    for f in &wf {
+                        if let Some(h) = gf.iter().find(|h| h.name == f.name)
+                            && !rel.same_slot(&h.ty, &f.ty)
+                        {
+                            path.push(format!(".{}", f.name));
+                            let (a, b) = (self.a.show(&h.ty), self.a.show(&f.ty));
+                            out = Some(format!("holds `{a}` where `{b}` is laid out"));
+                            break;
+                        }
+                    }
+                }
                 if ins_inner {
                     self.assuming.borrow_mut().remove(&inner_key);
                 }
@@ -4022,6 +4240,29 @@ impl<'a> Infer<'a> {
                             format!("is a `{p}` where a `{q}` is wanted")
                         },
                     ));
+                }
+                None
+            }
+            (Ty::Union(gu), Ty::Union(wu)) if gu != wu => {
+                let ginfo = self.a.unions.get(*gu as usize)?.clone();
+                let winfo = self.a.unions.get(*wu as usize)?.clone();
+                for (lit, gm) in &ginfo.members {
+                    let gty = self.a.member_ty(gm);
+                    match winfo.member_of(lit) {
+                        Some(wm) => {
+                            let wty = self.a.member_ty(&wm);
+                            if !self.compatible(&gty, &wty) {
+                                path.push(format!("<{lit}>"));
+                                return Some(self.why_not(&gty, &wty, path, d + 1).unwrap_or_else(|| {
+                                    let (p, q) = (self.a.show(&gty), self.a.show(&wty));
+                                    format!("is a `{p}` where a `{q}` is wanted")
+                                }));
+                            }
+                        }
+                        None => {
+                            return Some(format!("variant `{lit}` is not in the target union"));
+                        }
+                    }
                 }
                 None
             }
@@ -5248,47 +5489,209 @@ impl<'a> Infer<'a> {
         }
     }
 
+    fn predicate_provably_false(&self, arg_ty: &Ty, pred_ty: &Ty) -> bool {
+        if arg_ty.is_opt() {
+            return false;
+        }
+        let is_prim = |t: &Ty| -> Option<u8> {
+            match t {
+                Ty::Num | Ty::NumSet(_) => Some(0),
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(1),
+                Ty::Bool | Ty::BoolLit(_) => Some(2),
+                Ty::BigInt => Some(3),
+                Ty::Symbol | Ty::UniqueSym(_) => Some(4),
+                Ty::Null => Some(5),
+                Ty::Undef | Ty::Void => Some(6),
+                _ => None,
+            }
+        };
+        let is_concrete_obj = |t: &Ty| -> bool {
+            matches!(
+                t,
+                Ty::Shape(_)
+                    | Ty::Iface(_)
+                    | Ty::Class(_)
+                    | Ty::Union(_)
+                    | Ty::Array(_)
+                    | Ty::Tuple(_)
+                    | Ty::ArrayMin(..)
+                    | Ty::OpenTuple(_)
+                    | Ty::Dict(_)
+                    | Ty::Indexed { .. }
+                    | Ty::Map(..)
+                    | Ty::Set(_)
+                    | Ty::Fn(_)
+                    | Ty::Date
+                    | Ty::RegExp
+                    | Ty::TypedArray(_)
+                    | Ty::ArrayBuffer
+                    | Ty::Promise(_)
+            )
+        };
+        fn disjoint_from_prim(a: &Analysis, prim: u8, target: &Ty) -> bool {
+            if let Some(n) = target.nullish() {
+                if (n.null && prim == 5) || (n.undef && prim == 6) {
+                    return false;
+                }
+                return disjoint_from_prim(a, prim, target.inner());
+            }
+            match target {
+                Ty::Any | Ty::Unknown | Ty::Error | Ty::Never | Ty::Described => false,
+                Ty::Sum(u) => a.sums.get(*u as usize).is_some_and(|s| {
+                    !s.members.is_empty() && s.members.iter().all(|m| disjoint_from_prim(a, prim, m))
+                }),
+                Ty::Num | Ty::NumSet(_) => prim != 0,
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => prim != 1,
+                Ty::Bool | Ty::BoolLit(_) => prim != 2,
+                Ty::BigInt => prim != 3,
+                Ty::Symbol | Ty::UniqueSym(_) => prim != 4,
+                Ty::Null => prim != 5,
+                Ty::Undef | Ty::Void => prim != 6,
+                Ty::Shape(_)
+                | Ty::Iface(_)
+                | Ty::Class(_)
+                | Ty::Union(_)
+                | Ty::Array(_)
+                | Ty::Tuple(_)
+                | Ty::ArrayMin(..)
+                | Ty::OpenTuple(_)
+                | Ty::Dict(_)
+                | Ty::Indexed { .. }
+                | Ty::Map(..)
+                | Ty::Set(_)
+                | Ty::Fn(_)
+                | Ty::Date
+                | Ty::RegExp
+                | Ty::TypedArray(_)
+                | Ty::ArrayBuffer
+                | Ty::Promise(_) => true,
+                _ => false,
+            }
+        }
+        fn only_primitives(a: &Analysis, target: &Ty) -> bool {
+            if target.is_opt() {
+                return only_primitives(a, target.inner());
+            }
+            match target {
+                Ty::Num
+                | Ty::NumSet(_)
+                | Ty::Str
+                | Ty::StrLit(_)
+                | Ty::StrSet(_)
+                | Ty::Bool
+                | Ty::BoolLit(_)
+                | Ty::BigInt
+                | Ty::Symbol
+                | Ty::UniqueSym(_)
+                | Ty::Null
+                | Ty::Undef
+                | Ty::Void => true,
+                Ty::Sum(u) => a.sums.get(*u as usize).is_some_and(|s| {
+                    !s.members.is_empty() && s.members.iter().all(|m| only_primitives(a, m))
+                }),
+                _ => false,
+            }
+        }
+        if let Some(p) = is_prim(arg_ty) {
+            return disjoint_from_prim(&self.a, p, pred_ty);
+        }
+        if is_concrete_obj(arg_ty) {
+            return only_primitives(&self.a, pred_ty);
+        }
+        if let Ty::Sum(u) = arg_ty {
+            return self.a.sums.get(*u as usize).is_some_and(|s| {
+                !s.members.is_empty()
+                    && s.members.iter().all(|m| {
+                        is_prim(m).is_some_and(|p| disjoint_from_prim(&self.a, p, pred_ty))
+                            || (is_concrete_obj(m) && only_primitives(&self.a, pred_ty))
+                    })
+            });
+        }
+        false
+    }
+
     /// What a test typed in a generic instance answers there for certain:
-    /// its type where that is a literal, and `Array.isArray(x)` where `x` is
-    /// an array or a type no array is.
+    /// its type where that is a literal, `Array.isArray(x)` where `x` is
+    /// an array or a type no array is, `typeof e === "tag"` over a concrete
+    /// type, disjoint type-predicate calls, and `false && rhs`.
     fn instance_answer(&self, test: &Expression<'a>) -> Option<Ty> {
         let typed = |me: &Self, n: NodeId| if me.scope == 0 {
             me.a.ty.get(&n).cloned()
         } else {
             me.a.scoped_ty.get(&(me.scope, n)).cloned()
         };
-        if let Expression::CallExpression(c) = test.without_parentheses()
-            && let Expression::StaticMemberExpression(m) = &c.callee
-            && m.property.name == "isArray"
-            && m.object.is_specific_id("Array")
-            && let Some(arg) = c.arguments.first().and_then(|a| a.as_expression())
-            && let Some(t) = typed(self, arg.node_id())
+        if let Expression::LogicalExpression(l) = test.without_parentheses()
+            && l.operator == LogicalOperator::And
+            && matches!(self.instance_answer(&l.left), Some(Ty::BoolLit(false)))
         {
-            return match t.inner() {
-                Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) if !t.is_opt() => Some(Ty::BoolLit(true)),
-                Ty::Class(_) | Ty::Gen(..) | Ty::AsyncGen(_) | Ty::Iter(_) | Ty::Str | Ty::Num | Ty::Bool
-                | Ty::TypedArray(_) | Ty::Map(..) | Ty::Set(_) | Ty::Shape(_) => Some(Ty::BoolLit(false)),
-                _ => None,
-            };
+            return Some(Ty::BoolLit(false));
         }
-        // Two literals compared, a type parameter's argument against the
-        // name a branch is for: `ev === "data"` in the instance whose `ev` is
-        // `"error"` is false there, whatever the declaration's `E` allowed.
+        if let Expression::CallExpression(c) = test.without_parentheses() {
+            if let Expression::StaticMemberExpression(m) = &c.callee
+                && m.property.name == "isArray"
+                && m.object.is_specific_id("Array")
+                && let Some(arg) = c.arguments.first().and_then(|a| a.as_expression())
+                && let Some(t) = typed(self, arg.node_id())
+            {
+                return match t.inner() {
+                    Ty::Array(_) | Ty::Tuple(_) | Ty::ArrayMin(..) | Ty::OpenTuple(_) if !t.is_opt() => Some(Ty::BoolLit(true)),
+                    Ty::Class(_) | Ty::Gen(..) | Ty::AsyncGen(_) | Ty::Iter(_) | Ty::Str | Ty::Num | Ty::Bool
+                    | Ty::TypedArray(_) | Ty::Map(..) | Ty::Set(_) | Ty::Shape(_) => Some(Ty::BoolLit(false)),
+                    _ => None,
+                };
+            }
+            if let Some(pred) = self.call_predicates.get(&(self.scope, c.node_id()))
+                && !pred.asserts
+                && !pred.bare
+                && !pred.on_this
+                && let Some(arg) = c.arguments.get(pred.param).and_then(|a| a.as_expression())
+                && let Some(arg_ty) = typed(self, arg.node_id())
+                && self.predicate_provably_false(&arg_ty, &pred.ty)
+            {
+                return Some(Ty::BoolLit(false));
+            }
+        }
+        // `typeof e === "tag"` / `!== "tag"` (in either operand order) over a
+        // concrete type, and two literals compared in a generic instance:
+        // `ev === "data"` in the instance whose `ev` is `"error"` is false
+        // there, whatever the declaration's `E` allowed.
         if let Expression::BinaryExpression(b) = test.without_parentheses()
             && matches!(b.operator, BinaryOperator::StrictEquality | BinaryOperator::StrictInequality | BinaryOperator::Equality | BinaryOperator::Inequality)
-            && let (Some(l), Some(r)) = (typed(self, b.left.node_id()), typed(self, b.right.node_id()))
-            && let (Some(ls), Some(rs)) = (literal_values(&l), literal_values(&r))
         {
-            let equal = if ls.len() == 1 && ls == rs {
-                Some(true)
-            } else if ls.iter().all(|v| !rs.contains(v)) {
-                Some(false)
-            } else {
-                None
-            };
-            let negated = matches!(b.operator, BinaryOperator::StrictInequality | BinaryOperator::Inequality);
-            if let Some(equal) = equal {
-                return Some(Ty::BoolLit(equal != negated));
+            fn typeof_cmp<'b, 'a>(lhs: &'b Expression<'a>, rhs: &'b Expression<'a>) -> Option<(&'b Expression<'a>, &'b str)> {
+                let Expression::UnaryExpression(u) = lhs.without_parentheses() else {
+                    return None;
+                };
+                if u.operator != UnaryOperator::Typeof {
+                    return None;
+                }
+                let Expression::StringLiteral(s) = rhs.without_parentheses() else {
+                    return None;
+                };
+                Some((&u.argument, s.value.as_str()))
+            }
+            if let Some((arg, tag)) = typeof_cmp(&b.left, &b.right).or_else(|| typeof_cmp(&b.right, &b.left))
+                && let Some(arg_ty) = typed(self, arg.node_id())
+                && !matches!(arg_ty, Ty::Described)
+                && let Some(matched) = typeof_matches(&arg_ty, tag, false)
+            {
+                let negated = matches!(b.operator, BinaryOperator::StrictInequality | BinaryOperator::Inequality);
+                return Some(Ty::BoolLit(matched != negated));
+            }
+            if let (Some(l), Some(r)) = (typed(self, b.left.node_id()), typed(self, b.right.node_id()))
+                && let (Some(ls), Some(rs)) = (literal_values(&l), literal_values(&r))
+            {
+                let equal = if ls.len() == 1 && ls == rs {
+                    Some(true)
+                } else if ls.iter().all(|v| !rs.contains(v)) {
+                    Some(false)
+                } else {
+                    None
+                };
+                let negated = matches!(b.operator, BinaryOperator::StrictInequality | BinaryOperator::Inequality);
+                if let Some(equal) = equal {
+                    return Some(Ty::BoolLit(equal != negated));
+                }
             }
         }
         typed(self, test.node_id())
@@ -6047,7 +6450,84 @@ impl<'a> Infer<'a> {
     /// receiver for that result to depend on, so reading it costs nothing and
     /// cannot disagree with what typing the call will conclude.
     fn predicted_ty(&mut self, e: &'a Expression<'a>) -> Option<Ty> {
-        let Expression::CallExpression(c) = e else { return None };
+        let Expression::CallExpression(c) = e.without_parentheses() else { return None };
+        // A generic call whose type arguments are all written out and whose
+        // declaration names a return type (`const S = Schema.suspend<A, B>(() => ...)`):
+        // resolve the return type quietly before checking the initializer so
+        // recursive references inside the arguments see the real type.
+        if let Some(targs) = c.type_arguments.as_deref() {
+            let file = self.file as usize;
+            let generic = match c.callee.without_parentheses() {
+                Expression::Identifier(id) => self.generic_fns[file].get(id.name.as_str()).cloned(),
+                Expression::StaticMemberExpression(m) => match self.module_of(&m.object) {
+                    Some(Dep::File(home)) => self.exports[home as usize]
+                        .get(m.property.name.as_str())
+                        .and_then(|ex| ex.generic_fn.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let resolve_ret = |me: &mut Self,
+                               target_file: FileId,
+                               env: &[HashMap<String, Ty>],
+                               params: &[TypeParam<'a>],
+                               ret_ty_ast: &'a TSType<'a>|
+             -> Option<Ty> {
+                if targs.params.len() != params.len() {
+                    return None;
+                }
+                let before_errors = me.errors.len();
+                let before_quiet = me.quiet_errors;
+                let quiet = std::mem::replace(&mut me.quiet, true);
+                let mut bindings: HashMap<String, Ty> = HashMap::default();
+                for (p, w) in params.iter().zip(targs.params.iter()) {
+                    bindings.insert(p.name.clone(), me.resolve(w));
+                }
+                let save = me.file;
+                let depth = me.type_params.len();
+                me.file = target_file;
+                me.type_params.extend(env.iter().cloned());
+                me.type_params.push(bindings);
+                let ty = me.resolve(ret_ty_ast);
+                me.type_params.truncate(depth);
+                me.file = save;
+                me.quiet = quiet;
+                let failed = me.errors.len() > before_errors || me.quiet_errors > before_quiet;
+                me.errors.truncate(before_errors);
+                me.quiet_errors = before_quiet;
+                if !failed && !matches!(ty, Ty::Error | Ty::Void | Ty::Num) {
+                    Some(ty)
+                } else {
+                    None
+                }
+            };
+            if let Some(g) = generic
+                && let Some(ret) = g.decl.return_type()
+                && let Some(ty) = resolve_ret(self, g.file, &[], &g.params, &ret.type_annotation)
+            {
+                return Some(ty);
+            }
+            if let Some(sym) = self.value_symbol(&c.callee)
+                && let Some(Ty::Fn(ft)) = self.var_ty_of(sym).cloned()
+                && let Some(set) = ft.overloads
+                && let Some(member) = self.generic_sets.get(&set).and_then(|ms| {
+                    ms.iter()
+                        .flatten()
+                        .find(|m| targs.params.len() == m.params.len() && m.decl.ret.is_some())
+                        .cloned()
+                })
+                && let Some(ret_ty_ast) = member.decl.ret
+                && let Some(ty) = resolve_ret(self, member.file, &member.env, &member.params, ret_ty_ast)
+            {
+                return Some(ty);
+            }
+            if let Some((g, _)) = self.generic_alias(&c.callee)
+                && let Some(ret) = g.decl.return_type()
+                && let Some(ty) = resolve_ret(self, g.file, &[], &g.params, &ret.type_annotation)
+            {
+                return Some(ty);
+            }
+        }
         let m = match &c.callee {
             // `readFileSync(...)` imported by name, and `setInterval(...)`,
             // which is a global and so has no symbol to look up at all: a name
@@ -6219,9 +6699,15 @@ impl<'a> Infer<'a> {
                             (BindingPattern::ArrayPattern(_), Expression::ArrayExpression(list)) => Some(list.node_id()),
                             _ => None,
                         };
+                        let tuple_hint = if matches!(&d.id, BindingPattern::ArrayPattern(_)) && listed.is_none() {
+                            self.checked_lowered(e.node_id(), e.span())
+                                .filter(|t| matches!(t, Ty::Tuple(_)) && !t.refused())
+                        } else {
+                            None
+                        };
                         let outer = self.tuple_context;
                         self.tuple_context = listed.or(outer);
-                        let got = self.tc_expr(e, None);
+                        let got = self.tc_expr(e, tuple_hint.as_ref());
                         self.tuple_context = outer;
                         got
                     }

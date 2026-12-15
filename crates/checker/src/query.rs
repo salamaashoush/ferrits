@@ -582,8 +582,7 @@ impl Checker<'_> {
                         if top != node {
                             return Some(self.error);
                         }
-                        let s = self.resolve_reference(f, id)?;
-                        let s = self.resolve_alias(s);
+                        let s = self.resolve_reference_with_meaning(f, id, crate::symbol::SymbolFlags::TYPE)?;
                         return Some(self.get_declared_type_of_symbol(s));
                     }
                     _ if top != node => return Some(self.error),

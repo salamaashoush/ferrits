@@ -562,6 +562,80 @@ impl<'a> Builder<'a> {
     /// One spread source's properties into the record `d` holding `vty`s,
     /// as `{ ...source }` copies them.
     fn spread_into_record(&mut self, d: &Operand, vty: &Ty, src: Operand, st: &Ty, sr: Repr, span: Span) -> R<()> {
+        if let Ty::Indexed { object, .. } = st.peel_opt() {
+            match object.inner().clone() {
+                Ty::Iface(view) => {
+                    let names = self.view_keys(src.clone(), view);
+                    let names = self.into_temp(names, Ty::Array(Arc::new(Ty::Str)), Repr::F64);
+                    let base = names.local().expect("a temporary is a local");
+                    self.each_index(&names, |b, index| {
+                        let key = b.into_temp(
+                            RValue::Load(Place::Index { base, index: Box::new(index) }),
+                            Ty::Str,
+                            Repr::F64,
+                        );
+                        let value = b.view_index_get(src.clone(), view, key.clone());
+                        let value = b.into_temp(value, Ty::Unknown, Repr::F64);
+                        let held = if matches!(vty, Ty::Unknown | Ty::Any) {
+                            value
+                        } else {
+                            b.narrowed_slot(RValue::Use(value), vty, Repr::F64)?
+                        };
+                        b.dict_set(d.clone(), key, held);
+                        Ok(())
+                    })?;
+                    return Ok(());
+                }
+                Ty::Class(cname) if crate::infer::class_rest_slot(self.a, &cname).is_some() => {
+                    let inner = Ty::Class(cname.clone());
+                    for f in self.a.enumerable_fields(&inner).unwrap_or_default() {
+                        let Some((rv, t, r)) = self.named_field_value(&src, &inner, &f.name, span)? else {
+                            return err(self.file, span, format!("spreading `{st}` cannot read `{}`", f.name));
+                        };
+                        let (rv, t, r) = self.convert(rv, t, r, vty, Repr::F64);
+                        let v = self.materialise(rv, t, r);
+                        let i = self.intern(&f.name);
+                        self.dict_set(d.clone(), Operand::Const(Const::Str(i)), v);
+                    }
+                    let rest = self.class_rest_of(&src, &cname)?;
+                    let has = self.into_temp(
+                        RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (hit, join) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: has, then: hit, else_: join });
+                    self.start(hit);
+                    let record = crate::infer::rest_ty().inner().clone();
+                    let (rv, _, _) = self.convert(RValue::Use(rest), crate::infer::rest_ty(), Repr::F64, &record, Repr::F64);
+                    let dict = self.into_temp(rv, record, Repr::F64);
+                    if matches!(vty, Ty::Unknown | Ty::Any) {
+                        let call = self.rt_call("ts_map_extend", vec![d.clone(), dict], Ty::Void, Repr::Int);
+                        self.emit(StmtKind::Eval(call));
+                    } else {
+                        let listed = Ty::Array(Arc::new(Ty::Str));
+                        let keys = self.rt_call("ts_record_keys", vec![dict.clone()], listed.clone(), Repr::F64);
+                        let keys = self.into_temp(keys, listed, Repr::F64);
+                        let base = keys.local().expect("a temporary is a local");
+                        self.each_index(&keys, |b, index| {
+                            let key = b.into_temp(
+                                RValue::Load(Place::Index { base, index: Box::new(index) }),
+                                Ty::Str,
+                                Repr::F64,
+                            );
+                            let value = b.dict_get(dict.clone(), key.clone(), &Ty::Unknown, Ty::Unknown, Repr::F64);
+                            let held = b.narrowed_slot(value, vty, Repr::F64)?;
+                            b.dict_set(d.clone(), key, held);
+                            Ok(())
+                        })?;
+                    }
+                    self.terminate(Term::Goto(join));
+                    self.start(join);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         match st.inner() {
             Ty::Dict(held) if **held == *vty => {
                 let call = self.rt_call(
@@ -611,7 +685,17 @@ impl<'a> Builder<'a> {
             Ty::Undef | Ty::Null => {}
             Ty::Sum(u)
                 if self.a.sums[*u as usize].members.iter().all(|m| {
-                    matches!(m, Ty::Dict(_) | Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_) | Ty::Undef | Ty::Null)
+                    matches!(
+                        m,
+                        Ty::Dict(_)
+                            | Ty::Shape(_)
+                            | Ty::Iface(_)
+                            | Ty::Class(_)
+                            | Ty::Union(_)
+                            | Ty::Indexed { .. }
+                            | Ty::Undef
+                            | Ty::Null
+                    )
                 }) =>
             {
                 let of = st.inner().clone();
@@ -632,6 +716,42 @@ impl<'a> Builder<'a> {
                     self.start(b);
                     let read = self.sum_get(&of, &m, src.clone());
                     let held = self.into_temp(read, m.clone(), Repr::F64);
+                    self.spread_into_record(d, vty, held, &m, Repr::F64, span)?;
+                    self.terminate(Term::Goto(join));
+                }
+                self.start(default);
+                let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                self.emit(StmtKind::Eval(invalid));
+                self.terminate(Term::Unreachable);
+                self.start(join);
+            }
+            Ty::Union(u) => {
+                let join = self.fresh();
+                let tag = self.into_temp(RValue::UnionIndex(src.clone()), Ty::Num, Repr::Int);
+                let mut seen: Vec<i64> = Vec::new();
+                let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+                for (_, layout, member) in self.a.union_arms(*u) {
+                    let Some(lid) = self.a.layout_id(&layout) else { continue };
+                    let lid = i64::from(lid);
+                    if seen.contains(&lid) {
+                        continue;
+                    }
+                    seen.push(lid);
+                    let m = match member {
+                        FieldOwner::Shape(id) => Ty::Shape(id),
+                        FieldOwner::Class(name) => Ty::Class(name),
+                        _ => continue,
+                    };
+                    let b = self.fresh();
+                    arms.push((Const::Int(lid), b));
+                    plan.push((b, m));
+                }
+                let default = self.fresh();
+                self.terminate(Term::Switch { scrutinee: tag, arms, default });
+                for (b, m) in plan {
+                    self.start(b);
+                    let held = self.into_temp(RValue::Use(src.clone()), m.clone(), Repr::F64);
                     self.spread_into_record(d, vty, held, &m, Repr::F64, span)?;
                     self.terminate(Term::Goto(join));
                 }

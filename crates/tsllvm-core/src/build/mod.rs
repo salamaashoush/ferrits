@@ -342,6 +342,8 @@ pub(in crate::build) enum DeferredHelper {
     UnknownSetter { name: String },
     UnknownIdxSetter { name: String },
     UnknownIdxNumSetter { name: String },
+    UnknownDeleter { name: String },
+    PropertyAdapter { name: String, prototype: Ty, presence: Option<bool> },
     DescMemberGetter { name: String, prop: String, mode: u8, any_rest: bool },
     DescRestGetter { name: String, mode: u8 },
     DescribedReader { name: String, presence: bool },
@@ -387,6 +389,8 @@ impl DeferredHelper {
             | DeferredHelper::UnknownSetter { name, .. }
             | DeferredHelper::UnknownIdxSetter { name, .. }
             | DeferredHelper::UnknownIdxNumSetter { name, .. }
+            | DeferredHelper::UnknownDeleter { name, .. }
+            | DeferredHelper::PropertyAdapter { name, .. }
             | DeferredHelper::DescMemberGetter { name, .. }
             | DeferredHelper::DescRestGetter { name, .. }
             | DeferredHelper::DescribedReader { name, .. }
@@ -663,6 +667,8 @@ pub struct Builder<'a> {
     shared_vt_has_named: HashMap<(Ty, String, bool), String>,
     shared_vt_present: HashMap<(Ty, String), String>,
     shared_vt_delete: HashMap<(Ty, String), String>,
+    shared_vt_index_writes: HashMap<Ty, String>,
+    shared_vt_index_deletes: HashMap<Ty, String>,
     shared_vt_layouts: HashMap<(Ty, u32), String>,
     shared_vt_absent_entries: HashMap<(String, u8, Ty), String>,
     shared_vt_absent_props: HashMap<(String, u8, u32), String>,
@@ -801,6 +807,7 @@ pub struct Builder<'a> {
     /// their ids are the emitter's to number, so a described switch asks for
     /// each by `DescIs` rather than by an id it does not have.
     fresh_descs: Vec<Ty>,
+    pub(in crate::build) fresh_desc_index: HashMap<Ty, i64>,
     /// Helpers queued while `defer_witnesses` is true and materialized in
     /// `settle_live_witnesses` only when their symbol is reachable.
     deferred_helpers: Vec<DeferredHelper>,

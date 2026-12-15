@@ -513,6 +513,14 @@ impl<'a> Checker<'a> {
         self.types[id.0 as usize].object_flags
     }
 
+    /// The target `T` of a deferred index type `keyof T`, if `id` is one.
+    pub fn index_target(&self, id: TypeId) -> Option<TypeId> {
+        match self.types[id.0 as usize].data {
+            TypeData::Index { target } => Some(target),
+            _ => None,
+        }
+    }
+
     fn intrinsic(&mut self, flags: TypeFlags, name: &'static str) -> TypeId {
         self.add(Type::new(flags, TypeData::Intrinsic { name }))
     }
@@ -811,6 +819,14 @@ impl<'a> Checker<'a> {
         ty.data = TypeData::Union { types: members, origin: None };
         ty.object_flags |= propagated;
         u
+    }
+
+    pub fn is_json_cell_type(&self, t: TypeId) -> bool {
+        self.json_cell == Some(t)
+    }
+
+    pub fn is_definitely_present(&mut self, t: TypeId) -> bool {
+        self.get_type_with_facts(t, crate::facts::TypeFacts::NE_UNDEFINED_OR_NULL) == t
     }
 
     fn propagating_flags(&self, types: &[TypeId]) -> ObjectFlags {

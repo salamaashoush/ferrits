@@ -27,15 +27,15 @@ ES2027 is tracked against a pinned draft until publication.
 compiler tsllvm 0.1.0, surface from node 26.10.0 and bun 1.4.2
 
                             built  declared  undeclared  no-type  no-module  unclear    all
-ECMAScript                    841        29          16        7          0       59    952
+ECMAScript                    845        23          16        7          0       61    952
 Web APIs                      433         7          29       28          0       87    584
-node modules and globals     2583        62         170       11        153      156   3135
+node modules and globals     2587        60         170       11        153      154   3135
 tsllvm: modules              2591       892           0        0          0        0   3483
 
-wasm32-wasip1               3436 of 3797 built members compile, 361 refused by name, 0 failed
-wasm32-wasip2               3747 of 3797 built members compile, 50 refused by name, 0 failed
-wasm32-wasip3               3747 of 3797 built members compile, 50 refused by name, 0 failed
-wasm32-wasip1-threads       3459 of 3797 built members compile, 338 refused by name, 0 failed
+wasm32-wasip1               3444 of 3805 built members compile, 361 refused by name, 0 failed
+wasm32-wasip2               3755 of 3805 built members compile, 50 refused by name, 0 failed
+wasm32-wasip3               3755 of 3805 built members compile, 50 refused by name, 0 failed
+wasm32-wasip1-threads       3467 of 3805 built members compile, 338 refused by name, 0 failed
 
 ES2015                    24 of 25 built
 ES2016                     1 of 1 built
@@ -50,7 +50,7 @@ ES2024                     1 of 1 built
 ES2025                     3 of 3 built
 ES2026                    17 of 17 built
 ES2027                   266 of 269 built
-standard library through ES2025   501 of 608 built
+standard library through ES2025   505 of 608 built
 
 globals                        2 of 3 built
 node:assert                   37 of 41 built
@@ -59,8 +59,8 @@ node:async_hooks              79 of 82 built
 node:buffer                  119 of 122 built
 node:child_process            10 of 13 built
 node:cluster                   0 of 19 built
-node:console                  42 of 46 built
-node:crypto                  198 of 212 built
+node:console                  44 of 46 built
+node:crypto                  197 of 212 built
 node:dgram                    29 of 30 built
 node:diagnostics_channel      21 of 22 built
 node:dns                      65 of 65 built
@@ -87,7 +87,7 @@ node:readline                 15 of 18 built
 node:repl                      0 of 18 built
 node:sea                       0 of 5 built
 node:sqlite                   77 of 83 built
-node:stream                  164 of 170 built
+node:stream                  167 of 170 built
 node:stream/consumers          6 of 6 built
 node:stream/promises           2 of 2 built
 node:stream/web               11 of 18 built

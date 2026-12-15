@@ -51,7 +51,13 @@ impl<'a> Builder<'a> {
         let (rv, ty, r) = match plan {
             Asserted::Widened => self.convert(RValue::Use(value), got.clone(), repr, want, wr),
             Asserted::Renamed | Asserted::Settled => (RValue::Use(value), want.clone(), repr),
-            Asserted::Tagged => self.checked_narrow(RValue::Use(value), got.clone(), repr, want)?,
+            Asserted::Tagged => {
+                if matches!((got, want), (Ty::Opt(..), Ty::Opt(..))) {
+                    self.read_optional_asserted(&Asserted::Tagged, value, got, repr, want, wr)?
+                } else {
+                    self.checked_narrow(RValue::Use(value), got.clone(), repr, want)?
+                }
+            }
             Asserted::Instance(base) => {
                 let Ty::Class(class) = want.inner().clone() else { unreachable!("`Asserted::Instance` names a class") };
                 let test = RValue::IsInstance { value: value.clone(), base: base.clone(), class };
@@ -77,13 +83,7 @@ impl<'a> Builder<'a> {
                 (RValue::Use(read), want.clone(), wr)
             }
             Asserted::Optional(payload) => {
-                let inner = want.inner().clone();
-                self.optional_through(RValue::Use(value), got.clone(), repr, want, wr, |this, held, from, hr| {
-                    let held = this.materialise(held, from.clone(), hr);
-                    let ir = if inner.is_num() { Repr::F64 } else { wr };
-                    let read = this.read_asserted(payload, held, &from, hr, &inner, ir)?;
-                    Ok(this.convert(RValue::Use(read), inner.clone(), ir, want, wr))
-                })?
+                self.read_optional_asserted(payload, value, got, repr, want, wr)?
             }
             Asserted::Members(members) => {
                 let read = self.read_member(members, value, got, want, wr)?;
@@ -121,9 +121,78 @@ impl<'a> Builder<'a> {
                 )?;
                 (RValue::Use(read), want.clone(), Repr::F64)
             }
+            Asserted::Empty => {
+                let (Ty::Shape(shape) | Ty::Iface(shape)) = *want.inner() else {
+                    unreachable!("`Asserted::Empty` names a shape or interface")
+                };
+                let is_iface = matches!(want.inner(), Ty::Iface(_)) || self.a.shapes[shape as usize].iface;
+                if is_iface {
+                    let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+                    let empty = self.dict_new(&Ty::Unknown, dict_ty.clone());
+                    self.witness(empty, dict_ty, Repr::F64, shape, want, wr)
+                } else {
+                    let fields = self.a.shapes[shape as usize]
+                        .fields
+                        .iter()
+                        .map(|f| zero_of(&f.ty, f.repr))
+                        .collect();
+                    let obj = RValue::Object {
+                        shape,
+                        fields,
+                        present: crate::mir::Presence::from(0u32),
+                        spread: Vec::new(),
+                        on_stack: false,
+                    };
+                    (obj, Ty::Shape(shape), Repr::F64)
+                }
+            }
         };
         let (rv, ty, r) = self.convert(rv, ty, r, want, wr);
         Ok(self.materialise(rv, ty, r))
+    }
+
+    /// Narrow an optional `got` to an optional `want`, trapping on any nullish
+    /// sentinel that `got` may hold but `want` forbids, passing kept nullish
+    /// sentinels through unchanged, and asserting `payload` on present values.
+    fn read_optional_asserted(
+        &mut self,
+        payload: &Asserted,
+        value: Operand,
+        got: &Ty,
+        repr: Repr,
+        want: &Ty,
+        wr: Repr,
+    ) -> R<(RValue, Ty, Repr)> {
+        let inner = want.inner().clone();
+        let source = if let (Ty::Opt(g, has), Ty::Opt(_, keeps)) = (got, want) {
+            let forbidden = crate::ty::Nullish {
+                null: has.null && !keeps.null,
+                undef: has.undef && !keeps.undef,
+            };
+            if forbidden.null || forbidden.undef {
+                let bad = self.nullish_test(value.clone(), forbidden);
+                self.stop_where(bad);
+            }
+            let kept = crate::ty::Nullish {
+                null: has.null && keeps.null,
+                undef: has.undef && keeps.undef,
+            };
+            if !kept.null && !kept.undef {
+                let (held, hr) = self.payload_of(value, got, repr);
+                let ir = if inner.is_num() { Repr::F64 } else { wr };
+                let read = self.read_asserted(payload, held, got.inner(), hr, &inner, ir)?;
+                return Ok(self.convert(RValue::Use(read), inner, ir, want, wr));
+            }
+            Ty::Opt(std::sync::Arc::clone(g), kept)
+        } else {
+            got.clone()
+        };
+        self.optional_through(RValue::Use(value), source, repr, want, wr, |this, held, from, hr| {
+            let held = this.materialise(held, from.clone(), hr);
+            let ir = if inner.is_num() { Repr::F64 } else { wr };
+            let read = this.read_asserted(payload, held, &from, hr, &inner, ir)?;
+            Ok(this.convert(RValue::Use(read), inner.clone(), ir, want, wr))
+        })
     }
 
     /// The program stopped where `failed` holds, as every assertion to a type
@@ -362,7 +431,11 @@ impl<'a> Builder<'a> {
         match plan {
             Asserted::Renamed | Asserted::Settled | Asserted::Instance(_) => true,
             Asserted::Widened => got == want || matches!((got, want), (Ty::Shape(_) | Ty::Class(_), Ty::Union(_))),
-            Asserted::Tagged | Asserted::Erased(_) | Asserted::Positions(_) | Asserted::Into(..) => false,
+            Asserted::Tagged
+            | Asserted::Erased(_)
+            | Asserted::Positions(_)
+            | Asserted::Into(..)
+            | Asserted::Empty => false,
             Asserted::Present(payload) => {
                 !crate::ty::opt_boxed(got.inner()) && self.held_alike(payload, got.inner(), want)
             }

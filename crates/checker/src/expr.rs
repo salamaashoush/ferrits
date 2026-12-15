@@ -1418,6 +1418,45 @@ impl<'a> Checker<'a> {
     /// signature is the one in force.
     fn contextually_check_function_expression(&mut self, d: Decl, sig: SignatureId, mode: CheckMode) {
         if self.context_checked.contains(&d) {
+            if mode.has(CheckMode::INFERENTIAL)
+                && let Some(ctx) = self.get_inference_context(d.file, d.node)
+                && let Some(cs) = self.contextual_signature(d)
+            {
+                let context_sensitive = self.is_context_sensitive_function_like(d);
+                if context_sensitive
+                    || (self.signature(sig).type_parameters.is_empty()
+                        && self.signature(cs).parameters.len() > self.signature(sig).parameters.len())
+                {
+                    self.infer_from_annotated_parameters_and_return(sig, cs, ctx);
+                }
+                if context_sensitive
+                    && !self
+                        .effective_rest_type(cs)
+                        .is_some_and(|rest| self.flags(rest).intersects(TypeFlags::TYPE_PARAMETER))
+                {
+                    let m = self.inference_context(ctx).mapper;
+                    let instantiated = self.instantiate_signature(cs, m);
+                    let s = self.signature(sig).clone();
+                    if self.signature(instantiated).type_parameters.is_empty() || s.type_parameters.is_empty() {
+                        let length = s.parameters.len() - usize::from(s.has_rest);
+                        for i in 0..length {
+                            let parameter = s.parameters[i];
+                            let Some(pd) = self.symbols.get(parameter).value_declaration else { continue };
+                            let AstKind::FormalParameter(p) = self.kind(pd) else { continue };
+                            if p.type_annotation.is_none() {
+                                let _ = self.try_type_at_position(instantiated, i);
+                            }
+                        }
+                        if s.has_rest
+                            && let Some(&parameter) = s.parameters.last()
+                            && let Some(pd) = self.symbols.get(parameter).value_declaration
+                            && matches!(self.kind(pd), AstKind::FormalParameterRest(r) if r.type_annotation.is_none())
+                        {
+                            let _ = self.rest_type_at_position(instantiated, length, false);
+                        }
+                    }
+                }
+            }
             return;
         }
         let contextual = self.contextual_signature(d);

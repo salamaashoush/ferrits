@@ -744,6 +744,9 @@ impl<'a> Infer<'a> {
     /// walks all of them rather than one and copying.
     pub(super) fn rp_class_instances(&mut self) {
         for inst in self.a.class_instances.clone() {
+            if !self.evaluated.contains(&inst.file) {
+                continue;
+            }
             let save_file = self.file;
             let save_scope = self.scope;
             self.file = inst.file;
@@ -891,11 +894,19 @@ impl<'a> Infer<'a> {
                         continue;
                     };
                     let prev = self.cur_fn.replace(FnKey::Method(cname.clone(), mname.clone()));
+                    let saved_this = self.a.method_this.get(&sig.ll_name).cloned().and_then(|mt| {
+                        self.this_sym.last_mut().map(|top| std::mem::replace(top, mt))
+                    });
                     self.bind_param_reprs(&f.params, &sig.params, &sig.param_repr);
                     if let Some(b) = &f.body {
                         for s in &b.statements {
                             self.rp_stmt(s);
                         }
+                    }
+                    if let Some(orig) = saved_this
+                        && let Some(top) = self.this_sym.last_mut()
+                    {
+                        *top = orig;
                     }
                     self.cur_fn = prev;
                 }

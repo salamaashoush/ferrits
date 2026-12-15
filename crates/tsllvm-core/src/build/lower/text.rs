@@ -3,29 +3,28 @@
 use super::super::*;
 use super::Cx;
 
-/// `decode(bytes, { stream: true })`. The option is read off the
-/// literal here, which is what makes a misspelling an error naming
-/// it rather than a default nobody asked for.
+/// `decode(bytes, { stream })`. Options may be written out or held in a value.
 pub fn decode<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     let recv = cx.receiver(b)?;
     let (c, _, _, m_span) = (cx.call, cx.ty.clone(), cx.repr, cx.span);
-            let bytes = match c.arguments.first().and_then(|a| a.as_expression()) {
-                Some(e) => {
-                    let (rv, bty, brepr) = b.expr(e)?;
-                    let o = b.materialise(rv, bty.clone(), brepr);
-                    b.bytes_of_source(o, &bty, m_span)?
-                }
-                None => Operand::Const(Const::Undef),
-            };
-            let opts = c.arguments.get(1).and_then(|a| a.as_expression());
-            let stream = b.literal_flag(opts, "stream", m_span)?;
-            let rv = b.rt_call(
-                "ts_decoder_decode",
-                vec![recv, bytes, Operand::Const(Const::Bool(stream))],
-                Ty::Str,
-                Repr::F64,
-            );
-            Ok((rv, Ty::Str, Repr::F64))
+    let bytes = match c.arguments.first().and_then(|a| a.as_expression()) {
+        Some(e) => {
+            let (rv, bty, brepr) = b.expr(e)?;
+            let o = b.materialise(rv, bty.clone(), brepr);
+            b.bytes_of_source(o, &bty, m_span)?
+        }
+        None => Operand::Const(Const::Undef),
+    };
+    let opts = c.arguments.get(1).and_then(|a| a.as_expression());
+    let o = b.open_expr(opts, "TextDecoder.prototype.decode", m_span)?;
+    let stream = b.flag_or(&o, "stream", false)?;
+    let rv = b.rt_call(
+        "ts_decoder_decode",
+        vec![recv, bytes, stream],
+        Ty::Str,
+        Repr::F64,
+    );
+    Ok((rv, Ty::Str, Repr::F64))
 }
 
 impl<'a> Builder<'a> {

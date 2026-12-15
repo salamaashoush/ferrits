@@ -316,7 +316,7 @@ impl<'a> Infer<'a> {
     /// to and the type halves fall back to `Unit::types`. A `.ts` types itself
     /// and has no other half, which is nearly every import in every program
     /// here.
-    fn export_of(&self, from: FileId, name: &str) -> Export<'a> {
+    pub(super) fn export_of(&self, from: FileId, name: &str) -> Export<'a> {
         self.export_through(from, name, 0)
     }
 
@@ -1238,7 +1238,7 @@ impl<'a> Infer<'a> {
                     _ => sig,
                 };
                 let what = format!("`{prop}`");
-                if let Some(picked) = self.match_file_overload(c, prop, &key) {
+                if let Some(picked) = self.matching_overload_set(c, prop, &key, hint) {
                     self.tc_call_args_rest(c, &picked.params, picked.min_args, picked.rest, &what);
                     let abi = crate::ty::ArgumentTypes {
                         params: &sig.params,
@@ -1315,106 +1315,6 @@ impl<'a> Infer<'a> {
         ret
     }
 
-    fn match_file_overload(
-        &mut self,
-        c: &'a CallExpression<'a>,
-        name: &str,
-        key: &str,
-    ) -> Option<crate::infer::Overload> {
-        let overloads = self.a.overloads.get(key)?.clone();
-        let flat = self.flat_args(c)?;
-        if flat.iter().any(|f| matches!(f, Flat::Rest(..))) {
-            return None;
-        }
-        let args: Vec<&'a Expression<'a>> = flat
-            .iter()
-            .filter_map(|f| match f {
-                Flat::Expr(e) => Some(*e),
-                _ => None,
-            })
-            .collect();
-        if args.len() != flat.len() {
-            return None;
-        }
-        let only = self
-            .checked_overload(c.node_id())
-            .filter(|i| *i < overloads.len());
-        let try_fit = |me: &mut Self, only: Option<usize>| -> (Option<usize>, Vec<Ty>) {
-            let decided = only.is_some() || overloads.len() == 1;
-            let quiet = std::mem::replace(&mut me.quiet, true);
-            let prev_errors = me.quiet_errors;
-            let mut shown: Vec<Ty> = Vec::new();
-            let mut hit = None;
-            for (i, o) in overloads.iter().enumerate() {
-                if only.is_some_and(|k| k != i) {
-                    continue;
-                }
-                if !o.takes(args.len()) {
-                    continue;
-                }
-                let wants: Vec<Option<Ty>> = (0..args.len()).map(|j| o.argument_type(j)).collect();
-                let errors = me.quiet_errors;
-                let got: Vec<Ty> = args
-                    .iter()
-                    .zip(&wants)
-                    .map(|(e, want)| me.tc_expr(e, want.as_ref()))
-                    .collect();
-                if (decided || me.quiet_errors == errors)
-                    && wants
-                        .iter()
-                        .zip(&got)
-                        .all(|(w, g)| w.as_ref().is_some_and(|w| me.compatible(g, w)))
-                {
-                    hit = Some(i);
-                    shown = got;
-                    break;
-                }
-                if shown.is_empty() {
-                    shown = got;
-                }
-            }
-            if hit.is_none() && shown.is_empty() {
-                shown = args.iter().map(|e| me.tc_expr(e, None)).collect();
-            }
-            me.quiet_errors = prev_errors;
-            me.quiet = quiet;
-            (hit, shown)
-        };
-        let (mut hit, mut got) = try_fit(self, only);
-        if hit.is_none() && only.is_some() {
-            let fallback = try_fit(self, None);
-            hit = fallback.0;
-            got = fallback.1;
-        }
-        if let Some(index) = hit {
-            if let Some(predicate) = &overloads[index].predicate {
-                self.call_predicates.insert((self.scope, c.node_id()), predicate.clone());
-            }
-            return Some(overloads[index].clone());
-        }
-        if got.iter().any(|g| matches!(g.inner(), Ty::Error)) {
-            return None;
-        }
-        let shapes: Vec<String> = overloads
-            .iter()
-            .map(|o| {
-                let ps: Vec<String> =
-                    o.params.iter().map(|p| self.a.show(p).to_string()).collect();
-                format!("({})", ps.join(", "))
-            })
-            .collect();
-        let shown: Vec<String> = got.iter().map(|g| self.a.show(g).to_string()).collect();
-        self.err(
-            c.span,
-            format!(
-                "no overload of `{name}` takes ({}); it is declared as {}",
-                shown.join(", "),
-                shapes.join(" and ")
-            ),
-        );
-        None
-    }
-
     fn builtin_exports_mut(&mut self, file: usize) -> &mut HashMap<String, (&'static str, String)> {
         if self.a.builtin_exports.len() <= file {
             self.a.builtin_exports.resize(file + 1, HashMap::default());
@@ -1460,7 +1360,7 @@ impl<'a> Infer<'a> {
     /// `typeof JSON.parse` names a signature rather than writing it out, and
     /// `Parameters<typeof JSON.parse>[1]` is the reviver, which is how a
     /// program says it takes the same one.
-    fn module_member_query(&mut self, dep: Dep, member: &str, span: Span) -> Option<Ty> {
+    fn module_member_query(&mut self, dep: Dep, member: &str, span: Span, written: Vec<Ty>) -> Option<Ty> {
         match dep {
             Dep::Builtin(module) => {
                 if crate::api::numeric_constant(module, member).is_some() {
@@ -1476,10 +1376,15 @@ impl<'a> Infer<'a> {
                 Some(Ty::Error)
             }
             Dep::File(home) => {
-                let (var, func, class) = match self.exports[home as usize].get(member) {
-                    Some(e) => (e.var, e.func.clone(), e.class.clone()),
-                    None => (None, None, None),
+                let (var, func, class, generic_fn) = match self.exports[home as usize].get(member) {
+                    Some(e) => (e.var, e.func.clone(), e.class.clone(), e.generic_fn.clone()),
+                    None => (None, None, None, None),
                 };
+                if !written.is_empty()
+                    && let Some(g) = generic_fn.as_ref()
+                {
+                    return Some(self.generic_syntax_query(g.file, g.decl, written));
+                }
                 if let Some(key) = class {
                     return Some(Ty::Fn(Arc::new(self.class_value_type(&key))));
                 }
@@ -1508,8 +1413,13 @@ impl<'a> Infer<'a> {
                         return Some(lit);
                     }
                 }
-                let sig = self.a.fns.get(&func?)?;
-                Some(Ty::Fn(Arc::new(sig.as_value())))
+                if let Some(sig) = func.and_then(|key| self.a.fns.get(&key)) {
+                    return Some(Ty::Fn(Arc::new(sig.as_value())));
+                }
+                if let Some(g) = generic_fn {
+                    return Some(self.generic_syntax_query(g.file, g.decl, written));
+                }
+                None
             }
             _ => None,
         }
@@ -1687,16 +1597,33 @@ impl<'a> Infer<'a> {
         // something under the name and nothing at it, so `Math` and `JSON`
         // keep the path they already take.
         if let Expression::Identifier(id) = e {
-            // A name the program bound to a variable of its own is that
-            // variable, which is the rule `class_value` and `builtin_value`
-            // follow for the same reason.
-            let shadowed = self.sym_of(id).is_some_and(|s| self.a.var_ty.contains_key(&s));
+            // A name the program bound to a variable, function, class, or enum
+            // of its own is that binding, which is the rule `class_value` and
+            // `builtin_value` follow for the same reason.
+            let name = id.name.as_str();
+            let file = self.file as usize;
+            let local_decl = id
+                .reference_id
+                .get()
+                .and_then(|rid| self.sem().scoping().get_reference(rid).symbol_id())
+                .is_some_and(|s| {
+                    let flags = self.sem().scoping().symbol_flags(s);
+                    flags.is_function() || flags.is_class() || flags.is_enum()
+                });
+            let shadowed = self.sym_of(id).is_some_and(|s| {
+                self.a.var_ty.contains_key(&s) || self.a.ctor_values.contains_key(&s)
+            }) || local_decl
+                || self.a.fn_scope.get(file).is_some_and(|m| m.contains_key(name))
+                || self.generic_fns.get(file).is_some_and(|m| m.contains_key(name))
+                || self.a.class_scope.get(file).is_some_and(|m| m.contains_key(name))
+                || self.a.generic_class_decls.get(file).is_some_and(|m| m.contains_key(name))
+                || self.a.enum_scope.get(file).is_some_and(|m| m.contains_key(name));
             // A global whose surface is a `lib/` module is that module and not
             // a namespace in the table, however much of it the table still
             // names: the file is the answer and the rows under the name are
             // what the library has not reached yet.
             if !shadowed && self.namespace_file(id).is_none()
-                && let Some(ns) = crate::api::namespace_root(id.name.as_str())
+                && let Some(ns) = crate::api::namespace_root(name)
             {
                 return Some(ns);
             }
@@ -2258,7 +2185,14 @@ impl<'a> Infer<'a> {
             if index_value.is_some() {
                 self.a.shapes[idx as usize].index_value = index_value.clone();
             }
+            let existing = if visited_shapes.contains(&idx) {
+                self.a.shapes[idx as usize].fields.clone()
+            } else {
+                Vec::new()
+            };
+            self.in_progress_fields.push((idx, existing));
             let mut fields = self.signature_fields(&d.body.body);
+            self.in_progress_fields.pop();
             self.cur_shape = outer;
             self.defining_class = outer_defining;
             self.cur_class = outer_class;
@@ -2841,17 +2775,35 @@ impl<'a> Infer<'a> {
         })
     }
 
-    /// The joins `join_shapes` reserved, filled now that what they join is
-    /// whole. `last` is after every file, where nothing can still be pending.
-    pub(super) fn fill_deferred_joins(&mut self, last: bool) {
-        let mut pending = std::mem::take(&mut self.deferred_joins);
-        loop {
-            let (ready, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|j| {
-                last || !j.parts.iter().any(|p| match p.inner() {
+    fn deferred_part_pending(&self, p: &Ty) -> bool {
+        match p.inner() {
+            Ty::Shape(i) | Ty::Iface(i) => self.interface_pending(*i),
+            Ty::Class(c) => self.class_pending(c),
+            Ty::Union(u) => {
+                let members = &self.a.unions[*u as usize].members;
+                members.is_empty()
+                    || members.iter().any(|(_, o)| match o {
+                        FieldOwner::Shape(i) => self.interface_pending(*i),
+                        FieldOwner::Class(c) => self.class_pending(c),
+                        _ => false,
+                    })
+            }
+            Ty::Sum(_) => self.a.tagged_members(p.inner()).is_some_and(|ms| {
+                ms.iter().any(|m| match m.inner() {
                     Ty::Shape(i) | Ty::Iface(i) => self.interface_pending(*i),
                     Ty::Class(c) => self.class_pending(c),
                     _ => false,
                 })
+            }),
+            _ => false,
+        }
+    }
+
+    fn drain_deferred_joins(&mut self, force: bool) {
+        let mut pending = std::mem::take(&mut self.deferred_joins);
+        loop {
+            let (ready, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(|j| {
+                force || !j.parts.iter().any(|p| self.deferred_part_pending(p))
             });
             pending = rest;
             if ready.is_empty() {
@@ -2859,14 +2811,14 @@ impl<'a> Infer<'a> {
             }
             for j in ready {
                 let outer = std::mem::replace(&mut self.file, j.file);
-                if last {
+                if force {
                     self.interfaces_done.extend(j.parts.iter().filter_map(|p| match p.inner() {
                         Ty::Shape(i) | Ty::Iface(i) => Some(*i),
                         _ => None,
                     }));
                 }
                 let joined = match &j.mapped {
-                    Some(name) => self.map_fields(j.span, name, j.parts[0].clone()),
+                    Some(name) => self.map_fields_inner(j.span, name, j.parts[0].clone(), !force),
                     None => self.join_shapes(&j.parts, &j.written, j.span),
                 };
                 self.file = outer;
@@ -2882,7 +2834,17 @@ impl<'a> Infer<'a> {
             }
         }
         self.deferred_joins.extend(pending);
+    }
+
+    /// The joins `join_shapes` reserved, filled now that what they join is
+    /// whole. `last` is after every file, where nothing can still be pending.
+    pub(super) fn fill_deferred_joins(&mut self, last: bool) {
+        if self.reading_callables == 0 && self.class_depth == 0 && self.expanding.is_empty() {
+            self.lay_out_deferred();
+        }
+        self.drain_deferred_joins(false);
         let unions = std::mem::take(&mut self.deferred_unions);
+        let mut filled_union = false;
         for u in unions {
             if !self.a.unions[u.at as usize].members.is_empty() {
                 continue;
@@ -2896,13 +2858,19 @@ impl<'a> Infer<'a> {
             self.ns_scope = scope;
             self.file = outer;
             match t.inner() {
-                Ty::Union(built) => self.fill_reserved_union(u.at, *built),
+                Ty::Union(built) => {
+                    self.fill_reserved_union(u.at, *built);
+                    filled_union = true;
+                }
                 _ if !last && self.awaits_layouts(&t) => self.deferred_unions.push(u),
                 _ => self.err(u.span, format!(
                     "`{}` is a union of interfaces with no member that tells them apart once they are whole, and it was read as one before they were",
                     u.name
                 )),
             }
+        }
+        if last || filled_union {
+            self.drain_deferred_joins(last);
         }
         if last {
             self.base_unfilled = false;
@@ -3482,12 +3450,23 @@ impl<'a> Infer<'a> {
         params: &'a FormalParameters<'a>,
         ret: Option<&'a TSType<'a>>,
     ) -> crate::ty::FnTy {
+        self.declared_signature_with_this(tps, None, params, ret)
+    }
+
+    fn declared_signature_with_this(
+        &mut self,
+        tps: Option<&'a TSTypeParameterDeclaration<'a>>,
+        this_param: Option<&'a TSThisParameter<'a>>,
+        params: &'a FormalParameters<'a>,
+        ret: Option<&'a TSType<'a>>,
+    ) -> crate::ty::FnTy {
         let scope = tps.map(|ps| self.own_type_params(ps));
         let pushed = scope.is_some();
         if let Some(s) = scope {
             self.type_params.push(s);
             self.erased_depth += 1;
         }
+        let receiver = self.declared_receiver(this_param);
         let ptys = self.param_types(params);
         let saved_erased_scope = if pushed {
             Some(self.erased_sig_scope.replace(self.type_params.len() - 1))
@@ -3506,13 +3485,17 @@ impl<'a> Infer<'a> {
             self.type_params.pop();
         }
         let min = type_min_args(params, ptys.len());
-        crate::ty::FnTy::with_rest(ptys, r, min, params.rest.is_some())
+        let mut sig = crate::ty::FnTy::with_rest(ptys, r, min, params.rest.is_some());
+        if let Some(this) = receiver {
+            sig.this_param = Some(Arc::new(this));
+        }
+        sig
     }
 
     /// Keep the generic declaration beside a callable's erased ABI. Function
     /// types, constructor types and inferred function fields use the same
     /// overload machinery when a call supplies concrete type arguments.
-    fn attach_generic_signature(
+    pub(super) fn attach_generic_signature(
         &mut self,
         sig: &mut crate::ty::FnTy,
         tps: Option<&'a TSTypeParameterDeclaration<'a>>,
@@ -3568,7 +3551,17 @@ impl<'a> Infer<'a> {
             signature = self.inherited_signature(&d.extends.iter().collect::<Vec<_>>(), d.span);
         }
         if let Some(mut signature) = signature {
-            signature.properties = Some(idx);
+            let has_members = !d.extends.is_empty()
+                || d.body.body.iter().any(|m| {
+                    !matches!(
+                        m,
+                        TSSignature::TSCallSignatureDeclaration(_)
+                            | TSSignature::TSConstructSignatureDeclaration(_)
+                    )
+                });
+            if has_members {
+                signature.properties = Some(idx);
+            }
             self.call_ifaces[file].insert(name.to_string(), signature);
         }
         self.discard_provisional_instances(outer_instances);
@@ -3815,13 +3808,29 @@ impl<'a> Infer<'a> {
         // and the rest is the union of the rests' elements. `sql` is a
         // template tag `(strings, ...args)` beside `(value: string)`, and one
         // entry packing what is past the fixed positions takes both calls.
-        let has_rest = sigs.iter().any(|s| s.rest);
-        let arity = sigs.iter().map(|s| s.params.len() - usize::from(s.rest)).max()?;
-        let min = sigs.iter().map(|s| s.min_args).min()?;
+        // Unwrap fixed-tuple rests (`...args: []` / `...args: [A, B]`) on a
+        // working copy so they widen as fixed positions while preserving the
+        // original `sigs` in `overloads`.
+        let mut work = sigs.clone();
+        for s in &mut work {
+            if s.rest
+                && let Some(Ty::Tuple(_)) = s.params.last().map(Ty::inner)
+            {
+                s.rest = false;
+                if let Some(last) = s.params.pop()
+                    && let Ty::Tuple(tup) = last.inner()
+                {
+                    s.params.extend(tup.iter().cloned());
+                }
+            }
+        }
+        let mut has_rest = work.iter().any(|s| s.rest);
+        let arity = work.iter().map(|s| s.params.len() - usize::from(s.rest)).max()?;
+        let min = work.iter().map(|s| s.min_args).min()?;
         let mut params: Vec<Ty> = Vec::with_capacity(arity + usize::from(has_rest));
         for i in 0..arity {
             let mut at: Vec<Ty> = Vec::new();
-            for s in &sigs {
+            for s in &work {
                 match s.argument_type(i) {
                     Some(p) => at.push(p),
                     // A signature that stops short leaves the position absent,
@@ -3880,6 +3889,7 @@ impl<'a> Infer<'a> {
         }
         if has_rest {
             let mut elems: Vec<Ty> = Vec::new();
+            let mut saw_empty_tuple_sum = false;
             let push_seq = |ty: &Ty, out: &mut Vec<Ty>, allow_tuple: bool| match ty.inner() {
                 Ty::Array(e) => out.push((**e).clone()),
                 Ty::ArrayMin(inner, _) => {
@@ -3896,7 +3906,7 @@ impl<'a> Infer<'a> {
                 }
                 _ => {}
             };
-            for s in &sigs {
+            for s in &work {
                 if s.rest
                     && let Some(last) = s.params.last()
                 {
@@ -3914,6 +3924,7 @@ impl<'a> Infer<'a> {
                                     )
                                 })
                             {
+                                saw_empty_tuple_sum = true;
                                 for m in &members {
                                     push_seq(m, &mut elems, true);
                                 }
@@ -3924,12 +3935,18 @@ impl<'a> Infer<'a> {
                 }
             }
             // A tuple rest is a fixed arity wearing a rest's syntax and
-            // widens to nothing here; the set stays refused by name.
+            // widens to nothing here; the set stays refused by name unless
+            // every rest came from empty-tuple sum members.
             if elems.is_empty() {
-                return None;
+                if saw_empty_tuple_sum {
+                    has_rest = false;
+                } else {
+                    return None;
+                }
+            } else {
+                let elem = self.join_types(elems)?;
+                params.push(Ty::Array(Arc::new(elem)));
             }
-            let elem = self.join_types(elems)?;
-            params.push(Ty::Array(Arc::new(elem)));
         }
         let ret = self.join_types(sigs.iter().map(|s| s.ret.clone()).collect())?;
         let overloads: Vec<crate::infer::Overload> = sigs
@@ -4029,7 +4046,9 @@ impl<'a> Infer<'a> {
             }
         }
         let outer = self.cur_shape.replace(idx);
+        self.in_progress_fields.push((idx, fields.clone()));
         let own = self.signature_fields(&d.body.body);
+        self.in_progress_fields.pop();
         self.cur_shape = outer;
         self.file = here;
         for f in own {
@@ -4068,37 +4087,57 @@ impl<'a> Infer<'a> {
                 overloads.entry(name).or_default().push(m2);
             }
         }
+        // Resolve property signatures first so method signatures in the same
+        // interface can resolve `this["prop"]` / `Self["prop"]` through
+        // `in_progress_fields`, while preserving declaration order in `fields`.
+        let mut prop_fields: HashMap<usize, Field> = HashMap::default();
+        for (idx, m) in members.iter().enumerate() {
+            if let TSSignature::TSPropertySignature(p) = m {
+                let Some(name) = self.key_name(&p.key) else {
+                    // Nothing names it *yet*: a `declare const` in another
+                    // file is what a brand's spelling comes from, and a
+                    // file read before that one has no answer. The
+                    // instantiation around this is provisional, which is
+                    // what a base with no members already says.
+                    self.key_unnamed = true;
+                    self.err(
+                        p.span,
+                        "a computed property name is a name only where its type is one \
+                         literal; this one has no name until the program runs, so there \
+                         is no slot for it to be at",
+                    );
+                    continue;
+                };
+                let Some(ann) = &p.type_annotation else {
+                    self.err(p.span, "property needs a type annotation");
+                    continue;
+                };
+                let mut ty = self.resolve(&ann.type_annotation);
+                if p.optional {
+                    ty = ty.opt_with(Nullish::UNDEF);
+                }
+                let field = Field { optional: p.optional, name, ty, repr: Repr::Int };
+                if let Some((id, fs)) = self.in_progress_fields.last_mut()
+                    && self.cur_shape == Some(*id)
+                {
+                    match fs.iter().position(|b| b.name == field.name) {
+                        Some(i) => fs[i] = field.clone(),
+                        None => fs.push(field.clone()),
+                    }
+                }
+                prop_fields.insert(idx, field);
+            }
+        }
         let mut done: HashSet<String> = HashSet::default();
         let mut fields: Vec<Field> = Vec::new();
-        for m in members {
+        for (idx, m) in members.iter().enumerate() {
             match m {
                 TSSignature::TSCallSignatureDeclaration(_) if resolved.is_some_and(|s| !s.construct) => {}
                 TSSignature::TSConstructSignatureDeclaration(_) if resolved.is_some_and(|s| s.construct) => {}
-                TSSignature::TSPropertySignature(p) => {
-                    let Some(name) = self.key_name(&p.key) else {
-                        // Nothing names it *yet*: a `declare const` in another
-                        // file is what a brand's spelling comes from, and a
-                        // file read before that one has no answer. The
-                        // instantiation around this is provisional, which is
-                        // what a base with no members already says.
-                        self.key_unnamed = true;
-                        self.err(
-                            p.span,
-                            "a computed property name is a name only where its type is one \
-                             literal; this one has no name until the program runs, so there \
-                             is no slot for it to be at",
-                        );
-                        continue;
-                    };
-                    let Some(ann) = &p.type_annotation else {
-                        self.err(p.span, "property needs a type annotation");
-                        continue;
-                    };
-                    let mut ty = self.resolve(&ann.type_annotation);
-                    if p.optional {
-                        ty = ty.opt_with(Nullish::UNDEF);
+                TSSignature::TSPropertySignature(_) => {
+                    if let Some(field) = prop_fields.remove(&idx) {
+                        fields.push(field);
                     }
-                    fields.push(Field { optional: p.optional, name, ty, repr: Repr::Int });
                 }
                 TSSignature::TSMethodSignature(m2) => {
                     let Some(name) = self.key_name(&m2.key) else { continue };
@@ -4109,14 +4148,12 @@ impl<'a> Infer<'a> {
                     let mut pairs: Vec<(crate::ty::FnTy, Option<crate::infer::GenericMember<'a>>)> = decls
                         .iter()
                         .map(|d| {
-                            let mut sig = self.declared_signature(
+                            let sig = self.declared_signature_with_this(
                                 d.type_parameters.as_deref(),
+                                d.this_param.as_deref(),
                                 &d.params,
                                 d.return_type.as_ref().map(|a| &a.type_annotation),
                             );
-                            if let Some(this) = self.declared_receiver(d.this_param.as_deref()) {
-                                sig.this_param = Some(Arc::new(this));
-                            }
                             let generic = self.generic_member(
                                 d.type_parameters.as_deref(),
                                 &d.params,
@@ -4170,7 +4207,16 @@ impl<'a> Infer<'a> {
                     if m2.optional {
                         ty = ty.opt_with(Nullish::UNDEF);
                     }
-                    fields.push(Field { optional: m2.optional, name, ty, repr: Repr::Int });
+                    let field = Field { optional: m2.optional, name, ty, repr: Repr::Int };
+                    if let Some((id, fs)) = self.in_progress_fields.last_mut()
+                        && self.cur_shape == Some(*id)
+                    {
+                        match fs.iter().position(|b| b.name == field.name) {
+                            Some(i) => fs[i] = field.clone(),
+                            None => fs.push(field.clone()),
+                        }
+                    }
+                    fields.push(field);
                 }
                 TSSignature::TSIndexSignature(_) => {}
                 // A brand is not a member: `brands_of` reads it and the layout
@@ -4254,18 +4300,10 @@ impl<'a> Infer<'a> {
         // shapes under the same tags `JSON.parse` builds. Written as one alias
         // it was a sum of its own that nothing `JSON.parse` answered fitted,
         // where the same type spelled as three aliases already was the cell.
-        let mut document = crate::ty::unknown_members().into_iter().map(|m| match m {
-            Ty::Array(_) => Ty::Array(Arc::new(reserved.clone())),
-            Ty::Dict(_) => Ty::Dict(Arc::new(reserved.clone())),
-            other => other,
-        }).collect::<Vec<_>>();
-        document.sort();
-        let is_document = members == document;
+        let collapsed = self.collapse_json_document_sum(index, &members);
         self.a.sums[index as usize].members = members;
         self.note_sum(index);
-        if is_document {
-            let cell = Ty::Sum(self.cell_sum());
-            self.cells += 1;
+        if let Some(cell) = collapsed {
             self.alias_sums.insert(key, (cell.clone(), None));
             return cell;
         }
@@ -4407,7 +4445,7 @@ impl<'a> Infer<'a> {
         ]))
     }
 
-    fn property_key_ty(&mut self, span: Span) -> Ty {
+    pub(super) fn property_key_ty(&mut self, span: Span) -> Ty {
         let mut parts = UnionParts::default();
         for member in [Ty::Str, Ty::Num, Ty::Symbol] {
             self.collect_member(member, &mut parts);
@@ -4506,6 +4544,32 @@ impl<'a> Infer<'a> {
         };
         let wider: Vec<Ty> = members.iter().filter_map(widened).filter(|w| members.contains(w)).collect();
         members.retain(|m| widened(m).is_none_or(|w| !wider.contains(&w)));
+        // `T[] | [T, ...T[]]` is `T[]`, and multiple minimum-length refinements
+        // over the same array collapse to the smallest minimum length.
+        let plain_arrays: Vec<Ty> = members
+            .iter()
+            .filter(|m| matches!(m, Ty::Array(_)))
+            .cloned()
+            .collect();
+        if !plain_arrays.is_empty() {
+            members.retain(|m| !matches!(m, Ty::ArrayMin(inner, _) if plain_arrays.contains(inner.as_ref())));
+        }
+        let mut merged_mins: Vec<Ty> = Vec::with_capacity(members.len());
+        for m in members.drain(..) {
+            if let Ty::ArrayMin(inner, k) = m {
+                if let Some(Ty::ArrayMin(_, prev_k)) = merged_mins
+                    .iter_mut()
+                    .find(|x| matches!(x, Ty::ArrayMin(prev_inner, _) if prev_inner == &inner))
+                {
+                    *prev_k = (*prev_k).min(k);
+                } else {
+                    merged_mins.push(Ty::ArrayMin(inner, k));
+                }
+            } else {
+                merged_mins.push(m);
+            }
+        }
+        members = merged_mins;
         // A union holding `unknown` beside shapes `unknown` already holds is
         // `unknown`: the cell tags every one of them, so there is nothing the
         // union says that the cell does not. It is an ordinary simplification
@@ -4532,11 +4596,25 @@ impl<'a> Infer<'a> {
         // back before the two lists are compared.
         let is_cell = !self.recursed.is_empty() && {
             let mut ms = members.clone();
+            if let Some(cell) = self.a.cell_sum {
+                for m in &mut ms {
+                    match m {
+                        Ty::Array(e) if **e == Ty::Sum(cell) => {
+                            *m = Ty::Array(Arc::new(Ty::Unknown));
+                        }
+                        Ty::Dict(e) if **e == Ty::Sum(cell) => {
+                            *m = Ty::Dict(Arc::new(Ty::Unknown));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if n.null {
                 ms.push(Ty::Null);
             }
             let mut want = crate::ty::unknown_members();
             ms.sort();
+            ms.dedup();
             want.sort();
             ms == want
         };
@@ -4576,13 +4654,28 @@ impl<'a> Infer<'a> {
         if n.null
             && let Some(cell) = self.a.cell_sum
         {
-            let mut ms = members.clone();
+            let cell_ty = Ty::Sum(cell);
+            let has_cell_container = members.iter().any(|m| match m {
+                Ty::Array(e) | Ty::Dict(e) => **e == cell_ty,
+                _ => false,
+            });
+            let mut ms: Vec<Ty> = if has_cell_container {
+                members
+                    .iter()
+                    .map(|m| match m {
+                        Ty::Array(e) if **e == Ty::Any => Ty::Array(Arc::new(cell_ty.clone())),
+                        Ty::Dict(e) if **e == Ty::Any => Ty::Dict(Arc::new(cell_ty.clone())),
+                        other => other.clone(),
+                    })
+                    .collect()
+            } else {
+                members.clone()
+            };
             ms.push(Ty::Null);
             ms.sort();
             ms.dedup();
             if ms == self.a.sums[cell as usize].members {
-                let t = Ty::Sum(cell);
-                return if n.undef { t.opt_with(Nullish::UNDEF) } else { t };
+                return if n.undef { cell_ty.opt_with(Nullish::UNDEF) } else { cell_ty };
             }
         }
         // `object` beside an array or a record of its own holds them as its
@@ -4815,10 +4908,11 @@ impl<'a> Infer<'a> {
     /// Off the declaration and not the collected signature, because a member
     /// written above the function names it before signatures are collected,
     /// and because written arguments pick one instantiation of it.
-    fn function_query(&mut self, file: FileId, f: &'a Function<'a>, written: Vec<Ty>) -> Ty {
+    fn generic_syntax_query(&mut self, file: FileId, syntax: GenericSyntax<'a>, written: Vec<Ty>) -> Ty {
         let save = std::mem::replace(&mut self.file, file);
-        let ret = f.return_type.as_deref().map(|r| &r.type_annotation);
-        let own = f.type_parameters.as_deref();
+        let ret = syntax.return_type().map(|r| &r.type_annotation);
+        let own = syntax.type_parameters();
+        let params = syntax.params();
         let scope = own.map(|ps| {
             let mut scope = self.own_type_params(ps);
             for (param, ty) in type_params_of(ps).into_iter().zip(&written) {
@@ -4828,18 +4922,22 @@ impl<'a> Infer<'a> {
         });
         let pushed = scope.is_some();
         self.type_params.extend(scope);
-        let mut sig = self.declared_signature(None, &f.params, ret);
-        sig.this_param = self.declared_fn_type_receiver(f.this_param.as_deref()).map(Arc::new);
+        let mut sig = self.declared_signature(None, params, ret);
+        sig.this_param = self.declared_fn_type_receiver(syntax.this_param()).map(Arc::new);
         if pushed {
             self.type_params.pop();
         }
         // Left generic, a call through the value binds what is left as a
         // call by name would.
         if written.is_empty() {
-            self.attach_generic_signature(&mut sig, own, &f.params, ret);
+            self.attach_generic_signature(&mut sig, own, params, ret);
         }
         self.file = save;
         Ty::Fn(Arc::new(sig))
+    }
+
+    fn function_query(&mut self, file: FileId, f: &'a Function<'a>, written: Vec<Ty>) -> Ty {
+        self.generic_syntax_query(file, GenericSyntax::Fn(f), written)
     }
 
     fn query_value(&mut self, id: &IdentifierReference<'_>, span: Span, written: Vec<Ty>) -> Option<Ty> {
@@ -4899,10 +4997,8 @@ impl<'a> Infer<'a> {
         // library exports, which is what a worklet's `registerProcessor` is:
         // the type its declaration spells, `<T>(x: T) => T` as a type
         // would, so a call through it binds `T` the same way.
-        if let Some(g) = self.generic_fns[self.file as usize].get(&name).cloned()
-            && let GenericSyntax::Fn(f) = g.decl
-        {
-            return Some(self.function_query(g.file, f, written));
+        if let Some(g) = self.generic_fns[self.file as usize].get(&name).cloned() {
+            return Some(self.generic_syntax_query(g.file, g.decl, written));
         }
         // A function this file declares further down than the member naming
         // it, whose signature nothing has collected yet. One that says what
@@ -4949,7 +5045,7 @@ impl<'a> Infer<'a> {
             TSTypeName::IdentifierReference(id) => self.query_value(id, span, Vec::new()),
             TSTypeName::QualifiedName(qn) => {
                 if let Some(dep @ Dep::File(_)) = self.type_query_module(&qn.left) {
-                    return self.module_member_query(dep, qn.right.name.as_str(), span);
+                    return self.module_member_query(dep, qn.right.name.as_str(), span, Vec::new());
                 }
                 let left = self.query_path(&qn.left, span)?;
                 Some(self.indexed_access(span, &left, &Ty::StrLit(qn.right.name.to_string())))
@@ -4977,6 +5073,35 @@ impl<'a> Infer<'a> {
             && matches!(key.inner(), Ty::Str | Ty::Num | Ty::NumSet(_))
         {
             return (**value).clone();
+        }
+        if self.erased_depth > 0
+            && match obj.inner() {
+                Ty::Described => true,
+                Ty::Sum(i) => {
+                    let ms = &self.a.sums[*i as usize].members;
+                    *ms == crate::ty::object_members() || *ms == crate::ty::non_nullish_members()
+                }
+                _ => false,
+            }
+        {
+            return Ty::Unknown;
+        }
+        if self.erased_depth > 0
+            && let Ty::Shape(i) | Ty::Iface(i) = obj.inner()
+            && {
+                let sh = &self.a.shapes[*i as usize];
+                sh.fields.is_empty() && sh.index_value.is_none()
+            }
+            && match key.inner() {
+                Ty::Str | Ty::Num | Ty::Symbol => true,
+                Ty::Sum(s) => {
+                    let ms = &self.a.sums[*s as usize].members;
+                    !ms.is_empty() && ms.iter().all(|m| matches!(m, Ty::Str | Ty::Num | Ty::Symbol))
+                }
+                _ => false,
+            }
+        {
+            return Ty::Never;
         }
         // `(A | B)["_tag"]` is `A["_tag"] | B["_tag"]`, as `tsc` distributes
         // an indexed access over the object's members.
@@ -5026,6 +5151,16 @@ impl<'a> Infer<'a> {
                         if let Some((_, f)) = me.a.shapes[props as usize].field(name) {
                             return f.ty.clone();
                         }
+                        if let Some(ty) = me
+                            .in_progress_fields
+                            .iter()
+                            .rev()
+                            .find(|(id, _)| *id == props)
+                            .and_then(|(_, fs)| fs.iter().find(|f| f.name == name))
+                            .map(|f| f.ty.clone())
+                        {
+                            return ty;
+                        }
                         if let Some(member) = me.interface_projection(props, props, name, span) {
                             return member;
                         }
@@ -5064,33 +5199,45 @@ impl<'a> Infer<'a> {
                     }
                     Ty::Never
                 }
-                t if t.named_shape().is_some() => match me.a.shapes[t.named_shape().unwrap() as usize].field(name).map(|(_, f)| f.ty.clone()) {
-                    Some(ty) => ty,
-                    None if let Some(member) = me.interface_projection(
-                        t.named_shape().unwrap(), t.named_shape().unwrap(), name, span,
-                    ) => member,
-                    // An instantiated constraint can declare an optional
-                    // property absent from the concrete argument's layout.
-                    //
-                    // A layout with no fields at all is one `define_types`
-                    // has not reached, and what it lacks says nothing that
-                    // will still be true later: an annotation read ahead of
-                    // the walk instantiated `W<Plain>` with `S["ast"]` read
-                    // as `undefined` and kept it. The instantiation around
-                    // this is provisional, and `instantiate` logs it so
-                    // whoever asked this early can undo it, exactly as an
-                    // unfilled base does.
-                    None if !me.type_params.is_empty() => {
-                        if me.a.shapes[t.named_shape().unwrap() as usize].fields.is_empty() {
-                            me.base_unfilled = true;
+                t if t.named_shape().is_some() => {
+                    let s = t.named_shape().unwrap();
+                    let found = me.a.shapes[s as usize]
+                        .field(name)
+                        .map(|(_, f)| f.ty.clone())
+                        .or_else(|| {
+                            me.in_progress_fields
+                                .iter()
+                                .rev()
+                                .find(|(id, _)| *id == s)
+                                .and_then(|(_, fs)| fs.iter().find(|f| f.name == name))
+                                .map(|f| f.ty.clone())
+                        });
+                    match found {
+                        Some(ty) => ty,
+                        None if let Some(member) = me.interface_projection(s, s, name, span) => member,
+                        // An instantiated constraint can declare an optional
+                        // property absent from the concrete argument's layout.
+                        //
+                        // A layout with no fields at all is one `define_types`
+                        // has not reached, and what it lacks says nothing that
+                        // will still be true later: an annotation read ahead of
+                        // the walk instantiated `W<Plain>` with `S["ast"]` read
+                        // as `undefined` and kept it. The instantiation around
+                        // this is provisional, and `instantiate` logs it so
+                        // whoever asked this early can undo it, exactly as an
+                        // unfilled base does.
+                        None if !me.type_params.is_empty() => {
+                            if me.a.shapes[s as usize].fields.is_empty() {
+                                me.base_unfilled = true;
+                            }
+                            Ty::Unknown
                         }
-                        Ty::Unknown
+                        None => {
+                            me.err(span, format!("`{}` has no property `{name}`", me.a.show(obj)));
+                            Ty::Never
+                        }
                     }
-                    None => {
-                        me.err(span, format!("`{}` has no property `{name}`", me.a.show(obj)));
-                        Ty::Never
-                    }
-                },
+                }
                 Ty::Dict(v) => (**v).clone().opt(),
                 // `T["length"]`, which is how a signature's arity is written
                 // as a type: `dual` takes a
@@ -5372,7 +5519,9 @@ impl<'a> Infer<'a> {
             TSType::TSTypeOperatorType(op) if op.operator == TSTypeOperatorOperator::Keyof => Some(self.resolve(&op.type_annotation)),
             _ => None,
         };
+        self.in_mapped_constraint += 1;
         let mut keys = self.resolve(&m.constraint);
+        self.in_mapped_constraint -= 1;
         if keys == Ty::Unknown && self.erased_depth > 0 {
             keys = Ty::Str;
         }
@@ -5652,17 +5801,27 @@ impl<'a> Infer<'a> {
                         .collect(),
                     inner => self.a.tagged_members(inner).unwrap_or_else(|| vec![inner.clone()]),
                 };
-                if let Ty::Opt(_, nullish) = &t {
-                    if nullish.null { members.push(Ty::Null); }
-                    if nullish.undef { members.push(Ty::Undef); }
-                }
+                let nullish = t.nullish().unwrap_or_default();
+                if nullish.null { members.push(Ty::Null); }
+                if nullish.undef { members.push(Ty::Undef); }
                 members.sort();
                 members.dedup();
+                let collapsed = if !nullish.undef {
+                    self.collapse_json_document_sum(index, &members)
+                } else {
+                    None
+                };
                 self.a.sums[index as usize].members = members;
                 self.note_sum(index);
                 // A sum is the reservation itself, so the two are one type;
                 // anything else is what the reservation holds one of.
-                let answer = if matches!(t.inner(), Ty::Sum(_)) && !t.is_opt() { Ty::Sum(index) } else { t };
+                let answer = if let Some(cell) = collapsed {
+                    cell
+                } else if matches!(t.inner(), Ty::Sum(_)) && !t.is_opt() {
+                    Ty::Sum(index)
+                } else {
+                    t
+                };
                 if !key_unnamed
                     && !self.member_read_pending
                     && self.errors.len() == errs_before
@@ -5760,17 +5919,60 @@ impl<'a> Infer<'a> {
                 other => other.clone(),
             };
         }
-        let same_depth = self
+        fn ty_nest_depth(ty: &Ty, limit: u32) -> u32 {
+            if limit == 0 {
+                return 0;
+            }
+            match ty {
+                Ty::Opt(inner, _)
+                | Ty::Array(inner)
+                | Ty::Dict(inner)
+                | Ty::Set(inner)
+                | Ty::Promise(inner)
+                | Ty::Iter(inner)
+                | Ty::ArrayMin(inner, _) => 1 + ty_nest_depth(inner, limit - 1),
+                Ty::OpenTuple(o) => 1 + ty_nest_depth(&o.array, limit - 1),
+                Ty::Map(k, v) => 1 + ty_nest_depth(k, limit - 1).max(ty_nest_depth(v, limit - 1)),
+                Ty::Tuple(ts) => {
+                    1 + ts.iter().map(|t| ty_nest_depth(t, limit - 1)).max().unwrap_or(0)
+                }
+                _ => 0,
+            }
+        }
+        let same_active: Vec<u32> = self
             .active_generic_shapes
             .iter()
             .filter(|(f, n, _)| *f == from && n == name)
-            .count();
+            .map(|(_, _, idx)| *idx)
+            .collect();
+        let same_depth = same_active.len();
         let expanding_cycle = same_depth >= 1
             && id.2.iter().any(|arg| self.ty_mentions_active_shape(arg, 0));
-        if self.type_params.len() > 32 || same_depth >= 3 || expanding_cycle {
+        let growing_containers = same_depth >= 2 && {
+            let cur_depth = id.2.iter().map(|a| ty_nest_depth(a, 16)).max().unwrap_or(0);
+            let prev_depths: Vec<u32> = same_active
+                .iter()
+                .map(|idx| {
+                    self.a
+                        .shape_origin
+                        .get(idx)
+                        .map_or(0, |(_, args)| args.iter().map(|a| ty_nest_depth(a, 16)).max().unwrap_or(0))
+                })
+                .collect();
+            prev_depths.last().is_some_and(|&last| cur_depth > last)
+                && prev_depths.windows(2).any(|w| w[1] > w[0])
+        };
+        if self.type_params.len() > 32 || same_depth >= 6 || expanding_cycle || growing_containers {
             self.err(span, format!("`{name}` instantiates itself without end"));
             return Ty::Error;
         }
+        let arg_depth = self.type_params.len() + 1;
+        let own_any: Vec<(usize, String)> = self
+            .any_type_params
+            .iter()
+            .filter(|(d, _)| *d == arg_depth)
+            .map(|(_, n)| (1, n.clone()))
+            .collect();
         let idx = if let Some(existing) = reuse_idx {
             existing
         } else {
@@ -5797,8 +5999,10 @@ impl<'a> Infer<'a> {
             let save = self.file;
             let save_defining = self.defining_class.take();
             let save_class = self.cur_class.take();
+            let save_params = std::mem::replace(&mut self.type_params, vec![args.clone()]);
+            let save_any = std::mem::replace(&mut self.any_type_params, own_any.clone());
+            let save_erased_scope = self.erased_sig_scope.take();
             self.file = from;
-            self.type_params.push(args.clone());
             let outer_unfilled = std::mem::take(&mut self.base_unfilled);
             let outer_unnamed = std::mem::take(&mut self.key_unnamed);
             let outer_shape = self.cur_shape.replace(idx);
@@ -5820,7 +6024,9 @@ impl<'a> Infer<'a> {
             if let Some(signature) = &mut callable {
                 signature.properties = Some(idx);
                 self.instantiations.insert(id.clone(), Ty::Fn(Arc::new(signature.clone())));
+                self.in_progress_fields.push((idx, Vec::new()));
                 let fields = self.signature_fields_inner(&d.body.body, Some(signature));
+                self.in_progress_fields.pop();
                 signature.properties = if fields.is_empty() { None } else { Some(self.intern_shape(fields)) };
             }
             if let Some(f) = &mut callable
@@ -5842,7 +6048,9 @@ impl<'a> Infer<'a> {
             self.cur_shape = outer_shape;
             self.cur_class = save_class;
             self.defining_class = save_defining;
-            self.type_params.pop();
+            self.erased_sig_scope = save_erased_scope;
+            self.any_type_params = save_any;
+            self.type_params = save_params;
             self.file = save;
             let provisional = self.base_unfilled || self.key_unnamed;
             self.base_unfilled = outer_unfilled || self.base_unfilled;
@@ -5873,8 +6081,10 @@ impl<'a> Infer<'a> {
         let save = self.file;
         let save_defining = self.defining_class.take();
         let save_class = self.cur_class.take();
+        let save_params = std::mem::replace(&mut self.type_params, vec![args]);
+        let save_any = std::mem::replace(&mut self.any_type_params, own_any);
+        let save_erased_scope = self.erased_sig_scope.take();
         self.file = from;
-        self.type_params.push(args);
         // The bases, resolved here rather than refused. Inside the scope the
         // arguments were pushed into, because `interface Check<T> extends
         // Base<T>` binds its own `T` into the base, which is the whole reason
@@ -5891,7 +6101,9 @@ impl<'a> Infer<'a> {
                 let own_index = self.signature_index(&d.body.body);
                 let index_value = self.merge_index_value(own_index, inherited_index, d.span);
                 self.a.shapes[idx as usize].index_value = index_value.clone();
+                self.in_progress_fields.push((idx, inherited.clone()));
                 let own = self.in_type_container(|this| this.signature_fields(&d.body.body));
+                self.in_progress_fields.pop();
                 let brands = self.brands_of(&d.body.body);
                 self.cur_shape = outer;
                 // The base first, which is the order the declaration reads in
@@ -5932,14 +6144,16 @@ impl<'a> Infer<'a> {
         // moment it was asked for rather than what the declaration says, and
         // whoever asked this early undoes it so the walk builds it again.
         if self.base_unfilled || self.key_unnamed {
-            self.incomplete_instantiations.push(id.clone());
+            self.incomplete_instantiations.insert(id.clone());
             if let Some(log) = &mut self.fresh_instances {
                 log.push(id.clone());
             }
         }
         self.base_unfilled = outer_unfilled || self.base_unfilled;
         self.key_unnamed = outer_unnamed || self.key_unnamed;
-        self.type_params.pop();
+        self.erased_sig_scope = save_erased_scope;
+        self.any_type_params = save_any;
+        self.type_params = save_params;
         self.cur_class = save_class;
         self.defining_class = save_defining;
         self.file = save;
@@ -6480,11 +6694,13 @@ impl<'a> Infer<'a> {
         from: FileId,
         name: &str,
         body: &'a TSType<'a>,
+        span: Span,
     ) -> Option<Ty> {
         let key = (from, name.to_string());
         if !matches!(body, TSType::TSUnionType(_)) {
             return None;
         }
+        let existed = self.alias_unions.contains_key(&key);
         let idx = self.reserve_union(from, name);
         self.expanding.insert(key.clone());
         let save = self.file;
@@ -6494,20 +6710,65 @@ impl<'a> Infer<'a> {
         self.ns_scope = outer_scope;
         self.file = save;
         self.expanding.remove(&key);
-        self.recursed.remove(&key);
+        let did_recurse = self.recursed.remove(&key);
         let Ty::Union(built) = *t.inner() else {
+            if self.awaits_layouts(&t) && self.tagged_as_written(from, name, body) {
+                if !self.deferred_unions.iter().any(|u| u.at == idx) {
+                    self.deferred_unions.push(crate::infer::DeferredUnion {
+                        at: idx,
+                        from,
+                        name: name.to_string(),
+                        body,
+                        span,
+                    });
+                }
+                return Some(opt_if(Ty::Union(idx), t.nullish().unwrap_or_default()));
+            }
             if self.a.unions[idx as usize].members.is_empty() {
                 self.alias_unions.remove(&key);
             }
             return None;
         };
+        let nullish = t.nullish().unwrap_or_default();
+        if built != idx && !existed && !did_recurse {
+            if idx as usize + 1 == self.a.unions.len() {
+                self.a.unions.pop();
+            }
+            self.alias_unions.insert(key, built);
+            return Some(opt_if(Ty::Union(built), nullish));
+        }
         if built != idx {
             self.a.unions[idx as usize] = self.a.unions[built as usize].clone();
             if built as usize == self.a.unions.len() - 1 {
                 self.a.unions.pop();
             }
         }
-        Some(opt_if(Ty::Union(idx), t.nullish().unwrap_or_default()))
+        Some(opt_if(Ty::Union(idx), nullish))
+    }
+
+    fn collapse_json_document_sum(&mut self, idx: u32, members: &[Ty]) -> Option<Ty> {
+        let is_self = |e: &Ty| {
+            *e == Ty::Sum(idx)
+                || matches!(e, Ty::Opt(inner, n) if **inner == Ty::Sum(idx) && n.null && !n.undef)
+        };
+        let mut norm: Vec<Ty> = members
+            .iter()
+            .map(|m| match m {
+                Ty::Array(e) if is_self(e) => Ty::Array(Arc::new(Ty::Unknown)),
+                Ty::Dict(e) if is_self(e) => Ty::Dict(Arc::new(Ty::Unknown)),
+                other => other.clone(),
+            })
+            .collect();
+        norm.sort();
+        let mut want = crate::ty::unknown_members();
+        want.sort();
+        if norm == want {
+            let cell = Ty::Sum(self.cell_sum());
+            self.cells += 1;
+            Some(cell)
+        } else {
+            None
+        }
     }
 
     fn reserved_sum_pass(
@@ -6547,12 +6808,29 @@ impl<'a> Infer<'a> {
             self.plain_alias_sums.remove(&key);
             return None;
         }
+        let nullish = t.nullish().unwrap_or_default();
+        let mut folded = self.a.sums[built as usize].members.clone();
+        if nullish.null {
+            folded.push(Ty::Null);
+            folded.sort();
+            folded.dedup();
+        }
+        if let Some(Ty::Sum(cell)) = self.collapse_json_document_sum(idx, &folded) {
+            self.a.sums[idx as usize] = crate::infer::SumInfo { members: folded };
+            self.note_sum(idx);
+            self.plain_alias_sums.insert(key, cell);
+            return Some(if nullish.undef {
+                Ty::Sum(cell).opt_with(crate::ty::Nullish::UNDEF)
+            } else {
+                Ty::Sum(cell)
+            });
+        }
         if built != idx {
             let members = self.a.sums[built as usize].members.clone();
             self.a.sums[idx as usize] = crate::infer::SumInfo { members };
             self.note_sum(idx);
         }
-        Some(opt_if(Ty::Sum(idx), t.nullish().unwrap_or_default()))
+        Some(opt_if(Ty::Sum(idx), nullish))
     }
 
     /// The discriminated union an alias that names itself through a union
@@ -6656,6 +6934,105 @@ impl<'a> Infer<'a> {
         Some(ty)
     }
 
+    /// Close a plain type alias whose resolution hit a cycle back to itself:
+    /// settle on the JSON cell sum, a reserved discriminated union, or a
+    /// reserved sum. Shared by `resolve` and `lower` so indirectly cyclic
+    /// aliases (such as `MutableJson -> MutableJsonArray -> MutableJson`)
+    /// settle to the exact same representation regardless of entry path.
+    fn close_recursive_plain_alias(
+        &mut self,
+        from: FileId,
+        n: &str,
+        body: &'a TSType<'a>,
+        span: Span,
+        t: Ty,
+        cells: u32,
+    ) -> Option<Ty> {
+        let cell = self.cell_sum();
+        let is_cell = |x: &Ty| *x == Ty::Unknown || *x == Ty::Sum(cell);
+        let settled = self.cells > cells
+            && match &t {
+                Ty::Unknown => true,
+                Ty::Sum(i) => *i == cell,
+                Ty::Array(e) | Ty::Dict(e) => is_cell(e),
+                _ => false,
+            };
+        if settled {
+            let out = match t {
+                Ty::Unknown => Ty::Sum(cell),
+                Ty::Array(e) if *e == Ty::Unknown => Ty::Array(Arc::new(Ty::Sum(cell))),
+                Ty::Dict(e) if *e == Ty::Unknown => Ty::Dict(Arc::new(Ty::Sum(cell))),
+                other => other,
+            };
+            if out == Ty::Sum(cell) {
+                self.plain_alias_sums.insert((from, n.to_string()), cell);
+            }
+            return Some(out);
+        }
+        if let Some(u) = self.reserved_union_pass(from, n, body, span) {
+            return Some(u);
+        }
+        if self.awaits_layouts(&t) && self.tagged_as_written(from, n, body) {
+            let nullish = t.nullish().unwrap_or_default();
+            let fresh = !self.alias_unions.contains_key(&(from, n.to_string()));
+            let at = self.reserve_union(from, n);
+            if fresh {
+                self.deferred_unions.push(crate::infer::DeferredUnion {
+                    at,
+                    from,
+                    name: n.to_string(),
+                    body,
+                    span,
+                });
+            }
+            return Some(opt_if(Ty::Union(at), nullish));
+        }
+        self.reserved_sum_pass(from, n, body)
+    }
+
+    /// Resolve a plain type alias that hit a cycle during `lower_view`,
+    /// closing it through `decl.rs`'s single recursive-alias settlement path.
+    pub(super) fn resolve_recursive_plain_alias(
+        &mut self,
+        from: FileId,
+        n: &str,
+        body: &'a TSType<'a>,
+        span: Span,
+    ) -> Option<Ty> {
+        let key = (from, n.to_string());
+        if self.expanding.contains(&key) {
+            return None;
+        }
+        let mark = self.error_mark();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let res = if matches!(body, TSType::TSUnionType(_))
+            && self.tagged_as_written(from, n, body)
+            && let Some(u) = self.reserved_union_pass(from, n, body, span)
+        {
+            Some(u)
+        } else {
+            self.expanding.insert(key.clone());
+            let save = self.file;
+            let cells = self.cells;
+            self.file = from;
+            let outer = std::mem::replace(&mut self.ns_scope, ns_prefix(n));
+            let t = self.resolve(body);
+            self.ns_scope = outer;
+            self.file = save;
+            self.expanding.remove(&key);
+            if self.recursed.remove(&key) {
+                self.close_recursive_plain_alias(from, n, body, span, t, cells)
+            } else {
+                None
+            }
+        };
+        if res.is_none() || self.error_mark() != mark {
+            self.rollback_errors(mark);
+        }
+        self.quiet = quiet;
+        res
+    }
+
     pub(super) fn note_sum(&mut self, i: u32) {
         let members = self.a.sums[i as usize].members.clone();
         if members.is_empty() {
@@ -6669,8 +7046,12 @@ impl<'a> Infer<'a> {
     /// as `new (...) => name`.
     fn constructs_named(&self, key: &str, name: &str) -> bool {
         let Some((f, node, _)) = self.a.class_declarations.get(key) else { return false };
-        let unit = self.graph.unit(*f);
-        let Some(local) = unit.local_node_id(*node) else { return false };
+        self.constructs_named_decl(*f, *node, name)
+    }
+
+    pub(super) fn constructs_named_decl(&self, f: FileId, node: NodeId, name: &str) -> bool {
+        let unit = self.graph.unit(f);
+        let Some(local) = unit.local_node_id(node) else { return false };
         let nodes = unit.semantic.nodes();
         if !matches!(nodes.kind(local), oxc_ast::AstKind::Class(c) if c.r#type == ClassType::ClassExpression) {
             return false;
@@ -7043,11 +7424,80 @@ impl<'a> Infer<'a> {
         if let Some(direct) = self.try_direct_iterable_conditional(c) {
             return direct;
         }
+        if let Some(direct) = self.try_direct_keyof_never_conditional(c) {
+            return direct;
+        }
         let ty = self.checked_type_node(t);
         if ty == Ty::Never && self.erased_depth > 0 {
             return self.eval_erased_conditional_fallback(c, t);
         }
         ty
+    }
+
+    /// Resolve `keyof X extends never ? T : F` and `[keyof X] extends [never] ? T : F`
+    /// directly when `X` resolves to `never` or a concrete non-pending,
+    /// non-indexed shape/interface layout. Necessary because `raise_one` does not
+    /// raise 0-field `Ty::Shape` to `{}` (falling through to a string record whose
+    /// `keyof` is `string` instead of `never`).
+    fn try_direct_keyof_never_conditional(&mut self, c: &'a TSConditionalType<'a>) -> Option<Ty> {
+        fn unwrap_parens<'b>(mut t: &'b TSType<'b>) -> &'b TSType<'b> {
+            while let TSType::TSParenthesizedType(p) = t {
+                t = &p.type_annotation;
+            }
+            t
+        }
+        let (check, ext) = match (unwrap_parens(&c.check_type), unwrap_parens(&c.extends_type)) {
+            (TSType::TSTupleType(ct), TSType::TSTupleType(et))
+                if ct.element_types.len() == 1 && et.element_types.len() == 1 =>
+            {
+                (
+                    unwrap_parens(ct.element_types[0].as_ts_type()?),
+                    unwrap_parens(et.element_types[0].as_ts_type()?),
+                )
+            }
+            pair => pair,
+        };
+        if !matches!(ext, TSType::TSNeverKeyword(_)) {
+            return None;
+        }
+        let TSType::TSTypeOperatorType(op) = check else { return None };
+        if op.operator != TSTypeOperatorOperator::Keyof {
+            return None;
+        }
+        let mark = self.error_mark();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let target_ty = self.resolve(&op.type_annotation);
+        let errored = self.error_mark() != mark;
+        if errored {
+            self.rollback_errors(mark);
+        }
+        self.quiet = quiet;
+        if errored {
+            return None;
+        }
+        let is_empty = match &target_ty {
+            Ty::Never => true,
+            Ty::Shape(i) | Ty::Iface(i) => {
+                let i = *i;
+                let pending = self.interface_pending(i)
+                    || self.active_generic_shapes.iter().any(|(_, _, idx)| *idx == i)
+                    || self.deferred_joins.iter().any(|j| j.at == i);
+                if pending {
+                    return None;
+                }
+                let shape = self.a.shapes.get(i as usize)?;
+                if shape.index_value.is_some() {
+                    return None;
+                }
+                self.a.member_fields(&crate::mir::FieldOwner::Shape(i)).is_empty()
+            }
+            _ => return None,
+        };
+        Some(if is_empty {
+            self.resolve(&c.true_type)
+        } else {
+            self.resolve(&c.false_type)
+        })
     }
 
     fn try_direct_iterable_conditional(&mut self, c: &'a TSConditionalType<'a>) -> Option<Ty> {
@@ -7461,14 +7911,104 @@ impl<'a> Infer<'a> {
     /// Field modifiers preserve the existing layout; NonNullable normalizes
     /// the value domain before any field projection is considered.
     fn map_fields(&mut self, span: Span, name: &str, t: Ty) -> Ty {
+        self.map_fields_inner(span, name, t, true)
+    }
+
+    fn map_fields_inner(&mut self, span: Span, name: &str, t: Ty, allow_defer: bool) -> Ty {
         if name == "NonNullable" {
             return self.non_nullable(span, t);
         }
         if name == "Readonly" {
             return t;
         }
+        if name == "Partial"
+            && let Some(member_tys) = match t.inner() {
+                Ty::Union(u) => {
+                    let members = &self.a.unions[*u as usize].members;
+                    if members.is_empty() {
+                        if allow_defer {
+                            let at = self.a.shapes.len() as u32;
+                            self.a.shapes.push(Shape::default());
+                            self.deferred_joins.push(crate::infer::DeferredJoin {
+                                at,
+                                parts: vec![t.clone()],
+                                written: Vec::new(),
+                                span,
+                                file: self.file,
+                                mapped: Some(name.to_string()),
+                            });
+                            return Ty::Shape(at);
+                        }
+                        None
+                    } else {
+                        Some(members.iter().map(|(_, o)| self.a.member_ty(o)).collect::<Vec<_>>())
+                    }
+                }
+                Ty::Sum(_) => self.a.tagged_members(t.inner()).filter(|ms| {
+                    !ms.is_empty()
+                        && ms
+                            .iter()
+                            .all(|m| matches!(m.inner(), Ty::Shape(_) | Ty::Iface(_) | Ty::Class(_)))
+                }),
+                _ => None,
+            }
+        {
+            let any_pending = member_tys.iter().any(|m| match m.inner() {
+                Ty::Shape(i) | Ty::Iface(i) => self.interface_pending(*i),
+                Ty::Class(c) => self.class_pending(c),
+                _ => false,
+            });
+            if allow_defer && any_pending {
+                let at = self.a.shapes.len() as u32;
+                self.a.shapes.push(Shape::default());
+                self.deferred_joins.push(crate::infer::DeferredJoin {
+                    at,
+                    parts: vec![t.clone()],
+                    written: Vec::new(),
+                    span,
+                    file: self.file,
+                    mapped: Some(name.to_string()),
+                });
+                return Ty::Shape(at);
+            }
+            let mut order: Vec<String> = Vec::new();
+            let mut by_name: HashMap<String, Vec<Field>> = HashMap::default();
+            for member_ty in &member_tys {
+                let Some(members) = self.projection_members(member_ty) else {
+                    continue;
+                };
+                let materialized: Vec<Field> = members
+                    .into_iter()
+                    .map(|(mname, member)| member.materialize(mname))
+                    .collect();
+                for f in materialized {
+                    if !by_name.contains_key(&f.name) {
+                        order.push(f.name.clone());
+                    }
+                    by_name.entry(f.name.clone()).or_default().push(f);
+                }
+            }
+            let mut fields: Vec<Field> = Vec::with_capacity(order.len());
+            for fname in order {
+                let group = by_name.remove(&fname).unwrap();
+                let tys: Vec<Ty> = group.iter().map(|f| f.ty.clone()).collect();
+                let joined = self.join_types(tys).unwrap_or(Ty::Unknown);
+                let repr = if group.iter().all(|g| g.repr == group[0].repr && g.ty == joined) {
+                    group[0].repr
+                } else {
+                    Repr::F64
+                };
+                fields.push(Field {
+                    name: fname,
+                    ty: joined.opt(),
+                    repr,
+                    optional: true,
+                });
+            }
+            return Ty::Shape(self.intern_spelled(fields));
+        }
         if let Ty::Class(class) = t.inner() {
-            if self.class_pending(class) {
+            if allow_defer && self.class_pending(class) {
                 let at = self.a.shapes.len() as u32;
                 self.a.shapes.push(Shape::default());
                 self.deferred_joins.push(crate::infer::DeferredJoin {
@@ -7509,7 +8049,7 @@ impl<'a> Infer<'a> {
         // none of them answered `{}` for good: the layout is reserved here
         // and filled where an intersection of such an interface is, once
         // the interface is whole.
-        if self.interface_pending(*i) {
+        if allow_defer && self.interface_pending(*i) {
             let at = self.a.shapes.len() as u32;
             self.a.shapes.push(Shape::default());
             self.deferred_joins.push(crate::infer::DeferredJoin {
@@ -7658,6 +8198,18 @@ impl<'a> Infer<'a> {
         // nothing of `T`, and `Pick` of it is `T`.
         if matches!(k.inner(), Ty::Str) {
             return if name == "Pick" { t } else { Ty::Shape(self.intern_shape(Vec::new())) };
+        }
+        if self.erased_depth > 0
+            && match k.inner() {
+                Ty::Num | Ty::Symbol => true,
+                Ty::Sum(s) => {
+                    let ms = &self.a.sums[*s as usize].members;
+                    !ms.is_empty() && ms.iter().all(|m| matches!(m, Ty::Str | Ty::Num | Ty::Symbol))
+                }
+                _ => false,
+            }
+        {
+            return t;
         }
         let Some(keys) = k.string_literals() else {
             self.err(span, format!("`{name}` needs literal keys; `{}` is not a set of them", self.a.show(&k)));
@@ -8825,6 +9377,58 @@ impl<'a> Infer<'a> {
         name: &str, home: FileId,
     ) -> Ty { self.type_ref_with_params(span, targs, name, home, false) }
 
+    /// A generic interface beside a `const` of its name holding a generic class
+    /// declared as that interface's constructor whose type parameters are all
+    /// self-erased (e.g. `const Union: new <A extends AST = AST>(...) => Union<A> = class ...`):
+    /// route to the canonical class instantiation rather than the interface layout.
+    /// Non-erased pairs (e.g. `Transformation`, `Filter`, `FilterGroup`) return
+    /// `None` so they stay on the normal `Ty::Iface` (`self.instantiate`) path.
+    pub(super) fn self_erased_generic_class(
+        &mut self,
+        span: Span,
+        file: FileId,
+        name: &str,
+        written: TypeArgs<'_, 'a>,
+    ) -> Option<Ty> {
+        let f = file as usize;
+        if !self.generic_shapes[f].contains_key(name) {
+            return None;
+        }
+        let mut gc = self.generic_classes[f].get(name)?.clone();
+        if !self.constructs_named_decl(gc.file, gc.decl.node_id(), name) {
+            return None;
+        }
+        if let Some((_, iface)) = self.generic_shapes[f].get(name).copied()
+            && let Some(ps) = &iface.type_parameters
+        {
+            let iface_params = type_params_of(ps);
+            for (gp, ip) in gc.params.iter_mut().zip(&iface_params) {
+                if gp.default.is_none() {
+                    gp.default = ip.default;
+                }
+                if gp.constraint.is_none() {
+                    gp.constraint = ip.constraint;
+                }
+            }
+        }
+        if !self.all_params_self_erased(&gc) {
+            return None;
+        }
+        let defer = self.class_depth > 0;
+        if defer {
+            self.reading_callables += 1;
+        }
+        let out = self
+            .bind_type_args(span, name, gc.file, &gc.params, written)
+            .and_then(|args| self.instantiate_class(span, &gc, args, false))
+            .map(Ty::Class)
+            .unwrap_or(Ty::Error);
+        if defer {
+            self.reading_callables -= 1;
+        }
+        Some(out)
+    }
+
     pub(super) fn type_ref_with_params(
         &mut self, span: Span, targs: Option<&'a TSTypeParameterInstantiation<'a>>,
         name: &str, home: FileId, parameters: bool,
@@ -8849,6 +9453,11 @@ impl<'a> Infer<'a> {
                     Some(a) => a.params.iter().collect(),
                     None => Vec::new(),
                 };
+                if let Some(t) =
+                    self.self_erased_generic_class(span, home, &n, TypeArgs::Written(&written))
+                {
+                    return t;
+                }
                 return self.instantiate(&n, span, TypeArgs::Written(&written), home);
             }
             if let Some(k) = self.a.enum_scope[file].get(&n) {
@@ -8933,15 +9542,33 @@ impl<'a> Infer<'a> {
                 // memo the arms are rebuilt against a reservation that is
                 // empty the first time and full afterwards, and the same alias
                 // reads as two types.
-                if let Some(i) = self.alias_unions.get(&(from, n.clone()))
-                    && !self.a.unions[*i as usize].members.is_empty()
+                if let Some(&i) = self.alias_unions.get(&(from, n.clone()))
+                    && (!self.a.unions[i as usize].members.is_empty()
+                        || self.deferred_unions.iter().any(|u| u.at == i))
                 {
-                    return Ty::Union(*i);
+                    let mut nullish = crate::ty::Nullish::default();
+                    if let TSType::TSUnionType(u) = body {
+                        for m in &u.types {
+                            match m {
+                                TSType::TSNullKeyword(_) => nullish.null = true,
+                                TSType::TSUndefinedKeyword(_) => nullish.undef = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    return opt_if(Ty::Union(i), nullish);
                 }
                 if let Some(i) = self.plain_alias_sums.get(&(from, n.clone()))
                     && !self.a.sums[*i as usize].members.is_empty()
                 {
                     return Ty::Sum(*i);
+                }
+                if !self.expanding.contains(&(from, n.clone()))
+                    && matches!(body, TSType::TSUnionType(_))
+                    && self.tagged_as_written(from, &n, body)
+                    && let Some(u) = self.reserved_union_pass(from, &n, body, span)
+                {
+                    return u;
                 }
                 if !self.expanding.insert((from, n.clone())) {
                     self.recursed.insert((from, n.clone()));
@@ -8974,71 +9601,8 @@ impl<'a> Infer<'a> {
                 if !self.recursed.remove(&(from, n.clone())) {
                     return self.union_awaiting_interfaces(from, &n, body, span, t);
                 }
-                // Named itself, so what it settled on decides it. A union
-                // in the cycle reaching `unknown` is what says the shapes
-                // are the ones the cell tags, and this alias's own answer
-                // is then the cell or one of the two containers over it.
-                // `type Loop = Loop[]` closes no union and settles on
-                // nothing, and answering `unknown[]` for it would accept
-                // `[5]`, which `tsc` rejects.
-                // The reservation, where the cycle went through one. What
-                // the body settled on is the answer, and it is written into
-                // the slot the occurrences already stand for, so the two are
-                // one type rather than two with the same members.
-                let cell = self.cell_sum();
-                let is_cell = |x: &Ty| *x == Ty::Unknown || *x == Ty::Sum(cell);
-                let settled = self.cells > cells
-                    && match &t {
-                        Ty::Unknown => true,
-                        Ty::Sum(i) => *i == cell,
-                        Ty::Array(e) | Ty::Dict(e) => is_cell(e),
-                        _ => false,
-                    };
-                if settled {
-                    // The occurrence that stood for the cell was answered
-                    // `unknown` before the cycle had settled, so the answer
-                    // is written back at the type it turned out to be. The
-                    // two differ by the described box and that difference
-                    // is the whole point.
-                    return match t {
-                        Ty::Unknown => Ty::Sum(cell),
-                        Ty::Array(e) if *e == Ty::Unknown => {
-                            Ty::Array(Arc::new(Ty::Sum(cell)))
-                        }
-                        Ty::Dict(e) if *e == Ty::Unknown => {
-                            Ty::Dict(Arc::new(Ty::Sum(cell)))
-                        }
-                        other => other,
-                    };
-                }
-                // The cell is not the only thing a cycle can close on. A
-                // union of layouts is a layout, so an alias that is one has
-                // something to reserve: the discriminated union itself,
-                // filled once the members are known, exactly as `instantiate`
-                // reserves a generic interface's shape before its fields. It
-                // is a second pass rather than the first, because the
-                // occurrence has to stand for the cell to close a cycle on
-                // one and cannot stand for both at once.
-                if let Some(u) = self.reserved_union_pass(from, &n, body) {
-                    return u;
-                }
-                if self.awaits_layouts(&t) && self.tagged_as_written(from, &n, body) {
-                    let nullish = t.nullish().unwrap_or_default();
-                    let fresh = !self.alias_unions.contains_key(&(from, n.clone()));
-                    let at = self.reserve_union(from, &n);
-                    if fresh {
-                        self.deferred_unions.push(crate::infer::DeferredUnion {
-                            at,
-                            from,
-                            name: n.clone(),
-                            body,
-                            span,
-                        });
-                    }
-                    return opt_if(Ty::Union(at), nullish);
-                }
-                if let Some(s) = self.reserved_sum_pass(from, &n, body) {
-                    return s;
+                if let Some(closed) = self.close_recursive_plain_alias(from, &n, body, span, t, cells) {
+                    return closed;
                 }
                 self.err(
                     span,
@@ -9329,11 +9893,15 @@ impl<'a> Infer<'a> {
                 // its own keeps it.
                 if ns.name == "globalThis" && self.sym_of(ns).is_none() {
                     let name = q.right.name.as_str();
+                    let written: Vec<&'a TSType<'a>> =
+                        targs.map(|a| a.params.iter().collect()).unwrap_or_default();
+                    if let Some(t) = self.builtin_named(span, name, &mut TypeArgs::Written(&written)) {
+                        return t;
+                    }
                     // Past a declaration of the module's own under the same
                     // name, which is the case the prefix is written for:
                     // Hono's `ResponseInit<T>` beside the platform's.
-                    if targs.is_none()
-                        && self.sem().scoping().get_root_binding(name.into()).is_some()
+                    if self.sem().scoping().get_root_binding(name.into()).is_some()
                         && let Some(global) = self.platform_type(name, span)
                     {
                         return global;
@@ -9686,9 +10254,14 @@ impl<'a> Infer<'a> {
                     }
                     if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
                         && let Some(dep) = self.type_query_module(&qn.left)
-                        && let Some(t) = self.module_member_query(dep, qn.right.name.as_str(), q.span)
                     {
-                        return t;
+                        let written: Vec<Ty> = match &q.type_arguments {
+                            Some(arguments) => arguments.params.iter().map(|t| self.resolve(t)).collect(),
+                            None => Vec::new(),
+                        };
+                        if let Some(t) = self.module_member_query(dep, qn.right.name.as_str(), q.span, written) {
+                            return t;
+                        }
                     }
                     // `typeof import("node:util").styleText`: the same member,
                     // of a module named where it is asked about rather than
@@ -9703,10 +10276,14 @@ impl<'a> Infer<'a> {
                             .dep(spec)
                             .filter(|d| matches!(d, Dep::File(_) | Dep::Builtin(_)))
                             .or_else(|| crate::api::normalise_specifier(spec).map(Dep::Builtin));
-                        if let Some(dep) = dep
-                            && let Some(t) = self.module_member_query(dep, member.name.as_str(), q.span)
-                        {
-                            return t;
+                        if let Some(dep) = dep {
+                            let written: Vec<Ty> = match &q.type_arguments {
+                                Some(arguments) => arguments.params.iter().map(|t| self.resolve(t)).collect(),
+                                None => Vec::new(),
+                            };
+                            if let Some(t) = self.module_member_query(dep, member.name.as_str(), q.span, written) {
+                                return t;
+                            }
                         }
                     }
                     if let TSTypeQueryExprName::QualifiedName(qn) = &q.expr_name
@@ -9776,6 +10353,20 @@ impl<'a> Infer<'a> {
             TSType::TSTypeOperatorType(o)
                 if o.operator == TSTypeOperatorOperator::Keyof =>
             {
+                let mut inner_ann = &o.type_annotation;
+                while let TSType::TSParenthesizedType(p) = inner_ann {
+                    inner_ann = &p.type_annotation;
+                }
+                let is_type_param_ref = matches!(
+                    inner_ann,
+                    TSType::TSTypeReference(r)
+                        if r.type_arguments.is_none()
+                            && matches!(
+                                &r.type_name,
+                                TSTypeName::IdentifierReference(id)
+                                    if self.type_params.iter().any(|s| s.contains_key(id.name.as_str()))
+                            )
+                );
                 let t = self.resolve(&o.type_annotation);
                 if matches!(t, Ty::Indexed { .. }) {
                     let mut members = UnionParts::default();
@@ -9831,12 +10422,26 @@ impl<'a> Infer<'a> {
                     // property. That is what an erased type parameter reaches,
                     // `[K in keyof T]` over one being how a library writes a
                     // mapped type it means to hold nothing.
+                    Ty::Unknown
+                        if self.erased_depth > 0
+                            && self.in_mapped_constraint == 0
+                            && is_type_param_ref =>
+                    {
+                        self.property_key_ty(o.span)
+                    }
                     Ty::Unknown | Ty::Never | Ty::Fn(_) => Ty::Never,
                     Ty::Sum(i)
                         if crate::ty::object_members() == self.a.sums[*i as usize].members
                             || crate::ty::non_nullish_members() == self.a.sums[*i as usize].members =>
                     {
-                        Ty::Never
+                        if self.erased_depth > 0
+                            && self.in_mapped_constraint == 0
+                            && is_type_param_ref
+                        {
+                            self.property_key_ty(o.span)
+                        } else {
+                            Ty::Never
+                        }
                     }
                     // `keyof (A | B)` is the keys every member has, which is
                     // `tsc`'s `keyof A & keyof B`: a record's keys are every
@@ -13377,11 +13982,21 @@ impl<'a> Infer<'a> {
                                 rest: f.params.rest.is_some(),
                                 ret,
                             };
+                            let key = format!("{name}.static.{mname}");
+                            let gm = self.generic_member(
+                                f.type_parameters.as_deref(),
+                                &f.params,
+                                f.return_type.as_deref().map(|r| &r.type_annotation),
+                            );
                             self.a
                                 .overloads
-                                .entry(format!("{name}.static.{mname}"))
+                                .entry(key.clone())
                                 .or_default()
                                 .push(over);
+                            self.generic_overloads
+                                .entry(key)
+                                .or_default()
+                                .push(gm);
                             continue;
                         }
                         let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
@@ -13486,7 +14101,14 @@ impl<'a> Infer<'a> {
                                     ret,
                                     predicate,
                                 };
-                                self.a.overloads.entry(format!("{name}.{mname}")).or_default().push(over);
+                                let key = format!("{name}.{mname}");
+                                let gm = self.generic_member(
+                                    f.type_parameters.as_deref(),
+                                    &f.params,
+                                    f.return_type.as_deref().map(|r| &r.type_annotation),
+                                );
+                                self.a.overloads.entry(key.clone()).or_default().push(over);
+                                self.generic_overloads.entry(key).or_default().push(gm);
                                 continue;
                             }
                             if let Some(mname) = self.key_name(&m.key) {
@@ -13556,11 +14178,16 @@ impl<'a> Infer<'a> {
                                         ret: Ty::Class(name.to_string()),
                                         predicate: None,
                                     };
+                                    let key = format!("{name}.constructor");
                                     self.a
                                         .overloads
-                                        .entry(format!("{name}.constructor"))
+                                        .entry(key.clone())
                                         .or_default()
                                         .push(over);
+                                    self.generic_overloads
+                                        .entry(key)
+                                        .or_default()
+                                        .push(None);
                                     continue;
                                 }
                                 // A parameter written `public`, `private`,
@@ -13643,11 +14270,21 @@ impl<'a> Infer<'a> {
                                             rest: f.params.rest.is_some(),
                                             ret: ret.clone(),
                                         };
+                                        let key = format!("{name}.{mname}");
+                                        let gm = self.generic_member(
+                                            f.type_parameters.as_deref(),
+                                            &f.params,
+                                            f.return_type.as_deref().map(|r| &r.type_annotation),
+                                        );
                                         self.a
                                             .overloads
-                                            .entry(format!("{name}.{mname}"))
+                                            .entry(key.clone())
                                             .or_default()
                                             .push(over);
+                                        self.generic_overloads
+                                            .entry(key)
+                                            .or_default()
+                                            .push(gm);
                                         continue;
                                     }
                                     if m.optional {
@@ -14466,8 +15103,33 @@ impl<'a> Infer<'a> {
         // call even though there are no parameters to inherit.
         c.has_ctor = c.has_ctor || b.has_ctor;
         if c.ctor.is_none() {
-            c.constructor_surface = self.a.class_base_signatures.get(name).cloned()
-                .or_else(|| b.constructor_surface.clone());
+            c.constructor_surface = if let Some(mut surface) = self.a.class_base_signatures.get(name).cloned() {
+                if let Some(base_ctor) = &b.ctor {
+                    let mut min = surface.required_count();
+                    for (i, p) in surface.params.iter_mut().enumerate() {
+                        if *p == Ty::Void
+                            && let Some(bp) = base_ctor.get(i)
+                            && *bp != Ty::Void
+                        {
+                            *p = bp.clone();
+                        }
+                    }
+                    if min < b.ctor_min {
+                        let all_accept_undef = (min..b.ctor_min).all(|i| {
+                            base_ctor.get(i).is_some_and(|bp| {
+                                bp.is_opt() || matches!(bp, Ty::Unknown | Ty::Any | Ty::Void | Ty::Undef)
+                            })
+                        });
+                        if !all_accept_undef {
+                            min = b.ctor_min;
+                        }
+                    }
+                    surface.min_args = surface.min_args.min(min);
+                }
+                Some(surface)
+            } else {
+                b.constructor_surface.clone()
+            };
             if let Some(signature) = &mut c.constructor_surface {
                 signature.callable_constructor = false;
             }
@@ -15957,7 +16619,13 @@ impl<'a> Infer<'a> {
                         }
                     },
                 };
-                self.a.overloads.entry(key).or_default().push(over);
+                let gm = self.generic_member(
+                    f.type_parameters.as_deref(),
+                    &f.params,
+                    f.return_type.as_deref().map(|r| &r.type_annotation),
+                );
+                self.a.overloads.entry(key.clone()).or_default().push(over);
+                self.generic_overloads.entry(key).or_default().push(gm);
                 continue;
             }
             // A generic function has no signature until a call site says what
@@ -18609,6 +19277,12 @@ impl<'a> Infer<'a> {
             // it came from `typeof C`, an alias, or a generic argument.
             "InstanceType" | "ConstructorParameters" => {
                 let t = self.type_arg(span, &n, args, 0);
+                if n == "InstanceType"
+                    && let Ty::Module(Dep::Builtin(name)) = t.inner()
+                    && let Some(inst) = crate::ty::builtin_ctor_instance(name)
+                {
+                    return Some(inst);
+                }
                 let Ty::Fn(sig) = t.inner() else {
                     self.err(span, format!("`{n}` needs a construct signature"));
                     return Some(Ty::Error);

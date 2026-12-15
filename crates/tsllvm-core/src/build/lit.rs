@@ -213,7 +213,7 @@ impl<'a> Builder<'a> {
             // global object may be what did.
             Ty::Dict(e) => (**e != Ty::Unknown && **e != Ty::Any)
                 || self.a.described.contains(&Ty::Module(Dep::Builtin("globalThis")))
-                || self.a.described.iter().any(|t| matches!(t, Ty::Shape(_))),
+                || self.a.described.iter().any(|t| matches!(t, Ty::Shape(_) | Ty::Class(_))),
             Ty::Shape(i) => !self.a.shapes[*i as usize].iface,
             Ty::Union(_) | Ty::Arguments => true,
             Ty::Gen(y, ..) => matches!(y.inner(), Ty::Unknown | Ty::Any),
@@ -425,14 +425,31 @@ impl<'a> Builder<'a> {
 
     fn unknown_record_as(&mut self, value: &Operand, elem: &Ty) -> R<Operand> {
         let slots = Ty::Dict(Arc::new(Ty::Unknown));
+        let cells = matches!(elem, Ty::Unknown | Ty::Any);
+        let global = Ty::Module(Dep::Builtin("globalThis"));
+        let has_global = self.a.described.contains(&global);
+        let has_boxed = self.a.described.iter().any(|t| matches!(t, Ty::Shape(_) | Ty::Class(_)));
+        let wanted = Ty::Dict(Arc::new(elem.clone()));
+
+        if !has_global && !has_boxed {
+            self.narrow_guard(value, &Ty::Unknown, &slots);
+            let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
+            let source = self.into_temp(source, slots, Repr::F64);
+            return if cells { Ok(source) } else { self.record_typed(&source, elem) };
+        }
+
+        let out = self.temp(wanted, Repr::F64);
+        let join = self.fresh();
+
         // The global object, boxed where a program wrote `globalThis as
         // unknown`, is read as the record of the names it has.
-        let global = Ty::Module(Dep::Builtin("globalThis"));
-        if self.a.described.contains(&global) {
-            let wanted = Ty::Dict(Arc::new(elem.clone()));
-            let out = self.temp(wanted, Repr::F64);
-            let (is, other, join) = (self.fresh(), self.fresh(), self.fresh());
-            let test = RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(global), tag: self.desc_tag(&Ty::Unknown) };
+        if has_global {
+            let (is, other) = (self.fresh(), self.fresh());
+            let test = RValue::DescIs {
+                value: value.clone(),
+                ask: crate::mir::DescAsk::Exact(global),
+                tag: self.desc_tag(&Ty::Unknown),
+            };
             let cond = self.into_temp(test, Ty::Bool, Repr::Int);
             self.terminate(Term::If { cond, then: is, else_: other });
             self.start(is);
@@ -440,27 +457,16 @@ impl<'a> Builder<'a> {
             self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(record)));
             self.terminate(Term::Goto(join));
             self.start(other);
-            self.narrow_guard(value, &Ty::Unknown, &slots);
-            let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
-            let source = self.into_temp(source, slots, Repr::F64);
-            let copied = self.record_typed(&source, elem)?;
-            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
-            self.terminate(Term::Goto(join));
-            self.start(join);
-            return Ok(Operand::Copy(Place::Local(out)));
         }
-        // An object the program made, boxed as its layout, is the record of
-        // its fields, a copy as a layout read as a record is: `opts as
-        // Record<string, unknown>` after the options crossed an `unknown`.
-        // A record is itself where its slots are cells.
-        let cells = matches!(elem, Ty::Unknown | Ty::Any);
-        let boxed: Vec<Ty> = self.a.described.iter().filter(|t| matches!(t, Ty::Shape(_))).cloned().collect();
-        if !boxed.is_empty()
+
+        // An object the program made, boxed as its layout or class, is the
+        // record of its fields, a copy as a layout read as a record is:
+        // `opts as Record<string, unknown>` after the options crossed an
+        // `unknown`. A record is itself where its slots are cells.
+        if has_boxed
             && let Some(is_record) = self.narrow_test(value, &Ty::Unknown, &slots)
         {
-            let wanted = Ty::Dict(Arc::new(elem.clone()));
-            let out = self.temp(wanted, Repr::F64);
-            let (record, other, join) = (self.fresh(), self.fresh(), self.fresh());
+            let (record, other) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: is_record, then: record, else_: other });
             self.start(record);
             let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
@@ -470,7 +476,11 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(other);
             let fields = self.boxed_fields(value);
-            let given = self.into_temp(RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
+            let given = self.into_temp(
+                RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
             let (found, none) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond: given, then: found, else_: none });
             self.start(found);
@@ -486,10 +496,15 @@ impl<'a> Builder<'a> {
             self.start(join);
             return Ok(Operand::Copy(Place::Local(out)));
         }
+
         self.narrow_guard(value, &Ty::Unknown, &slots);
         let source = self.sum_get(&Ty::Unknown, &slots, value.clone());
         let source = self.into_temp(source, slots, Repr::F64);
-        self.record_typed(&source, elem)
+        let copied = if cells { source } else { self.record_typed(&source, elem)? };
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(copied)));
+        self.terminate(Term::Goto(join));
+        self.start(join);
+        Ok(Operand::Copy(Place::Local(out)))
     }
 
     /// The record of a boxed layout's fields, or of a boxed instance's own
@@ -4169,10 +4184,30 @@ impl<'a> Builder<'a> {
         // built where the value is that member: the source is read once and
         // what the literal writes after it is lowered under each arm.
         if let Some(made) = self.a.spread_members.get(&node).cloned() {
-            let Some((at_spread, sp)) = o.properties.iter().enumerate().find_map(|(i, p)| match p {
-                ObjectPropertyKind::SpreadProperty(sp) => Some((i, sp)),
-                _ => None,
-            }) else {
+            let Some((at_spread, sp)) = o
+                .properties
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| match p {
+                    ObjectPropertyKind::SpreadProperty(sp)
+                        if !self.a.is_conditional_spread(self.scope, sp.argument.node_id())
+                            && !self.a.is_dynamic_spread(self.scope, sp.argument.node_id())
+                            && self
+                                .a
+                                .layout_members(self.node_ty(sp.argument.node_id()).inner())
+                                .is_some() =>
+                    {
+                        Some((i, sp))
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    o.properties.iter().enumerate().find_map(|(i, p)| match p {
+                        ObjectPropertyKind::SpreadProperty(sp) => Some((i, sp)),
+                        _ => None,
+                    })
+                })
+            else {
                 return err(self.file, o.span, "a literal spreading a union has a spread");
             };
             let (rv, sty, sr) = self.expr(&sp.argument)?;
@@ -4333,7 +4368,8 @@ impl<'a> Builder<'a> {
                 let ObjectPropertyKind::SpreadProperty(sp) = prop else {
                     return err(self.file, o.span, "this object literal entry is not supported yet in the MIR builder");
                 };
-                if self.a.is_dynamic_spread(self.scope, sp.argument.node_id()) {
+                let is_given = given.as_ref().is_some_and(|g| at_prop == g.at);
+                if !is_given && self.a.is_dynamic_spread(self.scope, sp.argument.node_id()) {
                     // The order such a value's properties land in is the
                     // value's, which a layout's list cannot be told ahead of
                     // the run and its record can.
@@ -4349,7 +4385,7 @@ impl<'a> Builder<'a> {
                     came.push(crate::build::open::Came::Record(given));
                     continue;
                 }
-                if self.a.is_conditional_spread(self.scope, sp.argument.node_id()) {
+                if !is_given && self.a.is_conditional_spread(self.scope, sp.argument.node_id()) {
                     self.conditional_spread(sp, &shape, &mut values, &mut spread, &mut steps)?;
                     continue;
                 }

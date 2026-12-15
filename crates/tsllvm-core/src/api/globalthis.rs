@@ -54,5 +54,9 @@ members! {
             Lower::Custom(crate::build::lower::globals::call);
         opt0 Boolean(Unknown) -> Bool value crate::build::lower::globals::boolean_value =
             Lower::Custom(crate::build::lower::globals::call);
+        opt0 String(Unknown) -> Str value crate::build::lower::globals::string_value =
+            Lower::Custom(crate::build::lower::globals::call);
+        opt0 Number(Unknown) -> Num value crate::build::lower::globals::number_value =
+            Lower::Custom(crate::build::lower::globals::call);
     }
 }

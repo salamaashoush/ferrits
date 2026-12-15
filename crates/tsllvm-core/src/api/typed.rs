@@ -42,7 +42,33 @@ impl Ret for Typed<'_> {
     fn show(&self, t: &Ty) -> String { self.a.show(t).to_string() }
     fn keys_of(&self, shape: u32) -> Vec<String> { self.a.shapes[shape as usize].keys.clone() }
     fn has_class(&self, name: &str) -> bool { self.a.classes.contains_key(name) }
-    fn intern_shape(&mut self, _: Vec<Field>) -> u32 {
+    fn intern_record(&mut self, name: &str, fields: Vec<Field>) -> u32 {
+        if let Some(Ty::Shape(id)) = record::interned(&self.a.shapes, name) {
+            return id;
+        }
+        self.intern_shape(fields)
+    }
+    fn intern_shape(&mut self, mut fields: Vec<Field>) -> u32 {
+        fields.sort_by(|a, b| a.name.cmp(&b.name));
+        let matches = |sh: &crate::infer::Shape| {
+            !sh.iface
+                && !sh.null_proto
+                && sh.brands.is_empty()
+                && sh.index_value.is_none()
+                && sh.fields.len() == fields.len()
+                && sh.fields.iter().zip(&fields).all(|(a, b)| {
+                    a.name == b.name && a.ty == b.ty && a.optional == b.optional
+                })
+        };
+        if let Some(id) = self
+            .a
+            .shapes
+            .iter()
+            .position(|sh| sh.name.is_none() && matches(sh))
+            .or_else(|| self.a.shapes.iter().position(matches))
+        {
+            return id as u32;
+        }
         self.made = true;
         0
     }
@@ -50,7 +76,28 @@ impl Ret for Typed<'_> {
         self.made = true;
         0
     }
-    fn intern_sum(&mut self, _: Vec<Ty>) -> Ty {
+    fn intern_sum(&mut self, mut members: Vec<Ty>) -> Ty {
+        let has_bool = members.contains(&Ty::Bool)
+            || (members.contains(&Ty::BoolLit(true)) && members.contains(&Ty::BoolLit(false)));
+        if has_bool {
+            members.retain(|m| !matches!(m, Ty::BoolLit(_)));
+            if !members.contains(&Ty::Bool) {
+                members.push(Ty::Bool);
+            }
+        }
+        members.sort();
+        members.dedup();
+        if let Some(id) = self.a.sums.iter().position(|s| s.members == members) {
+            return Ty::Sum(id as u32);
+        }
+        if !self.a.viewed.is_empty() {
+            let mut viewed: Vec<Ty> = members.iter().map(|m| self.a.viewed_ty(m)).collect();
+            viewed.sort();
+            viewed.dedup();
+            if let Some(id) = self.a.sums.iter().position(|s| s.members == viewed) {
+                return Ty::Sum(id as u32);
+            }
+        }
         self.made = true;
         Ty::Void
     }

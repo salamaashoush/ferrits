@@ -7,6 +7,144 @@ use super::*;
 /// One pass over the program that answers the bodies it built.
 type Stage<'a> = fn(&mut Builder<'a>) -> R<Vec<Body>>;
 
+/// A top-level `const` / `export const` declaration in a `"sideEffects": false`
+/// package whose MIR body is lowered on demand during `settle_live_witnesses`
+/// only once live code reads one of its module globals.
+struct PendingLazyInit {
+    name: String,
+    file: FileId,
+    stmt_idx: usize,
+    globals: Vec<String>,
+    body_idx: Option<usize>,
+}
+
+#[derive(Default)]
+struct PendingLazyState {
+    /// For each split `"sideEffects": false` file already processed, the
+    /// source-ordered list of init bodies (`ts.init.file.<f>.<k>` and
+    /// `ts.init.g.<f>.<idx>`) called by `main` / `worker.N`.
+    file_calls: HashMap<FileId, Vec<String>>,
+    /// Deferred per-statement initialisers awaiting demand in `settle_live_witnesses`.
+    pending: Vec<PendingLazyInit>,
+}
+
+fn walk_binding_idents<'b>(pat: &'b BindingPattern<'b>, out: &mut Vec<&'b BindingIdentifier<'b>>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => out.push(id),
+        BindingPattern::ObjectPattern(o) => {
+            for p in &o.properties {
+                walk_binding_idents(&p.value, out);
+            }
+            if let Some(r) = &o.rest {
+                walk_binding_idents(&r.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(a) => {
+            for el in a.elements.iter().flatten() {
+                walk_binding_idents(el, out);
+            }
+            if let Some(r) = &a.rest {
+                walk_binding_idents(&r.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(a) => walk_binding_idents(&a.left, out),
+    }
+}
+
+fn walk_hoisted_vars_in<'b>(stmts: &'b [Statement<'b>], out: &mut Vec<&'b VariableDeclaration<'b>>) {
+    for s in stmts {
+        match s {
+            Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Var => out.push(d),
+            Statement::BlockStatement(b) => walk_hoisted_vars_in(&b.body, out),
+            Statement::IfStatement(i) => {
+                walk_hoisted_vars_in(std::slice::from_ref(&i.consequent), out);
+                if let Some(alt) = &i.alternate {
+                    walk_hoisted_vars_in(std::slice::from_ref(alt), out);
+                }
+            }
+            Statement::ForStatement(fs) => {
+                if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(d)) = &fs.init
+                    && d.kind == VariableDeclarationKind::Var
+                {
+                    out.push(d);
+                }
+                walk_hoisted_vars_in(std::slice::from_ref(&fs.body), out);
+            }
+            Statement::ForInStatement(fi) => {
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &fi.left
+                    && d.kind == VariableDeclarationKind::Var
+                {
+                    out.push(d);
+                }
+                walk_hoisted_vars_in(std::slice::from_ref(&fi.body), out);
+            }
+            Statement::ForOfStatement(fo) => {
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &fo.left
+                    && d.kind == VariableDeclarationKind::Var
+                {
+                    out.push(d);
+                }
+                walk_hoisted_vars_in(std::slice::from_ref(&fo.body), out);
+            }
+            Statement::WhileStatement(w) => walk_hoisted_vars_in(std::slice::from_ref(&w.body), out),
+            Statement::DoWhileStatement(dw) => walk_hoisted_vars_in(std::slice::from_ref(&dw.body), out),
+            Statement::TryStatement(t) => {
+                walk_hoisted_vars_in(&t.block.body, out);
+                if let Some(h) = &t.handler {
+                    walk_hoisted_vars_in(&h.body.body, out);
+                }
+                if let Some(fin) = &t.finalizer {
+                    walk_hoisted_vars_in(&fin.body, out);
+                }
+            }
+            Statement::SwitchStatement(sw) => {
+                for c in &sw.cases {
+                    walk_hoisted_vars_in(&c.consequent, out);
+                }
+            }
+            Statement::LabeledStatement(l) => walk_hoisted_vars_in(std::slice::from_ref(&l.body), out),
+            _ => {}
+        }
+    }
+}
+
+/// Whether `expr` evaluates a `ClassExpression` directly during top-level
+/// initialisation (classes inside nested functions/arrows run only when called).
+fn expr_contains_class(expr: &Expression<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Finder(bool);
+    impl<'a> Visit<'a> for Finder {
+        fn visit_class(&mut self, _: &Class<'a>) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    let mut f = Finder(false);
+    f.visit_expression(expr);
+    f.0
+}
+
+fn is_noop_top_item(top: &crate::loader::Top<'_>) -> bool {
+    if let Some((class, _)) = top.as_class() {
+        return class.declare;
+    }
+    let Some(stmt) = top.as_stmt() else { return true };
+    matches!(
+        stmt,
+        Statement::ImportDeclaration(_)
+            | Statement::ExportNamedDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::ExportAllDeclaration(_)
+            | Statement::ExportDefaultDeclaration(_)
+            | Statement::TSTypeAliasDeclaration(_)
+            | Statement::TSInterfaceDeclaration(_)
+            | Statement::TSEnumDeclaration(_)
+            | Statement::TSExternalModuleDeclaration(_)
+    ) || matches!(stmt, Statement::TSNamespaceDeclaration(m) if crate::loader::namespace_is_erased(m))
+        || matches!(stmt, Statement::TSGlobalDeclaration(g) if g.declare)
+}
+
 impl<'a> Builder<'a> {
     /// Build the module's top level as a body named `main`.
     /// A top-level binding that no function reads can live in main's frame,
@@ -26,13 +164,14 @@ impl<'a> Builder<'a> {
         }
         for f in self.code_files() {
             self.file = f;
-            let lazy_lib = self.is_pure_node_lib(f) || self.is_lazy_side_effect_free_pkg(f);
+            let lazy_pkg = self.is_lazy_side_effect_free_pkg(f);
+            let lazy_lib = self.is_pure_node_lib(f) || lazy_pkg;
             let body = &self.graph.unit(f).program.body;
             let register_binding = |me: &mut Self, id: &'a BindingIdentifier<'a>, literal_init: Option<&'a Expression<'a>>| {
                 let Some(sym) = me.sym_of(id) else { return };
                 let exported = lazy_lib
                     && me.a.exports.get(f as usize).is_some_and(|e| e.values().any(|ex| ex.var == Some(sym)));
-                if (!me.a.captured.contains(&sym) && !exported) || me.globals.contains_key(&sym) {
+                if (!me.a.captured.contains(&sym) && !exported && !lazy_pkg) || me.globals.contains_key(&sym) {
                     return;
                 }
                 if let Some(init) = literal_init
@@ -54,90 +193,6 @@ impl<'a> Builder<'a> {
                 }
                 me.globals.insert(sym, (name, ty, repr));
             };
-            fn walk_pattern<'b>(
-                pat: &'b BindingPattern<'b>,
-                out: &mut Vec<&'b BindingIdentifier<'b>>,
-            ) {
-                match pat {
-                    BindingPattern::BindingIdentifier(id) => out.push(id),
-                    BindingPattern::ObjectPattern(o) => {
-                        for p in &o.properties {
-                            walk_pattern(&p.value, out);
-                        }
-                        if let Some(r) = &o.rest {
-                            walk_pattern(&r.argument, out);
-                        }
-                    }
-                    BindingPattern::ArrayPattern(a) => {
-                        for el in a.elements.iter().flatten() {
-                            walk_pattern(el, out);
-                        }
-                        if let Some(r) = &a.rest {
-                            walk_pattern(&r.argument, out);
-                        }
-                    }
-                    BindingPattern::AssignmentPattern(a) => walk_pattern(&a.left, out),
-                }
-            }
-            fn walk_hoisted_vars<'b>(
-                stmts: &'b [Statement<'b>],
-                out: &mut Vec<&'b VariableDeclaration<'b>>,
-            ) {
-                for s in stmts {
-                    match s {
-                        Statement::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Var => out.push(d),
-                        Statement::BlockStatement(b) => walk_hoisted_vars(&b.body, out),
-                        Statement::IfStatement(i) => {
-                            walk_hoisted_vars(std::slice::from_ref(&i.consequent), out);
-                            if let Some(alt) = &i.alternate {
-                                walk_hoisted_vars(std::slice::from_ref(alt), out);
-                            }
-                        }
-                        Statement::ForStatement(fs) => {
-                            if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(d)) = &fs.init
-                                && d.kind == VariableDeclarationKind::Var
-                            {
-                                out.push(d);
-                            }
-                            walk_hoisted_vars(std::slice::from_ref(&fs.body), out);
-                        }
-                        Statement::ForInStatement(fi) => {
-                            if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &fi.left
-                                && d.kind == VariableDeclarationKind::Var
-                            {
-                                out.push(d);
-                            }
-                            walk_hoisted_vars(std::slice::from_ref(&fi.body), out);
-                        }
-                        Statement::ForOfStatement(fo) => {
-                            if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(d) = &fo.left
-                                && d.kind == VariableDeclarationKind::Var
-                            {
-                                out.push(d);
-                            }
-                            walk_hoisted_vars(std::slice::from_ref(&fo.body), out);
-                        }
-                        Statement::WhileStatement(w) => walk_hoisted_vars(std::slice::from_ref(&w.body), out),
-                        Statement::DoWhileStatement(dw) => walk_hoisted_vars(std::slice::from_ref(&dw.body), out),
-                        Statement::TryStatement(t) => {
-                            walk_hoisted_vars(&t.block.body, out);
-                            if let Some(h) = &t.handler {
-                                walk_hoisted_vars(&h.body.body, out);
-                            }
-                            if let Some(fin) = &t.finalizer {
-                                walk_hoisted_vars(&fin.body, out);
-                            }
-                        }
-                        Statement::SwitchStatement(sw) => {
-                            for c in &sw.cases {
-                                walk_hoisted_vars(&c.consequent, out);
-                            }
-                        }
-                        Statement::LabeledStatement(l) => walk_hoisted_vars(std::slice::from_ref(&l.body), out),
-                        _ => {}
-                    }
-                }
-            }
             for stmt in crate::loader::top_level(body) {
                 let Some(Statement::VariableDeclaration(decl)) = stmt.as_stmt() else { continue };
                 for d in &decl.declarations {
@@ -146,7 +201,7 @@ impl<'a> Builder<'a> {
                         register_binding(self, id, lit);
                     } else {
                         let mut idents = Vec::new();
-                        walk_pattern(&d.id, &mut idents);
+                        walk_binding_idents(&d.id, &mut idents);
                         for id in idents {
                             register_binding(self, id, None);
                         }
@@ -154,11 +209,11 @@ impl<'a> Builder<'a> {
                 }
             }
             let mut hoisted = Vec::new();
-            walk_hoisted_vars(body, &mut hoisted);
+            walk_hoisted_vars_in(body, &mut hoisted);
             for decl in hoisted {
                 for d in &decl.declarations {
                     let mut idents = Vec::new();
-                    walk_pattern(&d.id, &mut idents);
+                    walk_binding_idents(&d.id, &mut idents);
                     for id in idents {
                         register_binding(self, id, None);
                     }
@@ -296,21 +351,16 @@ impl<'a> Builder<'a> {
     /// whole list and not the first of it.
     pub fn build_all(&mut self) -> Result<Vec<Body>, Vec<Error>> {
         self.defer_witnesses = true;
-        let stages: [Stage<'a>; 5] = [
-            Self::build_functions,
-            Self::build_classes,
-            Self::build_spawners,
-            |me| me.build_main().map(|main| vec![main]),
-            // One per worker entry point, each an entry of its own so the
-            // dead-code walk keeps it: nothing in the module names them, the
-            // caller being `ts_worker_start` through a pointer.
-            Self::build_workers,
+        let early_stages: [(Stage<'a>, &str); 3] = [
+            (Self::build_functions, "build_functions"),
+            (Self::build_classes, "build_classes"),
+            (Self::build_spawners, "build_spawners"),
         ];
         let phase = std::env::var_os("TSLLVM_PHASES").is_some();
         let t_build = std::time::Instant::now();
-        let stage_names = ["build_functions", "build_classes", "build_spawners", "build_main", "build_workers"];
         let mut bodies = Vec::new();
-        for (stage, name) in stages.into_iter().zip(stage_names) {
+        let mut lazy_state = PendingLazyState::default();
+        for (stage, name) in early_stages {
             let built = stage(self);
             let before = bodies.len();
             bodies.extend(self.kept(built).unwrap_or_default());
@@ -324,16 +374,60 @@ impl<'a> Builder<'a> {
                 );
             }
         }
+        {
+            let before = bodies.len();
+            let built = self.build_main_with(Some(&mut lazy_state)).map(|main| vec![main]);
+            bodies.extend(self.kept(built).unwrap_or_default());
+            if phase {
+                eprintln!(
+                    "    build_all/build_main: {} ms (+{} bodies, total {}, extra {}, deferred_inits {})",
+                    t_build.elapsed().as_millis(),
+                    bodies.len() - before,
+                    bodies.len(),
+                    self.extra.len(),
+                    lazy_state.pending.len(),
+                );
+            }
+        }
+        {
+            // One per worker entry point, each an entry of its own so the
+            // dead-code walk keeps it: nothing in the module names them, the
+            // caller being `ts_worker_start` through a pointer.
+            let before = bodies.len();
+            let built = self.build_workers_with(Some(&mut lazy_state));
+            bodies.extend(self.kept(built).unwrap_or_default());
+            if phase {
+                eprintln!(
+                    "    build_all/build_workers: {} ms (+{} bodies, total {}, extra {}, deferred_inits {})",
+                    t_build.elapsed().as_millis(),
+                    bodies.len() - before,
+                    bodies.len(),
+                    self.extra.len(),
+                    lazy_state.pending.len(),
+                );
+            }
+        }
         // Lambdas and helpers lifted while lowering user bodies.
         bodies.extend(std::mem::take(&mut self.extra));
+        if !lazy_state.pending.is_empty() {
+            let mut idx_by_name: HashMap<String, usize> = HashMap::default();
+            for (i, b) in bodies.iter().enumerate() {
+                if b.lazy_init {
+                    idx_by_name.insert(b.name.clone(), i);
+                }
+            }
+            for item in &mut lazy_state.pending {
+                item.body_idx = idx_by_name.get(&item.name).copied();
+            }
+        }
         if phase {
             eprintln!("    build_all/pre_settle: {} ms (total {} bodies)", t_build.elapsed().as_millis(), bodies.len());
         }
-        // Demand-driven fixpoint: materialize only the views, recasts, witness
-        // slots, detached methods, and constructor unboxers reachable from
-        // `main` + workers, avoiding building hundreds of thousands of dead
-        // witness adapters before `reach(pre)` discards them.
-        self.settle_live_witnesses(&mut bodies);
+        // Demand-driven fixpoint: materialize only the lazy inits, views,
+        // recasts, witness slots, detached methods, and constructor unboxers
+        // reachable from `main` + workers, avoiding building hundreds of
+        // thousands of dead bodies before `reach(pre)` discards them.
+        self.settle_live_witnesses(&mut bodies, &mut lazy_state);
         if phase {
             eprintln!("    build_all/post_settle: {} ms (total {} bodies)", t_build.elapsed().as_millis(), bodies.len());
         }
@@ -342,7 +436,7 @@ impl<'a> Builder<'a> {
         if self.refusals.is_empty() { Ok(bodies) } else { Err(std::mem::take(&mut self.refusals)) }
     }
 
-    fn settle_live_witnesses(&mut self, bodies: &mut Vec<Body>) {
+    fn settle_live_witnesses(&mut self, bodies: &mut Vec<Body>, lazy_state: &mut PendingLazyState) {
         // Ensure every declared recast pair is present in `self.recasts` (with
         // empty arms initially) so `mir::reachable_bodies` recognises
         // `ts.recast.<from>.<to>` symbols as live demands.
@@ -402,6 +496,8 @@ impl<'a> Builder<'a> {
         let mut desc_list: Vec<Ty> = self.cached_described_ids.clone();
         let mut desc_seen: HashSet<Ty> = desc_list.iter().cloned().collect();
         let mut desc_ids: HashMap<Ty, i64> = self.cached_described_index.clone();
+        self.fresh_descs.clear();
+        self.fresh_desc_index.clear();
         let mut desc_classes: HashMap<i64, String> = desc_list
             .iter()
             .enumerate()
@@ -479,7 +575,15 @@ impl<'a> Builder<'a> {
                             desc_list.push(ty);
                         }
                     }
-                    self.fresh_descs = desc_list[self.cached_described_ids.len()..].to_vec();
+                    let cached_len = self.cached_described_ids.len();
+                    self.fresh_descs = desc_list[cached_len..].to_vec();
+                    // Sync `self.fresh_desc_index` with `self.fresh_descs` BEFORE
+                    // `self.live_descs_filter` is set or any helper reads `desc_allowed()`.
+                    self.fresh_desc_index.clear();
+                    self.fresh_desc_index.reserve(self.fresh_descs.len());
+                    for (idx, ty) in self.fresh_descs.iter().enumerate() {
+                        self.fresh_desc_index.insert(ty.clone(), (cached_len + idx) as i64);
+                    }
                 }
             }
             for (&pair, fallback) in &self.recast_pairs {
@@ -539,6 +643,58 @@ impl<'a> Builder<'a> {
                 };
                 crate::mir::reachable_bodies(bodies, &reach_in)
             };
+
+            // 0. Materialize deferred per-binding lazy initialisers whose global(s)
+            //    became live. Lower them with filters cleared (identical to `build_main`)
+            //    and immediately restart the round so `reachable_bodies` sees their
+            //    transitive globals, shapes, classes, views, and fresh descriptors.
+            if !lazy_state.pending.is_empty() {
+                let mut ready = Vec::new();
+                let mut remaining = Vec::new();
+                for item in std::mem::take(&mut lazy_state.pending) {
+                    if live.bodies.contains(&item.name)
+                        || item.globals.iter().any(|g| live.globals.contains(g))
+                    {
+                        ready.push(item);
+                    } else {
+                        remaining.push(item);
+                    }
+                }
+                lazy_state.pending = remaining;
+                if !ready.is_empty() {
+                    self.live_descs_filter = None;
+                    self.live_desc_class_ancestors.clear();
+                    self.live_shapes_filter = None;
+                    self.live_classes_filter = None;
+                    let ready_count = ready.len();
+                    let extra_before = self.extra.len();
+                    for item in ready {
+                        match self.build_lazy_stmt_init(&item.name, item.file, item.stmt_idx, &item.globals) {
+                            Ok(built) => {
+                                if let Some(idx) = item.body_idx {
+                                    bodies[idx] = built;
+                                    dirty_bodies.push(idx);
+                                } else {
+                                    bodies.push(built);
+                                }
+                            }
+                            Err(e) => self.record(e),
+                        }
+                    }
+                    let extra_delta = self.extra.len().saturating_sub(extra_before);
+                    if !self.extra.is_empty() {
+                        bodies.extend(std::mem::take(&mut self.extra));
+                    }
+                    if phase {
+                        eprintln!(
+                            "      settle round {settle_round} (lazy_inits): materialized={ready_count} pending={} +extra={extra_delta} bodies={}",
+                            lazy_state.pending.len(),
+                            bodies.len(),
+                        );
+                    }
+                    continue;
+                }
+            }
 
             // Build effective `allowed_descs` filter for this round so deferred
             // described-switching helpers only emit arms for reachable types.
@@ -737,6 +893,8 @@ impl<'a> Builder<'a> {
                         | DeferredHelper::UnknownSetter { .. }
                         | DeferredHelper::UnknownIdxSetter { .. }
                         | DeferredHelper::UnknownIdxNumSetter { .. }
+                        | DeferredHelper::UnknownDeleter { .. }
+                        | DeferredHelper::PropertyAdapter { .. }
                         | DeferredHelper::DescMemberGetter { .. }
                         | DeferredHelper::DescribedReader { .. }
                         | DeferredHelper::ProtoOfUnknown { .. }
@@ -922,6 +1080,12 @@ impl<'a> Builder<'a> {
             DeferredHelper::UnknownIdxNumSetter { name } => {
                 self.build_unknown_idx_num_setter_body(name).into_helper_body()
             }
+            DeferredHelper::UnknownDeleter { name } => {
+                self.build_unknown_deleter_body(name).into_helper_body()
+            }
+            DeferredHelper::PropertyAdapter { name, prototype, presence } => {
+                self.build_property_adapter_body(name, prototype, *presence).into_helper_body()
+            }
             DeferredHelper::DescMemberGetter { name, prop, mode, any_rest } => {
                 self.build_desc_member_getter_body(name, prop, *mode, *any_rest).into_helper_body()
             }
@@ -1076,8 +1240,12 @@ impl<'a> Builder<'a> {
     /// reads what it produced, and that order is the only thing that makes a
     /// top-level binding readable across the boundary without a global.
     pub fn build_main(&mut self) -> R<Body> {
+        self.build_main_with(None)
+    }
+
+    fn build_main_with(&mut self, lazy_state: Option<&mut PendingLazyState>) -> R<Body> {
         let files = self.main_files();
-        self.build_top_level("main".into(), &files)
+        self.build_top_level("main".into(), &files, lazy_state)
     }
 
     /// One body per worker entry point, which is the whole of what makes a
@@ -1090,11 +1258,15 @@ impl<'a> Builder<'a> {
     /// bindings those bodies write are per thread, which `Builder::is_worker`
     /// decides and `globals_of` writes down.
     pub fn build_workers(&mut self) -> R<Vec<Body>> {
+        self.build_workers_with(None)
+    }
+
+    fn build_workers_with(&mut self, mut lazy_state: Option<&mut PendingLazyState>) -> R<Vec<Body>> {
         let mut out = Vec::new();
         for entry in self.worker_entries() {
             let files = self.worker_files(entry);
             let name = crate::build::worker_body_name(entry);
-            let built = self.build_top_level(name, &files);
+            let built = self.build_top_level(name, &files, lazy_state.as_deref_mut());
             out.extend(self.kept(built));
             out.push(self.build_worker_end(entry));
         }
@@ -1132,7 +1304,12 @@ impl<'a> Builder<'a> {
         std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)))
     }
 
-    fn build_top_level(&mut self, name: String, files: &[FileId]) -> R<Body> {
+    fn build_top_level(
+        &mut self,
+        name: String,
+        files: &[FileId],
+        lazy_state: Option<&mut PendingLazyState>,
+    ) -> R<Body> {
         let worker = name != "main";
         // A page cannot wait, and a module's top-level `await` is otherwise a
         // wait: with no coroutine around it, `coro::split` lowers it to
@@ -1156,7 +1333,7 @@ impl<'a> Builder<'a> {
             let entry = self.fresh();
             self.reachable.clear();
             self.start_entry(entry);
-            self.top_level_statements(files)?;
+            self.top_level_statements(files, lazy_state)?;
             self.terminate(Term::Return(None));
             let coroutine = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
             self.extra.push(coroutine);
@@ -1197,7 +1374,7 @@ impl<'a> Builder<'a> {
         let entry = self.fresh();
         self.reachable.clear();
         self.start_entry(entry);
-        self.top_level_statements(files)?;
+        self.top_level_statements(files, lazy_state)?;
         self.terminate(Term::Return(None));
         Ok(std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int))))
     }
@@ -1367,88 +1544,431 @@ impl<'a> Builder<'a> {
         false
     }
 
+    /// Emit a single top-level item of `self.file` into `self.body`.
+    /// Returns `Ok(false)` when a refused statement aborts the rest of the file.
+    fn emit_top_item(&mut self, top: &crate::loader::Top<'a>) -> R<bool> {
+        // A class body is evaluated where it is written, and what that
+        // runs is its static initialisers.
+        if let Some((class, name)) = top.as_class() {
+            if class.declare {
+                return Ok(true);
+            }
+            // A generic class runs its static initialisers once, into
+            // the instantiation that holds them for every other.
+            let f = self.file;
+            let home = || {
+                let decl = self.a.generic_class_decls.get(f as usize)?.get(name)?;
+                self.a.static_home.get(decl).cloned()
+            };
+            let Some(key) = self.class_key(name).cloned().or_else(home) else { return Ok(true) };
+            if self.a.class_closures.get(&key).is_some_and(|local| local.global) {
+                let (value, _, _) = self.constructor_definition(&key, class.span)?;
+                self.emit(StmtKind::Assign(Place::Global(Self::constructor_global(&key)), value));
+            }
+            self.static_inits(class, &key, None)?;
+            return Ok(true);
+        }
+        // Declarations are emitted as their own bodies elsewhere.
+        let Some(stmt) = top.as_stmt() else { return Ok(true) };
+        if is_noop_top_item(top) {
+            return Ok(true);
+        }
+        // A scope is what a `using` disposes at the end of, and the
+        // top level of a module is not one this builder walks as a
+        // list: the statements come from several files and the
+        // declarations among them are emitted as bodies of their own.
+        // A block is, and wrapping the declaration in one is what says
+        // where the disposal belongs.
+        if crate::build::is_using(stmt) {
+            return err(
+                self.file,
+                stmt.span(),
+                "`using` at the top level of a module is not built; put it in a \
+                 block, whose closing brace is then where it is disposed",
+            );
+        }
+        // A top-level declaration that was refused binds nothing, and
+        // the rest of its module reads what it would have bound; the
+        // next module is another program's worth of statements.
+        let mark = self.mark();
+        if let Err(e) = self.stmt(stmt) {
+            self.record(e);
+            self.rewind(mark);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Emit the top-level statements of one file into `self.body`.
     fn emit_file_top_level(&mut self, f: FileId) -> R<()> {
         self.file = f;
         self.instantiate_wasm_at(f)?;
         let body = &self.graph.unit(f).program.body;
         for top in crate::loader::top_level(body) {
-            // A class body is evaluated where it is written, and what that
-            // runs is its static initialisers.
-            if let Some((class, name)) = top.as_class() {
-                if class.declare {
-                    continue;
-                }
-                // A generic class runs its static initialisers once, into
-                // the instantiation that holds them for every other.
-                let home = || {
-                    let decl = self.a.generic_class_decls.get(f as usize)?.get(name)?;
-                    self.a.static_home.get(decl).cloned()
-                };
-                let Some(key) = self.class_key(name).cloned().or_else(home) else { continue };
-                if self.a.class_closures.get(&key).is_some_and(|local| local.global) {
-                    let (value, _, _) = self.constructor_definition(&key, class.span)?;
-                    self.emit(StmtKind::Assign(Place::Global(Self::constructor_global(&key)), value));
-                }
-                self.static_inits(class, &key, None)?;
-                continue;
-            }
-            // Declarations are emitted as their own bodies elsewhere.
-            let Some(stmt) = top.as_stmt() else { continue };
-            if matches!(
-                stmt,
-                Statement::ImportDeclaration(_)
-                    | Statement::ExportNamedDeclaration(_)
-                    | Statement::ExportFromDeclaration(_)
-                    | Statement::ExportAllDeclaration(_)
-                    | Statement::ExportDefaultDeclaration(_)
-                    | Statement::TSTypeAliasDeclaration(_)
-                    | Statement::TSInterfaceDeclaration(_)
-                    | Statement::TSEnumDeclaration(_)
-            ) {
-                continue;
-            }
-            // Use the checker's erasure rule for ordinary and ambient namespaces.
-            if matches!(stmt, Statement::TSNamespaceDeclaration(m) if crate::loader::namespace_is_erased(m))
-                || matches!(stmt, Statement::TSGlobalDeclaration(g) if g.declare)
-                || matches!(stmt, Statement::TSExternalModuleDeclaration(_))
-            {
-                continue;
-            }
-            // A scope is what a `using` disposes at the end of, and the
-            // top level of a module is not one this builder walks as a
-            // list: the statements come from several files and the
-            // declarations among them are emitted as bodies of their own.
-            // A block is, and wrapping the declaration in one is what says
-            // where the disposal belongs.
-            if crate::build::is_using(stmt) {
-                return err(
-                    self.file,
-                    stmt.span(),
-                    "`using` at the top level of a module is not built; put it in a \
-                     block, whose closing brace is then where it is disposed",
-                );
-            }
-            // A top-level declaration that was refused binds nothing, and
-            // the rest of its module reads what it would have bound; the
-            // next module is another program's worth of statements.
-            let mark = self.mark();
-            if let Err(e) = self.stmt(stmt) {
-                self.record(e);
-                self.rewind(mark);
+            if !self.emit_top_item(&top)? {
                 break;
             }
         }
         Ok(())
     }
 
+    /// Whether `f` declares any runtime top-level binding that was not
+    /// registered in `self.globals` (for example a `void`-typed binding),
+    /// meaning statements in `f` must share one frame instead of being split.
+    fn has_unregistered_top_binding(&mut self, f: FileId) -> bool {
+        let saved_file = self.file;
+        self.file = f;
+        let body = &self.graph.unit(f).program.body;
+        let mut unregistered = false;
+        let check_decl = |me: &Self, decl: &VariableDeclaration<'_>| -> bool {
+            if decl.declare || decl.kind == VariableDeclarationKind::Using {
+                return false;
+            }
+            for d in &decl.declarations {
+                if me.a.js_enum_decls.contains(&d.node_id())
+                    || me.module_binding(d)
+                    || matches!(
+                        d.init.as_ref().map(Expression::without_parentheses),
+                        Some(Expression::ClassExpression(class)) if class.type_parameters.is_some()
+                    )
+                {
+                    continue;
+                }
+                let mut idents = Vec::new();
+                walk_binding_idents(&d.id, &mut idents);
+                for id in idents {
+                    if let Some(sym) = me.sym_of(id)
+                        && !me.globals.contains_key(&sym)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        for top in crate::loader::top_level(body) {
+            if let Some(Statement::VariableDeclaration(decl)) = top.as_stmt()
+                && check_decl(self, decl)
+            {
+                unregistered = true;
+                break;
+            }
+        }
+        if !unregistered {
+            let mut hoisted = Vec::new();
+            walk_hoisted_vars_in(body, &mut hoisted);
+            for decl in hoisted {
+                if check_decl(self, decl) {
+                    unregistered = true;
+                    break;
+                }
+            }
+        }
+        self.file = saved_file;
+        unregistered
+    }
+
+    /// If `top` is a top-level `const` / `export const` declaration whose
+    /// bindings are all simple module globals safe to lower on demand, return
+    /// the global names it writes. Caller must have `self.file == f`.
+    fn eligible_lazy_const_globals(&self, top: &crate::loader::Top<'_>) -> Option<Vec<String>> {
+        let Statement::VariableDeclaration(decl) = top.as_stmt()? else { return None };
+        if decl.kind != VariableDeclarationKind::Const || decl.declare || decl.declarations.is_empty() {
+            return None;
+        }
+        let mut globals = Vec::with_capacity(decl.declarations.len());
+        for d in &decl.declarations {
+            if self.a.js_enum_decls.contains(&d.node_id())
+                || self.module_binding(d)
+                || self.a.proto_objects.contains_key(&d.node_id())
+            {
+                return None;
+            }
+            let init = d.init.as_ref()?;
+            if expr_contains_class(init) {
+                return None;
+            }
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                return None;
+            };
+            let sym = self.sym_of(id)?;
+            if self.a.local_instances.contains_key(&(0, sym)) {
+                return None;
+            }
+            let (gname, _, _) = self.globals.get(&sym)?;
+            globals.push(gname.clone());
+        }
+        if globals.is_empty() { None } else { Some(globals) }
+    }
+
+    /// Every module global declared in `f` (top-level bindings + class
+    /// constructor/static/proto globals), returned as both a lookup set and a
+    /// deterministic list.
+    fn collect_file_globals(&mut self, f: FileId) -> (HashSet<String>, Vec<String>) {
+        let saved_file = self.file;
+        self.file = f;
+        let mut set: HashSet<String> = HashSet::default();
+        let mut list: Vec<String> = Vec::new();
+        let mut push = |g: String| {
+            if set.insert(g.clone()) {
+                list.push(g);
+            }
+        };
+        let body = &self.graph.unit(f).program.body;
+        let mut idents = Vec::new();
+        for top in crate::loader::top_level(body) {
+            if let Some((class, name)) = top.as_class() {
+                if class.declare {
+                    continue;
+                }
+                let home = || {
+                    let decl = self.a.generic_class_decls.get(f as usize)?.get(name)?;
+                    self.a.static_home.get(decl).cloned()
+                };
+                if let Some(key) = self.class_key(name).cloned().or_else(home) {
+                    if self.a.class_closures.get(&key).is_some_and(|local| local.global) {
+                        push(Self::constructor_global(&key));
+                    }
+                    if let Some(ci) = self.a.classes.get(&key) {
+                        let on_value = self.a.statics_on_value(&key);
+                        for sf in ci.statics.iter().filter(|_| !on_value) {
+                            push(Analysis::static_global(&key, &sf.name));
+                        }
+                        for pf in &ci.proto {
+                            push(Analysis::proto_global(&key, &pf.name));
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(Statement::VariableDeclaration(decl)) = top.as_stmt() {
+                for d in &decl.declarations {
+                    walk_binding_idents(&d.id, &mut idents);
+                }
+            }
+        }
+        let mut hoisted = Vec::new();
+        walk_hoisted_vars_in(body, &mut hoisted);
+        for decl in hoisted {
+            for d in &decl.declarations {
+                walk_binding_idents(&d.id, &mut idents);
+            }
+        }
+        for id in idents {
+            if let Some(sym) = self.sym_of(id)
+                && let Some((gname, _, _)) = self.globals.get(&sym)
+            {
+                push(gname.clone());
+            }
+        }
+        self.file = saved_file;
+        (set, list)
+    }
+
+    /// Split a `"sideEffects": false` package file into demand-driven
+    /// per-statement `ts.init.g.<f>.<stmt_idx>` stubs (lowered only when
+    /// live code reads one of their globals) interleaved in exact source
+    /// order with non-deferred chunks `ts.init.file.<f>.<chunk>`.
+    fn emit_lazy_pkg_file(&mut self, f: FileId, lazy_state: &mut PendingLazyState) -> R<Vec<String>> {
+        let saved_file = self.file;
+        self.file = f;
+        let body = &self.graph.unit(f).program.body;
+        let tops = crate::loader::top_level(body);
+        let (file_globals_set, file_globals_list) = self.collect_file_globals(f);
+        let mut calls: Vec<String> = Vec::new();
+        let mut pending_chunk: Vec<usize> = Vec::new();
+        let mut chunk_seq: usize = 0;
+
+        let flush_chunk = |me: &mut Self,
+                           pending_chunk: &mut Vec<usize>,
+                           chunk_seq: &mut usize,
+                           calls: &mut Vec<String>|
+         -> R<()> {
+            if pending_chunk.is_empty() {
+                return Ok(());
+            }
+            let chunk_indices = std::mem::take(pending_chunk);
+            let chunk_name = format!("ts.init.file.{f}.{}", *chunk_seq);
+            *chunk_seq += 1;
+            let chunk_has_side_stmt = chunk_indices.iter().any(|&idx| {
+                let top = &tops[idx];
+                top.as_class().is_none()
+                    && !matches!(top.as_stmt(), Some(Statement::VariableDeclaration(_)))
+            });
+            let saved = me.swap_out();
+            me.body = Body::new(chunk_name.clone(), (Ty::Void, Repr::Int));
+            me.body.is_module_init = true;
+            me.body.lazy_init = true;
+            let entry = me.fresh();
+            me.start_entry(entry);
+            me.file = f;
+            let mut res: R<()> = Ok(());
+            for idx in chunk_indices {
+                match me.emit_top_item(&tops[idx]) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            let empty = me.body.blocks.len() == 1
+                && me.body.blocks[0].stmts.is_empty()
+                && !me.dead;
+            if !me.dead {
+                me.terminate(Term::Return(None));
+            }
+            let mut built = std::mem::replace(&mut me.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+            me.swap_in(saved);
+            res?;
+            if empty {
+                return Ok(());
+            }
+            if Self::mutates_external_fn_props(&built) {
+                built.lazy_init = false;
+            } else {
+                let (written, read) = crate::mir::body_global_accesses(&built);
+                if chunk_has_side_stmt || written.is_empty() {
+                    let same_file_reads: Vec<String> = read
+                        .into_iter()
+                        .filter(|g| file_globals_set.contains(g) && !written.contains(g))
+                        .collect();
+                    if !same_file_reads.is_empty() {
+                        built.lazy_writes = same_file_reads;
+                    } else if written.is_empty() {
+                        built.lazy_writes = file_globals_list.clone();
+                    }
+                }
+            }
+            me.extra.push(built);
+            calls.push(chunk_name);
+            Ok(())
+        };
+
+        for (stmt_idx, top) in tops.iter().enumerate() {
+            if is_noop_top_item(top) {
+                continue;
+            }
+            self.file = f;
+            if let Some(globals) = self.eligible_lazy_const_globals(top) {
+                flush_chunk(self, &mut pending_chunk, &mut chunk_seq, &mut calls)?;
+                let name = format!("ts.init.g.{f}.{stmt_idx}");
+                let mut stub = Body::new(name.clone(), (Ty::Void, Repr::Int));
+                stub.is_module_init = true;
+                stub.lazy_init = true;
+                stub.lazy_writes = globals.clone();
+                stub.blocks.push(Block {
+                    stmts: Vec::new(),
+                    term: Term::Return(None),
+                    span: Span::default(),
+                    catches: false,
+                    unlikely: false,
+                });
+                self.extra.push(stub);
+                lazy_state.pending.push(PendingLazyInit {
+                    name: name.clone(),
+                    file: f,
+                    stmt_idx,
+                    globals,
+                    body_idx: None,
+                });
+                calls.push(name);
+            } else {
+                pending_chunk.push(stmt_idx);
+            }
+        }
+        flush_chunk(self, &mut pending_chunk, &mut chunk_seq, &mut calls)?;
+        self.file = saved_file;
+        Ok(calls)
+    }
+
+    /// Materialize one deferred per-statement initialiser `ts.init.g.<f>.<stmt_idx>`
+    /// on demand during `settle_live_witnesses`.
+    fn build_lazy_stmt_init(
+        &mut self,
+        name: &str,
+        f: FileId,
+        stmt_idx: usize,
+        declared_globals: &[String],
+    ) -> R<Body> {
+        let saved_file = self.file;
+        let saved_scope = self.scope;
+        let saved_span = self.span;
+        let saved_static_home = self.static_home.take();
+        let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        let saved_no_narrow = std::mem::replace(&mut self.no_narrow, false);
+        let saved_discard = std::mem::replace(&mut self.discard, false);
+        let saved_refused = self.refused.take();
+        let saved = self.swap_out();
+
+        self.file = f;
+        self.scope = 0;
+        self.span = Span::default();
+        self.body = Body::new(name.to_string(), (Ty::Void, Repr::Int));
+        self.body.is_module_init = true;
+        self.body.lazy_init = true;
+        self.body.lazy_writes = declared_globals.to_vec();
+        let entry = self.fresh();
+        self.start_entry(entry);
+
+        let body_stmts = &self.graph.unit(f).program.body;
+        let tops = crate::loader::top_level(body_stmts);
+        let res = if let Some(top) = tops.get(stmt_idx) {
+            self.emit_top_item(top).map(|_| ())
+        } else {
+            Ok(())
+        };
+        if !self.dead {
+            self.terminate(Term::Return(None));
+        }
+        let mut built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+
+        self.swap_in(saved);
+        self.file = saved_file;
+        self.scope = saved_scope;
+        self.span = saved_span;
+        self.static_home = saved_static_home;
+        self.unwind_entry = saved_unwind_entry;
+        self.no_narrow = saved_no_narrow;
+        self.discard = saved_discard;
+        self.refused = saved_refused;
+
+        res?;
+        if Self::mutates_external_fn_props(&built) {
+            built.lazy_init = false;
+        }
+        Ok(built)
+    }
+
     /// Every module body in `files`, in dependency order, into the body
     /// being built.
-    fn top_level_statements(&mut self, files: &[FileId]) -> R<()> {
+    fn top_level_statements(
+        &mut self,
+        files: &[FileId],
+        mut lazy_state: Option<&mut PendingLazyState>,
+    ) -> R<()> {
         let split_files = files.len() > 1 && !self.a.target.browser;
         for f in files.iter().copied() {
             let is_node = self.is_pure_node_lib(f);
             let lazy_pkg = !is_node && self.is_lazy_side_effect_free_pkg(f);
+            if lazy_pkg
+                && let Some(state) = lazy_state.as_deref_mut()
+                && !self.has_unregistered_top_binding(f)
+            {
+                let calls = if let Some(existing) = state.file_calls.get(&f) {
+                    existing.clone()
+                } else {
+                    let built_calls = self.emit_lazy_pkg_file(f, state)?;
+                    state.file_calls.insert(f, built_calls.clone());
+                    built_calls
+                };
+                for init_name in calls {
+                    let call = self.user_call(init_name, vec![], Ty::Void, Repr::Int);
+                    self.emit(StmtKind::Eval(call));
+                }
+                continue;
+            }
             let pure_node = self.body.is_entry && !self.a.target.browser && is_node;
             if split_files || pure_node || lazy_pkg {
                 if let Some(existing) = self.file_inits.get(&f) {
@@ -1720,6 +2240,9 @@ impl<'a> Builder<'a> {
     fn build_method_instances(&mut self) -> R<Vec<Body>> {
         let mut out = Vec::new();
         for inst in self.a.method_instances.clone() {
+            if self.a.unbuilt_classes.contains(&inst.class) {
+                continue;
+            }
             let Some(sig) =
                 self.a.classes.get(&inst.class).and_then(|ci| ci.methods.get(&inst.member))
             else {
@@ -2192,6 +2715,9 @@ impl<'a> Builder<'a> {
     pub fn build_class_instances(&mut self) -> R<Vec<Body>> {
         let mut out = Vec::new();
         for inst in self.a.class_instances.clone() {
+            if self.a.unbuilt_classes.contains(&inst.key) {
+                continue;
+            }
             let save_file = self.file;
             let save_scope = self.scope;
             self.file = inst.file;
@@ -2698,6 +3224,29 @@ impl<'a> Builder<'a> {
         self.start_entry(entry);
         self.dispatch_proto_method_overrides(cname, sig, this)?;
         self.bind_class_environment(cname, this)?;
+        if let Some(want_this) = self.a.method_this.get(&sig.ll_name).cloned()
+            && want_this != Ty::Class(cname.to_string())
+        {
+            let (rv, ty, repr) = if matches!(want_this.inner(), Ty::Iface(_) | Ty::Class(_)) {
+                self.convert(
+                    RValue::Use(Operand::Copy(Place::Local(this))),
+                    Ty::Class(cname.to_string()),
+                    Repr::F64,
+                    &want_this,
+                    Repr::F64,
+                )
+            } else {
+                self.checked_narrow(
+                    RValue::Use(Operand::Copy(Place::Local(this))),
+                    Ty::Class(cname.to_string()),
+                    Repr::F64,
+                    &want_this,
+                )?
+            };
+            let narrowed = self.body.new_local(ty, repr, Some("this.narrow".into()));
+            self.emit(StmtKind::Assign(Place::Local(narrowed), rv));
+            self.this_local = Some(narrowed);
+        }
         self.create_param_cells();
         self.flush_param_cells();
         self.unpack_params()?;
@@ -2855,6 +3404,9 @@ impl<'a> Builder<'a> {
         let l = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
         self.body.params.push(l);
         self.argc = Some(l);
+        if self.body.env_shape.is_some() {
+            self.body.argc = Some(l);
+        }
     }
 
     fn build_one(

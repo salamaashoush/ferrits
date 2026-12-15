@@ -692,7 +692,205 @@ pub fn bind<'a>(b: &mut Builder<'a>, cx: Cx<'a>) -> R<(RValue, Ty, Repr)> {
     b.function_bind(cx)
 }
 
+/// `Function.prototype.bind` held as a value (`Function.prototype.bind.call(fn, thisArg, ...args)`).
+pub fn proto_bind_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((recv, recv_ty, recv_r)) = values.first() else {
+        return err(b.file, span, "`bind` needs a receiver");
+    };
+    let (rrv, rt, rr) = b.convert(RValue::Use(recv.clone()), recv_ty.clone(), *recv_r, &Ty::Unknown, Repr::F64);
+    let recv_unk = b.materialise(rrv, rt, rr);
+    let f = Arc::new(crate::ty::FnTy::any_fn_with_this());
+    let (fn_rv, fn_t, fn_r) = b.unbox_function(recv_unk, &Ty::Unknown, &f, Repr::F64);
+    let held = b.materialise(fn_rv, fn_t, fn_r);
+
+    let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
+    let (this_arg, prefix, partial) = if values.len() <= 1 {
+        let (trv, tt, tr) = b.convert(
+            RValue::Use(Operand::Const(Const::Undef)),
+            Ty::Undef,
+            Repr::F64,
+            &Ty::Unknown,
+            Repr::F64,
+        );
+        (b.materialise(trv, tt, tr), None, 0usize)
+    } else if values.len() == 2 && matches!(values[1].1.inner(), Ty::Array(_)) {
+        let (arv, at, ar) = b.convert(
+            RValue::Use(values[1].0.clone()),
+            values[1].1.clone(),
+            values[1].2,
+            &arr_ty,
+            Repr::F64,
+        );
+        let args_arr = b.materialise(arv, at, ar);
+        let len = b.into_temp(RValue::Len(args_arr.clone()), Ty::Num, Repr::Int);
+        let has_this_arg = b.into_temp(
+            RValue::Binary(BinOp::Gt, len, Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let this_out = b.temp(Ty::Unknown, Repr::F64);
+        let (some_bb, none_bb, join_bb) = (b.fresh(), b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: has_this_arg, then: some_bb, else_: none_bb });
+        b.start(some_bb);
+        let at0 = b.rt_call(
+            "ts_array_unknown_at",
+            vec![args_arr.clone(), Operand::Const(Const::Int(0))],
+            Ty::Unknown,
+            Repr::F64,
+        );
+        b.emit(StmtKind::Assign(Place::Local(this_out), at0));
+        b.terminate(Term::Goto(join_bb));
+        b.start(none_bb);
+        let (urv, _, _) = b.convert(
+            RValue::Use(Operand::Const(Const::Undef)),
+            Ty::Undef,
+            Repr::F64,
+            &Ty::Unknown,
+            Repr::F64,
+        );
+        b.emit(StmtKind::Assign(Place::Local(this_out), urv));
+        b.terminate(Term::Goto(join_bb));
+        b.start(join_bb);
+        let sliced = b.rt_call(
+            "ts_array_slice",
+            vec![
+                args_arr,
+                Operand::Const(Const::F64(1.0f64.to_bits())),
+                Operand::Const(Const::F64(0.0f64.to_bits())),
+                Operand::Const(Const::Int(0)),
+            ],
+            arr_ty.clone(),
+            Repr::F64,
+        );
+        let prefix = b.into_temp(sliced, arr_ty.clone(), Repr::F64);
+        (Operand::Copy(Place::Local(this_out)), Some(prefix), 0usize)
+    } else {
+        let (trv, tt, tr) = b.convert(
+            RValue::Use(values[1].0.clone()),
+            values[1].1.clone(),
+            values[1].2,
+            &Ty::Unknown,
+            Repr::F64,
+        );
+        let this_arg = b.materialise(trv, tt, tr);
+        if values.len() > 2 {
+            let mut items = Vec::with_capacity(values.len() - 2);
+            for (v, vt, vr) in &values[2..] {
+                let (crv, ct, cr) = b.convert(RValue::Use(v.clone()), vt.clone(), *vr, &Ty::Unknown, Repr::F64);
+                items.push(b.materialise(crv, ct, cr));
+            }
+            let prefix = b.into_temp(
+                RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items, on_stack: false },
+                arr_ty.clone(),
+                Repr::F64,
+            );
+            (this_arg, Some(prefix), values.len() - 2)
+        } else {
+            (this_arg, None, 0usize)
+        }
+    };
+
+    let has_prefix = prefix.is_some();
+    let mut env = vec![held, this_arg];
+    if let Some(p) = prefix {
+        env.push(p);
+    }
+    let (func, env_shape) = b.proto_any_bind_thunk(has_prefix, partial);
+    let out_sig = Arc::new(crate::ty::FnTy::any_fn());
+    let closure = RValue::Closure {
+        func,
+        env,
+        env_shape,
+        kind: ClosureKind::Fresh,
+        function_kind: crate::ty::FunctionKind::NonConstructor,
+    };
+    Ok((closure, Ty::Fn(out_sig), Repr::F64))
+}
+
 impl<'a> Builder<'a> {
+    /// Reuse or build the shared `ts.bind.any.1.{has_prefix}.{partial}` thunk
+    /// matching `Builder::any_bind_thunk` in `build/call.rs`.
+    fn proto_any_bind_thunk(&mut self, has_prefix: bool, partial: usize) -> (String, u32) {
+        let key = (true, has_prefix, partial);
+        if let Some(found) = self.any_bind_thunks.get(&key) {
+            return found.clone();
+        }
+        let f_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn_with_this()));
+        let arr_ty = Ty::Array(Arc::new(Ty::Unknown));
+        let mut slots = vec![
+            crate::mir::EnvSlot { ll: "ptr", ty: f_ty.clone(), cell: false },
+            crate::mir::EnvSlot { ll: "ptr", ty: Ty::Unknown, cell: false },
+        ];
+        if has_prefix {
+            slots.push(crate::mir::EnvSlot { ll: "ptr", ty: arr_ty.clone(), cell: false });
+        }
+        let env_shape = self.envs.len() as u32;
+        self.envs.push(slots);
+        let func = format!("ts.bind.any.1.{}.{}", usize::from(has_prefix), partial);
+        self.any_bind_thunks.insert(key, (func.clone(), env_shape));
+        self.record_fn_meta(&func, "", partial as u32, crate::build::FnKind::Bound, None);
+        let out_sig = crate::ty::FnTy::any_fn();
+        let saved = self.swap_out();
+        let (env, _caller_this, taken, count) = self.start_adapter_body_with(
+            &func,
+            &out_sig,
+            Ty::Undef,
+            Some(env_shape),
+            out_sig.this_param.as_deref().cloned(),
+        );
+        self.body.small = true;
+        let callee = self.into_temp(
+            RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(env_shape) }),
+            f_ty,
+            Repr::F64,
+        );
+        let this_arg = self.into_temp(
+            RValue::Load(Place::Field { base: env, index: 1, owner: FieldOwner::Env(env_shape) }),
+            Ty::Unknown,
+            Repr::F64,
+        );
+        let call_args_arr = Operand::Copy(Place::Local(taken[0]));
+        let call_count = Operand::Copy(Place::Local(count));
+        let (final_args, final_count) = if has_prefix {
+            let prefix = self.into_temp(
+                RValue::Load(Place::Field { base: env, index: 2, owner: FieldOwner::Env(env_shape) }),
+                arr_ty.clone(),
+                Repr::F64,
+            );
+            let merged = self.rt_call(
+                "ts_array_concat",
+                vec![prefix.clone(), call_args_arr],
+                arr_ty.clone(),
+                Repr::F64,
+            );
+            let merged = self.into_temp(merged, arr_ty, Repr::F64);
+            let prefix_len = self.into_temp(RValue::Len(prefix), Ty::Num, Repr::Int);
+            let total = self.into_temp(
+                RValue::Binary(BinOp::Add, prefix_len, call_count),
+                Ty::Num,
+                Repr::Int,
+            );
+            (vec![this_arg, merged], total)
+        } else {
+            (vec![this_arg, call_args_arr], call_count)
+        };
+        let rv = self.closure_call_n(
+            Callee::Closure(callee),
+            final_args,
+            final_count,
+            Ty::Unknown,
+            Repr::F64,
+        );
+        let body = self.finish_adapter_body(rv, Ty::Unknown, Repr::F64, &Ty::Unknown);
+        self.swap_in(saved);
+        self.extra.push(body);
+        (func, env_shape)
+    }
+
     /// The operands a `call` through a rest signature passes: the fixed
     /// parameters written out, and everything after them in one array.
     fn rest_of_call(&mut self, cx: &Cx<'a>, sig: &crate::ty::FnTy) -> R<Vec<Operand>> {

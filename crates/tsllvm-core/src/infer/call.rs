@@ -6,6 +6,9 @@ use super::*;
 
 use crate::ty::ArgumentTypes;
 
+type GenericOverloadSite<'a, 'b> =
+    Option<(&'a CallExpression<'a>, &'b [Option<crate::infer::GenericMember<'a>>], Option<&'b Ty>)>;
+
 /// What `api::Ret` is given: the call's argument types, whatever was written
 /// in angle brackets, and the checker itself for the two rules that intern.
 ///
@@ -985,14 +988,7 @@ impl<'a> Infer<'a> {
             let outer = std::mem::replace(&mut self.json_kinds, hint.is_some().then_some(reached));
             let t = self.tc_expr(r, hint);
             self.json_kinds = outer;
-            let names = |e: &Ty| matches!(e.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) | Ty::Num | Ty::NumSet(_) | Ty::Sum(_));
-            let fits = match t.inner() {
-                Ty::Null | Ty::Undef | Ty::Void | Ty::Fn(_) | Ty::Error => true,
-                Ty::Array(e) => names(e),
-                Ty::Tuple(items) => items.iter().all(names),
-                _ => false,
-            };
-            if !fits {
+            if !self.is_json_replacer_ty(&t) {
                 self.err(r.span(), format!("a `JSON.stringify` replacer is a function or an array of names; this is a {}", self.a.show(&t)));
             }
         }
@@ -1009,6 +1005,34 @@ impl<'a> Infer<'a> {
             self.err(span, "`JSON.stringify` takes a value, a replacer and a spacing");
         }
         if absent { Ty::Str.opt() } else { Ty::Str }
+    }
+
+    /// Whether `t` is a valid `JSON.stringify` replacer argument: `null`,
+    /// `undefined`, a function, an array or tuple of property names, `any`,
+    /// `unknown`, optional thereof, or a sum of those.
+    fn is_json_replacer_ty(&self, t: &Ty) -> bool {
+        let names = |e: &Ty| {
+            matches!(
+                e.inner(),
+                Ty::Str
+                    | Ty::StrLit(_)
+                    | Ty::StrSet(_)
+                    | Ty::Num
+                    | Ty::NumSet(_)
+                    | Ty::Sum(_)
+                    | Ty::Any
+                    | Ty::Unknown
+            )
+        };
+        match t.inner() {
+            Ty::Null | Ty::Undef | Ty::Void | Ty::Fn(_) | Ty::Any | Ty::Unknown | Ty::Error => true,
+            Ty::Array(e) => names(e),
+            Ty::Tuple(items) => items.iter().all(names),
+            Ty::Sum(_) => self.a.tagged_members(t.inner()).is_some_and(|ms| {
+                !ms.is_empty() && ms.iter().all(|m| self.is_json_replacer_ty(m))
+            }),
+            _ => false,
+        }
     }
 
     /// Whether `t` is a valid `JSON.stringify` spacing argument: a number,
@@ -1431,20 +1455,6 @@ impl<'a> Infer<'a> {
                 continue;
             }
             let got = self.tc_expr(&p.value, Some(want));
-            if awaited
-                && let Ty::Fn(f) = &got
-                && !matches!(f.ret, Ty::Promise(_))
-                && matches!(f.ret.peel_opt(), Ty::Promise(_))
-            {
-                self.err(
-                    p.value.span(),
-                    format!(
-                        "this `{name}` answers `{}`: one that answers a promise on some paths and nothing on others has no one calling convention, so it has to answer `void` or a `Promise`",
-                        self.a.show(&f.ret)
-                    ),
-                );
-                continue;
-            }
             self.check(p.value.span(), &got, want);
         }
     }
@@ -1513,7 +1523,7 @@ impl<'a> Infer<'a> {
     /// and neither waits for one.
     fn stream_source(&mut self, e: &'a Expression<'a>, ctl: &Ty) {
         let takes_ctl = self.takes_awaited(vec![ctl.clone()]);
-        let none = self.takes_nothing();
+        let awaited = self.takes_awaited(Vec::new());
         self.callback_literal(
             e,
             "`ReadableStream` source",
@@ -1521,7 +1531,7 @@ impl<'a> Infer<'a> {
             &[
                 ("start", takes_ctl.clone()),
                 ("pull", takes_ctl),
-                ("cancel", none),
+                ("cancel", awaited),
             ],
             &[(
                 "type",
@@ -1596,10 +1606,36 @@ impl<'a> Infer<'a> {
     /// by name rather than accepted and ignored.
     fn queuing_strategy(&mut self, e: &'a Expression<'a>) {
         let Expression::ObjectExpression(o) = e else {
-            self.err(
-                e.span(),
-                "the strategy has to be written out at the call here, as `{ highWaterMark: 4 }`",
-            );
+            let got = self.tc_expr(e, None);
+            match got.peel_opt() {
+                Ty::Undef | Ty::Void | Ty::Unknown | Ty::Any | Ty::Error => {}
+                Ty::Shape(i) | Ty::Iface(i) => {
+                    if let Some(ty) = self.a.shapes.get(*i as usize).and_then(|s| {
+                        s.field("highWaterMark")
+                            .map(|(_, f)| f.ty.clone())
+                            .or_else(|| s.accessed("highWaterMark"))
+                    }) {
+                        self.check(e.span(), &ty, &Ty::Num.opt());
+                    }
+                }
+                Ty::Class(c) => {
+                    if let Some(ty) = self.a.classes.get(c).and_then(|ci| {
+                        ci.fields
+                            .iter()
+                            .find(|f| f.name == "highWaterMark")
+                            .map(|f| f.ty.clone())
+                            .or_else(|| ci.getters.get("highWaterMark").map(|g| g.ret.clone()))
+                    }) {
+                        self.check(e.span(), &ty, &Ty::Num.opt());
+                    }
+                }
+                _ => {
+                    self.err(
+                        e.span(),
+                        "the strategy has to be written out at the call here, as `{ highWaterMark: 4 }`",
+                    );
+                }
+            }
             return;
         };
         for p in &o.properties {
@@ -2056,6 +2092,62 @@ impl<'a> Infer<'a> {
             }
             if !matches!(p.value, Expression::BooleanLiteral(_)) {
                 self.err(e.span(), format!("`{name}` has to be written as `true` or `false` here"));
+            }
+        }
+    }
+
+    /// Boolean flag options accepting either a call-site object literal with
+    /// arbitrary boolean/undefined expressions or a held options object (or
+    /// `undefined`/`null`) whose matching flag fields are booleans.
+    fn check_dynamic_flag_options(&mut self, e: &'a Expression<'a>, allowed: &[&str], what: &str) {
+        if let Some(o) = Self::written_out(e) {
+            let want = Ty::Bool.opt();
+            for p in &o.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = p else { continue };
+                let Some(name) = p.key.static_name() else { continue };
+                if !allowed.contains(&name.as_ref()) {
+                    self.err(
+                        p.value.span(),
+                        format!("`{what}` has no `{name}` option; it takes {}", allowed.join(" and ")),
+                    );
+                    continue;
+                }
+                let got = self.tc_expr(&p.value, Some(&want));
+                self.check_assign(p.value.span(), &got, &want);
+            }
+            return;
+        }
+        let got = self.tc_expr(e, None);
+        if got.refused() {
+            return;
+        }
+        match got.peel_opt() {
+            Ty::Undef | Ty::Null | Ty::Void => {}
+            Ty::Shape(i) | Ty::Iface(i) => {
+                let want = Ty::Bool.opt();
+                for &name in allowed {
+                    if let Some(ty) = self.a.shapes.get(*i as usize).and_then(|s| {
+                        s.field(name)
+                            .map(|(_, f)| f.ty.clone())
+                            .or_else(|| s.accessed(name))
+                    }) && !matches!(ty, Ty::Undef | Ty::Void)
+                        && !self.compatible(&ty, &want)
+                    {
+                        self.err(
+                            e.span(),
+                            format!(
+                                "`{what}` option `{name}` must be a boolean; this is a {}",
+                                self.a.show(&ty)
+                            ),
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.err(
+                    e.span(),
+                    format!("`{what}` options must be an object; this is a {}", self.a.show(&got)),
+                );
             }
         }
     }
@@ -2602,59 +2694,7 @@ impl<'a> Infer<'a> {
             return Ty::Str;
         }
         if cname == "Array" {
-            let elem = match &n.type_arguments {
-                Some(a) if !a.params.is_empty() => self.resolve(&a.params[0]),
-                _ => match hint.map(Ty::inner) {
-                    Some(Ty::Array(t)) => (**t).clone(),
-                    Some(Ty::ArrayMin(arr, _)) => match arr.inner() {
-                        Ty::Array(t) => (**t).clone(),
-                        _ => Ty::Any,
-                    },
-                    Some(Ty::OpenTuple(o)) => match o.array.inner() {
-                        Ty::Array(t) => (**t).clone(),
-                        _ => Ty::Any,
-                    },
-                    Some(Ty::Tuple(items)) if !items.is_empty() => {
-                        let first = items[0].clone();
-                        if items.iter().all(|it| *it == first) {
-                            first
-                        } else {
-                            let mut parts = UnionParts::default();
-                            for it in items.iter() {
-                                self.collect_member(it.clone(), &mut parts);
-                            }
-                            self.assemble_union(n.span, parts)
-                        }
-                    }
-                    _ => match self.filled_with(super::fill::Empty::Array) {
-                        Some(Ty::Array(t)) => Arc::unwrap_or_clone(t),
-                        _ => Ty::Any,
-                    },
-                },
-            };
-            if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
-                let got = self.tc_expr(e, Some(&Ty::Num));
-                let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
-                if got.inner() != &Ty::Num
-                    && !(is_js && matches!(got.peel_opt(), Ty::Any | Ty::Unknown))
-                {
-                    self.err(
-                        e.span(),
-                        format!("`new Array` takes a length; this is a {}", self.a.show(&got)),
-                    );
-                }
-            }
-            // `new Array(1, 2, 3)` is JavaScript's other meaning for the same
-            // syntax, and one an array literal already spells without the
-            // ambiguity that made it a footgute.
-            if n.arguments.len() > 1 {
-                self.err(
-                    n.span,
-                    "`new Array` here takes a length and nothing else; \
-                     `[a, b, c]` is how an array of those elements is written",
-                );
-            }
-            return Ty::Array(Arc::new(elem));
+            return self.tc_array_ctor(n.span, n.type_arguments.as_deref(), &n.arguments, hint);
         }
         // `new tty.WriteStream(fd)` and `new tty.ReadStream(fd)`.
         //
@@ -2887,13 +2927,18 @@ impl<'a> Infer<'a> {
         // and that the options are the two flags the standard names.
         if cname == "TextDecoder" {
             if let Some(e) = n.arguments.first().and_then(|a| a.as_expression()) {
-                let got = self.tc_expr(e, Some(&Ty::Str));
-                if got.inner() != &Ty::Str {
+                let want = Ty::Str.opt();
+                let got = self.tc_expr(e, Some(&want));
+                let ok = got.refused()
+                    || matches!(got, Ty::Undef | Ty::Void)
+                    || (got.nullish().is_none_or(|n| !n.null)
+                        && got.inner().widen_lits() == Ty::Str);
+                if !ok {
                     self.err(e.span(), format!("a `TextDecoder` label is a string; this is a {}", self.a.show(&got)));
                 }
             }
             if let Some(e) = n.arguments.get(1).and_then(|a| a.as_expression()) {
-                self.check_flag_options(e, &["fatal", "ignoreBOM"], "TextDecoder");
+                self.check_dynamic_flag_options(e, &["fatal", "ignoreBOM"], "TextDecoder");
             }
             if n.arguments.len() > 2 {
                 self.err(n.span, "`new TextDecoder` takes a label and its options");
@@ -4027,6 +4072,18 @@ impl<'a> Infer<'a> {
                             );
                         }
                     }
+                    Ty::Tuple(items)
+                        if items.iter().all(|it| {
+                            (it.is_num() && !p.is_big()) || (it.inner() == &Ty::BigInt && p.is_big())
+                        }) =>
+                    {
+                        if n.arguments.len() > 1 {
+                            self.err(
+                                n.span,
+                                format!("`new {}` over an array takes the array alone", p.name()),
+                            );
+                        }
+                    }
                     Ty::TypedArray(_) => {
                         if n.arguments.len() > 1 {
                             self.err(n.span, format!("`new {}` over a typed array takes the array alone", p.name()));
@@ -4301,6 +4358,7 @@ impl<'a> Infer<'a> {
         let params = info.ctor.clone().unwrap_or_default();
         let min = info.ctor_min;
         let rest = info.ctor_rest;
+        let surface_required = info.constructor_surface.as_ref().map(crate::ty::FnTy::required_count);
         // A tuple spread is however many elements it has, so the arity is
         // counted after flattening rather than over the written arguments.
         let Some(flat) = self.flat_arguments(&n.arguments, n.span) else {
@@ -4324,7 +4382,7 @@ impl<'a> Infer<'a> {
                 _ => 1,
             })
             .sum();
-        let required = sig.required_count();
+        let required = surface_required.map_or(sig.required_count(), |s| sig.required_count().min(s));
         if matched != Some(true) {
             if count < required {
                 self.err(
@@ -4935,6 +4993,26 @@ impl<'a> Infer<'a> {
             (Some(Ty::Shape(_)), Some(e @ Expression::ObjectExpression(o))) if o.properties.is_empty() => Some(e.node_id()),
             _ => None,
         };
+        if m.surface == "Object"
+            && m.name == "assign"
+            && let Some(Ty::Class(cname)) = args.first().map(Ty::inner)
+            && args[1..].iter().any(|s| matches!(s.inner(), Ty::Dict(_) | Ty::Indexed { .. }))
+        {
+            if let Some(ci) = self.a.classes.get_mut(cname) {
+                ci.open = true;
+            }
+            for s in &args[1..] {
+                match s.inner() {
+                    Ty::Dict(v) => {
+                        let _ = self.compatible(v, &Ty::Unknown);
+                    }
+                    Ty::Indexed { value, .. } => {
+                        let _ = self.compatible(value, &Ty::Unknown);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let answer = {
             let mut cx =
                 RetCtx { inf: self, member: m.name, args, type_args, names, opts, literals, recv: recv.clone(), proves, at, intl, query_reads: None };
@@ -5420,7 +5498,18 @@ impl<'a> Infer<'a> {
         }
         let members = self.union_members_of(recv)?;
         let elems: Vec<Ty> = members.iter()
-            .map(|m| match m { Ty::Array(e) => Some((**e).clone()), _ => None })
+            .map(|m| match m {
+                Ty::Array(e) => Some((**e).clone()),
+                Ty::ArrayMin(arr, _) => match arr.inner() {
+                    Ty::Array(e) => Some((**e).clone()),
+                    _ => None,
+                },
+                Ty::OpenTuple(o) => match o.array.inner() {
+                    Ty::Array(e) => Some((**e).clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
             .collect::<Option<_>>()?;
         if elems.len() < 2 {
             return None;
@@ -5698,7 +5787,7 @@ impl<'a> Infer<'a> {
         // machine, exactly as for a free `function*`.
         let out = self.inferred_call_result(&sg);
         let static_key = format!("{cls}.static.{prop}");
-        let picked = self.matching_overload_set(c, prop, &static_key);
+        let picked = self.matching_overload_set(c, prop, &static_key, hint);
         let dts_narrow = self.matching_dts_generic(c, &static_key, &sg, hint);
         let answered = self.tc_call_args_min(c, &sg.params, sg.min_args, out.clone(), &what);
         // The overload the call matched answers, as an instance
@@ -5868,8 +5957,12 @@ impl<'a> Infer<'a> {
             match g.as_str() {
                 "globalThis" | "global" if crate::api::find("globalThis", &prop).is_none() => {
                     if prop == "Array" {
-                        self.err(c.span, "call `Array.from(...)` rather than `Array(...)`");
-                        return Ty::Error;
+                        return self.tc_array_ctor(
+                            c.span,
+                            c.type_arguments.as_deref(),
+                            &c.arguments,
+                            hint,
+                        );
                     }
                     if let Some(t) = self.tc_global_fn_call(&prop, c) {
                         return t;
@@ -5898,7 +5991,11 @@ impl<'a> Infer<'a> {
                 // `Object.create(P)` with `P` a prototype object laid out
                 // as a class: an instance of it, its fields what the program
                 // writes onto it next.
-                "Object" if prop == "create" && self.a.created.contains_key(&c.node_id()) => {
+                "Object"
+                    if prop == "create"
+                        && self.a.created.contains_key(&c.node_id())
+                        && !(matches!(hint.map(Ty::inner), Some(Ty::Dict(_))) && c.arguments.len() == 1) =>
+                {
                     if let Some(e) = c.arguments[0].as_expression() {
                         self.tc_expr(e, None);
                     }
@@ -5959,30 +6056,58 @@ impl<'a> Infer<'a> {
                     self.constructed(&class);
                     return Ty::Class(class);
                 }
-                // In JS units, `Object.create(null)` without a contextual `Record`
-                // annotation is an untyped null-prototype dictionary; infer its
-                // value type from indexed writes (falling back to `Record<string, any>`
-                // rather than `Record<string, never>`).
+                // `Object.create(null)` without a contextual `Record` annotation
+                // infers its value type from indexed writes when settled in the
+                // probing rounds; JS units additionally fall back to
+                // `Record<string, any>` rather than `Record<string, never>`.
                 "Object"
                     if prop == "create"
-                        && self.graph.unit(self.file).program.source_type.is_javascript()
-                        && c.arguments.len() == 1
-                        && c.arguments[0]
-                            .as_expression()
-                            .is_some_and(|e| matches!(e.without_parentheses(), Expression::NullLiteral(_)))
-                        && !hint.is_some_and(|h| matches!(h.inner(), Ty::Dict(_))) =>
+                        && ((c.arguments.len() == 1
+                            && c.arguments[0]
+                                .as_expression()
+                                .is_some_and(|e| matches!(e.without_parentheses(), Expression::NullLiteral(_))))
+                            || (c.arguments.len() == 2
+                                && c.arguments[0]
+                                    .as_expression()
+                                    .is_some_and(|e| matches!(e.without_parentheses(), Expression::NullLiteral(_)))
+                                && c.arguments[1].as_expression().is_some_and(|e| {
+                                    matches!(
+                                        e.without_parentheses(),
+                                        Expression::Identifier(id) if id.name == "undefined"
+                                    ) || matches!(
+                                        e.without_parentheses(),
+                                        Expression::UnaryExpression(u) if u.operator == UnaryOperator::Void
+                                    )
+                                }))) =>
                 {
-                    if let Some(e) = c.arguments[0].as_expression() {
-                        self.tc_expr(e, None);
+                    let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+                    if is_js && !hint.is_some_and(|h| matches!(h.inner(), Ty::Dict(_))) {
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                self.tc_expr(e, None);
+                            }
+                        }
+                        if let Some(h) = hint
+                            && matches!(h.inner(), Ty::Shape(_))
+                        {
+                            return h.inner().clone();
+                        }
+                        return self
+                            .settled_container(c.node_id(), crate::infer::fill::Empty::Dict)
+                            .unwrap_or_else(|| Ty::Dict(Arc::new(Ty::Any)));
                     }
-                    if let Some(h) = hint
-                        && matches!(h.inner(), Ty::Shape(_))
+                    if !is_js
+                        && hint.is_none()
+                        && let Some(settled) = self.settled_container(c.node_id(), crate::infer::fill::Empty::Dict)
                     {
-                        return h.inner().clone();
+                        for arg in &c.arguments {
+                            if let Some(e) = arg.as_expression() {
+                                self.tc_expr(e, None);
+                            }
+                        }
+                        return settled;
                     }
-                    return self
-                        .settled_container(c.node_id(), crate::infer::fill::Empty::Dict)
-                        .unwrap_or_else(|| Ty::Dict(Arc::new(Ty::Any)));
+                    return self.tc_surface_call(&g, &prop, c, m.span);
                 }
                 // `Symbol.for("s")` with the key written out is one
                 // symbol, the registry's, and its type says which: a
@@ -6013,6 +6138,7 @@ impl<'a> Infer<'a> {
                         let ctx_shape = self.json_reviver_context_shape();
                         let want = crate::api::json::holder_callback_with_ctx(ctx_shape);
                         let got = self.tc_expr(arg1, Some(&want));
+                        let want = want.opt_with(crate::ty::Nullish::BOTH);
                         self.check_assign(arg1.span(), &got, &want);
                     }
                     return Ty::Unknown;
@@ -6861,7 +6987,7 @@ impl<'a> Infer<'a> {
                 }
             }
             if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
-                self.check_flag_options(e, &["stream"], "decode");
+                self.check_dynamic_flag_options(e, &["stream"], "decode");
             }
             if c.arguments.len() > 2 {
                 self.err(m.span, "`decode` takes bytes and its options, and nothing after them");
@@ -7171,12 +7297,34 @@ impl<'a> Infer<'a> {
             return self.assemble_union(c.span, parts);
         }
         if let Some(callables) = self.union_callables(&recv, &prop) {
+            let union_max = callables
+                .iter()
+                .map(|(_, callable)| match callable {
+                    UnionCallable::Method(_, sig) => crate::ty::ArgumentTypes {
+                        params: &sig.params,
+                        min_args: sig.min_args,
+                        rest: sig.rest,
+                    }
+                    .maximum_count()
+                    .unwrap_or(usize::MAX),
+                    UnionCallable::Field(ft, _) => crate::ty::ArgumentTypes {
+                        params: &ft.params,
+                        min_args: ft.min_args,
+                        rest: ft.rest,
+                    }
+                    .maximum_count()
+                    .unwrap_or(usize::MAX),
+                })
+                .max()
+                .unwrap_or(0);
+            let prev_cast_arity = self.cast_arity;
+            self.cast_arity = Some(prev_cast_arity.map_or(union_max, |p| p.max(union_max)));
             let mut results = Vec::new();
             let mut any_opt = false;
             for (_, callable) in &callables {
                 match callable {
                     UnionCallable::Method(class, sig) => {
-                        self.check_overload_set(c, &prop, &format!("{class}.{prop}"));
+                        self.check_overload_set(c, &prop, &format!("{class}.{prop}"), hint);
                         results.push(self.tc_sig_call(c, sig, &prop));
                     }
                     UnionCallable::Field(ft, declared_opt) => {
@@ -7195,6 +7343,7 @@ impl<'a> Infer<'a> {
                     }
                 }
             }
+            self.cast_arity = prev_cast_arity;
             if any_opt
                 && !c.optional
                 && !self.graph.unit(self.file).program.source_type.is_javascript()
@@ -7223,7 +7372,8 @@ impl<'a> Infer<'a> {
                             || matches!(m, Ty::Shape(i) | Ty::Iface(i) if self.a.is_buffer_view(*i))
                     })
             });
-        let recv_any = self.is_any_node(m.object.node_id(), &recv)
+        let recv_any = matches!(obj.peel_opt(), Ty::Any)
+            || self.is_any_node(m.object.node_id(), &recv)
             || (matches!(recv.inner(), Ty::Unknown) && is_js)
             || js_sum_any;
         let described_sum = matches!(recv.inner(), Ty::Sum(u) if self.a.sums.get(*u as usize)
@@ -7296,7 +7446,7 @@ impl<'a> Infer<'a> {
                     return ret;
                 }
             }
-            self.check_overload_set(c, &prop, &overload_key);
+            self.check_overload_set(c, &prop, &overload_key, hint);
             self.err(m.span, format!("`{cname}` has no method `{prop}`"));
             return Ty::Error;
         };
@@ -7313,7 +7463,7 @@ impl<'a> Infer<'a> {
         // is what compiles a callback among them: checking them against
         // the overload instead gave `node:test`'s sync callback the
         // async overload's shape and ran its hooks a tick late.
-        let picked = self.matching_overload_set(c, &prop, &overload_key);
+        let picked = self.matching_overload_set(c, &prop, &overload_key, hint);
         let dts_key = self.dts_generic_owner(&cname, &prop);
         let dts_narrow = self.matching_dts_generic(c, &dts_key, &sig, hint);
         let answered = self.tc_sig_call(c, &sig, &what);
@@ -8356,12 +8506,134 @@ impl<'a> Infer<'a> {
         None
     }
 
+    fn tc_array_ctor(
+        &mut self,
+        span: Span,
+        type_args: Option<&'a TSTypeParameterInstantiation<'a>>,
+        arguments: &'a [Argument<'a>],
+        hint: Option<&Ty>,
+    ) -> Ty {
+        let elem = match type_args {
+            Some(a) if !a.params.is_empty() => self.resolve(&a.params[0]),
+            _ => match hint.map(Ty::inner) {
+                Some(Ty::Array(t)) => (**t).clone(),
+                Some(Ty::ArrayMin(arr, _)) => match arr.inner() {
+                    Ty::Array(t) => (**t).clone(),
+                    _ => Ty::Any,
+                },
+                Some(Ty::OpenTuple(o)) => match o.array.inner() {
+                    Ty::Array(t) => (**t).clone(),
+                    _ => Ty::Any,
+                },
+                Some(Ty::Tuple(items)) if !items.is_empty() => {
+                    let first = items[0].clone();
+                    if items.iter().all(|it| *it == first) {
+                        first
+                    } else {
+                        let mut parts = UnionParts::default();
+                        for it in items.iter() {
+                            self.collect_member(it.clone(), &mut parts);
+                        }
+                        self.assemble_union(span, parts)
+                    }
+                }
+                _ => match self.filled_with(super::fill::Empty::Array) {
+                    Some(Ty::Array(t)) => Arc::unwrap_or_clone(t),
+                    _ => Ty::Any,
+                },
+            },
+        };
+        if let Some(e) = arguments.first().and_then(|a| a.as_expression()) {
+            let got = self.tc_expr(e, Some(&Ty::Num));
+            let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+            if got.inner() != &Ty::Num
+                && !(is_js && matches!(got.peel_opt(), Ty::Any | Ty::Unknown))
+            {
+                self.err(
+                    e.span(),
+                    format!("`new Array` takes a length; this is a {}", self.a.show(&got)),
+                );
+            }
+        }
+        // `new Array(1, 2, 3)` is JavaScript's other meaning for the same
+        // syntax, and one an array literal already spells without the
+        // ambiguity that made it a footgute.
+        if arguments.len() > 1 {
+            self.err(
+                span,
+                "`new Array` here takes a length and nothing else; \
+                 `[a, b, c]` is how an array of those elements is written",
+            );
+        }
+        Ty::Array(Arc::new(elem))
+    }
+
+    /// The declared return type of an identity generic call instantiated with
+    /// explicit type arguments, e.g. `Struct_.lambda<XLambda>(...)`.
+    fn identity_call_return_ty(
+        &mut self,
+        c: &'a CallExpression<'a>,
+        targs: &'a TSTypeParameterInstantiation<'a>,
+    ) -> Option<Ty> {
+        let file = self.file as usize;
+        let g = match c.callee.without_parentheses() {
+            Expression::Identifier(id) => self.generic_fns[file].get(id.name.as_str()).cloned(),
+            Expression::StaticMemberExpression(m) => match self.module_of(&m.object) {
+                Some(Dep::File(home)) => self.exports[home as usize]
+                    .get(m.property.name.as_str())
+                    .and_then(|e| e.generic_fn.clone()),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        let ret_ann = g
+            .decl
+            .return_type()
+            .or_else(|| g.decl.params().items.first().and_then(|p| p.type_annotation.as_deref()))?;
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let mut bindings: HashMap<String, Ty> = HashMap::default();
+        for (p, w) in g.params.iter().zip(targs.params.iter()) {
+            bindings.insert(p.name.clone(), self.resolve(w));
+        }
+        let save = self.file;
+        self.file = g.file;
+        self.type_params.push(bindings);
+        for p in &g.params {
+            if !self.type_params.last().is_some_and(|m| m.contains_key(&p.name))
+                && let Some(def) = p.default
+            {
+                let t = self.resolve(def);
+                if let Some(m) = self.type_params.last_mut() {
+                    m.insert(p.name.clone(), t);
+                }
+            }
+        }
+        let ret_ty = self.resolve(&ret_ann.type_annotation);
+        self.type_params.pop();
+        self.file = save;
+        self.quiet = quiet;
+        Some(ret_ty)
+    }
+
     pub(super) fn tc_call(&mut self, c: &'a CallExpression<'a>, hint: Option<&Ty>) -> Ty {
         self.call_predicates.remove(&(self.scope, c.node_id()));
         self.note_guarded_argument(c);
         // A call to an identity is its argument: `Analysis::identity_calls`.
         if let Some(arg) = self.identity_call(c) {
             self.a.identity_calls.insert((self.scope, c.node_id()));
+            if let Some(targs) = c.type_arguments.as_deref()
+                && let Some(ret_ty) = self.identity_call_return_ty(c, targs)
+                && let Ty::Fn(want_fn) = ret_ty.inner()
+                && let Some(props) = want_fn.properties
+            {
+                return match self.tc_expr(arg, hint.or(Some(&ret_ty))) {
+                    Ty::Fn(mut got_fn) if got_fn.properties.is_none() => {
+                        Arc::make_mut(&mut got_fn).properties = Some(props);
+                        Ty::Fn(got_fn)
+                    }
+                    got => got,
+                };
+            }
             return self.tc_expr(arg, hint);
         }
         // `Array.prototype.map.call(bytes, f)`, the method lent to a value that
@@ -8585,10 +8857,11 @@ impl<'a> Infer<'a> {
                 );
             if forward_arguments {
                 let own_params = self.a.classes[&cls].ctor.clone().unwrap_or_default();
-                if own_params.len() < sig.min_args {
+                let min_args = sig.required_count();
+                if own_params.len() < min_args {
                     self.err(
                         c.span,
-                        format!("`super` takes at least {} argument(s), got {}", sig.min_args, own_params.len()),
+                        format!("`super` takes at least {min_args} argument(s), got {}", own_params.len()),
                     );
                 }
                 for (i, got) in own_params.iter().enumerate() {
@@ -8698,8 +8971,12 @@ impl<'a> Infer<'a> {
                 return self.tc_task_group(c);
             }
             if self.sym_of(id).is_none() && name == "Array" {
-                self.err(c.span, "call `Array.from(...)` rather than `Array(...)`");
-                return Ty::Error;
+                return self.tc_array_ctor(
+                    c.span,
+                    c.type_arguments.as_deref(),
+                    &c.arguments,
+                    hint,
+                );
             }
             if self.sym_of(id).is_none()
                 && let Some(t) = self.tc_global_fn_call(&name, c)
@@ -8777,7 +9054,7 @@ impl<'a> Infer<'a> {
                     specialised
                 } else { sig };
                 let what = format!("`{name}`");
-                if let Some(picked) = self.check_overloads(c, &name) {
+                if let Some(picked) = self.check_overloads(c, &name, hint) {
                     self.tc_arguments_with_abi(&c.arguments, c.span,
                         ArgumentTypes { params: &picked.params, min_args: picked.min_args, rest: picked.rest },
                         Some(ArgumentTypes { params: &sig.params, min_args: sig.min_args, rest: sig.rest }), &what);
@@ -8954,11 +9231,35 @@ impl<'a> Infer<'a> {
         let Ty::Class(class) = t.inner().clone() else { return None };
         let name = self.key_name_of(key)?;
         let field = self.a.classes.get(&class).and_then(|ci| ci.field(&name)).map(|(i, f)| (i, f.clone()));
-        if field.is_none() && class == "Error" {
+        let getter_ty = if field.is_none() {
+            let mut cur = Some(class.as_str());
+            let mut depth = 0u32;
+            let mut found = None;
+            while let Some(c_name) = cur {
+                let Some(ci) = self.a.classes.get(c_name) else { break };
+                if let Some(sig) = ci.getters.get(&name) {
+                    found = Some(sig.ret.clone());
+                    break;
+                }
+                if depth >= 32 {
+                    break;
+                }
+                depth += 1;
+                cur = ci.base.as_deref();
+            }
+            found
+        } else {
+            None
+        };
+        if field.is_none() && getter_ty.is_none() && class == "Error" {
             return None;
         }
         self.tc_expr(target, None);
-        let Some((_, field)) = field else {
+        let value_ty = if let Some((_, field)) = field {
+            field.ty
+        } else if let Some(getter_ty) = getter_ty.clone() {
+            getter_ty
+        } else {
             self.err(
                 c.span,
                 format!(
@@ -8972,8 +9273,8 @@ impl<'a> Infer<'a> {
             let ObjectPropertyKind::ObjectProperty(pr) = prop else { continue };
             match crate::infer::prop_name(&pr.key).as_deref() {
                 Some("value") => {
-                    let got = self.tc_expr(&pr.value, Some(&field.ty));
-                    self.check(pr.value.span(), &got, &field.ty);
+                    let got = self.tc_expr(&pr.value, Some(&value_ty));
+                    self.check(pr.value.span(), &got, &value_ty);
                 }
                 Some("writable" | "enumerable" | "configurable") => {
                     let got = self.tc_expr(&pr.value, Some(&Ty::Bool));
@@ -8983,6 +9284,10 @@ impl<'a> Infer<'a> {
                     self.err(pr.span, "a property descriptor here has `value`, `writable`, `enumerable` and `configurable`");
                 }
             }
+        }
+        if let Some(getter_ty) = getter_ty {
+            let _ = self.compatible(&getter_ty, &Ty::Unknown);
+            self.a.getter_own_defines.insert((class.clone(), name.clone()), getter_ty);
         }
         self.a.own_defines.insert((self.scope, c.node_id()), (class.clone(), name));
         Some(Ty::Class(class))
@@ -9033,13 +9338,15 @@ impl<'a> Infer<'a> {
             }
             return self.assemble_union(c.span, returns);
         }
-        // In JS units, calling a union of functions with correlated union
-        // arguments (`processes[key](src, opts[key], isFrag)`) dispatches to
-        // each arm at runtime; check that each argument fits at least one arm
-        // (or a member of its union fits an arm).
-        if self.graph.unit(self.file).program.source_type.is_javascript() {
+        // In JS units and generic instantiations, calling a union of functions
+        // with correlated union arguments (`processes[key](src, opts[key], isFrag)`)
+        // dispatches to each arm at runtime; check that each argument fits at
+        // least one arm (or, in TS generics, every tagged member of its union
+        // fits some arm, registering boxing/views for each matching pair).
+        let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
+        if is_js || !self.type_params.is_empty() {
             let mut arg_tys = Vec::with_capacity(c.arguments.len());
-            for a in &c.arguments {
+            for (i, a) in c.arguments.iter().enumerate() {
                 match a {
                     Argument::SpreadElement(sp) => {
                         let t = self.tc_expr(&sp.argument, None);
@@ -9048,7 +9355,12 @@ impl<'a> Infer<'a> {
                     }
                     _ => {
                         if let Some(e) = a.as_expression() {
-                            arg_tys.push(Some((e.span(), self.tc_expr(e, None))));
+                            let hint = (!is_js).then(|| {
+                                let mut wants = members.iter().filter_map(|m| m.argument_type(i));
+                                let first = wants.next();
+                                first.filter(|f| wants.all(|w| w == *f))
+                            }).flatten();
+                            arg_tys.push(Some((e.span(), self.tc_expr(e, hint.as_ref()))));
                         }
                     }
                 }
@@ -9059,10 +9371,28 @@ impl<'a> Infer<'a> {
                 if wants.is_empty() {
                     continue;
                 }
-                let direct = wants.iter().any(|w| self.compatible(got, w));
+                let mut direct = false;
+                for w in &wants {
+                    if self.compatible(got, w) {
+                        direct = true;
+                    }
+                }
                 let member_fits = !direct
                     && self.a.tagged_members(got.inner()).is_some_and(|gms| {
-                        gms.iter().any(|gm| wants.iter().any(|w| self.compatible(gm, w)))
+                        if is_js {
+                            gms.iter().any(|gm| wants.iter().any(|w| self.compatible(gm, w)))
+                        } else {
+                            !gms.is_empty()
+                                && gms.iter().all(|gm| {
+                                    let mut ok = false;
+                                    for w in &wants {
+                                        if self.compatible(gm, w) {
+                                            ok = true;
+                                        }
+                                    }
+                                    ok
+                                })
+                        }
                     });
                 if !direct && !member_fits {
                     self.check_assign(*span, got, &wants[0]);
@@ -9298,6 +9628,15 @@ impl<'a> Infer<'a> {
                 self.tc_call_args_rest(c, &inst.params, inst.min_args, inst.rest, "this function")
             }
             None => {
+                if ft.overloads.is_none() {
+                    let predicate = self
+                        .value_symbol(&c.callee)
+                        .and_then(|sym| self.a.var_predicate.get(&sym).cloned())
+                        .or_else(|| self.callee_predicate(&c.callee));
+                    if let Some(predicate) = predicate {
+                        self.call_predicates.insert((self.scope, c.node_id()), predicate);
+                    }
+                }
                 let (params, rest) = self.through_bound(&c.callee, &ft);
                 self.tc_call_args_rest(c, &params, ft.min_args, rest, "this function");
             }
@@ -9331,7 +9670,7 @@ impl<'a> Infer<'a> {
         &mut self,
         args: &[&'a Expression<'a>],
         overloads: &[crate::infer::Overload],
-        generic: Option<(&'a CallExpression<'a>, u32, Option<&Ty>)>,
+        generic: GenericOverloadSite<'a, '_>,
         call: Option<&'a CallExpression<'a>>,
     ) -> (Option<(usize, Option<crate::infer::Instantiated>)>, Vec<Ty>) {
         let only = call
@@ -9382,7 +9721,7 @@ impl<'a> Infer<'a> {
         &mut self,
         args: &[&'a Expression<'a>],
         overloads: &[crate::infer::Overload],
-        generic: Option<(&'a CallExpression<'a>, u32, Option<&Ty>)>,
+        generic: GenericOverloadSite<'a, '_>,
         only: Option<usize>,
     ) -> (Option<(usize, Option<crate::infer::Instantiated>)>, Vec<Ty>) {
         // The check stage chose this signature, or there is only the one, so
@@ -9401,9 +9740,7 @@ impl<'a> Infer<'a> {
             }
             // A member with type parameters of its own is read again for
             // this call rather than at its bounds: `GenericMember` says why.
-            let member = generic.and_then(|(_, set, _)| {
-                self.generic_sets.get(&set).and_then(|ms| ms.get(i)).cloned().flatten()
-            });
+            let member = generic.and_then(|(_, members, _)| members.get(i).cloned().flatten());
             if let Some(member) = member
                 && let Some((c, _, hint)) = generic
                 && let Some(inst) = self.generic_member_fit(c, args, &member, o, hint, decided)
@@ -9490,6 +9827,7 @@ impl<'a> Infer<'a> {
         for (i, member) in members.into_iter().enumerate() {
             let Some(member) = member else { continue };
             let depth = self.type_params.len();
+            let prev_caller = self.caller_scope.replace(depth);
             self.type_params.extend(member.env.iter().cloned());
             let before = self.errors.len();
             let quiet = std::mem::replace(&mut self.quiet, true);
@@ -9506,6 +9844,7 @@ impl<'a> Infer<'a> {
             self.quiet = quiet;
             self.errors.truncate(before);
             self.type_params.truncate(depth);
+            self.caller_scope = prev_caller;
             let Some(inner_args) = bound else { continue };
             let mut g2 = g.clone();
             g2.inner.extend(member.params.iter().map(|p| p.name.clone()));
@@ -9580,6 +9919,7 @@ impl<'a> Infer<'a> {
         // The scope the signature was read in, over the caller's: its own
         // names shadow, and a name it does not bind still resolves.
         let depth = self.type_params.len();
+        let prev_caller = self.caller_scope.replace(depth);
         self.type_params.extend(member.env.iter().cloned());
         let before = self.errors.len();
         let bound = self.read_type_args(
@@ -9707,6 +10047,7 @@ impl<'a> Infer<'a> {
         });
         self.errors.truncate(before);
         self.type_params.truncate(depth);
+        self.caller_scope = prev_caller;
         inst
     }
 
@@ -9768,18 +10109,18 @@ impl<'a> Infer<'a> {
     /// Quiet, and reported once against the call rather than per signature: a
     /// failed match is not a type error inside an argument, it is the absence
     /// of a signature for the argument list as a whole.
-    fn check_overloads(&mut self, c: &'a CallExpression<'a>, name: &str) -> Option<Overload> {
+    fn check_overloads(&mut self, c: &'a CallExpression<'a>, name: &str, hint: Option<&Ty>) -> Option<Overload> {
         let key = self.fn_key(name)?.clone();
-        self.matching_overload_set(c, name, &key)
+        self.matching_overload_set(c, name, &key, hint)
     }
 
     /// The same check for a member, whose overload set is filed under
     /// `Class.member`: a method's signatures say which calls it accepts
     /// exactly as a function's do.
     pub(super) fn check_overload_set(
-        &mut self, c: &'a CallExpression<'a>, name: &str, key: &str,
+        &mut self, c: &'a CallExpression<'a>, name: &str, key: &str, hint: Option<&Ty>,
     ) {
-        let _ = self.matching_overload_set(c, name, key);
+        let _ = self.matching_overload_set(c, name, key, hint);
     }
 
     /// Where a method's overloads are filed: under the class that declared
@@ -9857,8 +10198,8 @@ impl<'a> Infer<'a> {
         found
     }
 
-    fn matching_overload_set(
-        &mut self, c: &'a CallExpression<'a>, name: &str, key: &str,
+    pub(super) fn matching_overload_set(
+        &mut self, c: &'a CallExpression<'a>, name: &str, key: &str, hint: Option<&Ty>,
     ) -> Option<Overload> {
         let overloads = self.a.overloads.get(key)?.clone();
         let flat = self.flat_args(c)?;
@@ -9877,12 +10218,24 @@ impl<'a> Infer<'a> {
         if args.len() != flat.len() {
             return None;
         }
-        let (fits, got) = self.overload_fit(&args, &overloads, None, Some(c));
-        if let Some((index, _)) = fits {
-            if let Some(predicate) = &overloads[index].predicate {
+        let members = self.generic_overloads.get(key).cloned();
+        let generic = members.as_deref().map(|ms| (c, ms, hint));
+        let (fits, got) = self.overload_fit(&args, &overloads, generic, Some(c));
+        if let Some((index, inst)) = fits {
+            let picked = match inst {
+                Some(inst) => Overload {
+                    params: inst.params,
+                    min_args: inst.min_args,
+                    rest: inst.rest,
+                    ret: inst.ret,
+                    predicate: inst.predicate,
+                },
+                None => overloads[index].clone(),
+            };
+            if let Some(predicate) = &picked.predicate {
                 self.call_predicates.insert((self.scope, c.node_id()), predicate.clone());
             }
-            return Some(overloads[index].clone());
+            return Some(picked);
         }
         if got.iter().any(|g| matches!(g.inner(), Ty::Error)) {
             return None;
@@ -9942,7 +10295,9 @@ impl<'a> Infer<'a> {
             return Ok(None);
         }
         let errors_before = self.errors.len();
-        let (fits, got) = self.overload_fit(&args, &overloads, Some((c, set, hint)), Some(c));
+        let members = self.generic_sets.get(&set).cloned();
+        let generic = members.as_deref().map(|ms| (c, ms, hint));
+        let (fits, got) = self.overload_fit(&args, &overloads, generic, Some(c));
         if let Some(i) = fits {
             return Ok(Some(i));
         }
@@ -10067,11 +10422,12 @@ impl<'a> Infer<'a> {
 
     /// A pending return is a dependency, never a final `void` answer.
     pub(super) fn inferred_call_result(&mut self, sig: &FnSig) -> Ty {
-        // The member whose answer is being read calling itself, which says
-        // nothing about what it answers: waiting on it would wait for ever,
-        // and `join_returns` reads a `void` as the nothing it is.
+        // The function or member whose return type is being inferred calling
+        // itself says nothing about what it answers: waiting on it would wait
+        // forever, and `join_returns` treats `never` as bottom without widening
+        // valued returns with `undefined`.
         if self.inferring_member.as_deref() == Some(sig.ll_name.as_str()) {
-            return Ty::Void;
+            return Ty::Never;
         }
         if self.pending_member_returns.contains(&sig.ll_name) {
             self.member_read_pending = true;
@@ -10080,6 +10436,9 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn tc_sig_call(&mut self, c: &'a CallExpression<'a>, sig: &FnSig, what: &str) -> Ty {
+        if let Some(predicate) = &sig.predicate {
+            self.call_predicates.insert((self.scope, c.node_id()), predicate.clone());
+        }
         self.tc_call_args_rest(c, &sig.params, sig.min_args, sig.rest, what);
         self.inferred_call_result(sig)
     }
@@ -10174,7 +10533,7 @@ impl<'a> Infer<'a> {
                 }
             };
             let sum_min_rest = sum_members.iter().map(Ty::minimum_len).min().unwrap_or(0);
-            let min = if sum_min_rest == 0 { sig.min_args } else { sig.min_args.max(fixed + sum_min_rest) };
+            let min = if sum_min_rest == 0 { sig.required_count() } else { sig.required_count().max(fixed + sum_min_rest) };
             let sum_max = sum_members
                 .iter()
                 .map(|m| match m.peel_opt() {

@@ -96,7 +96,10 @@ impl<'a> Infer<'a> {
             // `BigInt64Array` pair, whose values are not numbers at any size.
             Ty::TypedArray(p) => maybe(p.elem_ty()),
             // `s[i]` is the character there, or nothing.
-            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) if !matches!(at, At::Pattern(_)) => maybe(Ty::Str),
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => match at {
+                At::Pattern(_) => Ty::Str.opt(),
+                _ => maybe(Ty::Str),
+            },
             // A union of tuples and arrays, the router's two result shapes:
             // what each member holds there, joined, which the builder reads
             // by switching on the member.
@@ -141,6 +144,7 @@ impl<'a> Infer<'a> {
             }
             Ty::MatchResult => Ty::Array(Arc::new(Ty::Str.opt())),
             Ty::TemplateStrings => Ty::Array(Arc::new(Ty::Str)),
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ty::Array(Arc::new(Ty::Str)),
             // The elements it did not name, which is a tuple of its own and
             // has somewhere to put each type.
             Ty::Tuple(items) => {

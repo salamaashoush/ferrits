@@ -78,12 +78,24 @@ enum {
   ALG_X25519,
 };
 
+// A name the standard registered matches whatever its letters' case:
+// `digest("sha-256", ...)` is SHA-256.
+static int ascii_same(const char *a, const char *b, int64_t len) {
+  for (int64_t i = 0; i < len; i++) {
+    char x = a[i], y = b[i];
+    if (x >= 'a' && x <= 'z') x = (char)(x - 'a' + 'A');
+    if (y >= 'a' && y <= 'z') y = (char)(y - 'a' + 'A');
+    if (x != y) return 0;
+  }
+  return 1;
+}
+
 static int alg_of(TsString *s) {
   if (!s) return ALG_NONE;
   const char *n = ts_str_flatten(s);
   int64_t len = s->len;
 #define A(lit, id)                                                  \
-  if (len == (int64_t)(sizeof(lit) - 1) && memcmp(n, lit, sizeof(lit) - 1) == 0) return id
+  if (len == (int64_t)(sizeof(lit) - 1) && ascii_same(n, lit, len)) return id
   A("AES-GCM", ALG_AES_GCM);
   A("AES-CBC", ALG_AES_CBC);
   A("AES-CTR", ALG_AES_CTR);
@@ -100,6 +112,38 @@ static int alg_of(TsString *s) {
   A("X25519", ALG_X25519);
 #undef A
   return ALG_NONE;
+}
+
+// Dynamic WebCrypto algorithm classifier used by lowered `crypto.subtle`
+// dispatch when the algorithm name is not known at compile time.
+int32_t ts_subtle_alg_of(TsString *name) {
+  if (!name) return 0;
+  const char *n = ts_str_flatten(name);
+  int64_t len = name->len;
+#define D(lit, id)                                                  \
+  if (len == (int64_t)(sizeof(lit) - 1) && ascii_same(n, lit, len)) return id
+  D("AES-GCM", 1);
+  D("AES-CBC", 1);
+  D("AES-CTR", 1);
+  D("AES-KW", 2);
+  D("RSA-OAEP", 3);
+  D("HMAC", 4);
+  D("RSA-PSS", 5);
+  D("RSASSA-PKCS1-v1_5", 6);
+  D("ECDSA", 7);
+  D("Ed25519", 8);
+  D("ECDH", 9);
+  D("X25519", 10);
+  D("HKDF", 11);
+  D("PBKDF2", 12);
+  D("ML-DSA-44", 13);
+  D("ML-DSA-65", 13);
+  D("ML-DSA-87", 13);
+  D("ML-KEM-512", 14);
+  D("ML-KEM-768", 14);
+  D("ML-KEM-1024", 14);
+#undef D
+  return 0;
 }
 
 // The name back again, for `key.algorithm.name` and for an error that has to
@@ -126,17 +170,6 @@ static const char *alg_name(int a) {
 
 // WebCrypto spells the digests with the hyphen node's `createHash` leaves out,
 // and only these four are in the specification: no MD5 and no SHA-224.
-// A name the standard registered matches whatever its letters' case:
-// `digest("sha-256", ...)` is SHA-256.
-static int ascii_same(const char *a, const char *b, int64_t len) {
-  for (int64_t i = 0; i < len; i++) {
-    char x = a[i], y = b[i];
-    if (x >= 'a' && x <= 'z') x = (char)(x - 'a' + 'A');
-    if (y >= 'a' && y <= 'z') y = (char)(y - 'a' + 'A');
-    if (x != y) return 0;
-  }
-  return 1;
-}
 
 static const EVP_MD *md_of(TsString *s) {
   if (!s) return NULL;
@@ -355,6 +388,82 @@ int64_t ts_cryptokey_length(TsCryptoKey *k) {
   return 0;
 }
 
+static void map_put_unk_str(TsMap *m, const char *key, const char *val) {
+  TsString *k = ts_str_new_lit(key);
+  TsString *v = ts_str_new_lit(val);
+  ts_map_set_str(m, k, tsi_ptr_word(tsi_unknown(v, TSI_UNK_STR)));
+  ts_str_drop(v);
+  ts_str_drop(k);
+}
+
+static void map_put_unk_num(TsMap *m, const char *key, double val) {
+  TsString *k = ts_str_new_lit(key);
+  void *boxed = tsi_num_put(val, tsi_unknown_tag[TSI_UNK_NUM]);
+  ts_map_set_str(m, k, tsi_ptr_word(boxed));
+  if (tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop(boxed);
+  ts_str_drop(k);
+}
+
+static void map_put_unk_hash(TsMap *m, const EVP_MD *md) {
+  TsMap *h = ts_map_new(1, NULL, tsi_unknown_ops);
+  map_put_unk_str(h, "name", md_name(md));
+  TsString *k = ts_str_new_lit("hash");
+  ts_map_set_str(m, k, tsi_ptr_word(tsi_unknown(h, TSI_UNK_REC)));
+  ts_map_drop(h);
+  ts_str_drop(k);
+}
+
+// `key.algorithm` as a normal-prototype `Record<string, unknown>`, populated
+// with the WebCrypto fields for the key's algorithm family. For RSA keys,
+// `publicExponent` is attached by the lowering via `ts_cryptokey_public_exponent`
+// because boxing a `Uint8Array` into `unknown` uses its compiler-assigned desc id.
+TsMap *ts_cryptokey_algorithm_obj(TsCryptoKey *k) {
+  if (!tsi_unknown_ready()) {
+    trap("ts_cryptokey_algorithm_obj requires Flag::UNKNOWN");
+  }
+  TsMap *m = ts_map_new(1, NULL, tsi_unknown_ops);
+  if (!k) return m;
+  map_put_unk_str(m, "name", alg_name(k->alg));
+  switch (k->alg) {
+    case ALG_AES_GCM:
+    case ALG_AES_CBC:
+    case ALG_AES_CTR:
+    case ALG_AES_KW:
+      map_put_unk_num(m, "length", (double)ts_cryptokey_length(k));
+      break;
+    case ALG_HMAC:
+      map_put_unk_hash(m, k->md);
+      map_put_unk_num(m, "length", (double)ts_cryptokey_length(k));
+      break;
+    case ALG_ECDSA:
+    case ALG_ECDH:
+      map_put_unk_str(m, "namedCurve", k->curve == NID_undef ? "" : curve_name(k->curve));
+      break;
+    case ALG_RSA_OAEP:
+    case ALG_RSA_PSS:
+    case ALG_RSA_PKCS1:
+      map_put_unk_num(m, "modulusLength", (double)ts_cryptokey_length(k));
+      map_put_unk_hash(m, k->md);
+      break;
+    default:
+      break;
+  }
+  return m;
+}
+
+// Big-endian public exponent bytes for RSA keys, or NULL for non-RSA keys.
+TsArray *ts_cryptokey_public_exponent(TsCryptoKey *k) {
+  if (!k || !k->pkey) return NULL;
+  const RSA *rsa = EVP_PKEY_get0_RSA(k->pkey);
+  if (!rsa) return NULL;
+  const BIGNUM *e = RSA_get0_e(rsa);
+  if (!e) return NULL;
+  size_t n = (size_t)BN_num_bytes(e);
+  TsArray *out = ts_array_new(1, (int64_t)n, NULL);
+  if (n > 0) BN_bn2bin(e, (uint8_t *)out->data);
+  return out;
+}
+
 // ---------------------------------------------------------------- the work
 
 enum {
@@ -419,6 +528,9 @@ typedef struct SubtleWork {
   // where it is a plain `Error`: an algorithm name nothing here has is a
   // `NotSupportedError`.
   const char *dom;
+  // When >= 0, `key_done` and `pair_done` tag the settled pointer with this
+  // sum tag so `generateKey` can settle a `Promise<CryptoKey | CryptoKeyPair>`.
+  int32_t result_tag;
 } SubtleWork;
 
 static void fail(SubtleWork *s, const char *msg) {
@@ -463,6 +575,7 @@ static SubtleWork *work_new(int op) {
   SubtleWork *s = calloc(1, sizeof *s);
   if (!s) trap("out of memory starting a crypto operation");
   s->op = op;
+  s->result_tag = -1;
   return s;
 }
 
@@ -567,7 +680,11 @@ static void key_done(TsWork *w) {
   if (s->err[0]) {
     tsi_promise_settle_error(s->promise, s->err);
   } else {
-    tsi_promise_settle_ptr(s->promise, take_key(s, 0));
+    void *v = take_key(s, 0);
+    if (s->result_tag >= 0) {
+      v = (void *)((uintptr_t)v | ((uintptr_t)s->result_tag & 7u));
+    }
+    tsi_promise_settle_ptr(s->promise, v);
   }
   ts_promise_drop(s->promise);
   if (s->key) ts_cryptokey_drop(s->key);
@@ -589,12 +706,48 @@ static void pair_done(TsWork *w) {
     TsRecCryptoKeyPair *r = ts_alloc((int64_t)sizeof *r);
     r->publicKey = take_key(s, 0);
     r->privateKey = take_key(s, 1);
-    tsi_promise_settle_ptr(s->promise, r);
+    void *v = r;
+    if (s->result_tag >= 0) {
+      v = (void *)((uintptr_t)v | ((uintptr_t)s->result_tag & 7u));
+    }
+    tsi_promise_settle_ptr(s->promise, v);
   }
   ts_promise_drop(s->promise);
   if (s->key) ts_cryptokey_drop(s->key);
   work_free(s);
 }
+
+static void tagged_cryptokey_dup(void *p) {
+  ts_cryptokey_dup((void *)((uintptr_t)p & ~(uintptr_t)7u));
+}
+
+static void tagged_cryptokey_drop(void *p) {
+  ts_cryptokey_drop((void *)((uintptr_t)p & ~(uintptr_t)7u));
+}
+
+static const TsElemOps elem_tagged_cryptokey = {
+  tagged_cryptokey_dup, tagged_cryptokey_drop, TSI_ANY_NONE, TS_CHILD_NONE, 0, -1
+};
+
+static void tagged_pair_dup(void *p) {
+  void *bare = (void *)((uintptr_t)p & ~(uintptr_t)7u);
+  if (bare) ts_obj_dup(bare);
+}
+
+static void tagged_pair_drop(void *p) {
+  void *bare = (void *)((uintptr_t)p & ~(uintptr_t)7u);
+  if (!bare) return;
+  if (ts_obj_release(bare)) {
+    TsRecCryptoKeyPair *r = (TsRecCryptoKeyPair *)bare;
+    if (r->privateKey) ts_cryptokey_drop(r->privateKey);
+    if (r->publicKey) ts_cryptokey_drop(r->publicKey);
+    ts_free(r, (int64_t)sizeof *r);
+  }
+}
+
+static const TsElemOps elem_tagged_pair = {
+  tagged_pair_dup, tagged_pair_drop, TSI_ANY_NONE, TS_CHILD_NONE, 0, -1
+};
 
 static TsPromise *start(SubtleWork *s, const TsElemOps *ops, void (*run)(TsWork *),
                         void (*done)(TsWork *)) {
@@ -667,6 +820,7 @@ static const EVP_CIPHER *ctr_for(size_t key_len) {
 // AES-GCM. WebCrypto puts the tag on the end of the ciphertext, which is what
 // BoringSSL's AEAD does, so there is nothing to move here.
 static void run_gcm(SubtleWork *s, int decrypt) {
+  if (s->err[0]) return;
   const EVP_AEAD *aead = gcm_for(s->key->raw_len);
   if (!aead) {
     fail(s, "an AES key is 128, 192 or 256 bits");
@@ -703,6 +857,7 @@ static void run_gcm(SubtleWork *s, int decrypt) {
 
 // AES-CBC and AES-CTR, which are the block modes with no tag.
 static void run_block(SubtleWork *s, int decrypt) {
+  if (s->err[0]) return;
   const EVP_CIPHER *c = s->alg == ALG_AES_CBC ? cbc_for(s->key->raw_len)
                                               : ctr_for(s->key->raw_len);
   if (!c) {
@@ -752,6 +907,7 @@ static void run_block(SubtleWork *s, int decrypt) {
 
 // RSA-OAEP, which is the one public-key cipher WebCrypto has.
 static void run_oaep(SubtleWork *s, int decrypt) {
+  if (s->err[0]) return;
   EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(s->key->pkey, NULL);
   if (!ctx) {
     fail(s, "encryption failed");
@@ -1089,6 +1245,7 @@ static EVP_PKEY *pkey_public_half(EVP_PKEY *priv) {
 // A secret key is random bytes and nothing else, so it reaches none of the
 // key machinery below.
 static void run_gen_secret(SubtleWork *s) {
+  if (s->err[0]) return;
   size_t n = s->alg == ALG_HMAC
       ? (s->n0 > 0 ? (size_t)s->n0 / 8 : hmac_default_len(s->md ? s->md : EVP_sha256()))
       : (size_t)s->n0 / 8;
@@ -1190,6 +1347,7 @@ static int gen_25519(int ed, EVP_PKEY **pub, EVP_PKEY **priv) {
 }
 
 static void run_gen_pair(SubtleWork *s) {
+  if (s->err[0]) return;
   EVP_PKEY *pub = NULL, *priv = NULL;
   int ok;
   switch (s->alg) {
@@ -1220,6 +1378,34 @@ static void run_gen_pair(SubtleWork *s) {
 
 enum { FMT_RAW = 0, FMT_SPKI = 1, FMT_PKCS8 = 2 };
 
+double ts_subtle_format_of(TsString *fmt) {
+  if (!fmt) return -1.0;
+  const char *n = ts_str_flatten(fmt);
+  int64_t len = fmt->len;
+  if (len == 3 && memcmp(n, "raw", 3) == 0) return (double)FMT_RAW;
+  if (len == 4 && memcmp(n, "spki", 4) == 0) return (double)FMT_SPKI;
+  if (len == 5 && memcmp(n, "pkcs8", 5) == 0) return (double)FMT_PKCS8;
+  return -1.0;
+}
+
+TsPromise *ts_subtle_reject(TsString *msg) {
+  TsPromise *p = tsi_promise_for_void();
+  const char *text = msg ? tsi_cstr(msg) : "crypto.subtle operation failed";
+  tsi_promise_settle_error(p, text);
+  return p;
+}
+
+double ts_subtle_bytes_to_u32(TsArray *arr) {
+  if (!arr || !arr->data || arr->len <= 0) return 0.0;
+  const uint8_t *p = (const uint8_t *)arr->data;
+  int64_t i = 0, n = arr->len;
+  while (i < n && p[i] == 0) i++;
+  if (i == n || n - i > 4) return 0.0;
+  uint32_t v = 0;
+  for (; i < n; i++) v = (v << 8) | p[i];
+  return (double)v;
+}
+
 // The `EVP_PKEY` type a name implies, for the raw formats that carry no
 // algorithm identifier of their own.
 static int raw_pkey_type(int alg) {
@@ -1233,6 +1419,7 @@ static int raw_pkey_type(int alg) {
 // A secret key, which is its bytes and nothing else. Separate so that a
 // program importing one never reaches a key parser.
 static void run_import_secret(SubtleWork *s) {
+  if (s->err[0]) return;
   s->secret = malloc(s->data_len ? s->data_len : 1);
   if (!s->secret) trap("out of memory importing a key");
   memcpy(s->secret, s->data, s->data_len);
@@ -1241,6 +1428,7 @@ static void run_import_secret(SubtleWork *s) {
 }
 
 static void run_import_pkey(SubtleWork *s) {
+  if (s->err[0]) return;
   if (s->format == FMT_RAW) {
     int raw_type = raw_pkey_type(s->alg);
     if (raw_type) {
@@ -1288,6 +1476,7 @@ static void run_import_pkey(SubtleWork *s) {
 // Ed25519 or X25519 public key. Separate from the DER forms below so that a
 // program exporting a secret key never links a key marshaller.
 static void run_export_raw(SubtleWork *s) {
+  if (s->err[0]) return;
   TsCryptoKey *k = s->key;
   if (!k->extractable) {
     fail(s, "key is not extractable");
@@ -1339,6 +1528,7 @@ static void run_export_raw(SubtleWork *s) {
 // SubjectPublicKeyInfo and PrivateKeyInfo, which is where the key marshallers
 // are reached and nowhere else.
 static void run_export_der(SubtleWork *s) {
+  if (s->err[0]) return;
   TsCryptoKey *k = s->key;
   if (!k->extractable) {
     fail(s, "key is not extractable");
@@ -1412,6 +1602,7 @@ static void derived_to_key(SubtleWork *s) {
 // reaches: a key wrap is not a cipher over a message and has no iv, its input
 // must be a multiple of eight bytes, and its output is eight longer.
 static void run_kw(SubtleWork *s, int unwrap) {
+  if (s->err[0]) return;
   AES_KEY ak;
   if (!s->key->raw) {
     fail(s, "AES-KW needs a secret key");
@@ -1458,6 +1649,7 @@ static int carry_over(SubtleWork *s) {
 // is what the cipher half reads. Swapped around the export rather than given a
 // field of its own, because every export here reads `s->key`.
 static int wrap_export(SubtleWork *s) {
+  if (s->err[0]) return 0;
   TsCryptoKey *outer = s->key;
   s->key = s->peer;
   if (s->format == FMT_RAW) {
@@ -1664,23 +1856,33 @@ TsPromise *ts_subtle_agree_key(TsString *alg, TsCryptoKey *key, TsCryptoKey *pee
 }
 
 // The secret-key half of `generateKey`, which answers one key.
-TsPromise *ts_subtle_generate(TsString *alg, TsString *hash, double n0,
-                              int32_t extractable, TsString *usages) {
+TsPromise *ts_subtle_generate_into(TsString *alg, TsString *hash, double n0,
+                                   int32_t extractable, TsString *usages,
+                                   int32_t result_tag) {
   SubtleWork *s = work_new(OP_GENERATE);
   s->alg = alg_of(alg);
   s->md = md_of(hash);
   s->n0 = n0;
   s->extractable = extractable;
+  s->result_tag = result_tag;
   set_usages(s, usages);
-  return start(s, &ts_elem_cryptokey, run_gen_secret_w, key_done);
+  if (s->alg == ALG_NONE) fail(s, "Unrecognized algorithm name");
+  const TsElemOps *ops = result_tag >= 0 ? &elem_tagged_cryptokey : &ts_elem_cryptokey;
+  return start(s, ops, run_gen_secret_w, key_done);
+}
+
+TsPromise *ts_subtle_generate(TsString *alg, TsString *hash, double n0,
+                              int32_t extractable, TsString *usages) {
+  return ts_subtle_generate_into(alg, hash, n0, extractable, usages, -1);
 }
 
 // And the asymmetric half, which answers the pair. Two entries rather than one
 // because the promise carries a different thing: a key, or the record holding
 // two of them.
-TsPromise *ts_subtle_generate_pair(TsString *alg, TsString *hash, TsString *curve,
-                                   double n0, double n1, int32_t extractable,
-                                   TsString *usages, const TsElemOps *ops) {
+TsPromise *ts_subtle_generate_pair_into(TsString *alg, TsString *hash, TsString *curve,
+                                        double n0, double n1, int32_t extractable,
+                                        TsString *usages, const TsElemOps *ops,
+                                        int32_t result_tag) {
   SubtleWork *s = work_new(OP_GENERATE);
   s->alg = alg_of(alg);
   s->md = md_of(hash);
@@ -1688,11 +1890,22 @@ TsPromise *ts_subtle_generate_pair(TsString *alg, TsString *hash, TsString *curv
   s->n0 = n0;
   s->n1 = n1;
   s->extractable = extractable;
+  s->result_tag = result_tag;
   set_usages(s, usages);
   if ((s->alg == ALG_ECDSA || s->alg == ALG_ECDH) && s->curve == NID_undef) {
     fail(s, "Unrecognized algorithm name");
   }
-  return start(s, ops, run_gen_pair_w, pair_done);
+  const TsElemOps *p_ops = ops;
+  if (result_tag >= 0 && (!ops || !(ops->sum & TSI_SUM_TAGGED))) {
+    p_ops = &elem_tagged_pair;
+  }
+  return start(s, p_ops, run_gen_pair_w, pair_done);
+}
+
+TsPromise *ts_subtle_generate_pair(TsString *alg, TsString *hash, TsString *curve,
+                                   double n0, double n1, int32_t extractable,
+                                   TsString *usages, const TsElemOps *ops) {
+  return ts_subtle_generate_pair_into(alg, hash, curve, n0, n1, extractable, usages, ops, -1);
 }
 
 // The two entries a wrap and an unwrap are, one per cipher family and, for the
@@ -1713,6 +1926,9 @@ static SubtleWork *wrap_work(int op, double format, TsString *wrap_alg,
   if (subject) {
     s->peer = subject;
     ts_cryptokey_dup(subject);
+  }
+  if (s->format < FMT_RAW || s->format > FMT_PKCS8) {
+    fail(s, "unsupported key format");
   }
   if (wrapping->alg != s->alg) fail(s, "the key is for a different algorithm");
   return s;
@@ -1807,6 +2023,9 @@ static SubtleWork *import_work(double format, TsArray *data, TsString *alg,
   s->extractable = extractable;
   s->data = copy_bytes(data, &s->data_len);
   set_usages(s, usages);
+  if (s->format < FMT_RAW || s->format > FMT_PKCS8) {
+    fail(s, "unsupported key format");
+  }
   if (s->alg == ALG_NONE) fail(s, "Unrecognized algorithm name");
   return s;
 }
@@ -1829,6 +2048,9 @@ TsPromise *ts_subtle_export(double format, TsCryptoKey *key) {
   s->format = (int)format;
   s->key = key;
   ts_cryptokey_dup(key);
+  if (s->format < FMT_RAW || s->format > FMT_PKCS8) {
+    fail(s, "unsupported key format");
+  }
   return start_bytes(s, s->format == FMT_RAW ? run_export_raw_w : run_export_der_w);
 }
 

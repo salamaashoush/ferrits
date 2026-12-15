@@ -70,6 +70,8 @@ impl<'a> Builder<'a> {
             shared_vt_has_named: HashMap::default(),
             shared_vt_present: HashMap::default(),
             shared_vt_delete: HashMap::default(),
+            shared_vt_index_writes: HashMap::default(),
+            shared_vt_index_deletes: HashMap::default(),
             shared_vt_layouts: HashMap::default(),
             shared_vt_absent_entries: HashMap::default(),
             shared_vt_absent_props: HashMap::default(),
@@ -152,6 +154,7 @@ impl<'a> Builder<'a> {
             cached_described_ids,
             cached_described_index,
             fresh_descs: Vec::new(),
+            fresh_desc_index: HashMap::default(),
             deferred_helpers: Vec::new(),
             live_descs_filter: None,
             live_shapes_filter: None,
@@ -209,12 +212,24 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn desc_allowed(&self, ty: &Ty) -> bool {
+        if let Ty::Shape(s) = ty.inner()
+            && let Some(ref shapes) = self.live_shapes_filter
+            && !shapes.contains(s)
+        {
+            return false;
+        }
+        if let Ty::Class(c) = ty.inner()
+            && let Some(ref classes) = self.live_classes_filter
+            && !classes.contains(c)
+        {
+            return false;
+        }
         let Some(ref set) = self.live_descs_filter else {
             return true;
         };
-        match self.cached_described_index.get(ty) {
+        match self.cached_described_index.get(ty).or_else(|| self.fresh_desc_index.get(ty)) {
             Some(id) => set.contains(id),
-            None => true,
+            None => false,
         }
     }
 
@@ -566,7 +581,12 @@ impl<'a> Builder<'a> {
 
     /// A builtin or a library global read as a property of the global object:
     /// `globalThis.navigator`, `(globalThis as { Buffer?: typeof Buffer }).Buffer`.
-    pub(in crate::build) fn global_object_member(&mut self, obj: &'a Expression<'a>, prop: &str) -> Option<(RValue, Ty, Repr)> {
+    pub(in crate::build) fn global_object_member(
+        &mut self,
+        obj: &'a Expression<'a>,
+        prop: &str,
+        node: NodeId,
+    ) -> Option<(RValue, Ty, Repr)> {
         let (root, cast) = crate::loader::global_object(obj)?;
         if self.sym_of_ref(root).is_some() {
             return None;
@@ -576,11 +596,19 @@ impl<'a> Builder<'a> {
         {
             return Some((RValue::Load(Place::Global(name)), ty, repr));
         }
-        // `globalThis.Array` is the value the bare `Array` is, cast or not.
-        if crate::infer::global_module(prop).is_none()
-            && let Some(s) = crate::api::surface_name(prop)
+        if matches!(self.node_ty(node).inner(), Ty::Fn(_))
+            && crate::api::find("globalThis", prop).is_some_and(|m| m.has_value())
         {
-            return Some(self.module_word(crate::loader::Dep::Builtin(s)));
+            return None;
+        }
+        // `globalThis.Array` is the value the bare `Array` is, cast or not.
+        if crate::infer::global_module(prop).is_none() {
+            if let Some(s) = crate::api::surface_name(prop) {
+                return Some(self.module_word(crate::loader::Dep::Builtin(s)));
+            }
+            if let Some(ctor) = crate::ty::builtin_ctor_name(prop) {
+                return Some(self.module_word(crate::loader::Dep::Builtin(ctor)));
+            }
         }
         cast?;
         crate::infer::global_module(prop).map(|m| self.module_word(crate::loader::Dep::Builtin(m)))
@@ -670,7 +698,14 @@ impl<'a> Builder<'a> {
 
     /// The builtin type the right of an `instanceof` names, where it names one
     /// rather than a class. The checker resolved the same name the same way.
-    pub(in crate::build) fn builtin_value(&self, e: &Expression<'_>) -> Option<crate::ty::Ty> {
+    pub(in crate::build) fn builtin_value(&self, e: &'a Expression<'a>) -> Option<crate::ty::Ty> {
+        let e = e.without_parentheses();
+        if let Expression::StaticMemberExpression(m) = e
+            && let Some((root, _)) = crate::loader::global_object(&m.object)
+            && self.sym_of_ref(root).is_none()
+        {
+            return crate::ty::builtin_named(m.property.name.as_str());
+        }
         let Expression::Identifier(id) = e else { return None };
         if self.sym_of_ref(id).is_some_and(|s| self.a.var_ty.contains_key(&s)) || self.class_value(e).is_some() {
             return None;

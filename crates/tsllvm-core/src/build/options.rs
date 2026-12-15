@@ -145,6 +145,18 @@ impl<'a> Builder<'a> {
         self.open_passed(cx.at(i), Some(lone), cx.name(), cx.span)
     }
 
+    /// The options an expression is, for a lowering or constructor written
+    /// against an AST expression rather than `Args`.
+    pub(in crate::build) fn open_expr(
+        &mut self,
+        arg: Option<&'a Expression<'a>>,
+        what: &'static str,
+        span: Span,
+    ) -> R<Options<'a>> {
+        let passed = arg.map(Passed::Written);
+        self.open_passed(passed.as_ref(), None, what, span)
+    }
+
     fn open_passed(
         &mut self,
         p: Option<&Passed<'a>>,
@@ -412,7 +424,7 @@ impl<'a> Builder<'a> {
                 None => Ok(Some(None)),
                 Some(Expression::BooleanLiteral(b)) => Ok(Some(Some(b.value))),
                 Some(e) => match self.node_ty(e.node_id()) {
-                    Ty::Bool | Ty::BoolLit(_) => Ok(None),
+                    Ty::Bool | Ty::BoolLit(_) | Ty::Undef | Ty::Null | Ty::Void => Ok(None),
                     t if t.is_opt() && bool_like(t.inner()) => Ok(None),
                     other => self.misfit(o, key, "a boolean", &other),
                 },

@@ -229,8 +229,18 @@ impl Checker<'_> {
             for _ in 0..8 {
                 let cf = self.flags(cur);
                 let next = if cf.intersects(TypeFlags::CONDITIONAL) {
-                    let c = self.default_constraint_of_conditional_type(cur);
-                    if c != cur { Some(c) } else { self.base_constraint_of_type(cur) }
+                    self.base_constraint_of_type(cur)
+                        .filter(|&c| {
+                            c != cur
+                                && !self
+                                    .flags(c)
+                                    .intersects(TypeFlags::UNKNOWN | TypeFlags::ANY)
+                        })
+                        .or_else(|| {
+                            let c = self.default_constraint_of_conditional_type(cur);
+                            (c != cur).then_some(c)
+                        })
+                        .or_else(|| self.base_constraint_of_type(cur))
                 } else if cf.intersects(TypeFlags::INDEXED_ACCESS | TypeFlags::SUBSTITUTION) {
                     self.base_constraint_of_type(cur)
                 } else {
@@ -341,8 +351,13 @@ impl Checker<'_> {
     /// The members of an object type, its properties in declaration order.
     pub fn object_view(&mut self, t: TypeId) -> ObjectView {
         let r = self.resolve_structured_type_members(t);
+        let props = if self.flags(t).intersects(TypeFlags::UNION_OR_INTERSECTION) {
+            self.get_properties_of_type(t)
+        } else {
+            r.properties.clone()
+        };
         let mut out = ObjectView::default();
-        for p in r.properties.clone() {
+        for p in props {
             let t = self.get_type_of_symbol(p);
             let readonly = self.is_readonly_symbol(p);
             let sym = self.symbols.get(p);

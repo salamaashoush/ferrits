@@ -111,6 +111,7 @@ pub(crate) struct InferenceArena {
 
 /// `InferenceState`: one `inferTypes` walk.
 struct State {
+    ctx: Option<InferenceContextId>,
     inferences: Vec<InfoId>,
     original_target: TypeId,
     priority: Priority,
@@ -261,7 +262,7 @@ impl Checker<'_> {
             if self.info(*info).type_parameter == t {
                 if fixing && !self.info(*info).is_fixed {
                     self.infer_from_intra_expression_sites(ctx);
-                    self.clear_cached_inferences(&infos);
+                    self.clear_cached_inferences(Some(ctx), &infos);
                     self.info_mut(*info).is_fixed = true;
                 }
                 return self.get_inferred_type(ctx, i);
@@ -279,12 +280,15 @@ impl Checker<'_> {
         self.mapper(Mapper::Array { sources, targets })
     }
 
-    fn clear_cached_inferences(&mut self, infos: &[InfoId]) {
+    fn clear_cached_inferences(&mut self, ctx: Option<InferenceContextId>, infos: &[InfoId]) {
         for i in infos {
             let info = self.info_mut(*i);
             if !info.is_fixed {
                 info.inferred = None;
             }
+        }
+        if let Some(ctx) = ctx {
+            self.inference_context_mut(ctx).outer_return_mapper = None;
         }
     }
 
@@ -303,12 +307,21 @@ impl Checker<'_> {
     /// `inferTypes` into a context's inferences.
     pub(crate) fn infer_types(&mut self, ctx: InferenceContextId, source: TypeId, target: TypeId, priority: Priority, contravariant: bool) {
         let infos = self.inference_context(ctx).inferences.clone();
-        self.infer_types_into(infos, source, target, priority, contravariant);
+        self.infer_types_into(Some(ctx), infos, source, target, priority, contravariant);
     }
 
     /// `inferTypes`.
-    fn infer_types_into(&mut self, inferences: Vec<InfoId>, source: TypeId, target: TypeId, priority: Priority, contravariant: bool) {
+    fn infer_types_into(
+        &mut self,
+        ctx: Option<InferenceContextId>,
+        inferences: Vec<InfoId>,
+        source: TypeId,
+        target: TypeId,
+        priority: Priority,
+        contravariant: bool,
+    ) {
         let mut n = State {
+            ctx,
             inferences,
             original_target: target,
             priority,
@@ -421,12 +434,12 @@ impl Checker<'_> {
                             if !self.info(info).contra_candidates.contains(&candidate) {
                                 self.info_mut(info).contra_candidates.push(candidate);
                                 let all = n.inferences.clone();
-                                self.clear_cached_inferences(&all);
+                                self.clear_cached_inferences(n.ctx, &all);
                             }
                         } else if !self.info(info).candidates.contains(&candidate) {
                             self.info_mut(info).candidates.push(candidate);
                             let all = n.inferences.clone();
-                            self.clear_cached_inferences(&all);
+                            self.clear_cached_inferences(n.ctx, &all);
                         }
                     }
                     if n.priority & P_RETURN_TYPE == 0
@@ -436,7 +449,7 @@ impl Checker<'_> {
                     {
                         self.info_mut(info).top_level = false;
                         let all = n.inferences.clone();
-                        self.clear_cached_inferences(&all);
+                        self.clear_cached_inferences(n.ctx, &all);
                     }
                 }
                 n.inference_priority = n.inference_priority.min(n.priority);
@@ -1275,7 +1288,7 @@ impl Checker<'_> {
         let type_parameter = self.get_indexed_access_type(ct, tp);
         let template = self.template_type_from_mapped_type(target);
         let info = self.new_info(InferenceInfo::new(type_parameter));
-        self.infer_types_into(vec![info], source, template, P_NONE, false);
+        self.infer_types_into(None, vec![info], source, template, P_NONE, false);
         let t = self.type_from_inference(info).unwrap_or(self.unknown);
         self.get_widened_type(t)
     }

@@ -414,16 +414,111 @@ impl<'a> Infer<'a> {
                             self.a.proto_parents.insert(class.clone(), parent_class);
                         }
                     }
-                    for acc in self.proto_object_accessors(init) {
-                        self.install_proto_accessor(&class, &acc);
-                        self.proto_plan.accessors.push((class.clone(), acc));
-                    }
                     let mut slots = self.checked_properties(binding, Span::default());
-                    let lits = self.proto_object_literals(init, 0);
-                    if !lits.is_empty() {
-                        for (name, ty) in &mut slots {
-                            if let Some(lit) = lits.get(name) {
-                                *ty = lit.clone();
+                    let def_call = {
+                        let unit = self.graph.unit(self.file);
+                        unit.local_node_id(init).and_then(|local| {
+                            let AstKind::CallExpression(c) = unit.semantic.nodes().kind(local) else {
+                                return None;
+                            };
+                            is_object_define_properties(c).then_some(c)
+                        })
+                    };
+                    if let Some(def_call) = def_call {
+                        if let Some(base_expr) = def_call.arguments.first().and_then(|a| a.as_expression()) {
+                            let base_inner = base_expr.without_parentheses();
+                            if let Some(instance) = made.get(&base_inner.node_id()) {
+                                let parent = self.a.proto_parents[instance].clone();
+                                if parent != class {
+                                    self.a.proto_parents.insert(class.clone(), parent);
+                                }
+                                if let Some(accs) = site_accessors.get(instance).cloned() {
+                                    for acc in accs {
+                                        self.install_proto_accessor(&class, &acc);
+                                        self.proto_plan.accessors.push((class.clone(), acc));
+                                    }
+                                }
+                                let base_fields: Vec<(String, Ty)> = self.a.classes[instance]
+                                    .fields
+                                    .iter()
+                                    .map(|f| (f.name.clone(), f.ty.clone()))
+                                    .collect();
+                                for (name, ty) in base_fields {
+                                    if let Some(existing) = slots.iter_mut().find(|(n, _)| *n == name) {
+                                        existing.1 = ty;
+                                    } else {
+                                        slots.push((name, ty));
+                                    }
+                                }
+                            } else if let Expression::CallExpression(base_c) = base_inner
+                                && let Some((p_id, _)) = create_argument(base_c)
+                                && let Some(psym) = self.sym_of(p_id)
+                                && let Some((pfile, pdecl, pbinding, pinit)) = self.module_const(psym)
+                            {
+                                let parent_class = match protos.iter().find(|(s, ..)| *s == psym) {
+                                    Some((_, existing, ..)) => existing.clone(),
+                                    None => {
+                                        let created = self.proto_class(psym, pfile, pdecl, pbinding, pinit);
+                                        for entry in std::mem::take(&mut self.proto_plan.protos) {
+                                            protos.push(entry);
+                                        }
+                                        created
+                                    }
+                                };
+                                if parent_class != class {
+                                    self.a.proto_parents.insert(class.clone(), parent_class);
+                                }
+                            } else if let Expression::ObjectExpression(_) = base_inner {
+                                for acc in self.proto_object_accessors(base_inner.node_id()) {
+                                    self.install_proto_accessor(&class, &acc);
+                                    self.proto_plan.accessors.push((class.clone(), acc));
+                                }
+                                let lits = self.proto_object_literals(base_inner.node_id(), 0);
+                                for (name, ty) in self.checked_properties(base_inner.node_id(), base_inner.span()) {
+                                    let ty = lits.get(&name).cloned().unwrap_or(ty);
+                                    if let Some(existing) = slots.iter_mut().find(|(n, _)| *n == name) {
+                                        existing.1 = ty;
+                                    } else {
+                                        slots.push((name, ty));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(desc_expr) = def_call.arguments.get(1).and_then(|a| a.as_expression())
+                            && let Expression::ObjectExpression(desc_map) = desc_expr.without_parentheses()
+                        {
+                            let mut writes: Vec<Write> = Vec::new();
+                            let mut accs: Vec<ProtoAccessor> = Vec::new();
+                            for p in &desc_map.properties {
+                                let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
+                                let Some(name) = self.key_name(&pr.key) else { continue };
+                                let Expression::ObjectExpression(d) = pr.value.without_parentheses() else { continue };
+                                self.extract_descriptor(name, d, &mut writes, &mut accs);
+                            }
+                            for acc in accs {
+                                self.install_proto_accessor(&class, &acc);
+                                self.proto_plan.accessors.push((class.clone(), acc));
+                            }
+                            for w in writes {
+                                let ty = w.lit.unwrap_or(w.ty);
+                                if let Some(existing) = slots.iter_mut().find(|(n, _)| *n == w.name) {
+                                    existing.1 = ty;
+                                } else {
+                                    slots.push((w.name, ty));
+                                }
+                            }
+                        }
+                    } else {
+                        for acc in self.proto_object_accessors(init) {
+                            self.install_proto_accessor(&class, &acc);
+                            self.proto_plan.accessors.push((class.clone(), acc));
+                        }
+                        let lits = self.proto_object_literals(init, 0);
+                        if !lits.is_empty() {
+                            for (name, ty) in &mut slots {
+                                if let Some(lit) = lits.get(name) {
+                                    *ty = lit.clone();
+                                }
                             }
                         }
                     }

@@ -35,8 +35,8 @@
   ],
   "counts": {
     "all": {
-      "built": 6448,
-      "declared": 990,
+      "built": 6456,
+      "declared": 982,
       "undeclared": 215,
       "no-type": 46,
       "no-module": 153,
@@ -45,12 +45,12 @@
     },
     "realms": {
       "ecmascript": {
-        "built": 841,
-        "declared": 29,
+        "built": 845,
+        "declared": 23,
         "undeclared": 16,
         "no-type": 7,
         "no-module": 0,
-        "unclear": 59,
+        "unclear": 61,
         "total": 952
       },
       "web": {
@@ -63,12 +63,12 @@
         "total": 584
       },
       "node": {
-        "built": 2583,
-        "declared": 62,
+        "built": 2587,
+        "declared": 60,
         "undeclared": 170,
         "no-type": 11,
         "no-module": 153,
-        "unclear": 156,
+        "unclear": 154,
         "total": 3135
       },
       "tsllvm": {
@@ -135,34 +135,34 @@
         "total": 269
       },
       "standard library through ES2025": {
-        "built": 501,
+        "built": 505,
         "total": 608
       }
     },
     "targets": {
       "wasm32-wasip1": {
-        "built": 3436,
+        "built": 3444,
         "refused": 361,
         "failed": 0,
-        "probed": 3797
+        "probed": 3805
       },
       "wasm32-wasip2": {
-        "built": 3747,
+        "built": 3755,
         "refused": 50,
         "failed": 0,
-        "probed": 3797
+        "probed": 3805
       },
       "wasm32-wasip3": {
-        "built": 3747,
+        "built": 3755,
         "refused": 50,
         "failed": 0,
-        "probed": 3797
+        "probed": 3805
       },
       "wasm32-wasip1-threads": {
-        "built": 3459,
+        "built": 3467,
         "refused": 338,
         "failed": 0,
-        "probed": 3797
+        "probed": 3805
       }
     }
   },
@@ -1752,7 +1752,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `ArrayBuffer`",
       "engines": [
         "node",
         "bun"
@@ -2406,7 +2406,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `bigint`",
       "engines": [
         "node",
         "bun"
@@ -2604,7 +2604,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `DataView`",
       "engines": [
         "node",
         "bun"
@@ -3150,7 +3150,7 @@
       "name": "Symbol(Symbol.toPrimitive)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Date`",
       "engines": [
         "node",
         "bun"
@@ -4516,7 +4516,7 @@
       "name": "Symbol(Symbol.hasInstance)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `(number) => number`",
       "engines": [
         "node",
         "bun"
@@ -4976,7 +4976,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Intl.Collator`",
       "engines": [
         "node",
         "bun"
@@ -5047,7 +5047,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Intl.DateTimeFormat`",
       "engines": [
         "node",
         "bun"
@@ -5175,7 +5175,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Intl.DisplayNames`",
       "engines": [
         "node",
         "bun"
@@ -5246,7 +5246,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Intl.DurationFormat`",
       "engines": [
         "node",
         "bun"
@@ -5336,7 +5336,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Intl.ListFormat`",
       "engines": [
         "node",
         "bun"
@@ -5407,7 +5407,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Intl.Locale`",
       "engines": [
         "node",
         "bun"
@@ -5857,7 +5857,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Intl.NumberFormat`",
       "engines": [
         "node",
         "bun"
@@ -5985,7 +5985,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Intl.PluralRules`",
       "engines": [
         "node",
         "bun"
@@ -6075,7 +6075,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Intl.RelativeTimeFormat`",
       "engines": [
         "node",
         "bun"
@@ -6165,7 +6165,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Intl.Segmenter`",
       "engines": [
         "node",
         "bun"
@@ -6297,7 +6297,7 @@
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `IterableIterator<number>`",
       "engines": [
         "node",
         "bun"
@@ -6310,13 +6310,18 @@
       "surface": "Iterator.prototype",
       "name": "Symbol(Symbol.iterator)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -6325,7 +6330,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "accessor",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `IterableIterator<number>`",
       "engines": [
         "node",
         "bun"
@@ -6747,7 +6752,7 @@
       "name": "Symbol(Symbol.iterator)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Map<string, number>`",
       "engines": [
         "node",
         "bun"
@@ -6761,7 +6766,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Map<string, number>`",
       "engines": [
         "node",
         "bun"
@@ -8275,13 +8280,18 @@
       "surface": "Object",
       "name": "create",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Object.create` is declared and not built: an object here has no prototype to read, to set, or to leave off",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -8289,8 +8299,8 @@
       "surface": "Object",
       "name": "defineProperties",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Object.defineProperties` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change",
+      "verdict": "unclear",
+      "reason": "`Object.defineProperties` needs a descriptor map, got `(number) => number`",
       "engines": [
         "node",
         "bun"
@@ -8336,13 +8346,18 @@
       "surface": "Object",
       "name": "freeze",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Object.freeze` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, and a write is a store the emitter has already chosen rather than a check it could make",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -8426,13 +8441,18 @@
       "surface": "Object",
       "name": "getOwnPropertySymbols",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Object.getOwnPropertySymbols` is declared and not built: every property key here is a string and `Symbol` is not a type, so there are no symbol keys for it to answer with",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -8440,13 +8460,18 @@
       "surface": "Object",
       "name": "getPrototypeOf",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Object.getPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -8511,13 +8536,18 @@
       "surface": "Object",
       "name": "isExtensible",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Object.isExtensible` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed",
+      "verdict": "built",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "ecmascript",
@@ -8979,7 +9009,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Promise<number>`",
       "engines": [
         "node",
         "bun"
@@ -9658,7 +9688,7 @@
       "name": "Symbol(Symbol.match)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `RegExp`",
       "engines": [
         "node",
         "bun"
@@ -9672,7 +9702,7 @@
       "name": "Symbol(Symbol.matchAll)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `RegExp`",
       "engines": [
         "node",
         "bun"
@@ -9686,7 +9716,7 @@
       "name": "Symbol(Symbol.replace)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `RegExp`",
       "engines": [
         "node",
         "bun"
@@ -9700,7 +9730,7 @@
       "name": "Symbol(Symbol.search)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `RegExp`",
       "engines": [
         "node",
         "bun"
@@ -9714,7 +9744,7 @@
       "name": "Symbol(Symbol.split)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `RegExp`",
       "engines": [
         "node",
         "bun"
@@ -10003,7 +10033,7 @@
       "name": "Symbol(Symbol.iterator)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Set<number>`",
       "engines": [
         "node",
         "bun"
@@ -10017,7 +10047,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Set<number>`",
       "engines": [
         "node",
         "bun"
@@ -10349,7 +10379,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `SharedArrayBuffer`",
       "engines": [
         "node",
         "bun"
@@ -11022,18 +11052,13 @@
       "surface": "String.prototype",
       "name": "replace",
       "kind": "method",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "`replace` replacement must be a string, got `(number) => number`",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "ecmascript",
@@ -11041,18 +11066,13 @@
       "surface": "String.prototype",
       "name": "replaceAll",
       "kind": "method",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "`replaceAll` replacement must be a string, got `(number) => number`",
       "engines": [
         "node",
         "bun"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "ecmascript",
@@ -11827,7 +11847,7 @@
       "name": "Symbol(Symbol.toPrimitive)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `symbol`",
       "engines": [
         "node",
         "bun"
@@ -11841,7 +11861,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `symbol`",
       "engines": [
         "node",
         "bun"
@@ -17340,7 +17360,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Map<object, number>`",
       "engines": [
         "node",
         "bun"
@@ -17500,7 +17520,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Set<object>`",
       "engines": [
         "node",
         "bun"
@@ -23452,12 +23472,17 @@
       "surface": "node:console",
       "name": "trace",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`console.trace` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -23802,12 +23827,17 @@
       "surface": "node:console.Console.prototype",
       "name": "trace",
       "kind": "method",
-      "verdict": "declared",
-      "reason": "`Console.prototype.trace` is declared and not built yet",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -24636,17 +24666,12 @@
       "surface": "node:crypto",
       "name": "getRandomValues",
       "kind": "accessor",
-      "verdict": "built",
+      "verdict": "unclear",
+      "reason": "`getRandomValues` takes one typed array or `ArrayBufferView`",
       "engines": [
         "node"
       ],
-      "source": "probe",
-      "targets": {
-        "wasm32-wasip1": "built",
-        "wasm32-wasip1-threads": "built",
-        "wasm32-wasip2": "built",
-        "wasm32-wasip3": "built"
-      }
+      "source": "probe"
     },
     {
       "realm": "node",
@@ -25911,7 +25936,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `KeyObject`",
       "engines": [
         "node"
       ],
@@ -27616,7 +27641,7 @@
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `dgram.Socket`",
       "engines": [
         "node"
       ],
@@ -34428,7 +34453,7 @@
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Dir`",
       "engines": [
         "node"
       ],
@@ -34441,7 +34466,7 @@
       "name": "Symbol(Symbol.asyncIterator)",
       "kind": "class",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Dir`",
       "engines": [
         "node"
       ],
@@ -34454,7 +34479,7 @@
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Dir`",
       "engines": [
         "node"
       ],
@@ -55102,7 +55127,7 @@
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `DatabaseSync`",
       "engines": [
         "node"
       ],
@@ -55393,7 +55418,7 @@
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Session`",
       "engines": [
         "node"
       ],
@@ -55460,7 +55485,7 @@
       "name": "Symbol(Symbol.dispose)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `StatementSync`",
       "engines": [
         "node"
       ],
@@ -57761,12 +57786,17 @@
       "surface": "node:stream.Readable.prototype",
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -57774,12 +57804,17 @@
       "surface": "node:stream.Readable.prototype",
       "name": "Symbol(Symbol.asyncIterator)",
       "kind": "class",
-      "verdict": "unclear",
-      "reason": "a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -59150,12 +59185,17 @@
       "surface": "node:stream.Writable.prototype",
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
-      "verdict": "unclear",
-      "reason": "a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`",
+      "verdict": "built",
       "engines": [
         "node"
       ],
-      "source": "probe"
+      "source": "probe",
+      "targets": {
+        "wasm32-wasip1": "built",
+        "wasm32-wasip1-threads": "built",
+        "wasm32-wasip2": "built",
+        "wasm32-wasip3": "built"
+      }
     },
     {
       "realm": "node",
@@ -64973,7 +65013,7 @@
       "name": "Symbol(Symbol.asyncDispose)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Worker`",
       "engines": [
         "node"
       ],
@@ -103684,7 +103724,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `AbortController`",
       "engines": [
         "node"
       ],
@@ -103787,7 +103827,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `AbortSignal`",
       "engines": [
         "node"
       ],
@@ -103872,7 +103912,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Blob`",
       "engines": [
         "node"
       ],
@@ -104238,7 +104278,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `TransformStream<Uint8Array, Uint8Array>`",
       "engines": [
         "node"
       ],
@@ -104473,7 +104513,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `CustomEvent`",
       "engines": [
         "node"
       ],
@@ -105458,7 +105498,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `TransformStream<Uint8Array, Uint8Array>`",
       "engines": [
         "node"
       ],
@@ -105507,7 +105547,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `ErrorEvent`",
       "engines": [
         "node"
       ],
@@ -105682,7 +105722,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Event`",
       "engines": [
         "node"
       ],
@@ -106019,7 +106059,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `EventTarget`",
       "engines": [
         "node"
       ],
@@ -106086,7 +106126,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `File`",
       "engines": [
         "node"
       ],
@@ -106117,7 +106157,7 @@
       "name": "Symbol(Symbol.iterator)",
       "kind": "class",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `FormData`",
       "engines": [
         "node"
       ],
@@ -106130,7 +106170,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `FormData`",
       "engines": [
         "node"
       ],
@@ -106323,7 +106363,7 @@
       "name": "Symbol(Symbol.iterator)",
       "kind": "class",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Headers`",
       "engines": [
         "node"
       ],
@@ -106336,7 +106376,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Headers`",
       "engines": [
         "node"
       ],
@@ -108132,7 +108172,7 @@
       "name": "Symbol(Symbol.asyncIterator)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `ReadableStream<Uint8Array>`",
       "engines": [
         "node"
       ],
@@ -108145,7 +108185,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `ReadableStream<Uint8Array>`",
       "engines": [
         "node"
       ],
@@ -108466,7 +108506,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `ReadableStreamDefaultReader<Uint8Array>`",
       "engines": [
         "node"
       ],
@@ -108551,7 +108591,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Request`",
       "engines": [
         "node"
       ],
@@ -109094,7 +109134,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `Response`",
       "engines": [
         "node"
       ],
@@ -109805,7 +109845,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `TextDecoder`",
       "engines": [
         "node"
       ],
@@ -109980,7 +110020,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `TextEncoder`",
       "engines": [
         "node"
       ],
@@ -110101,7 +110141,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `TransformStream<Uint8Array, Uint8Array>`",
       "engines": [
         "node"
       ],
@@ -110287,7 +110327,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `URL`",
       "engines": [
         "node"
       ],
@@ -110768,7 +110808,7 @@
       "name": "Symbol(Symbol.iterator)",
       "kind": "method",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `URLSearchParams`",
       "engines": [
         "node"
       ],
@@ -110781,7 +110821,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `URLSearchParams`",
       "engines": [
         "node"
       ],
@@ -111436,7 +111476,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `WebAssembly.Memory`",
       "engines": [
         "node"
       ],
@@ -111811,7 +111851,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `WebSocket`",
       "engines": [
         "node"
       ],
@@ -112040,7 +112080,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `WritableStream<Uint8Array>`",
       "engines": [
         "node"
       ],
@@ -112164,7 +112204,7 @@
       "name": "Symbol(Symbol.toStringTag)",
       "kind": "value",
       "verdict": "unclear",
-      "reason": "array index must be a number, found `symbol`",
+      "reason": "cannot index into `WritableStreamDefaultWriter<Uint8Array>`",
       "engines": [
         "node"
       ],

@@ -3392,6 +3392,7 @@ impl<'a> Emitter<'a> {
         self.rt_used("ts_alloc");
         self.rt_used("ts_obj_dup");
         self.rt_used("ts_view_missing");
+        self.rt_used("ts_iface_identity");
         let mut out = format!("\ndefine internal ptr @ts.view.{view}(ptr %p) #0 {{\nentry:\n");
         // No object is the view of `undefined`, the way a method called off
         // its object reads `this`: a body that never reads through it runs,
@@ -3402,27 +3403,37 @@ impl<'a> Emitter<'a> {
         let _ = write!(out, "  %isw = icmp eq i32 %kind, {TS_OBJ_IFACE}\n  br i1 %isw, label %wit, label %lay\n");
         let mut blocks = String::new();
         let mut phis: Vec<String> = vec![format!("[@{}, %none]", crate::mir::absent_witness(view))];
+        let mut obj_phis: Vec<String> = vec!["[null, %none]".to_string()];
         let mut wit_arms: Vec<String> = Vec::new();
         let mut lay_arms: Vec<String> = Vec::new();
         for (n, arm) in arms.iter().enumerate() {
             let label = format!("arm{n}");
             if arm.is_view {
                 wit_arms.push(format!("i32 {}, label %{label}", arm.id));
+                obj_phis.push(format!("[%p, %{label}]"));
             } else {
                 lay_arms.push(format!("i32 {}, label %{label}", arm.id));
+                obj_phis.push(format!("[%lay.obj, %{label}]"));
             }
             let _ = write!(blocks, "{label}:\n  br label %make\n");
             phis.push(format!("[@{}, %{label}]", arm.table));
         }
-        let _ = write!(out, 
-            "wit:\n  %same = icmp eq i32 %id, {view}\n  br i1 %same, label %self, label %witsw\nwitsw:\n  switch i32 %id, label %missing [{}]\n",
+        let _ = write!(out,
+            "wit:\n  %same = icmp eq i32 %id, {view}\n  br i1 %same, label %self, label %witsw\nwitsw:\n  switch i32 %id, label %unwrap [{}]\n",
             wit_arms.join(" ")
         );
-        let _ = write!(out, "lay:\n  switch i32 %id, label %missing [{}]\n", lay_arms.join(" "));
+        let _ = write!(out,
+            "unwrap:\n  %inner = call ptr @ts_iface_identity(ptr %p)\n  %inull = icmp eq ptr %inner, null\n  br i1 %inull, label %missing, label %unwrap.read\nunwrap.read:\n  %ikp = getelementptr inbounds i8, ptr %inner, i64 -4\n  %ik = load i32, ptr %ikp\n  %ikind = and i32 %ik, 255\n  %iplain = icmp eq i32 %ikind, {TS_OBJ_PLAIN}\n  br i1 %iplain, label %unwrap.lay, label %missing\nunwrap.lay:\n  %iid0 = lshr i32 %ik, 8\n  %iid = and i32 %iid0, 524287\n  br label %lay\n"
+        );
+        let _ = write!(out,
+            "lay:\n  %lay.obj = phi ptr [ %p, %read ], [ %inner, %unwrap.lay ]\n  %lay.id = phi i32 [ %id, %read ], [ %iid, %unwrap.lay ]\n  switch i32 %lay.id, label %missing [{}]\n",
+            lay_arms.join(" ")
+        );
         out.push_str(&blocks);
         {
             let _ = write!(out, "make:\n  %table = phi ptr {}\n", phis.join(", "));
-            let _ = write!(out, "  call void @ts_obj_dup(ptr %p)\n  %w = call ptr @ts_alloc(i64 {})\n  store ptr %p, ptr %w\n", self.iface_size());
+            let _ = writeln!(out, "  %target = phi ptr {}", obj_phis.join(", "));
+            let _ = write!(out, "  call void @ts_obj_dup(ptr %target)\n  %w = call ptr @ts_alloc(i64 {})\n  store ptr %target, ptr %w\n", self.iface_size());
             out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  store ptr %table, ptr %tp\n");
             let _ = write!(out, "  %wk = getelementptr inbounds i8, ptr %w, i64 -4\n  store i32 {}, ptr %wk\n  ret ptr %w\n", TS_OBJ_IFACE | (view << 8));
         }
@@ -5459,14 +5470,20 @@ impl<'a> Emitter<'a> {
             let did = idx as i64;
             match ty {
                 Ty::Class(c) => {
-                    if self.a.classes.get(c).is_some_and(|ci| ci.native.is_none() && !self.a.unbuilt_classes.contains(c))
+                    if self.a.classes.get(c).is_some_and(|ci| ci.native.is_none())
                         && crate::infer::Infer::native_of(self.a, c).is_none()
-                        && let Some(lid) = self.a.layout_id(&FieldOwner::Class(c.clone()))
                     {
-                        inline_ids.insert(did);
-                        class_desc_map.insert(c.clone(), did);
-                        pairs.push((lid, did));
-                        max_lid = max_lid.max(lid as usize + 1);
+                        if !self.a.unbuilt_classes.contains(c)
+                            && let Some(lid) = self.a.layout_id(&FieldOwner::Class(c.clone()))
+                        {
+                            inline_ids.insert(did);
+                            class_desc_map.insert(c.clone(), did);
+                            pairs.push((lid, did));
+                            max_lid = max_lid.max(lid as usize + 1);
+                        } else if self.a.unbuilt_classes.contains(c) {
+                            inline_ids.insert(did);
+                            class_desc_map.insert(c.clone(), did);
+                        }
                     }
                 }
                 Ty::Shape(s)

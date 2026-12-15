@@ -61,7 +61,7 @@ pub use libs::{closure as lib_closure, default_libs, lib, parse_libs, parse_node
 pub use checker::{Checker, Diagnostic, Options};
 pub use relater::Relation;
 pub use symbol::{Decl, FileId, Symbol, SymbolFlags, SymbolId};
-pub use types::{TypeFlags, TypeId};
+pub use types::{ObjectFlags, TypeFlags, TypeId};
 pub use view::{ObjectView, PredicateView, PropertyView, SignatureView, TupleElement, TypeView};
 
 #[cfg(test)]

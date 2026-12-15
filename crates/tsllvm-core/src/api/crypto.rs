@@ -27,8 +27,9 @@ members! {
         fn timingSafeEqual(Bytes, Bytes) -> Bool =
             Lower::Rt("ts_crypto_timing_safe_equal", &[At(0), At(1)]);
         // Web Crypto's, which fills what it is handed and answers the same
-        // array rather than a copy.
-        fn getRandomValues(Bytes) -> Bytes = Lower::Rt("ts_crypto_random_fill", &[At(0)]);
+        // view rather than a copy.
+        fn getRandomValues(_) -> _ from random_values_ty =
+            Lower::Args(crate::build::lower::crypto::get_random_values);
         // Node 26.10's reader for a PKCS #12 bundle, which answers the keys and
         // certificates in it.
         opt1 parsePKCS12(Bytes, Str) -> _ = Lower::Todo;
@@ -179,39 +180,39 @@ members! {
     // says what the call answers; the lowering reads the same object from the
     // source and passes the parameters that name uses.
     "crypto.subtle" {
-        opt2 digest(Opts, Bytes) -> _ from bytes_ty =
-            Lower::Custom(crate::build::lower::subtle::digest);
-        fn encrypt(Opts, CryptoKey, Bytes) -> _ from cipher_ty =
-            Lower::Custom(crate::build::lower::subtle::cipher);
-        fn decrypt(Opts, CryptoKey, Bytes) -> _ from cipher_ty =
-            Lower::Custom(crate::build::lower::subtle::cipher);
-        fn sign(Opts, CryptoKey, Bytes) -> _ from sign_ty =
-            Lower::Custom(crate::build::lower::subtle::sign);
-        fn verify(Opts, CryptoKey, Bytes, Bytes) -> _ from verify_ty =
-            Lower::Custom(crate::build::lower::subtle::sign);
+        opt2 digest(Opts, _) -> _ from bytes_ty =
+            Lower::Args(crate::build::lower::subtle::digest);
+        fn encrypt(Opts, CryptoKey, _) -> _ from cipher_ty =
+            Lower::Args(crate::build::lower::subtle::cipher);
+        fn decrypt(Opts, CryptoKey, _) -> _ from cipher_ty =
+            Lower::Args(crate::build::lower::subtle::cipher);
+        fn sign(Opts, CryptoKey, _) -> _ from sign_ty =
+            Lower::Args(crate::build::lower::subtle::sign);
+        fn verify(Opts, CryptoKey, _, _) -> _ from verify_ty =
+            Lower::Args(crate::build::lower::subtle::sign);
         // `deriveBits(alg, key, null)` takes the whole agreement, which is
         // what the specification added for ECDH and X25519, so the length is
         // optional here as it is there.
-        opt2 deriveBits(Opts, CryptoKey, Num) -> _ from derive_ty =
-            Lower::Custom(crate::build::lower::subtle::derive);
-        fn deriveKey(Opts, CryptoKey, Opts, Bool, [Str]) -> _ from key_ty =
-            Lower::Custom(crate::build::lower::subtle::derive);
-        fn generateKey(Opts, Bool, [Str]) -> _ from generate_ty =
-            Lower::Custom(crate::build::lower::subtle::generate);
-        fn importKey(KeyFormat, Bytes, Opts, Bool, [Str]) -> _ from key_ty =
-            Lower::Custom(crate::build::lower::subtle::import_key);
-        fn exportKey(KeyFormat, CryptoKey) -> _ from bytes_ty =
-            Lower::Custom(crate::build::lower::subtle::export_key);
+        opt2 deriveBits(Opts, CryptoKey, _) -> _ from derive_ty =
+            Lower::Args(crate::build::lower::subtle::derive);
+        fn deriveKey(Opts, CryptoKey, Opts, Bool, _) -> _ from key_ty =
+            Lower::Args(crate::build::lower::subtle::derive);
+        fn generateKey(Opts, Bool, _) -> _ from generate_ty =
+            Lower::Args(crate::build::lower::subtle::generate);
+        fn importKey(Str, _, Opts, Bool, _) -> _ from key_ty =
+            Lower::Args(crate::build::lower::subtle::import_key);
+        fn exportKey(Str, CryptoKey) -> _ from bytes_ty =
+            Lower::Args(crate::build::lower::subtle::export_key);
 
         // An export and an encrypt, and a decrypt and an import, which is what
         // the specification says each is. One runtime call rather than two, so
         // the second half does not queue behind whatever the first settled in
         // front of. AES-KW is here too, being the wrapping algorithm neither
         // `encrypt` nor `decrypt` reaches.
-        fn wrapKey(KeyFormat, CryptoKey, CryptoKey, Opts) -> _ from bytes_ty =
-            Lower::Custom(crate::build::lower::subtle::wrap_key);
-        fn unwrapKey(KeyFormat, Bytes, CryptoKey, Opts, Opts, Bool, [Str]) -> _ from key_ty =
-            Lower::Custom(crate::build::lower::subtle::unwrap_key);
+        fn wrapKey(Str, CryptoKey, CryptoKey, Opts) -> _ from bytes_ty =
+            Lower::Args(crate::build::lower::subtle::wrap_key);
+        fn unwrapKey(Str, _, CryptoKey, Opts, Opts, Bool, _) -> _ from key_ty =
+            Lower::Args(crate::build::lower::subtle::unwrap_key);
     }
 
     // What a key answers about itself. `algorithm` and `usages` are objects in
@@ -233,33 +234,12 @@ members! {
         // against the key's algorithm, which is the stronger statement.
         prop usages() -> [Str] = Lower::Rt("ts_cryptokey_usages", &[Recv]);
 
-        // An object whose *fields* are a different set per algorithm:
-        // `{ name, length }` for AES, `{ name, namedCurve }` for EC and
-        // `{ name, modulusLength, publicExponent, hash }` for RSA, where `hash`
-        // is itself an object and `publicExponent` a `Uint8Array`. Unlike
-        // `getPeerCertificate`, whose nineteen keys turned out to be the same
-        // on every certificate, these really are three shapes.
-        //
-        // A property rule cannot choose between them. `prop_rule` takes no
-        // arguments and `Ret::recv()` answers `Ty::CryptoKey`, which does not
-        // say which algorithm the key is, so the shape would have to travel in
-        // the type the way `Map<K, V>` carries its two.
-        //
-        // Costed rather than guessed at: `Ty::CryptoKey` is named at 13 sites
-        // across 6 files, and parameterising it takes it out of `ty::BUILTINS`,
-        // whose rows hold a bare `Ty`. `AGENTS.md` says what that costs, an arm
-        // in each of five exhaustive matches, and it would be paid twice:
-        // `KeyObject` is a second `Ty` over the same `TsCryptoKey` and its
-        // `asymmetricKeyType` asks the same question. All of that to spell an
-        // object whose three interesting fields are already properties here,
-        // one call each and no narrowing to read them.
-        prop algorithm() -> _ = Lower::Refused(
-            "node's `algorithm` is a different object per algorithm, \
-             `{ name, length }` for AES against \
-             `{ name, modulusLength, publicExponent, hash }` for RSA, and which \
-             one it is is not in the key's type. The parts of it that are the \
-             same question everywhere are members here: `algorithmName`, \
-             `hashName`, `namedCurve` and `length`");
+        // The WebCrypto `KeyAlgorithm` object for this key, built as a normal-
+        // prototype `Record<string, unknown>` carrying the fields for the key's
+        // algorithm family (`name`, plus `length`/`hash`/`namedCurve`/
+        // `modulusLength`/`publicExponent` as appropriate).
+        prop algorithm() -> (Record<Unknown>) =
+            Lower::CustomProp(crate::build::lower::subtle::key_algorithm);
     }
 
     // node's key, which `crypto` hands out where `crypto.subtle` hands out a
@@ -291,6 +271,31 @@ members! {
         fn export(Opts) -> _ from export_ty =
             Lower::Custom(crate::build::lower::crypto::key_export);
     }
+}
+
+/// `crypto.getRandomValues(array)`: accepts any `ArrayBufferView` (typed array,
+/// `DataView`, `ArrayBufferView` interface, or union of views), never a bare
+/// `ArrayBuffer` / `SharedArrayBuffer`, and answers the same view type it was
+/// handed.
+fn random_values_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    let [given] = r.args() else {
+        return Err("`getRandomValues` takes one typed array or `ArrayBufferView`".into());
+    };
+    if !given.is_opt() {
+        let held = given.inner().clone();
+        let members = r.tagged_members(&held).unwrap_or_else(|| vec![held]);
+        if !members.is_empty()
+            && members
+                .iter()
+                .all(|m| !matches!(m, Ty::ArrayBuffer | Ty::SharedArrayBuffer) && r.buffer_source(m))
+        {
+            return Ok(given.clone());
+        }
+    }
+    Err(format!(
+        "`getRandomValues` takes a typed array or `ArrayBufferView`, and this is a `{}`",
+        r.show(given)
+    ))
 }
 
 /// The pair `generateKeyPairSync` answers, interned into this program's shape
@@ -336,18 +341,15 @@ const ALGORITHMS: &[&str] = &[
     "HMAC", "PBKDF2", "RSA-OAEP", "RSA-PSS", "RSASSA-PKCS1-v1_5", "X25519",
 ];
 
-/// The algorithm written at `at`, which every one of these members is a
-/// different operation for.
-fn named(r: &dyn Ret, at: usize, member: &str) -> Result<String, String> {
+/// The algorithm written at `at`, when statically known at the call site.
+/// Returns `Ok(None)` for dynamic / `SubtleCrypto`-interface calls where the
+/// algorithm name is resolved at run time.
+fn named_opt(r: &dyn Ret, at: usize, member: &str) -> Result<Option<String>, String> {
     if r.args().len() <= at {
         return Err(format!("`{member}` needs an algorithm"));
     }
     let Some(name) = r.written_name(at) else {
-        return Err(format!(
-            "`{member}`'s algorithm has to be written out at the call, as a \
-             name or as an object carrying one: what an algorithm needs \
-             beside its name is a different set per algorithm"
-        ));
+        return Ok(None);
     };
     if !ALGORITHMS.contains(&name.as_str()) && !DIGESTS.contains(&name.as_str()) {
         return Err(format!(
@@ -355,7 +357,7 @@ fn named(r: &dyn Ret, at: usize, member: &str) -> Result<String, String> {
             ALGORITHMS.join(", ")
         ));
     }
-    Ok(name)
+    Ok(Some(name))
 }
 
 /// The four digests WebCrypto names, which are not the same spellings
@@ -372,8 +374,9 @@ fn bytes_ty(_r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 fn cipher_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    let name = named(r, 0, "encrypt")?;
-    if !matches!(name.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR" | "RSA-OAEP") {
+    if let Some(name) = named_opt(r, 0, "encrypt")?
+        && !matches!(name.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR" | "RSA-OAEP")
+    {
         return Err(format!("`{name}` does not encrypt"));
     }
     Ok(buffer())
@@ -390,11 +393,12 @@ fn verify_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 fn signs(r: &mut dyn Ret) -> Result<(), String> {
-    let name = named(r, 0, "sign")?;
-    if !matches!(
-        name.as_str(),
-        "HMAC" | "ECDSA" | "Ed25519" | "RSA-PSS" | "RSASSA-PKCS1-v1_5"
-    ) {
+    if let Some(name) = named_opt(r, 0, "sign")?
+        && !matches!(
+            name.as_str(),
+            "HMAC" | "ECDSA" | "Ed25519" | "RSA-PSS" | "RSASSA-PKCS1-v1_5"
+        )
+    {
         return Err(format!("`{name}` does not sign"));
     }
     Ok(())
@@ -406,8 +410,9 @@ fn derive_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 }
 
 fn derives(r: &mut dyn Ret) -> Result<(), String> {
-    let name = named(r, 0, "deriveBits")?;
-    if !matches!(name.as_str(), "HKDF" | "PBKDF2" | "ECDH" | "X25519") {
+    if let Some(name) = named_opt(r, 0, "deriveBits")?
+        && !matches!(name.as_str(), "HKDF" | "PBKDF2" | "ECDH" | "X25519")
+    {
         return Err(format!("`{name}` does not derive bits"));
     }
     Ok(())
@@ -430,7 +435,11 @@ pub fn is_secret(name: &str) -> bool {
 }
 
 fn generate_ty(r: &mut dyn Ret) -> Result<Ty, String> {
-    let name = named(r, 0, "generateKey")?;
+    let Some(name) = named_opt(r, 0, "generateKey")? else {
+        let pair = record::ty(r, "CryptoKeyPair")?;
+        let both = r.intern_sum(vec![Ty::CryptoKey, pair]);
+        return Ok(Ty::Promise(Arc::new(both)));
+    };
     if matches!(name.as_str(), "HKDF" | "PBKDF2") {
         return Err(format!(
             "`{name}` has no key to generate: it derives from one that was \

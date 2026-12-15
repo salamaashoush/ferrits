@@ -314,23 +314,47 @@ impl<'a> Builder<'a> {
         Ok(name)
     }
 
-    /// The document a replacer decides: the value made plain, the replacer
-    /// asked about the document itself under the name `""`, and then the walk.
-    /// `None` is a document the replacer answered `undefined` for.
-    pub(in crate::build) fn json_replaced(
-        &mut self, w: &Operand, v: Operand, ty: &Ty, repr: Repr, replacer: &'a Expression<'a>, span: Span,
+    /// The document an allowlist replacer decides: the value made plain and
+    /// walked keeping only the property names the allowlist names. Answers
+    /// `false` when the top-level value has no JSON representation (`undefined`).
+    pub(in crate::build) fn json_replaced_allowlist(
+        &mut self,
+        w: &Operand,
+        (v, ty, repr): (Operand, &Ty, Repr),
+        (r_op, r_ty, r_repr): (Operand, Ty, Repr),
+        span: Span,
     ) -> R<Operand> {
         let plain = self.json_plain(w, v, ty, repr, span)?;
-        let replacer_ty = self.node_ty(replacer.node_id());
-        if let Ty::Array(_) | Ty::Tuple(_) = replacer_ty.inner() {
-            let names = self.json_allowlist(replacer)?;
-            let walk = self.json_walk(true)?;
-            let call = self.user_call(walk, vec![w.clone(), plain, names], Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(call));
-            return Ok(Operand::Const(Const::Bool(true)));
-        }
+        let names = self.json_allowlist_op(r_op, r_ty, r_repr, span)?;
+        let here = self.into_temp(
+            RValue::Binary(BinOp::Ne, plain.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (write, after) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: here.clone(), then: write, else_: after });
+        self.start(write);
+        let walk = self.json_walk(true)?;
+        let call = self.user_call(walk, vec![w.clone(), plain, names], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(call));
+        self.terminate(Term::Goto(after));
+        self.start(after);
+        Ok(here)
+    }
+
+    /// The document a function replacer decides: the value made plain, the
+    /// replacer asked about the document itself under the name `""`, and then
+    /// the walk. Answers `false` when the root replacer returned `undefined`.
+    pub(in crate::build) fn json_replaced_fn(
+        &mut self,
+        w: &Operand,
+        (v, ty, repr): (Operand, &Ty, Repr),
+        (r_op, r_ty, r_repr): (Operand, Ty, Repr),
+        span: Span,
+    ) -> R<Operand> {
+        let plain = self.json_plain(w, v, ty, repr, span)?;
         let signature = crate::api::json::holder_callback();
-        let (rv, got, r) = self.expr_as(replacer, &signature, Repr::F64)?;
+        let (rv, got, r) = self.convert(RValue::Use(r_op), r_ty, r_repr, &signature, Repr::F64);
         let replacer = self.materialise(rv, got, r);
         let root = Operand::Const(Const::Str(self.intern("")));
         // The value's holder, which the specification makes for the root: an
@@ -359,11 +383,16 @@ impl<'a> Builder<'a> {
     }
 
     /// The names an allowlist keeps, as strings: a number in one names the
-    /// property its digits spell.
-    fn json_allowlist(&mut self, list: &'a Expression<'a>) -> R<Operand> {
+    /// property its digits spell, and non-string, non-number elements are
+    /// ignored per ECMA-262 §25.5.2.
+    pub(in crate::build) fn json_allowlist_op(
+        &mut self,
+        held: Operand,
+        ty: Ty,
+        repr: Repr,
+        span: Span,
+    ) -> R<Operand> {
         let names = Ty::Array(Arc::new(Ty::Str));
-        let (rv, ty, repr) = self.expr(list)?;
-        let held = self.materialise(rv, ty.clone(), repr);
         let (rv, ty, repr) = match ty.inner() {
             Ty::Tuple(items) => {
                 let elem = Ty::Unknown;
@@ -374,19 +403,100 @@ impl<'a> Builder<'a> {
         };
         let held = self.materialise(rv, ty.clone(), repr);
         let Ty::Array(elem) = ty.inner().clone() else {
-            return err(self.file, list.span(), "a `JSON.stringify` allowlist is an array of names");
+            return err(self.file, span, "a `JSON.stringify` allowlist is an array of names");
         };
-        if matches!(*elem, Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) { return Ok(held); }
-        let Some(base) = held.local() else { return err(self.file, list.span(), "this allowlist is not in a local") };
+        if !elem.is_opt() && matches!(elem.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+            return Ok(held);
+        }
+        let Some(base) = held.local() else {
+            return err(self.file, span, "this allowlist is not in a local");
+        };
         let er = self.elem_r(&elem);
-        let out = self.into_temp(RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new(), on_stack: false }, names, Repr::F64);
+        let out = self.into_temp(
+            RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items: Vec::new(), on_stack: false },
+            names,
+            Repr::F64,
+        );
         self.each_index(&held, |b, index| {
-            let item = b.borrow_temp(RValue::Load(Place::Index { base, index: Box::new(index) }), (*elem).clone(), er, base);
-            let text = b.to_string_op(item, &elem, er, b.span)?;
-            b.push_array(&out, text, &Ty::Str, Repr::F64);
-            Ok(())
+            let item = b.into_temp(
+                RValue::Load(Place::Index { base, index: Box::new(index) }),
+                (*elem).clone(),
+                er,
+            );
+            b.json_allowlist_push(&out, item, &elem, er, span)
         })?;
         Ok(out)
+    }
+
+    fn json_allowlist_push(
+        &mut self,
+        out: &Operand,
+        item: Operand,
+        elem: &Ty,
+        er: Repr,
+        span: Span,
+    ) -> R<()> {
+        if matches!(elem.inner(), Ty::Null | Ty::Undef | Ty::Void) {
+            return Ok(());
+        }
+        if elem.is_opt() {
+            let missing = self.is_nullish(item.clone(), elem);
+            let (skip, present) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: missing, then: skip, else_: present });
+            self.start(present);
+            let (unwrapped, ur) = self.payload_of(item, elem, er);
+            self.json_allowlist_push(out, unwrapped, elem.inner(), ur, span)?;
+            self.terminate(Term::Goto(skip));
+            self.start(skip);
+            return Ok(());
+        }
+        match elem.inner() {
+            Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {
+                self.push_array(out, item, &Ty::Str, Repr::F64);
+            }
+            Ty::Num | Ty::NumSet(_) => {
+                let text = self.to_string_op(item, elem, er, span)?;
+                self.push_array(out, text, &Ty::Str, Repr::F64);
+            }
+            Ty::Unknown | Ty::Any => {
+                let next = self.fresh();
+                if let Some(is_str) = self.narrow_test(&item, &Ty::Unknown, &Ty::Str) {
+                    let (as_str, check_num) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: is_str, then: as_str, else_: check_num });
+                    self.start(as_str);
+                    let s = self.narrowed_slot(RValue::Use(item.clone()), &Ty::Str, Repr::F64)?;
+                    self.push_array(out, s, &Ty::Str, Repr::F64);
+                    self.terminate(Term::Goto(next));
+                    self.start(check_num);
+                }
+                if let Some(is_num) = self.narrow_test(&item, &Ty::Unknown, &Ty::Num) {
+                    let (as_num, skip) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: is_num, then: as_num, else_: skip });
+                    self.start(as_num);
+                    let n = self.narrowed_slot(RValue::Use(item), &Ty::Num, Repr::F64)?;
+                    let text = self.to_string_op(n, &Ty::Num, Repr::F64, span)?;
+                    self.push_array(out, text, &Ty::Str, Repr::F64);
+                    self.terminate(Term::Goto(next));
+                    self.start(skip);
+                }
+                self.terminate(Term::Goto(next));
+                self.start(next);
+            }
+            Ty::Sum(_) => {
+                let missing = self.is_nullish(item.clone(), elem);
+                let (skip, present) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: missing, then: skip, else_: present });
+                self.start(present);
+                self.dispatch_members(item, elem.inner(), Ty::Void, Repr::Int, span, |b, val, member| {
+                    b.json_allowlist_push(out, val, &member, Repr::F64, span)?;
+                    Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Void, Repr::Int))
+                })?;
+                self.terminate(Term::Goto(skip));
+                self.start(skip);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The walk that writes a plain value with a replacer, one function a

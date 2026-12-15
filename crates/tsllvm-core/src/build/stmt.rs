@@ -827,6 +827,12 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
             BindingPattern::ArrayPattern(a) => {
+                if matches!(src_ty.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                    let arr_ty = Ty::Array(Arc::new(Ty::Str));
+                    let chars = self.rt_call("ts_str_chars", vec![src], arr_ty.clone(), Repr::F64);
+                    let chars = self.into_temp(chars, arr_ty.clone(), Repr::F64);
+                    return self.bind_pattern(pattern, chars, &arr_ty, Repr::F64);
+                }
                 if *src_ty == Ty::Any {
                     let iterator = self.boxed_iterator(src)?;
                     return self.bind_iterator_pattern(a, iterator, &Ty::Any, SyncIterator::Iterator);

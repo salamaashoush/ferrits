@@ -114,6 +114,15 @@ static StreamReason reason_taken(TsPromise *p) {
   return r;
 }
 
+// What `tsi_guarded` caught, taken out of the two thread-locals it was left
+// in, as the reason a stream is about to fail with or a throw to carry on.
+static StreamReason thrown_taken(void) {
+  StreamReason r = {tsi_exc, tsi_exc_ops};
+  tsi_exc = NULL;
+  tsi_exc_ops = NULL;
+  return r;
+}
+
 struct TsStream {
   int32_t rc;
   int32_t kind;
@@ -197,7 +206,7 @@ struct TsStream {
 
 // Which callbacks of a source answer a promise, in the order
 // `crates/tsllvm/src/build/new.rs` writes the bits.
-enum { SOURCE_START = 1, SOURCE_PULL = 2 };
+enum { SOURCE_START = 1, SOURCE_PULL = 2, SOURCE_CANCEL = 4 };
 // And of a sink's, in the same order.
 enum { SINK_START = 1, SINK_WRITE = 2, SINK_CLOSE = 4 };
 
@@ -736,6 +745,18 @@ int32_t ts_stream_read_done(TsPromise *p) { return tsi_promise_ended(p); }
 
 int64_t tsi_stream_queued(const TsStream *s) { return s ? s->queued : 0; }
 
+typedef struct {
+  void *cancel;
+  int32_t answers;
+  TsPromise *out;
+} CancelCall;
+
+static void cancel_call(void *ctx) {
+  CancelCall *c = ctx;
+  if (c->answers & SOURCE_CANCEL) c->out = call0_promise(c->cancel);
+  else call0(c->cancel);
+}
+
 // The consumer will not read the rest. Whatever is queued is dropped and the
 // source is told, which for an HTTP body is what stops the connection reading
 // one nobody wants.
@@ -754,8 +775,27 @@ TsPromise *ts_stream_cancel(TsStream *s) {
     // A source may have something to finish before the cancel is done. Only a
     // `tee` does today, and what it is waiting for is the other branch.
     if (src && ops && ops->cancel) deferred = ops->cancel(src);
-    if (s->on_cancel) call0(s->on_cancel);
-    stream_clear_algorithms(s);
+    if (s->on_cancel) {
+      ts_stream_dup(s);
+      void *cancel = s->on_cancel;
+      ts_obj_dup(cancel);
+      CancelCall c = {cancel, s->answers, NULL};
+      int threw = tsi_guarded(cancel_call, &c);
+      ts_closure_drop(cancel);
+      if (threw) {
+        StreamReason thrown = thrown_taken();
+        if (deferred) ts_promise_drop(deferred);
+        deferred = tsi_promise_for_void();
+        tsi_promise_reject_with(deferred, thrown.value, thrown.ops);
+      } else if (c.out) {
+        if (deferred) ts_promise_drop(deferred);
+        deferred = c.out;
+      }
+      stream_clear_algorithms(s);
+      ts_stream_drop(s);
+    } else {
+      stream_clear_algorithms(s);
+    }
   }
   if (deferred) return deferred;
   TsPromise *p = tsi_promise_for_void();
@@ -818,15 +858,6 @@ static TsPromise *stream_closed_promise(TsStream *s) {
 // What a step that runs a turn later holds the stream by, given back when the
 // step is over whether or not it ran.
 static void stream_unhold(void *ctx) { ts_stream_drop(ctx); }
-
-// What `tsi_guarded` caught, taken out of the two thread-locals it was left
-// in, as the reason a stream is about to fail with or a throw to carry on.
-static StreamReason thrown_taken(void) {
-  StreamReason r = {tsi_exc, tsi_exc_ops};
-  tsi_exc = NULL;
-  tsi_exc_ops = NULL;
-  return r;
-}
 
 static void pull_call(void *ctx) {
   TsStream *s = ctx;

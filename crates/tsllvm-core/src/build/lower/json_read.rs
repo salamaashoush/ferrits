@@ -578,13 +578,61 @@ impl<'a> Builder<'a> {
     /// the value's place, and `undefined` takes the property away.
     pub(in crate::build) fn json_parse_revived(&mut self, text: Operand, reviver: &'a Expression<'a>) -> R<(RValue, Ty, Repr)> {
         let reviver_ty = self.node_ty(reviver.node_id());
+        if matches!(reviver_ty.inner(), Ty::Undef | Ty::Null) {
+            let (rv, ty, repr) = self.expr(reviver)?;
+            let _ = self.materialise(rv, ty, repr);
+            return Ok((
+                self.rt_call("ts_json_parse", vec![text], Ty::Unknown, Repr::F64),
+                Ty::Unknown,
+                Repr::F64,
+            ));
+        }
         let takes_ctx = matches!(reviver_ty.inner(), Ty::Fn(f) if f.params.len() >= 3);
+        let signature = match (takes_ctx, self.a.json_reviver_ctx_shape) {
+            (true, Some(ctx_shape)) => crate::api::json::holder_callback_with_ctx(ctx_shape),
+            _ => crate::api::json::holder_callback(),
+        };
+        if reviver_ty.is_opt() || matches!(reviver_ty.inner(), Ty::Unknown | Ty::Any) {
+            let (rv, ty, repr) = self.expr(reviver)?;
+            let rev_op = self.materialise(rv, ty.clone(), repr);
+            let out = self.temp(Ty::Unknown, Repr::F64);
+            let absent = self.is_nullish(rev_op.clone(), &ty);
+            let (plain_bb, rev_bb, join_bb) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: absent, then: plain_bb, else_: rev_bb });
+            self.start(plain_bb);
+            let parsed = self.rt_call("ts_json_parse", vec![text.clone()], Ty::Unknown, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), parsed));
+            self.terminate(Term::Goto(join_bb));
+            self.start(rev_bb);
+            let (unwrapped, ut, ur) = if ty.is_opt() {
+                let (u, ur) = self.payload_of(rev_op, &ty, repr);
+                (u, ty.inner().clone(), ur)
+            } else {
+                (rev_op, ty, repr)
+            };
+            let (crv, ct, cr) = self.convert(RValue::Use(unwrapped), ut, ur, &signature, Repr::F64);
+            let rev_fn = self.materialise(crv, ct, cr);
+            let (revived, _, _) = self.json_parse_with_reviver(text, rev_fn, takes_ctx, &signature)?;
+            self.emit(StmtKind::Assign(Place::Local(out), revived));
+            self.terminate(Term::Goto(join_bb));
+            self.start(join_bb);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Unknown, Repr::F64));
+        }
+        let (rv, ty, repr) = self.expr_as(reviver, &signature, Repr::F64)?;
+        let rev_fn = self.materialise(rv, ty, repr);
+        self.json_parse_with_reviver(text, rev_fn, takes_ctx, &signature)
+    }
+
+    fn json_parse_with_reviver(
+        &mut self,
+        text: Operand,
+        reviver: Operand,
+        takes_ctx: bool,
+        signature: &Ty,
+    ) -> R<(RValue, Ty, Repr)> {
         if takes_ctx
             && let Some(ctx_shape) = self.a.json_reviver_ctx_shape
         {
-            let signature = crate::api::json::holder_callback_with_ctx(ctx_shape);
-            let (rv, ty, repr) = self.expr_as(reviver, &signature, Repr::F64)?;
-            let reviver = self.materialise(rv, ty, repr);
             let slots = Ty::Array(Arc::new(Ty::Unknown));
             let pair = self.rt_call("ts_json_parse_sources", vec![text], slots.clone(), Repr::F64);
             let pair = self.into_temp(pair, slots, Repr::F64);
@@ -599,7 +647,7 @@ impl<'a> Builder<'a> {
                 Ty::Unknown,
                 Repr::F64,
             );
-            let walk = self.json_reviver_ctx_walk(&signature, ctx_shape)?;
+            let walk = self.json_reviver_ctx_walk(signature, ctx_shape)?;
             let key = Operand::Const(Const::Str(self.intern("")));
             let table = Ty::Dict(Arc::new(Ty::Unknown));
             let wrapper = self.dict_new(&Ty::Unknown, table.clone());
@@ -613,12 +661,9 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             ));
         }
-        let signature = crate::api::json::holder_callback();
-        let (rv, ty, repr) = self.expr_as(reviver, &signature, Repr::F64)?;
-        let reviver = self.materialise(rv, ty, repr);
         let root = self.rt_call("ts_json_parse", vec![text], Ty::Unknown, Repr::F64);
         let root = self.into_temp(root, Ty::Unknown, Repr::F64);
-        let walk = self.json_reviver_walk(&signature)?;
+        let walk = self.json_reviver_walk(signature)?;
         let key = Operand::Const(Const::Str(self.intern("")));
         // The root has a holder too, which the specification makes for it: an
         // object whose one property, named by the empty string, is the root.

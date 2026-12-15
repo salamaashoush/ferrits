@@ -1163,20 +1163,32 @@ impl Analysis {
     /// class's method, a layout's member, or a callable object's static or
     /// attached property, callable without arguments.
     pub fn iterator_of(&self, subject: &Ty) -> Option<Ty> {
+        self.iterator_of_kind(subject, false)
+    }
+
+    /// What `[Symbol.asyncIterator]()` answers on a value of the program's own:
+    /// a class's method, a layout's member, or a callable object's static or
+    /// attached property, callable without arguments.
+    pub fn async_iterator_of(&self, subject: &Ty) -> Option<Ty> {
+        self.iterator_of_kind(subject, true)
+    }
+
+    fn iterator_of_kind(&self, subject: &Ty, asynchronous: bool) -> Option<Ty> {
+        let key = if asynchronous { ASYNC_ITERATOR } else { ITERATOR };
         match subject.inner() {
             Ty::Class(c) => {
-                let sig = self.classes.get(c)?.methods.get(ITERATOR)?;
+                let sig = self.classes.get(c)?.methods.get(key)?;
                 (sig.min_args == 0).then(|| sig.call_result())
             }
-            Ty::Iface(i) | Ty::Shape(i) => match self.shapes.get(*i as usize)?.field(ITERATOR)?.1.ty.inner() {
+            Ty::Iface(i) | Ty::Shape(i) => match self.shapes.get(*i as usize)?.field(key)?.1.ty.inner() {
                 Ty::Fn(f) if f.min_args == 0 => Some(f.ret.clone()),
                 _ => None,
             },
             Ty::Fn(sig) => {
-                if let Some(member) = class_constructed(sig).and_then(|c| self.static_member(&c, ITERATOR)) {
+                if let Some(member) = class_constructed(sig).and_then(|c| self.static_member(&c, key)) {
                     return match member {
-                        StaticMember::Method(key) => {
-                            let s = self.fns.get(&key)?;
+                        StaticMember::Method(mkey) => {
+                            let s = self.fns.get(&mkey)?;
                             (s.min_args == 0).then(|| s.call_result())
                         }
                         StaticMember::Field(_, f) => match f.ty.inner() {
@@ -1189,7 +1201,7 @@ impl Analysis {
                         },
                     };
                 }
-                match self.fn_property_member(sig, ITERATOR)?.inner() {
+                match self.fn_property_member(sig, key)?.inner() {
                     Ty::Fn(f) if f.min_args == 0 => Some(f.ret.clone()),
                     _ => None,
                 }
@@ -1567,6 +1579,7 @@ impl Analysis {
         let literal = |t: &Ty| match t.inner() {
             Ty::StrLit(v) => Some(v.clone()),
             Ty::NumSet(v) if v.len() == 1 => Some(v[0].to_string()),
+            Ty::BoolLit(b) => Some(if *b { "bool:true" } else { "bool:false" }.into()),
             _ => None,
         };
         let mut said = None;
@@ -2191,6 +2204,9 @@ impl Analysis {
             rewrite(&viewed, demoted, &mut p.ty);
         }
         for t in self.narrow_call.values_mut() {
+            rewrite(&viewed, demoted, t);
+        }
+        for t in self.method_this.values_mut() {
             rewrite(&viewed, demoted, t);
         }
         for t in self.implied_narrow.values_mut() {
@@ -2887,27 +2903,48 @@ impl Analysis {
         for (lit, member) in &info.members {
             out.push((lit.clone(), member.clone(), member.clone()));
         }
+        let class_widened = self.class_widened.read().unwrap();
         for (lit, member) in &info.members {
-            let FieldOwner::Shape(m) = member else { continue };
-            for &wide in self.widened.get(m).iter().flat_map(|v| v.iter()) {
-                let layout = FieldOwner::Shape(wide);
-                // What the layout's discriminant says is the literal it has
-                // as a member of a union told apart by the same field, or its
-                // own literal tag field recorded before erasure.
-                let says = self.unions.iter()
-                    .filter(|other| other.tag == info.tag && other.numeric == info.numeric)
-                    .find_map(|other| other.members.iter().find(|(_, o)| *o == layout).map(|(l, _)| l))
-                    .or_else(|| {
-                        self.shape_tags.get(&(wide, info.tag.clone())).filter(|_| {
-                            self.shapes
-                                .get(wide as usize)
-                                .and_then(|sh| sh.field(&info.tag))
-                                .is_some_and(|(_, f)| info.numeric == matches!(f.ty, Ty::Num | Ty::NumSet(_)))
-                        })
-                    });
-                if says == Some(lit) && !out.iter().any(|(_, l, _)| *l == layout) {
-                    out.push((lit.clone(), layout, member.clone()));
+            match member {
+                FieldOwner::Shape(m) => {
+                    for &wide in self.widened.get(m).iter().flat_map(|v| v.iter()) {
+                        let layout = FieldOwner::Shape(wide);
+                        // What the layout's discriminant says is the literal it has
+                        // as a member of a union told apart by the same field, or its
+                        // own literal tag field recorded before erasure.
+                        let says = self.unions.iter()
+                            .filter(|other| other.tag == info.tag && other.numeric == info.numeric)
+                            .find_map(|other| other.members.iter().find(|(_, o)| *o == layout).map(|(l, _)| l))
+                            .or_else(|| {
+                                self.shape_tags.get(&(wide, info.tag.clone())).filter(|_| {
+                                    self.shapes
+                                        .get(wide as usize)
+                                        .and_then(|sh| sh.field(&info.tag))
+                                        .is_some_and(|(_, f)| {
+                                            if info.numeric {
+                                                matches!(f.ty, Ty::Num | Ty::NumSet(_))
+                                            } else {
+                                                matches!(f.ty.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_))
+                                            }
+                                        })
+                                })
+                            });
+                        if says == Some(lit) && !out.iter().any(|(_, l, _)| *l == layout) {
+                            out.push((lit.clone(), layout, member.clone()));
+                        }
+                    }
                 }
+                FieldOwner::Class(d) => {
+                    if let Some(wides) = class_widened.get(d) {
+                        for wide in wides {
+                            let layout = FieldOwner::Class(wide.clone());
+                            if !out.iter().any(|(_, l, _)| *l == layout) {
+                                out.push((lit.clone(), layout, member.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         out
@@ -3090,6 +3127,15 @@ pub struct MixinMember {
     pub kind: MixinMemberKind,
     /// For Method/Get/Set: the `Function` node id; for Field: the property value expression node id.
     pub node: NodeId,
+}
+
+/// What one member of a file module namespace resolves to when viewed through a
+/// structural shape or interface witness.
+#[derive(Clone, Debug)]
+pub enum FileModuleMember {
+    Var(SymbolId),
+    Func(String),
+    Builtin(&'static str, String),
 }
 
 #[derive(Default)]
@@ -3275,9 +3321,18 @@ pub struct Analysis {
     /// Each layout a value was made at and the layout it went into as a
     /// view: what a write through the view may land on.
     pub view_sources: std::sync::RwLock<std::collections::BTreeSet<(u32, u32)>>,
+    /// Structural interface views whose values may cross through an aliased
+    /// mutable collection (`Map`/`Set` or shapes stored in one) carrying a
+    /// witness of another compatible view. Call sites normalize the witness
+    /// through `@ts.view.<id>` (2-instruction fast path when the view matches).
+    pub aliased_views: std::sync::RwLock<std::collections::BTreeSet<u32>>,
     /// The same for a class whose instance went into a view, which is
     /// what a view erased into an `unknown` may hand over.
     pub view_classes: std::sync::RwLock<std::collections::BTreeSet<(String, u32)>>,
+    /// Generic class instantiations widened into a union member class via
+    /// covariant pointer fields (e.g. `Union<Literal>` into `Union<AST>`),
+    /// keyed by the union member's class key.
+    pub class_widened: std::sync::RwLock<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
     /// Whether some record of a declared value type is held where a
     /// `Record<string, unknown>` is declared. A table then may not hold what
     /// that type says, so a read, a listing and a store through it ask the
@@ -3297,6 +3352,9 @@ pub struct Analysis {
     /// over, and `readFile(p, encoding: "utf8")` is by then a read whose
     /// encoding is any text, which the rule refuses.
     pub module_methods: std::sync::RwLock<std::collections::BTreeMap<(String, u32, String), Ty>>,
+    /// Resolved members of file modules viewed through a structural layout or
+    /// interface witness, keyed by `(file_id, target_shape_id, field_name)`.
+    pub file_module_members: HashMap<(FileId, u32, String), FileModuleMember>,
     /// Indices with interchangeable physical layouts, including each index itself.
     pub layout_twins: Vec<Arc<[u32]>>,
     /// Unions with no layout in common, indexed by `Ty::Sum`.
@@ -3365,6 +3423,12 @@ pub struct Analysis {
     /// says which member of it: the builder reads that out with the tag
     /// checked rather than taking the widest at its word.
     pub narrow_call: HashMap<(u32, NodeId), Ty>,
+    /// Declared `this: T` receiver type for an instance method whose explicit
+    /// `this` annotation narrows or views the enclosing class (keyed by
+    /// `FnSig::ll_name`). The method's ABI still receives the class instance;
+    /// the builder narrows `this` on entry so field/method reads inside the
+    /// body match the checked receiver type.
+    pub method_this: HashMap<String, Ty>,
     /// `x instanceof Box` where `Box` is generic, by the test's node: the
     /// declaration whose every instantiation the builder asks about, since
     /// JavaScript's `Box` is one class and here it is one per set of type
@@ -3584,6 +3648,9 @@ pub struct Analysis {
     /// `Object.defineProperty(x, k, { value })` calls that store a field of
     /// `x`'s class, which the constructor's pre-scan declared.
     pub own_defines: HashMap<(u32, NodeId), (String, String)>,
+    /// Getter-only own properties defined via `Object.defineProperty`, keyed
+    /// by `(class_key, prop_name)` to their resolved value type.
+    pub getter_own_defines: HashMap<(String, String), Ty>,
     /// True when `Error` was synthesised rather than declared.
     pub builtin_error: bool,
     /// The standard error subclasses synthesised beside it, in declaration
@@ -5314,6 +5381,11 @@ pub struct Infer<'a> {
     deferred_unions: Vec<DeferredUnion<'a>>,
     interface_headers: HashMap<u32, InterfaceHeaderState>,
     interface_projections: HashSet<(u32, String)>,
+    /// Scoped stack of `(shape_id, fields)` populated while an interface's
+    /// members are being resolved so method signatures can resolve
+    /// `this["prop"]` / `Self["prop"]` before `a.shapes[shape_id].fields` is
+    /// committed.
+    in_progress_fields: Vec<(u32, Vec<Field>)>,
     /// A `function f<T>(...)`, by name. It has no signature until a call site
     /// says what `T` is, so what is kept is the declaration.
     generic_fns: Vec<HashMap<String, GenericFn<'a>>>,
@@ -5336,7 +5408,7 @@ pub struct Infer<'a> {
     /// Which type parameters of each generic declaration reach no value, by
     /// the file and the declaration's node: `phantom_params`.
     phantoms: HashMap<(FileId, NodeId), Vec<bool>>,
-    self_erased: HashMap<(FileId, NodeId), Vec<bool>>,
+    self_erased: HashMap<(FileId, NodeId), Vec<generic::SelfErased<'a>>>,
     self_erased_classes: HashSet<String>,
     deferred_layouts: Vec<(GenericClass<'a>, HashMap<String, Ty>, String)>,
     /// Instances laid out while a base was still unread, by `record_base`
@@ -5475,7 +5547,7 @@ pub struct Infer<'a> {
     /// build them again against a filled base. Only those: an instantiation
     /// whose bases were filled is the same layout whenever it is made.
     fresh_instances: Option<Vec<InstantiationKey>>,
-    incomplete_instantiations: Vec<InstantiationKey>,
+    incomplete_instantiations: HashSet<InstantiationKey>,
     refresh_instantiations: HashSet<InstantiationKey>,
     /// Whether the base just merged had no members yet, which is what makes
     /// the instantiation around it provisional.
@@ -5501,6 +5573,8 @@ pub struct Infer<'a> {
     erased_sig_scope: Option<usize>,
     /// Nesting depth inside a type-parameter constraint (`T extends ...`).
     in_type_param_constraint: u32,
+    /// Nesting depth inside a mapped type's key constraint (`[K in ...]`).
+    in_mapped_constraint: u32,
     /// Type parameters bound to `Ty::Unknown` because an explicit `any` type
     /// argument was written for an unconstrained parameter, tagged by `type_params`
     /// depth so `checked_type_node` raises them as `any` rather than `unknown`.
@@ -5516,6 +5590,8 @@ pub struct Infer<'a> {
     /// Signatures requiring call-site resolution, including predicates without
     /// type parameters, in the same order as `Analysis::fn_sets`.
     generic_sets: HashMap<u32, Vec<Option<GenericMember<'a>>>>,
+    /// Generic overload members parallel to `Analysis::overloads`.
+    generic_overloads: HashMap<String, Vec<Option<GenericMember<'a>>>>,
     call_predicates: HashMap<(u32, NodeId), Predicate>,
     /// What each instance of a generic function was made from, by the
     /// instance's name: the declaration and the arguments. A call through an
@@ -6404,6 +6480,7 @@ fn typed<'a>(
         deferred_unions: Vec::new(),
         interface_headers: HashMap::default(),
         interface_projections: HashSet::default(),
+        in_progress_fields: Vec::new(),
         generic_fns: vec![HashMap::default(); n],
         generic_statics: HashMap::default(),
         generic_classes: vec![HashMap::default(); n],
@@ -6454,7 +6531,7 @@ fn typed<'a>(
         instances_open: HashMap::default(),
         instances_held: HashMap::default(),
         fresh_instances: None,
-        incomplete_instantiations: Vec::new(),
+        incomplete_instantiations: HashSet::default(),
         refresh_instantiations: HashSet::default(),
         base_unfilled: false,
         key_unnamed: false,
@@ -6462,10 +6539,12 @@ fn typed<'a>(
         erased_depth: 0,
         erased_sig_scope: None,
         in_type_param_constraint: 0,
+        in_mapped_constraint: 0,
         any_type_params: Vec::new(),
         erased_instance_names: HashSet::default(),
         local_proto_parents: HashMap::default(),
         generic_sets: HashMap::default(),
+        generic_overloads: HashMap::default(),
         call_predicates: HashMap::default(),
         instance_args: HashMap::default(),
         composite: Vec::new(),
@@ -6736,6 +6815,7 @@ fn typed<'a>(
         // overload signature is pushed onto a list, which would hold each of
         // them twice.
         inf.taken = taken;
+        inf.taken.extend(inf.a.class_origin.keys().cloned());
         for id in std::mem::take(&mut inf.incomplete_instantiations) {
             inf.refresh_instantiations.insert(id);
         }
@@ -6743,6 +6823,7 @@ fn typed<'a>(
         // kept between the passes, so nothing registers its overloads again.
         let instances = &inf.a.class_origin;
         inf.a.overloads.retain(|key, _| key.rsplit_once('.').is_some_and(|(class, _)| instances.contains_key(class)));
+        inf.generic_overloads.retain(|key, _| key.rsplit_once('.').is_some_and(|(class, _)| instances.contains_key(class)));
         // A generic class instance instantiated during cycle Pass 1 whose
         // heritage is a runtime constructor expression (e.g. `extends Base<A,E,R>`
         // before `prototype_classes` and Pass-2 `define_types` finalize `Base`
@@ -6857,6 +6938,10 @@ fn typed<'a>(
         })
         .collect();
     inf.initializers_ready = true;
+    // Populate `Error`'s discovered dynamic properties before any factory
+    // return inference defines and flattens local `Error` subclasses, so
+    // base and derived classes always share the exact same `Error` prefix.
+    inf.error_properties();
     // A heritage expression can call a factory whose return is inferred.
     // Resolve those returns before fixing the layouts that inherit them.
     if !inf.pending_bases.is_empty() {
@@ -6868,7 +6953,6 @@ fn typed<'a>(
         }
         inf.resolve_base_expressions();
     }
-    inf.error_properties();
     inf.prototype_objects();
     inf.apply_prototype_mixins();
     for (cname, mname, file, span) in std::mem::take(&mut inf.pending_iface_methods) {
@@ -7135,9 +7219,15 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     if inf.reads_described() {
         inf.a.described = inf.boxed_types();
     }
+    let discriminant_tag = |ty: &Ty| {
+        decl::tag_literal(ty).or_else(|| match ty.inner() {
+            Ty::BoolLit(b) => Some(if *b { "bool:true" } else { "bool:false" }.into()),
+            _ => None,
+        })
+    };
     for (i, sh) in inf.a.shapes.iter().enumerate() {
         for f in &sh.fields {
-            if let Some(lit) = decl::tag_literal(&f.ty) {
+            if let Some(lit) = discriminant_tag(&f.ty) {
                 inf.a.shape_tags.insert((i as u32, f.name.clone()), lit);
             }
         }
@@ -7147,12 +7237,12 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
         let mut tags: Vec<(String, String)> = Vec::new();
         if let Some(ci) = inf.a.classes.get(&c) {
             for f in &ci.fields {
-                if let Some(lit) = decl::tag_literal(f.ty.inner()) {
+                if let Some(lit) = discriminant_tag(f.ty.inner()) {
                     tags.push((f.name.clone(), lit));
                 }
             }
             for (gname, g) in &ci.getters {
-                if let Some(lit) = decl::tag_literal(g.ret.inner()) {
+                if let Some(lit) = discriminant_tag(g.ret.inner()) {
                     tags.push((gname.clone(), lit));
                 }
             }
@@ -7188,6 +7278,7 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     // seven tagged slots `Ty::Sum` can carry, keep the hard error by name.
     let mut demoted_members: HashMap<u32, Vec<Ty>> = HashMap::default();
     let mut union_errors: Vec<(u32, u32)> = Vec::new();
+    let mut demotion_described: Vec<Ty> = Vec::new();
     for (v, u) in inf.a.unions.iter().enumerate() {
         let Some(viewed_shape) = u.members.iter().find_map(|(_, m)| match m {
             crate::mir::FieldOwner::Shape(i) if viewed.contains(i) => Some(*i),
@@ -7206,7 +7297,13 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
         members.sort();
         members.dedup();
         if crate::ty::sum_slots(&members).is_none() {
-            union_errors.push((v as u32, viewed_shape));
+            let (collapsed, newly_desc, fits) = collapse_demoted_sum(&members, |_| None, |_| {});
+            if fits {
+                demotion_described.extend(newly_desc);
+                demoted_members.insert(v as u32, collapsed);
+            } else {
+                union_errors.push((v as u32, viewed_shape));
+            }
             continue;
         }
         demoted_members.insert(v as u32, members);
@@ -7223,7 +7320,6 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
             ),
         );
     }
-    let mut demotion_described: Vec<Ty> = Vec::new();
     if !demoted_members.is_empty() {
         let mut overflow_culprits: Vec<(u32, u32)> = Vec::new();
         for s in &inf.a.sums {
@@ -7380,7 +7476,16 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     }
     inf.a.viewed = viewed;
     inf.a.apply_views_with(&demoted_unions);
-    if phase { eprintln!("    finish_analyze: apply_views {} ms", t_b.elapsed().as_millis()); }
+    if phase {
+        eprintln!(
+            "    finish_analyze: apply_views {} ms (described={}, classes={}, class_insts={}, sums={})",
+            t_b.elapsed().as_millis(),
+            inf.a.described.len(),
+            inf.a.classes.len(),
+            inf.a.class_instances.len(),
+            inf.a.sums.len(),
+        );
+    }
     // Every walk that names a class's methods or its constructor reads
     // `class_order`, which a class in a file nothing evaluates leaves: no
     // value of it exists to call anything on. Its layout is still a type's,
@@ -7568,7 +7673,13 @@ fn erase_literal_types(a: &mut Analysis) {
     }
     // The same types recorded under a scope, a closure's or an instance's,
     // which the builder reads first where it is in one.
-    for t in a.scoped_ty.values_mut().chain(a.scoped_var_ty.values_mut()).chain(a.narrow_call.values_mut()) {
+    for t in a
+        .scoped_ty
+        .values_mut()
+        .chain(a.scoped_var_ty.values_mut())
+        .chain(a.narrow_call.values_mut())
+        .chain(a.method_this.values_mut())
+    {
         erase_ty(t);
     }
     for t in a.var_ty.values_mut() {

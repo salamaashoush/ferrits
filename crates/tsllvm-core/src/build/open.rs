@@ -753,7 +753,7 @@ impl<'a> Builder<'a> {
     /// the run supplies: into the field the name is, read as that field's
     /// type the way an assertion reads an `unknown`, and into the value's
     /// record where the layout declares no such name.
-    fn layout_setter(&mut self, shape: u32) -> R<String> {
+    pub(in crate::build) fn layout_setter(&mut self, shape: u32) -> R<String> {
         if let Some(name) = self.layout_setters.get(&shape) {
             return Ok(name.clone());
         }
@@ -1195,7 +1195,7 @@ impl<'a> Builder<'a> {
 
     /// Dynamic property setter for an `open` class: checks declared fields and
     /// setters first (fixed-offset fast path), then stores into `class_rest_slot`.
-    fn class_setter(&mut self, class: &str) -> R<String> {
+    pub(in crate::build) fn class_setter(&mut self, class: &str) -> R<String> {
         if let Some(name) = self.class_setters.get(class) {
             return Ok(name.clone());
         }
@@ -1272,7 +1272,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn shape_declared_setter(&mut self, shape: u32) -> R<String> {
+    pub(in crate::build) fn shape_declared_setter(&mut self, shape: u32) -> R<String> {
         if let Some(name) = self.shape_declared_setters.get(&shape) {
             return Ok(name.clone());
         }
@@ -1325,7 +1325,7 @@ impl<'a> Builder<'a> {
         Ok(name)
     }
 
-    fn class_declared_setter(&mut self, class: &str) -> R<String> {
+    pub(in crate::build) fn class_declared_setter(&mut self, class: &str) -> R<String> {
         if let Some(name) = self.class_declared_setters.get(class) {
             return Ok(name.clone());
         }
@@ -1634,7 +1634,7 @@ impl<'a> Builder<'a> {
         Ok(body)
     }
 
-    fn unknown_setter(&mut self) -> R<String> {
+    pub(in crate::build) fn unknown_setter(&mut self) -> R<String> {
         if let Some(name) = &self.unknown_setter {
             return Ok(name.clone());
         }
@@ -1715,25 +1715,150 @@ impl<'a> Builder<'a> {
                     }
                     Ty::Described => {
                         let join = b.fresh();
-                        b.desc_switch(
-                            &whole,
-                            None,
-                            join,
-                            |_, t| {
-                                matches!(
-                                    t,
-                                    Ty::Shape(_)
-                                        | Ty::Class(_)
-                                        | Ty::TypedArray(_)
-                                        | Ty::Fn(_)
-                                        | Ty::Module(crate::loader::Dep::Builtin("globalThis"))
-                                )
-                            },
-                            |b, object, holder| {
-                                match holder {
-                                    Ty::TypedArray(prim) if !prim.is_big() => {
-                                        let prim = *prim;
-                                        let Some(base) = object.local() else { return Ok(()) };
+                        let writable_statics = |a: &Analysis, class: &str| -> Vec<String> {
+                            a.classes
+                                .get(class)
+                                .map(|info| {
+                                    info.statics
+                                        .iter()
+                                        .filter(|f| !f.name.starts_with('#') && !f.name.starts_with("@@"))
+                                        .map(|f| f.name.clone())
+                                        .chain(
+                                            info.static_setters
+                                                .keys()
+                                                .filter(|n| !n.starts_with('#') && !n.starts_with("@@"))
+                                                .cloned(),
+                                        )
+                                        .filter(|sname| {
+                                            let arms = a.static_arms(class, sname, true, false);
+                                            !arms.is_empty()
+                                                && !arms.iter().any(|arm| match &arm.target {
+                                                    crate::infer::StaticTarget::Global { owner, .. }
+                                                    | crate::infer::StaticTarget::Slot { owner, .. } => {
+                                                        arm.classes.iter().any(|k| k != owner)
+                                                    }
+                                                    _ => false,
+                                                })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        let admits = |t: &Ty| {
+                            matches!(
+                                t,
+                                Ty::Shape(_)
+                                    | Ty::Class(_)
+                                    | Ty::TypedArray(_)
+                                    | Ty::Fn(_)
+                                    | Ty::Module(crate::loader::Dep::Builtin("globalThis"))
+                            )
+                        };
+                        let is_plain_fn = |a: &Analysis, t: &Ty| -> bool {
+                            matches!(
+                                t,
+                                Ty::Fn(sig)
+                                    if crate::infer::class_constructed(sig)
+                                        .is_none_or(|c| writable_statics(a, &c).is_empty())
+                            )
+                        };
+                        // Collapse all plain non-constructor (and static-less) `Ty::Fn(_)`
+                        // arms onto one shared `ts_function_property_set` block instead of
+                        // emitting hundreds of identical blocks.
+                        let id = b.into_temp(RValue::DescId(whole.clone()), Ty::Num, Repr::Int);
+                        let matched: Vec<(usize, Ty)> = b
+                            .described_ids_slice()
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, ty)| b.desc_allowed(ty) && admits(ty))
+                            .map(|(i, ty)| (i, ty.clone()))
+                            .collect();
+                        let desc_len = b.cached_described_ids.len() as i64;
+                        let fresh_matched: Vec<Ty> = b
+                            .fresh_descs
+                            .iter()
+                            .filter(|ty| b.desc_allowed(ty) && admits(ty))
+                            .cloned()
+                            .collect();
+                        let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                        let mut plan: Vec<(BlockId, Ty)> = Vec::new();
+                        let mut fn_block: Option<BlockId> = None;
+                        for (i, ty) in matched {
+                            if is_plain_fn(b.a, &ty) {
+                                let blk = *fn_block.get_or_insert_with(|| b.fresh());
+                                arms.push((Const::Int(i as i64), blk));
+                            } else {
+                                let blk = b.fresh();
+                                arms.push((Const::Int(i as i64), blk));
+                                plan.push((blk, ty));
+                            }
+                        }
+                        let switch_default = if fresh_matched.is_empty() { join } else { b.fresh() };
+                        b.terminate(Term::Switch { scrutinee: id.clone(), arms, default: switch_default });
+                        if !fresh_matched.is_empty() {
+                            b.start(switch_default);
+                            let is_fresh = b.into_temp(
+                                RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(desc_len))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            let fresh_bb = b.fresh();
+                            b.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: join });
+                            b.start(fresh_bb);
+                            let desc_tag = b.desc_tag(&Ty::Unknown);
+                            for ty in fresh_matched {
+                                let is = b.into_temp(
+                                    RValue::DescIs {
+                                        value: whole.clone(),
+                                        ask: crate::mir::DescAsk::Exact(ty.clone()),
+                                        tag: desc_tag,
+                                    },
+                                    Ty::Bool,
+                                    Repr::Int,
+                                );
+                                let next = b.fresh();
+                                if is_plain_fn(b.a, &ty) {
+                                    let fb = *fn_block.get_or_insert_with(|| b.fresh());
+                                    b.terminate(Term::If { cond: is, then: fb, else_: next });
+                                } else {
+                                    let hit = b.fresh();
+                                    b.terminate(Term::If { cond: is, then: hit, else_: next });
+                                    plan.push((hit, ty));
+                                }
+                                b.start(next);
+                            }
+                            b.terminate(Term::Goto(join));
+                        }
+                        if let Some(fb) = fn_block {
+                            b.start(fb);
+                            let any_fn = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
+                            let raw = RValue::SumGet {
+                                value: whole.clone(),
+                                ty: any_fn.clone(),
+                                slot: crate::ty::SumSlot::Desc,
+                            };
+                            let object = b.into_temp(raw, any_fn, Repr::F64);
+                            let call = b.rt_call(
+                                "ts_function_property_set",
+                                vec![object, key.clone(), value.clone(), Operand::Const(Const::ElemOps(Ty::Unknown))],
+                                Ty::Void,
+                                Repr::Int,
+                            );
+                            b.emit(StmtKind::Eval(call));
+                            b.terminate(Term::Goto(join));
+                        }
+                        for (blk, holder) in plan {
+                            b.start(blk);
+                            let raw = RValue::SumGet {
+                                value: whole.clone(),
+                                ty: holder.clone(),
+                                slot: crate::ty::SumSlot::Desc,
+                            };
+                            let object = b.into_temp(raw, holder.clone(), Repr::F64);
+                            match &holder {
+                                Ty::TypedArray(prim) if !prim.is_big() => {
+                                    let prim = *prim;
+                                    if let Some(base) = object.local() {
                                         let idx = b.rt_call("ts_index_key", vec![key.clone()], Ty::Num, Repr::Int);
                                         let idx = b.into_temp(idx, Ty::Num, Repr::Int);
                                         let len = b.into_temp(RValue::Len(object), Ty::Num, Repr::Int);
@@ -1750,98 +1875,68 @@ impl<'a> Builder<'a> {
                                         b.terminate(Term::Goto(skip));
                                         b.start(skip);
                                     }
-                                    Ty::Shape(shape) => {
-                                        let shape = *shape;
-                                        if crate::infer::shape_rest_slot(b.a, shape).is_some() {
-                                            let setter = b.layout_setter(shape)?;
-                                            let call = b.user_call(setter, vec![object, key.clone(), value.clone()], Ty::Void, Repr::Int);
-                                            b.emit(StmtKind::Eval(call));
-                                        } else if !b.a.shapes[shape as usize].fields.is_empty() {
-                                            let setter = b.shape_declared_setter(shape)?;
-                                            let call = b.user_call(setter, vec![object, key.clone(), value.clone()], Ty::Void, Repr::Int);
-                                            b.emit(StmtKind::Eval(call));
-                                        }
-                                    }
-                                    Ty::Class(class) => {
-                                        if crate::infer::class_rest_slot(b.a, class).is_some() {
-                                            let setter = b.class_setter(class)?;
-                                            let call = b.user_call(setter, vec![object, key.clone(), value.clone()], Ty::Void, Repr::Int);
-                                            b.emit(StmtKind::Eval(call));
-                                        } else {
-                                            let setter = b.class_declared_setter(class)?;
-                                            let call = b.user_call(setter, vec![object, key.clone(), value.clone()], Ty::Void, Repr::Int);
-                                            b.emit(StmtKind::Eval(call));
-                                        }
-                                    }
-                                    Ty::Fn(sig) => {
-                                        if let Some(class) = crate::infer::class_constructed(sig) {
-                                            let writable: Vec<String> = b
-                                                .a
-                                                .classes
-                                                .get(&class)
-                                                .map(|info| {
-                                                    info.statics
-                                                        .iter()
-                                                        .filter(|f| !f.name.starts_with('#') && !f.name.starts_with("@@"))
-                                                        .map(|f| f.name.clone())
-                                                        .chain(
-                                                            info.static_setters
-                                                                .keys()
-                                                                .filter(|n| !n.starts_with('#') && !n.starts_with("@@"))
-                                                                .cloned(),
-                                                        )
-                                                        .collect()
-                                                })
-                                                .unwrap_or_default();
-                                            let through = crate::build::statics::Statics::Value(object.clone(), class.clone());
-                                            for sname in writable {
-                                                let arms = b.a.static_arms(&class, &sname, true, false);
-                                                if arms.is_empty()
-                                                    || arms.iter().any(|a| match &a.target {
-                                                        crate::infer::StaticTarget::Global { owner, .. }
-                                                        | crate::infer::StaticTarget::Slot { owner, .. } => {
-                                                            a.classes.iter().any(|k| k != owner)
-                                                        }
-                                                        _ => false,
-                                                    })
-                                                {
-                                                    continue;
-                                                }
-                                                let text = Operand::Const(Const::Str(b.intern(&sname)));
-                                                let test = b.rt_call("ts_str_eq", vec![key.clone(), text], Ty::Bool, Repr::Int);
-                                                let cond = b.into_temp(test, Ty::Bool, Repr::Int);
-                                                let (hit, next) = (b.fresh(), b.fresh());
-                                                b.terminate(Term::If { cond, then: hit, else_: next });
-                                                b.start(hit);
-                                                b.static_put(&through, &sname, value.clone(), (Ty::Unknown, Repr::F64), span)?;
-                                                b.terminate(Term::Goto(join));
-                                                b.start(next);
-                                            }
-                                        }
-                                        let call = b.rt_call(
-                                            "ts_function_property_set",
-                                            vec![object, key.clone(), value.clone(), Operand::Const(Const::ElemOps(Ty::Unknown))],
-                                            Ty::Void,
-                                            Repr::Int,
-                                        );
-                                        b.emit(StmtKind::Eval(call));
-                                    }
-                                    Ty::Module(crate::loader::Dep::Builtin("globalThis")) => {
-                                        let rec = b.global_record(&Ty::Unknown)?;
-                                        let call = b.rt_call(
-                                            "ts_map_set_str_unknown",
-                                            vec![rec, key.clone(), value.clone()],
-                                            Ty::Void,
-                                            Repr::Int,
-                                        );
-                                        b.emit(StmtKind::Eval(call));
-                                    }
-                                    _ => {}
                                 }
-                                Ok(())
-                            },
-                        )?;
-                        b.terminate(Term::Goto(join));
+                                Ty::Shape(shape) => {
+                                    let shape = *shape;
+                                    if crate::infer::shape_rest_slot(b.a, shape).is_some() {
+                                        let setter = b.layout_setter(shape)?;
+                                        let call = b.user_call(setter, vec![object, key.clone(), value.clone()], Ty::Void, Repr::Int);
+                                        b.emit(StmtKind::Eval(call));
+                                    } else if !b.a.shapes[shape as usize].fields.is_empty() {
+                                        let setter = b.shape_declared_setter(shape)?;
+                                        let call = b.user_call(setter, vec![object, key.clone(), value.clone()], Ty::Void, Repr::Int);
+                                        b.emit(StmtKind::Eval(call));
+                                    }
+                                }
+                                Ty::Class(class) => {
+                                    if crate::infer::class_rest_slot(b.a, class).is_some() {
+                                        let setter = b.class_setter(class)?;
+                                        let call = b.user_call(setter, vec![object, key.clone(), value.clone()], Ty::Void, Repr::Int);
+                                        b.emit(StmtKind::Eval(call));
+                                    } else {
+                                        let setter = b.class_declared_setter(class)?;
+                                        let call = b.user_call(setter, vec![object, key.clone(), value.clone()], Ty::Void, Repr::Int);
+                                        b.emit(StmtKind::Eval(call));
+                                    }
+                                }
+                                Ty::Fn(sig) => {
+                                    if let Some(class) = crate::infer::class_constructed(sig) {
+                                        let writable = writable_statics(b.a, &class);
+                                        let through = crate::build::statics::Statics::Value(object.clone(), class.clone());
+                                        for sname in writable {
+                                            let text = Operand::Const(Const::Str(b.intern(&sname)));
+                                            let test = b.rt_call("ts_str_eq", vec![key.clone(), text], Ty::Bool, Repr::Int);
+                                            let cond = b.into_temp(test, Ty::Bool, Repr::Int);
+                                            let (hit, next) = (b.fresh(), b.fresh());
+                                            b.terminate(Term::If { cond, then: hit, else_: next });
+                                            b.start(hit);
+                                            b.static_put(&through, &sname, value.clone(), (Ty::Unknown, Repr::F64), span)?;
+                                            b.terminate(Term::Goto(join));
+                                            b.start(next);
+                                        }
+                                    }
+                                    let call = b.rt_call(
+                                        "ts_function_property_set",
+                                        vec![object, key.clone(), value.clone(), Operand::Const(Const::ElemOps(Ty::Unknown))],
+                                        Ty::Void,
+                                        Repr::Int,
+                                    );
+                                    b.emit(StmtKind::Eval(call));
+                                }
+                                Ty::Module(crate::loader::Dep::Builtin("globalThis")) => {
+                                    let rec = b.global_record(&Ty::Unknown)?;
+                                    let call = b.rt_call(
+                                        "ts_map_set_str_unknown",
+                                        vec![rec, key.clone(), value.clone()],
+                                        Ty::Void,
+                                        Repr::Int,
+                                    );
+                                    b.emit(StmtKind::Eval(call));
+                                }
+                                _ => {}
+                            }
+                            b.terminate(Term::Goto(join));
+                        }
                         b.start(join);
                     }
                     _ => {}
@@ -1856,5 +1951,185 @@ impl<'a> Builder<'a> {
         self.swap_in(saved);
         built?;
         Ok(body)
+    }
+
+    /// Outlined `delete target[key]` over `Ty::Unknown` (string key).
+    pub(in crate::build) fn unknown_deleter(&mut self) -> R<String> {
+        let name = "ts.unknown.delete".to_string();
+        if !self.lifted.insert(name.clone()) {
+            return Ok(name);
+        }
+        if self.defer_witnesses {
+            self.defer_helper(crate::build::DeferredHelper::UnknownDeleter { name: name.clone() });
+            return Ok(name);
+        }
+        match self.build_unknown_deleter_body(&name) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.lifted.remove(&name);
+                Err(e)
+            }
+        }
+    }
+
+    pub(in crate::build) fn build_unknown_deleter_body(&mut self, name: &str) -> R<Body> {
+        let saved = self.swap_out();
+        self.body = Body::new(name.to_string(), (Ty::Bool, Repr::Int));
+        self.body.small = true;
+        let target = self.body.new_local(Ty::Unknown, Repr::F64, None);
+        let key = self.body.new_local(Ty::Str, Repr::F64, None);
+        self.body.params.extend([target, key]);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let span = self.span;
+            let whole = Operand::Copy(Place::Local(target));
+            let key = Operand::Copy(Place::Local(key));
+            let missing = self.is_nullish(whole.clone(), &Ty::Unknown);
+            let (gone, ok) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: missing, then: gone, else_: ok });
+            self.start(gone);
+            let is_undef = self.is_undefined(whole.clone(), &Ty::Unknown);
+            let is_null = self.into_temp(RValue::Unary(UnOp::Not, is_undef), Ty::Bool, Repr::Int);
+            let throw = self.rt_call("ts_null_write", vec![is_null, key.clone()], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(throw));
+            self.terminate(Term::Unreachable);
+            self.start(ok);
+            let (rv, _, _) = self.dispatch_members(
+                whole.clone(),
+                &Ty::Unknown,
+                Ty::Bool,
+                Repr::Int,
+                span,
+                |b, held, member| match member {
+                    Ty::Dict(_) => {
+                        let rv = b.dict_del_key(
+                            held,
+                            crate::build::lower::dict::DictKey::Str(key.clone()),
+                            span,
+                        )?;
+                        Ok((rv, Ty::Bool, Repr::Int))
+                    }
+                    Ty::Array(_) => {
+                        let idx = b.rt_call("ts_index_key", vec![key.clone()], Ty::Num, Repr::Int);
+                        let idx = b.into_temp(idx, Ty::Num, Repr::Int);
+                        let len = b.into_temp(RValue::Len(held.clone()), Ty::Num, Repr::Int);
+                        let low = b.into_temp(
+                            RValue::Binary(BinOp::Ge, idx.clone(), Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let high = b.into_temp(RValue::Binary(BinOp::Lt, idx.clone(), len), Ty::Bool, Repr::Int);
+                        let inside = b.into_temp(RValue::Binary(BinOp::BitAnd, low, high), Ty::Bool, Repr::Int);
+                        let (clear_bb, done) = (b.fresh(), b.fresh());
+                        b.terminate(Term::If { cond: inside, then: clear_bb, else_: done });
+                        b.start(clear_bb);
+                        let (urv, _, _) = b.convert(
+                            RValue::Use(Operand::Const(Const::Undef)),
+                            Ty::Undef,
+                            Repr::F64,
+                            &Ty::Unknown,
+                            Repr::F64,
+                        );
+                        let undef_unk = b.materialise(urv, Ty::Unknown, Repr::F64);
+                        let call = b.rt_call(
+                            "ts_array_store_unknown",
+                            vec![held, idx, undef_unk],
+                            Ty::Void,
+                            Repr::Int,
+                        );
+                        b.emit(StmtKind::Eval(call));
+                        b.terminate(Term::Goto(done));
+                        b.start(done);
+                        Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int))
+                    }
+                    Ty::Described => {
+                        let join = b.fresh();
+                        b.desc_switch(
+                            &whole,
+                            Some(&Ty::Unknown),
+                            join,
+                            |b, t| match t {
+                                Ty::Class(c) => crate::infer::class_rest_slot(b.a, c).is_some(),
+                                Ty::Shape(s) => crate::infer::shape_rest_slot(b.a, *s).is_some(),
+                                _ => false,
+                            },
+                            |b, obj, holder| {
+                                match holder {
+                                    Ty::Class(c) => b.class_rest_delete(&obj, c, key.clone())?,
+                                    Ty::Shape(s) => b.rest_delete(&obj, *s, key.clone())?,
+                                    _ => {}
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        b.terminate(Term::Goto(join));
+                        b.start(join);
+                        Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int))
+                    }
+                    _ => Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int)),
+                },
+            )?;
+            let res = self.materialise(rv, Ty::Bool, Repr::Int);
+            self.terminate(Term::Return(Some(res)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        built?;
+        Ok(body)
+    }
+
+    /// `delete target[key]` where `target` is `Ty::Unknown`, supporting both
+    /// string and symbol keys via `DictKey`.
+    pub(in crate::build) fn unknown_delete_key(
+        &mut self,
+        target: Operand,
+        key: crate::build::lower::dict::DictKey,
+        span: Span,
+    ) -> R<Operand> {
+        let (rv, _, _) = self.dispatch_dict_key(
+            key,
+            Ty::Bool,
+            Repr::Int,
+            span,
+            |b, str_key| {
+                let deleter = b.unknown_deleter()?;
+                Ok((
+                    b.user_call(deleter, vec![target.clone(), str_key], Ty::Bool, Repr::Int),
+                    Ty::Bool,
+                    Repr::Int,
+                ))
+            },
+            |b, sym| {
+                let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
+                if let Some((_, rec_tag)) = b.a.slot_of(&Ty::Unknown, &dict_ty) {
+                    let out = b.temp(Ty::Bool, Repr::Int);
+                    let tag = b.into_temp(RValue::SumTag(target.clone()), Ty::Num, Repr::Int);
+                    let is_rec = b.into_temp(
+                        RValue::Binary(BinOp::Eq, tag, Operand::Const(Const::Int(i64::from(rec_tag)))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (hit, miss, join) = (b.fresh(), b.fresh(), b.fresh());
+                    b.terminate(Term::If { cond: is_rec, then: hit, else_: miss });
+                    b.start(hit);
+                    let d = b.into_temp(b.sum_get(&Ty::Unknown, &dict_ty, target.clone()), dict_ty, Repr::F64);
+                    let del = b.rt_call("ts_dict_del_sym", vec![d, sym], Ty::Bool, Repr::Int);
+                    b.emit(StmtKind::Assign(Place::Local(out), del));
+                    b.terminate(Term::Goto(join));
+                    b.start(miss);
+                    b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                    b.terminate(Term::Goto(join));
+                    b.start(join);
+                    return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Bool, Repr::Int));
+                }
+                Ok((RValue::Use(Operand::Const(Const::Bool(true))), Ty::Bool, Repr::Int))
+            },
+        )?;
+        Ok(self.materialise(rv, Ty::Bool, Repr::Int))
     }
 }

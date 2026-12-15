@@ -740,6 +740,12 @@ impl<'a> Builder<'a> {
     fn assign_pattern(&mut self, t: &'a AssignmentTarget<'a>, src: Operand, src_ty: &Ty, src_repr: Repr) -> R<()> {
         match t {
             AssignmentTarget::ArrayAssignmentTarget(p) => {
+                if matches!(src_ty.inner(), Ty::Str | Ty::StrLit(_) | Ty::StrSet(_)) {
+                    let arr_ty = Ty::Array(std::sync::Arc::new(Ty::Str));
+                    let chars = self.rt_call("ts_str_chars", vec![src], arr_ty.clone(), Repr::F64);
+                    let chars = self.into_temp(chars, arr_ty.clone(), Repr::F64);
+                    return self.assign_pattern(t, chars, &arr_ty, Repr::F64);
+                }
                 for (i, el) in p.elements.iter().enumerate() {
                     let Some(el) = el else { continue };
                     let (rv, ety, er) = self.element_of(src.clone(), src_ty, i, p.span)?;
@@ -2037,7 +2043,92 @@ impl<'a> Builder<'a> {
             return Ok((RValue::Use(value), t, r));
         }
         if let Some(m) = computed_target(&a.left) {
-            let obj_ty = self.node_ty_opt(m.object.node_id()).map(|t| t.inner().clone());
+            let raw_obj_ty = self.node_ty_opt(m.object.node_id());
+            let obj_ty = raw_obj_ty.as_ref().map(|t| t.inner().clone());
+            // Dynamic index write `obj[k] = v` on a `Ty::Indexed` value (view or
+            // open class/shape): route non-declared keys through the dynamic
+            // index-write path.
+            if let Some(raw_ot) = &raw_obj_ty
+                && let Ty::Indexed { object, .. } = raw_ot.peel_opt()
+            {
+                let inner_obj = object.inner().clone();
+                let can_write = match &inner_obj {
+                    Ty::Iface(_) => true,
+                    Ty::Class(cname) => crate::infer::class_rest_slot(self.a, cname).is_some(),
+                    Ty::Shape(si) => crate::infer::shape_rest_slot(self.a, *si).is_some(),
+                    _ => false,
+                };
+                let declared_static = match self.a.index_plan(self.scope, m.expression.node_id()) {
+                    Some(crate::infer::IndexKey::Named(name)) => match &inner_obj {
+                        Ty::Iface(view) => self.a.shapes.get(*view as usize).is_some_and(|s| s.field(name).is_some()),
+                        Ty::Class(cname) => {
+                            self.a.classes.get(cname).is_some_and(|c| c.field(name).is_some() || c.setters.contains_key(name))
+                        }
+                        Ty::Shape(si) => self.a.shapes.get(*si as usize).is_some_and(|s| s.field(name).is_some()),
+                        _ => false,
+                    },
+                    Some(crate::infer::IndexKey::Set(_)) => true,
+                    _ => false,
+                };
+                if can_write && !declared_static {
+                    fn write_indexed<'a>(
+                        b: &mut Builder<'a>,
+                        inner_obj: &Ty,
+                        recv: &Operand,
+                        key: Operand,
+                        val: Operand,
+                        span: Span,
+                    ) -> R<()> {
+                        match inner_obj {
+                            Ty::Iface(view) => {
+                                b.view_index_set(recv.clone(), *view, key, val);
+                                Ok(())
+                            }
+                            Ty::Class(cname) => b.store_named(recv, &FieldOwner::Class(cname.clone()), key, val, span),
+                            Ty::Shape(si) => b.store_named(recv, &FieldOwner::Shape(*si), key, val, span),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let (orv, ot, or_) = self.expr(&m.object)?;
+                    let recv = self.materialise(orv, ot.clone(), or_);
+                    let (krv, kt, kr) = self.expr(&m.expression)?;
+                    let key_raw = self.materialise(krv, kt.clone(), kr);
+                    let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+                    if a.operator == AssignmentOperator::Assign {
+                        let (vrv, vt, vr) = self.expr_as(&a.right, &Ty::Unknown, Repr::F64)?;
+                        let val = self.materialise(vrv, vt, vr);
+                        write_indexed(self, &inner_obj, &recv, key, val.clone(), a.span)?;
+                        if discard {
+                            return Ok(discarded());
+                        }
+                        let ty = self.node_ty(a.node_id());
+                        let repr = self.node_repr(a.node_id());
+                        return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
+                    }
+                    let recv_r = recv.clone();
+                    let key_r = key.clone();
+                    let span = a.span;
+                    return self.through_accessor(
+                        a,
+                        (Ty::Unknown, Repr::F64),
+                        &mut |b| {
+                            if let Ty::Iface(view) = &inner_obj {
+                                let rv = b.view_index_get(recv_r.clone(), *view, key_r.clone());
+                                return Ok((rv, Ty::Unknown, Repr::F64));
+                            }
+                            let getter = b.property_getter(&ot)?;
+                            let rv = b.user_call(
+                                getter,
+                                vec![recv_r.clone(), key_r.clone(), Operand::Const(Const::Int(1))],
+                                Ty::Unknown,
+                                Repr::F64,
+                            );
+                            Ok((rv, Ty::Unknown, Repr::F64))
+                        },
+                        &mut |b, v| write_indexed(b, &inner_obj, &recv, key.clone(), v, span),
+                    );
+                }
+            }
             // Dynamic index write `obj[k] = v` on an `open` class: check
             // declared fields/setters first, then store in `class_rest_slot`.
             if let Some(Ty::Class(cname)) = &obj_ty

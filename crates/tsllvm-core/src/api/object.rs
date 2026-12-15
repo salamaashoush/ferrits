@@ -9,6 +9,10 @@ fn same_value_result(r: &mut dyn Ret) -> Result<Ty, String> {
     Ok(Ty::Bool)
 }
 
+fn freeze_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    Ok(r.args().first().cloned().unwrap_or(Ty::Undef))
+}
+
 /// Why the five Annex B prototype members are not built.
 const PROTO_CHAIN: &str = "it reads or writes a prototype chain, and there is none here: a \
                            layout has fixed offsets and a class has a vtable, and neither is \
@@ -68,7 +72,8 @@ members! {
         // A closure over the function, the receiver where it takes one, and
         // the arguments written after it, which go in front of whatever the
         // bound function is later called with.
-        rest bind() -> _ from bind_ty = Lower::Custom(crate::build::lower::function::bind);
+        rest bind() -> _ from bind_ty value crate::build::lower::function::proto_bind_value =
+            Lower::Custom(crate::build::lower::function::bind);
         fn toString() -> Str = Lower::Refused(
             "it answers the function's own source text, which this compiler does not keep: \
              a body is compiled and the text it came from is not carried into the binary"
@@ -117,7 +122,7 @@ members! {
         // emitter has already chosen. Making it conditional would be a branch
         // on every field store in every program, for a question almost none of
         // them ask.
-        fn freeze(Str) -> Str = Lower::Refused(FREEZE);
+        fn freeze(_) -> _ from freeze_ty = Lower::Args(crate::build::lower::object::freeze);
         fn isFrozen(Str) -> Bool = Lower::Refused(FREEZE);
         fn setPrototypeOf(_, _) -> _ from set_prototype_ty = Lower::Custom(crate::build::lower::object::set_prototype);
         fn getPrototypeOf(_) -> Any from get_prototype_of_ty =
@@ -165,10 +170,10 @@ fn descriptor_shape(r: &mut dyn Ret) -> Ty {
     let getter = Ty::Fn(Arc::new(crate::ty::FnTy::new(Vec::new(), Ty::Unknown))).opt();
     let setter = Ty::Fn(Arc::new(crate::ty::FnTy::new(vec![Ty::Unknown], Ty::Void))).opt();
     let fields = vec![
-        crate::infer::Field { name: "value".into(), ty: Ty::Any, repr: crate::ty::Repr::F64, optional: false },
-        crate::infer::Field { name: "writable".into(), ty: Ty::Bool, repr: crate::ty::Repr::Int, optional: false },
-        crate::infer::Field { name: "enumerable".into(), ty: Ty::Bool, repr: crate::ty::Repr::Int, optional: false },
-        crate::infer::Field { name: "configurable".into(), ty: Ty::Bool, repr: crate::ty::Repr::Int, optional: false },
+        crate::infer::Field { name: "value".into(), ty: Ty::Any, repr: crate::ty::Repr::F64, optional: true },
+        crate::infer::Field { name: "writable".into(), ty: Ty::Bool.opt(), repr: crate::ty::Repr::F64, optional: true },
+        crate::infer::Field { name: "enumerable".into(), ty: Ty::Bool.opt(), repr: crate::ty::Repr::F64, optional: true },
+        crate::infer::Field { name: "configurable".into(), ty: Ty::Bool.opt(), repr: crate::ty::Repr::F64, optional: true },
         crate::infer::Field { name: "get".into(), ty: getter, repr: crate::ty::Repr::F64, optional: true },
         crate::infer::Field { name: "set".into(), ty: setter, repr: crate::ty::Repr::F64, optional: true },
     ];
@@ -244,11 +249,10 @@ fn get_own_property_descriptors_ty(r: &mut dyn Ret) -> Result<Ty, String> {
 
 pub(super) fn set_prototype_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     let [target, prototype] = r.args() else { return Err("`Object.setPrototypeOf` needs two arguments".into()) };
-    let result = target.clone();
     if prototype.is_opt() && *prototype != Ty::Null {
         return Err("a nullable prototype needs null and undefined dispatch".into());
     }
-    if !matches!(target.inner(), Ty::Fn(_) | Ty::Iface(_) | Ty::Unknown)
+    if !matches!(target.inner(), Ty::Fn(_) | Ty::Iface(_) | Ty::Dict(_) | Ty::Unknown)
         && !matches!(target.inner(), Ty::Shape(shape) if r.uses_view(*shape))
     {
         return Err("setting this object's prototype needs dynamic object storage".into());
@@ -258,13 +262,16 @@ pub(super) fn set_prototype_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             for field in r.fields_of(*shape) { r.compatible(&field.ty, &Ty::Unknown); }
         }
         Ty::Dict(value) => { r.compatible(value, &Ty::Unknown); }
-        Ty::Fn(_) | Ty::Null => {}
+        Ty::Fn(_) | Ty::Class(_) | Ty::Null => {}
         Ty::Unknown => r.require_dynamic_prototypes(),
         _ => return Err("this prototype needs a dynamic property lookup adapter".into()),
     }
+    if let Ty::Dict(value) = target.inner() {
+        r.compatible(value, &Ty::Unknown);
+    }
     r.compatible(prototype, &Ty::Unknown);
     r.compatible(target, &Ty::Unknown);
-    Ok(result)
+    Ok(Ty::Any)
 }
 
 fn is_property_key(r: &dyn Ret, t: &Ty) -> bool {
@@ -339,7 +346,9 @@ fn define_properties_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             return Err(format!("`Object.defineProperties` needs an object, got `{}`", r.show(other)));
         }
     }
+    let is_empty_dict = matches!(target.inner(), Ty::Dict(v) if **v == Ty::Never);
     let dict_val = match target.inner() {
+        Ty::Dict(_) if is_empty_dict => Some(Ty::Unknown),
         Ty::Dict(v) => Some((**v).clone()),
         _ => None,
     };
@@ -373,7 +382,11 @@ fn define_properties_ty(r: &mut dyn Ret) -> Result<Ty, String> {
             ));
         }
     }
-    Ok(target)
+    if is_empty_dict {
+        Ok(Ty::Dict(Arc::new(Ty::Unknown)))
+    } else {
+        Ok(target)
+    }
 }
 
 /// `Object.defineProperty(o, key, descriptor)` over properties whose type
@@ -577,13 +590,29 @@ pub(super) fn define_property_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         }
     }
     // `Object.defineProperty(err, key, { value })` on a class (including `Error`,
-    // which stores extra own properties in the runtime error-property side-table).
-    if matches!(target.inner(), Ty::Class(_))
+    // which stores extra own properties in the runtime error-property side-table)
+    // or a discriminated union of layouts/classes.
+    if matches!(target.inner(), Ty::Class(_) | Ty::Union(_))
         && is_descriptor_shape(r, &descriptor)
         && is_property_key(r, &key_ty)
     {
         register_descriptor_types(r, &descriptor, None);
         return Ok(target);
+    }
+    // `Object.defineProperty(fn, key, { value, ... })`: attach a data property
+    // to a function dynamically under an arbitrary property key.
+    if let (Ty::Fn(_), Ty::Shape(d) | Ty::Iface(d)) = (target.inner(), descriptor.inner())
+        && is_property_key(r, &key_ty)
+    {
+        let described = r.fields_of(*d);
+        let value = described.iter().find(|f| f.name == "value").map(|f| f.ty.clone());
+        let plain = described
+            .iter()
+            .all(|f| matches!(f.name.as_str(), "value" | "writable" | "enumerable" | "configurable"));
+        if let (Some(val_ty), true) = (value, plain) {
+            let _ = r.compatible(&val_ty, &Ty::Unknown);
+            return Ok(target);
+        }
     }
     let fields = match target.inner() {
         Ty::Shape(i) | Ty::Iface(i) => r.fields_of(*i),
@@ -736,6 +765,36 @@ fn one_field_ty(r: &mut dyn Ret, what: &str) -> Result<Ty, String> {
                 return Ok(Ty::Any);
             }
         }
+        Some(t @ (Ty::Sum(_) | Ty::Union(_))) => {
+            let t = t.clone();
+            if matches!(t, Ty::Sum(_))
+                && let Some(members) = r.tagged_members(&t)
+            {
+                for m in &members {
+                    match m {
+                        Ty::Class(name) if r.has_class(name) => {
+                            r.observe_class_properties(name);
+                        }
+                        Ty::Shape(idx) => {
+                            for f in r.fields_of(*idx) {
+                                let _ = r.compatible(&f.ty, &Ty::Any);
+                            }
+                        }
+                        Ty::Dict(v) => {
+                            let _ = r.compatible(v, &Ty::Any);
+                        }
+                        Ty::Array(e) => {
+                            let _ = r.compatible(e, &Ty::Any);
+                        }
+                        Ty::Described => {
+                            let _ = r.compatible(&t, &Ty::Unknown);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Ok(Ty::Any);
+        }
         _ => {}
     }
     let fields = shape_of(r, what)?;
@@ -855,6 +914,18 @@ fn union_of_objects(r: &dyn Ret) -> bool {
 }
 
 fn keys_ty(r: &mut dyn Ret) -> Result<Ty, String> {
+    if let Some(t) = r.args().first().map(|a| a.inner().clone())
+        && matches!(t, Ty::Sum(_))
+        && let Some(members) = r.tagged_members(&t)
+    {
+        for m in &members {
+            if let Ty::Class(name) = m
+                && r.has_class(name)
+            {
+                r.observe_class_properties(name);
+            }
+        }
+    }
     if open_arg(r) || union_of_objects(r) {
         return Ok(Ty::Array(Arc::new(Ty::Str)));
     }
@@ -943,6 +1014,13 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     }
     if let Ty::Dict(value) = target.inner() {
         for source in &args[1..] {
+            if let Ty::Indexed { value: sv, .. } = source.peel_opt() {
+                if r.compatible(sv, value) {
+                    let _ = r.compatible(sv, &Ty::Unknown);
+                    continue;
+                }
+                return Err(format!("`Object.assign` into `{target}` needs records with the same value type, or an object whose properties are values it holds; got `{source}`"));
+            }
             match source.inner() {
                 Ty::Null | Ty::Undef | Ty::Void => {}
                 Ty::Dict(other) if other == value => {}
@@ -964,6 +1042,41 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
         }
         return Ok(target.clone());
     }
+    if let Ty::Indexed { value, .. } = target.peel_opt() {
+        let _ = r.compatible(value, &Ty::Unknown);
+        for source in &args[1..] {
+            if let Ty::Indexed { value: sv, .. } = source.peel_opt() {
+                if r.compatible(sv, value) {
+                    let _ = r.compatible(sv, &Ty::Unknown);
+                    continue;
+                }
+                return Err(format!("`Object.assign` into `{target}` needs records with the same value type, or an object whose properties are values it holds; got `{source}`"));
+            }
+            match source.inner() {
+                Ty::Null | Ty::Undef | Ty::Void => {}
+                Ty::Dict(sv) if r.compatible(sv, value) => {
+                    let _ = r.compatible(sv, &Ty::Unknown);
+                }
+                Ty::Shape(si)
+                    if r.fields_of(*si)
+                        .iter()
+                        .filter(|f| !f.name.starts_with("@@"))
+                        .all(|f| r.compatible(f.ty.inner(), value)) =>
+                {
+                    for f in r.fields_of(*si) {
+                        if !f.name.starts_with("@@") {
+                            let _ = r.compatible(&f.ty, &Ty::Unknown);
+                        }
+                    }
+                }
+                _ if is_open_object_ty(r, source) && matches!(value.inner(), Ty::Unknown | Ty::Any) => {
+                    let _ = r.compatible(source, &Ty::Unknown);
+                }
+                _ => return Err(format!("`Object.assign` into `{target}` needs records with the same value type, or an object whose properties are values it holds; got `{source}`")),
+            }
+        }
+        return Ok(target.clone());
+    }
     if matches!(target.inner(), Ty::Shape(si) if r.fields_of(*si).is_empty())
         && args[1..].iter().any(|s| is_open_object_ty(r, s))
     {
@@ -978,21 +1091,54 @@ fn assign_ty(r: &mut dyn Ret) -> Result<Ty, String> {
     // fields are not something a rule can reach for either, `Ret` answering
     // for structural layouts alone.
     if let Ty::Class(cname) = target.inner() {
-        if cname == "Error" || cname.ends_with("Error") {
-            for source in &args[1..] {
-                if let Ty::Shape(si) | Ty::Iface(si) = source.inner() {
-                    for field in r.fields_of(*si) {
-                        let _ = r.compatible(&field.ty, &Ty::Unknown);
-                    }
-                } else if let Ty::Dict(v) = source.inner() {
-                    let _ = r.compatible(v, &Ty::Unknown);
+        let is_error = cname == "Error" || cname.ends_with("Error");
+        for source in &args[1..] {
+            if is_error && let Ty::Shape(si) | Ty::Iface(si) = source.inner() {
+                for field in r.fields_of(*si) {
+                    let _ = r.compatible(&field.ty, &Ty::Unknown);
                 }
+            } else if let Ty::Dict(v) = source.inner() {
+                let _ = r.compatible(v, &Ty::Unknown);
             }
         }
         return Ok(target.clone());
     }
     if args[1..].iter().any(|s| matches!(s.inner(), Ty::Class(_))) {
         return Ok(target.clone());
+    }
+    if let Ty::Array(elem) = target.inner() {
+        let mut all_ok = true;
+        for source in &args[1..] {
+            match source.inner() {
+                Ty::Null | Ty::Undef | Ty::Void => {}
+                Ty::Dict(sv) if r.compatible(sv, elem) || matches!(elem.inner(), Ty::Any | Ty::Unknown) => {
+                    let _ = r.compatible(sv, &Ty::Unknown);
+                    let _ = r.compatible(elem, &Ty::Unknown);
+                }
+                Ty::Array(se) if r.compatible(se, elem) => {}
+                s if matches!(elem.inner(), Ty::Any | Ty::Unknown)
+                    && (is_open_object_ty(r, s)
+                        || matches!(s, Ty::Shape(_) | Ty::Iface(_) | Ty::Sum(_))) =>
+                {
+                    let _ = r.compatible(source, &Ty::Unknown);
+                    let _ = r.compatible(elem, &Ty::Unknown);
+                    if let Ty::Shape(si) | Ty::Iface(si) = s {
+                        for field in r.fields_of(*si) {
+                            if field.name.parse::<u32>().is_ok() {
+                                let _ = r.compatible(&field.ty, &Ty::Unknown);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok {
+            return Ok(target.clone());
+        }
     }
     let ti = match target.inner() {
         Ty::Shape(ti) => Some(*ti),

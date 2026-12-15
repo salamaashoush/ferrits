@@ -990,6 +990,7 @@ impl<'a> Builder<'a> {
         // One per module, so the word carries nothing and what reads it
         // reads the type.
         if self.global_module_read(m)
+            && matches!(self.node_ty(m.node_id()).inner(), Ty::Module(_))
             && let Some(module) = crate::infer::global_module(m.property.name.as_str())
         {
             return Ok(self.module_word(Dep::Builtin(module)));
@@ -1134,7 +1135,7 @@ impl<'a> Builder<'a> {
         if let Some(g) = self.ext_global_slot(&m.object, prop) {
             return Ok((RValue::Load(Place::Global(g.slot)), g.ty, g.repr));
         }
-        if let Some(read) = self.global_object_member(&m.object, prop) {
+        if let Some(read) = self.global_object_member(&m.object, prop, node) {
             return Ok(read);
         }
         // `super.v` is the base's accessor called on this instance. It never
@@ -1294,9 +1295,9 @@ impl<'a> Builder<'a> {
                 let i = self.intern(prop);
                 let ty = self.node_ty(node);
                 let repr = self.node_repr(node);
-                let rv =
-                    self.dict_get(d, Operand::Const(Const::Str(i)), &v, ty.clone(), repr);
-                return Ok((rv, ty, repr));
+                let want = (*v).clone().opt();
+                let got = self.dict_get(d, Operand::Const(Const::Str(i)), &v, want.clone(), Repr::F64);
+                return Ok(self.dict_read_as(got, &v, want, &ty, repr));
             }
         }
         // A property on a surface the table names, which is what
@@ -2352,6 +2353,63 @@ impl<'a> Builder<'a> {
                 return err(self.file, span, format!("unknown class `{name}`"));
             };
             if let Some(g) = info.getters.get(prop).cloned() {
+                let own_override = self
+                    .a
+                    .getter_own_defines
+                    .get(&(name.clone(), prop.to_string()))
+                    .cloned()
+                    .or_else(|| {
+                        self.a.getter_own_defines.iter().find_map(|((c, p), gty)| {
+                            (p == prop
+                                && (crate::infer::Infer::derives_from(self.a, name, c)
+                                    || crate::infer::Infer::derives_from(self.a, c, name)))
+                            .then(|| gty.clone())
+                        })
+                    });
+                if let Some(gty) = own_override {
+                    let out = self.temp(ty.clone(), repr);
+                    let key = Operand::Const(Const::Str(self.intern(prop)));
+                    let cached = self.rt_call(
+                        "ts_error_get_prop",
+                        vec![o.clone(), key],
+                        Ty::Unknown,
+                        Repr::F64,
+                    );
+                    let cached = self.into_temp(cached, Ty::Unknown, Repr::F64);
+                    let hit = self.into_temp(
+                        RValue::Binary(BinOp::Ne, cached.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let (hit_bb, miss_bb, join_bb) = (self.fresh(), self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: hit, then: hit_bb, else_: miss_bb });
+                    self.start(hit_bb);
+                    let (urv, ut, ur) = self.convert(RValue::Use(cached), Ty::Unknown, Repr::F64, &gty, Repr::F64);
+                    let (crv, _, _) = self.convert(urv, ut, ur, &ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(out), crv));
+                    self.terminate(Term::Goto(join_bb));
+                    self.start(miss_bb);
+                    let member = crate::infer::VSlot::Get(prop.to_string());
+                    let rv = match self.virtual_slot(name, &member) {
+                        Some(slot) => self.call_with(
+                            Callee::Virtual { recv: o.clone(), class: name.clone(), slot },
+                            vec![o],
+                            g.ret.clone(),
+                            g.ret_repr,
+                        ),
+                        None => {
+                            let sym = self
+                                .exact_impl(name, &member)
+                                .unwrap_or_else(|| g.ll_name.clone());
+                            self.user_call(sym, vec![o], g.ret.clone(), g.ret_repr)
+                        }
+                    };
+                    let (crv, _, _) = self.convert(rv, g.ret, g.ret_repr, &ty, repr);
+                    self.emit(StmtKind::Assign(Place::Local(out), crv));
+                    self.terminate(Term::Goto(join_bb));
+                    self.start(join_bb);
+                    return Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr));
+                }
                 // A getter is as replaceable as a method, so it dispatches
                 // like one: `const a: A = new B()` reading `a.v` has to reach
                 // `B`'s. This was a direct call to whatever the static type
@@ -2422,8 +2480,9 @@ impl<'a> Builder<'a> {
         if let Ty::Dict(v) = &base {
             let v = (**v).clone();
             let i = self.intern(prop);
-            let rv = self.dict_get(o, Operand::Const(Const::Str(i)), &v, ty.clone(), repr);
-            return Ok((rv, ty, repr));
+            let want = v.clone().opt();
+            let got = self.dict_get(o, Operand::Const(Const::Str(i)), &v, want.clone(), Repr::F64);
+            return Ok(self.dict_read_as(got, &v, want, &ty, repr));
         }
         // A member the builtin has neither as a property nor as a method,
         // which a view the value was cast to declares optional: `undefined`,
@@ -2916,6 +2975,41 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Goto(join));
                     continue;
                 }
+                if let Ty::Indexed { object, .. } = &m {
+                    let inner = (**object).clone();
+                    let (rv, _, _) = self.dispatch_dict_key(
+                        key.clone(),
+                        ty.clone(),
+                        repr,
+                        span,
+                        |b, str_key| {
+                            let rv = if let Ty::Iface(view) = inner.inner() {
+                                b.view_index_get(held.clone(), *view, str_key)
+                            } else {
+                                let getter = b.property_getter(&m)?;
+                                b.user_call(
+                                    getter,
+                                    vec![held.clone(), str_key, Operand::Const(Const::Int(1))],
+                                    Ty::Unknown,
+                                    Repr::F64,
+                                )
+                            };
+                            Ok(b.convert(rv, Ty::Unknown, Repr::F64, &ty, repr))
+                        },
+                        |b, _| {
+                            Ok(b.convert(
+                                RValue::Use(Operand::Const(Const::Undef)),
+                                Ty::Undef,
+                                Repr::F64,
+                                &ty,
+                                repr,
+                            ))
+                        },
+                    )?;
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
+                    continue;
+                }
                 let owner = match &m {
                     Ty::Class(c) => FieldOwner::Class(c.clone()),
                     Ty::Shape(i) | Ty::Iface(i) => FieldOwner::Shape(*i),
@@ -3064,8 +3158,9 @@ impl<'a> Builder<'a> {
         if let Ty::Dict(v) = ot.inner() {
             let v = (**v).clone();
             let key = self.dict_key_of(index)?;
-            let rv = self.dict_get_key(o, key, &v, ty.clone(), repr, span)?;
-            return Ok((rv, ty, repr));
+            let want = v.clone().opt();
+            let got = self.dict_get_key(o, key, &v, want.clone(), Repr::F64, span)?;
+            return Ok(self.dict_read_as(got, &v, want, &ty, repr));
         }
         // `o[k]` where the key is known: the same field access `o.k` lowers
         // to, with no lookup at run time. The key comes from the index's
@@ -3546,6 +3641,36 @@ impl<'a> Builder<'a> {
         }
         self.start(join);
         Ok((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr))
+    }
+
+    /// Convert a `dict_get` / `dict_get_key` result (`v.opt()`) to the target
+    /// read type `(ty, repr)`, safely handling non-optional `unchecked_index`
+    /// reads (including boxed-optional value types like `boolean`).
+    fn dict_read_as(
+        &mut self,
+        got: RValue,
+        v: &Ty,
+        want: Ty,
+        ty: &Ty,
+        repr: Repr,
+    ) -> (RValue, Ty, Repr) {
+        if !ty.is_opt() && want.is_opt() && crate::ty::opt_boxed(v) {
+            let val = self.materialise(got, want.clone(), Repr::F64);
+            let out = self.temp(ty.clone(), repr);
+            let absent = self.is_nullish(val.clone(), &want);
+            let (miss_bb, hit_bb, join_bb) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: absent, then: miss_bb, else_: hit_bb });
+            self.start(miss_bb);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(ty, repr))));
+            self.terminate(Term::Goto(join_bb));
+            self.start(hit_bb);
+            let (rv, _, _) = self.convert(RValue::Use(val), want, Repr::F64, ty, repr);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join_bb));
+            self.start(join_bb);
+            return (RValue::Use(Operand::Copy(Place::Local(out))), ty.clone(), repr);
+        }
+        self.convert(got, want, Repr::F64, ty, repr)
     }
 
     /// Assigning at or past the end of an array extends it, so the payload has

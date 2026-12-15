@@ -1772,7 +1772,12 @@ pub fn namespace_root(name: &str) -> Option<&'static str> {
     }
     surfaces()
         .iter()
-        .find(|s| s.len() > name.len() && s.as_bytes()[name.len()] == b'.' && s.starts_with(name))
+        .find(|s| {
+            s.len() > name.len()
+                && s.as_bytes()[name.len()] == b'.'
+                && s.starts_with(name)
+                && &s[name.len()..] != ".prototype"
+        })
         .map(|s| &s[..name.len()])
 }
 

@@ -479,12 +479,21 @@ impl<'a> Checker<'a> {
 
     fn index_infos_of_symbol(&mut self, sym: SymbolId) -> Vec<IndexInfo> {
         let decls = self.symbols.get(sym).declarations.clone();
-        let mut out = Vec::new();
+        let mut out: Vec<IndexInfo> = Vec::new();
         for d in decls {
             let AstKind::TSIndexSignature(i) = self.kind(d) else { continue };
             let value = self.get_type_from_type_node(d.file, &i.type_annotation.type_annotation);
             let key = self.get_type_from_type_node(d.file, &i.parameter.type_annotation.type_annotation);
-            out.push(IndexInfo { key, value, readonly: i.readonly, declaration: Some(d) });
+            if self.flags(key).intersects(TypeFlags::UNION) {
+                let members = self.ty(key).types().to_vec();
+                for k in members {
+                    if self.is_valid_index_key_type(k) && !out.iter().any(|info| info.key == k) {
+                        out.push(IndexInfo { key: k, value, readonly: i.readonly, declaration: Some(d) });
+                    }
+                }
+            } else if !out.iter().any(|info| info.key == key) {
+                out.push(IndexInfo { key, value, readonly: i.readonly, declaration: Some(d) });
+            }
         }
         out
     }

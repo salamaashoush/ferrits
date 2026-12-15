@@ -901,21 +901,18 @@ impl<'a> Builder<'a> {
         if cname == "TextDecoder" {
             let label = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
-                    let (rv, ty, repr) = self.expr(e)?;
+                    let (rv, ty, repr) = self.expr_as(e, &Ty::Str.opt(), Repr::F64)?;
                     self.materialise(rv, ty, repr)
                 }
-                None => {
-                    let i = self.intern("utf-8");
-                    Operand::Const(Const::Str(i))
-                }
+                None => Operand::Const(Const::Undef),
             };
             let opts = n.arguments.get(1).and_then(|a| a.as_expression());
-            let fatal = self.literal_flag(opts, "fatal", n.span)?;
-            let ignore = self.literal_flag(opts, "ignoreBOM", n.span)?;
+            let o = self.open_expr(opts, "TextDecoder", n.span)?;
+            let fatal = self.flag_or(&o, "fatal", false)?;
+            let ignore = self.flag_or(&o, "ignoreBOM", false)?;
             let rv = self.rt_call(
                 "ts_decoder_new",
-                vec![label, Operand::Const(Const::Bool(fatal)),
-                     Operand::Const(Const::Bool(ignore))],
+                vec![label, fatal, ignore],
                 Ty::TextDecoder,
                 Repr::F64,
             );
@@ -1399,7 +1396,11 @@ impl<'a> Builder<'a> {
             let elem = crate::api::elem_of(&ty);
             let (mut parts, answers) =
                 self.callback_literal(n.arguments.first(), &["start", "pull", "cancel"])?;
-            parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
+            parts.push(self.option_num_or(
+                n.arguments.get(1).and_then(|a| a.as_expression()),
+                "highWaterMark",
+                0.0,
+            )?);
             parts.push(Operand::Const(Const::ElemOps(elem)));
             // `runtime/stream.c`'s `SOURCE_*`, in the order the names above
             // are in: a `start` or a `pull` that answers a promise is called
@@ -1413,7 +1414,11 @@ impl<'a> Builder<'a> {
             let elem = crate::api::elem_of(&ty);
             let (mut parts, answers) = self
                 .callback_literal(n.arguments.first(), &["start", "write", "close", "abort"])?;
-            parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
+            parts.push(self.option_num_or(
+                n.arguments.get(1).and_then(|a| a.as_expression()),
+                "highWaterMark",
+                0.0,
+            )?);
             parts.push(Operand::Const(Const::ElemOps(elem)));
             // `runtime/stream.c`'s `SINK_*`, in the order the names above are
             // in: a `start`, `write` or `close` that answers a promise is
@@ -1429,7 +1434,11 @@ impl<'a> Builder<'a> {
             // The readable half's mark, which is what the writable half's
             // backpressure is read off: the second strategy the standard takes
             // is the writable's, and a synchronous sink never queues.
-            parts.push(self.literal_num(n.arguments.get(1), "highWaterMark")?);
+            parts.push(self.option_num_or(
+                n.arguments.get(1).and_then(|a| a.as_expression()),
+                "highWaterMark",
+                0.0,
+            )?);
             parts.push(Operand::Const(Const::ElemOps(crate::api::in_of(&ty))));
             parts.push(Operand::Const(Const::ElemOps(crate::api::out_of(&ty))));
             let rv = self.rt_call("ts_transform_new_from", parts, ty.clone(), Repr::F64);
@@ -1488,18 +1497,18 @@ impl<'a> Builder<'a> {
         if cname == "TextDecoderStream" {
             let label = match n.arguments.first().and_then(|a| a.as_expression()) {
                 Some(e) => {
-                    let (rv, ty, repr) = self.expr(e)?;
+                    let (rv, ty, repr) = self.expr_as(e, &Ty::Str.opt(), Repr::F64)?;
                     self.materialise(rv, ty, repr)
                 }
                 None => Operand::Const(Const::Undef),
             };
             let opts = n.arguments.get(1).and_then(|a| a.as_expression());
-            let fatal = self.literal_flag(opts, "fatal", n.span)?;
-            let ignore = self.literal_flag(opts, "ignoreBOM", n.span)?;
+            let o = self.open_expr(opts, "TextDecoderStream", n.span)?;
+            let fatal = self.flag_or(&o, "fatal", false)?;
+            let ignore = self.flag_or(&o, "ignoreBOM", false)?;
             let rv = self.rt_call(
                 "ts_decoder_stream_new",
-                vec![label, Operand::Const(Const::Bool(fatal)),
-                     Operand::Const(Const::Bool(ignore))],
+                vec![label, fatal, ignore],
                 Ty::TextDecoderStream,
                 Repr::F64,
             );
@@ -1971,6 +1980,27 @@ impl<'a> Builder<'a> {
                 );
                 return Ok((rv, ty, Repr::F64));
             }
+            if let Some(Ty::Tuple(items)) = self.node_ty_opt(e.node_id()).map(|t| t.inner().clone())
+                && items.iter().all(|it| (it.is_num() && !p.is_big()) || (it.inner() == &Ty::BigInt && p.is_big()))
+            {
+                let (trv, tt, tr) = self.expr(e)?;
+                let tup = self.materialise(trv, tt, tr);
+                let elem = p.elem_ty();
+                let src = self.tuple_array(&tup, &items, &elem)?;
+                let src_int = self.a.elem_repr(&elem) == Repr::Int;
+                let rv = self.rt_call(
+                    "ts_bytes_from_array",
+                    vec![
+                        src,
+                        Operand::Const(Const::Int(p.size())),
+                        Operand::Const(Const::Int(p.tag())),
+                        Operand::Const(Const::Bool(src_int)),
+                    ],
+                    ty.clone(),
+                    Repr::F64,
+                );
+                return Ok((rv, ty, Repr::F64));
+            }
             let (lrv, lty, lrepr) = self.expr_as(e, &Ty::Num, Repr::F64)?;
             let len = self.materialise(lrv, lty, lrepr);
             let rv = self.rt_call(
@@ -1999,31 +2029,7 @@ impl<'a> Builder<'a> {
         // `ts_array_new` has to zero it anyway for the counted element types.
         if cname == "Array" {
             let ty = self.node_ty(n.node_id());
-            let Ty::Array(elem) = ty.inner().clone() else {
-                return err(self.file, n.span, "`new Array` of this type is not supported yet in the MIR builder");
-            };
-            let elem_repr = self.elem_r(&elem);
-            // No `runtime_array` check: nothing is being handed back from C
-            // in a representation of C's choosing. What `ts_array_new` does
-            // here is allocate `len` zeroed slots, and zero is the same eight
-            // bytes whether the program holds its numbers as doubles or as
-            // integers.
-            let (size, _) = elem.layout(elem_repr, self.a.target);
-            let len = match n.arguments.first().and_then(|a| a.as_expression()) {
-                Some(e) => {
-                    let (lrv, lty, lrepr) = self.expr_as(e, &Ty::Num, Repr::F64)?;
-                    let o = self.materialise(lrv, lty, lrepr);
-                    self.to_int(o)
-                }
-                None => Operand::Const(Const::Int(0)),
-            };
-            let rv = self.rt_call(
-                "ts_array_new",
-                vec![Operand::Const(Const::Int(size as i64)), len, elem_ops_operand(&elem)],
-                ty.clone(),
-                Repr::F64,
-            );
-            return Ok((rv, ty, Repr::F64));
+            return self.build_array_ctor(&n.arguments, ty, n.span);
         }
         // In JS units, `new Function(...)` compiles in CSP-enforced AOT mode,
         // throwing a runtime TypeError so `try { new Function(...) } catch {}`
@@ -2337,9 +2343,13 @@ impl<'a> Builder<'a> {
         let packed = self.lower_arguments(&n.arguments, n.span, &params, &info.ctor_repr, info.ctor_rest)?;
         let mut args = packed.values;
         // A caller that left optional arguments off still has to pass slots for
-        // them, plus the count, so the constructor can apply its defaults.
-        if info.ctor_takes_argc() {
+        // them, plus the count when the constructor takes argc, so defaults and
+        // fixed parameters match the compiled signature.
+        let fixed = params.len().saturating_sub(usize::from(info.ctor_rest));
+        if info.ctor_takes_argc() || args.len() < fixed {
             self.pad_argument_slots(&mut args, &params, &info.ctor_repr);
+        }
+        if info.ctor_takes_argc() {
             args.push(packed.count);
         }
         Ok(args)
@@ -2374,6 +2384,42 @@ impl<'a> Builder<'a> {
         );
         self.emit(StmtKind::Eval(call));
         Ok(())
+    }
+
+    /// `new Array<T>(n)` and bare `Array<T>(n)`: one call, and the payload
+    /// arrives zeroed because `ts_array_new` has to zero it anyway for the
+    /// counted element types.
+    pub(in crate::build) fn build_array_ctor(
+        &mut self,
+        args: &'a [Argument<'a>],
+        ty: Ty,
+        span: Span,
+    ) -> R<(RValue, Ty, Repr)> {
+        let Ty::Array(elem) = ty.inner().clone() else {
+            return err(self.file, span, "`new Array` of this type is not supported yet in the MIR builder");
+        };
+        let elem_repr = self.elem_r(&elem);
+        // No `runtime_array` check: nothing is being handed back from C
+        // in a representation of C's choosing. What `ts_array_new` does
+        // here is allocate `len` zeroed slots, and zero is the same eight
+        // bytes whether the program holds its numbers as doubles or as
+        // integers.
+        let (size, _) = elem.layout(elem_repr, self.a.target);
+        let len = match args.first().and_then(|a| a.as_expression()) {
+            Some(e) => {
+                let (lrv, lty, lrepr) = self.expr_as(e, &Ty::Num, Repr::F64)?;
+                let o = self.materialise(lrv, lty, lrepr);
+                self.to_int(o)
+            }
+            None => Operand::Const(Const::Int(0)),
+        };
+        let rv = self.rt_call(
+            "ts_array_new",
+            vec![Operand::Const(Const::Int(size as i64)), len, elem_ops_operand(&elem)],
+            ty.clone(),
+            Repr::F64,
+        );
+        Ok((rv, ty, Repr::F64))
     }
 
 }

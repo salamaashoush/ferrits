@@ -2073,6 +2073,9 @@ impl<'a> Builder<'a> {
         fn norm_ty(ty: &Ty) -> Ty {
             match ty {
                 Ty::Any => Ty::Unknown,
+                Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
+                Ty::NumSet(_) => Ty::Num,
+                Ty::BoolLit(_) => Ty::Bool,
                 Ty::Opt(inner, n) => norm_ty(inner).opt_with(*n),
                 Ty::Array(elem) => Ty::Array(Arc::new(norm_ty(elem))),
                 Ty::Dict(val) => Ty::Dict(Arc::new(norm_ty(val))),
@@ -2168,6 +2171,61 @@ impl<'a> Builder<'a> {
             && matches!(from.inner(), Ty::Array(_) | Ty::Iface(_))
         {
             return self.convert(rv, from, Repr::F64, to, wr);
+        }
+        // Narrowing `unknown` to a pointer-element describable `Array<T>` via a
+        // live `TS_ARRAY_VIEW` preserves in-place mutations across `ts.fn.to_erased`
+        // without copying while still validating elements on read.
+        if from == Ty::Unknown
+            && !to.is_opt()
+            && let Ty::Array(elem) = to.inner()
+            && !matches!(elem.inner(), Ty::Unknown | Ty::Any)
+            && self.is_ptr_array_elem(elem)
+            && crate::ty::describable(elem)
+            && (crate::rt::any_kind(elem, false) != 9 || self.is_described_id(elem.inner()))
+        {
+            let slots = Ty::Array(Arc::new(Ty::Unknown));
+            let v = self.materialise(rv, from.clone(), Repr::F64);
+            if let Some(is_arr) = self.narrow_test(&v, &Ty::Unknown, &slots) {
+                self.a.arrays_widened.store(true, std::sync::atomic::Ordering::Relaxed);
+                let out = self.temp(to.clone(), wr);
+                let (arr_bb, slow_bb, join) = (self.fresh(), self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is_arr, then: arr_bb, else_: slow_bb });
+                self.start(arr_bb);
+                let raw = self.sum_get(&Ty::Unknown, &slots, v.clone());
+                let raw = self.into_temp(raw, slots, Repr::F64);
+                let viewed = match self.array_view(&raw, &Ty::Unknown, elem) {
+                    Ok(arr) => {
+                        let (cv, ct, cr) = self.convert(
+                            RValue::Use(arr),
+                            Ty::Array(Arc::clone(elem)),
+                            Repr::F64,
+                            to,
+                            wr,
+                        );
+                        self.materialise(cv, ct, cr)
+                    }
+                    Err(e) => {
+                        self.record(e);
+                        zero_of(to, wr)
+                    }
+                };
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(viewed)));
+                self.terminate(Term::Goto(join));
+                self.start(slow_bb);
+                let (slow_rv, slow_ty, slow_r) = match self.checked_narrow(RValue::Use(v), from, Repr::F64, to) {
+                    Ok((rv, ty, r)) => self.convert(rv, ty, r, to, wr),
+                    Err(e) => {
+                        self.record(e);
+                        (RValue::Use(zero_of(to, wr)), to.clone(), wr)
+                    }
+                };
+                let slow_v = self.materialise(slow_rv, slow_ty, slow_r);
+                self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(slow_v)));
+                self.terminate(Term::Goto(join));
+                self.start(join);
+                return (RValue::Use(Operand::Copy(Place::Local(out))), to.clone(), wr);
+            }
+            return self.convert(RValue::Use(v), from, Repr::F64, to, wr);
         }
         let tagged = |t: &Ty| matches!(t.inner(), Ty::Sum(_) | Ty::Unknown);
         let can_narrow = from == Ty::Unknown

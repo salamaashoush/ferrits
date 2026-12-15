@@ -659,7 +659,12 @@ impl<'a> Checker<'a> {
                 if self.options.brand_tests_keep_lookalikes && brand && !assume_true && about {
                     // No array passes `Array.isArray`'s false branch, a
                     // `readonly` one included, which `tsc` keeps.
-                    let narrowed = if p.ty.is_some_and(|pt| self.is_array_type(pt)) {
+                    let narrowed = if p.kind == PredicateKind::Identifier
+                        && p.ty.is_some_and(|pt| {
+                            self.is_array_type(pt)
+                                && self.array_element_type(pt).is_some_and(|el| self.flags(el).intersects(TypeFlags::ANY))
+                        })
+                    {
                         self.filter_type(narrowed, |c, x| !c.is_array_or_tuple_type(x))
                     } else {
                         narrowed

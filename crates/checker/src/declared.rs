@@ -51,6 +51,94 @@ impl<'a> Checker<'a> {
         self.symbols.globals.get(id.name.as_str()).copied()
     }
 
+    /// Resolve `id` in `f` with a required `meaning`, returning the
+    /// alias-resolved symbol.
+    ///
+    /// When the innermost binding lacks `meaning` (e.g. `import * as Iterable`
+    /// shadowing global `interface Iterable<T>`), walks outer scopes, enclosing
+    /// merged `TSNamespaceDeclaration` exports, and globals before falling back
+    /// to the first resolved symbol.
+    pub(crate) fn resolve_reference_with_meaning(
+        &mut self,
+        f: FileId,
+        id: &IdentifierReference<'a>,
+        meaning: SymbolFlags,
+    ) -> Option<SymbolId> {
+        let mut fallback: Option<SymbolId> = None;
+        let mut ref_scope = None;
+        let first_local = {
+            let scoping = self.sem(f).scoping();
+            id.reference_id.get().and_then(|r| {
+                let reference = scoping.get_reference(r);
+                ref_scope = Some(reference.scope_id());
+                reference.symbol_id().map(|s| self.local(f, s))
+            })
+        };
+        if let Some(s) = first_local {
+            let resolved = self.resolve_alias(s);
+            if self.symbols.get(resolved).flags.intersects(meaning) {
+                return Some(resolved);
+            }
+            fallback = Some(resolved);
+        }
+        if let Some(start_scope) = ref_scope {
+            let name = id.name.as_str();
+            let mut candidates = Vec::new();
+            {
+                let scoping = self.sem(f).scoping();
+                for scope in scoping.scope_ancestors(start_scope) {
+                    if let Some(s) = scoping.get_binding(scope, name.into()) {
+                        let local = self.local(f, s);
+                        if first_local != Some(local) {
+                            candidates.push(local);
+                        }
+                    }
+                }
+            }
+            for s in candidates {
+                let resolved = self.resolve_alias(s);
+                if self.symbols.get(resolved).flags.intersects(meaning) {
+                    return Some(resolved);
+                }
+                if fallback.is_none() {
+                    fallback = Some(resolved);
+                }
+            }
+        }
+        let mut ns_candidates = Vec::new();
+        {
+            let nodes = self.sem(f).nodes();
+            for a in nodes.ancestor_ids(id.node_id()) {
+                if let AstKind::TSNamespaceDeclaration(_) = nodes.kind(a)
+                    && let Some(ns) = self.symbols.declared.get(&Decl { file: f, node: a })
+                    && let Some(s) = self.symbols.get(*ns).exports.as_ref().and_then(|e| e.get(id.name.as_str()))
+                    && self.symbols.get(*s).flags.intersects(SymbolFlags::MODULE_MEMBER)
+                {
+                    ns_candidates.push(*s);
+                }
+            }
+        }
+        for s in ns_candidates {
+            let resolved = self.resolve_alias(s);
+            if self.symbols.get(resolved).flags.intersects(meaning) {
+                return Some(resolved);
+            }
+            if fallback.is_none() {
+                fallback = Some(resolved);
+            }
+        }
+        if let Some(&g) = self.symbols.globals.get(id.name.as_str()) {
+            let resolved = self.resolve_alias(g);
+            if self.symbols.get(resolved).flags.intersects(meaning) {
+                return Some(resolved);
+            }
+            if fallback.is_none() {
+                fallback = Some(resolved);
+            }
+        }
+        fallback
+    }
+
     /// The symbol a binding identifier declares.
     pub fn binding_symbol(&self, f: FileId, id: &BindingIdentifier<'a>) -> Option<SymbolId> {
         id.symbol_id.get().map(|s| self.local(f, s))
@@ -134,7 +222,13 @@ impl<'a> Checker<'a> {
                 // `export = x` names an entity the module stands for.
                 AstKind::TSExportAssignment(e) => {
                     return match &e.expression {
-                        Expression::Identifier(id) => self.resolve_entity_without_caching(d.file, id, &[], depth + 1),
+                        Expression::Identifier(id) => self.resolve_entity_without_caching(
+                            d.file,
+                            id,
+                            &[],
+                            SymbolFlags::VALUE | SymbolFlags::TYPE | SymbolFlags::NAMESPACE,
+                            depth + 1,
+                        ),
                         _ => None,
                     };
                 }
@@ -145,7 +239,7 @@ impl<'a> Checker<'a> {
                         // A lone name must be a namespace
                         // (`getSymbolOfPartOfRightHandSideOfImportEquals`).
                         TSModuleReference::IdentifierReference(id) => self
-                            .resolve_entity_without_caching(d.file, id, &[], depth + 1)
+                            .resolve_entity_without_caching(d.file, id, &[], SymbolFlags::NAMESPACE, depth + 1)
                             .filter(|t| self.symbols.get(*t).flags.intersects(SymbolFlags::NAMESPACE)),
                         TSModuleReference::QualifiedName(q) => {
                             let mut names = Vec::new();
@@ -159,7 +253,13 @@ impl<'a> Checker<'a> {
                                     }
                                     TSTypeName::IdentifierReference(id) => {
                                         names.reverse();
-                                        break self.resolve_entity_without_caching(d.file, id, &names, depth + 1);
+                                        break self.resolve_entity_without_caching(
+                                            d.file,
+                                            id,
+                                            &names,
+                                            SymbolFlags::NAMESPACE,
+                                            depth + 1,
+                                        );
                                     }
                                     TSTypeName::ThisExpression(_) => break None,
                                 }
@@ -299,19 +399,93 @@ impl<'a> Checker<'a> {
     /// An entity name's symbol, `A` then each export along `.B.C`, through
     /// aliases on the way without caching them, since this runs where only
     /// a shared borrow is held.
-    fn resolve_entity_without_caching(&self, f: FileId, id: &IdentifierReference<'a>, rest: &[&str], depth: u32) -> Option<SymbolId> {
+    fn resolve_entity_without_caching(
+        &self,
+        f: FileId,
+        id: &IdentifierReference<'a>,
+        rest: &[&str],
+        meaning: SymbolFlags,
+        depth: u32,
+    ) -> Option<SymbolId> {
         if depth > 32 {
             return None;
         }
-        let mut s = self.resolve_reference(f, id)?;
-        if self.symbols.get(s).flags.intersects(SymbolFlags::ALIAS) {
-            s = self.links.get(&s).and_then(|l| l.target).or_else(|| self.alias_target_at_depth(s, depth + 1))?;
+        let follow = |s: SymbolId| -> Option<SymbolId> {
+            if self.symbols.get(s).flags.intersects(SymbolFlags::ALIAS) {
+                self.links.get(&s).and_then(|l| l.target).or_else(|| self.alias_target_at_depth(s, depth + 1))
+            } else {
+                Some(s)
+            }
+        };
+        let mut fallback: Option<SymbolId> = None;
+        let mut found: Option<SymbolId> = None;
+        let scoping = self.sem(f).scoping();
+        let ref_scope = id.reference_id.get().map(|r| scoping.get_reference(r).scope_id());
+        let first_local = id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).map(|s| self.local(f, s));
+        if let Some(s) = first_local
+            && let Some(resolved) = follow(s)
+        {
+            if self.symbols.get(resolved).flags.intersects(meaning) {
+                found = Some(resolved);
+            } else {
+                fallback = Some(resolved);
+            }
         }
+        if found.is_none()
+            && let Some(start_scope) = ref_scope
+        {
+            let name = id.name.as_str();
+            for scope in scoping.scope_ancestors(start_scope) {
+                if let Some(s) = scoping.get_binding(scope, name.into()) {
+                    let local = self.local(f, s);
+                    if first_local == Some(local) {
+                        continue;
+                    }
+                    if let Some(resolved) = follow(local) {
+                        if self.symbols.get(resolved).flags.intersects(meaning) {
+                            found = Some(resolved);
+                            break;
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(resolved);
+                        }
+                    }
+                }
+            }
+        }
+        if found.is_none() {
+            let nodes = self.sem(f).nodes();
+            for a in nodes.ancestor_ids(id.node_id()) {
+                if let AstKind::TSNamespaceDeclaration(_) = nodes.kind(a)
+                    && let Some(ns) = self.symbols.declared.get(&Decl { file: f, node: a })
+                    && let Some(s) = self.symbols.get(*ns).exports.as_ref().and_then(|e| e.get(id.name.as_str()))
+                    && self.symbols.get(*s).flags.intersects(SymbolFlags::MODULE_MEMBER)
+                    && let Some(resolved) = follow(*s)
+                {
+                    if self.symbols.get(resolved).flags.intersects(meaning) {
+                        found = Some(resolved);
+                        break;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(resolved);
+                    }
+                }
+            }
+        }
+        if found.is_none()
+            && let Some(&g) = self.symbols.globals.get(id.name.as_str())
+            && let Some(resolved) = follow(g)
+        {
+            if self.symbols.get(resolved).flags.intersects(meaning) {
+                found = Some(resolved);
+            } else if fallback.is_none() {
+                fallback = Some(resolved);
+            }
+        }
+        let mut s = found.or(fallback)?;
         for name in rest {
             s = self.symbols.get(s).exports.as_ref()?.get(*name).copied()?;
-            if self.symbols.get(s).flags.intersects(SymbolFlags::ALIAS) {
-                s = self.links.get(&s).and_then(|l| l.target).or_else(|| self.alias_target_at_depth(s, depth + 1))?;
-            }
+            s = follow(s)?;
         }
         Some(s)
     }
@@ -336,13 +510,19 @@ impl<'a> Checker<'a> {
 
     /// A type name's symbol, in the type meaning: `T`, `NS.T`.
     pub fn resolve_type_name(&mut self, f: FileId, name: &TSTypeName<'a>) -> Option<SymbolId> {
+        self.resolve_type_name_with_meaning(f, name, SymbolFlags::TYPE)
+    }
+
+    fn resolve_type_name_with_meaning(
+        &mut self,
+        f: FileId,
+        name: &TSTypeName<'a>,
+        meaning: SymbolFlags,
+    ) -> Option<SymbolId> {
         match name {
-            TSTypeName::IdentifierReference(id) => {
-                let s = self.resolve_reference(f, id)?;
-                Some(self.resolve_alias(s))
-            }
+            TSTypeName::IdentifierReference(id) => self.resolve_reference_with_meaning(f, id, meaning),
             TSTypeName::QualifiedName(q) => {
-                let left = self.resolve_type_name(f, &q.left)?;
+                let left = self.resolve_type_name_with_meaning(f, &q.left, SymbolFlags::NAMESPACE)?;
                 let s = self.symbols.get(left).exports.as_ref()?.get(q.right.name.as_str()).copied()?;
                 // `resolveEntityName`'s last step: a module's export may be
                 // an alias of its own import, `import { C } ...; export { C }`.

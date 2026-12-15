@@ -9,8 +9,8 @@ counted is what the compiler does rather than what the API table says. The
 `tsllvm:` namespace is the exception: node has no oracle for it, so its rows
 are read off the table and the packages under `lib/@tsllvm/`.
 
-- **6448** built
-- **990** declared and refused by name
+- **6456** built
+- **982** declared and refused by name
 - **215** refused, and not in the API table at all
 - **46** on a type that does not exist here
 - **153** on a module this compiler does not implement
@@ -31,7 +31,7 @@ surface's name. The `tsllvm:` realm is the table's word and is not on this
 axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 `tsllvm:parallel` except the threaded one, and `tsllvm:sql` on preview 1.
 
-### `wasm32-wasip1`: 3436 of 3797 built members compile, 361 refused by name
+### `wasm32-wasip1`: 3444 of 3805 built members compile, 361 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -52,7 +52,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebSocket`, 16: `WebSocket`: WASI preview 1 has no socket; `wasm32-wasip2` has one
 - `globals`, 4: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip2`: 3747 of 3797 built members compile, 50 refused by name
+### `wasm32-wasip2`: 3755 of 3805 built members compile, 50 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
@@ -64,7 +64,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip3`: 3747 of 3797 built members compile, 50 refused by name
+### `wasm32-wasip3`: 3755 of 3805 built members compile, 50 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:ffi`, 9: `node:ffi`: a WebAssembly module opens no shared library
@@ -76,7 +76,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly`, 3: a WebAssembly module inside a WebAssembly build: not built yet
 - `globals`, 2: `node:worker_threads`: this build carries no threads; `wasm32-wasip1-threads` does
 
-### `wasm32-wasip1-threads`: 3459 of 3797 built members compile, 338 refused by name
+### `wasm32-wasip1-threads`: 3467 of 3805 built members compile, 338 refused by name
 
 - `node:child_process`, 10: `node:child_process`: WASI has no `fork` and no `posix_spawn`
 - `node:dgram`, 29: `node:dgram`: WASI preview 1 has no UDP socket; `wasm32-wasip2` has one
@@ -323,20 +323,20 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 
 
-### standard library through ES2025: 501 of 608 built
+### standard library through ES2025: 505 of 608 built
 
-****, 501 of 608.
-16 undeclared, 28 declared, 501 built, 56 unclear, 7 no-type.
+****, 505 of 608.
+16 undeclared, 22 declared, 505 built, 58 unclear, 7 no-type.
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
 - `Array.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
 - `Array.prototype.Symbol(Symbol.unscopables)` unclear: array index must be a number, found `symbol`
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `ArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `ArrayBuffer`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `BigInt.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `BigInt.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `bigint`
 - `BYTES_PER_ELEMENT` no-type: `DataView` is a type here rather than a value: there is no `DataView` to call or read, only values that are one
-- `DataView.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Date.prototype.Symbol(Symbol.toPrimitive)` unclear: array index must be a number, found `symbol`
+- `DataView.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `DataView`
+- `Date.prototype.Symbol(Symbol.toPrimitive)` unclear: cannot index into `Date`
 - `appendStackTrace` declared: `Error.appendStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
 - `captureStackTrace` declared: `Error.captureStackTrace` is declared and not built yet
 - `prepareStackTrace` declared: `Error.prepareStackTrace` is declared and not built: it is V8's own rather than any edition of ECMAScript, and it shapes a stack of JavaScript frames; there are none here, every one having been compiled away
@@ -344,34 +344,28 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `FinalizationRegistry.prototype.Symbol(Symbol.toStringTag)` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.register` no-type: `FinalizationRegistry` is declared but not implemented yet
 - `FinalizationRegistry.prototype.unregister` no-type: `FinalizationRegistry` is declared but not implemented yet
-- `Function.prototype.Symbol(Symbol.hasInstance)` unclear: array index must be a number, found `symbol`
+- `Function.prototype.Symbol(Symbol.hasInstance)` unclear: cannot index into `(number) => number`
 - `Function.prototype.toString` declared: `Function.prototype.toString` is declared and not built: it answers the function's own source text, which this compiler does not keep: a body is compiled and the text it came from is not carried into the binary
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `Intl.Collator.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.DateTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.DisplayNames.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.DurationFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.ListFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.Locale.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.NumberFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.PluralRules.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.RelativeTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Intl.Segmenter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `Iterator.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
-- `Iterator.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
-- `Iterator.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Intl.Collator.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.Collator`
+- `Intl.DateTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.DateTimeFormat`
+- `Intl.DisplayNames.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.DisplayNames`
+- `Intl.DurationFormat.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.DurationFormat`
+- `Intl.ListFormat.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.ListFormat`
+- `Intl.Locale.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.Locale`
+- `Intl.NumberFormat.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.NumberFormat`
+- `Intl.PluralRules.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.PluralRules`
+- `Intl.RelativeTimeFormat.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.RelativeTimeFormat`
+- `Intl.Segmenter.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Intl.Segmenter`
+- `Iterator.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `IterableIterator<number>`
+- `Iterator.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `IterableIterator<number>`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `Map.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
-- `Map.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Map.prototype.Symbol(Symbol.iterator)` unclear: cannot index into `Map<string, number>`
+- `Map.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Map<string, number>`
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `create` declared: `Object.create` is declared and not built: an object here has no prototype to read, to set, or to leave off
-- `defineProperties` declared: `Object.defineProperties` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
+- `defineProperties` unclear: `Object.defineProperties` needs a descriptor map, got `(number) => number`
 - `defineProperty` declared: `Object.defineProperty` is declared and not built: every property of a layout here is a writable, enumerable, configurable data property, so a descriptor has nothing to say and nothing to change
-- `freeze` declared: `Object.freeze` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, and a write is a store the emitter has already chosen rather than a check it could make
-- `getOwnPropertySymbols` declared: `Object.getOwnPropertySymbols` is declared and not built: every property key here is a string and `Symbol` is not a type, so there are no symbol keys for it to answer with
-- `getPrototypeOf` declared: `Object.getPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
-- `isExtensible` declared: `Object.isExtensible` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `isFrozen` declared: `Object.isFrozen` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, and a write is a store the emitter has already chosen rather than a check it could make
 - `isSealed` declared: `Object.isSealed` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
 - `preventExtensions` declared: `Object.preventExtensions` is declared and not built: a layout here is fixed at compile time and carries no per-object flag, so there is nothing to record and nothing to answer for an object nobody sealed
@@ -384,7 +378,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `Object.prototype.__proto__` declared: `Object.prototype.__proto__` is declared and not built: it reads or writes a prototype chain, and there is none here: a layout has fixed offsets and a class has a vtable, and neither is a chain a program may reach into
 - `Object.prototype.isPrototypeOf` declared: `Object.prototype.isPrototypeOf` is declared and not built: an object here has no prototype to read, to set, or to leave off
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `Promise.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Promise.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Promise<number>`
 - `revocable` declared: `Proxy.revocable` is declared and not built yet
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `construct` unclear: `Reflect.construct` with a separate `newTarget` prototype is not built
@@ -415,24 +409,26 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `leftContext` undeclared: `RegExp.leftContext` is not supported
 - `multiline` undeclared: `RegExp.multiline` is not supported
 - `rightContext` undeclared: `RegExp.rightContext` is not supported
-- `RegExp.prototype.Symbol(Symbol.match)` unclear: array index must be a number, found `symbol`
-- `RegExp.prototype.Symbol(Symbol.matchAll)` unclear: array index must be a number, found `symbol`
-- `RegExp.prototype.Symbol(Symbol.replace)` unclear: array index must be a number, found `symbol`
-- `RegExp.prototype.Symbol(Symbol.search)` unclear: array index must be a number, found `symbol`
-- `RegExp.prototype.Symbol(Symbol.split)` unclear: array index must be a number, found `symbol`
+- `RegExp.prototype.Symbol(Symbol.match)` unclear: cannot index into `RegExp`
+- `RegExp.prototype.Symbol(Symbol.matchAll)` unclear: cannot index into `RegExp`
+- `RegExp.prototype.Symbol(Symbol.replace)` unclear: cannot index into `RegExp`
+- `RegExp.prototype.Symbol(Symbol.search)` unclear: cannot index into `RegExp`
+- `RegExp.prototype.Symbol(Symbol.split)` unclear: cannot index into `RegExp`
 - `RegExp.prototype.compile` declared: `RegExp.prototype.compile` is declared and not built: it replaces a regexp's pattern in place, and a pattern here is a matcher this compiler emitted at the call site rather than something the value carries; write a second literal where a second pattern is meant
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `Set.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
-- `Set.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Set.prototype.Symbol(Symbol.iterator)` unclear: cannot index into `Set<number>`
+- `Set.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Set<number>`
 - `Symbol(Symbol.species)` unclear: no receiver could be written for this surface
-- `SharedArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `SharedArrayBuffer.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `SharedArrayBuffer`
 - `String.prototype.Symbol(Symbol.iterator)` unclear: a string index is a number, found `symbol`
-- `Symbol.prototype.Symbol(Symbol.toPrimitive)` unclear: array index must be a number, found `symbol`
-- `Symbol.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
-- `WeakMap.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `String.prototype.replace` unclear: `replace` replacement must be a string, got `(number) => number`
+- `String.prototype.replaceAll` unclear: `replaceAll` replacement must be a string, got `(number) => number`
+- `Symbol.prototype.Symbol(Symbol.toPrimitive)` unclear: cannot index into `symbol`
+- `Symbol.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `symbol`
+- `WeakMap.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Map<object, number>`
 - `WeakRef.prototype.Symbol(Symbol.toStringTag)` no-type: `WeakRef` is declared but not implemented yet
 - `WeakRef.prototype.deref` no-type: `WeakRef` is declared but not implemented yet
-- `WeakSet.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `WeakSet.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Set<object>`
 - `eval` no-type: `eval` is not defined. Did you mean `equal`?
 
 
@@ -440,15 +436,15 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `AbortController`: 2 of 3 built
 
-- `AbortController.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `AbortController.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `AbortController`
 
 ### `AbortSignal`: 7 of 8 built
 
-- `AbortSignal.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `AbortSignal.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `AbortSignal`
 
 ### `Blob`: 7 of 9 built
 
-- `Blob.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Blob.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Blob`
 - `Blob.prototype.textStream` undeclared: `Blob` has no method `textStream`
 
 ### `BroadcastChannel`: 6 of 6 built
@@ -463,7 +459,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `CompressionStream`: 2 of 3 built
 
-- `CompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `CompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TransformStream<Uint8Array, Uint8Array>`
 
 ### `CountQueuingStrategy`: 3 of 3 built
 
@@ -478,40 +474,40 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `CustomEvent`: 1 of 2 built
 
-- `CustomEvent.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `CustomEvent.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `CustomEvent`
 
 ### `DOMException`: 53 of 53 built
 
 
 ### `DecompressionStream`: 2 of 3 built
 
-- `DecompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `DecompressionStream.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TransformStream<Uint8Array, Uint8Array>`
 
 ### `ErrorEvent`: 5 of 6 built
 
-- `ErrorEvent.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `ErrorEvent.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `ErrorEvent`
 
 ### `Event`: 22 of 23 built
 
-- `Event.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Event.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Event`
 
 ### `EventTarget`: 3 of 4 built
 
-- `EventTarget.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `EventTarget.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `EventTarget`
 
 ### `File`: 1 of 2 built
 
-- `File.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `File.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `File`
 
 ### `FormData`: 10 of 12 built
 
-- `FormData.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
-- `FormData.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `FormData.prototype.Symbol(Symbol.iterator)` unclear: cannot index into `FormData`
+- `FormData.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `FormData`
 
 ### `Headers`: 10 of 12 built
 
-- `Headers.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
-- `Headers.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Headers.prototype.Symbol(Symbol.iterator)` unclear: cannot index into `Headers`
+- `Headers.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Headers`
 
 ### `MessageEvent`: 0 of 7 built
 
@@ -565,8 +561,8 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 ### `ReadableStream`: 7 of 10 built
 
 - `from` unclear: `ReadableStream.from` is not built yet; `new ReadableStream({ start(c) { ... } })` is what enqueues a known sequence
-- `ReadableStream.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
-- `ReadableStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `ReadableStream.prototype.Symbol(Symbol.asyncIterator)` unclear: cannot index into `ReadableStream<Uint8Array>`
+- `ReadableStream.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `ReadableStream<Uint8Array>`
 
 ### `ReadableStreamBYOBReader`: 0 of 5 built
 
@@ -582,17 +578,17 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `ReadableStreamDefaultReader`: 4 of 5 built
 
-- `ReadableStreamDefaultReader.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `ReadableStreamDefaultReader.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `ReadableStreamDefaultReader<Uint8Array>`
 
 ### `Request`: 25 of 28 built
 
-- `Request.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Request.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Request`
 - `Request.prototype.attribute` undeclared: `Request` has no property `attribute`
 - `Request.prototype.textStream` undeclared: `Request` has no method `textStream`
 
 ### `Response`: 19 of 21 built
 
-- `Response.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `Response.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `Response`
 - `Response.prototype.textStream` undeclared: `Response` has no method `textStream`
 
 ### `Storage`: 5 of 5 built
@@ -610,21 +606,21 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `TextDecoder`: 4 of 5 built
 
-- `TextDecoder.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `TextDecoder.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TextDecoder`
 
 ### `TextDecoderStream`: 5 of 5 built
 
 
 ### `TextEncoder`: 3 of 4 built
 
-- `TextEncoder.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `TextEncoder.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TextEncoder`
 
 ### `TextEncoderStream`: 3 of 3 built
 
 
 ### `TransformStream`: 2 of 3 built
 
-- `TransformStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `TransformStream.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `TransformStream<Uint8Array, Uint8Array>`
 
 ### `TransformStreamDefaultController`: 0 of 5 built
 
@@ -632,15 +628,15 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `URL`: 18 of 19 built
 
-- `URL.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `URL.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `URL`
 
 ### `URLPattern`: 12 of 12 built
 
 
 ### `URLSearchParams`: 13 of 15 built
 
-- `URLSearchParams.prototype.Symbol(Symbol.iterator)` unclear: array index must be a number, found `symbol`
-- `URLSearchParams.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `URLSearchParams.prototype.Symbol(Symbol.iterator)` unclear: cannot index into `URLSearchParams`
+- `URLSearchParams.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `URLSearchParams`
 
 ### `WebAssembly`: 3 of 48 built
 
@@ -674,7 +670,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `WebAssembly.Instance.prototype.Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
 - `WebAssembly.Instance.prototype.exports` unclear: no receiver could be written for this surface
 - `WebAssembly.LinkError.prototype.message` unclear: no receiver could be written for this surface
-- `WebAssembly.Memory.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `WebAssembly.Memory.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `WebAssembly.Memory`
 - `WebAssembly.Memory.prototype.toFixedLengthBuffer` undeclared: `WebAssembly.Memory` has no method `toFixedLengthBuffer`
 - `WebAssembly.Memory.prototype.toResizableBuffer` undeclared: `WebAssembly.Memory` has no method `toResizableBuffer`
 - `WebAssembly.Module.customSections` no-type: `WebAssembly` is a type here rather than a value: there is no `WebAssembly` to call or read, only values that are one
@@ -692,11 +688,11 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `WebSocket`: 20 of 21 built
 
-- `WebSocket.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `WebSocket.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `WebSocket`
 
 ### `WritableStream`: 4 of 5 built
 
-- `WritableStream.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `WritableStream.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `WritableStream<Uint8Array>`
 
 ### `WritableStreamDefaultController`: 0 of 3 built
 
@@ -704,7 +700,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `WritableStreamDefaultWriter`: 7 of 8 built
 
-- `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `WritableStreamDefaultWriter.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `WritableStreamDefaultWriter<Uint8Array>`
 
 ### `globals`: 56 of 66 built
 
@@ -762,20 +758,19 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 19 members, one reason: `node:cluster` is not one of the node modules this compiler implements
 
-### `node:console`: 42 of 46 built
+### `node:console`: 44 of 46 built
 
 - `Symbol(Symbol.toStringTag)` unclear: no receiver could be written for this surface
-- `trace` declared: `console.trace` is declared and not built yet
 - `node:console.Console.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
-- `node:console.Console.prototype.trace` declared: `Console.prototype.trace` is declared and not built yet
 
-### `node:crypto`: 198 of 212 built
+### `node:crypto`: 197 of 212 built
 
 - `Certificate` undeclared: `Certificate` is not a class
 - `argon2` declared: `crypto.argon2` is declared and not built yet
 - `argon2Sync` declared: `crypto.argon2Sync` is declared and not built yet
 - `decapsulate` declared: `crypto.decapsulate` is declared and not built yet
 - `encapsulate` declared: `crypto.encapsulate` is declared and not built yet
+- `getRandomValues` unclear: `getRandomValues` takes one typed array or `ArrayBufferView`
 - `parsePKCS12` declared: `crypto.parsePKCS12` is declared and not built yet
 - `setEngine` declared: `crypto.setEngine` is declared and not built: BoringSSL has no OpenSSL ENGINE loader
 - `node:crypto.Certificate.exportChallenge` undeclared: `Certificate` is not exported by `node:crypto`
@@ -784,11 +779,11 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `node:crypto.Certificate.prototype.exportChallenge` unclear: no receiver could be written for this surface
 - `node:crypto.Certificate.prototype.exportPublicKey` unclear: no receiver could be written for this surface
 - `node:crypto.Certificate.prototype.verifySpkac` unclear: no receiver could be written for this surface
-- `node:crypto.KeyObject.prototype.Symbol(Symbol.toStringTag)` unclear: array index must be a number, found `symbol`
+- `node:crypto.KeyObject.prototype.Symbol(Symbol.toStringTag)` unclear: cannot index into `KeyObject`
 
 ### `node:dgram`: 29 of 30 built
 
-- `node:dgram.Socket.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
+- `node:dgram.Socket.prototype.Symbol(Symbol.asyncDispose)` unclear: cannot index into `dgram.Socket`
 
 ### `node:diagnostics_channel`: 21 of 22 built
 
@@ -836,9 +831,9 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `fsync` unclear: `fsync` expects 2 argument(s), got 5
 - `glob` unclear: `glob` needs its callback, which is its last argument
 - `open` unclear: no overload of `open` takes (string, string, string); it is declared as (string, (Error | null, number) => void) and (string, string | undefined, (Error | null, number) => void) and (string, string | undefined, number | string | null | undefined, (Error | null, number) => void)
-- `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
-- `node:fs.Dir.prototype.Symbol(Symbol.asyncIterator)` unclear: array index must be a number, found `symbol`
-- `node:fs.Dir.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
+- `node:fs.Dir.prototype.Symbol(Symbol.asyncDispose)` unclear: cannot index into `Dir`
+- `node:fs.Dir.prototype.Symbol(Symbol.asyncIterator)` unclear: cannot index into `Dir`
+- `node:fs.Dir.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `Dir`
 - `node:fs.Dir.prototype.entries` undeclared: `Dir` has no method `entries`
 
 ### `node:fs/promises`: 32 of 32 built
@@ -1143,21 +1138,18 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 
 ### `node:sqlite`: 77 of 83 built
 
-- `node:sqlite.DatabaseSync.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
+- `node:sqlite.DatabaseSync.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `DatabaseSync`
 - `node:sqlite.DatabaseSync.prototype.aggregate` unclear: `aggregate` takes its options written out at the call, as `{ start: 0, step: (acc, v) => acc + v }`
 - `node:sqlite.DatabaseSync.prototype.createTagStore` declared: `DatabaseSync.prototype.createTagStore` is declared and not built yet
-- `node:sqlite.Session.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
-- `node:sqlite.StatementSync.prototype.Symbol(Symbol.dispose)` unclear: array index must be a number, found `symbol`
+- `node:sqlite.Session.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `Session`
+- `node:sqlite.StatementSync.prototype.Symbol(Symbol.dispose)` unclear: cannot index into `StatementSync`
 - `node:sqlite.StatementSync.prototype.setReturnArrays` declared: `StatementSync.prototype.setReturnArrays` is declared and not built: what a statement answers is its type here, settled where it was prepared, and a call cannot change one a program is already compiled against; `Object.values` of a row reads it positionally
 
-### `node:stream`: 164 of 170 built
+### `node:stream`: 167 of 170 built
 
 - `(the module itself, called)` unclear: a constructor must be invoked with `new`
 - `pipeline` unclear: unknown class `Readable`
-- `node:stream.Readable.prototype.Symbol(Symbol.asyncDispose)` unclear: a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`
-- `node:stream.Readable.prototype.Symbol(Symbol.asyncIterator)` unclear: a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`
 - `node:stream.Writable.Symbol(Symbol.hasInstance)` unclear: no receiver could be written for this surface
-- `node:stream.Writable.prototype.Symbol(Symbol.asyncDispose)` unclear: a method read as a value whose body uses `this` other than to read or write one of its properties is not built: called with no receiver, `this` there is `undefined`
 
 ### `node:stream/consumers`: 6 of 6 built
 
@@ -1236,7 +1228,7 @@ axis; `tsllvm:raylib` and `tsllvm:tui` are refused under every target,
 - `moveMessagePortToContext` declared: `worker_threads.moveMessagePortToContext` is declared and not built yet
 - `postMessageToThread` declared: `worker_threads.postMessageToThread` is declared and not built yet
 - `receiveMessageOnPort` unclear: `receiveMessageOnPort` takes a `MessagePort`, and this is a `string`
-- `node:worker_threads.Worker.prototype.Symbol(Symbol.asyncDispose)` unclear: array index must be a number, found `symbol`
+- `node:worker_threads.Worker.prototype.Symbol(Symbol.asyncDispose)` unclear: cannot index into `Worker`
 - `node:worker_threads.Worker.prototype.cpuUsage` declared: `Worker.prototype.cpuUsage` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapSnapshot` declared: `Worker.prototype.getHeapSnapshot` is declared and not built yet
 - `node:worker_threads.Worker.prototype.getHeapStatistics` declared: `Worker.prototype.getHeapStatistics` is declared and not built yet

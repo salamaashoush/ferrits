@@ -43,7 +43,7 @@ impl Checker<'_> {
     }
 
     /// `isTupleType`.
-    pub(crate) fn is_tuple_type(&self, t: TypeId) -> bool {
+    pub fn is_tuple_type(&self, t: TypeId) -> bool {
         self.reference_target(t).is_some_and(|target| matches!(self.ty(target).data, TypeData::Object(ObjectKind::TupleTarget { .. })))
     }
 

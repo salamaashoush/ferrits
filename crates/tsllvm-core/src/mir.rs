@@ -185,10 +185,15 @@ pub struct Body {
     /// does is dispatch and call, and inlining into it and unrolling it only
     /// multiplies a program's thousands of them.
     pub small: bool,
-    /// Demand-driven module initialiser for a pure embedded `lib/node/` module.
-    /// Calls to this body from `main` are deferred until live code reads at
-    /// least one global it writes, and deleted otherwise.
+    /// Demand-driven module initialiser for a pure embedded `lib/node/` module
+    /// or a `"sideEffects": false` package binding/chunk. Calls to this body
+    /// from `main` / `worker.N` are deferred until live code reads at least one
+    /// global it writes, and deleted otherwise.
     pub lazy_init: bool,
+    /// Module globals known to be written (or mutated) by a `lazy_init` body
+    /// before its statement is lowered on demand, or same-file globals mutated
+    /// by a side-effect-free package init chunk. Empty for ordinary bodies.
+    pub lazy_writes: Vec<String>,
     /// Per-file module top-level initialiser split out of `main` / `worker.N`
     /// in multi-file programs so each module's top level compiles once and in
     /// parallel across shards instead of forming a multi-megabyte monolith.
@@ -378,6 +383,7 @@ impl Body {
             noinline: false,
             small: false,
             lazy_init: false,
+            lazy_writes: Vec::new(),
             is_module_init: false,
             requires_class: None,
             fallback_pad: None,
@@ -718,6 +724,7 @@ fn is_pure_rt(name: &str) -> bool {
             | "ts_array_slice"
             | "ts_array_concat"
             | "ts_map_new"
+            | "ts_weakmap_new"
             | "ts_map_dup"
             | "ts_map_drop"
             | "ts_map_size"
@@ -765,6 +772,7 @@ fn is_fresh_alloc_rt(name: &str) -> bool {
         "ts_alloc"
             | "ts_alloc_raw"
             | "ts_map_new"
+            | "ts_weakmap_new"
             | "ts_array_new"
             | "ts_array_slice"
             | "ts_array_concat"
@@ -1686,6 +1694,11 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
         }
         let mut written: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::default();
+        for g in &body.lazy_writes {
+            if seen.insert(g.clone()) {
+                written.push(g.clone());
+            }
+        }
         for blk in &body.blocks {
             for st in &blk.stmts {
                 if let StmtKind::Assign(Place::Global(g), _) = &st.kind
@@ -3130,6 +3143,72 @@ fn rvalue_global_reads(rv: &RValue, out: &mut Vec<String>) {
     }
     let mut copy = rv.clone();
     rvalue_operands_mut(&mut copy, &mut |o| operand_global_reads(o, out));
+}
+
+/// Collect all module globals written and read by `body` (deduplicated, in
+/// deterministic traversal order).
+pub fn body_global_accesses(body: &Body) -> (HashSet<String>, Vec<String>) {
+    let mut written: HashSet<String> = HashSet::default();
+    let mut read: Vec<String> = Vec::new();
+    let mut read_seen: HashSet<String> = HashSet::default();
+    let mut push_reads = |list: Vec<String>| {
+        for g in list {
+            if read_seen.insert(g.clone()) {
+                read.push(g);
+            }
+        }
+    };
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            let mut greads = Vec::new();
+            match &st.kind {
+                StmtKind::Assign(p, rv) => {
+                    if let Place::Global(g) = p {
+                        written.insert(g.clone());
+                    }
+                    place_global_reads(p, false, &mut greads);
+                    rvalue_global_reads(rv, &mut greads);
+                }
+                StmtKind::Eval(rv) => rvalue_global_reads(rv, &mut greads),
+                StmtKind::Dup(o) | StmtKind::Drop(o) => operand_global_reads(o, &mut greads),
+                StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+            }
+            push_reads(greads);
+        }
+        let mut greads = Vec::new();
+        match &blk.term {
+            Term::Call { func, args, dest, .. } => {
+                if let Some(Place::Global(g)) = dest {
+                    written.insert(g.clone());
+                }
+                callee_global_reads(func, &mut greads);
+                for a in args {
+                    operand_global_reads(a, &mut greads);
+                }
+                if let Some(p) = dest {
+                    place_global_reads(p, false, &mut greads);
+                }
+            }
+            Term::Await { promise, dest, .. } => {
+                if let Some(Place::Global(g)) = dest {
+                    written.insert(g.clone());
+                }
+                operand_global_reads(promise, &mut greads);
+                if let Some(p) = dest {
+                    place_global_reads(p, false, &mut greads);
+                }
+            }
+            Term::If { cond, .. } | Term::Switch { scrutinee: cond, .. } | Term::Throw { value: cond, .. } => {
+                operand_global_reads(cond, &mut greads);
+            }
+            Term::Return(Some(o)) | Term::Yield { value: o, .. } => {
+                operand_global_reads(o, &mut greads);
+            }
+            _ => {}
+        }
+        push_reads(greads);
+    }
+    (written, read)
 }
 
 /// Whether `scrutinee` is a local whose last definition in `blk` is

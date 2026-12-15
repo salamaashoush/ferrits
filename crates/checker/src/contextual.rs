@@ -66,6 +66,12 @@ impl<'a> Checker<'a> {
             }
             AstKind::PropertyDefinition(p) if p.value.as_ref().is_some_and(|i| i.node_id() == node) => self.contextual_type_for_initializer(f, parent, flags),
             AstKind::ArrowFunctionExpression(_) | AstKind::ReturnStatement(_) => self.contextual_type_for_return_expression(f, node, flags),
+            AstKind::ExpressionStatement(_)
+                if matches!(nodes.parent_kind(parent), AstKind::FunctionBody(_))
+                    && matches!(nodes.parent_kind(nodes.parent_id(parent)), AstKind::ArrowFunctionExpression(a) if a.body.as_expression().is_some()) =>
+            {
+                self.contextual_type_for_return_expression(f, node, flags)
+            }
             AstKind::AwaitExpression(_) => self.contextual_type_for_await_operand(f, parent, flags),
             AstKind::YieldExpression(y) => self.contextual_type_for_yield_operand(f, parent, y.delegate, flags),
             // The default in a pattern, `x = d`, is the right of the

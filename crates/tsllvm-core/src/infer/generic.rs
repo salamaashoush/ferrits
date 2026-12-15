@@ -14,10 +14,15 @@ use crate::infer::decl::type_params_of;
 impl<'a> Infer<'a> {
     pub(super) fn generic_alias(&mut self, callee: &'a Expression<'a>) -> Option<(GenericFn<'a>, Option<Ty>)> {
         let symbol = self.value_symbol(callee)?;
+        self.generic_alias_of(symbol)
+    }
+
+    pub(super) fn generic_alias_of(&mut self, symbol: SymbolId) -> Option<(GenericFn<'a>, Option<Ty>)> {
+        let symbol = self.a.aliased(symbol);
         let ConstInitializer { file, expression: initializer, annotation } = self.const_initializers.get(&symbol).copied()?;
         let public = annotation.and_then(|_| self.var_ty_of(symbol).cloned());
         if public.as_ref().is_some_and(|ty| !matches!(ty, Ty::Fn(_))) { return None; }
-        if Self::holds_instantiation(public.as_ref(), initializer) { return None; }
+        if Self::holds_instantiation(public.as_ref(), annotation, initializer) { return None; }
         let saved_file = self.file;
         self.file = file;
         let mut seen = HashSet::default();
@@ -36,8 +41,22 @@ impl<'a> Infer<'a> {
     /// from it, rather than standing for the generic function. An
     /// initialiser under an assertion was read with no position to
     /// instantiate for, so a call through the binding is still the
-    /// function's own.
-    fn holds_instantiation(annotated: Option<&Ty>, initializer: &Expression<'_>) -> bool {
+    /// function's own, as is a binding whose annotation is itself generic
+    /// (e.g. `const some: <A>(a: A) => Option<A> = ...`).
+    fn holds_instantiation(
+        annotated: Option<&Ty>,
+        annotation: Option<&TSTypeAnnotation<'_>>,
+        initializer: &Expression<'_>,
+    ) -> bool {
+        if let Some(ann) = annotation {
+            let mut ty = &ann.type_annotation;
+            while let TSType::TSParenthesizedType(p) = ty {
+                ty = &p.type_annotation;
+            }
+            if matches!(ty, TSType::TSFunctionType(f) if f.type_parameters.is_some()) {
+                return false;
+            }
+        }
         matches!(annotated, Some(Ty::Fn(f)) if f.overloads.is_none())
             && !matches!(initializer.without_parentheses(), Expression::TSAsExpression(_))
     }
@@ -61,7 +80,7 @@ impl<'a> Infer<'a> {
         let ConstInitializer { file, expression: initializer, annotation } = self.const_initializers.get(&symbol).copied()?;
         let public = annotation.and_then(|_| self.var_ty_of(symbol).cloned());
         if public.as_ref().is_some_and(|ty| !matches!(ty, Ty::Fn(_))) { return None; }
-        if Self::holds_instantiation(public.as_ref(), initializer) { return None; }
+        if Self::holds_instantiation(public.as_ref(), annotation, initializer) { return None; }
         let saved_file = self.file;
         self.file = file;
         let source = self.generic_alias_source(initializer, seen);
@@ -1001,6 +1020,9 @@ impl<'a> Infer<'a> {
     /// One element's override, or the argument's own element where it
     /// already fits the declared one.
     fn element_override(&mut self, want: &Ty, got: &Ty, depth: u32) -> Option<Ty> {
+        if got.any_part(&mut |t| matches!(t, Ty::Unknown | Ty::Any)) {
+            return None;
+        }
         if want == got {
             return Some(want.clone());
         }
@@ -1170,19 +1192,39 @@ impl<'a> Infer<'a> {
                 // 2) For an unconstrained `P` (e.g. `Result.succeed(e)`), do not
                 //    force a structural narrowing `{ _tag: unknown }` onto an
                 //    argument infer holds as `{}` / `unknown`.
-                let skip_checked = (decl_params.is_empty()
-                    && ret_hints
-                        .get(&name)
-                        .is_some_and(|rh| !rh.refused() && !self.compatible(&t, rh)))
+                let is_bare_param = |param: &FormalParameter<'a>| {
+                    param.type_annotation.as_ref().is_some_and(|ann| {
+                        matches!(
+                            &ann.type_annotation,
+                            TSType::TSTypeReference(r)
+                                if r.type_arguments.is_none()
+                                    && matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name.as_str() == name.as_str())
+                        )
+                    })
+                };
+                let ret_hint_disagrees = ret_hints.get(&name).is_some_and(|rh| {
+                    !rh.refused()
+                        && !self.compatible(&t, rh)
+                        && !decl_params.iter().enumerate().any(|(idx, param)| {
+                            if !is_bare_param(param) {
+                                return false;
+                            }
+                            let Some(arg_expr) = arguments.get(idx).and_then(|a| a.as_expression()) else {
+                                return false;
+                            };
+                            let prev = self.quiet_errors;
+                            let quiet = std::mem::replace(&mut self.quiet, true);
+                            let arg_ty = self.tc_expr(arg_expr, None);
+                            self.quiet = quiet;
+                            self.quiet_errors == prev
+                                && !arg_ty.refused()
+                                && self.compatible(&arg_ty, &t)
+                                && !self.compatible(&arg_ty, rh)
+                        })
+                });
+                let skip_checked = ret_hint_disagrees
                     || decl_params.iter().enumerate().any(|(idx, param)| {
-                    let Some(ann) = param.type_annotation.as_ref() else { return false };
-                    let bare = matches!(
-                        &ann.type_annotation,
-                        TSType::TSTypeReference(r)
-                            if r.type_arguments.is_none()
-                                && matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name.as_str() == name.as_str())
-                    );
-                    if !bare {
+                    if !is_bare_param(param) {
                         return false;
                     }
                     let Some(arg_expr) = arguments.get(idx).and_then(|a| a.as_expression()) else {
@@ -2051,11 +2093,7 @@ impl<'a> Infer<'a> {
             // parameter appears whenever a generic takes a function.
             TSType::TSFunctionType(f) => {
                 let Ty::Fn(got) = got.inner() else { return };
-                for (w, g) in f.params.items.iter().zip(&got.params) {
-                    let Some(wa) = w.type_annotation.as_ref() else { continue };
-                    let g = g.clone();
-                    self.unify_ty(&wa.type_annotation, &g, names, out);
-                }
+                self.unify_fn_params(&f.params, got, names, out);
                 let ret = got.ret.clone();
                 self.unify_ty(&f.return_type.type_annotation, &ret, names, out);
             }
@@ -2064,11 +2102,7 @@ impl<'a> Infer<'a> {
                 if !got.construct {
                     return;
                 }
-                for (w, g) in c.params.items.iter().zip(&got.params) {
-                    let Some(wa) = w.type_annotation.as_ref() else { continue };
-                    let g = g.clone();
-                    self.unify_ty(&wa.type_annotation, &g, names, out);
-                }
+                self.unify_fn_params(&c.params, got, names, out);
                 let ret = got.ret.clone();
                 self.unify_ty(&c.return_type.type_annotation, &ret, names, out);
             }
@@ -2142,11 +2176,13 @@ impl<'a> Infer<'a> {
                     // `Promise<View>` beside a loader of `Promise<View |
                     // undefined>` is `T = View | undefined`, as `tsc` infers.
                     // At the top an absence is the parameter's own, `x?: T`;
-                    // inside a type argument it is what `T` holds.
-                    let found = if self.unify_nested > 0 { got.clone() } else { got.inner().clone() };
+                    // inside a type argument it is what `T` holds. Use
+                    // `peel_opt()` rather than `inner()` so `OpenTuple` and
+                    // `ArrayMin` constraints survive top-level unification.
+                    let found = if self.unify_nested > 0 { got.clone() } else { got.peel_opt().clone() };
                     if !found.refused() {
                         match out.get_mut(n) {
-                            Some(held) if found.is_opt() && *found.inner() == *held => *held = found,
+                            Some(held) if found.is_opt() && *found.peel_opt() == *held => *held = found,
                             Some(_) => {}
                             None => {
                                 out.insert(n.to_string(), found);
@@ -2266,6 +2302,71 @@ impl<'a> Infer<'a> {
         }
     }
 
+    fn unify_fn_params(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+        got: &crate::ty::FnTy,
+        names: &[String],
+        out: &mut HashMap<String, Ty>,
+    ) {
+        let got_args = got.arguments();
+        for (i, w) in params.items.iter().enumerate() {
+            let Some(wa) = w.type_annotation.as_ref() else { continue };
+            let Some(g) = got_args.argument_type(i) else { break };
+            self.unify_ty(&wa.type_annotation, g, names, out);
+        }
+        if let Some(rest_ann) = params.rest.as_deref().and_then(rest_type)
+            && !got.any
+            && let Some(tail) = self.fn_rest_param_ty(got, params.items.len())
+        {
+            self.unify_ty(rest_ann, &tail, names, out);
+        }
+    }
+
+    fn fn_rest_param_ty(&mut self, got: &crate::ty::FnTy, start: usize) -> Option<Ty> {
+        if !got.rest {
+            return Some(Ty::Tuple(got.parameter_tuple(start)));
+        }
+        let got_args = got.arguments();
+        let fixed = got_args.fixed_count();
+        let rest_ty = got_args.rest_type()?;
+        if start == fixed {
+            return Some(rest_ty.clone());
+        }
+        if start > fixed {
+            let skip = start - fixed;
+            return match rest_ty.peel_opt() {
+                Ty::Tuple(parts) => Some(Ty::Tuple(if skip >= parts.len() {
+                    crate::ty::TupleTy::default()
+                } else {
+                    parts.slice(skip..parts.len())
+                })),
+                Ty::OpenTuple(ot) => {
+                    let mut builder = crate::infer::decl::TupleBuilder::default();
+                    if skip < ot.head.len() {
+                        for (i, ty) in ot.head.iter().enumerate().skip(skip) {
+                            builder.push(ty.clone(), ot.head.is_optional(i));
+                        }
+                    }
+                    let tail = Ty::Array(Arc::new(ot.rest.clone()));
+                    self.spread_into_tuple(&mut builder, &tail).ok()?;
+                    self.close_tuple(builder).ok()
+                }
+                _ => match rest_ty.inner() {
+                    Ty::Array(_) => Some(rest_ty.inner().clone()),
+                    _ => None,
+                },
+            };
+        }
+        let mut builder = crate::infer::decl::TupleBuilder::default();
+        for (i, ty) in got.params[..fixed].iter().enumerate().skip(start) {
+            let optional = i >= got.min_args;
+            builder.push(if optional { ty.clone().opt() } else { ty.clone() }, optional);
+        }
+        self.spread_into_tuple(&mut builder, rest_ty).ok()?;
+        self.close_tuple(builder).ok()
+    }
+
     /// The body compiled for one set of type arguments, by the name a call to
     /// it emits.
     pub(super) fn instantiate_fn(
@@ -2288,7 +2389,9 @@ impl<'a> Infer<'a> {
         let mut key: Vec<Ty> =
             g.params.iter().filter_map(|p| args.get(&p.name).cloned()).collect();
         key.extend(over.iter().map(|(_, t)| t.clone()));
-        if self.probing && key.iter().any(|t| *t == Ty::Never || t.refused()) {
+        if self.probing
+            && key.iter().any(|t| (*t == Ty::Never && !self.unsettled.is_empty()) || t.refused())
+        {
             return None;
         }
         let id = (g.file, g.name.clone(), key.clone());
@@ -2358,7 +2461,10 @@ impl<'a> Infer<'a> {
             key.iter().map(|t| sanitise_name(&self.stable_spelling(t))).collect::<Vec<_>>().join(".")
         );
         let name = self.unique(&mangled);
-        self.fn_instances.insert(id, name.clone());
+        self.fn_instances.insert(id.clone(), name.clone());
+        if self.erased_depth > 0 {
+            self.erased_instance_names.insert(name.clone());
+        }
         self.instance_args.insert(name.clone(), (g.clone(), args.clone()));
 
         let save_file = self.file;
@@ -2462,6 +2568,14 @@ impl<'a> Infer<'a> {
                 self.type_params.pop();
                 self.file = saved_file;
                 self.scope = saved_scope;
+                if self.probing && infer_return && matches!(found, None | Some(Ty::Error)) {
+                    self.fn_instances.remove(&id);
+                    self.a.fns.remove(&name);
+                    self.instance_args.remove(&name);
+                    self.a.callable_returns.remove(&name);
+                    self.a.instances.retain(|inst| inst.key != name);
+                    return None;
+                }
                 if infer_return && let Some(ty) = found
                     && !matches!(ty, Ty::Void | Ty::Never | Ty::Error)
                 {
@@ -2522,7 +2636,13 @@ impl<'a> Infer<'a> {
             }
             for (declared, passed) in g.decl.params().items.iter().zip(&position.params) {
                 if let Some(annotation) = declared.type_annotation.as_deref() {
+                    if !declared.optional {
+                        self.unify_nested += 1;
+                    }
                     self.unify_ty(&annotation.type_annotation, passed, &names, &mut read);
+                    if !declared.optional {
+                        self.unify_nested -= 1;
+                    }
                 }
             }
             if let Some(annotation) = g.decl.return_type() {
@@ -2598,14 +2718,33 @@ impl<'a> Infer<'a> {
         // A class whose own non-static member signatures name itself at
         // `any`/`unknown` (e.g. `FiberImpl<A = any, E = any>` declaring
         // `_parent: FiberImpl<any, any>` and `_children: Set<FiberImpl<any, any>>`)
-        // shares one erased layout across those parameters so `this` and
-        // self-typed fields have identical runtime representations.
+        // or at its own default/constraint type (e.g. `Union<A extends AST = AST>`
+        // declaring `recur(...): Union<AST>`) shares one erased layout across
+        // those parameters so `this` and self-typed fields have identical
+        // runtime representations.
         let self_erased = self.self_erased_class_params(g.file, g.decl, &g.name, &g.params);
         let mut any_self_erased = false;
         for (p, erase) in g.params.iter().zip(self_erased) {
-            if erase && args.contains_key(&p.name) {
-                args.insert(p.name.clone(), Ty::Unknown);
-                any_self_erased = true;
+            match erase {
+                SelfErased::None => {}
+                SelfErased::Unknown => {
+                    if args.contains_key(&p.name) {
+                        args.insert(p.name.clone(), Ty::Unknown);
+                        any_self_erased = true;
+                    }
+                }
+                SelfErased::Default(def) => {
+                    if args.contains_key(&p.name) {
+                        let save_file = self.file;
+                        let save_params = std::mem::take(&mut self.type_params);
+                        self.file = g.file;
+                        let canonical = self.resolve(def);
+                        self.type_params = save_params;
+                        self.file = save_file;
+                        args.insert(p.name.clone(), canonical);
+                        any_self_erased = true;
+                    }
+                }
             }
         }
         let key: Vec<Ty> =
@@ -2664,6 +2803,7 @@ impl<'a> Infer<'a> {
             if let Some(t) = args.get(&p.name).cloned() {
                 let settled = args.clone();
                 let t = self.unknown_at_constraint(p, g.file, &settled, t);
+                let t = normalize_any_to_unknown(t);
                 args.insert(p.name.clone(), t);
             }
         }
@@ -2807,6 +2947,9 @@ impl<'a> Infer<'a> {
         self.type_params = save_params;
         self.file = save_file;
         self.scope = save_scope;
+        if self.class_depth == 0 && self.reading_callables == 0 && self.expanding.is_empty() {
+            self.lay_out_deferred();
+        }
 
         // Where the declarations are still being collected this runs before
         // `resolve_hierarchy` and where a use is being typed it runs long
@@ -3024,6 +3167,9 @@ impl<'a> Infer<'a> {
     pub(super) fn drain_class_instances(&mut self) {
         let mut guard = 0;
         while let Some((g, args, scope, name)) = self.pending_classes.pop() {
+            if !self.evaluated.contains(&g.file) {
+                continue;
+            }
             guard += 1;
             if guard > 4096 {
                 self.err(g.decl.span, format!("`{}` instantiates itself without end", g.name));
@@ -3375,20 +3521,48 @@ impl<'a> GenericDecl<'a> {
 }
 
 impl<'a> Infer<'a> {
-    fn self_erased_class_params(
+    pub(super) fn self_erased_class_params(
         &mut self,
         file: FileId,
         decl: &'a Class<'a>,
         name: &str,
         params: &[TypeParam<'a>],
-    ) -> Vec<bool> {
+    ) -> Vec<SelfErased<'a>> {
         let key = (file, decl.node_id());
         if let Some(known) = self.self_erased.get(&key) {
             return known.clone();
         }
-        let out = self_erased_params(decl, name, params);
+        let mut merged: Option<Vec<TypeParam<'a>>> = None;
+        if params.iter().any(|p| p.default.is_none() || p.constraint.is_none())
+            && self.constructs_named_decl(file, decl.node_id(), name)
+            && let Some((_, iface)) =
+                self.generic_shapes.get(file as usize).and_then(|m| m.get(name)).copied()
+            && let Some(ps) = &iface.type_parameters
+        {
+            let mut ps_out = params.to_vec();
+            let iface_params = type_params_of(ps);
+            for (gp, ip) in ps_out.iter_mut().zip(&iface_params) {
+                if gp.default.is_none() {
+                    gp.default = ip.default;
+                }
+                if gp.constraint.is_none() {
+                    gp.constraint = ip.constraint;
+                }
+            }
+            merged = Some(ps_out);
+        }
+        let effective = merged.as_deref().unwrap_or(params);
+        let out = self_erased_params(decl, name, effective);
         self.self_erased.insert(key, out.clone());
         out
+    }
+
+    pub(super) fn all_params_self_erased(&mut self, g: &GenericClass<'a>) -> bool {
+        !g.params.is_empty()
+            && self
+                .self_erased_class_params(g.file, g.decl, &g.name, &g.params)
+                .into_iter()
+                .all(|e| !matches!(e, SelfErased::None))
     }
 
     /// Which of a generic declaration's type parameters reach no value: each
@@ -3492,6 +3666,16 @@ impl Infer<'_> {
     /// carried between readings, a type the box describes, then still names
     /// the instance it did.
     pub(super) fn stable_spelling(&self, t: &Ty) -> String {
+        if let Ty::Union(u) = t
+            && self.a.unions.get(*u as usize).is_some_and(|info| info.members.is_empty())
+            && let Some((_, alias)) = self
+                .alias_unions
+                .iter()
+                .filter_map(|((file, name), id)| (*id == *u).then_some((*file, name.as_str())))
+                .min()
+        {
+            return alias.to_string();
+        }
         self.stable_spelled(&self.a.show(t).to_string(), 0)
     }
 
@@ -3554,32 +3738,97 @@ fn context_sensitive(e: &Expression<'_>) -> bool {
     params.items.iter().any(|p| p.type_annotation.is_none())
 }
 
+/// How a generic class's type parameter is erased by self-references in its
+/// own non-static member signatures.
+#[derive(Clone, Copy)]
+pub(super) enum SelfErased<'a> {
+    None,
+    Unknown,
+    Default(&'a TSType<'a>),
+}
+
 /// Which type parameters of a generic class are erased by self-references in
-/// its own non-static member signatures (e.g. `class FiberImpl<A = any, E = any>`
-/// declaring `_parent: FiberImpl<any, any>`, `_children: Set<FiberImpl<any, any>>`,
-/// or bare `FiberImpl` with defaulted `any`s).
-fn self_erased_params(decl: &Class<'_>, name: &str, params: &[TypeParam<'_>]) -> Vec<bool> {
+/// its own non-static member signatures: either defaulted to `any`/`unknown`
+/// (e.g. `class FiberImpl<A = any, E = any>` declaring `_parent: FiberImpl<any, any>`,
+/// `_children: Set<FiberImpl<any, any>>`, or bare `FiberImpl`), or defaulted to
+/// their own constraint type reference (e.g. `class<A extends AST = AST>`
+/// declaring `recur(...): Union<AST>` or bare `Union`).
+fn self_erased_params<'a>(
+    decl: &Class<'_>,
+    name: &str,
+    params: &[TypeParam<'a>],
+) -> Vec<SelfErased<'a>> {
     if params.is_empty() {
         return Vec::new();
     }
-    fn is_erased(ty: &TSType<'_>) -> bool {
-        let mut cur = ty;
-        while let TSType::TSParenthesizedType(p) = cur {
-            cur = &p.type_annotation;
+    fn unwrap_parens<'r, 't>(mut ty: &'r TSType<'t>) -> &'r TSType<'t> {
+        while let TSType::TSParenthesizedType(p) = ty {
+            ty = &p.type_annotation;
         }
-        matches!(cur, TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_))
+        ty
     }
-    let default_erased: Vec<bool> = params
+    fn is_erased(ty: &TSType<'_>) -> bool {
+        matches!(unwrap_parens(ty), TSType::TSAnyKeyword(_) | TSType::TSUnknownKeyword(_))
+    }
+    fn type_ref_path<'r>(ty: &'r TSType<'_>) -> Option<Vec<&'r str>> {
+        let TSType::TSTypeReference(r) = unwrap_parens(ty) else {
+            return None;
+        };
+        if r.type_arguments.is_some() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let mut cur = &r.type_name;
+        loop {
+            match cur {
+                TSTypeName::IdentifierReference(id) => {
+                    parts.push(id.name.as_str());
+                    break;
+                }
+                TSTypeName::QualifiedName(q) => {
+                    parts.push(q.right.name.as_str());
+                    cur = &q.left;
+                }
+                TSTypeName::ThisExpression(_) => return None,
+            }
+        }
+        parts.reverse();
+        Some(parts)
+    }
+
+    enum Candidate<'a> {
+        None,
+        Unknown,
+        Default(&'a TSType<'a>, Vec<&'a str>),
+    }
+
+    let candidates: Vec<Candidate<'a>> = params
         .iter()
-        .map(|p| p.default.is_some_and(is_erased))
+        .map(|p| {
+            if p.default.is_some_and(is_erased) {
+                Candidate::Unknown
+            } else if let (Some(def), Some(con)) = (p.default, p.constraint)
+                && let (Some(dp), Some(cp)) = (type_ref_path(def), type_ref_path(con))
+                && dp == cp
+                && !(dp.len() == 1 && params.iter().any(|tp| tp.name == dp[0]))
+            {
+                Candidate::Default(def, dp)
+            } else {
+                Candidate::None
+            }
+        })
         .collect();
 
-    struct SelfRefWalk<'s, 'p> {
-        name: &'s str,
-        default_erased: &'p [bool],
-        erased: Vec<bool>,
+    if candidates.iter().all(|c| matches!(c, Candidate::None)) {
+        return vec![SelfErased::None; params.len()];
     }
-    impl<'b> oxc_ast_visit::Visit<'b> for SelfRefWalk<'_, '_> {
+
+    struct SelfRefWalk<'s, 'p, 'a> {
+        name: &'s str,
+        candidates: &'p [Candidate<'a>],
+        erased: Vec<SelfErased<'a>>,
+    }
+    impl<'b> oxc_ast_visit::Visit<'b> for SelfRefWalk<'_, '_, '_> {
         fn visit_ts_type_reference(&mut self, it: &TSTypeReference<'b>) {
             if let TSTypeName::IdentifierReference(id) = &it.type_name
                 && id.name == self.name
@@ -3587,17 +3836,32 @@ fn self_erased_params(decl: &Class<'_>, name: &str, params: &[TypeParam<'_>]) ->
                 match &it.type_arguments {
                     Some(args) => {
                         for (i, slot) in self.erased.iter_mut().enumerate() {
-                            if self.default_erased[i]
-                                && args.params.get(i).is_none_or(is_erased)
-                            {
-                                *slot = true;
+                            match &self.candidates[i] {
+                                Candidate::Unknown => {
+                                    if args.params.get(i).is_none_or(is_erased) {
+                                        *slot = SelfErased::Unknown;
+                                    }
+                                }
+                                Candidate::Default(def, path) => {
+                                    if args.params.get(i).is_none_or(|arg| {
+                                        type_ref_path(arg).is_some_and(|ap| {
+                                            ap.len() == path.len()
+                                                && ap.iter().zip(path.iter()).all(|(a, b)| *a == *b)
+                                        })
+                                    }) {
+                                        *slot = SelfErased::Default(def);
+                                    }
+                                }
+                                Candidate::None => {}
                             }
                         }
                     }
                     None => {
                         for (i, slot) in self.erased.iter_mut().enumerate() {
-                            if self.default_erased[i] {
-                                *slot = true;
+                            match &self.candidates[i] {
+                                Candidate::Unknown => *slot = SelfErased::Unknown,
+                                Candidate::Default(def, _) => *slot = SelfErased::Default(def),
+                                Candidate::None => {}
                             }
                         }
                     }
@@ -3609,8 +3873,8 @@ fn self_erased_params(decl: &Class<'_>, name: &str, params: &[TypeParam<'_>]) ->
 
     let mut walk = SelfRefWalk {
         name,
-        default_erased: &default_erased,
-        erased: vec![false; params.len()],
+        candidates: &candidates,
+        erased: vec![SelfErased::None; params.len()],
     };
     for el in &decl.body.body {
         match el {
@@ -3643,4 +3907,53 @@ fn self_erased_params(decl: &Class<'_>, name: &str, params: &[TypeParam<'_>]) ->
         }
     }
     walk.erased
+}
+
+/// Normalize `Ty::Any` to `Ty::Unknown` recursively so class instantiations
+/// written with `any` and `unknown` arguments settle to one class identity.
+fn normalize_any_to_unknown(t: Ty) -> Ty {
+    match t {
+        Ty::Any => Ty::Unknown,
+        Ty::Array(e) => Ty::Array(Arc::new(normalize_any_to_unknown((*e).clone()))),
+        Ty::Dict(v) => Ty::Dict(Arc::new(normalize_any_to_unknown((*v).clone()))),
+        Ty::Opt(inner, n) => {
+            let inner = normalize_any_to_unknown((*inner).clone());
+            if inner == Ty::Unknown {
+                Ty::Unknown
+            } else {
+                Ty::Opt(Arc::new(inner), n)
+            }
+        }
+        Ty::Promise(v) => Ty::Promise(Arc::new(normalize_any_to_unknown((*v).clone()))),
+        Ty::Tuple(mut items) => {
+            for item in items.iter_mut() {
+                *item = normalize_any_to_unknown(item.clone());
+            }
+            Ty::Tuple(items)
+        }
+        Ty::ArrayMin(inner, min) => {
+            Ty::ArrayMin(Arc::new(normalize_any_to_unknown((*inner).clone())), min)
+        }
+        Ty::OpenTuple(ot) => {
+            let mut ot = (*ot).clone();
+            ot.array = normalize_any_to_unknown(ot.array);
+            for item in ot.head.iter_mut() {
+                *item = normalize_any_to_unknown(item.clone());
+            }
+            ot.rest = normalize_any_to_unknown(ot.rest);
+            Ty::OpenTuple(Arc::new(ot))
+        }
+        Ty::Fn(f) => {
+            let mut f = (*f).clone();
+            for p in &mut f.params {
+                *p = normalize_any_to_unknown(p.clone());
+            }
+            f.ret = normalize_any_to_unknown(f.ret);
+            if let Some(tp) = f.this_param.as_mut() {
+                *tp = Arc::new(normalize_any_to_unknown((**tp).clone()));
+            }
+            Ty::Fn(Arc::new(f))
+        }
+        other => other,
+    }
 }

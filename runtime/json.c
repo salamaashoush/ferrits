@@ -2692,6 +2692,8 @@ enum { JSON_W_ARRAY, JSON_W_OBJECT, JSON_W_ORDERED_OBJECT };
 typedef struct {
   void *box;
   TsArray *order;
+  void *owned;
+  void (*owned_drop)(void *);
   int64_t i;
   int32_t kind;
   // What the container's slots hold, which its own operations say: a
@@ -2741,9 +2743,11 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
   // slot word `word` read out of a typed container, as `any` says.
   int32_t any = TSI_ANY_UNKNOWN;
   uint64_t word = 0;
-  // The box built around an object read out of an array of them, which is
-  // this walk's own to let go of once the object is written.
+  // The box built around an object read out of an array of them (or an owned
+  // value returned by a `TsArrayView` reader), which is this walk's own to let
+  // go of once the value is written or its frame is popped.
   void *held = NULL;
+  void (*held_drop)(void *) = NULL;
 
   for (;;) {
     int slot;
@@ -2790,7 +2794,11 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
     } else if (slot == TSI_UNK_DESC && described) {
       (void)described(w, v);
     } else if (slot == TSI_UNK_DESC) {
-      if (held) tsi_unknown_ops->drop(held);
+      if (held && held_drop) held_drop(held);
+      for (int64_t k = 0; k < n; k++) {
+        if (st[k].order) ts_array_drop(st[k].order);
+        if (st[k].owned && st[k].owned_drop) st[k].owned_drop(st[k].owned);
+      }
       if (st != small) free(st);
       ts_unknown_opaque();
     } else {
@@ -2808,6 +2816,10 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
       }
       st[n].box = bare;
       st[n].order = is_obj ? tsi_record_order(bare) : NULL;
+      st[n].owned = held;
+      st[n].owned_drop = held_drop;
+      held = NULL;
+      held_drop = NULL;
       st[n].i = 0;
       st[n].kind = st[n].order ? JSON_W_ORDERED_OBJECT : is_obj ? JSON_W_OBJECT : JSON_W_ARRAY;
       st[n].any = slots_hold(is_obj ? tsi_map_vops(bare) : ((TsArray *)bare)->eops);
@@ -2817,8 +2829,9 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
       n++;
     }
     if (held) {
-      tsi_unknown_ops->drop(held);
+      if (held_drop) held_drop(held);
       held = NULL;
+      held_drop = NULL;
     }
 
     // Whatever comes next: the following element of the container on top, or
@@ -2838,6 +2851,7 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
           f->i++;
         if (f->i == slots) {
           ts_json_obj_close(w);
+          if (f->owned && f->owned_drop) f->owned_drop(f->owned);
           n--;
           continue;
         }
@@ -2861,6 +2875,7 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
         if (f->i == slots) {
           ts_json_obj_close(w);
           ts_array_drop(f->order);
+          if (f->owned && f->owned_drop) f->owned_drop(f->owned);
           n--;
           continue;
         }
@@ -2872,8 +2887,42 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
         break;
       }
       TsArray *a = f->box;
+      if ((uint32_t)a->kind & TS_ARRAY_VIEW) {
+        TsArrayView *view = (TsArrayView *)(void *)a;
+        TsArray *raw = view->backing;
+        while (raw && ((uint32_t)raw->kind & TS_ARRAY_VIEW)) {
+          raw = ((TsArrayView *)(void *)raw)->backing;
+        }
+        int64_t len = raw ? raw->len : 0;
+        if (f->i == len) {
+          ts_json_arr_close(w);
+          if (f->owned && f->owned_drop) f->owned_drop(f->owned);
+          n--;
+          continue;
+        }
+        any = f->any;
+        v = view->read_ptr(view->backing, f->i);
+        word = (uint64_t)(uintptr_t)v;
+        if (a->eops && a->eops->drop && v) {
+          held = v;
+          held_drop = a->eops->drop;
+        }
+        if (any == TSI_ANY_DESC) {
+          if (v && v != tsi_null) {
+            if (a->eops && a->eops->dup) a->eops->dup(v);
+            void *boxed = tsi_unknown_desc(v, a->eops->desc);
+            if (held && held_drop) held_drop(held);
+            v = held = boxed;
+            held_drop = tsi_unknown_ops->drop;
+          }
+          any = TSI_ANY_UNKNOWN;
+        }
+        f->i++;
+        break;
+      }
       if (f->i == a->len) {
         ts_json_arr_close(w);
+        if (f->owned && f->owned_drop) f->owned_drop(f->owned);
         n--;
         continue;
       }
@@ -2895,6 +2944,7 @@ void ts_json_unknown(void *w, void *v, bool (*described)(void *w, void *v)) {
         if (v && v != tsi_null) {
           if (a->eops->dup) a->eops->dup(v);
           v = held = tsi_unknown_desc(v, a->eops->desc);
+          held_drop = tsi_unknown_ops->drop;
         }
         any = TSI_ANY_UNKNOWN;
       }

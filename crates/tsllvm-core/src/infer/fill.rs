@@ -508,7 +508,41 @@ impl<'a> Infer<'a> {
                     && n.arguments.is_empty()
                     && matches!(id.name.as_str(), "Set" | "Map" | "WeakSet" | "WeakMap")
             }
+            AstKind::CallExpression(c) => is_object_create_null_call(c),
             _ => false,
         })
+    }
+}
+
+fn is_object_create_null_call(c: &CallExpression<'_>) -> bool {
+    let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else {
+        return false;
+    };
+    let Expression::Identifier(o) = m.object.without_parentheses() else {
+        return false;
+    };
+    if o.name != "Object" || m.property.name != "create" {
+        return false;
+    }
+    let first_null = c
+        .arguments
+        .first()
+        .and_then(|a| a.as_expression())
+        .is_some_and(|e| matches!(e.without_parentheses(), Expression::NullLiteral(_)));
+    if !first_null {
+        return false;
+    }
+    match c.arguments.len() {
+        1 => true,
+        2 => c.arguments[1].as_expression().is_some_and(|e| {
+            matches!(
+                e.without_parentheses(),
+                Expression::Identifier(id) if id.name == "undefined"
+            ) || matches!(
+                e.without_parentheses(),
+                Expression::UnaryExpression(u) if u.operator == UnaryOperator::Void
+            )
+        }),
+        _ => false,
     }
 }

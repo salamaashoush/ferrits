@@ -26,6 +26,100 @@ pub fn boolean_value<'a>(
     Ok((RValue::Use(truth), Ty::Bool, Repr::Int))
 }
 
+/// First-class value lowering for `globalThis.String` (`(v?: unknown) => string`).
+pub fn string_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((o, ty, r)) = values.first() else {
+        return Ok((RValue::Use(Operand::Const(Const::Str(b.intern("")))), Ty::Str, Repr::F64));
+    };
+    if let Some(argc) = b.argc {
+        let out = b.temp(Ty::Str, Repr::F64);
+        let empty = b.into_temp(
+            RValue::Binary(
+                BinOp::Eq,
+                Operand::Copy(Place::Local(argc)),
+                Operand::Const(Const::Int(0)),
+            ),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (none_bb, some_bb, join_bb) = (b.fresh(), b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: empty, then: none_bb, else_: some_bb });
+        b.start(none_bb);
+        let empty_str = Operand::Const(Const::Str(b.intern("")));
+        b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(empty_str)));
+        b.terminate(Term::Goto(join_bb));
+        b.start(some_bb);
+        let s = b.to_string_op(o.clone(), ty, *r, span)?;
+        let s = if b.a.string_objects && matches!(ty.inner().widen_lits(), Ty::Str) {
+            let rv = b.rt_call("ts_string_primitive", vec![s], Ty::Str, Repr::F64);
+            b.into_temp(rv, Ty::Str, Repr::F64)
+        } else {
+            s
+        };
+        b.emit(StmtKind::Assign(Place::Local(out), RValue::Use(s)));
+        b.terminate(Term::Goto(join_bb));
+        b.start(join_bb);
+        return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Str, Repr::F64));
+    }
+    let s = b.to_string_op(o.clone(), ty, *r, span)?;
+    if b.a.string_objects && matches!(ty.inner().widen_lits(), Ty::Str) {
+        return Ok((
+            b.rt_call("ts_string_primitive", vec![s], Ty::Str, Repr::F64),
+            Ty::Str,
+            Repr::F64,
+        ));
+    }
+    Ok((RValue::Use(s), Ty::Str, Repr::F64))
+}
+
+/// First-class value lowering for `globalThis.Number` (`(v?: unknown) => number`).
+pub fn number_value<'a>(
+    b: &mut Builder<'a>,
+    values: &[(Operand, Ty, Repr)],
+    span: Span,
+) -> R<(RValue, Ty, Repr)> {
+    let Some((o, ty, r)) = values.first() else {
+        return Ok((
+            RValue::Use(Operand::Const(Const::F64(0.0f64.to_bits()))),
+            Ty::Num,
+            Repr::F64,
+        ));
+    };
+    if let Some(argc) = b.argc {
+        let out = b.temp(Ty::Num, Repr::F64);
+        let empty = b.into_temp(
+            RValue::Binary(
+                BinOp::Eq,
+                Operand::Copy(Place::Local(argc)),
+                Operand::Const(Const::Int(0)),
+            ),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (none_bb, some_bb, join_bb) = (b.fresh(), b.fresh(), b.fresh());
+        b.terminate(Term::If { cond: empty, then: none_bb, else_: some_bb });
+        b.start(none_bb);
+        b.emit(StmtKind::Assign(
+            Place::Local(out),
+            RValue::Use(Operand::Const(Const::F64(0.0f64.to_bits()))),
+        ));
+        b.terminate(Term::Goto(join_bb));
+        b.start(some_bb);
+        let (rv, nt, nr) = b.to_number_op(o.clone(), ty, *r, Repr::F64, span)?;
+        let (rv, _, _) = b.convert(rv, nt, nr, &Ty::Num, Repr::F64);
+        b.emit(StmtKind::Assign(Place::Local(out), rv));
+        b.terminate(Term::Goto(join_bb));
+        b.start(join_bb);
+        return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Num, Repr::F64));
+    }
+    let (rv, nt, nr) = b.to_number_op(o.clone(), ty, *r, Repr::F64, span)?;
+    Ok(b.convert(rv, nt, nr, &Ty::Num, Repr::F64))
+}
+
 /// `BigInt(x)`, which takes four types and turns each into a value of no
 /// fixed width.
 ///

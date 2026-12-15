@@ -2,7 +2,38 @@
 //! code writes from allocating a context at all.
 
 use super::super::*;
-use super::Cx;
+use super::{Args, Cx};
+
+/// `crypto.getRandomValues(array)`: fills `array` in place with cryptographic
+/// random bytes and returns the same view it was handed.
+///
+/// Byte-oriented typed arrays (`Uint8Array`, `Buffer`, `Uint8ClampedArray`) go
+/// straight into `ts_crypto_random_fill`. Any other `TypedArray`, `DataView`,
+/// `ArrayBufferView` interface, or union of views builds a `Uint8Array` view
+/// over the same backing buffer range via `bytes_of_source`, fills through that
+/// view, drops the temporary view, and returns the original operand.
+pub fn get_random_values<'a>(b: &mut Builder<'a>, cx: Args<'a>) -> R<(RValue, Ty, Repr)> {
+    let Some(arg) = cx.at(0) else {
+        return err(b.file, cx.span, "`getRandomValues` takes a typed array or `ArrayBufferView`");
+    };
+    let (orig, ty, _repr) = b.passed(arg)?;
+    if matches!(
+        ty.inner(),
+        Ty::TypedArray(crate::ty::Prim::U8 | crate::ty::Prim::U8B | crate::ty::Prim::U8C)
+    ) {
+        let rv = b.rt_call("ts_crypto_random_fill", vec![orig], ty.clone(), Repr::F64);
+        return Ok((rv, ty, Repr::F64));
+    }
+    let view = b.bytes_of_source(orig.clone(), &ty, cx.span)?;
+    let filled = b.rt_call(
+        "ts_crypto_random_fill",
+        vec![view],
+        Ty::TypedArray(crate::ty::Prim::U8),
+        Repr::F64,
+    );
+    let _ = b.into_temp(filled, Ty::TypedArray(crate::ty::Prim::U8), Repr::F64);
+    Ok((RValue::Use(orig), ty, Repr::F64))
+}
 
 /// `createHmac(alg, key)`, whose key is a string or the bytes of one.
 ///
