@@ -8738,6 +8738,9 @@ impl<'a> Infer<'a> {
     /// it takes the value from under the assertions, which `cast_stores`
     /// tells the builder.
     pub(super) fn widen_cast_store(&mut self, target: &'a StaticMemberExpression<'a>, right: &'a Expression<'a>, field_ty: &Ty) {
+        if self.quiet || self.probing || self.speculative {
+            return;
+        }
         let Expression::TSAsExpression(outer) = right.without_parentheses() else { return };
         let Some(source) = cast_to_any(&outer.expression) else { return };
         let Some(got) = self.ty_at_opt(source.node_id()) else { return };
@@ -8761,7 +8764,12 @@ impl<'a> Infer<'a> {
         let Some((at, _)) = self.a.shapes[shape as usize].field(name) else { return };
         let Some((spelled, ..)) = key.get(at) else { return };
         let at = (key.clone(), spelled.clone());
-        let mut held = self.held_past.get(&at).cloned().unwrap_or_default();
+        let mut held = self
+            .held_found
+            .get(&at)
+            .or_else(|| self.held_past.get(&at))
+            .cloned()
+            .unwrap_or_default();
         if !held.contains(&got) {
             held.push(got.clone());
         }
@@ -8782,6 +8790,9 @@ impl<'a> Infer<'a> {
     /// so the next reading lays it out holding both. This reading is refused,
     /// and the refusal stands only where that reading still disagrees.
     pub(super) fn widen_keyed_store(&mut self, target: &'a ComputedMemberExpression<'a>, got: &Ty) {
+        if self.quiet || self.probing || self.speculative {
+            return;
+        }
         let Some(t) = self.checked_type(target.node_id()) else { return };
         if !self.checked_is_any(t) {
             return;
@@ -8808,7 +8819,12 @@ impl<'a> Infer<'a> {
             }
             let Some((spelled, ..)) = key.get(at) else { continue };
             let at = (key.clone(), spelled.clone());
-            let mut held = self.held_past.get(&at).cloned().unwrap_or_default();
+            let mut held = self
+                .held_found
+                .get(&at)
+                .or_else(|| self.held_past.get(&at))
+                .cloned()
+                .unwrap_or_default();
             for m in &members {
                 if !held.contains(m) {
                     held.push(m.clone());
@@ -8847,7 +8863,7 @@ impl<'a> Infer<'a> {
     /// the store stays refused.
     pub(super) fn refine_declared(&mut self, annotation: &'a TSType<'a>, value: &'a Expression<'a>, got: &Ty, want: &Ty) {
         let at = annotation.node_id();
-        if self.quiet || self.refused_past.contains(&at) {
+        if self.quiet || self.probing || self.speculative || self.refused_past.contains(&at) {
             return;
         }
         // A value that does not fit what the annotation was read as last time
@@ -8996,7 +9012,12 @@ impl<'a> Infer<'a> {
     /// reading on.
     pub(super) fn make_opaque(&mut self, annotation: &'a TSType<'a>) {
         let at = annotation.node_id();
-        if self.quiet || self.refused_past.contains(&at) || self.refined_past.get(&at) == Some(&super::Refinement::Opaque) {
+        if self.quiet
+            || self.probing
+            || self.speculative
+            || self.refused_past.contains(&at)
+            || self.refined_past.get(&at) == Some(&super::Refinement::Opaque)
+        {
             return;
         }
         let Some(file) = self.graph.units.iter().position(|u| u.local_node_id(at).is_some()) else { return };
@@ -11426,7 +11447,12 @@ impl<'a> Infer<'a> {
             for other in &indexed[1..] {
                 if narrower(other, &value) {
                     value = other.clone();
-                } else if !narrower(&value, other) && !self.compatible_strict(other, &value) {
+                } else if !narrower(&value, other)
+                    && !self.compatible_strict(other, &value)
+                    && !(matches!(value.inner(), Ty::Dict(_))
+                        && matches!(other.inner(), Ty::Shape(_) | Ty::Iface(_))
+                        && self.extends_structural(other, &value))
+                {
                     self.err(
                         span,
                         format!(
@@ -11908,6 +11934,7 @@ impl<'a> Infer<'a> {
             FnSig {
                 function_kind: crate::ty::FunctionKind::NonConstructor,
                 reads_arguments: false,
+                arguments_length_only: false,
                 ll_name: "@ts.Error.toString".into(), min_args: 0, rest: false,
                 is_async: false, is_generator: false, yields: Ty::Void, sent: Ty::Unknown,
                 params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
@@ -11923,6 +11950,7 @@ impl<'a> Infer<'a> {
             FnSig {
                 function_kind: crate::ty::FunctionKind::NonConstructor,
                 reads_arguments: false,
+                arguments_length_only: false,
                 ll_name: ERROR_STACK_GETTER.into(), min_args: 0, rest: false,
                 is_async: false, is_generator: false, yields: Ty::Void, sent: Ty::Unknown,
                 params: Vec::new(), ret: Ty::Str, param_repr: Vec::new(),
@@ -12195,14 +12223,14 @@ impl<'a> Infer<'a> {
             if name == "DOMException" {
                 error.getters.insert("code".into(), FnSig {
                     function_kind: crate::ty::FunctionKind::NonConstructor,
-                    reads_arguments: false, ll_name: "@ts.DOMException.get$code".into(),
+                    reads_arguments: false, arguments_length_only: false, ll_name: "@ts.DOMException.get$code".into(),
                     min_args: 0, rest: false, is_async: false, is_generator: false,
                     yields: Ty::Void, sent: Ty::Unknown, params: vec![], ret: Ty::Num, param_repr: vec![],
                     ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
                 });
                 error.getters.insert(TO_STRING_TAG.into(), FnSig {
                     function_kind: crate::ty::FunctionKind::NonConstructor,
-                    reads_arguments: false, ll_name: "@ts.DOMException.get$sym$toStringTag".into(),
+                    reads_arguments: false, arguments_length_only: false, ll_name: "@ts.DOMException.get$sym$toStringTag".into(),
                     min_args: 0, rest: false, is_async: false, is_generator: false,
                     yields: Ty::Void, sent: Ty::Unknown, params: vec![], ret: Ty::Str, param_repr: vec![],
                     ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
@@ -12210,7 +12238,7 @@ impl<'a> Infer<'a> {
                 for &(code_name, _) in DOM_EXCEPTION_CODES {
                     error.getters.insert(code_name.into(), FnSig {
                         function_kind: crate::ty::FunctionKind::NonConstructor,
-                        reads_arguments: false, ll_name: format!("@ts.DOMException.get${code_name}"),
+                        reads_arguments: false, arguments_length_only: false, ll_name: format!("@ts.DOMException.get${code_name}"),
                         min_args: 0, rest: false, is_async: false, is_generator: false,
                         yields: Ty::Void, sent: Ty::Unknown, params: vec![], ret: Ty::Num, param_repr: vec![],
                         ret_repr: Repr::F64, receiver: None, properties: None, predicate: None,
@@ -12226,6 +12254,7 @@ impl<'a> Infer<'a> {
                         FnSig {
                             function_kind: crate::ty::FunctionKind::NonConstructor,
                             reads_arguments: false,
+                            arguments_length_only: false,
                             ll_name: format!("@ts.DOMException.static.get${code_name}"),
                             min_args: 0, rest: false, is_async: false, is_generator: false,
                             yields: Ty::Void, sent: Ty::Unknown, params: vec![], ret: Ty::Num, param_repr: vec![],
@@ -13756,7 +13785,8 @@ impl<'a> Infer<'a> {
             };
             if let Some(sig) = sig {
                 sig.params = params;
-                sig.rest = super::argument_tail(&mut sig.params, f.params.rest.is_some(), sig.reads_arguments);
+                let args_use = sig.arguments_use();
+                sig.rest = super::argument_tail(&mut sig.params, f.params.rest.is_some(), args_use);
                 sig.param_repr.resize(sig.params.len(), Repr::Int);
                 sig.ret = ret;
             }
@@ -14071,11 +14101,13 @@ impl<'a> Infer<'a> {
                             static_setters.insert(pname.clone(), key.clone());
                         }
                         let receiver = self.static_receiver(class, &name, f);
+                        let args_use = GenericSyntax::Fn(f).arguments_use();
                         self.a.fns.insert(
                             key,
                             FnSig {
                                 function_kind: crate::ty::FunctionKind::NonConstructor,
-                                reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
+                                reads_arguments: args_use != super::ArgumentsUse::None,
+                                arguments_length_only: args_use == super::ArgumentsUse::LengthOnly,
                                 min_args: required_args(&f.params),
                                 rest: false,
                                 is_async: false,
@@ -14191,11 +14223,13 @@ impl<'a> Infer<'a> {
                         // second and keeps its own spelling for the first.
                         let ll = format!("@ts.{name}.static.{}", symbolic(&mname));
                         let receiver = self.static_receiver(class, &name, f);
+                        let args_use = GenericSyntax::Fn(f).arguments_use();
                         self.a.fns.insert(
                             key.clone(),
                             FnSig {
                                 function_kind: crate::ty::FunctionKind::NonConstructor,
-                                reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
+                                reads_arguments: args_use != super::ArgumentsUse::None,
+                                arguments_length_only: args_use == super::ArgumentsUse::LengthOnly,
                                 min_args,
                                 rest: f.params.rest.is_some(),
                                 is_async: f.r#async,
@@ -14467,11 +14501,13 @@ impl<'a> Infer<'a> {
                                         already_deferred: again,
                                     });
                                 }
+                                let args_use = GenericSyntax::Fn(f).arguments_use();
                                 methods.insert(
                                     mname.clone(),
                                     FnSig {
                                         function_kind: if f.generator { crate::ty::FunctionKind::Generator } else { crate::ty::FunctionKind::NonConstructor },
-                                        reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
+                                        reads_arguments: args_use != super::ArgumentsUse::None,
+                                        arguments_length_only: args_use == super::ArgumentsUse::LengthOnly,
                                         min_args,
                                         rest: f.params.rest.is_some(),
                                         is_async: f.r#async,
@@ -14520,6 +14556,7 @@ impl<'a> Infer<'a> {
                                 let sig = FnSig {
                                     function_kind: crate::ty::FunctionKind::NonConstructor,
                                     reads_arguments: false,
+                                    arguments_length_only: false,
                                     min_args: n,
                                     rest: false,
                                     is_async: false,
@@ -14621,6 +14658,7 @@ impl<'a> Infer<'a> {
                                     FnSig {
                                         function_kind: crate::ty::FunctionKind::NonConstructor,
                                         reads_arguments: false,
+                                        arguments_length_only: false,
                                         min_args: required_args(&df.params),
                                         rest: df.params.rest.is_some(),
                                         is_async: df.r#async,
@@ -14649,6 +14687,7 @@ impl<'a> Infer<'a> {
                                     FnSig {
                                         function_kind: crate::ty::FunctionKind::NonConstructor,
                                         reads_arguments: false,
+                                        arguments_length_only: false,
                                         min_args: 0,
                                         rest: false,
                                         is_async: false,
@@ -14675,6 +14714,7 @@ impl<'a> Infer<'a> {
                                     FnSig {
                                         function_kind: crate::ty::FunctionKind::NonConstructor,
                                         reads_arguments: false,
+                                        arguments_length_only: false,
                                         min_args: n,
                                         rest: false,
                                         is_async: false,
@@ -15082,7 +15122,8 @@ impl<'a> Infer<'a> {
                             }
                             let ll_name = if let Some(sig) = self.a.classes.get_mut(&name).and_then(|c| c.methods.get_mut(&mname)) {
                                 sig.params = params;
-                                sig.rest = super::argument_tail(&mut sig.params, f.params.rest.is_some(), sig.reads_arguments);
+                                let args_use = sig.arguments_use();
+                                sig.rest = super::argument_tail(&mut sig.params, f.params.rest.is_some(), args_use);
                                 sig.param_repr = vec![Repr::Int; sig.params.len()];
                                 Some(sig.ll_name.clone())
                             } else {
@@ -16916,11 +16957,13 @@ impl<'a> Infer<'a> {
             // it is taken here rather than in `resolve`: the parameter list is
             // in hand and the name in the annotation becomes a position.
             let predicate = self.predicate_of(f.return_type.as_deref(), &f.params);
+            let args_use = GenericSyntax::Fn(f).arguments_use();
             self.a.fns.insert(
                 name.clone(),
                 FnSig {
                     function_kind: GenericSyntax::Fn(f).function_kind(),
-                    reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
+                    reads_arguments: args_use != super::ArgumentsUse::None,
+                    arguments_length_only: args_use == super::ArgumentsUse::LengthOnly,
                     min_args,
                     rest: f.params.rest.is_some(),
                     is_async: f.r#async,
@@ -18086,6 +18129,7 @@ impl Infer<'_> {
                             FnSig {
                                 function_kind: crate::ty::FunctionKind::NonConstructor,
                                 reads_arguments: false,
+                                arguments_length_only: false,
                                 ll_name: s.ll_name,
                                 min_args: s.params.len(),
                                 rest: false,

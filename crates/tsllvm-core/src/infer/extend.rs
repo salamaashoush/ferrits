@@ -1145,6 +1145,7 @@ impl<'a> Infer<'a> {
             FnSig {
                 function_kind: if is_generator { crate::ty::FunctionKind::Generator } else { crate::ty::FunctionKind::NonConstructor },
                 reads_arguments: false,
+                arguments_length_only: false,
                 min_args: params.map(super::decl::required_args).unwrap_or(0),
                 rest: params.is_some_and(|p| p.rest.is_some()),
                 is_async,
@@ -1310,6 +1311,7 @@ impl<'a> Infer<'a> {
             FnSig {
                 function_kind: if is_generator { crate::ty::FunctionKind::Generator } else { crate::ty::FunctionKind::NonConstructor },
                 reads_arguments: false,
+                arguments_length_only: false,
                 min_args: count,
                 rest: false,
                 is_async,

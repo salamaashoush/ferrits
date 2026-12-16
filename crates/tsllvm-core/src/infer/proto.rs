@@ -637,7 +637,7 @@ impl<'a> Infer<'a> {
                         Ty::Fn(sig) => {
                             let mut sig = method_receiver(Arc::unwrap_or_clone(sig));
                             if reads_args.contains(&name) {
-                                sig.rest = super::argument_tail(&mut sig.params, sig.rest, true);
+                                sig.rest = super::argument_tail(&mut sig.params, sig.rest, super::ArgumentsUse::Full);
                             }
                             // A shared base prototype whose `[Symbol.iterator]()` returns
                             // `new SingleShotGen(this)` (e.g. Option/Result `CommonProto`)
@@ -863,7 +863,8 @@ impl<'a> Infer<'a> {
                     };
                     if let Expression::FunctionExpression(f) = crate::infer::cast_inner(&p.value)
                         && let Some(b) = &f.body
-                        && LamBody::Block(b).reads_arguments()
+                        && !super::closure::params_bind_arguments(&f.params)
+                        && LamBody::Block(b).arguments_use() == super::ArgumentsUse::Full
                     {
                         out.insert(name);
                     } else {
@@ -968,6 +969,7 @@ impl<'a> Infer<'a> {
             let sig = FnSig {
                 function_kind: crate::ty::FunctionKind::NonConstructor,
                 reads_arguments: false,
+                arguments_length_only: false,
                 min_args: 0,
                 rest: false,
                 is_async: false,
@@ -1018,6 +1020,7 @@ impl<'a> Infer<'a> {
             let sig = FnSig {
                 function_kind: crate::ty::FunctionKind::NonConstructor,
                 reads_arguments: false,
+                arguments_length_only: false,
                 min_args: n,
                 rest: false,
                 is_async: false,
@@ -1155,7 +1158,7 @@ impl<'a> Infer<'a> {
                 let this_ty = me
                     .declared_receiver(f.this_param.as_deref())
                     .unwrap_or_else(|| default_this.clone());
-                me.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
+                me.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, f.span);
                 me.this_sym.push(this_ty);
                 me.cur_class = Some(cname.clone());
                 me.bind_params(&f.params, &sig.params);
@@ -2572,8 +2575,8 @@ impl<'a> Infer<'a> {
                         missing.push((i, rp.span, true));
                     }
                 }
-                let reads_arguments = GenericSyntax::Fn(f).reads_arguments();
-                rest = super::argument_tail(&mut params, rest, reads_arguments);
+                let args_use = GenericSyntax::Fn(f).arguments_use();
+                rest = super::argument_tail(&mut params, rest, args_use);
                 let ll_name = format!("@ts.{cname}.{mname}");
                 if !missing.is_empty() {
                     self.defer_method_params(ll_name.clone(), missing);
@@ -2598,7 +2601,8 @@ impl<'a> Infer<'a> {
                         is_async: f.r#async,
                         is_generator: f.generator,
                         receiver: None,
-                        reads_arguments,
+                        reads_arguments: args_use != super::ArgumentsUse::None,
+                        arguments_length_only: args_use == super::ArgumentsUse::LengthOnly,
                         ll_name,
                         function_kind: crate::ty::FunctionKind::NonConstructor,
                         predicate: None,
@@ -2877,6 +2881,7 @@ impl<'a> Infer<'a> {
                             let sig = FnSig {
                                 function_kind: crate::ty::FunctionKind::NonConstructor,
                                 reads_arguments: false,
+                                arguments_length_only: false,
                                 min_args: n,
                                 rest: false,
                                 is_async: false,
@@ -2965,8 +2970,8 @@ impl<'a> Infer<'a> {
                                     };
                                     params.push(rty);
                                 }
-                                let reads_arguments = GenericSyntax::Fn(fe).reads_arguments();
-                                rest = super::argument_tail(&mut params, rest, reads_arguments);
+                                let args_use = GenericSyntax::Fn(fe).arguments_use();
+                                rest = super::argument_tail(&mut params, rest, args_use);
                                 let ll_name = format!("@ts.{cname}.{}", crate::infer::symbolic(&pname));
                                 if !missing.is_empty() {
                                     self.defer_method_params(ll_name.clone(), missing);
@@ -2999,7 +3004,8 @@ impl<'a> Infer<'a> {
                                     is_async: fe.r#async,
                                     is_generator: fe.generator,
                                     receiver: None,
-                                    reads_arguments,
+                                    reads_arguments: args_use != super::ArgumentsUse::None,
+                                    arguments_length_only: args_use == super::ArgumentsUse::LengthOnly,
                                     ll_name,
                                     function_kind: crate::ty::FunctionKind::NonConstructor,
                                     predicate: None,
@@ -6151,16 +6157,21 @@ impl<'a> Infer<'a> {
         let graph = self.graph;
         let unit = graph.unit(file);
         let local = unit.local_node_id(fn_node)?;
-        let (params, ret_ann, span, reads_this, reads_args) =
+        let (params, ret_ann, span, reads_this, args_use) =
             match unit.semantic.nodes().kind(local) {
                 AstKind::Function(f) => {
                     let b = f.body.as_deref()?;
+                    let args_use = if super::closure::params_bind_arguments(&f.params) {
+                        super::ArgumentsUse::None
+                    } else {
+                        LamBody::Block(b).arguments_use()
+                    };
                     (
                         &f.params,
                         f.return_type.as_deref(),
                         f.span,
                         super::closure::function_reads_receiver(f),
-                        LamBody::Block(b).reads_arguments(),
+                        args_use,
                     )
                 }
                 AstKind::ArrowFunctionExpression(a) => {
@@ -6173,7 +6184,7 @@ impl<'a> Infer<'a> {
                         a.return_type.as_deref(),
                         a.span,
                         super::closure::reads_this(&lam_body),
-                        false,
+                        super::ArgumentsUse::None,
                     )
                 }
                 _ => {
@@ -6229,7 +6240,7 @@ impl<'a> Infer<'a> {
                 .unwrap_or_else(|| Ty::Array(Arc::new(Ty::Unknown)));
             ptys.push(rty);
         }
-        has_rest = super::argument_tail(&mut ptys, has_rest, reads_args);
+        has_rest = super::argument_tail(&mut ptys, has_rest, args_use);
         let mut min_args = match &checked {
             Some(c) if !has_rest => ast_min.min(c.min_args).min(ptys.len()),
             _ => ast_min,
@@ -6268,7 +6279,8 @@ impl<'a> Infer<'a> {
         let n = ptys.len();
         let sig = FnSig {
             function_kind: crate::ty::FunctionKind::NonConstructor,
-            reads_arguments: reads_args,
+            reads_arguments: args_use != super::ArgumentsUse::None,
+            arguments_length_only: args_use == super::ArgumentsUse::LengthOnly,
             min_args,
             rest: has_rest,
             is_async: false,
@@ -7035,7 +7047,7 @@ impl<'a> Infer<'a> {
                 let inferred = match unit.semantic.nodes().kind(local) {
                     AstKind::Function(f) => {
                         let Some(body) = &f.body else { continue };
-                        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
+                        self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, f.span);
                         self.this_sym.push(Ty::Class(site.class.clone()));
                         self.cur_class = Some(site.class.clone());
                         self.bind_params(&f.params, &sig.params);
@@ -7263,6 +7275,7 @@ impl<'a> Infer<'a> {
                             rest: site.rest,
                             min_args: site.min_args,
                             reads_arguments: false,
+                            arguments_length_only: false,
                             captures_arguments: false,
                             this_param: Some(Ty::Class(site.class.clone())),
                             spread_rest: None,
@@ -7298,7 +7311,7 @@ impl<'a> Infer<'a> {
                 match unit.semantic.nodes().kind(local) {
                     AstKind::Function(f) => {
                         let Some(body) = &f.body else { continue };
-                        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
+                        self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, f.span);
                         self.this_sym.push(Ty::Class(site.class.clone()));
                         self.cur_class = Some(site.class.clone());
                         self.bind_params(&f.params, &sig.params);
@@ -7331,6 +7344,7 @@ impl<'a> Infer<'a> {
                                 rest: sig.rest,
                                 min_args: sig.min_args,
                                 reads_arguments: sig.reads_arguments,
+                                arguments_length_only: sig.arguments_length_only,
                                 captures_arguments: false,
                                 this_param: Some(Ty::Class(site.class.clone())),
                                 spread_rest: None,
@@ -7380,6 +7394,7 @@ impl<'a> Infer<'a> {
                                 rest: sig.rest,
                                 min_args: sig.min_args,
                                 reads_arguments: sig.reads_arguments,
+                                arguments_length_only: sig.arguments_length_only,
                                 captures_arguments: false,
                                 this_param: Some(Ty::Class(site.class.clone())),
                                 spread_rest: None,

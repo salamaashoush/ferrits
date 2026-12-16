@@ -2209,8 +2209,15 @@ impl<'a> Builder<'a> {
             let shift = self.body.params.len() - sig.params.len() - 1;
             let parameters = self.body.params[shift..shift + sig.params.len()].to_vec();
             let argc = self.argc.expect("arguments needs a count");
-            if self.params_immutable(params) {
-                self.prepare_lazy_arguments(parameters, sig.rest, argc);
+            let synthetic_rest = sig.rest && params.rest.is_none();
+            if sig.arguments_length_only || self.params_immutable(params) {
+                self.prepare_lazy_arguments(
+                    parameters,
+                    sig.rest,
+                    argc,
+                    sig.arguments_length_only,
+                    synthetic_rest,
+                );
             } else {
                 self.materialize_arguments(&parameters, sig.rest, argc)?;
             }
@@ -3258,8 +3265,15 @@ impl<'a> Builder<'a> {
             let shift = self.body.params.len() - sig.params.len() - 1;
             let parameters = self.body.params[shift..shift + sig.params.len()].to_vec();
             let argc = self.argc.expect("arguments needs a count");
-            if self.params_immutable(params) {
-                self.prepare_lazy_arguments(parameters, sig.rest, argc);
+            let synthetic_rest = sig.rest && params.rest.is_none();
+            if sig.arguments_length_only || self.params_immutable(params) {
+                self.prepare_lazy_arguments(
+                    parameters,
+                    sig.rest,
+                    argc,
+                    sig.arguments_length_only,
+                    synthetic_rest,
+                );
             } else {
                 self.materialize_arguments(&parameters, sig.rest, argc)?;
             }
@@ -3491,8 +3505,15 @@ impl<'a> Builder<'a> {
             let shift = self.body.params.len() - sig.params.len() - 1;
             let parameters = self.body.params[shift..shift + sig.params.len()].to_vec();
             let argc = self.argc.expect("arguments needs a count");
-            if self.params_immutable(params) {
-                self.prepare_lazy_arguments(parameters, sig.rest, argc);
+            let synthetic_rest = sig.rest && params.rest.is_none();
+            if sig.arguments_length_only || self.params_immutable(params) {
+                self.prepare_lazy_arguments(
+                    parameters,
+                    sig.rest,
+                    argc,
+                    sig.arguments_length_only,
+                    synthetic_rest,
+                );
             } else {
                 self.materialize_arguments(&parameters, sig.rest, argc)?;
             }

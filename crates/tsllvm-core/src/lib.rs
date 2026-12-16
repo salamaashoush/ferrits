@@ -21,6 +21,7 @@ pub mod mir;
 pub mod own;
 pub mod relation;
 pub mod rt;
+pub mod specialize;
 pub mod ty;
 pub mod verify;
 pub mod wasm;

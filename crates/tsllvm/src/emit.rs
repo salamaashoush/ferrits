@@ -323,6 +323,7 @@ pub struct Emitter<'a> {
     /// Post-body `alwaysinline` `Array<unknown>` / `ArrayView` fast-path helpers.
     used_arr_unk_at: bool,
     used_arr_unk_store: bool,
+    used_arr_unk_next: bool,
     used_arr_view_get: bool,
     used_arr_view_set: bool,
     /// Unions whose discriminant table has been emitted.
@@ -555,6 +556,7 @@ impl<'a> Emitter<'a> {
             used_promote_head: false,
             used_arr_unk_at: false,
             used_arr_unk_store: false,
+            used_arr_unk_next: false,
             used_arr_view_get: false,
             used_arr_view_set: false,
             rc_check: false,
@@ -1371,6 +1373,7 @@ impl<'a> Emitter<'a> {
         }
         if self.used_arr_unk_at
             || self.used_arr_unk_store
+            || self.used_arr_unk_next
             || self.used_arr_view_get
             || self.used_arr_view_set
         {
@@ -1394,6 +1397,16 @@ impl<'a> Emitter<'a> {
                 m.push_str(&arr_unk_set_thunk(
                     "ts.arr.unk.store",
                     "ts_array_store_unknown",
+                    ptr_bytes,
+                    counted,
+                    num_inline,
+                ));
+            }
+            if self.used_arr_unk_next {
+                self.rt_used("ts_array_unknown_next");
+                m.push_str(&arr_unk_next_thunk(
+                    "ts.arr.unk.next",
+                    "ts_array_unknown_next",
                     ptr_bytes,
                     counted,
                     num_inline,
@@ -2405,6 +2418,7 @@ impl<'a> Emitter<'a> {
             used_promote_head: false,
             used_arr_unk_at: false,
             used_arr_unk_store: false,
+            used_arr_unk_next: false,
             used_arr_view_get: false,
             used_arr_view_set: false,
             union_tables: std::collections::BTreeSet::new(),
@@ -2493,6 +2507,7 @@ impl<'a> Emitter<'a> {
         self.used_promote_head |= w.used_promote_head;
         self.used_arr_unk_at |= w.used_arr_unk_at;
         self.used_arr_unk_store |= w.used_arr_unk_store;
+        self.used_arr_unk_next |= w.used_arr_unk_next;
         self.used_arr_view_get |= w.used_arr_view_get;
         self.used_arr_view_set |= w.used_arr_view_set;
         self.deferred_globals.extend(w.deferred_globals);
@@ -3566,7 +3581,31 @@ impl<'a> Emitter<'a> {
         let has_unk = self.witnesses.contains_key(&unk_sym);
         let unk_dup = if has_unk { self.tagged_retain(&Ty::Unknown) } else { None };
         let has_unk = has_unk && unk_dup.is_some();
-        let mut out = format!("\ndefine internal ptr @ts.view.{view}(ptr %p) #0 {{\nentry:\n  %slot = alloca ptr\n");
+        let want_key = TS_OBJ_IFACE | ((view & 524287) << 8);
+        let mut out = format!(
+            "\ndefine internal ptr @ts.view.{view}(ptr %p) alwaysinline #0 {{\n\
+             entry:\n  \
+             %pi = ptrtoint ptr %p to i64\n  \
+             %nz = icmp ne i64 %pi, 0\n  \
+             %ptag = and i64 %pi, 7\n  \
+             %aligned = icmp eq i64 %ptag, 0\n  \
+             %ok = and i1 %nz, %aligned\n  \
+             br i1 %ok, label %chk, label %slow\n\
+             chk:\n  \
+             %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
+             %k = load i32, ptr %kp\n  \
+             %key = and i32 %k, 134217727\n  \
+             %same = icmp eq i32 %key, {want_key}\n  \
+             br i1 %same, label %hit, label %slow\n\
+             hit:\n  \
+             call void @ts_obj_dup(ptr %p)\n  \
+             ret ptr %p\n\
+             slow:\n  \
+             %r = call ptr @ts.view.{view}.slow(ptr %p)\n  \
+             ret ptr %r\n\
+             }}\n\
+             \ndefine internal ptr @ts.view.{view}.slow(ptr %p) cold noinline #0 {{\nentry:\n  %slot = alloca ptr\n"
+        );
         // No object is the view of `undefined`, the way a method called off
         // its object reads `this`: a body that never reads through it runs,
         // and one that does is in that table's entry, which throws.
@@ -10804,11 +10843,51 @@ impl<'a> Emitter<'a> {
                         && self.cyclic.traced_child(&table.receiver).is_some();
                     if table.view.is_some() || traced {
                         let view = table.view.unwrap_or(0);
-                        let kind =
-                            TS_OBJ_IFACE | (view << 8) | if traced { TS_TRACED } else { 0 };
+                        let base_kind = TS_OBJ_IFACE | (view << 8);
+                        let dynamic_traced = traced
+                            && match table.receiver.inner() {
+                                Ty::Class(c) => {
+                                    self.cyclic
+                                        .of(&FieldOwner::Class(c.clone()))
+                                        .is_some_and(|id| self.cyclic.is_immutable_id(id as usize))
+                                        && self.a.class_values(c).iter().all(|sub| {
+                                            self.cyclic
+                                                .of(&FieldOwner::Class(sub.clone()))
+                                                .is_none_or(|id| self.cyclic.is_immutable_id(id as usize))
+                                        })
+                                }
+                                Ty::Shape(s) => self
+                                    .cyclic
+                                    .of(&FieldOwner::Shape(*s))
+                                    .is_some_and(|id| self.cyclic.is_immutable_id(id as usize)),
+                                Ty::Iface(_) => true,
+                                _ => false,
+                            };
                         let kp = self.t();
                         self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
-                        self.line_fmt(format_args!("store i32 {kind}, ptr {kp}"));
+                        if dynamic_traced {
+                            self.line_fmt(format_args!("store i32 {base_kind}, ptr {kp}"));
+                            let id = self.label_id();
+                            let (rd, dn) = (format!("itr{id}.rd"), format!("itr{id}.dn"));
+                            let nz = self.t();
+                            self.line_fmt(format_args!("{nz} = icmp ne ptr {v}, null"));
+                            self.line_fmt(format_args!("br i1 {nz}, label %{rd}, label %{dn}"));
+                            let _ = writeln!(self.body, "{rd}:");
+                            let vkp = self.t();
+                            let vk = self.t();
+                            let vtr = self.t();
+                            let fk = self.t();
+                            self.line_fmt(format_args!("{vkp} = getelementptr inbounds i8, ptr {v}, i64 -4"));
+                            self.line_fmt(format_args!("{vk} = load i32, ptr {vkp}"));
+                            self.line_fmt(format_args!("{vtr} = and i32 {vk}, {TS_TRACED}"));
+                            self.line_fmt(format_args!("{fk} = or i32 {base_kind}, {vtr}"));
+                            self.line_fmt(format_args!("store i32 {fk}, ptr {kp}"));
+                            self.line_fmt(format_args!("br label %{dn}"));
+                            let _ = writeln!(self.body, "{dn}:");
+                        } else {
+                            let kind = base_kind | if traced { TS_TRACED } else { 0 };
+                            self.line_fmt(format_args!("store i32 {kind}, ptr {kp}"));
+                        }
                     }
                 }
                 (w, "ptr".into())
@@ -11626,6 +11705,15 @@ impl<'a> Emitter<'a> {
             Const::Null => NULL_VALUE.into(),
             Const::Undef => "null".into(),
             Const::FnRef(n) => {
+                if n == "ts_array_unknown_next"
+                    && !self.rc_check
+                    && self.a.tagged_slots(&Ty::Unknown).is_some()
+                {
+                    let _ = self.elem_ops_symbol(&Ty::Unknown);
+                    self.used_arr_unk_next = true;
+                    self.rt_used("ts_array_unknown_next");
+                    return "@ts.arr.unk.next".into();
+                }
                 if let Some(helper) = crate::rt::find(n) {
                     self.rt_used(helper.name);
                 }
@@ -12130,6 +12218,23 @@ impl<'a> Emitter<'a> {
                         };
                         self.call_line("", &format!("void {callee}(ptr {a}, i64 {i}, ptr {v})"));
                         return (String::new(), "void".into());
+                    }
+                    if *name == "ts_array_unknown_next" && args.len() == 3 {
+                        let (a, a_ll) = self.operand(b, &args[0]);
+                        let a = self.coerce(&a, &a_ll, "ptr");
+                        let (i, i_ll) = self.operand(b, &args[1]);
+                        let i = self.coerce(&i, &i_ll, "i64");
+                        let (out, out_ll) = self.operand(b, &args[2]);
+                        let out = self.coerce(&out, &out_ll, "ptr");
+                        let _ = self.elem_ops_symbol(&Ty::Unknown);
+                        self.used_arr_unk_next = true;
+                        self.rt_used("ts_array_unknown_next");
+                        let t = self.t();
+                        self.call_line(
+                            &format!("{t} = "),
+                            &format!("i64 @ts.arr.unk.next(ptr {a}, i64 {i}, ptr {out})"),
+                        );
+                        return (t, "i64".into());
                     }
                 }
                 let Some(mut sig) = rt::find(name) else {
@@ -14215,6 +14320,77 @@ fn arr_unk_set_thunk(
          cold:\n  \
          call void @{cold_name}(ptr %a, i64 %i, ptr %v)\n  \
          ret void\n\
+         }}\n"
+    )
+}
+
+fn arr_unk_next_thunk(
+    fn_name: &str,
+    cold_name: &str,
+    ptr_bytes: u64,
+    counted: u8,
+    num_inline: bool,
+) -> String {
+    let cmp = if num_inline { "icmp sgt" } else { "icmp ne" };
+    let dup_part = if counted < 8 {
+        format!(
+            "  %vi = ptrtoint ptr %v to i64\n  \
+             %vtag = and i64 %vi, 7\n  \
+             %vcnt = icmp uge i64 %vtag, {counted}\n  \
+             %vptr = {cmp} i64 %vi, 0\n  \
+             %vneed = and i1 %vptr, %vcnt\n  \
+             br i1 %vneed, label %dup, label %store\n\
+             dup:\n  \
+             call void @ts.dup.Unknown(ptr %v)\n  \
+             br label %store\n\
+             store:\n  \
+             store i64 %vi, ptr %out\n  \
+             ret i64 1\n"
+        )
+    } else {
+        "  %vi = ptrtoint ptr %v to i64\n  \
+         store i64 %vi, ptr %out\n  \
+         ret i64 1\n"
+            .to_string()
+    };
+    format!(
+        "\ndefine internal i64 @{fn_name}(ptr %a, i64 %i, ptr %out) alwaysinline #1 {{\n\
+         entry:\n  \
+         %isnull = icmp eq ptr %a, null\n  \
+         br i1 %isnull, label %cold, label %chk\n\
+         chk:\n  \
+         %kp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 1\n  \
+         %kind = load i32, ptr %kp\n  \
+         %vbit = and i32 %kind, 8192\n  \
+         %not_view = icmp eq i32 %vbit, 0\n  \
+         br i1 %not_view, label %chk_len, label %cold\n\
+         chk_len:\n  \
+         %lenp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 2\n  \
+         %len = load i64, ptr %lenp\n  \
+         %done = icmp sge i64 %i, %len\n  \
+         br i1 %done, label %eof, label %chk_unk\n\
+         eof:\n  \
+         ret i64 0\n\
+         chk_unk:\n  \
+         %nonneg = icmp sge i64 %i, 0\n  \
+         %eopsp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 6\n  \
+         %eops = load ptr, ptr %eopsp\n  \
+         %is_unk = icmp eq ptr %eops, @ts.eops.Unknown\n  \
+         %esp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 4\n  \
+         %es = load i64, ptr %esp\n  \
+         %is_ptr = icmp eq i64 %es, {ptr_bytes}\n  \
+         %g1 = and i1 %nonneg, %is_unk\n  \
+         %fast = and i1 %g1, %is_ptr\n  \
+         br i1 %fast, label %hit, label %cold\n\
+         hit:\n  \
+         %datap = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 5\n  \
+         %data = load ptr, ptr %datap\n  \
+         %ep = getelementptr inbounds ptr, ptr %data, i64 %i\n  \
+         %v = load ptr, ptr %ep\n\
+         {dup_part}\
+         cold:\n  \
+         %r = call i64 @{cold_name}(ptr %a, i64 %i, ptr %out)\n  \
+         ret i64 %r\n\
          }}\n"
     )
 }

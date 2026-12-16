@@ -62,22 +62,182 @@ fn forwarded<'a>(params: &FormalParameters<'a>, body: &LamBody<'a>) -> Option<Ve
     Some(declared.into_iter().map(|t| if t == Ty::Void { Ty::Unknown } else { t }).collect())
 }
 
+pub(super) fn params_bind_arguments(params: &FormalParameters<'_>) -> bool {
+    struct Finder(bool);
+    impl<'a> Visit<'a> for Finder {
+        fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+            self.0 |= it.name == "arguments";
+        }
+        fn visit_expression(&mut self, _: &Expression<'a>) {}
+        fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+    }
+    let mut f = Finder(false);
+    f.visit_formal_parameters(params);
+    f.0
+}
+
+fn is_arguments_length(m: &StaticMemberExpression<'_>) -> bool {
+    !m.optional
+        && m.property.name == "length"
+        && matches!(&m.object, Expression::Identifier(id) if id.name == "arguments")
+}
+
+fn is_arguments_length_expr(e: &Expression<'_>) -> bool {
+    match e.without_parentheses() {
+        Expression::StaticMemberExpression(m) => is_arguments_length(m),
+        Expression::TSAsExpression(a) => is_arguments_length_expr(&a.expression),
+        Expression::TSSatisfiesExpression(a) => is_arguments_length_expr(&a.expression),
+        Expression::TSNonNullExpression(a) => is_arguments_length_expr(&a.expression),
+        Expression::TSTypeAssertion(a) => is_arguments_length_expr(&a.expression),
+        _ => false,
+    }
+}
+
 impl LamBody<'_> {
-    pub(super) fn reads_arguments(&self) -> bool {
-        struct Reads(bool);
-        impl<'a> Visit<'a> for Reads {
-            fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-                self.0 |= id.name == "arguments";
+    pub(super) fn arguments_use(&self) -> super::ArgumentsUse {
+        struct UseVisitor {
+            saw_length: bool,
+            full: bool,
+            in_arrow: u32,
+            shadow_scopes: Vec<bool>,
+        }
+        impl UseVisitor {
+            fn is_shadowed(&self) -> bool {
+                self.shadow_scopes.iter().any(|&s| s)
             }
+        }
+        impl<'a> Visit<'a> for UseVisitor {
             fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
             fn visit_class(&mut self, _: &Class<'a>) {}
+            fn visit_block_statement(&mut self, it: &BlockStatement<'a>) {
+                self.shadow_scopes.push(false);
+                oxc_ast_visit::walk::walk_block_statement(self, it);
+                self.shadow_scopes.pop();
+            }
+            fn visit_catch_clause(&mut self, it: &CatchClause<'a>) {
+                self.shadow_scopes.push(false);
+                oxc_ast_visit::walk::walk_catch_clause(self, it);
+                self.shadow_scopes.pop();
+            }
+            fn visit_for_statement(&mut self, it: &ForStatement<'a>) {
+                self.shadow_scopes.push(false);
+                oxc_ast_visit::walk::walk_for_statement(self, it);
+                self.shadow_scopes.pop();
+            }
+            fn visit_for_in_statement(&mut self, it: &ForInStatement<'a>) {
+                self.shadow_scopes.push(false);
+                oxc_ast_visit::walk::walk_for_in_statement(self, it);
+                self.shadow_scopes.pop();
+            }
+            fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+                self.shadow_scopes.push(false);
+                oxc_ast_visit::walk::walk_for_of_statement(self, it);
+                self.shadow_scopes.pop();
+            }
+            fn visit_switch_statement(&mut self, it: &SwitchStatement<'a>) {
+                self.shadow_scopes.push(false);
+                oxc_ast_visit::walk::walk_switch_statement(self, it);
+                self.shadow_scopes.pop();
+            }
+            fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+                self.shadow_scopes.push(false);
+                self.in_arrow += 1;
+                oxc_ast_visit::walk::walk_arrow_function_expression(self, it);
+                self.in_arrow -= 1;
+                self.shadow_scopes.pop();
+            }
+            fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+                if let Some(init) = &it.init {
+                    self.visit_expression(init);
+                }
+                self.visit_binding_pattern(&it.id);
+            }
+            fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+                if it.name == "arguments"
+                    && let Some(top) = self.shadow_scopes.last_mut()
+                {
+                    *top = true;
+                }
+            }
+            fn visit_assignment_target(&mut self, it: &AssignmentTarget<'a>) {
+                let writes_len = match it {
+                    AssignmentTarget::StaticMemberExpression(m) => is_arguments_length(m),
+                    AssignmentTarget::TSAsExpression(a) => is_arguments_length_expr(&a.expression),
+                    AssignmentTarget::TSSatisfiesExpression(a) => is_arguments_length_expr(&a.expression),
+                    AssignmentTarget::TSNonNullExpression(a) => is_arguments_length_expr(&a.expression),
+                    AssignmentTarget::TSTypeAssertion(a) => is_arguments_length_expr(&a.expression),
+                    _ => false,
+                };
+                if writes_len {
+                    if !self.is_shadowed() {
+                        self.full = true;
+                    }
+                    return;
+                }
+                oxc_ast_visit::walk::walk_assignment_target(self, it);
+            }
+            fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+                let writes_len = match it {
+                    SimpleAssignmentTarget::StaticMemberExpression(m) => is_arguments_length(m),
+                    SimpleAssignmentTarget::TSAsExpression(a) => is_arguments_length_expr(&a.expression),
+                    SimpleAssignmentTarget::TSSatisfiesExpression(a) => is_arguments_length_expr(&a.expression),
+                    SimpleAssignmentTarget::TSNonNullExpression(a) => is_arguments_length_expr(&a.expression),
+                    SimpleAssignmentTarget::TSTypeAssertion(a) => is_arguments_length_expr(&a.expression),
+                    _ => false,
+                };
+                if writes_len {
+                    if !self.is_shadowed() {
+                        self.full = true;
+                    }
+                    return;
+                }
+                oxc_ast_visit::walk::walk_simple_assignment_target(self, it);
+            }
+            fn visit_unary_expression(&mut self, it: &UnaryExpression<'a>) {
+                if it.operator == UnaryOperator::Delete && is_arguments_length_expr(&it.argument) {
+                    if !self.is_shadowed() {
+                        self.full = true;
+                    }
+                    return;
+                }
+                oxc_ast_visit::walk::walk_unary_expression(self, it);
+            }
+            fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+                if is_arguments_length(it) {
+                    if !self.is_shadowed() {
+                        if self.in_arrow > 0 {
+                            self.full = true;
+                        } else {
+                            self.saw_length = true;
+                        }
+                    }
+                    return;
+                }
+                oxc_ast_visit::walk::walk_static_member_expression(self, it);
+            }
+            fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+                if !self.is_shadowed() && id.name == "arguments" {
+                    self.full = true;
+                }
+            }
         }
-        let mut reads = Reads(false);
+        let mut v = UseVisitor {
+            saw_length: false,
+            full: false,
+            in_arrow: 0,
+            shadow_scopes: vec![false],
+        };
         match self {
-            Self::Block(body) => reads.visit_function_body(body),
-            Self::Expr(expression) => reads.visit_expression(expression),
+            Self::Block(body) => v.visit_function_body(body),
+            Self::Expr(expression) => v.visit_expression(expression),
         }
-        reads.0
+        if v.full {
+            super::ArgumentsUse::Full
+        } else if v.saw_length {
+            super::ArgumentsUse::LengthOnly
+        } else {
+            super::ArgumentsUse::None
+        }
     }
 }
 
@@ -931,8 +1091,15 @@ impl<'a> Infer<'a> {
             Some(Ty::Awaitable(t)) => Some((**t).clone()),
             _ => None,
         };
-        let names = body.reads_arguments();
-        let reads_arguments = !is_arrow && names;
+        let body_args = if params_bind_arguments(params) {
+            super::ArgumentsUse::None
+        } else {
+            body.arguments_use()
+        };
+        let names = body_args != super::ArgumentsUse::None;
+        let args_use = if is_arrow { super::ArgumentsUse::None } else { body_args };
+        let reads_arguments = args_use != super::ArgumentsUse::None;
+        let arguments_length_only = args_use == super::ArgumentsUse::LengthOnly;
         let mut min = match (spread, &hint_fn) {
             (Some(_), Some(f)) => f.min_args.max(crate::infer::decl::type_min_args(params, ptys.len())),
             _ => crate::infer::decl::type_min_args(params, ptys.len()),
@@ -954,7 +1121,7 @@ impl<'a> Infer<'a> {
                 }
             }
         }
-        let rest = super::argument_tail(&mut ptys, params.rest.is_some() && spread.is_none(), reads_arguments);
+        let rest = super::argument_tail(&mut ptys, params.rest.is_some() && spread.is_none(), args_use);
         // A named function expression binds its own name inside its own body.
         // Pre-bind with contextual parameters before `body_return_ty` so
         // recursive calls inside an unannotated body see the function's
@@ -1044,6 +1211,7 @@ impl<'a> Infer<'a> {
                 min_args: min,
                 // Both set below, once the body is known to name it.
                 reads_arguments: false,
+                arguments_length_only: false,
                 captures_arguments: false,
                 this_param: this_param.clone(),
                 spread_rest: spread,
@@ -1060,10 +1228,11 @@ impl<'a> Infer<'a> {
         if let Some(l) = self.lam_mut(node) {
             l.captures_arguments = captures_arguments;
         }
-        self.enter_arguments(reads_arguments, &ptys, rest, params.span);
+        self.enter_arguments(args_use, &ptys, rest, params.span);
         *self.binds_arguments.last_mut().unwrap() |= captures_arguments;
         if let Some(l) = self.lam_mut(node) {
             l.reads_arguments = reads_arguments;
+            l.arguments_length_only = arguments_length_only;
         }
         let prev = self.cur_fn.replace(FnKey::Lambda(node));
         let prev_async = std::mem::replace(&mut self.in_async, is_async);

@@ -180,6 +180,14 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     let mutable_fields = crate::facts::mutable_fields(analysis, &all);
     crate::forward::run(&mut all);
     crate::fold::globals(&mut all, &mut b.strings, analysis.target.ptr_bytes);
+    tsllvm_core::specialize::run(
+        &mut all,
+        &mut b.envs,
+        &mut b.fn_meta,
+        &mut b.strings,
+        analysis.target.ptr_bytes,
+    );
+    devirt::collapse_mir_adapters(&mut all, &b.envs, analysis.target);
     {
         let devirt_ctx = devirt::DevirtCtx {
             analysis,
@@ -191,6 +199,8 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
         devirt::run_whole_program(&mut all, &devirt_ctx, true);
     }
     crate::inline::run(&mut all, analysis);
+    devirt::collapse_mir_adapters(&mut all, &b.envs, analysis.target);
+    devirt::devirt_bound_bodies(&mut all, &b.witnesses);
     for body in &mut all {
         devirt::run_local(body);
     }
@@ -2419,9 +2429,9 @@ fn finish_mir_and_emit(
         mut direct,
         mut strings,
         mut frames,
-        envs,
+        mut envs,
         mut fn_thunks,
-        fn_meta,
+        mut fn_meta,
         fn_meta_used,
         mut witnesses,
         mut views,
@@ -2459,6 +2469,14 @@ fn finish_mir_and_emit(
     }
     let ts = std::time::Instant::now();
     crate::fold::globals(&mut bodies, &mut strings, analysis.target.ptr_bytes);
+    tsllvm_core::specialize::run(
+        &mut bodies,
+        &mut envs,
+        &mut fn_meta,
+        &mut strings,
+        analysis.target.ptr_bytes,
+    );
+    devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
     direct.resize(bodies.len(), 0);
     {
         let global_type_map: rustc_hash::FxHashMap<String, crate::ty::Ty> =
@@ -2475,6 +2493,10 @@ fn finish_mir_and_emit(
         }
     }
     crate::inline::run(&mut bodies, analysis);
+    devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
+    for (d, h) in direct.iter_mut().zip(devirt::devirt_bound_bodies(&mut bodies, &witnesses)) {
+        *d += h;
+    }
     for (d, body) in direct.iter_mut().zip(bodies.iter_mut()) {
         *d += devirt::run_local(body);
     }

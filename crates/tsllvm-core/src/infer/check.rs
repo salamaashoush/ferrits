@@ -198,9 +198,9 @@ fn collect_js_fields_in_body(
 }
 
 impl<'a> Infer<'a> {
-    pub(super) fn enter_arguments(&mut self, reads: bool, params: &[Ty], rest: bool, span: Span) {
-        self.binds_arguments.push(reads);
-        if !reads { return; }
+    pub(super) fn enter_arguments(&mut self, args_use: ArgumentsUse, params: &[Ty], rest: bool, span: Span) {
+        self.binds_arguments.push(args_use != ArgumentsUse::None);
+        if args_use != ArgumentsUse::Full { return; }
         let fixed = params.len() - usize::from(rest);
         for ty in &params[..fixed] { self.check(span, ty, &Ty::Unknown); }
         if rest {
@@ -215,9 +215,14 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn type_relation(&self) -> crate::relation::TypeRelation<'_> {
+        let boxed = if self.quiet || self.probing || self.speculative {
+            &self.scratch_boxed
+        } else {
+            &self.boxed
+        };
         crate::relation::TypeRelation {
             a: &self.a,
-            boxed: &self.boxed,
+            boxed,
             assuming: &self.assuming,
             widened: &self.widened,
             viewed: &self.viewed,
@@ -233,7 +238,7 @@ impl<'a> Infer<'a> {
     /// `ReasonBase<"Fail">` extended by `Fail<E>` beside `ReasonBase<string>`
     /// used only in a generic constraint). Both then share the exact same
     /// vtable header slot and field offsets.
-    fn sync_abstract_generic_polymorphic(&mut self) {
+    pub(super) fn sync_abstract_generic_polymorphic(&mut self) {
         let mut poly_generics: HashSet<String> = HashSet::default();
         for (cls, (generic, _)) in &self.a.class_origin {
             if self.a.classes.get(cls).is_some_and(|ci| ci.polymorphic && ci.base.is_none()) {
@@ -278,7 +283,6 @@ impl<'a> Infer<'a> {
     }
 
     pub(super) fn typecheck(&mut self, program: &'a Program<'a>) {
-        self.sync_abstract_generic_polymorphic();
         self.mark_top_globals(&program.body);
         let tops = crate::loader::top_level(&program.body);
         for top in &tops {
@@ -393,7 +397,7 @@ impl<'a> Infer<'a> {
     pub(super) fn infer_body_yield(&mut self, body: GenericSyntax<'a>, name: &str, sig: &FnSig) -> Option<Ty> {
         let LamBody::Block(block) = body.body()? else { return None };
         let quiet = std::mem::replace(&mut self.quiet, true);
-        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, body.span());
+        self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, body.span());
         self.bind_params(body.params(), &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name.to_string()));
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
@@ -421,7 +425,7 @@ impl<'a> Infer<'a> {
     pub(super) fn infer_body_return(&mut self, body: GenericSyntax<'a>, name: &str, sig: &FnSig) -> Option<Ty> {
         let body_syntax = body.body()?;
         let quiet = std::mem::replace(&mut self.quiet, true);
-        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, body.span());
+        self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, body.span());
         self.bind_params(body.params(), &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name.to_string()));
         let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
@@ -1921,56 +1925,97 @@ impl<'a> Infer<'a> {
     /// nothing here can touch a type that was written down, and a parameter
     /// with no annotation is an error before this runs, so no program that
     /// compiles today reaches any of it.
-    pub(super) fn infer_params(&mut self) {
-        if self.pending.is_empty() && !self.empties {
-            return;
+    pub(super) fn infer_params(&mut self) -> bool {
+        if self.pending.is_empty() && self.empty_files.is_empty() {
+            return false;
         }
         let quiet = std::mem::replace(&mut self.quiet, true);
         let file = self.file;
         self.probing = true;
         self.rebuild_pending_index();
+        self.sync_abstract_generic_polymorphic();
+        let mut settled_any = false;
         // Bounded rather than run out, which is what `perry` does to a
         // dynamic-import fold: a chain of helpers deeper than this is refused
         // by name instead of searched for, and the refusal costs nothing
         // because it is the diagnostic that was going to be printed anyway.
-        for _round in 0..PARAM_DEPTH {
+        for round in 0..PARAM_DEPTH {
+            let pending_empty = self.pending.is_empty();
             // What settled last round can now say what it returns, and that is
             // the type of an argument at this round's call sites. Parameters
             // and returns are mutually recursive, so they settle in one walk
             // rather than in two loops. Infer free-function returns before
             // class members so `this._field = helper()` sees `helper`'s return.
-            for f in self.code.clone() {
+            let return_files = if pending_empty && round > 0 {
+                self.empty_files.clone()
+            } else {
+                self.code.clone()
+            };
+            for f in return_files {
                 self.file = f;
                 let body = &self.graph.unit(f).program.body;
                 self.infer_returns(body);
             }
-            self.infer_members();
-            // Each round starts from nothing rather than adding to the last,
-            // because the last was made with less: a call site read before the
-            // function it calls had a return type answers `never`, and keeping
-            // that beside a later round's real answer would read as two call
-            // sites disagreeing. Every settled body is walked every round, so
-            // nothing is lost by forgetting.
-            for p in &mut self.pending {
-                for s in &mut p.slots {
-                    s.seen = None;
-                    s.clash = None;
-                    s.unresolved = false;
+            if round > 0 {
+                self.infer_members();
+            }
+            self.empty_unsettled = false;
+            if pending_empty {
+                // Only empty containers remain: walk ONLY the files that carry
+                // unhinted empty containers. On round 0 keep `self.container`
+                // directly; if at most one container settled and none failed,
+                // no second pass can refine it further. Otherwise iterate over
+                // `empty_files` until `self.container` reaches a fixed point.
+                let was = if round == 0 {
+                    HashMap::default()
+                } else {
+                    std::mem::take(&mut self.container)
+                };
+                for f in self.empty_files.clone() {
+                    self.file = f;
+                    let p = self.graph.unit(f).program;
+                    self.typecheck(p);
                 }
-            }
-            // A container settles from the names around its writes, and those
-            // are worth what the last round made of them, so this starts over
-            // too and the two drive one loop. A round that moves neither has
-            // nothing left to read.
-            let was = std::mem::take(&mut self.container);
-            for f in self.code.clone() {
-                self.file = f;
-                let p = self.graph.unit(f).program;
-                self.typecheck(p);
-            }
-            let settled = self.settle();
-            if (!settled && self.container == was) || (self.pending.is_empty() && !self.empties) {
-                break;
+                if round == 0 {
+                    if self.container.is_empty()
+                        || (self.container.len() == 1 && !self.empty_unsettled)
+                    {
+                        break;
+                    }
+                } else if self.container == was {
+                    break;
+                }
+            } else {
+                // Each round starts from nothing rather than adding to the last,
+                // because the last was made with less: a call site read before the
+                // function it calls had a return type answers `never`, and keeping
+                // that beside a later round's real answer would read as two call
+                // sites disagreeing. Every settled body is walked every round, so
+                // nothing is lost by forgetting.
+                for p in &mut self.pending {
+                    for s in &mut p.slots {
+                        s.seen = None;
+                        s.clash = None;
+                        s.unresolved = false;
+                    }
+                }
+                // A container settles from the names around its writes, and those
+                // are worth what the last round made of them, so this starts over
+                // too and the two drive one loop. A round that moves neither has
+                // nothing left to read.
+                let was = std::mem::take(&mut self.container);
+                for f in self.code.clone() {
+                    self.file = f;
+                    let p = self.graph.unit(f).program;
+                    self.typecheck(p);
+                }
+                let settled = self.settle();
+                settled_any |= settled;
+                if (!settled && self.container == was)
+                    || (self.pending.is_empty() && self.empty_files.is_empty())
+                {
+                    break;
+                }
             }
         }
         self.probing = false;
@@ -2094,6 +2139,7 @@ impl<'a> Infer<'a> {
             }
         }
         self.file = file;
+        settled_any || js_settled_any || !self.container.is_empty()
     }
 
     /// Writes back every function whose parameters now all have one answer,
@@ -2457,7 +2503,7 @@ impl<'a> Infer<'a> {
     pub(super) fn tc_body_of(&mut self, f: GenericSyntax<'a>, name: &str, sig: &FnSig) {
         let name = name.to_string();
         let sig = sig.clone();
-        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
+        self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, f.span());
         self.bind_params(f.params(), &sig.params);
         let prev = self.cur_fn.replace(FnKey::Free(name));
         let prev_yield = std::mem::replace(
@@ -2542,7 +2588,7 @@ impl<'a> Infer<'a> {
             if self.probing && self.unsettled.contains(&sig.ll_name) {
                 continue;
             }
-            self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
+            self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, f.span());
             self.this_sym.push(Ty::Class(cname.to_string()));
             self.cur_class = Some(cname.to_string());
             self.bind_params(&f.params, &sig.params);
@@ -2608,7 +2654,7 @@ impl<'a> Infer<'a> {
                     if self.probing && self.unsettled.contains(&sig.ll_name) {
                         continue;
                     }
-                    self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
+                    self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, f.span());
                     self.this_sym.push(Ty::Class(cname.to_string()));
                     self.cur_class = Some(cname.to_string());
                     self.bind_params(&f.params, &sig.params);
@@ -2691,7 +2737,7 @@ impl<'a> Infer<'a> {
     ) {
         let f = &m.value;
         let Some(b) = &f.body else { return };
-        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span());
+        self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, f.span());
         let this_ty = self.method_this_ty(cname, f, sig);
         self.this_sym.push(this_ty);
         self.cur_class = Some(cname.to_string());
@@ -2825,7 +2871,7 @@ impl<'a> Infer<'a> {
                 // body per set of type arguments, typed from the instance
                 // queue like any other generic function.
                 let Some(sig) = self.a.fns.get(&key).cloned() else { return };
-                self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
+                self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, f.span);
                 // Ahead of the parameters, a default being evaluated with
                 // the receiver the body has.
                 if sig.receiver.is_some() {
@@ -2892,7 +2938,7 @@ impl<'a> Infer<'a> {
                         self.this_sym.pop();
                         return;
                     }
-                    self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
+                    self.enter_arguments(sig.arguments_use(), &sig.params, sig.rest, f.span);
                     let this_ty = self.method_this_ty(&cname, f, &sig);
                     if let Some(top) = self.this_sym.last_mut() {
                         *top = this_ty;
@@ -4280,6 +4326,9 @@ impl<'a> Infer<'a> {
     /// has none, so the box would carry -1 and `typeof` would answer for a
     /// type this program never named.
     pub(super) fn throwable(&mut self, ty: &Ty) {
+        if self.quiet || self.probing || self.speculative {
+            return;
+        }
         let t = ty.inner();
         if crate::ty::boxable(t) {
             self.boxed.borrow_mut().insert(t.clone());
@@ -5425,13 +5474,16 @@ impl<'a> Infer<'a> {
             return None;
         }
         if f.return_type.is_some() {
-            let params = self.param_types(&f.params);
+            let mut params = self.param_types(&f.params);
+            let args_use = super::GenericSyntax::Fn(f).arguments_use();
+            let rest = super::argument_tail(&mut params, f.params.rest.is_some(), args_use);
+            let min = super::decl::type_min_args(&f.params, params.len());
             let ret = f.return_type.as_ref().map_or(Ty::Void, |a| self.resolve(&a.type_annotation));
             let ret = match (f.r#async, f.generator) {
                 (true, false) if !matches!(ret, Ty::Promise(_)) => Ty::Promise(Arc::new(ret)),
                 _ => ret,
             };
-            let t = Ty::Fn(Arc::new(crate::ty::FnTy::new(params, ret)));
+            let t = Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(params, ret, min, rest)));
             self.a.var_ty.insert(sym, t.clone());
             self.local_plain.insert(sym, (self.file, f));
             return Some(t);

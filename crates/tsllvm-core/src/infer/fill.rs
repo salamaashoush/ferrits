@@ -11,7 +11,7 @@
 //! `tsc` leaves 53 of these in `clap-ts`'s published `dist`, which is what it
 //! emits for `const errors: string[] = []` once the annotation is gone.
 
-use std::sync::Arc;
+use std::rc::Rc;
 use oxc_ast::AstKind;
 
 use super::*;
@@ -34,19 +34,177 @@ pub(super) enum Empty {
     Dict,
 }
 
-impl Empty {
-    /// The member that puts something into one.
-    fn method(self) -> &'static str {
-        match self {
-            Empty::Array => "push",
-            Empty::Set => "add",
-            Empty::Map => "set",
-            Empty::Dict => "",
-        }
-    }
+/// Single-pass per-file AST index of writes, carry edges, and container uses,
+/// turning `carried_to` / `filled_with` / `container_from_uses` from O(M×N)
+/// into O(N+M).
+pub(super) struct FillIndex<'a> {
+    writes_by_sym: HashMap<SymbolId, Vec<WriteEntry<'a>>>,
+    carry_edges: HashMap<SymbolId, Vec<CarryEdge<'a>>>,
+    uses_by_sym: HashMap<SymbolId, Vec<UseSite<'a>>>,
+}
+
+struct WriteEntry<'a> {
+    seq: u32,
+    field: Option<&'a str>,
+    kind: WriteKind<'a>,
+}
+
+enum WriteKind<'a> {
+    ComputedAssign { right: &'a Expression<'a>, is_plain_assign: bool },
+    ComputedUpdate,
+    ArrayPush(Vec<&'a Expression<'a>>),
+    SetAdd(Option<&'a Expression<'a>>),
+    MapSet(Option<&'a Expression<'a>>, Option<&'a Expression<'a>>),
+}
+
+enum CarryEdge<'a> {
+    Call(&'a str, usize),
+    Binding(SymbolId),
+}
+
+enum UseSite<'a> {
+    New(&'a NewExpression<'a>, usize),
+    Call(&'a CallExpression<'a>, usize),
+    Return,
 }
 
 impl<'a> Infer<'a> {
+    fn fill_index(&mut self) -> Rc<FillIndex<'a>> {
+        let file = self.file as usize;
+        if self.initializers_ready
+            && let Some(existing) = self.fill_indices.get(file).and_then(|o| o.as_ref())
+        {
+            return Rc::clone(existing);
+        }
+        let mut writes_by_sym: HashMap<SymbolId, Vec<WriteEntry<'a>>> = HashMap::default();
+        let mut carry_edges: HashMap<SymbolId, Vec<CarryEdge<'a>>> = HashMap::default();
+        let mut uses_by_sym: HashMap<SymbolId, Vec<UseSite<'a>>> = HashMap::default();
+
+        let target_of = |obj: &'a Expression<'a>| -> Option<(SymbolId, Option<&'a str>)> {
+            match obj {
+                Expression::Identifier(id) => Some((self.sym_of(id)?, None)),
+                Expression::StaticMemberExpression(o) => {
+                    if let Expression::Identifier(id) = &o.object {
+                        Some((self.sym_of(id)?, Some(o.property.name.as_str())))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        for (seq, node) in self.sem().nodes().iter().enumerate() {
+            let seq = seq as u32;
+            match node.kind() {
+                AstKind::AssignmentExpression(a) => {
+                    if let AssignmentTarget::ComputedMemberExpression(cm) = &a.left
+                        && let Some((sym, field)) = target_of(&cm.object)
+                    {
+                        writes_by_sym.entry(sym).or_default().push(WriteEntry {
+                            seq,
+                            field,
+                            kind: WriteKind::ComputedAssign {
+                                right: &a.right,
+                                is_plain_assign: a.operator == oxc_syntax::operator::AssignmentOperator::Assign,
+                            },
+                        });
+                    }
+                }
+                AstKind::UpdateExpression(u) => {
+                    if let SimpleAssignmentTarget::ComputedMemberExpression(cm) = &u.argument
+                        && let Some((sym, field)) = target_of(&cm.object)
+                    {
+                        writes_by_sym.entry(sym).or_default().push(WriteEntry {
+                            seq,
+                            field,
+                            kind: WriteKind::ComputedUpdate,
+                        });
+                    }
+                }
+                AstKind::CallExpression(c) => {
+                    if let Expression::StaticMemberExpression(m) = &c.callee {
+                        let method = m.property.name.as_str();
+                        if matches!(method, "push" | "add" | "set")
+                            && let Some((sym, field)) = target_of(&m.object)
+                        {
+                            let kind = match method {
+                                "push" => WriteKind::ArrayPush(
+                                    c.arguments.iter().filter_map(|a| a.as_expression()).collect(),
+                                ),
+                                "add" => WriteKind::SetAdd(
+                                    c.arguments.first().and_then(|a| a.as_expression()),
+                                ),
+                                _ => WriteKind::MapSet(
+                                    c.arguments.first().and_then(|a| a.as_expression()),
+                                    c.arguments.get(1).and_then(|a| a.as_expression()),
+                                ),
+                            };
+                            writes_by_sym.entry(sym).or_default().push(WriteEntry { seq, field, kind });
+                        }
+                    }
+                    let callee_name = match &c.callee {
+                        Expression::Identifier(callee) => Some(callee.name.as_str()),
+                        _ => None,
+                    };
+                    for (at, arg) in c.arguments.iter().enumerate() {
+                        let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
+                        let Some(sym) = self.sym_of(id) else { continue };
+                        uses_by_sym.entry(sym).or_default().push(UseSite::Call(c, at));
+                        if let Some(cname) = callee_name {
+                            carry_edges.entry(sym).or_default().push(CarryEdge::Call(cname, at));
+                        }
+                    }
+                }
+                AstKind::NewExpression(n) => {
+                    for (at, arg) in n.arguments.iter().enumerate() {
+                        let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
+                        let Some(sym) = self.sym_of(id) else { continue };
+                        uses_by_sym.entry(sym).or_default().push(UseSite::New(n, at));
+                    }
+                }
+                AstKind::ReturnStatement(r) => {
+                    if let Some(Expression::Identifier(id)) = r.argument.as_ref().map(|e| e.without_parentheses())
+                        && let Some(sym) = self.sym_of(id)
+                    {
+                        uses_by_sym.entry(sym).or_default().push(UseSite::Return);
+                    }
+                }
+                AstKind::VariableDeclarator(d) => {
+                    let BindingPattern::BindingIdentifier(bid) = &d.id else { continue };
+                    let Some(init) = &d.init else { continue };
+                    let Some(bsym) = self.binding_sym(bid) else { continue };
+                    let mut record_ref = |e: &Expression<'a>| {
+                        if let Expression::Identifier(id) = e.without_parentheses()
+                            && let Some(sym) = self.sym_of(id)
+                        {
+                            carry_edges.entry(sym).or_default().push(CarryEdge::Binding(bsym));
+                        }
+                    };
+                    match init.without_parentheses() {
+                        Expression::Identifier(_) => record_ref(init),
+                        Expression::ConditionalExpression(ce) => {
+                            record_ref(&ce.consequent);
+                            record_ref(&ce.alternate);
+                        }
+                        Expression::LogicalExpression(le) => {
+                            record_ref(&le.left);
+                            record_ref(&le.right);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let idx = Rc::new(FillIndex { writes_by_sym, carry_edges, uses_by_sym });
+        if self.initializers_ready && let Some(slot) = self.fill_indices.get_mut(file) {
+            *slot = Some(Rc::clone(&idx));
+        }
+        idx
+    }
+
     /// The container an empty literal turns out to be, from every write to the
     /// binding it is on its way to.
     ///
@@ -57,79 +215,50 @@ impl<'a> Infer<'a> {
     /// has today, which is what keeps the rule additive.
     pub(super) fn filled_with(&mut self, kind: Empty) -> Option<Ty> {
         let (root, field) = self.bound_to.clone()?;
-        let targets = self.carried_to(root);
-        let method = kind.method();
-        // Every node in the file rather than a walk from here: a write may be
-        // anywhere a statement is not, `xs.forEach(x => out.push(x))` putting
-        // one inside a lambda inside a call. The nodes carry the arena's own
-        // lifetime, so what comes back can be typed after the scan.
+        let index = self.fill_index();
+        let targets = self.carried_to(root, &index);
+        let mut entries: Vec<&WriteEntry<'a>> = Vec::new();
+        for sym in &targets {
+            if let Some(list) = index.writes_by_sym.get(sym) {
+                entries.extend(list.iter());
+            }
+        }
+        if targets.len() > 1 && entries.len() > 1 {
+            entries.sort_unstable_by_key(|e| e.seq);
+        }
         let mut args: Vec<&'a Expression<'a>> = Vec::new();
         let mut vals: Vec<&'a Expression<'a>> = Vec::new();
         let mut dict_has_num = false;
-        let matches_target = |obj: &Expression<'a>, field: &Option<String>| match (field, obj) {
-            (None, Expression::Identifier(id)) => {
-                self.sym_of(id).is_some_and(|s| targets.contains(&s))
+        let want_field = field.as_deref();
+        for entry in entries {
+            if entry.field != want_field {
+                continue;
             }
-            (Some(f), Expression::StaticMemberExpression(o)) => {
-                o.property.name.as_str() == f
-                    && matches!(&o.object, Expression::Identifier(id)
-                        if self.sym_of(id).is_some_and(|s| targets.contains(&s)))
-            }
-            _ => false,
-        };
-        for node in self.sem().nodes().iter() {
-            // `obj[k] = v` / `obj[k] ??= v` / `++obj[k]` turns an unannotated
-            // `{}` (or JS lookup object like `{ default: -1 }`) into `Record<string, V>`.
-            if kind == Empty::Dict {
-                if let AstKind::AssignmentExpression(a) = node.kind()
-                    && let AssignmentTarget::ComputedMemberExpression(cm) = &a.left
-                    && matches_target(&cm.object, &field)
-                {
-                    args.push(&a.right);
-                } else if let AstKind::UpdateExpression(u) = node.kind()
-                    && let SimpleAssignmentTarget::ComputedMemberExpression(cm) = &u.argument
-                    && matches_target(&cm.object, &field)
-                {
+            match (kind, &entry.kind) {
+                (Empty::Dict, WriteKind::ComputedAssign { right, .. }) => {
+                    args.push(right);
+                }
+                (Empty::Dict, WriteKind::ComputedUpdate) => {
                     dict_has_num = true;
                 }
-                continue;
-            }
-            // `out[i] = v` is a write as much as `out.push(v)` is, and is how
-            // a list made at its length, `new Array(n)`, is filled.
-            if kind == Empty::Array
-                && field.is_none()
-                && let AstKind::AssignmentExpression(a) = node.kind()
-                && a.operator == oxc_syntax::operator::AssignmentOperator::Assign
-                && let AssignmentTarget::ComputedMemberExpression(cm) = &a.left
-                && let Expression::Identifier(id) = &cm.object
-                && self.sym_of(id).is_some_and(|s| targets.contains(&s))
-            {
-                args.push(&a.right);
-                continue;
-            }
-            let AstKind::CallExpression(c) = node.kind() else { continue };
-            let Expression::StaticMemberExpression(m) = &c.callee else { continue };
-            if m.property.name.as_str() != method {
-                continue;
-            }
-            // Matched by symbol and not by name, so a `lines` in one function
-            // says nothing about a `lines` in another.
-            if !matches_target(&m.object, &field) {
-                continue;
-            }
-            if kind == Empty::Array {
-                for arg in &c.arguments {
-                    if let Some(e) = arg.as_expression() {
-                        args.push(e);
-                    }
+                (Empty::Array, WriteKind::ComputedAssign { right, is_plain_assign: true }) if field.is_none() => {
+                    args.push(right);
                 }
-            } else {
-                if let Some(e) = c.arguments.first().and_then(|a| a.as_expression()) {
+                (Empty::Array, WriteKind::ArrayPush(es)) => {
+                    args.extend(es.iter().copied());
+                }
+                (Empty::Set, WriteKind::SetAdd(Some(e))) => {
                     args.push(e);
                 }
-                if let Some(e) = c.arguments.get(1).and_then(|a| a.as_expression()) {
-                    vals.push(e);
+                (Empty::Map, WriteKind::MapSet(k, v)) => {
+                    if let Some(k) = k {
+                        args.push(k);
+                    }
+                    if let Some(v) = v {
+                        vals.push(v);
+                    }
                 }
+                _ => {}
             }
         }
         // An argument written into `root` (`arr.push([])` / `arr[i] = []`) is
@@ -194,7 +323,7 @@ impl<'a> Infer<'a> {
             self.agreed(&args)
         };
         let from_uses = if field.is_none() {
-            self.container_from_uses(&targets, kind)
+            self.container_from_uses(&targets, kind, &index)
         } else {
             None
         };
@@ -213,7 +342,7 @@ impl<'a> Infer<'a> {
     /// Infer an empty container's element/key/value type from call/new
     /// argument positions or return statements that expect `T[]`,
     /// `Record<string, V>`, `Map<K, V>` / `ReadonlyMap<K, V>`, or `Set<T>`.
-    fn container_from_uses(&mut self, targets: &HashSet<SymbolId>, kind: Empty) -> Option<Ty> {
+    fn container_from_uses(&mut self, targets: &HashSet<SymbolId>, kind: Empty, index: &FillIndex<'a>) -> Option<Ty> {
         let mut found: Option<Ty> = None;
         let record = |found: &mut Option<Ty>, ty: &Ty| -> bool {
             let candidate = match (kind, ty.inner()) {
@@ -257,29 +386,20 @@ impl<'a> Infer<'a> {
             }
         };
         let mut generic_param_anns: Vec<(FileId, Vec<String>, &'a TSType<'a>)> = Vec::new();
-        for node in self.sem().nodes().iter() {
-            match node.kind() {
-                AstKind::NewExpression(n) => {
-                    if let Some(cls) = self.class_value(&n.callee)
-                        && let Some(ctor) = self.a.classes.get(&cls).and_then(|ci| ci.ctor.as_ref())
-                    {
-                        for (at, arg) in n.arguments.iter().enumerate() {
-                            let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
-                            if !self.sym_of(id).is_some_and(|s| targets.contains(&s)) {
-                                continue;
-                            }
-                            if let Some(pt) = ctor.get(at) && !record(&mut found, pt) {
-                                return None;
-                            }
+        for sym in targets {
+            let Some(uses) = index.uses_by_sym.get(sym) else { continue };
+            for site in uses {
+                match *site {
+                    UseSite::New(n, at) => {
+                        if let Some(cls) = self.class_value(&n.callee)
+                            && let Some(ctor) = self.a.classes.get(&cls).and_then(|ci| ci.ctor.as_ref())
+                            && let Some(pt) = ctor.get(at)
+                            && !record(&mut found, pt)
+                        {
+                            return None;
                         }
                     }
-                }
-                AstKind::CallExpression(c) => {
-                    for (at, arg) in c.arguments.iter().enumerate() {
-                        let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
-                        if !self.sym_of(id).is_some_and(|s| targets.contains(&s)) {
-                            continue;
-                        }
+                    UseSite::Call(c, at) => {
                         let param_ty = match &c.callee {
                             Expression::Identifier(fn_id) => {
                                 if let Some(pt) = self.fn_sig(fn_id.name.as_str()).and_then(|s| s.params.get(at).cloned()) {
@@ -328,21 +448,18 @@ impl<'a> Infer<'a> {
                             return None;
                         }
                     }
-                }
-                AstKind::ReturnStatement(r) => {
-                    if let Some(Expression::Identifier(id)) = r.argument.as_ref().map(|e| e.without_parentheses())
-                        && self.sym_of(id).is_some_and(|s| targets.contains(&s))
-                        && let Some(ret_ty) = self.cur_fn.as_ref().and_then(|key| match key {
+                    UseSite::Return => {
+                        if let Some(ret_ty) = self.cur_fn.as_ref().and_then(|key| match key {
                             FnKey::Free(k) => self.a.fns.get(k).map(|s| &s.ret),
                             FnKey::Method(cls, m) => self.a.classes.get(cls).and_then(|ci| ci.methods.get(m)).map(|s| &s.ret),
                             _ => None,
                         })
-                        && !record(&mut found, ret_ty)
-                    {
-                        return None;
+                            && !record(&mut found, ret_ty)
+                        {
+                            return None;
+                        }
                     }
                 }
-                _ => {}
             }
         }
         for (g_file, pnames, ann) in generic_param_anns {
@@ -378,48 +495,28 @@ impl<'a> Infer<'a> {
     /// Not an alias analysis. A value that reaches a field, a container or a
     /// closure on the way is not followed, and a write through one of those is
     /// simply not seen, which is a refusal rather than a wrong answer.
-    fn carried_to(&self, root: SymbolId) -> HashSet<SymbolId> {
+    fn carried_to(&self, root: SymbolId, index: &FillIndex<'a>) -> HashSet<SymbolId> {
         let mut targets: HashSet<SymbolId> = HashSet::default();
         targets.insert(root);
+        let mut frontier: Vec<SymbolId> = vec![root];
         for _ in 0..CARRY_DEPTH {
-            let mut added = false;
-            for node in self.sem().nodes().iter() {
-                match node.kind() {
-                    AstKind::CallExpression(c) => {
-                        let Expression::Identifier(callee) = &c.callee else { continue };
-                        for (at, arg) in c.arguments.iter().enumerate() {
-                            let Some(Expression::Identifier(id)) = arg.as_expression() else { continue };
-                            if !self.sym_of(id).is_some_and(|s| targets.contains(&s)) {
-                                continue;
-                            }
-                            if let Some(p) = self.param_sym(callee.name.as_str(), at) {
-                                added |= targets.insert(p);
-                            }
-                        }
+            let mut next: Vec<SymbolId> = Vec::new();
+            for sym in frontier {
+                let Some(edges) = index.carry_edges.get(&sym) else { continue };
+                for edge in edges {
+                    let dest = match *edge {
+                        CarryEdge::Call(callee, at) => self.param_sym(callee, at),
+                        CarryEdge::Binding(bsym) => Some(bsym),
+                    };
+                    if let Some(d) = dest && targets.insert(d) {
+                        next.push(d);
                     }
-                    AstKind::VariableDeclarator(d) => {
-                        let BindingPattern::BindingIdentifier(bid) = &d.id else { continue };
-                        let Some(init) = &d.init else { continue };
-                        let Some(bsym) = self.binding_sym(bid) else { continue };
-                        let refers = |e: &Expression<'a>| -> bool {
-                            matches!(e.without_parentheses(), Expression::Identifier(id) if self.sym_of(id).is_some_and(|s| targets.contains(&s)))
-                        };
-                        let carries = match init.without_parentheses() {
-                            e if refers(e) => true,
-                            Expression::ConditionalExpression(ce) => refers(&ce.consequent) || refers(&ce.alternate),
-                            Expression::LogicalExpression(le) => refers(&le.left) || refers(&le.right),
-                            _ => false,
-                        };
-                        if carries {
-                            added |= targets.insert(bsym);
-                        }
-                    }
-                    _ => {}
                 }
             }
-            if !added {
+            if next.is_empty() {
                 break;
             }
+            frontier = next;
         }
         targets
     }
@@ -485,31 +582,59 @@ impl<'a> Infer<'a> {
         if !self.probing && !matches!(kind, Empty::Map | Empty::Set) {
             return None;
         }
-        let t = self.filled_with(kind)?;
+        let Some(t) = self.filled_with(kind) else {
+            if self.probing {
+                self.empty_unsettled = true;
+            }
+            return None;
+        };
         if self.probing || self.scope == 0 {
             self.container.insert(node, t.clone());
         }
         Some(t)
     }
 
-    /// Whether this file writes a container with nothing in it.
+    /// Whether this file writes an unhinted container with nothing in it.
     ///
     /// The rounds are needed for that as well as for a parameter with no type,
     /// and a program with neither must not pay for them, so this is asked once
-    /// per file while the declarations are being collected.
+    /// per evaluated file after declarations are collected.
     pub(super) fn has_empty(&self) -> bool {
         let is_js = self.graph.unit(self.file).program.source_type.is_javascript();
-        self.sem().nodes().iter().any(|node| match node.kind() {
-            AstKind::ArrayExpression(a) => a.elements.is_empty(),
-            AstKind::ObjectExpression(_) => is_js,
-            AstKind::NewExpression(n) => {
-                let Expression::Identifier(id) = &n.callee else { return false };
-                n.type_arguments.is_none()
-                    && n.arguments.is_empty()
-                    && matches!(id.name.as_str(), "Set" | "Map" | "WeakSet" | "WeakMap")
+        let nodes = self.sem().nodes();
+        nodes.iter().enumerate().any(|(idx, node)| {
+            let is_empty = match node.kind() {
+                AstKind::ArrayExpression(a) => a.elements.is_empty(),
+                AstKind::ObjectExpression(_) => is_js,
+                AstKind::NewExpression(n) => {
+                    let Expression::Identifier(id) = &n.callee else { return false };
+                    n.type_arguments.is_none()
+                        && n.arguments.is_empty()
+                        && matches!(id.name.as_str(), "Set" | "Map" | "WeakSet" | "WeakMap")
+                }
+                AstKind::CallExpression(c) => is_object_create_null_call(c),
+                _ => false,
+            };
+            if !is_empty {
+                return false;
             }
-            AstKind::CallExpression(c) => is_object_create_null_call(c),
-            _ => false,
+            let mut cur = oxc_syntax::node::NodeId::from_usize(idx);
+            loop {
+                let parent = nodes.parent_id(cur);
+                if parent == cur {
+                    break;
+                }
+                match nodes.kind(parent) {
+                    AstKind::ParenthesizedExpression(_) => cur = parent,
+                    AstKind::VariableDeclarator(d) => return d.type_annotation.is_none(),
+                    AstKind::TSAsExpression(_)
+                    | AstKind::TSSatisfiesExpression(_)
+                    | AstKind::TSTypeAssertion(_) => return false,
+                    AstKind::PropertyDefinition(p) => return p.type_annotation.is_none(),
+                    _ => return true,
+                }
+            }
+            true
         })
     }
 }

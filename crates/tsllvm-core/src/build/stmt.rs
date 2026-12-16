@@ -2050,6 +2050,7 @@ impl<'a> Builder<'a> {
             function_kind: crate::ty::FunctionKind::Generator,
             ll_name: ll.clone(),
             reads_arguments: false,
+            arguments_length_only: false,
             min_args: 1,
             rest: false,
             is_async: true,

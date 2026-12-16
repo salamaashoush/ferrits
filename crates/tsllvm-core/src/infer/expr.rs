@@ -624,7 +624,11 @@ impl<'a> Infer<'a> {
             && self.checked_known_present(id)
             && self.compatible(t.inner(), h)
         {
-            if let Some(sym) = self.absent_target(id) {
+            if !self.quiet
+                && !self.probing
+                && !self.speculative
+                && let Some(sym) = self.absent_target(id)
+            {
                 self.absent_found.insert(sym);
             }
             self.a.implied_present.insert(id);
@@ -1976,7 +1980,70 @@ impl<'a> Infer<'a> {
                                         self.probing_fill_miss = true;
                                         Ty::Error
                                     }
-                                    None => Ty::Num,
+                                    None => {
+                                        // A local binding referenced inside its own initializer
+                                        // (`const server = createServer(() => server.close())`)
+                                        // or inside a closure declared before the binding
+                                        // (`const ask = () => clearTimeout(hedge); const hedge = setTimeout(...)`).
+                                        // Resolve from its own `VariableDeclarator` when not a
+                                        // self-reference, falling back to the check stage so both
+                                        // typing and `finish_free_vars` see the binding's real type.
+                                        let mut resolved: Option<Ty> = None;
+                                        let is_global = self.a.is_global.contains(&s);
+                                        if self.initializers_ready {
+                                            if !is_global {
+                                                let unit = self.graph.unit(self.file);
+                                                if let Some(local) = s.index().checked_sub(unit.sym_base) {
+                                                    let scoping = unit.semantic.scoping();
+                                                    if local < scoping.symbols_len() {
+                                                        let decl_node = scoping.symbol_declaration(oxc_semantic::SymbolId::from_usize(local));
+                                                        if let oxc_ast::AstKind::VariableDeclarator(d) = unit.semantic.nodes().kind(decl_node) {
+                                                            if let Some(ann) = &d.type_annotation {
+                                                                let saved_quiet = std::mem::replace(&mut self.quiet, true);
+                                                                let t = self.resolve(&ann.type_annotation);
+                                                                self.quiet = saved_quiet;
+                                                                if !matches!(t, Ty::Error) {
+                                                                    resolved = Some(t);
+                                                                }
+                                                            } else if !d.span.contains_inclusive(id.span)
+                                                                && let Some(init) = &d.init
+                                                                && self.resolving_constructors.insert(s)
+                                                            {
+                                                                let saved_quiet = std::mem::replace(&mut self.quiet, true);
+                                                                let saved_spec = std::mem::replace(&mut self.speculative, true);
+                                                                let t = self.tc_expr(init, None);
+                                                                self.speculative = saved_spec;
+                                                                self.quiet = saved_quiet;
+                                                                self.resolving_constructors.remove(&s);
+                                                                if !matches!(t, Ty::Error) {
+                                                                    resolved = Some(t);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if resolved.is_none() {
+                                                resolved = self
+                                                    .checked_type(e.node_id())
+                                                    .and_then(|ct| {
+                                                        let saved_quiet = std::mem::replace(&mut self.quiet, true);
+                                                        let res = self.lower(id.span, ct).ok();
+                                                        self.quiet = saved_quiet;
+                                                        res
+                                                    })
+                                                    .filter(|t| !matches!(t, Ty::Error));
+                                            }
+                                        }
+                                        if let Some(t) = resolved {
+                                            if !is_global {
+                                                self.set_var_ty(s, t.clone());
+                                            }
+                                            t
+                                        } else {
+                                            Ty::Num
+                                        }
+                                    }
                                 }
                             }
                         },

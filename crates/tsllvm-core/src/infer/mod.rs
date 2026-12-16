@@ -158,11 +158,20 @@ pub struct Predicate {
     pub on_this: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArgumentsUse {
+    #[default]
+    None,
+    LengthOnly,
+    Full,
+}
+
 #[derive(Clone)]
 pub struct FnSig {
     pub function_kind: crate::ty::FunctionKind,
     pub ll_name: String,
     pub reads_arguments: bool,
+    pub arguments_length_only: bool,
     /// Parameters before the first one with a default.
     pub min_args: usize,
     /// The last parameter is `...rest: T[]`, so every argument past the fixed
@@ -194,8 +203,19 @@ pub struct FnSig {
 }
 
 impl FnSig {
+    pub fn arguments_use(&self) -> ArgumentsUse {
+        if !self.reads_arguments {
+            ArgumentsUse::None
+        } else if self.arguments_length_only {
+            ArgumentsUse::LengthOnly
+        } else {
+            ArgumentsUse::Full
+        }
+    }
+
     pub fn with_argument_tail(mut self) -> Self {
-        self.rest = argument_tail(&mut self.params, self.rest, self.reads_arguments);
+        let args_use = self.arguments_use();
+        self.rest = argument_tail(&mut self.params, self.rest, args_use);
         self.param_repr.resize(self.params.len(), Repr::Int);
         self
     }
@@ -254,11 +274,12 @@ pub enum IndexKey {
     Fields(Vec<String>),
 }
 
-pub(super) fn argument_tail(params: &mut Vec<Ty>, rest: bool, reads_arguments: bool) -> bool {
-    if reads_arguments && !rest {
+pub(super) fn argument_tail(params: &mut Vec<Ty>, rest: bool, args_use: ArgumentsUse) -> bool {
+    let needs_tail = args_use == ArgumentsUse::Full;
+    if needs_tail && !rest {
         params.push(Ty::Array(Arc::new(Ty::Any)));
     }
-    rest || reads_arguments
+    rest || needs_tail
 }
 
 /// One signature of an overload set: what a call site may write.
@@ -4757,8 +4778,16 @@ impl<'a> GenericSyntax<'a> {
         }
     }
 
+    pub fn arguments_use(&self) -> ArgumentsUse {
+        let Self::Fn(f) = self else { return ArgumentsUse::None };
+        if closure::params_bind_arguments(&f.params) {
+            return ArgumentsUse::None;
+        }
+        self.body().map_or(ArgumentsUse::None, |body| body.arguments_use())
+    }
+
     pub fn reads_arguments(&self) -> bool {
-        matches!(self, Self::Fn(_)) && self.body().is_some_and(|body| body.reads_arguments())
+        self.arguments_use() != ArgumentsUse::None
     }
 
     pub fn params(&self) -> &'a FormalParameters<'a> {
@@ -5412,6 +5441,7 @@ pub struct Lambda {
     /// builds one on entry from its own parameters and the count the closure
     /// ABI carries.
     pub reads_arguments: bool,
+    pub arguments_length_only: bool,
     /// Whether the body names `arguments` and takes the enclosing function's,
     /// which is what an arrow does: it has none of its own, so the value rides
     /// in a slot after the receiver exactly as `this` does. `dual`'s
@@ -5787,6 +5817,7 @@ pub struct Infer<'a> {
     /// without mutating anything else, and threading a `&mut` through every
     /// caller of it to record one set would be the wrong trade.
     boxed: std::cell::RefCell<std::collections::BTreeSet<Ty>>,
+    scratch_boxed: std::cell::RefCell<std::collections::BTreeSet<Ty>>,
     /// The kinds of `Map` and `Set` the value a replacer is being typed for
     /// can hold, while that replacer is being typed.
     pub(super) json_kinds: Option<Vec<Ty>>,
@@ -5797,6 +5828,9 @@ pub struct Infer<'a> {
     /// second look, and reporting it twice would be worse than not reporting
     /// it at all.
     quiet: bool,
+    /// True during speculative overload/probe checks (even when `quiet` is
+    /// temporarily cleared to observe errors), preventing `Carry` mutations.
+    speculative: bool,
     /// The object literal an `as` is asserting a type of, which may write
     /// properties the type has not got: `tsc` checks an assertion by
     /// comparability, not by excess, and the literal is then built at a
@@ -6438,13 +6472,17 @@ pub struct Infer<'a> {
     probing_fill_miss: bool,
     platform_lower_depth: u32,
     /// Per-round memoization of `lower(span, TypeId)` when context-independent.
-    lowered_types: HashMap<checker::TypeId, Ty>,
+    lowered_types: HashMap<(checker::TypeId, bool), Ty>,
     /// Counts cycle hits encountered during `lower()` so cycle-dependent results
     /// are never cached into `lowered_types`.
     lower_cycle_hits: u64,
     /// Counts `V::Reference` fallbacks to `lower_object` during `lower()` so
     /// pre-definition fallbacks are never cached into `lowered_types`.
     lower_fallback_hits: u64,
+    /// Counts type-parameter / type-variable dependencies encountered during
+    /// `lower()` so type-param-dependent results are never cached into
+    /// `lowered_types`.
+    lower_tp_hits: u64,
     /// Lazily built index of described types and class methods for O(1) dispatch
     /// in `tc_described_call` and `box_described_method`.
     described_index: std::cell::RefCell<Option<DescribedIndex>>,
@@ -6457,9 +6495,13 @@ pub struct Infer<'a> {
     bound_to: Option<(SymbolId, Option<String>)>,
     /// What each empty container settled on, by the node it was written at.
     container: HashMap<NodeId, Ty>,
-    /// Whether any file writes a container with nothing in it. A program with
-    /// none, and no parameter missing a type, pays for none of the rounds.
-    empties: bool,
+    /// Evaluated non-`.d.ts` files that contain an unhinted empty container.
+    empty_files: Vec<FileId>,
+    /// Set during an `infer_params` probing round if any empty container
+    /// failed to settle in `settled_container`.
+    empty_unsettled: bool,
+    /// Per-file lazily constructed AST index for `fill.rs`.
+    fill_indices: Vec<Option<std::rc::Rc<fill::FillIndex<'a>>>>,
     /// Lambdas written inline as an array method's callback.
     ///
     /// Every closure takes and returns a `number` as a double, because a
@@ -6822,9 +6864,6 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         };
         let round_ms = ta.elapsed().as_millis();
         pass_a_ms += round_ms;
-        if phase {
-            eprintln!("    infer round {round}: {round_ms} ms (checker_reused={reused})");
-        }
 
         let fresh = decided_under.as_ref() != Some(&carry.widened) && !found.described.is_empty();
         let described = if carry.described.is_empty() || fresh {
@@ -6833,17 +6872,25 @@ pub fn analyze<'a>(graph: &'a Graph<'a>, opts: Options) -> Result<Analysis, Vec<
         } else {
             carry.described.clone()
         };
+        let described_new = described != carry.described;
         let rebound_new = found.rebound.iter().any(|(site, args)| carry.rebound.get(site) != Some(args));
         let widened_new = found.widened.iter().any(|(at, held)| carry.widened.get(at) != Some(held));
         let refined_new = found.refined.iter().any(|(at, ty)| carry.refined.get(at) != Some(ty));
         let refused_new = found.refused.iter().any(|at| !carry.refused.contains(at));
         let absent_new = found.absent.iter().any(|at| !carry.absent.contains(at));
-        let converged = described == carry.described
+        let converged = !described_new
             && !rebound_new
             && !widened_new
             && !refined_new
             && !refused_new
             && !absent_new;
+        if phase {
+            eprintln!(
+                "    infer round {round}: {round_ms} ms (checker_reused={reused}, converged={converged}, \
+                 described={described_new}, rebound={rebound_new}, widened={widened_new}, \
+                 refined={refined_new}, refused={refused_new}, absent={absent_new})"
+            );
+        }
 
         if converged || round == 5 {
             settled_inf = inf;
@@ -6979,6 +7026,7 @@ fn typed<'a>(
         this_dropped: false,
         binds_arguments: Vec::new(),
         quiet: false,
+        speculative: false,
         asserted_literal: None,
         cast_arity: None,
         quiet_errors: 0,
@@ -7173,10 +7221,13 @@ fn typed<'a>(
         lowered_types: HashMap::default(),
         lower_cycle_hits: 0,
         lower_fallback_hits: 0,
+        lower_tp_hits: 0,
         described_index: std::cell::RefCell::new(None),
         bound_to: None,
         container: HashMap::default(),
-        empties: false,
+        empty_files: Vec::new(),
+        empty_unsettled: false,
+        fill_indices: vec![None; n],
         plain_fns: HashMap::default(),
         deferring_at: None,
         deferred_errs: HashMap::default(),
@@ -7195,6 +7246,7 @@ fn typed<'a>(
         call_wanted: None,
         exhaustive: HashSet::default(),
         boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+        scratch_boxed: std::cell::RefCell::new(std::collections::BTreeSet::new()),
         json_kinds: None,
     };
     for (module, _) in crate::api::libs::NODE_OVERLAYS {
@@ -7440,7 +7492,6 @@ fn typed<'a>(
         // assembler cannot find.
         inf.declare_napi(f);
         inf.declare_native(f);
-        inf.empties |= inf.has_empty();
     }
     inf.fill_deferred_joins(true);
     mark_phase("pass2_decls");
@@ -7459,6 +7510,12 @@ fn typed<'a>(
         .copied()
         .filter(|f| !graph.unit(*f).declaration && evaluated.contains(f))
         .collect();
+    for f in inf.code.clone() {
+        inf.file = f;
+        if inf.has_empty() {
+            inf.empty_files.push(f);
+        }
+    }
     // Every member a program adds to a builtin surface, over the whole graph
     // rather than per file: an extension is in effect wherever the file
     // carrying it is reachable, so the file that declares one is rarely the
@@ -7551,7 +7608,7 @@ fn typed<'a>(
     }
     inf.infer_members();
     mark_phase("infer_members_1");
-    inf.infer_params();
+    let _ = inf.infer_params();
     mark_phase("infer_params");
     // Re-run once so JS class fields assigned from parameters that
     // `infer_params` just settled can pick up their types.
@@ -7659,8 +7716,22 @@ fn typed<'a>(
     inf.a.cast_reads.clear();
     inf.a.any_calls.clear();
     inf.a.described_calls.clear();
+    inf.boxed.borrow_mut().clear();
+    inf.scratch_boxed.borrow_mut().clear();
+    // Preserve `Error` boxing registered by `builtin_error` when `fetch` is present.
+    if inf.a.classes.contains_key(decl::ERRNO_ERROR)
+        && graph.units.iter().any(|u| u.source.contains("fetch"))
+    {
+        inf.boxed.borrow_mut().insert(Ty::Class("Error".into()));
+    }
+    inf.held_found.clear();
+    inf.absent_found.clear();
+    inf.refined_found.clear();
+    inf.refused_found.clear();
+    inf.rebinds.clear();
     inf.lowered_types.clear();
     inf.described_index.borrow_mut().take();
+    inf.sync_abstract_generic_polymorphic();
     inf.each_file(|inf, p| inf.typecheck(p));
     mark_phase("typecheck");
     inf.tc_proto_accessors();

@@ -2646,6 +2646,7 @@ impl<'a> Builder<'a> {
         let sig = FnSig {
             function_kind: crate::ty::FunctionKind::NonConstructor,
             reads_arguments: false,
+            arguments_length_only: false,
             min_args: site.min_args,
             rest: site.rest,
             is_async: false,

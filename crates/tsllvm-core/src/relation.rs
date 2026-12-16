@@ -141,15 +141,10 @@ impl TypeRelation<'_> {
             // the record is widened to one directly.
             // A sum crossing in carries its members across with it, so a
             // record or an array among them is widened as one alone is.
-            let crossing: Vec<Ty> = match got.inner() {
-                Ty::Sum(_) if matches!(want.inner(), Ty::Unknown | Ty::Any) => {
-                    self.a.tagged_members(got.inner()).unwrap_or_default()
-                }
-                other => vec![other.clone()],
-            };
-            for got in &crossing {
-                if let Ty::Dict(held) = got
+            let check_widen = |g: &Ty| {
+                if let Ty::Dict(held) = g
                     && matches!(want.inner(), Ty::Unknown | Ty::Any)
+                    && !self.a.records_widened.load(std::sync::atomic::Ordering::Relaxed)
                     && !matches!(**held, Ty::Unknown | Ty::Any)
                     && (2..=8).contains(&crate::rt::any_kind(held.inner(), false))
                 {
@@ -157,7 +152,8 @@ impl TypeRelation<'_> {
                 }
                 // An array the same way, into an `unknown` or into the `object`
                 // that is one with its primitives left out.
-                if let Ty::Array(held) = got
+                if let Ty::Array(held) = g
+                    && !self.a.arrays_widened.load(std::sync::atomic::Ordering::Relaxed)
                     && !matches!(**held, Ty::Unknown | Ty::Any)
                     && (2..=9).contains(&crate::rt::any_kind(held.inner(), false))
                     && (*want == Ty::Unknown
@@ -166,6 +162,17 @@ impl TypeRelation<'_> {
                 {
                     self.a.arrays_widened.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+            };
+            match got.inner() {
+                Ty::Sum(_) if matches!(want.inner(), Ty::Unknown | Ty::Any) => {
+                    if let Some(members) = self.a.tagged_members(got.inner()) {
+                        for m in &members {
+                            check_widen(m);
+                        }
+                    }
+                }
+                g @ (Ty::Dict(_) | Ty::Array(_)) => check_widen(g),
+                _ => {}
             }
             if matches!(want.inner(), Ty::Iface(_)) && !matches!(got.inner(), Ty::Iface(_)) {
                 // Erasing a witness boxes its original receiver, not the interface.

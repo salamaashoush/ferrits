@@ -922,7 +922,6 @@ impl<'a> Infer<'a> {
             return Ok(stood.clone());
         }
         let can_cache = self.platform_lower_depth == 0
-            && self.type_params.is_empty()
             && self.expanding.is_empty()
             && self.instances_open.is_empty()
             && self.active_generic_shapes.is_empty()
@@ -930,13 +929,17 @@ impl<'a> Infer<'a> {
             && self.fresh_instances.is_none()
             && self.reading_callables == 0
             && !self.reading_unused_alias;
+        let cache_key = (t, self.erased_depth > 0);
         if can_cache
-            && let Some(cached) = self.lowered_types.get(&t)
+            && (self.type_params.is_empty()
+                || !self.checked().checker.could_contain_type_variables(t))
+            && let Some(cached) = self.lowered_types.get(&cache_key)
         {
             return Ok(cached.clone());
         }
         let hits_before = self.lower_cycle_hits;
         let fallbacks_before = self.lower_fallback_hits;
+        let tp_before = self.lower_tp_hits;
         let errs_before = self.errors.len() as u64 + self.quiet_errors;
         let outer_unfilled = std::mem::take(&mut self.base_unfilled);
         let outer_unnamed = std::mem::take(&mut self.key_unnamed);
@@ -945,14 +948,16 @@ impl<'a> Infer<'a> {
         self.base_unfilled = outer_unfilled || self.base_unfilled;
         self.key_unnamed = outer_unnamed || self.key_unnamed;
         if can_cache
+            && self.type_params.is_empty()
             && let Ok(ref ty) = res
             && !matches!(ty, Ty::Error)
             && self.lower_cycle_hits == hits_before
             && self.lower_fallback_hits == fallbacks_before
+            && self.lower_tp_hits == tp_before
             && (self.errors.len() as u64 + self.quiet_errors) == errs_before
             && !provisional
         {
-            self.lowered_types.insert(t, ty.clone());
+            self.lowered_types.insert(cache_key, ty.clone());
         }
         res
     }
@@ -1041,6 +1046,9 @@ impl<'a> Infer<'a> {
                 let lowered = self.lower_all(span, &args);
                 let r = lowered.map(|lowered| {
                     let quiet = std::mem::replace(&mut self.quiet, true);
+                    if !self.type_params.is_empty() {
+                        self.lower_tp_hits += 1;
+                    }
                     let r = self.instantiate(&name, span, super::decl::TypeArgs::Lowered(&lowered), unit);
                     self.quiet = quiet;
                     r
@@ -1065,6 +1073,7 @@ impl<'a> Infer<'a> {
         // What no instance binds is read at its constraint, as a written
         // generic signature's parameters are (`own_type_params`).
         if self.checked().checker.could_contain_type_variables(t) {
+            self.lower_tp_hits += 1;
             if let checker::TypeView::TypeParameter(n) = self.checked().checker.view(t)
                 && let Some(bound) = self.type_params.iter().rev().find_map(|s| s.get(&n)).cloned()
             {
@@ -1133,6 +1142,12 @@ impl<'a> Infer<'a> {
             && let Some(unit) = self.checked().unit_of.get(file as usize).copied().flatten()
             && let Some((from, body)) = self.aliases[unit as usize].get(&name).copied()
             && from == unit
+            && {
+                if !self.type_params.is_empty() {
+                    self.lower_tp_hits += 1;
+                }
+                true
+            }
             && let Some(resolved) = self.resolve_recursive_plain_alias(from, &name, body, span)
         {
             return Ok(self.preserve_alias_nullish(t, resolved));
@@ -1200,6 +1215,9 @@ impl<'a> Infer<'a> {
     /// the check stage, the innermost binding of each name; one with no
     /// type the check stage can be handed is left unbound.
     fn bound_names(&mut self) -> Vec<(String, checker::TypeId)> {
+        if !self.type_params.is_empty() {
+            self.lower_tp_hits += 1;
+        }
         let mut names: Vec<(String, Ty)> = Vec::new();
         for scope in self.type_params.iter().rev() {
             for (n, t) in scope {
@@ -1348,6 +1366,9 @@ impl<'a> Infer<'a> {
                 } else {
                     let lowered = self.lower_all(span, &args)?;
                     let quiet = std::mem::replace(&mut self.quiet, true);
+                    if !self.type_params.is_empty() {
+                        self.lower_tp_hits += 1;
+                    }
                     let r = if lowered.is_empty() {
                         self.type_ref_with_params(span, None, &name, unit, false)
                     } else {
@@ -1441,11 +1462,14 @@ impl<'a> Infer<'a> {
             // Bound by name where an instance binds it and otherwise read at
             // its constraint above; one the check stage could not hand over
             // is the instance's own binding.
-            V::TypeParameter(n) => match self.type_params.iter().rev().find_map(|s| s.get(&n)) {
-                Some(t) => t.clone(),
-                None if self.erased_depth > 0 => Ty::Unknown,
-                None => return Err(format!("`{n}` is a type parameter with no binding")),
-            },
+            V::TypeParameter(n) => {
+                self.lower_tp_hits += 1;
+                match self.type_params.iter().rev().find_map(|s| s.get(&n)) {
+                    Some(t) => t.clone(),
+                    None if self.erased_depth > 0 => Ty::Unknown,
+                    None => return Err(format!("`{n}` is a type parameter with no binding")),
+                }
+            }
             V::Other(shown) => return Err(format!("`{shown}` has no representation here")),
         })
     }
@@ -1591,6 +1615,9 @@ impl<'a> Infer<'a> {
     /// written one's are (`own_type_params`): a closure has one entry, so a
     /// generic one is read at the widest it admits.
     fn lower_signature(&mut self, span: Span, s: &checker::SignatureView) -> Result<FnTy, String> {
+        if !s.type_parameters.is_empty() && self.erased_depth > 0 {
+            self.lower_tp_hits += 1;
+        }
         let outer_bound = if !s.type_parameters.is_empty() && self.erased_depth == 0 {
             self.bound_names()
         } else {

@@ -17,10 +17,65 @@ impl AdapterInput<'_> {
 
 #[derive(Clone)]
 pub(in crate::build) struct LazyArguments {
-    pub local: LocalId,
+    pub local: Option<LocalId>,
     pub parameters: Vec<LocalId>,
     pub rest: bool,
     pub argc: LocalId,
+    pub length_only: bool,
+    pub synthetic_rest: bool,
+}
+
+/// Whether an intermediate adapter (`orig -> mid`) can be skipped when wrapping
+/// it in an outer adapter (`mid -> dst`), compiling `orig -> dst` directly.
+pub(crate) fn can_skip_middle_adapter_sig(
+    orig: &crate::ty::FnTy,
+    mid: &crate::ty::FnTy,
+    dst: &crate::ty::FnTy,
+) -> bool {
+    if orig.construct || mid.construct || dst.construct {
+        return false;
+    }
+    let mid_fixed = mid.params.len() - usize::from(mid.rest);
+    if !mid.params[..mid_fixed]
+        .iter()
+        .all(|p| matches!(p.inner(), Ty::Unknown | Ty::Any))
+    {
+        return false;
+    }
+    if mid.rest {
+        let rest_ok = mid.params.last().is_some_and(|p| match p.peel_opt() {
+            Ty::Unknown | Ty::Any => true,
+            Ty::Array(elem) => matches!(elem.inner(), Ty::Unknown | Ty::Any),
+            _ => false,
+        });
+        if !rest_ok {
+            return false;
+        }
+    }
+    let ret_ok = matches!(mid.ret.inner(), Ty::Unknown | Ty::Any)
+        || mid.ret == orig.ret
+        || mid.ret == dst.ret;
+    if !ret_ok {
+        return false;
+    }
+    if mid.ret == Ty::Void && orig.ret != Ty::Void && dst.ret != Ty::Void {
+        return false;
+    }
+    if orig.rest {
+        if !mid.rest {
+            return false;
+        }
+    } else if !mid.rest && mid.params.len() < orig.params.len() {
+        return false;
+    }
+    if mid.min_args > dst.min_args && mid.min_args > orig.min_args {
+        return false;
+    }
+    (mid.this_param.is_none()
+        && (orig.this_param.is_none() || dst.this_param.is_none()))
+        || matches!(mid.this_param.as_deref().map(Ty::inner), Some(Ty::Any | Ty::Unknown))
+        || mid.this_param == orig.this_param
+        || mid.this_param == dst.this_param
 }
 
 impl<'a> Builder<'a> {
@@ -44,16 +99,37 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn prepare_lazy_arguments(
-        &mut self, parameters: Vec<LocalId>, rest: bool, argc: LocalId,
+        &mut self,
+        parameters: Vec<LocalId>,
+        rest: bool,
+        argc: LocalId,
+        length_only: bool,
+        synthetic_rest: bool,
     ) {
-        let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
-        self.emit(StmtKind::Assign(Place::Local(arr), RValue::Use(Operand::Const(Const::Null))));
-        self.arguments_local = Some(arr);
-        self.lazy_arguments = Some(LazyArguments { local: arr, parameters, rest, argc });
+        let local = if length_only {
+            self.arguments_local = None;
+            None
+        } else {
+            let arr = self.body.new_local(Ty::Arguments, Repr::F64, Some("arguments".into()));
+            self.emit(StmtKind::Assign(Place::Local(arr), RValue::Use(Operand::Const(Const::Null))));
+            self.arguments_local = Some(arr);
+            Some(arr)
+        };
+        self.lazy_arguments = Some(LazyArguments {
+            local,
+            parameters,
+            rest,
+            argc,
+            length_only,
+            synthetic_rest,
+        });
     }
 
     pub(in crate::build) fn lazy_arguments_length(&mut self) -> R<RValue> {
         let lazy = self.lazy_arguments.clone().expect("lazy_arguments present");
+        if lazy.length_only {
+            return Ok(RValue::Use(Operand::Copy(Place::Local(lazy.argc))));
+        }
         let fixed = lazy.parameters.len() - usize::from(lazy.rest);
         let argc = Operand::Copy(Place::Local(lazy.argc));
         let fixed_count = if fixed == 0 {
@@ -110,7 +186,30 @@ impl<'a> Builder<'a> {
         let (build_b, done_b) = (self.fresh(), self.fresh());
         self.terminate(Term::If { cond: is_null, then: build_b, else_: done_b });
         self.start(build_b);
-        self.populate_arguments_into(arr, &lazy.parameters, lazy.rest, lazy.argc)?;
+        let fixed = lazy.parameters.len() - usize::from(lazy.rest);
+        if fixed == 0
+            && lazy.synthetic_rest
+            && matches!(
+                self.body.ty_of(lazy.parameters[0]).inner(),
+                Ty::Array(elem) if matches!(elem.inner(), Ty::Unknown | Ty::Any)
+            )
+        {
+            // Zero-copy alias to the synthetic `...rest: any[]` parameter.
+            // `ts_array_own_rest` mirrors normal `...rest` ownership: `own::storage`
+            // turns it into a plain copy when the body neither keeps nor mutates
+            // `arguments`, and keeps the runtime check (O(1) dup when unshared on
+            // the heap, copy if frame-allocated or lent by `apply`) otherwise.
+            let rest_param = lazy.parameters[0];
+            let owned = self.rt_call(
+                "ts_array_own_rest",
+                vec![Operand::Copy(Place::Local(rest_param))],
+                Ty::Arguments,
+                Repr::F64,
+            );
+            self.emit(StmtKind::Assign(Place::Local(arr), owned));
+        } else {
+            self.populate_arguments_into(arr, &lazy.parameters, lazy.rest, lazy.argc)?;
+        }
         self.terminate(Term::Goto(done_b));
         self.start(done_b);
         Ok(Some(arr))
@@ -1281,8 +1380,15 @@ impl<'a> Builder<'a> {
         {
             let shift = 1 + usize::from(lam.this_param.is_some());
             let parameters = self.body.params[shift..shift + lam.params.len()].to_vec();
-            if frame.is_none() && self.params_immutable(params) {
-                self.prepare_lazy_arguments(parameters, lam.rest, argc);
+            let synthetic_rest = lam.rest && params.rest.is_none();
+            if lam.arguments_length_only || (frame.is_none() && self.params_immutable(params)) {
+                self.prepare_lazy_arguments(
+                    parameters,
+                    lam.rest,
+                    argc,
+                    lam.arguments_length_only,
+                    synthetic_rest,
+                );
             } else {
                 self.materialize_arguments(&parameters, lam.rest, argc)?;
             }
@@ -1609,17 +1715,22 @@ impl<'a> Builder<'a> {
         }
 
         if sig.reads_arguments {
-            let mut parameters = Vec::new();
-            for (i, ty) in sig.params.iter().enumerate() {
-                let value = self.into_temp(RValue::Load(Place::Field {
-                    base: fr, index: (i + shift) as u32, owner: FieldOwner::Frame(frame),
-                }), ty.clone(), sig.param_repr[i]);
-                parameters.push(value.local().expect("a frame argument is materialised"));
-            }
             let count = self.into_temp(RValue::Load(Place::Field {
                 base: fr, index: (sig.params.len() + shift) as u32, owner: FieldOwner::Frame(frame),
             }), Ty::Num, Repr::Int);
-            self.materialize_arguments(&parameters, sig.rest, count.local().expect("a frame count is materialised"))?;
+            let argc = count.local().expect("a frame count is materialised");
+            if sig.arguments_length_only {
+                self.prepare_lazy_arguments(Vec::new(), sig.rest, argc, true, false);
+            } else {
+                let mut parameters = Vec::new();
+                for (i, ty) in sig.params.iter().enumerate() {
+                    let value = self.into_temp(RValue::Load(Place::Field {
+                        base: fr, index: (i + shift) as u32, owner: FieldOwner::Frame(frame),
+                    }), ty.clone(), sig.param_repr[i]);
+                    parameters.push(value.local().expect("a frame argument is materialised"));
+                }
+                self.materialize_arguments(&parameters, sig.rest, argc)?;
+            }
         }
         self.scoped(&fbody.statements)?;
         self.terminate(Term::Return(None));
@@ -2172,6 +2283,21 @@ impl<'a> Builder<'a> {
         want: &Ty,
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
+        if !src.construct
+            && !dst.construct
+            && let RValue::Closure { kind: ClosureKind::Adapter, ref env, env_shape, .. } = rv
+            && env.len() == 1
+            && let Some(slot) = self.envs.get(env_shape as usize).and_then(|slots| slots.first())
+            && let Ty::Fn(orig_sig) = &slot.ty
+            && can_skip_middle_adapter_sig(orig_sig, &src, &dst)
+        {
+            let orig = env[0].clone();
+            let orig_sig = (**orig_sig).clone();
+            if crate::ty::fn_abi_same(&orig_sig, &dst, self.a.target) {
+                return (RValue::Use(orig), want.clone(), wr);
+            }
+            return self.fn_adapter(RValue::Use(orig), orig_sig, dst, want, wr);
+        }
         let inner = self.materialise(rv, Ty::Fn(Arc::new(src.clone())), Repr::F64);
         let (src_key, dst_key) = if src.construct || dst.construct {
             (src, dst)
@@ -3511,8 +3637,15 @@ impl<'a> Builder<'a> {
                 let shift = self.body.params.len() - sig.params.len() - 1;
                 let parameters = self.body.params[shift..shift + sig.params.len()].to_vec();
                 let argc = self.argc.expect("arguments needs a count");
-                if self.params_immutable(params) {
-                    self.prepare_lazy_arguments(parameters, sig.rest, argc);
+                let synthetic_rest = sig.rest && params.rest.is_none();
+                if sig.arguments_length_only || self.params_immutable(params) {
+                    self.prepare_lazy_arguments(
+                        parameters,
+                        sig.rest,
+                        argc,
+                        sig.arguments_length_only,
+                        synthetic_rest,
+                    );
                 } else {
                     self.materialize_arguments(&parameters, sig.rest, argc)?;
                 }

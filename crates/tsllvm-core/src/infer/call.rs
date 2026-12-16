@@ -9745,21 +9745,7 @@ impl<'a> Infer<'a> {
                 && let Some((c, _, hint)) = generic
                 && let Some(inst) = self.generic_member_fit(c, args, &member, o, hint, decided)
             {
-                let got: Vec<Ty> = args
-                    .iter()
-                    .enumerate()
-                    .map(|(j, e)| {
-                        let fixed = inst.params.len() - usize::from(inst.rest);
-                        let want = match (inst.rest, inst.params.last().map(Ty::inner)) {
-                            (true, Some(Ty::Array(elem))) if j >= fixed => Some((**elem).clone()),
-                            (true, Some(Ty::Tuple(items))) if j >= fixed => items.get(j - fixed).cloned(),
-                            _ => inst.params.get(j).cloned(),
-                        };
-                        self.tc_expr(e, want.as_ref())
-                    })
-                    .collect();
                 hit = Some((i, Some(inst)));
-                shown = got;
                 break;
             }
             if !o.takes(args.len()) {
@@ -9785,7 +9771,7 @@ impl<'a> Infer<'a> {
                 shown = got;
             }
         }
-        if shown.is_empty() {
+        if hit.is_none() && shown.is_empty() {
             shown = args.iter().map(|e| self.tc_expr(e, None)).collect();
         }
         self.quiet = quiet;
@@ -9962,6 +9948,7 @@ impl<'a> Infer<'a> {
             // record hint is answered as the record whatever the entries did,
             // and only the report says otherwise.
             let quiet = std::mem::replace(&mut self.quiet, false);
+            let speculative = std::mem::replace(&mut self.speculative, true);
             let clean = self.errors.len();
             let fits = args.iter().enumerate().all(|(j, e)| {
                 let Some(want) = params.get(j).or_else(|| params.last().filter(|_| member.decl.rest.is_some())) else {
@@ -10036,6 +10023,7 @@ impl<'a> Infer<'a> {
                     && (self.compatible(&got, &want) || generic_fn_fits)
                     && slot_fits
             });
+            self.speculative = speculative;
             self.quiet = quiet;
             fits.then_some(crate::infer::Instantiated {
                 min_args: min,

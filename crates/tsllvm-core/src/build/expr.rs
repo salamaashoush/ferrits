@@ -4303,6 +4303,57 @@ impl<'a> Builder<'a> {
         name
     }
 
+    fn erased_fixed_sig(k: usize, has_this: bool) -> crate::ty::FnTy {
+        crate::ty::FnTy {
+            params: vec![Ty::Unknown; k],
+            ret: Ty::Unknown,
+            properties: None,
+            construct: false,
+            callable_constructor: false,
+            abstract_construct: false,
+            min_args: 0,
+            rest: false,
+            overloads: None,
+            any: false,
+            this_param: has_this.then(|| Arc::new(Ty::Any)),
+        }
+    }
+
+    fn parse_erased_fixed_name(name: &str) -> Option<(usize, bool)> {
+        if let Some(rest) = name.strip_prefix("ts.fn.to_erased.this.") {
+            return rest.parse::<usize>().ok().filter(|&k| k <= 3).map(|k| (k, true));
+        }
+        if let Some(rest) = name.strip_prefix("ts.fn.to_erased.") {
+            return rest.parse::<usize>().ok().filter(|&k| k <= 3).map(|k| (k, false));
+        }
+        None
+    }
+
+    fn fn_to_erased_fixed_helper(&mut self, k: usize, has_this: bool) -> R<String> {
+        let name = if has_this {
+            format!("ts.fn.to_erased.this.{k}")
+        } else {
+            format!("ts.fn.to_erased.{k}")
+        };
+        if !self.shared_vt_stubs.insert(name.clone()) {
+            return Ok(name);
+        }
+        if self.defer_witnesses {
+            self.defer_helper(DeferredHelper::FnToErased { name: name.clone() });
+            return Ok(name);
+        }
+        match self.build_fn_to_erased_body(&name) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.shared_vt_stubs.remove(&name);
+                Err(e)
+            }
+        }
+    }
+
     fn fn_to_erased_helper(&mut self) -> R<String> {
         if let Some(name) = &self.fn_to_erased_helper {
             return Ok(name.clone());
@@ -4326,7 +4377,11 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn build_fn_to_erased_body(&mut self, name: &str) -> R<Body> {
-        let erased_sig = crate::ty::FnTy::any_fn_with_this();
+        let fixed_spec = Self::parse_erased_fixed_name(name);
+        let erased_sig = match fixed_spec {
+            Some((k, has_this)) => Self::erased_fixed_sig(k, has_this),
+            None => crate::ty::FnTy::any_fn_with_this(),
+        };
         let erased_ty = Ty::Fn(Arc::new(erased_sig.clone()));
         let saved = self.swap_out();
         let saved_unwind_entry = std::mem::take(&mut self.unwind_entry);
@@ -4343,7 +4398,20 @@ impl<'a> Builder<'a> {
             &value,
             Some(&Ty::Unknown),
             join,
-            |b, ty| matches!(ty, Ty::Fn(sig) if b.can_erase_fn(sig)),
+            |b, ty| {
+                let Ty::Fn(sig) = ty else { return false };
+                if !b.can_erase_fn(sig) {
+                    return false;
+                }
+                match fixed_spec {
+                    Some((k, has_this)) => {
+                        !sig.rest
+                            && sig.params.len() <= k
+                            && (sig.this_param.is_none() || has_this)
+                    }
+                    None => true,
+                }
+            },
             |b, got, ty| {
                 let Ty::Fn(sig) = ty else { return Ok(()) };
                 let rv = if crate::ty::fn_abi_same(sig, &erased_sig, b.a.target) {
@@ -5044,21 +5112,40 @@ impl<'a> Builder<'a> {
         let mut adapt_plan: Vec<(BlockId, Ty, crate::ty::FnTy)> = Vec::new();
         let mut fresh_adapt: Vec<(Ty, crate::ty::FnTy)> = Vec::new();
         let mut fresh_erased: Vec<Ty> = Vec::new();
+        let mut fresh_erased_fixed: Vec<Ty> = Vec::new();
         let mut fresh_direct: Vec<Ty> = Vec::new();
         let mut seen_ids: HashSet<i64> = HashSet::default();
         let erased_sig = crate::ty::FnTy::any_fn_with_this();
         let use_erased = !target.construct
             && sources.len() > 4
             && self.can_target_from_erased(target);
+        let fixed_erased_spec: Option<(usize, bool)> = if use_erased
+            && !target.rest
+            && target.params.len() <= 3
+        {
+            Some((target.params.len(), target.this_param.is_some()))
+        } else {
+            None
+        };
         let mut adapt_erased: Option<BlockId> = None;
+        let mut adapt_erased_fixed: Option<BlockId> = None;
         for source in sources {
             let Ty::Fn(signature) = &source else { continue };
             let erasable = use_erased
                 && self.can_erase_fn(signature)
                 && !self.shares_copied_container(signature, target);
+            let erasable_fixed = erasable
+                && fixed_erased_spec.is_some_and(|(k, has_this)| {
+                    !signature.rest
+                        && signature.params.len() <= k
+                        && (signature.this_param.is_none() || has_this)
+                });
             if let Some(id_val) = self.known_desc_id(&source) {
                 if seen_ids.insert(id_val) {
-                    if erasable {
+                    if erasable_fixed {
+                        let b = *adapt_erased_fixed.get_or_insert_with(|| self.fresh());
+                        switch_arms.push((Const::Int(id_val), b));
+                    } else if erasable {
                         let b = *adapt_erased.get_or_insert_with(|| self.fresh());
                         switch_arms.push((Const::Int(id_val), b));
                     } else {
@@ -5067,6 +5154,9 @@ impl<'a> Builder<'a> {
                         adapt_plan.push((b, source.clone(), (**signature).clone()));
                     }
                 }
+            } else if erasable_fixed {
+                let _ = adapt_erased_fixed.get_or_insert_with(|| self.fresh());
+                fresh_erased_fixed.push(source.clone());
             } else if erasable {
                 let _ = adapt_erased.get_or_insert_with(|| self.fresh());
                 fresh_erased.push(source.clone());
@@ -5109,7 +5199,11 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: both, then: read_id, else_: fallback_bb });
             self.start(read_id);
             let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
-            let default_bb = if fresh_adapt.is_empty() && fresh_erased.is_empty() && fresh_direct.is_empty() {
+            let default_bb = if fresh_adapt.is_empty()
+                && fresh_erased.is_empty()
+                && fresh_erased_fixed.is_empty()
+                && fresh_direct.is_empty()
+            {
                 fallback_bb
             } else {
                 self.fresh()
@@ -5160,6 +5254,18 @@ impl<'a> Builder<'a> {
                         self.start(next);
                     }
                 }
+                if let Some(fixed_bb) = adapt_erased_fixed {
+                    for source in fresh_erased_fixed {
+                        let matches = self.into_temp(
+                            RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source), tag },
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let next = self.fresh();
+                        self.terminate(Term::If { cond: matches, then: fixed_bb, else_: next });
+                        self.start(next);
+                    }
+                }
                 for direct in fresh_direct {
                     let matches = self.into_temp(
                         RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(direct), tag },
@@ -5201,6 +5307,18 @@ impl<'a> Builder<'a> {
                     self.start(next);
                 }
             }
+            if let Some(fixed_bb) = adapt_erased_fixed {
+                for source in fresh_erased_fixed {
+                    let matches = self.into_temp(
+                        RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(source), tag },
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let next = self.fresh();
+                    self.terminate(Term::If { cond: matches, then: fixed_bb, else_: next });
+                    self.start(next);
+                }
+            }
             for direct in fresh_direct {
                 let matches = self.into_temp(
                     RValue::DescIs { value: value.clone(), ask: crate::mir::DescAsk::Exact(direct), tag },
@@ -5230,6 +5348,34 @@ impl<'a> Builder<'a> {
                         RValue::Use(erased_op)
                     } else {
                         self.fn_adapter(RValue::Use(erased_op), erased_sig, target.clone(), &want, repr).0
+                    };
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                }
+                Err(e) => {
+                    self.record(e);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(zero_of(&want, repr))));
+                }
+            }
+            self.terminate(Term::Goto(join));
+        }
+        if let (Some(fixed_bb), Some((k, has_this))) = (adapt_erased_fixed, fixed_erased_spec) {
+            self.start(fixed_bb);
+            let fixed_sig = Self::erased_fixed_sig(k, has_this);
+            let fixed_ty = Ty::Fn(Arc::new(fixed_sig.clone()));
+            let unk = if *of == Ty::Unknown {
+                value.clone()
+            } else {
+                let (rv, t, r) = self.convert(RValue::Use(value.clone()), of.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                self.materialise(rv, t, r)
+            };
+            match self.fn_to_erased_fixed_helper(k, has_this) {
+                Ok(helper) => {
+                    let call = self.user_call(helper, vec![unk], fixed_ty.clone(), Repr::F64);
+                    let erased_op = self.materialise(call, fixed_ty, Repr::F64);
+                    let rv = if crate::ty::fn_abi_same(&fixed_sig, target, self.a.target) {
+                        RValue::Use(erased_op)
+                    } else {
+                        self.fn_adapter(RValue::Use(erased_op), fixed_sig, target.clone(), &want, repr).0
                     };
                     self.emit(StmtKind::Assign(Place::Local(out), rv));
                 }
@@ -11702,6 +11848,7 @@ impl<'a> Builder<'a> {
             function_kind: crate::ty::FunctionKind::Generator,
             ll_name: ll.clone(),
             reads_arguments: false,
+            arguments_length_only: false,
             min_args: 1,
             rest: false,
             is_async: false,
@@ -11939,6 +12086,7 @@ impl<'a> Builder<'a> {
             function_kind: crate::ty::FunctionKind::Generator,
             ll_name: ll.clone(),
             reads_arguments: false,
+            arguments_length_only: false,
             min_args: 1,
             rest: false,
             is_async: true,

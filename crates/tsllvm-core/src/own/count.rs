@@ -75,6 +75,7 @@ impl Program {
         let broke = crate::own::frames::mark(body);
         crate::own::region::sink(body);
         crate::own::region::spread(body);
+        mark_borrowed_stack_ifaces(body);
         broke
     }
 
@@ -1227,8 +1228,12 @@ fn must_consumed_at_entry(body: &Body, returns_consume: bool, program: &Program,
                     live.clear(w);
                 }
                 if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
+                    let dest_local = match &st.kind {
+                        StmtKind::Assign(Place::Local(w), _) => Some(*w),
+                        _ => None,
+                    };
                     let mut rv = rv.clone();
-                    for o in kept_operands(body, program, &mut rv) {
+                    for o in kept_operands(body, program, dest_local, &mut rv) {
                         if let Some(l) = o.local()
                             && !live_after.get(l)
                         {
@@ -1272,8 +1277,12 @@ fn consumed_locals_for_borrow(body: &Body, returns_consume: bool, program: &Prog
     for blk in &body.blocks {
         for st in &blk.stmts {
             if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &st.kind {
+                let dest_local = match &st.kind {
+                    StmtKind::Assign(Place::Local(w), _) => Some(*w),
+                    _ => None,
+                };
                 let mut rv = rv.clone();
-                out.extend(kept_operands(body, program, &mut rv).iter().filter_map(|o| o.local()));
+                out.extend(kept_operands(body, program, dest_local, &mut rv).iter().filter_map(|o| o.local()));
             }
             if let StmtKind::Assign(place, rv) = &st.kind
                 && !matches!(place, Place::Local(_))
@@ -1844,11 +1853,251 @@ fn settle(cx: &Ctx<'_>) -> Plan {
     }
 }
 
+/// Whether `w = RValue::IfaceNew { on_stack: true, .. }` was proven to borrow
+/// its underlying local `x` for its entire lifetime so both `dup(x)` at
+/// construction and `drop(w)` at death are symmetrically skipped.
+fn is_borrowed_stack_iface(body: &Body, dest: Option<LocalId>, rv: &RValue) -> bool {
+    let Some(w) = dest else { return false };
+    let RValue::IfaceNew { on_stack: true, .. } = rv else { return false };
+    let d = &body.locals[w as usize];
+    d.on_stack && d.borrowed && d.closed && d.borrows.is_some()
+}
+
+/// Promote single-def `on_stack: true` `RValue::IfaceNew` witnesses into
+/// borrowed stack witnesses (`closed = true`, `borrowed = true`, `borrows = Some(x)`)
+/// whenever their underlying local `x` is never overwritten or moved while `w`
+/// (or any alias of `w`) is live.
+///
+/// Setting `borrowed = true` ensures `count_prepared` emits neither `Dup(x)`
+/// (via `is_borrowed_stack_iface` in `kept_operands`) nor `Drop(w)` (because
+/// `w` is `Kind::Borrowed`), keeping the refcount symmetry airtight even if
+/// `frames::unseal` later clears `closed` across the program.
+fn mark_borrowed_stack_ifaces(body: &mut Body) {
+    let n = body.locals.len();
+    let has_candidate = body.locals.iter().any(|d| {
+        d.on_stack
+            && !d.borrowed
+            && d.borrows.is_none()
+            && !d.closed
+            && !d.cell
+            && !d.boxed
+            && matches!(d.ty.inner(), Ty::Iface(_))
+    });
+    if !has_candidate {
+        return;
+    }
+
+    let mut def_count = vec![0u32; n];
+    for &p in &body.params {
+        if let Some(c) = def_count.get_mut(p as usize) {
+            *c += 1;
+        }
+    }
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if let (_, Some(w)) = statement_effects(&st.kind)
+                && let Some(c) = def_count.get_mut(w as usize)
+            {
+                *c += 1;
+            }
+        }
+        if let Some(w) = terminator_writes(&blk.term)
+            && let Some(c) = def_count.get_mut(w as usize)
+        {
+            *c += 1;
+        }
+    }
+
+    let mut candidates: Vec<(LocalId, LocalId, BlockId, usize)> = Vec::new();
+    for (bb_idx, blk) in body.blocks.iter().enumerate() {
+        for (si, st) in blk.stmts.iter().enumerate() {
+            let StmtKind::Assign(
+                Place::Local(w),
+                RValue::IfaceNew {
+                    value: Operand::Copy(Place::Local(x)) | Operand::Move(Place::Local(x)),
+                    on_stack: true,
+                    ..
+                },
+            ) = &st.kind
+            else {
+                continue;
+            };
+            let (w, x) = (*w, *x);
+            if w == x
+                || def_count.get(w as usize).copied() != Some(1)
+                || body.params.contains(&w)
+            {
+                continue;
+            }
+            let wd = &body.locals[w as usize];
+            if !wd.on_stack
+                || wd.borrowed
+                || wd.borrows.is_some()
+                || wd.closed
+                || wd.cell
+                || wd.boxed
+            {
+                continue;
+            }
+            let xd = &body.locals[x as usize];
+            if xd.boxed
+                || xd.cell
+                || xd.on_stack
+                || xd.borrowed
+                || xd.region.is_some()
+                || !counted(body, x)
+            {
+                continue;
+            }
+            // Ensure adding `w.borrows = Some(x)` cannot introduce a borrow cycle.
+            let mut cur = xd.borrows;
+            let mut cyclic = false;
+            for _ in 0..=n {
+                let Some(next) = cur else { break };
+                if next == w {
+                    cyclic = true;
+                    break;
+                }
+                cur = body.locals.get(next as usize).and_then(|d| d.borrows);
+            }
+            if cyclic {
+                continue;
+            }
+            candidates.push((w, x, bb_idx as BlockId, si));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut keeps_pre: Vec<Vec<LocalId>> = vec![Vec::new(); n];
+    for (l, d) in body.locals.iter().enumerate() {
+        if let Some(b) = d.borrows {
+            keeps_pre[l].push(b);
+        }
+    }
+    let closed_pre = close(&keeps_pre);
+    let (live_in, live_out) = liveness(body, &closed_pre);
+
+    let stmt_moves_local = |kind: &StmtKind, target: LocalId| -> bool {
+        let mut moved = false;
+        let mut note = |o: &Operand| {
+            if matches!(o, Operand::Move(Place::Local(l)) if *l == target) {
+                moved = true;
+            }
+        };
+        match kind {
+            StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rvalue_reads(rv, &mut note),
+            StmtKind::Dup(o) | StmtKind::Drop(o) => note(o),
+            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+        }
+        moved
+    };
+    let term_moves_local = |term: &Term, target: LocalId| -> bool {
+        let mut moved = false;
+        let mut note = |o: &Operand| {
+            if matches!(o, Operand::Move(Place::Local(l)) if *l == target) {
+                moved = true;
+            }
+        };
+        match term {
+            Term::Call { func, args, .. } => {
+                args.iter().for_each(&mut note);
+                if let Callee::Virtual { recv: o, .. }
+                    | Callee::Closure(o)
+                    | Callee::Bound { witness: o, .. }
+                    | Callee::Lambda { closure: o, .. }
+                    | Callee::Foreign { ptr: o, .. } = func
+                {
+                    note(o);
+                }
+            }
+            Term::Return(Some(o)) | Term::Throw { value: o, .. } | Term::Yield { value: o, .. } => {
+                note(o);
+            }
+            Term::Await { promise, .. } => note(promise),
+            Term::If { cond, .. } => note(cond),
+            Term::Switch { scrutinee, .. } => note(scrutinee),
+            Term::Goto(_) | Term::Return(None) | Term::Park | Term::Resume | Term::Unreachable => {}
+        }
+        moved
+    };
+
+    let mut ok: Vec<bool> = candidates
+        .iter()
+        .map(|&(w, _, _, _)| live_in.get(ENTRY as usize).is_some_and(|b| !b.get(w)))
+        .collect();
+
+    for (b, blk) in body.blocks.iter().enumerate() {
+        let mut live = live_out[b].clone();
+        let after = live.clone();
+        let tw = terminator_writes(&blk.term);
+        for (k, &(w, x, _, _)) in candidates.iter().enumerate() {
+            if ok[k] && after.get(w) && (tw == Some(x) || term_moves_local(&blk.term, x)) {
+                ok[k] = false;
+            }
+        }
+        if let Some(wr) = tw {
+            live.clear(wr);
+        }
+        for r in terminator_reads(&blk.term) {
+            live.set(r);
+            for &m in &closed_pre[r as usize] {
+                live.set(m);
+            }
+        }
+        for (si, st) in blk.stmts.iter().enumerate().rev() {
+            let after = live.clone();
+            let (reads, write) = statement_effects(&st.kind);
+            for (k, &(w, x, def_bb, def_si)) in candidates.iter().enumerate() {
+                if !ok[k] || !after.get(w) {
+                    continue;
+                }
+                if write == Some(x)
+                    || ((b as BlockId, si) != (def_bb, def_si) && stmt_moves_local(&st.kind, x))
+                {
+                    ok[k] = false;
+                }
+            }
+            if let Some(wr) = write {
+                live.clear(wr);
+            }
+            for r in reads {
+                live.set(r);
+                for &m in &closed_pre[r as usize] {
+                    live.set(m);
+                }
+            }
+        }
+    }
+
+    for (k, &(w, x, def_bb, def_si)) in candidates.iter().enumerate() {
+        if !ok[k] {
+            continue;
+        }
+        body.locals[w as usize].closed = true;
+        body.locals[w as usize].borrowed = true;
+        body.locals[w as usize].borrows = Some(x);
+        if let StmtKind::Assign(
+            Place::Local(_),
+            RValue::IfaceNew { value: op @ Operand::Move(Place::Local(_)), .. },
+        ) = &mut body.blocks[def_bb as usize].stmts[def_si].kind
+        {
+            *op = Operand::Copy(Place::Local(x));
+        }
+    }
+}
+
 /// The operands an rvalue keeps: an aggregate's elements, a box's value, a
 /// witness's value. The operand, not the local, because naming a cell and
 /// reading through it are the same local.
-fn kept_operands<'r>(body: &Body, program: &Program, rv: &'r mut RValue) -> Vec<&'r mut Operand> {
-    if sum_view(body, rv).is_some() {
+fn kept_operands<'r>(
+    body: &Body,
+    program: &Program,
+    dest: Option<LocalId>,
+    rv: &'r mut RValue,
+) -> Vec<&'r mut Operand> {
+    if sum_view(body, rv).is_some() || is_borrowed_stack_iface(body, dest, rv) {
         return Vec::new();
     }
     let xs: Vec<&mut Operand> = match rv {
@@ -2146,10 +2395,14 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
         let raw_bits = matches!(&st.kind, StmtKind::Assign(Place::Index { base, .. }, _)
             if matches!(body.ty_of(*base).inner(), Ty::TypedArray(_)));
         {
+            let dest_local = match &st.kind {
+                StmtKind::Assign(Place::Local(w), _) => Some(*w),
+                _ => None,
+            };
             let kept_locals: Vec<LocalId> = match &st.kind {
                 StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => {
                     let mut rv = rv.clone();
-                    let mut v: Vec<LocalId> = kept_operands(body, program, &mut rv).iter().filter_map(|o| o.local()).collect();
+                    let mut v: Vec<LocalId> = kept_operands(body, program, dest_local, &mut rv).iter().filter_map(|o| o.local()).collect();
                     if is_container_store && !raw_bits
                         && let Some(o) = stored_operand(body, &mut rv)
                         && let Some(l) = o.local()
@@ -2171,9 +2424,9 @@ fn rewrite_block(body: &mut Body, b: BlockId, plan: &Plan, program: &Program, re
             }
             let body_ref: &Body = body;
             if let StmtKind::Assign(_, rv) | StmtKind::Eval(rv) = &mut st.kind {
-                let aggregate = !kept_operands(body_ref, program, &mut rv.clone()).is_empty();
+                let aggregate = !kept_operands(body_ref, program, dest_local, &mut rv.clone()).is_empty();
                 let ops = if aggregate {
-                    kept_operands(body_ref, program, rv)
+                    kept_operands(body_ref, program, dest_local, rv)
                 } else if is_container_store && !raw_bits {
                     stored_operand(body_ref, rv).into_iter().collect()
                 } else {
@@ -2904,4 +3157,106 @@ pub fn count_prepared(body: &mut Body, program: &Program) -> Report {
     coalesce(body, &mut report);
     hand_over(body, &mut report);
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infer::Analysis;
+    use oxc_span::Span;
+
+    #[test]
+    fn borrowed_stack_iface_skips_dup_and_drop_symmetrically() {
+        let mut body = Body::new("f".into(), (Ty::Void, Repr::Int));
+        let x = body.new_local(Ty::Shape(0), Repr::F64, None);
+        let w = body.new_local(Ty::Iface(1), Repr::F64, None);
+        body.params.push(x);
+        let bb = body.new_block();
+        body.blocks[bb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(w),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(x)),
+                        vtable: "vt.1.shape_0".into(),
+                        on_stack: true,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), slot: 0 },
+                    args: vec![Operand::Const(Const::Int(0))],
+                }),
+                Span::default(),
+            ),
+        ]);
+        body.blocks[bb as usize].term = Term::Return(None);
+
+        let analysis = Analysis::default();
+        let program = Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), HashSet::default());
+        let report = count(&mut body, &program);
+
+        assert!(body.locals[w as usize].on_stack);
+        assert!(body.locals[w as usize].closed);
+        assert!(body.locals[w as usize].borrowed);
+        assert_eq!(body.locals[w as usize].borrows, Some(x));
+        assert_eq!(report.dups, 0);
+        assert_eq!(report.drops, 0);
+    }
+
+    #[test]
+    fn stack_iface_stays_owned_when_underlying_local_is_overwritten() {
+        let mut body = Body::new("g".into(), (Ty::Void, Repr::Int));
+        let x = body.new_local(Ty::Shape(0), Repr::F64, None);
+        let y = body.new_local(Ty::Shape(0), Repr::F64, None);
+        let w = body.new_local(Ty::Iface(1), Repr::F64, None);
+        body.params.extend([x, y]);
+        let bb = body.new_block();
+        body.blocks[bb as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(w),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(x)),
+                        vtable: "vt.1.shape_0".into(),
+                        on_stack: true,
+                    },
+                ),
+                Span::default(),
+            ),
+            // Overwrite `x` while `w` is still live: `w` MUST NOT borrow `x`.
+            Stmt::new(
+                StmtKind::Assign(Place::Local(x), RValue::Use(Operand::Copy(Place::Local(y)))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Bound { witness: Operand::Copy(Place::Local(w)), slot: 0 },
+                    args: vec![Operand::Const(Const::Int(0))],
+                }),
+                Span::default(),
+            ),
+        ]);
+        body.blocks[bb as usize].term = Term::Return(None);
+
+        let analysis = Analysis::default();
+        let program = Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), HashSet::default());
+        let _report = count(&mut body, &program);
+
+        assert!(body.locals[w as usize].on_stack);
+        assert!(!body.locals[w as usize].closed);
+        assert!(!body.locals[w as usize].borrowed);
+        assert_eq!(body.locals[w as usize].borrows, None);
+        // Must have a Dup(x) before IfaceNew and a Drop(w) after the bound call.
+        let has_dup_x = body.blocks[0].stmts.iter().any(|s| {
+            matches!(s.kind, StmtKind::Dup(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) if l == x)
+        });
+        let has_drop_w = body.blocks[0].stmts.iter().any(|s| {
+            matches!(s.kind, StmtKind::Drop(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) if l == w)
+        });
+        assert!(has_dup_x);
+        assert!(has_drop_w);
+    }
 }

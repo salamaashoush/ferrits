@@ -703,9 +703,11 @@ impl<'a> Infer<'a> {
                     super::decl::unwrap_async(declared, f.r#async)
                 };
                 let n = mparams.len();
+                let args_use = GenericSyntax::Fn(f).arguments_use();
                 let sig = FnSig {
                     function_kind: if f.generator { crate::ty::FunctionKind::Generator } else { crate::ty::FunctionKind::NonConstructor },
-                    reads_arguments: GenericSyntax::Fn(f).reads_arguments(),
+                    reads_arguments: args_use != super::ArgumentsUse::None,
+                    arguments_length_only: args_use == super::ArgumentsUse::LengthOnly,
                     min_args: super::decl::required_args(&f.params),
                     rest: f.params.rest.is_some(),
                     is_async: f.r#async,
@@ -872,7 +874,25 @@ impl<'a> Infer<'a> {
     /// container: `Workspace[]` handed to `{ path, name }[]` is a body that
     /// walks `Workspace`s, and a body that stores a narrower value into one is
     /// a refusal in that body rather than a wrong answer here.
+    fn holds_layout_top(&self, t: &Ty) -> bool {
+        match t.inner() {
+            Ty::Shape(_) | Ty::Union(_) | Ty::Gen(..) => true,
+            Ty::Sum(i) => self.a.sums.get(*i as usize).is_some_and(|s| {
+                s.members.iter().any(|m| {
+                    matches!(m.inner(), Ty::Array(_) | Ty::Tuple(_) | Ty::Set(_) | Ty::Map(..))
+                })
+            }),
+            Ty::Array(e) | Ty::Set(e) => holds_layout(e),
+            Ty::Map(_, v) => holds_layout(v),
+            Ty::Tuple(items) => items.iter().any(holds_layout),
+            _ => false,
+        }
+    }
+
     pub(super) fn param_overrides(&mut self, c: &'a CallExpression<'a>, params: &[Ty]) -> Vec<(usize, Ty)> {
+        if self.probing || self.quiet {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for (i, want) in params.iter().enumerate() {
             // An argument left off says nothing about the layout.
@@ -887,7 +907,7 @@ impl<'a> Infer<'a> {
                         if n.type_arguments.is_none()
                             && matches!(n.callee.without_parentheses(), Expression::Identifier(id) if matches!(id.name.as_str(), "Map" | "Set"))
                 )
-                || !holds_layout(want)
+                || !self.holds_layout_top(want)
             {
                 continue;
             }
@@ -2504,11 +2524,13 @@ impl<'a> Infer<'a> {
             super::decl::unwrap_async(declared, g.decl.is_async())
         };
         let n = params.len();
+        let args_use = g.code().1.arguments_use();
         self.a.fns.insert(
             name.clone(),
             FnSig {
                 function_kind: g.code().1.function_kind(),
-                reads_arguments: g.code().1.reads_arguments(),
+                reads_arguments: args_use != super::ArgumentsUse::None,
+                arguments_length_only: args_use == super::ArgumentsUse::LengthOnly,
                 min_args: super::decl::required_args(g.decl.params()),
                 rest: g.decl.params().rest.is_some(),
                 is_async: g.decl.is_async(),
@@ -3108,7 +3130,7 @@ impl<'a> Infer<'a> {
     /// goes on as if it were. A context whose open instance meets two
     /// specific ones keeps neither, and the meeting is refused.
     pub(super) fn rebind_unpinned(&mut self, got: &Ty, want: &Ty) -> bool {
-        if self.quiet {
+        if self.quiet || self.probing || self.speculative {
             return false;
         }
         let mut pairs = Vec::new();
