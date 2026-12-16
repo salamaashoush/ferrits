@@ -1685,26 +1685,57 @@ int32_t ts_iface_is_wrapped(void *p) {
   return w->vt[1] == (void *)ts_unknown_identity ? 1 : 0;
 }
 
+// Whether `val` (read through `child`'s `TS_CHILD_*` encoding) can participate
+// in a collectable cycle now or after future mutation. Unwraps `TS_OBJ_IFACE`
+// (requiring `TS_TRACED` on the witness) and `TS_OBJ_DESC` up to depth 4 and
+// delegates `TS_OBJ_PLAIN` to `tsi_plain_may_cycle`.
+static inline int val_may_cycle_child(void *val, int32_t child) {
+  for (int depth = 0; depth < 4; depth++) {
+    if (!val || val == tsi_null || child == TS_CHILD_NONE) return 0;
+    if ((child & 3) == TS_CHILD_TAGGED && !tsi_num_is_cell(val)) return 0;
+    TsCounted *c = tsi_child_of(val, child);
+    if (!c || tsi_rc_read(&c->rc) <= 0) return 0;
+    const uint32_t kind = (uint32_t)c->kind;
+    const uint32_t tag = kind & TS_KIND_MASK;
+    if (tag == TS_OBJ_IFACE) {
+      if (!(kind & TS_TRACED)) return 0;
+      const TsIface *w = (const TsIface *)(const void *)((const char *)c + TS_HDR);
+      const TsElemOps *ops = (const TsElemOps *)w->vt[0];
+      if (!ops || ops->child == TS_CHILD_NONE) return 0;
+      val = w->data;
+      child = ops->child;
+      continue;
+    }
+    if (tag == TS_OBJ_DESC) {
+      const char *box = (const char *)c + TS_HDR;
+      int64_t id;
+      void *held;
+      memcpy(&id, box, sizeof id);
+      memcpy(&held, box + 8, sizeof held);
+      const TsElemOps *ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+      if (!ops || ops->child == TS_CHILD_NONE) return 0;
+      val = held;
+      child = ops->child;
+      continue;
+    }
+    if (kind & TS_TRACED) return 1;
+    if (tag == TS_OBJ_MAP) return 1;
+    if (tag == TS_OBJ_PLAIN) return tsi_plain_may_cycle(kind);
+    return tsi_traceable(c);
+  }
+  return 1;
+}
+
 void ts_iface_drop(void *p) {
   if (!p || p == tsi_null) return;
   TsIface *w = p;
   TsCounted *h = tsi_child_of(p, TS_CHILD_OBJECT);
   if (!ts_obj_release(p)) {
-    if (tsi_rc_read(&h->rc) > 0 && !((uint32_t)h->kind & TS_BUFFERED)) {
+    if (((uint32_t)h->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED
+        && tsi_rc_read(&h->rc) > 0) {
       const TsElemOps *ops = w->vt[0];
-      if (ops && ops->child != TS_CHILD_NONE) {
-        void *data = w->data;
-        if (data && data != tsi_null) {
-          TsCounted *child = tsi_child_of(data, ops->child);
-          if (child && tsi_rc_read(&child->rc) > 0) {
-            const uint32_t ckind = (uint32_t)child->kind;
-            const uint32_t ctag = ckind & TS_KIND_MASK;
-            if ((ckind & TS_TRACED)
-                || (ctag != TS_OBJ_PLAIN && ctag != TS_OBJ_MAP && tsi_traceable(child))) {
-              tsi_cycle_candidate(h);
-            }
-          }
-        }
+      if (ops && ops->child != TS_CHILD_NONE && val_may_cycle_child(w->data, ops->child)) {
+        tsi_cycle_candidate(h);
       }
     }
     return;
@@ -2150,46 +2181,6 @@ void ts_obj_mark_traced(void *obj, void *val) {
     mark_traced_plain_fields(&h->rc, &h->kind, 0);
   }
   mark_traced_unknown_at(val, 0);
-}
-
-// Whether `val` (read through `child`'s `TS_CHILD_*` encoding) can participate
-// in a collectable cycle now or after future mutation. Unwraps `TS_OBJ_IFACE`
-// and `TS_OBJ_DESC` up to depth 4 and delegates `TS_OBJ_PLAIN` to
-// `tsi_plain_may_cycle`.
-static inline int val_may_cycle_child(void *val, int32_t child) {
-  for (int depth = 0; depth < 4; depth++) {
-    if (!val || val == tsi_null || child == TS_CHILD_NONE) return 0;
-    if ((child & 3) == TS_CHILD_TAGGED && !tsi_num_is_cell(val)) return 0;
-    TsCounted *c = tsi_child_of(val, child);
-    if (!c || tsi_rc_read(&c->rc) <= 0) return 0;
-    const uint32_t kind = (uint32_t)c->kind;
-    const uint32_t tag = kind & TS_KIND_MASK;
-    if (kind & TS_TRACED) return 1;
-    if (tag == TS_OBJ_MAP) return 1;
-    if (tag == TS_OBJ_PLAIN) return tsi_plain_may_cycle(kind);
-    if (tag == TS_OBJ_IFACE) {
-      const TsIface *w = (const TsIface *)(const void *)((const char *)c + TS_HDR);
-      const TsElemOps *ops = (const TsElemOps *)w->vt[0];
-      if (!ops || ops->child == TS_CHILD_NONE) return 0;
-      val = w->data;
-      child = ops->child;
-      continue;
-    }
-    if (tag == TS_OBJ_DESC) {
-      const char *box = (const char *)c + TS_HDR;
-      int64_t id;
-      void *held;
-      memcpy(&id, box, sizeof id);
-      memcpy(&held, box + 8, sizeof held);
-      const TsElemOps *ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
-      if (!ops || ops->child == TS_CHILD_NONE) return 0;
-      val = held;
-      child = ops->child;
-      continue;
-    }
-    return tsi_traceable(c);
-  }
-  return 1;
 }
 
 // Value-guarded lazy `TS_TRACED` promotion barrier for `TS_OBJ_PLAIN` shapes

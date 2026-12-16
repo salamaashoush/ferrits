@@ -141,7 +141,16 @@ struct Collector {
   TsTrace open;
 
   int finish_registered;
+  // Direct-mapped hint table mapping `tsi_root_hash(h)` -> recent index in
+  // `roots`, verified by `idx < roots_len && roots[idx] == h` for O(1) reclaim.
+  uint32_t root_hint[1024];
 };
+
+static inline uint32_t tsi_root_hash(const void *p) {
+  uintptr_t x = (uintptr_t)p >> 4;
+  x ^= x >> 16;
+  return (uint32_t)(x & 1023u);
+}
 
 TSI_PER_THREAD(struct Collector, cc_of, {.roots_limit = 8192, .idle_floor = 8192});
 #define cc (*TSI_HERE(cc_of))
@@ -171,6 +180,7 @@ static inline void set_buffered(TsCounted *h, int on) {
 // The entry for a value the compiler laid out, or null.
 static const TsTraceEntry *entry_of(const TsCounted *h) {
   if (((uint32_t)h->kind & TS_TRACED) == 0) return NULL;
+  if (((uint32_t)h->kind & TS_KIND_MASK) != TS_OBJ_PLAIN) return NULL;
   int32_t id = TS_KIND_TAG(h->kind);
   if (id < 0 || id >= tsi_trace_count) return NULL;
   const TsTraceEntry *e = &tsi_trace_table[id];
@@ -179,12 +189,12 @@ static const TsTraceEntry *entry_of(const TsCounted *h) {
 
 // The entry of a layout the compiler numbered, asked first wherever the
 // collector dispatches on what a value is, because that is what most of them
-// are. A map and an array carry `TS_TRACED` as well and are not layouts.
+// are. Maps, arrays, and witnesses carry `TS_TRACED` as well and are not layouts.
 static inline const TsTraceEntry *layout_of(const TsCounted *h) {
   const uint32_t kind = (uint32_t)h->kind;
   if (!(kind & TS_TRACED)) return NULL;
   const uint32_t k = kind & TS_KIND_MASK;
-  if (k == TS_OBJ_MAP || k == TS_OBJ_ARRAY) return NULL;
+  if (k != TS_OBJ_PLAIN) return NULL;
   const int32_t id = TS_KIND_TAG(kind);
   return id < tsi_trace_count ? &tsi_trace_table[id] : NULL;
 }
@@ -269,8 +279,7 @@ __attribute__((noinline)) static int traceable_by_kind(const TsCounted *h) {
     return a->eops && a->eops->child != TS_CHILD_NONE && !a->owner
            && ((uint32_t)h->kind & TS_ARRAY_PUBLISHED) == 0;
   }
-  case TS_OBJ_DESC:
-  case TS_OBJ_IFACE: {
+  case TS_OBJ_DESC: {
     const TsElemOps *ops = wrapped_ops(h);
     return ops && ops->child != TS_CHILD_NONE;
   }
@@ -422,7 +431,9 @@ static void roots_push(struct Collector *k, TsCounted *h) {
     k->roots = grown;
     k->roots_cap = want;
   }
-  k->roots[k->roots_len++] = h;
+  const size_t idx = k->roots_len++;
+  k->roots[idx] = h;
+  k->root_hint[tsi_root_hash(h)] = (uint32_t)idx;
 }
 
 // A release that did not reach zero, on a value whose layout can reach itself.
@@ -498,7 +509,7 @@ static void free_block(TsCounted *h) {
 // lets go of all of them as it ends. One found among the last few entries
 // comes back out and its block is freed now, rather than waiting for a
 // collection that had nothing to do but free a request's worth of them.
-#define TS_RECLAIM_WINDOW 4
+#define TS_RECLAIM_WINDOW 32
 // Compact buffered roots whose own release already reached zero without
 // running a cycle walk.
 static void sweep_dead_roots(struct Collector *k) {
@@ -509,7 +520,9 @@ static void sweep_dead_roots(struct Collector *k) {
       set_buffered(h, 0);
       free_block(h);
     } else {
-      k->roots[kept++] = h;
+      k->roots[kept] = h;
+      k->root_hint[tsi_root_hash(h)] = (uint32_t)kept;
+      kept++;
     }
   }
   k->roots_len = kept;
@@ -526,10 +539,25 @@ void tsi_cycle_free(TsCounted *h) {
   }
   struct Collector *const k = &cc;
   if (k->collecting) return;
+  const uint32_t hint = k->root_hint[tsi_root_hash(h)];
+  if (hint < k->roots_len && k->roots[hint] == h) {
+    TsCounted *tail = k->roots[--k->roots_len];
+    if (hint < k->roots_len) {
+      k->roots[hint] = tail;
+      if (tail) k->root_hint[tsi_root_hash(tail)] = hint;
+    }
+    set_buffered(h, 0);
+    free_block(h);
+    return;
+  }
   const size_t low = k->roots_len > TS_RECLAIM_WINDOW ? k->roots_len - TS_RECLAIM_WINDOW : 0;
   for (size_t i = k->roots_len; i-- > low;) {
     if (k->roots[i] != h) continue;
-    k->roots[i] = k->roots[--k->roots_len];
+    TsCounted *tail = k->roots[--k->roots_len];
+    if (i < k->roots_len) {
+      k->roots[i] = tail;
+      if (tail) k->root_hint[tsi_root_hash(tail)] = (uint32_t)i;
+    }
     set_buffered(h, 0);
     free_block(h);
     return;
@@ -824,7 +852,12 @@ static void collect(int full) {
   for (size_t i = open_from; i < k->doomed_len; i++) restore_edges(k, k->doomed[i]);
   // The old ones go back, still purple and buffered. The buffer held them
   // before, so it has the room.
-  if (old_kept) memcpy(k->roots, k->old_roots, old_kept * sizeof *k->roots);
+  if (old_kept) {
+    memcpy(k->roots, k->old_roots, old_kept * sizeof *k->roots);
+    for (size_t i = 0; i < old_kept; i++) {
+      k->root_hint[tsi_root_hash(k->roots[i])] = (uint32_t)i;
+    }
+  }
   k->roots_len = old_kept;
   const size_t found = k->doomed_len;
   tsi_stat_cycle(TS_CYS_COLLECTIONS, 1);

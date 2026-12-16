@@ -9,8 +9,8 @@ mod unswitch;
 mod tests;
 
 const MAX_LOCALS: usize = 64;
-const MAX_STATEMENTS: usize = 32;
-const MAX_BLOCKS: usize = 24;
+const MAX_STATEMENTS: usize = 48;
+const MAX_BLOCKS: usize = 32;
 const SMALL_BODY_COST: usize = MAX_LOCALS + MAX_STATEMENTS + MAX_BLOCKS;
 const MAX_CALLER_COST: usize = 4096;
 const MAX_CALLER_GROWTH: usize = 2048;
@@ -374,6 +374,16 @@ fn callee_operand(func: &mut Callee, mut visit: impl FnMut(&mut Operand)) -> boo
     }
 }
 
+fn is_throwing_rt_stmt(kind: &StmtKind) -> bool {
+    match kind {
+        StmtKind::Eval(RValue::Call { func: Callee::Runtime(name), .. })
+        | StmtKind::Assign(Place::Local(_), RValue::Call { func: Callee::Runtime(name), .. }) => {
+            !crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::NOUNWIND))
+        }
+        _ => false,
+    }
+}
+
 fn outer_unwind(body: &Body, unwind: Option<BlockId>) -> bool {
     unwind.is_none_or(|pad| {
         let pad = &body.blocks[pad as usize];
@@ -394,7 +404,12 @@ fn flow(body: &Body) -> Option<Flow> {
     let mut blocks = body.blocks.clone();
     for block in &mut blocks {
         if block.catches { return None; }
-        for stmt in &mut block.stmts {
+        let is_unreachable = matches!(block.term, Term::Unreachable);
+        let stmt_count = block.stmts.len();
+        for (si, stmt) in block.stmts.iter_mut().enumerate() {
+            let is_trap_last = is_unreachable
+                && si + 1 == stmt_count
+                && matches!(&stmt.kind, StmtKind::Eval(_) | StmtKind::Assign(Place::Local(_), _));
             let rv = match &mut stmt.kind {
                 StmtKind::Assign(dest, rv) if simple_dest(dest) => rv,
                 StmtKind::Eval(rv) => rv,
@@ -405,6 +420,7 @@ fn flow(body: &Body) -> Option<Flow> {
             if !operands(rv, |o| valid &= simple(o)) || !valid { return None; }
             if let RValue::Call { func: Callee::Runtime(name), .. } = rv
                 && !crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::NOUNWIND))
+                && !is_trap_last
             { return None; }
             if let RValue::Call { func: Callee::Native(sig), .. } = rv
                 && sig.unwinds()
@@ -416,7 +432,7 @@ fn flow(body: &Body) -> Option<Flow> {
             Term::If { cond, .. } if simple(cond) => {}
             Term::Switch { scrutinee, .. } if simple(scrutinee) => {}
             Term::Call { func, args, dest, unwind, .. }
-                if !matches!(func, Callee::Closure(_)) =>
+                if !matches!(func, Callee::Closure(_)) || block.unlikely =>
             {
                 let mut valid = true;
                 if !callee_operand(func, |o| valid &= simple(o))
@@ -688,6 +704,8 @@ fn expand_flow_with(body: &mut Body, index: usize, flow: &Flow, closure: Option<
     for (local, arg) in copies {
         out.push(Stmt::new(StmtKind::Assign(Place::Local(local), RValue::Use(arg)), span));
     }
+    let mut extra_blocks: Vec<Block> = Vec::new();
+    let flow_len = flow.blocks.len() as BlockId;
     for mut block in flow.blocks.clone() {
         for stmt in &mut block.stmts {
             match &mut stmt.kind {
@@ -727,11 +745,41 @@ fn expand_flow_with(body: &mut Body, index: usize, flow: &Flow, closure: Option<
                 *pad = unwind;
             }
             Term::Resume => block.term = Term::Unreachable,
-            Term::Unreachable => {}
+            Term::Unreachable => {
+                // A cold trap calling a throwing runtime helper (e.g. `ts_unknown_cast`)
+                // before `Unreachable` must inherit the caller's unwind edge so `try/catch`
+                // and cleanup drops fire identically to the out-of-line call.
+                if unwind.is_some()
+                    && block.stmts.last().is_some_and(|st| is_throwing_rt_stmt(&st.kind))
+                {
+                    let last = block.stmts.pop().expect("checked last statement");
+                    let (call_dest, func, args) = match last.kind {
+                        StmtKind::Eval(RValue::Call { func, args }) => (None, func, args),
+                        StmtKind::Assign(dest, RValue::Call { func, args }) => (Some(dest), func, args),
+                        _ => unreachable!(),
+                    };
+                    let unreach_id = entry + flow_len + extra_blocks.len() as BlockId;
+                    extra_blocks.push(Block {
+                        stmts: Vec::new(),
+                        term: Term::Unreachable,
+                        span: block.span,
+                        catches: false,
+                        unlikely: true,
+                    });
+                    block.term = Term::Call {
+                        func,
+                        args,
+                        dest: call_dest,
+                        ret: unreach_id,
+                        unwind,
+                    };
+                }
+            }
             _ => unreachable!(),
         }
         body.blocks.push(block);
     }
+    body.blocks.extend(extra_blocks);
     body.blocks[index].term = Term::Goto(entry);
 }
 

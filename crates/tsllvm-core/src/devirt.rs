@@ -301,10 +301,17 @@ struct ClosureCall {
     dest: u32,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ClosureAbi {
     params: Vec<&'static str>,
     ret: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PolyMode {
+    Off,
+    Exact,
+    Loose,
 }
 
 enum CallPlan {
@@ -344,6 +351,27 @@ fn has_closure_call(body: &Body) -> bool {
                 )
             })
     })
+}
+
+/// Which blocks of `body` belong to at least one cycle in the CFG.
+fn loop_blocks(body: &Body) -> Vec<bool> {
+    let mut in_loop = vec![false; body.blocks.len()];
+    for comp in crate::mir::cycles(body) {
+        for bid in comp {
+            if let Some(slot) = in_loop.get_mut(bid as usize) {
+                *slot = true;
+            }
+        }
+    }
+    in_loop
+}
+
+/// Whether `body` is the program's entry or entry-module top-level initialiser
+/// (where top-level user callbacks and their adapters are constructed).
+fn is_entry_init_body(body: &Body) -> bool {
+    body.is_entry
+        || body.name == "ts.init.file.0"
+        || body.name.starts_with("ts.init.file.0.")
 }
 
 fn fn_typed(ty: &Ty) -> bool {
@@ -506,6 +534,7 @@ struct PointsTo<'a> {
     shape_group: Vec<u32>,
     sum_loose: Vec<bool>,
     iface_loose: HashSet<u32>,
+    loose_by_abi: HashMap<ClosureAbi, Vec<(String, u8)>>,
 }
 
 impl<'a> PointsTo<'a> {
@@ -550,6 +579,7 @@ impl<'a> PointsTo<'a> {
             shape_group: Vec::new(),
             sum_loose,
             iface_loose,
+            loose_by_abi: HashMap::default(),
         };
         let loose = pt.fresh();
         debug_assert_eq!(loose, LOOSE);
@@ -1944,53 +1974,138 @@ impl<'a> PointsTo<'a> {
         Some(ClosureAbi { params, ret })
     }
 
+    fn build_loose_by_abi(&mut self) {
+        let bodies = self.bodies;
+        let mut entry_constructed: HashSet<&str> = HashSet::default();
+        for body in bodies {
+            if !is_entry_init_body(body) {
+                continue;
+            }
+            for block in &body.blocks {
+                for st in &block.stmts {
+                    let rv = match &st.kind {
+                        StmtKind::Assign(_, rv) | StmtKind::Eval(rv) => rv,
+                        _ => continue,
+                    };
+                    if let RValue::Closure { func, .. } | RValue::Member { func, .. } = rv {
+                        entry_constructed.insert(func.trim_start_matches('@'));
+                    }
+                }
+            }
+        }
+        let loose_fids = self.loose_fns();
+        let mut by_abi: HashMap<ClosureAbi, Vec<(String, u8)>> = HashMap::default();
+        for fid in loose_fids {
+            let bare = &self.names[fid as usize];
+            let Some(abi) = self.target_abi(bare) else { continue };
+            let tier = if entry_constructed.contains(bare.as_str()) {
+                0
+            } else if self
+                .by_name
+                .get(bare.as_str())
+                .is_some_and(|&bid| self.bodies[bid as usize].blocks.len() <= 16)
+            {
+                1
+            } else {
+                2
+            };
+            by_abi.entry(abi).or_default().push((bare.clone(), tier));
+        }
+        for list in by_abi.values_mut() {
+            list.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            list.dedup_by(|a, b| a.0 == b.0);
+        }
+        self.loose_by_abi = by_abi;
+    }
+
     fn plan_call(
         &self,
         b: usize,
         op: &Operand,
         args: &[Operand],
         dest: Option<&Place>,
-        allow_poly: bool,
+        poly: PolyMode,
     ) -> Option<CallPlan> {
         let e = self.operand_readonly(b, op);
-        if e == NONE || e == LOOSE {
+        if e == NONE {
             return None;
         }
         let r = self.find_const(e);
-        if self.reads_loose[r as usize] {
+        let is_loose = e == LOOSE || self.reads_loose[r as usize];
+        if !is_loose {
+            let set = &self.fns[r as usize];
+            if set.is_empty() {
+                return None;
+            }
+            let call_abi = self.call_abi(b, args, dest)?;
+            if set.len() == 1 {
+                let &fid = set.iter().next()?;
+                let bare = &self.names[fid as usize];
+                let target_abi = self.target_abi(bare)?;
+                if target_abi == call_abi {
+                    return Some(CallPlan::Mono(bare.clone()));
+                }
+                return None;
+            }
+            if poly != PolyMode::Off && set.len() <= MAX_TARGETS {
+                let Some(Place::Local(l)) = op.place() else { return None };
+                let decl = &self.bodies[b].locals[*l as usize];
+                if decl.boxed || decl.cell {
+                    return None;
+                }
+                let mut list: Vec<String> = Vec::with_capacity(set.len());
+                for &fid in set {
+                    let bare = &self.names[fid as usize];
+                    let target_abi = self.target_abi(bare)?;
+                    if target_abi != call_abi {
+                        return None;
+                    }
+                    list.push(bare.clone());
+                }
+                list.sort();
+                return Some(CallPlan::Poly(list));
+            }
             return None;
         }
-        let set = &self.fns[r as usize];
-        if set.is_empty() {
+        if poly != PolyMode::Loose {
+            return None;
+        }
+        let Some(Place::Local(l)) = op.place() else { return None };
+        let decl = &self.bodies[b].locals[*l as usize];
+        if decl.boxed || decl.cell {
             return None;
         }
         let call_abi = self.call_abi(b, args, dest)?;
-        if set.len() == 1 {
-            let &fid = set.iter().next()?;
-            let bare = &self.names[fid as usize];
-            let target_abi = self.target_abi(bare)?;
-            if target_abi == call_abi {
-                return Some(CallPlan::Mono(bare.clone()));
+        if e != LOOSE {
+            let mut local_targets: Vec<String> = self.fns[r as usize]
+                .iter()
+                .filter_map(|&fid| {
+                    let bare = &self.names[fid as usize];
+                    (self.target_abi(bare).as_ref() == Some(&call_abi)).then(|| bare.clone())
+                })
+                .collect();
+            if !local_targets.is_empty() && local_targets.len() <= MAX_TARGETS {
+                local_targets.sort();
+                local_targets.dedup();
+                return Some(CallPlan::Poly(local_targets));
             }
+        }
+        let candidates = self.loose_by_abi.get(&call_abi)?;
+        if candidates.is_empty() {
             return None;
         }
-        if allow_poly && set.len() <= MAX_TARGETS {
-            let Some(Place::Local(l)) = op.place() else { return None };
-            let decl = &self.bodies[b].locals[*l as usize];
-            if decl.boxed || decl.cell {
-                return None;
-            }
-            let mut list: Vec<String> = Vec::with_capacity(set.len());
-            for &fid in set {
-                let bare = &self.names[fid as usize];
-                let target_abi = self.target_abi(bare)?;
-                if target_abi != call_abi {
-                    return None;
-                }
-                list.push(bare.clone());
-            }
-            list.sort();
-            return Some(CallPlan::Poly(list));
+        if candidates.len() <= MAX_TARGETS {
+            return Some(CallPlan::Poly(
+                candidates.iter().map(|(name, _)| name.clone()).collect(),
+            ));
+        }
+        let tier0: Vec<String> = candidates
+            .iter()
+            .take_while(|(_, tier)| *tier == 0)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if !tier0.is_empty() && tier0.len() <= MAX_TARGETS {
+            return Some(CallPlan::Poly(tier0));
         }
         None
     }
@@ -1999,8 +2114,25 @@ impl<'a> PointsTo<'a> {
         let mut all = Vec::with_capacity(self.bodies.len());
         for (bi, body) in self.bodies.iter().enumerate() {
             let mut edits = BodyEdits::default();
+            if !has_closure_call(body) {
+                all.push(edits);
+                continue;
+            }
+            let in_loop = if guard_poly && !body.small {
+                Some(loop_blocks(body))
+            } else {
+                None
+            };
             for (block_idx, block) in body.blocks.iter().enumerate() {
-                let allow_poly = guard_poly && !body.small && !block.unlikely;
+                let poly = if guard_poly && !body.small && !block.unlikely {
+                    if in_loop.as_ref().is_some_and(|v| v[block_idx]) {
+                        PolyMode::Loose
+                    } else {
+                        PolyMode::Exact
+                    }
+                } else {
+                    PolyMode::Off
+                };
                 let bid = block_idx as BlockId;
                 for (si, st) in block.stmts.iter().enumerate() {
                     let call = match &st.kind {
@@ -2013,7 +2145,7 @@ impl<'a> PointsTo<'a> {
                         _ => None,
                     };
                     let Some((op, args, dest)) = call else { continue };
-                    match self.plan_call(bi, op, args, dest, allow_poly) {
+                    match self.plan_call(bi, op, args, dest, poly) {
                         Some(CallPlan::Mono(target)) => {
                             edits.mono.push(MonoEdit { loc: CallLoc::Stmt(bid, si), target });
                         }
@@ -2024,7 +2156,7 @@ impl<'a> PointsTo<'a> {
                     }
                 }
                 if let Term::Call { func: Callee::Closure(op), args, dest, .. } = &block.term {
-                    match self.plan_call(bi, op, args, dest.as_ref(), allow_poly) {
+                    match self.plan_call(bi, op, args, dest.as_ref(), poly) {
                         Some(CallPlan::Mono(target)) => {
                             edits.mono.push(MonoEdit { loc: CallLoc::Term(bid), target });
                         }
@@ -2151,6 +2283,9 @@ pub fn run_whole_program(
         let mut pt = PointsTo::new(bodies, ctx);
         pt.read();
         pt.settle();
+        if guard_poly {
+            pt.build_loose_by_abi();
+        }
         pt.plan_edits(guard_poly)
     };
     bodies
@@ -2527,5 +2662,134 @@ mod tests {
         };
         let hits = run_whole_program(&mut bodies, &ctx, true);
         assert_eq!(hits[1], 0);
+    }
+
+    #[test]
+    fn loose_call_guarded_only_inside_loop() {
+        let fty = num_fn_ty();
+        let lam = make_lambda("lam1", 0);
+        let hof_cold = make_hof("hof_cold", fty.clone());
+
+        // Loop HOF: b0 -> b1 (head) -> b2 (body calling cb) -> b1, exit b3.
+        let mut hof_loop = Body::new("hof_loop".into(), (Ty::Num, Repr::F64));
+        let cb = hof_loop.new_local(fty.clone(), Repr::F64, None);
+        let x = hof_loop.new_local(Ty::Num, Repr::F64, None);
+        let cond = hof_loop.new_local(Ty::Bool, Repr::Int, None);
+        let res = hof_loop.new_local(Ty::Num, Repr::F64, None);
+        hof_loop.params.extend([cb, x, cond]);
+        let b0 = hof_loop.new_block();
+        let b1 = hof_loop.new_block();
+        let b2 = hof_loop.new_block();
+        let b3 = hof_loop.new_block();
+        hof_loop.blocks[b0 as usize].term = Term::Goto(b1);
+        hof_loop.blocks[b1 as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(cond)), then: b2, else_: b3 };
+        hof_loop.blocks[b2 as usize].term = Term::Call {
+            func: Callee::Closure(Operand::Copy(Place::Local(cb))),
+            args: vec![Operand::Copy(Place::Local(x)), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(res)),
+            ret: b1,
+            unwind: None,
+        };
+        hof_loop.blocks[b3 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(res))));
+
+        // Entry constructs `lam1`, erases it through `Ty::Unknown`, and hands
+        // the poisoned closure to both `hof_cold` and `hof_loop`.
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let clo = main.new_local(fty.clone(), Repr::F64, None);
+        let unk = main.new_local(Ty::Unknown, Repr::F64, None);
+        let poisoned = main.new_local(fty, Repr::F64, None);
+        let out = main.new_local(Ty::Num, Repr::F64, None);
+        let m0 = main.new_block();
+        let m1 = main.new_block();
+        let m2 = main.new_block();
+        main.blocks[m0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(clo),
+                    RValue::Closure {
+                        func: "lam1".into(),
+                        env: Vec::new(),
+                        env_shape: 0,
+                        kind: ClosureKind::Static,
+                        function_kind: FunctionKind::Arrow,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(unk), RValue::Use(Operand::Copy(Place::Local(clo)))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(poisoned),
+                    RValue::Use(Operand::Copy(Place::Local(unk))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        main.blocks[m0 as usize].term = Term::Call {
+            func: Callee::Static("hof_cold".into()),
+            args: vec![
+                Operand::Copy(Place::Local(poisoned)),
+                Operand::Const(Const::F64(1.0f64.to_bits())),
+            ],
+            dest: Some(Place::Local(out)),
+            ret: m1,
+            unwind: None,
+        };
+        main.blocks[m1 as usize].term = Term::Call {
+            func: Callee::Static("hof_loop".into()),
+            args: vec![
+                Operand::Copy(Place::Local(poisoned)),
+                Operand::Const(Const::F64(2.0f64.to_bits())),
+                Operand::Const(Const::Bool(true)),
+            ],
+            dest: Some(Place::Local(out)),
+            ret: m2,
+            unwind: None,
+        };
+        main.blocks[m2 as usize].term = Term::Return(None);
+
+        let mut bodies = vec![main, hof_cold, hof_loop, lam];
+        let analysis = Analysis::default();
+        let witnesses = BTreeMap::new();
+        let envs = vec![Vec::new()];
+        let fn_thunks = BTreeSet::new();
+        let global_types = HashMap::default();
+        let ctx = DevirtCtx {
+            analysis: &analysis,
+            witnesses: &witnesses,
+            envs: &envs,
+            fn_thunks: &fn_thunks,
+            global_types: &global_types,
+        };
+
+        // Without `guard_poly`, neither site is devirtualised.
+        let mono_hits = run_whole_program(&mut bodies, &ctx, false);
+        assert_eq!(mono_hits[1], 0);
+        assert_eq!(mono_hits[2], 0);
+
+        // With `guard_poly`, only the loop call gets a `branch_on_code` guard with fallback.
+        let poly_hits = run_whole_program(&mut bodies, &ctx, true);
+        assert_eq!(poly_hits[1], 0);
+        assert_eq!(poly_hits[2], 1);
+        assert!(matches!(
+            &bodies[1].blocks[0].term,
+            Term::Call { func: Callee::Closure(_), .. }
+        ));
+        let has_direct_lam = bodies[2].blocks.iter().any(|blk| {
+            matches!(
+                &blk.term,
+                Term::Call { func: Callee::Lambda { func, .. }, .. } if func == "lam1"
+            )
+        });
+        let has_indirect_fallback = bodies[2].blocks.iter().any(|blk| {
+            blk.unlikely && matches!(&blk.term, Term::Call { func: Callee::Closure(_), .. })
+        });
+        assert!(has_direct_lam);
+        assert!(has_indirect_fallback);
     }
 }

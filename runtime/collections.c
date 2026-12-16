@@ -2164,6 +2164,7 @@ static inline int val_may_cycle_at(const TsElemOps *ops, void *val, int depth) {
           continue;
         }
         if (tag == TS_OBJ_IFACE) {
+          if (!(kind & TS_TRACED)) return 0;
           const TsIface *w = (const TsIface *)(const void *)bare;
           ops = (const TsElemOps *)w->vt[0];
           val = w->data;
@@ -2173,15 +2174,16 @@ static inline int val_may_cycle_at(const TsElemOps *ops, void *val, int depth) {
         if (!inner || tsi_rc_read(&inner->rc) <= 0) return 0;
         const uint32_t ik = (uint32_t)inner->kind;
         const uint32_t itag = ik & TS_KIND_MASK;
-        if (ik & TS_TRACED) return 1;
-        if (itag == TS_OBJ_MAP) return 1;
-        if (itag == TS_OBJ_PLAIN) return plain_may_cycle(ik);
         if (itag == TS_OBJ_IFACE) {
+          if (!(ik & TS_TRACED)) return 0;
           const TsIface *w = (const TsIface *)(const void *)((const char *)inner + TS_HDR);
           ops = (const TsElemOps *)w->vt[0];
           val = w->data;
           continue;
         }
+        if (ik & TS_TRACED) return 1;
+        if (itag == TS_OBJ_MAP) return 1;
+        if (itag == TS_OBJ_PLAIN) return plain_may_cycle(ik);
         return tsi_traceable(inner);
       }
       return 0;
@@ -2190,10 +2192,8 @@ static inline int val_may_cycle_at(const TsElemOps *ops, void *val, int depth) {
     if (!c || tsi_rc_read(&c->rc) <= 0) return 0;
     const uint32_t kind = (uint32_t)c->kind;
     const uint32_t tag = kind & TS_KIND_MASK;
-    if (kind & TS_TRACED) return 1;
-    if (tag == TS_OBJ_MAP) return 1;
-    if (tag == TS_OBJ_PLAIN) return plain_may_cycle(kind);
     if (tag == TS_OBJ_IFACE) {
+      if (!(kind & TS_TRACED)) return 0;
       const TsIface *w = (const TsIface *)(const void *)((const char *)c + TS_HDR);
       ops = (const TsElemOps *)w->vt[0];
       val = w->data;
@@ -2209,6 +2209,9 @@ static inline int val_may_cycle_at(const TsElemOps *ops, void *val, int depth) {
       val = held;
       continue;
     }
+    if (kind & TS_TRACED) return 1;
+    if (tag == TS_OBJ_MAP) return 1;
+    if (tag == TS_OBJ_PLAIN) return plain_may_cycle(kind);
     return tsi_traceable(c);
   }
   return 1;
@@ -2473,6 +2476,7 @@ __attribute__((noinline, cold)) static MapEntry *map_find_poisoned(TsMap *m, dou
 }
 
 uint64_t *ts_map_slot(TsMap *m, double kn, TsString *ks) {
+  if (m->len == 0) return NULL;
   MapEntry *entry = map_find_entry(m, kn, ks);
   return entry ? &entry->val : NULL;
 }
@@ -2522,12 +2526,14 @@ static void map_want_kind(TsMap *m, int32_t key_kind) {
 
 uint64_t *ts_map_slot_int(TsMap *m, int64_t key) {
   map_want_kind(m, TS_MAP_KEY_NUM);
+  if (m->len == 0) return NULL;
   MapEntry *entry = map_find_num(m, hash_int(key), (double)key, 0);
   return entry ? &entry->val : NULL;
 }
 
 uint64_t *ts_map_slot_f64(TsMap *m, double key) {
   map_want_kind(m, TS_MAP_KEY_NUM);
+  if (m->len == 0) return NULL;
   MapEntry *entry = map_find_num(m, tsi_hash_number(key), key, key != key);
   return entry ? &entry->val : NULL;
 }
@@ -2619,6 +2625,7 @@ void ts_map_whole(TsMap *m) {
 // `key in record`, which a poisoned name answers as node does.
 int32_t ts_map_has_str(TsMap *m, TsString *key) {
   if (!key) return 0;
+  if (m->len == 0 && m->poisoned == 0) return 0;
   MapEntry *entry = m->index == map_no_index ? map_find_str_linear(m, key)
                                              : map_find_str(m, str_hash(key), key);
   if (entry) return 1;
@@ -2639,8 +2646,12 @@ __attribute__((noinline)) static uint64_t *map_slot_str_indexed(TsMap *m, TsStri
 uint64_t *ts_map_slot_str(TsMap *m, TsString *key) {
   map_want_kind(m, TS_MAP_KEY_STR);
   if (!key) return NULL;
+  if (m->len == 0) {
+    if (__builtin_expect(m->property_get != NULL, 0)) return map_slot_str_miss(m, key);
+    return NULL;
+  }
   if (__builtin_expect(m->index == map_no_index, 1)) {
-    MapEntry *entry = m->used ? map_find_str_linear(m, key) : NULL;
+    MapEntry *entry = map_find_str_linear(m, key);
     if (entry) return &entry->val;
     if (__builtin_expect(m->property_get != NULL, 0)) return map_slot_str_miss(m, key);
     return NULL;
@@ -2724,36 +2735,40 @@ __attribute__((noinline, pure)) static uint64_t *map_slot_sum_num(TsMap *m, uint
 // call and neither the kind nor the table is asked.
 uint64_t *ts_map_slot_sum_int(TsMap *m, int64_t key, int64_t tag) {
   map_want_kind(m, TS_MAP_KEY_OBJ);
+  if (m->len == 0) return NULL;
   MapEntry *e = map_find_sum_num(m, hash_int(key), (double)key, 0, (uintptr_t)tag);
   return e ? &e->val : NULL;
 }
 
 uint64_t *ts_map_slot_sum_f64(TsMap *m, double key, int64_t tag) {
   map_want_kind(m, TS_MAP_KEY_OBJ);
+  if (m->len == 0) return NULL;
   MapEntry *e = map_find_sum_num(m, tsi_hash_number(key), key, key != key, (uintptr_t)tag);
   return e ? &e->val : NULL;
 }
 
 uint64_t *ts_map_slot_sum_str(TsMap *m, TsString *key, int64_t tag) {
   map_want_kind(m, TS_MAP_KEY_OBJ);
-  if (!key) return NULL;
+  if (!key || m->len == 0) return NULL;
   MapEntry *e = map_find_sum_str(m, str_hash(key), key, (uintptr_t)tag);
   return e ? &e->val : NULL;
 }
 
 uint64_t *ts_map_slot_any_f64(TsMap *m, double key) {
+  if (m->len == 0) return NULL;
   if (m->key_kind == TS_MAP_KEY_NUM) return ts_map_slot_f64(m, key);
   return map_slot_sum_num(m, tsi_hash_number(key), key, key != key);
 }
 
 uint64_t *ts_map_slot_any_int(TsMap *m, int64_t key) {
+  if (m->len == 0) return NULL;
   if (m->key_kind == TS_MAP_KEY_NUM) return ts_map_slot_int(m, key);
   return map_slot_sum_num(m, hash_int(key), (double)key, 0);
 }
 
 uint64_t *ts_map_slot_any_str(TsMap *m, TsString *key) {
   if (m->key_kind == TS_MAP_KEY_STR) return ts_map_slot_str(m, key);
-  if (m->key_kind == TS_MAP_KEY_NUM || !m->kops || !key) return NULL;
+  if (m->len == 0 || m->key_kind == TS_MAP_KEY_NUM || !m->kops || !key) return NULL;
   if (m->kops->any == TSI_ANY_OPT_NUM) return NULL;
   int tag = sum_tag_of(m->kops->sum, TSI_SUM_STR);
   if (tag < 0) return NULL;
@@ -4464,17 +4479,30 @@ void ts_array_store_num(TsArray *a, int64_t index, double v) {
 
 void ts_array_store_unknown(TsArray *a, int64_t index, void *value) {
   a = array_unwrap(a);
-  uint64_t stored = 0;
   if (index < 0 || index > a->len) tsi_throw_named("RangeError", "an array written past its end through a name that takes any");
-  if (!unknown_into_slot(a->eops, value, &stored)) unknown_slot_refused();
+  const TsElemOps *ops = a->eops;
+  if (__builtin_expect(ops && ops->any == TSI_ANY_UNKNOWN && a->elem_size == TS_PTR, 1)) {
+    if (ops->dup && value) elem_dup_unknown_fast(value, ops->dup);
+    if (index == a->len) {
+      ts_store_ptr(ts_array_push_slot(a), value);
+      return;
+    }
+    char *at = a->data + index * TS_PTR;
+    void *old = ts_load_ptr(at);
+    ts_store_ptr(at, value);
+    if (ops->drop && old) elem_drop_unknown_fast(old, ops->drop);
+    return;
+  }
+  uint64_t stored = 0;
+  if (!unknown_into_slot(ops, value, &stored)) unknown_slot_refused();
   if (index == a->len) {
     memcpy(ts_array_push_slot(a), &stored, (size_t)a->elem_size);
     return;
   }
   char *at = a->data + index * a->elem_size;
-  if (a->eops && a->eops->drop) {
+  if (ops && ops->drop) {
     void *old = ts_load_ptr(at);
-    if (old) elem_drop_fast(a->eops, old);
+    if (old) elem_drop_fast(ops, old);
   }
   memcpy(at, &stored, (size_t)a->elem_size);
 }

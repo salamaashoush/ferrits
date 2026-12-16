@@ -2813,7 +2813,12 @@ impl<'a> Builder<'a> {
             let (found, next) = (self.fresh(), self.fresh());
             self.terminate(Term::If { cond, then: found, else_: next });
             self.start(found);
-            let (rv, got, r) = self.method_on((recv.clone(), rt.clone(), rr), &member, c, result, Repr::F64, m.span)?;
+            let arm_ty = if self.prefer_unknown_step(&rt, &member, &ty) {
+                ty.clone()
+            } else {
+                result
+            };
+            let (rv, got, r) = self.method_on((recv.clone(), rt.clone(), rr), &member, c, arm_ty, Repr::F64, m.span)?;
             let (rv, _, _) = self.convert(rv, got, r, &ty, repr);
             self.emit(StmtKind::Assign(Place::Local(output), rv));
             self.terminate(Term::Goto(join));
@@ -6048,7 +6053,12 @@ impl<'a> Builder<'a> {
                     }
                     let raw = RValue::SumGet { value: recv.clone(), ty: holder.clone(), slot: crate::ty::SumSlot::Desc };
                     let object = self.into_temp(raw, holder.clone(), Repr::F64);
-                    let (rv, got, r) = self.method_on((object, holder, Repr::F64), prop, c, result, Repr::F64, c.span)?;
+                    let arm_ty = if self.prefer_unknown_step(&holder, prop, &ty) {
+                        ty.clone()
+                    } else {
+                        result
+                    };
+                    let (rv, got, r) = self.method_on((object, holder, Repr::F64), prop, c, arm_ty, Repr::F64, c.span)?;
                     let (rv, _, _) = self.convert(rv, got, r, &ty, repr);
                     self.emit(StmtKind::Assign(Place::Local(out), rv));
                     self.terminate(Term::Goto(join));
@@ -6089,7 +6099,12 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let object = self.into_temp(raw, holder.clone(), Repr::F64);
-                let (rv, got, r) = self.method_on((object, holder, Repr::F64), prop, c, result, Repr::F64, c.span)?;
+                let arm_ty = if self.prefer_unknown_step(&holder, prop, &ty) {
+                    ty.clone()
+                } else {
+                    result
+                };
+                let (rv, got, r) = self.method_on((object, holder, Repr::F64), prop, c, arm_ty, Repr::F64, c.span)?;
                 let (rv, _, _) = self.convert(rv, got, r, &ty, repr);
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
@@ -6306,6 +6321,94 @@ impl<'a> Builder<'a> {
         Ok(Some(self.convert(RValue::Use(res), Ty::Unknown, Repr::F64, ty, repr)))
     }
 
+    fn can_step_unknown_holder(&self) -> bool {
+        self.a.iter_step_shape.is_some()
+            || self.tagged_member_for(&Ty::Unknown, &Ty::Dict(Arc::new(Ty::Unknown))).is_some()
+    }
+
+    fn can_gen_step_unknown(&self, elem: &Ty, returned: &Ty) -> bool {
+        if !self.can_step_unknown_holder() {
+            return false;
+        }
+        let ok = |t: &Ty| {
+            matches!(t.inner(), Ty::Void | Ty::Never | Ty::Error | Ty::Module(_) | Ty::Awaitable(_))
+                || self.can_widen_to_unknown(t)
+        };
+        ok(elem) && ok(returned)
+    }
+
+    fn can_iter_step_unknown(&self, elem: &Ty) -> bool {
+        self.can_step_unknown_holder()
+            && (matches!(elem.inner(), Ty::Void | Ty::Never | Ty::Error | Ty::Module(_) | Ty::Awaitable(_))
+                || self.can_widen_to_unknown(elem))
+    }
+
+    fn prefer_unknown_step(&self, holder: &Ty, prop: &str, ty: &Ty) -> bool {
+        if !matches!(ty.inner(), Ty::Unknown | Ty::Any) {
+            return false;
+        }
+        match holder.inner() {
+            Ty::Gen(elem, returned, _) if matches!(prop, "next" | "return" | "throw") => {
+                self.can_gen_step_unknown(elem, returned)
+            }
+            Ty::Iter(elem) if prop == "next" => self.can_iter_step_unknown(elem),
+            _ => false,
+        }
+    }
+
+    fn sym_unmutated(&self, sym: SymbolId) -> bool {
+        let i = sym.index();
+        let Some(unit) = self.graph.units.iter().rev().find(|u| i >= u.sym_base) else {
+            return false;
+        };
+        let local = i - unit.sym_base;
+        let scoping = unit.semantic.scoping();
+        local < scoping.symbols_len() && !scoping.symbol_is_mutated(SymbolId::from_usize(local))
+    }
+
+    fn const_key_expr(&self, expr: &'a Expression<'a>) -> Option<String> {
+        if let Some(name) = self.a.key_name(self.scope, expr.node_id()) {
+            return Some(name.to_string());
+        }
+        let mut e = expr;
+        loop {
+            e = e.without_parentheses();
+            match e {
+                Expression::TSAsExpression(a) => e = &a.expression,
+                Expression::TSSatisfiesExpression(s) => e = &s.expression,
+                Expression::TSNonNullExpression(n) => e = &n.expression,
+                _ => break,
+            }
+        }
+        match e {
+            Expression::Identifier(id) => self.sym_of_ref(id).and_then(|s| {
+                if !self.a.const_num.contains(&s) && self.sym_unmutated(s) {
+                    self.a.const_str.get(&s).cloned()
+                } else {
+                    None
+                }
+            }),
+            Expression::StaticMemberExpression(sm) => {
+                let Expression::Identifier(ns) = sm.object.without_parentheses() else {
+                    return None;
+                };
+                let file = self.namespace_file(ns)?;
+                let unit = self.graph.unit(file);
+                let scoping = unit.semantic.scoping();
+                let local = scoping.get_root_binding(sm.property.name.as_str().into())?;
+                if scoping.symbol_is_mutated(local) {
+                    return None;
+                }
+                let global = self.a.aliased(SymbolId::from_usize(unit.sym_base + local.index()));
+                if self.a.const_num.contains(&global) {
+                    return None;
+                }
+                self.a.const_str_at.get(&(file, sm.property.name.as_str().to_string())).cloned()
+            }
+            _ => None,
+        }
+    }
+
     /// Dynamic computed method call `any[k](args)`.
     ///
     /// Evaluates receiver, key, and arguments once in exact JS source order.
@@ -6336,7 +6439,7 @@ impl<'a> Builder<'a> {
                     Ty::StrLit(s) => Some(s.clone()),
                     _ => match self.node_ty_opt(m.expression.node_id()) {
                         Some(Ty::StrLit(s)) => Some(s),
-                        _ => None,
+                        _ => self.const_key_expr(&m.expression),
                     },
                 },
             }
@@ -7637,6 +7740,7 @@ impl<'a> Builder<'a> {
                 let mut plan: Vec<(BlockId, KeyArm)> = Vec::new();
                 let mut open_desc_shapes: Vec<(i64, u32)> = Vec::new();
                 let mut open_layouts: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+                let fn_prop_blk = has_boxed_fn.then(|| self.fresh());
 
                 for (id_val, holder) in live_descs {
                     match holder {
@@ -7731,6 +7835,11 @@ impl<'a> Builder<'a> {
                                 let bb = self.fresh();
                                 arms.push((Const::Int(id_val), bb));
                                 plan.push((bb, KeyArm::FnStatic(sig, class)));
+                            } else if let Some(fpb) = fn_prop_blk
+                                && (sig.properties.is_some()
+                                    || crate::infer::class_constructed(&sig).is_some())
+                            {
+                                arms.push((Const::Int(id_val), fpb));
                             }
                         }
                         Ty::Gen(elem, returned, sent) => {
@@ -8139,9 +8248,11 @@ impl<'a> Builder<'a> {
                 }
 
                 // Default described arm: handles all functions with dynamic
-                // properties (e.g. `ServiceProto` in Effect) via one check.
+                // properties (e.g. `ServiceProto` in Effect) via one check,
+                // sharing `fn_prop_blk` with property/prototype-bearing `Ty::Fn`
+                // arms switched directly above.
                 self.start(desc_default_blk);
-                if has_boxed_fn {
+                if let Some(fpb) = fn_prop_blk {
                     let is_fn = self.into_temp(
                         RValue::DescIs {
                             value: recv.clone(),
@@ -8151,9 +8262,8 @@ impl<'a> Builder<'a> {
                         Ty::Bool,
                         Repr::Int,
                     );
-                    let fn_prop_blk = self.fresh();
-                    self.terminate(Term::If { cond: is_fn, then: fn_prop_blk, else_: not_fn_blk });
-                    self.start(fn_prop_blk);
+                    self.terminate(Term::If { cond: is_fn, then: fpb, else_: not_fn_blk });
+                    self.start(fpb);
                     let any_fn = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
                     let fn_obj = self.into_temp(
                         RValue::SumGet {
@@ -8988,6 +9098,7 @@ impl<'a> Builder<'a> {
         if matches!(base, Ty::Sum(_) | Ty::Union(_))
             && let Some(results) = self.a.union_calls.get(&c.node_id()).cloned()
         {
+            let out_unknown = matches!(ty.inner(), Ty::Unknown | Ty::Any);
             return self.dispatch_members(recv, &base, ty, repr, span, |b, value, member| {
                 let Some((_, result)) = results.iter().find(|(m, _)| *m == member) else {
                     return err(b.file, span, format!("`{prop}` was not typed on `{member}`"));
@@ -9003,7 +9114,12 @@ impl<'a> Builder<'a> {
                     b.start(after);
                     return Ok((RValue::Use(zero_of(result, Repr::F64)), result.clone(), Repr::F64));
                 }
-                b.method_on((value, member, Repr::F64), &prop, c, result.clone(), Repr::F64, span)
+                let arm_ty = if out_unknown && b.prefer_unknown_step(&member, &prop, &Ty::Unknown) {
+                    Ty::Unknown
+                } else {
+                    result.clone()
+                };
+                b.method_on((value, member, Repr::F64), &prop, c, arm_ty, Repr::F64, span)
             });
         }
         if let Some(callables) = self.union_callables(&base, &prop) {
@@ -9281,6 +9397,10 @@ impl<'a> Builder<'a> {
             Ty::Iter(elem) => {
                 let e = (**elem).clone();
                 if prop == "next" {
+                    if matches!(ty.inner(), Ty::Unknown | Ty::Any) && self.can_iter_step_unknown(&e) {
+                        let res = self.iter_step_unknown(recv, &e);
+                        return Ok(self.convert(RValue::Use(res), Ty::Unknown, Repr::F64, &ty, repr));
+                    }
                     return self.iter_next(recv, e, ty);
                 }
                 // `flatMap` is the one helper that is not a stage in the fused
@@ -9295,6 +9415,54 @@ impl<'a> Builder<'a> {
                     let (elem, returned) = ((**elem).clone(), (**returned).clone());
                     let arg = c.arguments.first().and_then(|a| a.as_expression());
                     let how = if prop == "return" { 1 } else { 2 };
+                    if matches!(ty.inner(), Ty::Unknown | Ty::Any)
+                        && self.can_gen_step_unknown(&elem, &returned)
+                    {
+                        let (bits, ops) = match arg {
+                            Some(arg) => {
+                                let (rv, t, r) = if let Some((op, at, ar)) =
+                                    self.pre_eval_args.get(&arg.node_id()).cloned()
+                                {
+                                    if how == 1 {
+                                        self.convert(
+                                            RValue::Use(op),
+                                            at,
+                                            ar,
+                                            &returned.generator_end(),
+                                            Repr::F64,
+                                        )
+                                    } else {
+                                        (RValue::Use(op), at, ar)
+                                    }
+                                } else if how == 1 {
+                                    self.expr_as(arg, &returned.generator_end(), Repr::F64)?
+                                } else {
+                                    self.expr(arg)?
+                                };
+                                let value = self.owned(rv, t.clone(), r);
+                                let value = self.coerce(value, t.clone(), r, Repr::F64);
+                                if value.local().is_some_and(|l| {
+                                    crate::own::table::runtime_counts(&self.body.locals[l as usize].ty)
+                                }) {
+                                    self.emit(StmtKind::Dup(value.clone()));
+                                }
+                                let bits = self.into_temp(RValue::ToBits(value), Ty::Num, Repr::Int);
+                                (bits, Operand::Const(Const::ValueOps(t)))
+                            }
+                            None => (
+                                Operand::Const(Const::Int(0)),
+                                Operand::Const(Const::ValueOps(Ty::Undef)),
+                            ),
+                        };
+                        let call = self.rt_call(
+                            "ts_gen_resume",
+                            vec![recv.clone(), Operand::Const(Const::Int(i64::from(how))), bits, ops],
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let res = self.gen_step_unknown(recv, call, &elem, &returned)?;
+                        return Ok(self.convert(RValue::Use(res), Ty::Unknown, Repr::F64, &ty, repr));
+                    }
                     return self.gen_resume(recv, (&elem, &returned), how, arg, ty);
                 }
                 if prop != "next" {
@@ -9302,6 +9470,29 @@ impl<'a> Builder<'a> {
                 }
                 let (elem, returned, sent) = ((**elem).clone(), (**returned).clone(), (**sent).clone());
                 let arg = c.arguments.first().and_then(|a| a.as_expression());
+                if matches!(ty.inner(), Ty::Unknown | Ty::Any)
+                    && self.can_gen_step_unknown(&elem, &returned)
+                {
+                    if let Some(arg) = arg {
+                        let want = if matches!(sent.inner(), Ty::Never | Ty::Any | Ty::Unknown | Ty::Void) {
+                            Ty::Unknown
+                        } else {
+                            sent.clone()
+                        };
+                        let (rv, t, r) = if let Some((op, at, ar)) =
+                            self.pre_eval_args.get(&arg.node_id()).cloned()
+                        {
+                            self.convert(RValue::Use(op), at, ar, &want, Repr::F64)
+                        } else {
+                            self.expr_as(arg, &want, Repr::F64)?
+                        };
+                        let value = self.owned(rv, t.clone(), r);
+                        self.send_to(recv.clone(), value, &t, r);
+                    }
+                    let call = self.rt_call("ts_gen_next", vec![recv.clone()], Ty::Bool, Repr::Int);
+                    let res = self.gen_step_unknown(recv, call, &elem, &returned)?;
+                    return Ok(self.convert(RValue::Use(res), Ty::Unknown, Repr::F64, &ty, repr));
+                }
                 return self.gen_next(recv, (&elem, &returned, &sent), arg, ty);
             }
             Ty::Group(elem) => {

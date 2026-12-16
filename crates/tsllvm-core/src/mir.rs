@@ -5136,7 +5136,81 @@ pub fn ask_adapted_arrays(body: &mut Body, targets: &rustc_hash::FxHashSet<Ty>) 
             _ => None,
         }
     };
+    // Locals with a single definition that directly constructs a fresh `TsArray`
+    // (`RValue::Array` or `ts_array_new`, plus single-def non-cell copy/move
+    // aliases of them) can never hold a `TS_ARRAY_VIEW` and keep direct inline
+    // indexing/length/push operations.
+    let mut def_count = vec![0u32; body.locals.len()];
+    for &p in &body.params {
+        if let Some(d) = def_count.get_mut(p as usize) {
+            *d += 1;
+        }
+    }
+    let mut fresh_array = vec![false; body.locals.len()];
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StmtKind::Assign(Place::Local(l), rv) = &stmt.kind
+                && let Some(d) = def_count.get_mut(*l as usize)
+            {
+                *d += 1;
+                if matches!(
+                    rv,
+                    RValue::Array { .. }
+                        | RValue::Call { func: Callee::Runtime("ts_array_new"), .. }
+                ) {
+                    fresh_array[*l as usize] = true;
+                }
+            }
+        }
+        if let Some(l) = terminator_writes(&block.term)
+            && let Some(d) = def_count.get_mut(l as usize)
+        {
+            *d += 1;
+            if matches!(
+                &block.term,
+                Term::Call { func: Callee::Runtime("ts_array_new"), .. }
+            ) {
+                fresh_array[l as usize] = true;
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                if let StmtKind::Assign(
+                    Place::Local(d),
+                    RValue::Use(
+                        Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
+                    ),
+                ) = &stmt.kind
+                    && fresh_array.get(*src as usize).copied() == Some(true)
+                    && def_count.get(*src as usize).copied() == Some(1)
+                    && body.locals.get(*src as usize).is_some_and(|ld| !ld.cell)
+                    && def_count.get(*d as usize).copied() == Some(1)
+                    && body.locals.get(*d as usize).is_some_and(|ld| !ld.cell)
+                    && let Some(slot) = fresh_array.get_mut(*d as usize)
+                    && !*slot
+                {
+                    *slot = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let non_view = |body: &Body, base: LocalId| -> bool {
+        let i = base as usize;
+        def_count.get(i).copied() == Some(1)
+            && fresh_array.get(i).copied() == Some(true)
+            && body.locals.get(i).is_some_and(|d| !d.cell)
+    };
     let is_adapted = |body: &Body, base: LocalId| -> Option<Ty> {
+        if non_view(body, base) {
+            return None;
+        }
         let elem = array_elem(&body.locals.get(base as usize)?.ty)?;
         targets.contains(&elem).then_some(elem)
     };

@@ -68,8 +68,14 @@ pub struct Cyclic {
     pub table: Vec<Option<FieldOwner>>,
     /// The fields each layout's traversal follows, by the layout's index.
     followed: HashSet<(FieldOwner, u32)>,
-    /// The lambdas whose closures carry the closure's layout number.
+    /// The lambdas whose closures carry the closure's layout number and
+    /// `TS_TRACED` eagerly at allocation.
     lambdas: HashSet<String>,
+    /// Cyclic-by-property-only lambdas whose captured environments have no
+    /// cyclic fields: allocated with the closure's layout number and without
+    /// `TS_TRACED`, promoted lazily by `closure_note_mutated` if a dynamic
+    /// property or prototype is attached.
+    lazy_lambdas: HashSet<String>,
     /// What `Analysis` holds about tuples and unions, carried here so that
     /// asking where a field keeps its count needs nothing else.
     tagged: HashMap<Ty, Vec<(Ty, crate::ty::SumSlot, u8)>>,
@@ -127,6 +133,10 @@ impl Cyclic {
         self.immutable_ids.contains(&(id as u32))
     }
 
+    pub fn is_traced_iface(&self, view: u32) -> bool {
+        self.traced_ifaces.contains(&view)
+    }
+
     /// Child encoding for the value-guarded promotion barrier on a store to
     /// `(owner, index)`, or `None` where no lazy layout can be written here.
     pub fn store_guard_child(&self, owner: &FieldOwner, index: u32, ty: &Ty) -> Option<u32> {
@@ -140,9 +150,15 @@ impl Cyclic {
         self.id.is_empty()
     }
 
-    /// Whether a closure of this lambda is one the walk goes through.
+    /// Whether a closure of this lambda is eagerly traced at allocation.
     pub fn closure_traced(&self, func: &str) -> bool {
         self.lambdas.contains(func.trim_start_matches('@'))
+    }
+
+    /// Whether a closure of this lambda carries the closure layout id without
+    /// eager `TS_TRACED` (promoted lazily if dynamic properties are attached).
+    pub fn closure_lazy(&self, func: &str) -> bool {
+        self.lazy_lambdas.contains(func.trim_start_matches('@'))
     }
 
     /// Whether the walk goes through a cell holding this type, which is
@@ -2308,6 +2324,17 @@ fn compute_non_escaping_ctors(
                 changed = true;
             }
         }
+        for (cls, info) in &a.classes {
+            if !non_escaping.contains(cls) {
+                continue;
+            }
+            if let Some(base) = info.base.as_deref()
+                && !non_escaping.contains(base)
+            {
+                non_escaping.remove(cls);
+                changed = true;
+            }
+        }
         if !changed {
             break;
         }
@@ -2316,8 +2343,9 @@ fn compute_non_escaping_ctors(
 }
 
 /// Statement positions `(body_idx, block_id, stmt_idx)` that initialize a
-/// freshly allocated `RValue::New` instance along a straight-line pre-escape
-/// prefix (handling constructors that `inline::run` inlined into their caller).
+/// freshly allocated `RValue::New` instance along every pre-escape path
+/// (handling constructors that `inline::run` inlined into their caller,
+/// including branches and optional-parameter merges).
 fn collect_inlined_init_writes(
     a: &Analysis,
     bodies: &[Body],
@@ -2334,17 +2362,7 @@ fn collect_inlined_init_writes(
             continue;
         }
         let defs = count_local_defs(body);
-        let mut pred_count = vec![0u32; body.blocks.len()];
-        if let Some(p) = pred_count.get_mut(ENTRY as usize) {
-            *p += 1;
-        }
-        for blk in &body.blocks {
-            for succ in blk.term.successors() {
-                if let Some(p) = pred_count.get_mut(succ as usize) {
-                    *p += 1;
-                }
-            }
-        }
+        let n_blks = body.blocks.len();
         for (bb, blk) in body.blocks.iter().enumerate() {
             for (si, st) in blk.stmts.iter().enumerate() {
                 let StmtKind::Assign(Place::Local(obj), RValue::New { class: new_cls, .. }) =
@@ -2359,31 +2377,54 @@ fn collect_inlined_init_writes(
                 }
                 let mut aliases: HashSet<LocalId> = HashSet::default();
                 aliases.insert(*obj);
-                let mut cur_bb = bb;
-                let mut start_si = si + 1;
-                let mut visited: HashSet<usize> = HashSet::default();
-                visited.insert(bb);
-                'walk: loop {
-                    let cur_blk = &body.blocks[cur_bb];
-                    for (cur_si, cur_st) in cur_blk.stmts.iter().enumerate().skip(start_si) {
-                        match &cur_st.kind {
-                            StmtKind::Dup(_)
-                            | StmtKind::Drop(_)
-                            | StmtKind::StorageLive(_)
-                            | StmtKind::StorageDead(_) => continue,
-                            StmtKind::Assign(
+                loop {
+                    let mut grew = false;
+                    for block in &body.blocks {
+                        for ast in &block.stmts {
+                            if let StmtKind::Assign(
                                 Place::Local(d),
                                 RValue::Use(
                                     Operand::Copy(Place::Local(src))
                                     | Operand::Move(Place::Local(src)),
                                 ),
-                            ) if aliases.contains(src)
+                            ) = &ast.kind
+                                && aliases.contains(src)
                                 && defs.get(*d as usize).copied() == Some(1)
-                                && body.locals.get(*d as usize).is_some_and(|ld| !ld.cell) =>
+                                && body.locals.get(*d as usize).is_some_and(|ld| !ld.cell)
+                                && aliases.insert(*d)
                             {
-                                aliases.insert(*d);
-                                continue;
+                                grew = true;
                             }
+                        }
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+
+                let mut fresh_in = vec![false; n_blks];
+                let mut escaped_in = vec![false; n_blks];
+                let mut work: Vec<(usize, bool)> = Vec::new();
+                let mut blk_cands: Vec<(usize, usize)> = Vec::new();
+
+                let step_block = |cur_bb: usize,
+                                  start_si: usize,
+                                  record_to: &mut Vec<(usize, usize)>,
+                                  fresh_in: &mut [bool],
+                                  escaped_in: &mut [bool],
+                                  work: &mut Vec<(usize, bool)>| {
+                    let mut escaped = false;
+                    let cur_blk = &body.blocks[cur_bb];
+                    for (cur_si, cur_st) in cur_blk.stmts.iter().enumerate().skip(start_si) {
+                        if escaped {
+                            break;
+                        }
+                        match &cur_st.kind {
+                            StmtKind::Dup(_)
+                            | StmtKind::Drop(_)
+                            | StmtKind::StorageLive(_)
+                            | StmtKind::StorageDead(_) => {}
+                            StmtKind::Assign(Place::Local(d), _) if aliases.contains(d) => {}
                             StmtKind::Assign(
                                 Place::Field { base, owner: FieldOwner::Class(owner_cls), .. },
                                 rv,
@@ -2392,49 +2433,118 @@ fn collect_inlined_init_writes(
                                     || crate::infer::Infer::derives_from(a, new_cls, owner_cls))
                                 && !rvalue_reads_any(rv, &aliases) =>
                             {
-                                init_writes.insert((bi, cur_bb, cur_si));
-                                continue;
+                                record_to.push((cur_bb, cur_si));
                             }
                             StmtKind::Assign(
                                 Place::Local(d),
                                 RValue::Load(Place::Field { base, .. }),
-                            ) if aliases.contains(base) && !aliases.contains(d) => continue,
+                            ) if aliases.contains(base) && !aliases.contains(d) => {}
+                            StmtKind::Assign(
+                                Place::Local(d),
+                                RValue::Call { func: Callee::Static(sym), args },
+                            ) if !aliases.contains(d)
+                                && super_ctor_call_target(a, sym, args, &aliases)
+                                    .is_some_and(|base| non_escaping_ctors.contains(base)) => {}
                             StmtKind::Eval(RValue::Call { func: Callee::Static(sym), args })
                                 if super_ctor_call_target(a, sym, args, &aliases)
-                                    .is_some_and(|base| non_escaping_ctors.contains(base)) =>
-                            {
-                                continue;
-                            }
+                                    .is_some_and(|base| non_escaping_ctors.contains(base)) => {}
                             _ => {
                                 if stmt_mentions_any(cur_st, &aliases) {
-                                    break 'walk;
+                                    escaped = true;
                                 }
                             }
                         }
                     }
-                    match &cur_blk.term {
-                        Term::Goto(next)
-                            if pred_count.get(*next as usize).copied() == Some(1)
-                                && visited.insert(*next as usize) =>
-                        {
-                            cur_bb = *next as usize;
-                            start_si = 0;
+                    let mut push_edge = |succ: usize, esc: bool| {
+                        if succ == bb {
+                            return;
                         }
-                        Term::Call {
-                            func: Callee::Static(sym),
-                            args,
-                            dest: None,
-                            ret,
-                            unwind: None,
-                        } if super_ctor_call_target(a, sym, args, &aliases)
-                            .is_some_and(|base| non_escaping_ctors.contains(base))
-                            && pred_count.get(*ret as usize).copied() == Some(1)
-                            && visited.insert(*ret as usize) =>
-                        {
-                            cur_bb = *ret as usize;
-                            start_si = 0;
+                        if esc {
+                            if !escaped_in[succ] {
+                                escaped_in[succ] = true;
+                                work.push((succ, true));
+                            }
+                        } else if !fresh_in[succ] {
+                            fresh_in[succ] = true;
+                            work.push((succ, false));
                         }
-                        _ => break 'walk,
+                    };
+                    if escaped {
+                        for succ in cur_blk.term.successors() {
+                            push_edge(succ as usize, true);
+                        }
+                    } else {
+                        match &cur_blk.term {
+                            Term::Call {
+                                func: Callee::Static(sym),
+                                args,
+                                dest: None,
+                                ret,
+                                unwind,
+                            } if super_ctor_call_target(a, sym, args, &aliases)
+                                .is_some_and(|base| non_escaping_ctors.contains(base)) =>
+                            {
+                                push_edge(*ret as usize, false);
+                                if let Some(u) = unwind {
+                                    push_edge(*u as usize, true);
+                                }
+                            }
+                            term => {
+                                let dest_touches = match term {
+                                    Term::Call { dest: Some(p), .. }
+                                    | Term::Await { dest: Some(p), .. } => match p {
+                                        Place::Local(l) => aliases.contains(l),
+                                        other => place_reads_any(other, &aliases),
+                                    },
+                                    _ => false,
+                                };
+                                let term_escaped = dest_touches
+                                    || terminator_reads(term)
+                                        .into_iter()
+                                        .any(|l| aliases.contains(&l));
+                                for succ in term.successors() {
+                                    push_edge(succ as usize, term_escaped);
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let mut start_writes: Vec<(usize, usize)> = Vec::new();
+                step_block(
+                    bb,
+                    si + 1,
+                    &mut start_writes,
+                    &mut fresh_in,
+                    &mut escaped_in,
+                    &mut work,
+                );
+                for (cur_bb, cur_si) in start_writes {
+                    init_writes.insert((bi, cur_bb, cur_si));
+                }
+                while let Some((cur_bb, is_esc)) = work.pop() {
+                    if is_esc {
+                        for succ in body.blocks[cur_bb].term.successors() {
+                            let s = succ as usize;
+                            if s != bb && !escaped_in[s] {
+                                escaped_in[s] = true;
+                                work.push((s, true));
+                            }
+                        }
+                    } else {
+                        step_block(
+                            cur_bb,
+                            0,
+                            &mut blk_cands,
+                            &mut fresh_in,
+                            &mut escaped_in,
+                            &mut work,
+                        );
+                    }
+                }
+                for (cur_bb, cur_si) in blk_cands {
+                    if fresh_in[cur_bb] && !escaped_in[cur_bb] {
+                        init_writes.insert((bi, cur_bb, cur_si));
                     }
                 }
             }
@@ -2699,7 +2809,7 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
                         &mut written_class_rest,
                         &mut raw_shape_rest,
                     );
-                    if let Place::Field { owner, .. } = p {
+                    if let Place::Field { base, owner, .. } = p {
                         match owner {
                             FieldOwner::Shape(s) => {
                                 mutated_shapes.insert(*s);
@@ -2726,7 +2836,14 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
                                 }
                             }
                             FieldOwner::Class(c) => {
-                                mutated_classes_outside_ctor.insert(c.clone());
+                                let is_ctor_self_write = ctor_cls.is_some_and(|cc| {
+                                    (cc == c || crate::infer::Infer::derives_from(a, cc, c))
+                                        && body_ctor_aliases
+                                            .is_some_and(|al| al.contains(base))
+                                });
+                                if !is_ctor_self_write {
+                                    mutated_classes_outside_ctor.insert(c.clone());
+                                }
                             }
                             _ => {}
                         }
@@ -2956,6 +3073,7 @@ struct CandidatePass {
     cyclic: Vec<bool>,
     candidate: HashSet<FieldOwner>,
     traced_lambdas: HashSet<String>,
+    lazy_lambdas: HashSet<String>,
 }
 
 fn compute_candidates(
@@ -3217,6 +3335,7 @@ fn compute_candidates(
     let cyclic: Vec<bool> = (0..n_orig).map(|x| comp.size[comp.of[x]] > 1 || out[x].contains(&x)).collect();
     let mut candidate: HashSet<FieldOwner> = HashSet::default();
     let mut traced_lambdas: HashSet<String> = HashSet::default();
+    let mut lazy_lambdas: HashSet<String> = HashSet::default();
     for (x, node) in nodes.iter().enumerate() {
         if !cyclic[x] {
             continue;
@@ -3226,11 +3345,23 @@ fn compute_candidates(
                 candidate.insert(o.clone());
             }
             Node::Lambda(f) => {
-                traced_lambdas.insert(names[*f as usize].clone());
+                // A lambda whose environment has no cyclic captures has
+                // out-degree 0 in the cycle graph unless a dynamic property or
+                // prototype is attached at runtime, which promotes it to
+                // `TS_TRACED` via `closure_note_mutated`.
+                let env_cyclic = env_of
+                    .get(f)
+                    .and_then(|r| index.get(&Node::Layout(FieldOwner::Env(*r))))
+                    .is_some_and(|&env_id| cyclic[env_id]);
+                if env_cyclic {
+                    traced_lambdas.insert(names[*f as usize].clone());
+                } else {
+                    lazy_lambdas.insert(names[*f as usize].clone());
+                }
             }
         }
     }
-    if !traced_lambdas.is_empty() {
+    if !traced_lambdas.is_empty() || !lazy_lambdas.is_empty() {
         candidate.insert(FieldOwner::Closure);
     }
     // A candidate class makes its whole family one: an object is buffered by
@@ -3273,6 +3404,7 @@ fn compute_candidates(
         cyclic,
         candidate,
         traced_lambdas,
+        lazy_lambdas,
     }
 }
 
@@ -3355,8 +3487,12 @@ pub fn analyse(
         let owner = match &full.nodes[x] {
             Node::Layout(o) => o.clone(),
             Node::Lambda(f) => {
-                // The closure's traversal always goes on to its environment.
-                if let Some(r) = full.env_of.get(f) {
+                // Only promote a lambda's environment into `traced` if the
+                // environment itself is a cyclic candidate (lazy closures with
+                // acyclic environments do not need traced environments).
+                if let Some(r) = full.env_of.get(f)
+                    && full.candidate.contains(&FieldOwner::Env(*r))
+                {
                     traced.insert(FieldOwner::Env(*r));
                 }
                 continue;
@@ -3501,9 +3637,11 @@ pub fn analyse(
 
     // A shape keeps the number a discriminated union already writes into the
     // `kind` word, so the tag and the trace table read the same field.
-    // Anything else takes a number past every shape.
+    // Anything else takes a number past every shape (and at least 1 so
+    // `FieldOwner::Closure` never collides with unnumbered `id == 0` in
+    // `mark_traced_plain_fields`).
     let mut id: HashMap<FieldOwner, u32> = HashMap::default();
-    let mut next = a.layout_ids();
+    let mut next = a.layout_ids().max(1);
     let mut rest: Vec<FieldOwner> = Vec::new();
     for o in &traced {
         match a.layout_id(o) {
@@ -3561,6 +3699,7 @@ pub fn analyse(
         table,
         followed,
         lambdas: full.traced_lambdas,
+        lazy_lambdas: full.lazy_lambdas,
         tagged,
         tuple_of: a.tuple_shape.clone(),
         union_members,

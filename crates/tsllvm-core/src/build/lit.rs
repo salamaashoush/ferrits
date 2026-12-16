@@ -1550,6 +1550,93 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// Whether a field of type `(src, src_repr)` can be directly converted and
+    /// copied into a target field of type `(dst, dst_repr)` without runtime
+    /// narrowing or recursive shape reconstruction.
+    fn direct_shape_field_ok(&self, src: &Ty, src_repr: Repr, dst: &Ty, dst_repr: Repr) -> bool {
+        if matches!(src, Ty::Never | Ty::Void | Ty::Error)
+            || matches!(dst, Ty::Never | Ty::Void | Ty::Error)
+        {
+            return false;
+        }
+        if src.is_num() && dst.is_num() && src_repr == Repr::F64 && dst_repr == Repr::Int {
+            return false;
+        }
+        if matches!(dst.inner(), Ty::Unknown | Ty::Any) {
+            return self.can_widen_to_unknown(src);
+        }
+        if matches!(src.inner(), Ty::Unknown | Ty::Any | Ty::Sum(_)) {
+            return src == dst;
+        }
+        if src == dst {
+            return true;
+        }
+        if src.is_num() && !src.is_opt() && *dst == Ty::Num {
+            return true;
+        }
+        if matches!(src, Ty::StrLit(_) | Ty::StrSet(_)) && *dst == Ty::Str {
+            return true;
+        }
+        if matches!(src, Ty::BoolLit(_)) && *dst == Ty::Bool {
+            return true;
+        }
+        !matches!(src.inner(), Ty::Fn(_) | Ty::Tuple(_))
+            && !matches!(dst.inner(), Ty::Awaitable(_) | Ty::OpenTuple(_) | Ty::ArrayMin(..))
+            && src.assignable_to(dst)
+    }
+
+    /// Whether a closed boxed `Ty::Shape(src)` can be directly copied into
+    /// `Ty::Shape(dst)` via `Place::Field` loads and `RValue::Object`, skipping
+    /// `TsMap` round-tripping and `described_member_read`.
+    fn can_direct_copy_shape(
+        &self,
+        src: u32,
+        dst: u32,
+        dst_keeps_rest: bool,
+        dst_has_log: bool,
+    ) -> bool {
+        let (Some(src_sh), Some(dst_sh)) =
+            (self.a.shapes.get(src as usize), self.a.shapes.get(dst as usize))
+        else {
+            return false;
+        };
+        if src_sh.iface
+            || self.may_hold_rest(src)
+            || self.a.widened.get(&src).is_some_and(|w| !w.is_empty())
+        {
+            return false;
+        }
+        if dst_keeps_rest
+            && (src_sh.null_proto || src_sh.fields.iter().any(|sf| dst_sh.field(&sf.name).is_none()))
+        {
+            return false;
+        }
+        if dst_has_log
+            && (src_sh.key_conflict
+                || crate::infer::shape_log(self.a, src).is_some()
+                || crate::infer::shape_order_slot(self.a, src).is_some())
+        {
+            return false;
+        }
+        if !dst_sh.fields.is_empty()
+            && !dst_sh.fields.iter().any(|df| src_sh.field(&df.name).is_some())
+        {
+            return false;
+        }
+        dst_sh.fields.iter().all(|df| {
+            if src_sh.accessor(true, &df.name).is_some() {
+                return false;
+            }
+            match src_sh.field(&df.name) {
+                Some((_, sf)) => {
+                    !sf.may_be_absent()
+                        && self.direct_shape_field_ok(&sf.ty, sf.repr, &df.ty, df.repr)
+                }
+                None => df.may_be_absent(),
+            }
+        })
+    }
+
     fn unknown_shape_read(&mut self, value: &Operand, shape: u32, want: &Ty) -> R<()> {
         let has_ifaces = self
             .all_described_ids()
@@ -1613,9 +1700,21 @@ impl<'a> Builder<'a> {
         // When the target layout needs neither `rest` nor a key-order log,
         // boxed shapes and `by_record` classes can be read straight off the
         // described box via `described_member_read` in one shared block
-        // instead of allocating a throwaway `TsMap`.
-        let direct_desc_ok = crate::infer::shape_rest_slot(self.a, shape).is_none()
-            && crate::infer::shape_log(self.a, shape).is_none();
+        // instead of allocating a throwaway `TsMap`. Closed source shapes
+        // whose fields copy directly into a small target layout skip even
+        // `described_member_read` (and `TsMap` round-tripping when the target
+        // keeps a key-order log or rest slot) via direct `Place::Field` loads.
+        let dst_sh = self.a.shapes.get(shape as usize).cloned();
+        let dst_keeps_rest = crate::infer::shape_rest_slot(self.a, shape).is_some();
+        let dst_has_log = crate::infer::shape_log(self.a, shape).is_some();
+        let direct_desc_ok = !dst_keeps_rest && !dst_has_log;
+        let direct_dst_ok = dst_sh.as_ref().is_some_and(|sh| {
+            !sh.iface
+                && sh.fields.len() <= 8
+                && sh.index_value.is_none()
+                && (crate::infer::shape_order_slot(self.a, shape).is_none() || sh.fields.len() <= 1)
+        });
+        const MAX_DIRECT_SHAPE_ARMS: usize = 8;
         let functions = self
             .all_described_ids()
             .any(|(_, t)| self.desc_allowed(t) && matches!(t, Ty::Fn(_)))
@@ -1651,6 +1750,7 @@ impl<'a> Builder<'a> {
             from.iter()
                 .any(|f| matches!(f, Ty::Class(base) if base == c || self.a.descends(c, base)))
         };
+        let mut direct_shape_arms: Vec<(i64, u32)> = Vec::new();
         let mut from_desc_ids: Vec<i64> = Vec::new();
         let mut fallback_shapes = false;
         let mut fallback_records = false;
@@ -1659,8 +1759,13 @@ impl<'a> Builder<'a> {
                 continue;
             }
             match ty {
-                Ty::Shape(i) if *i != shape => {
-                    if direct_desc_ok && self.can_direct_shape_read(*i, shape) {
+                Ty::Shape(i) if *i != shape && !self.a.same_shape_layout(*i, shape) => {
+                    if direct_dst_ok
+                        && direct_shape_arms.len() < MAX_DIRECT_SHAPE_ARMS
+                        && self.can_direct_copy_shape(*i, shape, dst_keeps_rest, dst_has_log)
+                    {
+                        direct_shape_arms.push((did, *i));
+                    } else if direct_desc_ok && self.can_direct_shape_read(*i, shape) {
                         from_desc_ids.push(did);
                     } else {
                         fallback_shapes = true;
@@ -1678,8 +1783,9 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
-        let from_desc_bb = if !from_desc_ids.is_empty() {
-            let from_desc = self.fresh();
+        let from_desc_bb = (!from_desc_ids.is_empty()).then(|| self.fresh());
+        let mut direct_shape_plan: Vec<(u32, BlockId)> = Vec::new();
+        if !direct_shape_arms.is_empty() || from_desc_bb.is_some() {
             let tag = self.into_temp(RValue::SumTag(cur.clone()), Ty::Num, Repr::Int);
             let boxed_tag = Operand::Const(Const::Int(i64::from(self.desc_tag(&Ty::Unknown))));
             let is_desc = self.into_temp(RValue::Binary(BinOp::Eq, tag, boxed_tag), Ty::Bool, Repr::Int);
@@ -1693,14 +1799,21 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: both, then: read_desc, else_: after_desc });
             self.start(read_desc);
             let id = self.into_temp(RValue::DescId(cur.clone()), Ty::Num, Repr::Int);
-            let arms: Vec<(Const, BlockId)> =
-                from_desc_ids.into_iter().map(|did| (Const::Int(did), from_desc)).collect();
+            let mut arms: Vec<(Const, BlockId)> =
+                Vec::with_capacity(direct_shape_arms.len() + from_desc_ids.len());
+            for (did, src) in direct_shape_arms {
+                let bb = self.fresh();
+                arms.push((Const::Int(did), bb));
+                direct_shape_plan.push((src, bb));
+            }
+            if let Some(from_desc) = from_desc_bb {
+                for did in from_desc_ids {
+                    arms.push((Const::Int(did), from_desc));
+                }
+            }
             self.terminate(Term::Switch { scrutinee: id, arms, default: after_desc });
             self.start(after_desc);
-            Some(from_desc)
-        } else {
-            None
-        };
+        }
         // An object of another type that has the fields, a class instance
         // or a wider layout, read into this one through the record of its
         // fields: the record reader above is this layout's one reader, where a
@@ -1772,6 +1885,59 @@ impl<'a> Builder<'a> {
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Unreachable);
+        if let Some(dst_sh) = dst_sh.as_ref() {
+            for (src, arm_bb) in direct_shape_plan {
+                self.start(arm_bb);
+                let src_ty = Ty::Shape(src);
+                let src_sh = self.a.shapes[src as usize].clone();
+                let raw = RValue::SumGet {
+                    value: cur.clone(),
+                    ty: src_ty.clone(),
+                    slot: crate::ty::SumSlot::Desc,
+                };
+                let src_obj = self.into_temp(raw, src_ty, Repr::F64);
+                let src_base = src_obj.local().expect("materialised shape");
+                let mut fields = Vec::with_capacity(dst_sh.fields.len());
+                let mut present = crate::mir::Presence::default();
+                for (dst_idx, df) in dst_sh.fields.iter().enumerate() {
+                    if let Some((src_idx, sf)) = src_sh.field(&df.name) {
+                        let load = RValue::Load(Place::Field {
+                            base: src_base,
+                            index: src_idx as u32,
+                            owner: FieldOwner::Shape(src),
+                        });
+                        let (rv, t, r) = self.convert(load, sf.ty.clone(), sf.repr, &df.ty, df.repr);
+                        let val = self.materialise(rv, t, r);
+                        fields.push(val);
+                        present.set(dst_idx);
+                    } else {
+                        fields.push(zero_of(&df.ty, df.repr));
+                    }
+                }
+                if dst_has_log {
+                    let steps: Vec<crate::mir::LogStep> = crate::build::json_key_order(&src_sh)
+                        .into_iter()
+                        .filter_map(|name| {
+                            dst_sh
+                                .fields
+                                .iter()
+                                .position(|df| df.name == name)
+                                .map(|i| crate::mir::LogStep::Key(i as u32))
+                        })
+                        .collect();
+                    present.log = Some(steps);
+                }
+                let made = RValue::Object {
+                    shape,
+                    fields,
+                    present,
+                    spread: Vec::new(),
+                    on_stack: false,
+                };
+                let built = self.into_temp(made, want.clone(), Repr::F64);
+                self.terminate(Term::Return(Some(built)));
+            }
+        }
         if let Some(from_desc) = from_desc_bb {
             self.start(from_desc);
             let built = self.shape_from(shape, None, |b, field| {

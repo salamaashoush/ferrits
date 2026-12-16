@@ -4040,27 +4040,36 @@ impl<'a> Infer<'a> {
                                 );
                             }
                         } else if let Some(s) = sym
-                            && let Expression::ObjectExpression(obj) = inner
                             && matches!(
                                 unit.semantic.nodes().parent_kind(local_id),
                                 AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const
                             )
                         {
-                            match self.inspect_object_iter(f, obj, &single_shot_decls) {
-                                ObjIterStatus::SingleShot(fn_node) => {
+                            let status = match inner {
+                                Expression::ObjectExpression(obj) => {
+                                    Some(self.inspect_object_iter(f, obj, &single_shot_decls))
+                                }
+                                Expression::CallExpression(call) => {
+                                    self.classify_call_iter(f, call, 0, &single_shot_decls)
+                                }
+                                _ => None,
+                            };
+                            match status {
+                                Some(ObjIterStatus::SingleShot(fn_node)) => {
                                     self.a.single_shot_iter_fns.insert(fn_node);
                                     single_shot_const_syms.insert(s);
-                                    if let Some(Ty::Shape(sid) | Ty::Iface(sid)) = self.a.ty.get(&obj.node_id()) {
+                                    if let Some(Ty::Shape(sid) | Ty::Iface(sid)) = self.a.ty.get(&inner.node_id()) {
                                         self.a.single_shot_protos.insert(format!("shape:{sid}"));
                                     }
                                 }
-                                ObjIterStatus::NonSingleShot => {
+                                Some(ObjIterStatus::NonSingleShot) => {
                                     non_single_shot_const_syms.insert(s);
                                 }
-                                ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread }
-                                    if !spread_syms.is_empty() =>
+                                Some(ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread })
+                                    if !spread_syms.is_empty()
+                                        && (matches!(inner, Expression::ObjectExpression(_)) || !has_unknown_spread) =>
                                 {
-                                    const_obj_spreads.push((s, obj.node_id(), spread_syms, has_unknown_spread));
+                                    const_obj_spreads.push((s, inner.node_id(), spread_syms, has_unknown_spread));
                                 }
                                 _ => {}
                             }
@@ -4085,6 +4094,18 @@ impl<'a> Infer<'a> {
                                     proto_spreads.push((pc, None, spread_syms, has_unknown_spread));
                                 }
                             }
+                        } else if let Expression::CallExpression(call) = inner {
+                            self.classify_proto_call(
+                                f,
+                                call,
+                                &pc,
+                                None,
+                                0,
+                                &single_shot_decls,
+                                &mut single_shot_const_syms,
+                                &mut non_single_shot_const_syms,
+                                &mut proto_spreads,
+                            );
                         }
                     }
                     _ => {}
@@ -4826,6 +4847,136 @@ impl<'a> Infer<'a> {
         self.file = save_file;
     }
 
+    fn classify_expr_iter(
+        &self,
+        file: FileId,
+        expr: &'a Expression<'a>,
+        depth: u8,
+        single_shot_decls: &HashSet<(FileId, NodeId)>,
+    ) -> Option<ObjIterStatus> {
+        if depth > 6 {
+            return None;
+        }
+        match crate::infer::cast_inner(expr) {
+            Expression::ObjectExpression(obj) => {
+                Some(self.inspect_object_iter(file, obj, single_shot_decls))
+            }
+            Expression::Identifier(id) => {
+                let s = self.sym_in_file(file, id)?;
+                Some(ObjIterStatus::NoOwnIter {
+                    spread_syms: vec![s],
+                    has_unknown_spread: false,
+                })
+            }
+            Expression::CallExpression(c) => {
+                self.classify_call_iter(file, c, depth, single_shot_decls)
+            }
+            _ => None,
+        }
+    }
+
+    fn classify_call_iter(
+        &self,
+        file: FileId,
+        call: &'a CallExpression<'a>,
+        depth: u8,
+        single_shot_decls: &HashSet<(FileId, NodeId)>,
+    ) -> Option<ObjIterStatus> {
+        if depth > 6 {
+            return None;
+        }
+        if let Some((p_id, descs)) = create_argument(call) {
+            if let Some(desc_map) = descs {
+                for p in &desc_map.properties {
+                    let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
+                    if super::member_name(&self.a, &pr.key).as_deref() == Some(crate::infer::ITERATOR) {
+                        return Some(
+                            if let Expression::ObjectExpression(d) = pr.value.without_parentheses()
+                                && let Some(fn_node) =
+                                    self.inspect_descriptor_iter(file, d, single_shot_decls)
+                            {
+                                ObjIterStatus::SingleShot(fn_node)
+                            } else {
+                                ObjIterStatus::NonSingleShot
+                            },
+                        );
+                    }
+                }
+            }
+            return self.sym_in_file(file, p_id).map(|psym| ObjIterStatus::NoOwnIter {
+                spread_syms: vec![psym],
+                has_unknown_spread: false,
+            });
+        }
+        if is_object_define_properties(call) {
+            if let Some(desc_expr) = call.arguments.get(1).and_then(|a| a.as_expression())
+                && let Expression::ObjectExpression(desc_map) = desc_expr.without_parentheses()
+            {
+                for p in &desc_map.properties {
+                    let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
+                    if super::member_name(&self.a, &pr.key).as_deref() == Some(crate::infer::ITERATOR) {
+                        return Some(
+                            if let Expression::ObjectExpression(d) = pr.value.without_parentheses()
+                                && let Some(fn_node) =
+                                    self.inspect_descriptor_iter(file, d, single_shot_decls)
+                            {
+                                ObjIterStatus::SingleShot(fn_node)
+                            } else {
+                                ObjIterStatus::NonSingleShot
+                            },
+                        );
+                    }
+                }
+            }
+            let base_expr = call.arguments.first().and_then(|a| a.as_expression())?;
+            return self.classify_expr_iter(file, base_expr, depth + 1, single_shot_decls);
+        }
+        if is_object_assign(call) {
+            let mut spreads = Vec::new();
+            let mut has_unknown = false;
+            let mut own: Option<Option<NodeId>> = None;
+            for arg in &call.arguments {
+                let Some(e) = arg.as_expression() else {
+                    has_unknown = true;
+                    continue;
+                };
+                match self.classify_expr_iter(file, e, depth + 1, single_shot_decls) {
+                    Some(ObjIterStatus::SingleShot(fn_node)) => {
+                        spreads.clear();
+                        has_unknown = false;
+                        own = Some(Some(fn_node));
+                    }
+                    Some(ObjIterStatus::NonSingleShot) => {
+                        spreads.clear();
+                        has_unknown = false;
+                        own = Some(None);
+                    }
+                    Some(ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread }) => {
+                        spreads.extend(spread_syms);
+                        has_unknown |= has_unknown_spread;
+                    }
+                    None => {
+                        has_unknown = true;
+                    }
+                }
+            }
+            return Some(match own {
+                Some(Some(fn_node)) if spreads.is_empty() && !has_unknown => {
+                    ObjIterStatus::SingleShot(fn_node)
+                }
+                Some(None) => ObjIterStatus::NonSingleShot,
+                _ => ObjIterStatus::NoOwnIter {
+                    spread_syms: spreads,
+                    has_unknown_spread: has_unknown,
+                },
+            });
+        }
+        if let Some((fn_file, ret_expr)) = self.helper_call_return_expr(file, call) {
+            return self.classify_expr_iter(fn_file, ret_expr, depth + 1, single_shot_decls);
+        }
+        None
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn classify_proto_call(
         &mut self,
@@ -4839,210 +4990,27 @@ impl<'a> Infer<'a> {
         non_single_shot_const_syms: &mut HashSet<SymbolId>,
         proto_spreads: &mut Vec<(String, Option<SymbolId>, Vec<SymbolId>, bool)>,
     ) {
-        if depth > 4 {
+        let Some(status) = self.classify_call_iter(file, call, depth, single_shot_decls) else {
             return;
-        }
-        if let Some((p_id, descs)) = create_argument(call) {
-            if let Some(desc_map) = descs {
-                for p in &desc_map.properties {
-                    let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
-                    if super::member_name(&self.a, &pr.key).as_deref() == Some(crate::infer::ITERATOR) {
-                        if let Expression::ObjectExpression(d) = pr.value.without_parentheses()
-                            && let Some(fn_node) =
-                                self.inspect_descriptor_iter(file, d, single_shot_decls)
-                        {
-                            self.a.single_shot_iter_fns.insert(fn_node);
-                            self.a.single_shot_protos.insert(pclass.to_string());
-                            if let Some(s) = sym {
-                                single_shot_const_syms.insert(s);
-                            }
-                        } else {
-                            self.a.non_single_shot_iter_protos.insert(pclass.to_string());
-                            if let Some(s) = sym {
-                                non_single_shot_const_syms.insert(s);
-                            }
-                        }
-                        return;
-                    }
+        };
+        match status {
+            ObjIterStatus::SingleShot(fn_node) => {
+                self.a.single_shot_iter_fns.insert(fn_node);
+                self.a.single_shot_protos.insert(pclass.to_string());
+                if let Some(s) = sym {
+                    single_shot_const_syms.insert(s);
                 }
             }
-            if let Some(psym) = self.sym_in_file(file, p_id) {
-                proto_spreads.push((pclass.to_string(), sym, vec![psym], false));
-            }
-            return;
-        }
-        if is_object_define_properties(call) {
-            if let Some(desc_expr) = call.arguments.get(1).and_then(|a| a.as_expression())
-                && let Expression::ObjectExpression(desc_map) = desc_expr.without_parentheses()
-            {
-                for p in &desc_map.properties {
-                    let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
-                    if super::member_name(&self.a, &pr.key).as_deref() == Some(crate::infer::ITERATOR) {
-                        if let Expression::ObjectExpression(d) = pr.value.without_parentheses()
-                            && let Some(fn_node) =
-                                self.inspect_descriptor_iter(file, d, single_shot_decls)
-                        {
-                            self.a.single_shot_iter_fns.insert(fn_node);
-                            self.a.single_shot_protos.insert(pclass.to_string());
-                            if let Some(s) = sym {
-                                single_shot_const_syms.insert(s);
-                            }
-                        } else {
-                            self.a.non_single_shot_iter_protos.insert(pclass.to_string());
-                            if let Some(s) = sym {
-                                non_single_shot_const_syms.insert(s);
-                            }
-                        }
-                        return;
-                    }
+            ObjIterStatus::NonSingleShot => {
+                self.a.non_single_shot_iter_protos.insert(pclass.to_string());
+                if let Some(s) = sym {
+                    non_single_shot_const_syms.insert(s);
                 }
             }
-            if let Some(base_expr) = call.arguments.first().and_then(|a| a.as_expression()) {
-                match crate::infer::cast_inner(base_expr) {
-                    Expression::ObjectExpression(obj) => {
-                        match self.inspect_object_iter(file, obj, single_shot_decls) {
-                            ObjIterStatus::SingleShot(fn_node) => {
-                                self.a.single_shot_iter_fns.insert(fn_node);
-                                self.a.single_shot_protos.insert(pclass.to_string());
-                                if let Some(s) = sym {
-                                    single_shot_const_syms.insert(s);
-                                }
-                            }
-                            ObjIterStatus::NonSingleShot => {
-                                self.a.non_single_shot_iter_protos.insert(pclass.to_string());
-                                if let Some(s) = sym {
-                                    non_single_shot_const_syms.insert(s);
-                                }
-                            }
-                            ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
-                                proto_spreads.push((
-                                    pclass.to_string(),
-                                    sym,
-                                    spread_syms,
-                                    has_unknown_spread,
-                                ));
-                            }
-                        }
-                    }
-                    Expression::CallExpression(base_c) => {
-                        self.classify_proto_call(
-                            file,
-                            base_c,
-                            pclass,
-                            sym,
-                            depth + 1,
-                            single_shot_decls,
-                            single_shot_const_syms,
-                            non_single_shot_const_syms,
-                            proto_spreads,
-                        );
-                    }
-                    _ => {}
+            ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
+                if !spread_syms.is_empty() || has_unknown_spread {
+                    proto_spreads.push((pclass.to_string(), sym, spread_syms, has_unknown_spread));
                 }
-            }
-            return;
-        }
-        if is_object_assign(call) {
-            let mut spreads = Vec::new();
-            let mut has_unknown = false;
-            let mut own: Option<Option<NodeId>> = None;
-            for arg in &call.arguments {
-                let Some(e) = arg.as_expression() else { continue };
-                match crate::infer::cast_inner(e) {
-                    Expression::ObjectExpression(obj) => {
-                        match self.inspect_object_iter(file, obj, single_shot_decls) {
-                            ObjIterStatus::SingleShot(fn_node) => {
-                                spreads.clear();
-                                has_unknown = false;
-                                own = Some(Some(fn_node));
-                            }
-                            ObjIterStatus::NonSingleShot => {
-                                spreads.clear();
-                                has_unknown = false;
-                                own = Some(None);
-                            }
-                            ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
-                                spreads.extend(spread_syms);
-                                has_unknown |= has_unknown_spread;
-                            }
-                        }
-                    }
-                    Expression::CallExpression(c) if create_argument(c).is_some() => {
-                        if let Some((p_id, _)) = create_argument(c)
-                            && let Some(psym) = self.sym_in_file(file, p_id)
-                        {
-                            spreads.push(psym);
-                        }
-                    }
-                    Expression::Identifier(id) => {
-                        if let Some(s) = self.sym_in_file(file, id) {
-                            spreads.push(s);
-                        } else {
-                            has_unknown = true;
-                        }
-                    }
-                    _ => {
-                        has_unknown = true;
-                    }
-                }
-            }
-            match own {
-                Some(Some(fn_node)) if spreads.is_empty() && !has_unknown => {
-                    self.a.single_shot_iter_fns.insert(fn_node);
-                    self.a.single_shot_protos.insert(pclass.to_string());
-                    if let Some(s) = sym {
-                        single_shot_const_syms.insert(s);
-                    }
-                }
-                Some(None) => {
-                    self.a.non_single_shot_iter_protos.insert(pclass.to_string());
-                    if let Some(s) = sym {
-                        non_single_shot_const_syms.insert(s);
-                    }
-                }
-                _ if !spreads.is_empty() || has_unknown => {
-                    proto_spreads.push((pclass.to_string(), sym, spreads, has_unknown));
-                }
-                _ => {}
-            }
-            return;
-        }
-        if let Some((fn_file, ret_expr)) = self.helper_call_return_expr(file, call) {
-            match crate::infer::cast_inner(ret_expr) {
-                Expression::ObjectExpression(obj) => {
-                    match self.inspect_object_iter(fn_file, obj, single_shot_decls) {
-                        ObjIterStatus::SingleShot(fn_node) => {
-                            self.a.single_shot_iter_fns.insert(fn_node);
-                            self.a.single_shot_protos.insert(pclass.to_string());
-                            if let Some(s) = sym {
-                                single_shot_const_syms.insert(s);
-                            }
-                        }
-                        ObjIterStatus::NonSingleShot => {
-                            self.a.non_single_shot_iter_protos.insert(pclass.to_string());
-                            if let Some(s) = sym {
-                                non_single_shot_const_syms.insert(s);
-                            }
-                        }
-                        ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
-                            proto_spreads.push((pclass.to_string(), sym, spread_syms, has_unknown_spread));
-                        }
-                    }
-                }
-                Expression::CallExpression(inner_c) => {
-                    self.classify_proto_call(
-                        fn_file,
-                        inner_c,
-                        pclass,
-                        sym,
-                        depth + 1,
-                        single_shot_decls,
-                        single_shot_const_syms,
-                        non_single_shot_const_syms,
-                        proto_spreads,
-                    );
-                }
-                _ => {}
             }
         }
     }
@@ -5057,104 +5025,27 @@ impl<'a> Infer<'a> {
         non_single_shot_const_syms: &HashSet<SymbolId>,
         sym_to_proto_class: &HashMap<SymbolId, String>,
     ) -> bool {
-        if depth > 4 {
-            return false;
-        }
-        let is_ss_sym = |s: SymbolId| -> bool {
-            let s = self.a.aliased(s);
-            if non_single_shot_const_syms.contains(&s) {
-                return false;
+        match self.classify_call_iter(file, call, depth, single_shot_decls) {
+            Some(ObjIterStatus::SingleShot(_)) => true,
+            Some(ObjIterStatus::NonSingleShot) | None => false,
+            Some(ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread }) => {
+                !has_unknown_spread
+                    && !spread_syms.iter().copied().any(|s| {
+                        let s = self.a.aliased(s);
+                        non_single_shot_const_syms.contains(&s)
+                            || sym_to_proto_class
+                                .get(&s)
+                                .is_some_and(|p| self.a.non_single_shot_iter_protos.contains(p))
+                    })
+                    && spread_syms.iter().copied().any(|s| {
+                        let s = self.a.aliased(s);
+                        single_shot_const_syms.contains(&s)
+                            || sym_to_proto_class
+                                .get(&s)
+                                .is_some_and(|p| self.a.single_shot_protos.contains(p))
+                    })
             }
-            single_shot_const_syms.contains(&s)
-                || sym_to_proto_class
-                    .get(&s)
-                    .is_some_and(|p| self.a.single_shot_protos.contains(p))
-        };
-        if let Some((p_id, descs)) = create_argument(call) {
-            if let Some(desc_map) = descs {
-                for p in &desc_map.properties {
-                    let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
-                    if super::member_name(&self.a, &pr.key).as_deref() == Some(crate::infer::ITERATOR) {
-                        return matches!(
-                            pr.value.without_parentheses(),
-                            Expression::ObjectExpression(d)
-                                if self.inspect_descriptor_iter(file, d, single_shot_decls).is_some()
-                        );
-                    }
-                }
-            }
-            return self.sym_in_file(file, p_id).is_some_and(is_ss_sym);
         }
-        if is_object_assign(call) {
-            let mut saw_ss = false;
-            for arg in &call.arguments {
-                let Some(e) = arg.as_expression() else { return false };
-                match crate::infer::cast_inner(e) {
-                    Expression::ObjectExpression(obj) => {
-                        match self.inspect_object_iter(file, obj, single_shot_decls) {
-                            ObjIterStatus::SingleShot(_) => saw_ss = true,
-                            ObjIterStatus::NonSingleShot => return false,
-                            ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
-                                if has_unknown_spread {
-                                    return false;
-                                }
-                                for s in spread_syms {
-                                    if is_ss_sym(s) {
-                                        saw_ss = true;
-                                    } else if non_single_shot_const_syms.contains(&s) {
-                                        return false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Expression::CallExpression(c) if create_argument(c).is_some() => {
-                        let Some((p_id, _)) = create_argument(c) else { return false };
-                        if self.sym_in_file(file, p_id).is_some_and(is_ss_sym) {
-                            saw_ss = true;
-                        } else {
-                            return false;
-                        }
-                    }
-                    Expression::Identifier(id) => {
-                        let Some(s) = self.sym_in_file(file, id) else { return false };
-                        if is_ss_sym(s) {
-                            saw_ss = true;
-                        } else if non_single_shot_const_syms.contains(&s) {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-            return saw_ss;
-        }
-        if let Some((fn_file, ret_expr)) = self.helper_call_return_expr(file, call) {
-            return match crate::infer::cast_inner(ret_expr) {
-                Expression::ObjectExpression(obj) => {
-                    match self.inspect_object_iter(fn_file, obj, single_shot_decls) {
-                        ObjIterStatus::SingleShot(_) => true,
-                        ObjIterStatus::NonSingleShot => false,
-                        ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
-                            !has_unknown_spread
-                                && !spread_syms.iter().any(|s| non_single_shot_const_syms.contains(s))
-                                && spread_syms.iter().copied().any(is_ss_sym)
-                        }
-                    }
-                }
-                Expression::CallExpression(inner_c) => self.call_produces_single_shot_proto(
-                    fn_file,
-                    inner_c,
-                    depth + 1,
-                    single_shot_decls,
-                    single_shot_const_syms,
-                    non_single_shot_const_syms,
-                    sym_to_proto_class,
-                ),
-                _ => false,
-            };
-        }
-        false
     }
 
     fn record_non_single_shot_ty(&mut self, t: &Ty, may_carry_brand: bool) {

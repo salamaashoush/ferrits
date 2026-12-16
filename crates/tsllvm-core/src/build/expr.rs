@@ -6977,6 +6977,23 @@ impl<'a> Builder<'a> {
         &mut self, kind: crate::infer::ValueProducer, bits: Operand, ty: &Ty, repr: Repr,
         ops: impl FnOnce(&mut Self) -> Operand,
     ) -> R<Operand> {
+        #[derive(PartialEq, Eq, Hash)]
+        enum ValueOpsKey {
+            Num,
+            Bool,
+            Exact(Ty),
+        }
+
+        let value_ops_key = |t: &Ty| -> ValueOpsKey {
+            if t.is_num() && !t.is_opt() {
+                ValueOpsKey::Num
+            } else if t.is_bool() && !t.is_opt() {
+                ValueOpsKey::Bool
+            } else {
+                ValueOpsKey::Exact(t.clone())
+            }
+        };
+
         let views = self.a.value_views.read().unwrap();
         let mut sources = std::collections::BTreeSet::from([ty.clone()]);
         loop {
@@ -6989,7 +7006,40 @@ impl<'a> Builder<'a> {
         drop(views);
         sources.remove(ty);
         sources.remove(&Ty::Never);
-        if sources.is_empty() {
+
+        let ty_key = value_ops_key(ty);
+        let target_first = !matches!(ty, Ty::NumSet(_) | Ty::BoolLit(_))
+            || !sources.iter().any(|s| value_ops_key(s) == ty_key);
+
+        let num_sources = sources.iter().filter(|s| s.is_num() && !s.is_opt()).count();
+        let bool_sources = sources.iter().filter(|s| s.is_bool() && !s.is_opt()).count();
+        let has_ty_num = sources.contains(&Ty::Num);
+        let has_ty_bool = sources.contains(&Ty::Bool);
+
+        let mut seen_keys: HashSet<ValueOpsKey> = HashSet::default();
+        if target_first {
+            seen_keys.insert(ty_key);
+        }
+
+        let mut ordered_sources: Vec<Ty> = Vec::with_capacity(sources.len());
+        if sources.contains(&Ty::Unknown) && seen_keys.insert(value_ops_key(&Ty::Unknown)) {
+            ordered_sources.push(Ty::Unknown);
+        }
+        for source in sources {
+            if !seen_keys.insert(value_ops_key(&source)) {
+                continue;
+            }
+            let canonical = if source.is_num() && !source.is_opt() && (num_sources > 1 || has_ty_num) {
+                Ty::Num
+            } else if source.is_bool() && !source.is_opt() && (bool_sources > 1 || has_ty_bool) {
+                Ty::Bool
+            } else {
+                source
+            };
+            ordered_sources.push(canonical);
+        }
+
+        if ordered_sources.is_empty() {
             let value = self.into_temp(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64);
             let (rv, t, r) = self.convert(RValue::Use(value), ty.clone(), Repr::F64, ty, repr);
             return Ok(self.materialise(rv, t, r));
@@ -6997,7 +7047,18 @@ impl<'a> Builder<'a> {
         let ops = ops(self);
         let result = self.temp(ty.clone(), repr);
         let done = self.fresh();
-        for source in sources {
+        let direct_bb = self.fresh();
+        if target_first {
+            let matches_ty = self.into_temp(
+                RValue::Binary(BinOp::Eq, ops.clone(), Operand::Const(Const::ValueOps(ty.clone()))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let check_sources = self.fresh();
+            self.terminate(Term::If { cond: matches_ty, then: direct_bb, else_: check_sources });
+            self.start(check_sources);
+        }
+        for source in ordered_sources {
             let matches = self.into_temp(RValue::Binary(BinOp::Eq, ops.clone(),
                 Operand::Const(Const::ValueOps(source.clone()))), Ty::Bool, Repr::Int);
             let convert = self.fresh();
@@ -7061,6 +7122,8 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(done));
             self.start(next);
         }
+        self.terminate(Term::Goto(direct_bb));
+        self.start(direct_bb);
         let (value, _, _) = self.convert(RValue::FromBits(bits, ty.clone()), ty.clone(), Repr::F64, ty, repr);
         self.emit(StmtKind::Assign(Place::Local(result), value));
         self.terminate(Term::Goto(done));

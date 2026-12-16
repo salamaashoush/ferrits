@@ -1490,7 +1490,13 @@ impl Analysis {
 
     fn fn_is_single_shot_iterable(&self, sig: &crate::ty::FnTy) -> bool {
         if let Some(class) = class_constructed(sig) {
-            if self.static_member(&class, ITERATOR).is_some() {
+            let declared_static_iter = |k: &str| -> Option<StaticMember> {
+                match self.static_member(k, ITERATOR) {
+                    Some(StaticMember::Field(owner, _)) if self.shape_classes.contains(&owner) => None,
+                    other => other,
+                }
+            };
+            if declared_static_iter(&class).is_some() {
                 let mut targets: Vec<&str> = self
                     .class_order
                     .iter()
@@ -1500,7 +1506,7 @@ impl Analysis {
                 if targets.is_empty() {
                     targets.push(class.as_str());
                 }
-                return targets.into_iter().all(|k| match self.static_member(k, ITERATOR) {
+                return targets.into_iter().all(|k| match declared_static_iter(k) {
                     Some(StaticMember::Method(mkey)) => self.single_shot_protos.contains(&mkey),
                     Some(StaticMember::Field(owner, _)) => {
                         self.single_shot_protos.contains(&format!("static_field:{owner}"))
@@ -1509,7 +1515,7 @@ impl Analysis {
                 });
             }
             for k in self.class_order.iter().filter(|k| Infer::derives_from(self, k, &class)) {
-                if let Some(member) = self.static_member(k, ITERATOR) {
+                if let Some(member) = declared_static_iter(k) {
                     let ok = match member {
                         StaticMember::Method(mkey) => self.single_shot_protos.contains(&mkey),
                         StaticMember::Field(owner, _) => {
@@ -5160,6 +5166,8 @@ pub(crate) struct DeferredUnion<'a> {
     name: String,
     body: &'a TSType<'a>,
     span: Span,
+    awaits_ifaces: Vec<u32>,
+    awaits_classes: Vec<String>,
 }
 
 pub(crate) struct DeferredJoin {
@@ -6041,6 +6049,8 @@ pub struct Infer<'a> {
     /// the reservation with a callable or dictionary type.
     instantiations: HashMap<InstantiationKey, Ty>,
     erased_instantiations: HashMap<InstantiationKey, Ty>,
+    plain_alias_cache: HashMap<(FileId, String), Ty>,
+    erased_plain_alias_cache: HashMap<(FileId, String), Ty>,
     /// Active generic interface declarations currently on the instantiation
     /// stack `(file, name, reserved_shape_idx)`, used to detect self-expanding
     /// polymorphic towers (`Foo<T>` -> `Wrap<Foo<T>>` -> `Foo<Wrap<...>>`)
@@ -7048,6 +7058,8 @@ fn typed<'a>(
         return_inference_depth: 0,
         instantiations: HashMap::default(),
         erased_instantiations: HashMap::default(),
+        plain_alias_cache: HashMap::default(),
+        erased_plain_alias_cache: HashMap::default(),
         active_generic_shapes: Vec::new(),
         unifying_shape_ifaces: HashSet::default(),
         instances_open: HashMap::default(),
@@ -7387,6 +7399,8 @@ fn typed<'a>(
         }
         inf.lowered_types.clear();
         inf.erased_instantiations.clear();
+        inf.plain_alias_cache.clear();
+        inf.erased_plain_alias_cache.clear();
         if let Some(c) = &mut inf.checked {
             c.reset_round();
         }
@@ -7454,6 +7468,8 @@ fn typed<'a>(
     // own are defined: the shape being merged into has to exist and hold its
     // own fields before anything is added to it.
     inf.apply_augmentations();
+    inf.plain_alias_cache.clear();
+    inf.erased_plain_alias_cache.clear();
     inf.a.file_names = graph.units.iter().map(|u| u.display()).collect();
     inf.a.exports = inf
         .exports

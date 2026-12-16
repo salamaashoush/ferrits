@@ -316,6 +316,15 @@ pub struct Emitter<'a> {
     /// Whether anything called `String.prototype.charCodeAt`, so the inline
     /// ASCII fast-path thunk is written.
     pub used_str_char_code_at: bool,
+    /// Post-body `alwaysinline` lazy-promotion fast-skip helpers.
+    used_promote_unk: bool,
+    used_promote_obj: bool,
+    used_promote_head: bool,
+    /// Post-body `alwaysinline` `Array<unknown>` / `ArrayView` fast-path helpers.
+    used_arr_unk_at: bool,
+    used_arr_unk_store: bool,
+    used_arr_view_get: bool,
+    used_arr_view_set: bool,
     /// Unions whose discriminant table has been emitted.
     union_tables: std::collections::BTreeSet<u32>,
     /// Constants a body asked for while it was being written, which cannot go
@@ -541,6 +550,13 @@ impl<'a> Emitter<'a> {
             used_strings: BTreeSet::new(),
             used_str_index: false,
             used_str_char_code_at: false,
+            used_promote_unk: false,
+            used_promote_obj: false,
+            used_promote_head: false,
+            used_arr_unk_at: false,
+            used_arr_unk_store: false,
+            used_arr_view_get: false,
+            used_arr_view_set: false,
             rc_check: false,
             retains: std::collections::BTreeMap::new(),
             fast_math: false,
@@ -1337,6 +1353,72 @@ impl<'a> Emitter<'a> {
         if self.drains_loop || self.personality_used {
             let protect = self.protect_body();
             m.push_str(&protect);
+        }
+        if !self.cyclic.is_empty() {
+            let trace_len = self.cyclic.table.len();
+            if self.used_promote_unk {
+                self.rt_used("ts_obj_promote_if_cyclic");
+                m.push_str(&promote_unk_thunk(trace_len));
+            }
+            if self.used_promote_obj {
+                self.rt_used("ts_obj_promote_if_cyclic");
+                m.push_str(&promote_obj_thunk(trace_len));
+            }
+            if self.used_promote_head {
+                self.rt_used("ts_obj_promote_if_cyclic");
+                m.push_str(&promote_head_thunk());
+            }
+        }
+        if self.used_arr_unk_at
+            || self.used_arr_unk_store
+            || self.used_arr_view_get
+            || self.used_arr_view_set
+        {
+            self.unwind_attr_used = true;
+            let _ = self.elem_ops_symbol(&Ty::Unknown);
+            let ptr_bytes = self.a.target.ptr_bytes;
+            let counted = self.unknown_counted_tag();
+            let num_inline = self.num_inline();
+            if self.used_arr_unk_at {
+                self.rt_used("ts_array_unknown_at");
+                m.push_str(&arr_unk_get_thunk(
+                    "ts.arr.unk.at",
+                    "ts_array_unknown_at",
+                    ptr_bytes,
+                    counted,
+                    num_inline,
+                ));
+            }
+            if self.used_arr_unk_store {
+                self.rt_used("ts_array_store_unknown");
+                m.push_str(&arr_unk_set_thunk(
+                    "ts.arr.unk.store",
+                    "ts_array_store_unknown",
+                    ptr_bytes,
+                    counted,
+                    num_inline,
+                ));
+            }
+            if self.used_arr_view_get {
+                self.rt_used("ts_array_view_get");
+                m.push_str(&arr_unk_get_thunk(
+                    "ts.arr.view.get",
+                    "ts_array_view_get",
+                    ptr_bytes,
+                    counted,
+                    num_inline,
+                ));
+            }
+            if self.used_arr_view_set {
+                self.rt_used("ts_array_view_set");
+                m.push_str(&arr_unk_set_thunk(
+                    "ts.arr.view.set",
+                    "ts_array_view_set",
+                    ptr_bytes,
+                    counted,
+                    num_inline,
+                ));
+            }
         }
 
         // An array of objects walks its payload through a constant naming the
@@ -2318,6 +2400,13 @@ impl<'a> Emitter<'a> {
             rc_check: self.rc_check,
             used_str_index: self.used_str_index,
             used_str_char_code_at: self.used_str_char_code_at,
+            used_promote_unk: false,
+            used_promote_obj: false,
+            used_promote_head: false,
+            used_arr_unk_at: false,
+            used_arr_unk_store: false,
+            used_arr_view_get: false,
+            used_arr_view_set: false,
             union_tables: std::collections::BTreeSet::new(),
             pending_globals: Vec::new(),
             deferred_globals: std::collections::BTreeMap::new(),
@@ -2399,6 +2488,13 @@ impl<'a> Emitter<'a> {
         self.browser_turn_used |= w.browser_turn_used;
         self.sql_cell_tags_written |= w.sql_cell_tags_written;
         self.unknown_tags_written |= w.unknown_tags_written;
+        self.used_promote_unk |= w.used_promote_unk;
+        self.used_promote_obj |= w.used_promote_obj;
+        self.used_promote_head |= w.used_promote_head;
+        self.used_arr_unk_at |= w.used_arr_unk_at;
+        self.used_arr_unk_store |= w.used_arr_unk_store;
+        self.used_arr_view_get |= w.used_arr_view_get;
+        self.used_arr_view_set |= w.used_arr_view_set;
         self.deferred_globals.extend(w.deferred_globals);
         self.missed_tbaa.extend(w.missed_tbaa);
     }
@@ -3504,11 +3600,14 @@ impl<'a> Emitter<'a> {
         let _ = write!(out,
             "unwrap:\n  %ukind = call i32 @ts_iface_unwrap(ptr %p, ptr %slot)\n  %inner = load ptr, ptr %slot\n  %iplain = icmp eq i32 %ukind, 1\n  br i1 %iplain, label %unwrap.lay, label {non_plain_label}\nunwrap.lay:\n  %ikp = getelementptr inbounds i8, ptr %inner, i64 -4\n  %ik = load i32, ptr %ikp\n  %iid0 = lshr i32 %ik, 8\n  %iid = and i32 %iid0, 524287\n  br label %lay\n"
         );
+        let iface_kind = TS_OBJ_IFACE
+            | (view << 8)
+            | if self.cyclic.is_traced_iface(view) { TS_TRACED } else { 0 };
         if has_rec {
             let _ = write!(out,
                 "unwrap.chk_rec:\n  %irec = icmp eq i32 %ukind, 2\n  br i1 %irec, label %unwrap.rec, label {miss_label}\nunwrap.rec:\n  call void @ts_map_dup(ptr %inner)\n  %rw = call ptr @ts_alloc(i64 {})\n  store ptr %inner, ptr %rw\n  %rtp = getelementptr inbounds %TsIface, ptr %rw, i32 0, i32 1\n  store ptr @{rec_sym}, ptr %rtp\n  %rwk = getelementptr inbounds i8, ptr %rw, i64 -4\n  store i32 {}, ptr %rwk\n  ret ptr %rw\n",
                 self.iface_size(),
-                TS_OBJ_IFACE | (view << 8)
+                iface_kind
             );
         }
         if has_unk {
@@ -3519,13 +3618,13 @@ impl<'a> Emitter<'a> {
                 let _ = write!(out,
                     "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %missing\nunwrap.unk:\n  %ucnt = icmp uge i64 %ptag, {counted}\n  %uptr = {cmp} i64 %pi, 0\n  %uneed = and i1 %uptr, %ucnt\n  br i1 %uneed, label %unwrap.unk.dup, label %unwrap.unk.alloc\nunwrap.unk.dup:\n  call void @{dup}(ptr %p)\n  br label %unwrap.unk.alloc\nunwrap.unk.alloc:\n  %uw = call ptr @ts_alloc(i64 {})\n  store ptr %p, ptr %uw\n  %utp = getelementptr inbounds %TsIface, ptr %uw, i32 0, i32 1\n  store ptr @{unk_sym}, ptr %utp\n  %uwk = getelementptr inbounds i8, ptr %uw, i64 -4\n  store i32 {}, ptr %uwk\n  ret ptr %uw\n",
                     self.iface_size(),
-                    TS_OBJ_IFACE | (view << 8)
+                    iface_kind
                 );
             } else {
                 let _ = write!(out,
                     "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %missing\nunwrap.unk:\n  call void @{dup}(ptr %p)\n  %uw = call ptr @ts_alloc(i64 {})\n  store ptr %p, ptr %uw\n  %utp = getelementptr inbounds %TsIface, ptr %uw, i32 0, i32 1\n  store ptr @{unk_sym}, ptr %utp\n  %uwk = getelementptr inbounds i8, ptr %uw, i64 -4\n  store i32 {}, ptr %uwk\n  ret ptr %uw\n",
                     self.iface_size(),
-                    TS_OBJ_IFACE | (view << 8)
+                    iface_kind
                 );
             }
         }
@@ -3539,7 +3638,7 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(out, "  %target = phi ptr {}", obj_phis.join(", "));
             let _ = write!(out, "  call void @ts_obj_dup(ptr %target)\n  %w = call ptr @ts_alloc(i64 {})\n  store ptr %target, ptr %w\n", self.iface_size());
             out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  store ptr %table, ptr %tp\n");
-            let _ = write!(out, "  %wk = getelementptr inbounds i8, ptr %w, i64 -4\n  store i32 {}, ptr %wk\n  ret ptr %w\n", TS_OBJ_IFACE | (view << 8));
+            let _ = write!(out, "  %wk = getelementptr inbounds i8, ptr %w, i64 -4\n  store i32 {}, ptr %wk\n  ret ptr %w\n", iface_kind);
         }
         out.push_str("self:\n  call void @ts_obj_dup(ptr %p)\n  ret ptr %p\n");
         out.push_str("missing:\n  call void @ts_view_missing(ptr %p)\n  unreachable\n}\n");
@@ -3556,7 +3655,9 @@ impl<'a> Emitter<'a> {
     fn recast_function(&mut self, from: u32, to: u32, arms: &[(String, String)], fallback: &str) -> String {
         self.rt_used("ts_alloc");
         let size = self.iface_size();
-        let kind = TS_OBJ_IFACE | (to << 8);
+        let kind = TS_OBJ_IFACE
+            | (to << 8)
+            | if self.cyclic.is_traced_iface(to) { TS_TRACED } else { 0 };
         let mut out = format!("\ndefine internal ptr @ts.recast.{from}.{to}(ptr %w) #0 {{\nentry:\n");
         out.push_str("  %isnull = icmp eq ptr %w, null\n  br i1 %isnull, label %none, label %read\nnone:\n  ret ptr null\nread:\n");
         out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  %t = load ptr, ptr %tp\n  br label %test0\n");
@@ -7699,10 +7800,14 @@ impl<'a> Emitter<'a> {
     /// removed without the collector seeing it, as a closure the runtime
     /// builds already is.
     fn closure_kind_word(&self, func: &str) -> Option<u32> {
-        if !self.cyclic.closure_traced(func) {
-            return None;
+        let id = self.cyclic.of(&FieldOwner::Closure)?;
+        if self.cyclic.closure_traced(func) {
+            Some(TS_OBJ_PLAIN | (id << 8) | TS_TRACED)
+        } else if self.cyclic.closure_lazy(func) {
+            Some(TS_OBJ_PLAIN | (id << 8))
+        } else {
+            None
         }
-        self.kind_word(&FieldOwner::Closure)
     }
 
     /// The `kind` word a value of this layout is allocated with.
@@ -8683,15 +8788,39 @@ impl<'a> Emitter<'a> {
             self.line_fmt(format_args!("{need} = and i1 {ptr_like}, {tag_ok}"));
             self.line_fmt(format_args!("br i1 {need}, label %{call}, label %{done}"));
             let _ = writeln!(self.body, "{call}:");
-            self.line_fmt(format_args!(
-                "call void @ts_obj_promote_if_cyclic(ptr {obj}, ptr {val}, i32 {})",
-                child as i32
-            ));
+            if !self.rc_check && !self.cyclic.is_empty() {
+                self.used_promote_unk = true;
+                self.line_fmt(format_args!(
+                    "call void @ts.promote.unk(ptr {obj}, ptr {val}, i32 {})",
+                    child as i32
+                ));
+            } else {
+                self.line_fmt(format_args!(
+                    "call void @ts_obj_promote_if_cyclic(ptr {obj}, ptr {val}, i32 {})",
+                    child as i32
+                ));
+            }
             self.line_fmt(format_args!("br label %{done}"));
             let _ = writeln!(self.body, "{done}:");
             return;
         }
         self.rt_used("ts_obj_promote_if_cyclic");
+        if !self.rc_check && !self.cyclic.is_empty() {
+            if (child & 3) == crate::own::cycles::CHILD_OBJECT {
+                self.used_promote_obj = true;
+                self.line_fmt(format_args!(
+                    "call void @ts.promote.obj(ptr {obj}, ptr {val}, i32 {})",
+                    child as i32
+                ));
+            } else {
+                self.used_promote_head = true;
+                self.line_fmt(format_args!(
+                    "call void @ts.promote.head(ptr {obj}, ptr {val}, i32 {})",
+                    child as i32
+                ));
+            }
+            return;
+        }
         let n = self.tmp;
         let (call, done) = (format!("lpc{n}"), format!("lpd{n}"));
         let nz = self.t();
@@ -8858,6 +8987,14 @@ impl<'a> Emitter<'a> {
                 return;
             }
             return self.emit_closure_release(v);
+        }
+        if drop_is(ty, "ts_iface_drop") && !self.rc_check {
+            if self.compact_rc {
+                self.rt_used("ts_iface_drop");
+                self.line_fmt(format_args!("call void @ts_iface_drop(ptr {v})"));
+                return;
+            }
+            return self.emit_iface_release(v);
         }
         if (drop_is(ty, "ts_array_drop") || drop_is(ty, "ts_map_drop")) && !self.rc_check {
             let drop = if drop_is(ty, "ts_array_drop") { "ts_array_drop" } else { "ts_map_drop" };
@@ -9207,6 +9344,53 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("br label %{done}"));
         let _ = writeln!(self.body, "{slow}:");
         self.line_fmt(format_args!("call void @ts_closure_drop(ptr {v})"));
+        self.line_fmt(format_args!("br label %{done}"));
+        let _ = writeln!(self.body, "{done}:");
+    }
+
+    fn emit_iface_release(&mut self, v: &str) {
+        self.rt_used("ts_iface_drop");
+        let n = self.tmp;
+        let (check, counted, many_blk, fast, slow, done) = (
+            format!("ic{n}"),
+            format!("ik{n}"),
+            format!("im{n}"),
+            format!("if{n}"),
+            format!("is{n}"),
+            format!("id{n}"),
+        );
+        let null = self.t();
+        self.line_fmt(format_args!("{null} = icmp eq ptr {v}, null"));
+        self.line_fmt(format_args!("br i1 {null}, label %{done}, label %{check}"));
+        let _ = writeln!(self.body, "{check}:");
+        let h = self.t();
+        self.line_fmt(format_args!("{h} = getelementptr inbounds i8, ptr {v}, i64 -{TS_HDR}"));
+        let rc = self.t();
+        self.line_fmt(format_args!("{rc} = load i32, ptr {h}"));
+        let persistent = self.t();
+        self.line_fmt(format_args!("{persistent} = icmp eq i32 {rc}, 0"));
+        self.line_fmt(format_args!("br i1 {persistent}, label %{done}, label %{counted}"));
+        let _ = writeln!(self.body, "{counted}:");
+        let many = self.t();
+        self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
+        self.line_fmt(format_args!("br i1 {many}, label %{many_blk}, label %{slow}"));
+        let _ = writeln!(self.body, "{many_blk}:");
+        let kp = self.t();
+        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
+        let kind = self.t();
+        self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
+        let watched = self.t();
+        self.line_fmt(format_args!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
+        let needs_cycle = self.t();
+        self.line_fmt(format_args!("{needs_cycle} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
+        self.line_fmt(format_args!("br i1 {needs_cycle}, label %{slow}, label %{fast}"));
+        let _ = writeln!(self.body, "{fast}:");
+        let less = self.t();
+        self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
+        self.line_fmt(format_args!("store i32 {less}, ptr {h}"));
+        self.line_fmt(format_args!("br label %{done}"));
+        let _ = writeln!(self.body, "{slow}:");
+        self.line_fmt(format_args!("call void @ts_iface_drop(ptr {v})"));
         self.line_fmt(format_args!("br label %{done}"));
         let _ = writeln!(self.body, "{done}:");
     }
@@ -10427,32 +10611,39 @@ impl<'a> Emitter<'a> {
                     return (value, "ptr".into());
                 }
                 let region = self.into_region.take();
-                let n = self.layout_size(&FieldOwner::Env(*env_shape));
-                let envp = match &region {
-                    Some(r) => self.region_alloc(r, n, &FieldOwner::Env(*env_shape)),
-                    None => {
-                        self.rt_used("ts_alloc");
-                        let envp = self.t();
-                        self.line_fmt(format_args!("{envp} = call ptr @ts_alloc(i64 {n})"));
-                        envp
+                let skip_env =
+                    env.is_empty() && !matches!(kind, ClosureKind::Founder | ClosureKind::Class);
+                let envp = if skip_env {
+                    "null".to_string()
+                } else {
+                    let n = self.layout_size(&FieldOwner::Env(*env_shape));
+                    let envp = match &region {
+                        Some(r) => self.region_alloc(r, n, &FieldOwner::Env(*env_shape)),
+                        None => {
+                            self.rt_used("ts_alloc");
+                            let envp = self.t();
+                            self.line_fmt(format_args!("{envp} = call ptr @ts_alloc(i64 {n})"));
+                            envp
+                        }
+                    };
+                    if let Some(k) = self.kind_word(&FieldOwner::Env(*env_shape)) {
+                        let kp = self.t();
+                        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {envp}, i64 -4"));
+                        self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
                     }
+                    let env_rep = self.env_representative.get(*env_shape as usize).copied().unwrap_or(*env_shape);
+                    for (i, e) in env.iter().enumerate() {
+                        let (v, ll) = self.operand(b, e);
+                        let want = self.field_ll(&FieldOwner::Env(*env_shape), i as u32);
+                        let v = self.coerce(&v, &ll, &want);
+                        let p = self.t();
+                        self.line_fmt(format_args!(
+                            "{p} = getelementptr inbounds %Env.{env_rep}, ptr {envp}, i32 0, i32 {i}"
+                        ));
+                        self.line_fmt(format_args!("store {want} {v}, ptr {p}"));
+                    }
+                    envp
                 };
-                if let Some(k) = self.kind_word(&FieldOwner::Env(*env_shape)) {
-                    let kp = self.t();
-                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {envp}, i64 -4"));
-                    self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
-                }
-                let env_rep = self.env_representative.get(*env_shape as usize).copied().unwrap_or(*env_shape);
-                for (i, e) in env.iter().enumerate() {
-                    let (v, ll) = self.operand(b, e);
-                    let want = self.field_ll(&FieldOwner::Env(*env_shape), i as u32);
-                    let v = self.coerce(&v, &ll, &want);
-                    let p = self.t();
-                    self.line_fmt(format_args!(
-                        "{p} = getelementptr inbounds %Env.{env_rep}, ptr {envp}, i32 0, i32 {i}"
-                    ));
-                    self.line_fmt(format_args!("store {want} {v}, ptr {p}"));
-                }
                 let clo_size = self.layout_size(&FieldOwner::Closure);
                 let clo = match &region {
                     Some(r) => {
@@ -10462,6 +10653,7 @@ impl<'a> Emitter<'a> {
                         clo
                     }
                     None => {
+                        self.rt_used("ts_alloc");
                         let clo = self.t();
                         self.line_fmt(format_args!("{clo} = call ptr @ts_alloc(i64 {clo_size})"));
                         clo
@@ -10486,28 +10678,32 @@ impl<'a> Emitter<'a> {
                 // The function type says nothing about what was captured, so
                 // the closure carries its environment's release rather than
                 // the release being chosen from the type.
-                let ed = self.layout_drop(&FieldOwner::Env(*env_shape));
                 let pd = self.t();
                 self.line_fmt(format_args!(
                     "{pd} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 2"
                 ));
-                if *kind == ClosureKind::Founder {
-                    // A family's environment keeps its own release in its
-                    // first word and this closure in the slot after it,
-                    // unowned. The release every member carries is the
-                    // runtime's, which is how the runtime knows one and
-                    // takes it out of its slot before it goes.
-                    self.rt_used("ts_family_env_drop");
-                    self.line_fmt(format_args!("store ptr @{ed}, ptr {envp}"));
-                    let slot = self.t();
-                    self.line_fmt(format_args!(
-                        "{slot} = getelementptr inbounds ptr, ptr {envp}, i64 {}",
-                        crate::mir::FAMILY_HEAD
-                    ));
-                    self.line_fmt(format_args!("store ptr {clo}, ptr {slot}"));
-                    self.line_fmt(format_args!("store ptr @ts_family_env_drop, ptr {pd}"));
+                if skip_env {
+                    self.line_fmt(format_args!("store ptr null, ptr {pd}"));
                 } else {
-                    self.line_fmt(format_args!("store ptr @{ed}, ptr {pd}"));
+                    let ed = self.layout_drop(&FieldOwner::Env(*env_shape));
+                    if *kind == ClosureKind::Founder {
+                        // A family's environment keeps its own release in its
+                        // first word and this closure in the slot after it,
+                        // unowned. The release every member carries is the
+                        // runtime's, which is how the runtime knows one and
+                        // takes it out of its slot before it goes.
+                        self.rt_used("ts_family_env_drop");
+                        self.line_fmt(format_args!("store ptr @{ed}, ptr {envp}"));
+                        let slot = self.t();
+                        self.line_fmt(format_args!(
+                            "{slot} = getelementptr inbounds ptr, ptr {envp}, i64 {}",
+                            crate::mir::FAMILY_HEAD
+                        ));
+                        self.line_fmt(format_args!("store ptr {clo}, ptr {slot}"));
+                        self.line_fmt(format_args!("store ptr @ts_family_env_drop, ptr {pd}"));
+                    } else {
+                        self.line_fmt(format_args!("store ptr @{ed}, ptr {pd}"));
+                    }
                 }
                 let identity = if *kind == ClosureKind::Adapter {
                     let original = env.first().expect("an adapter captures its original closure");
@@ -10599,13 +10795,21 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("store ptr @{vtable}, ptr {tp}"));
                 // The header says it is a witness and of which view, for a
                 // method that reads `this` through another view to find
-                // its table from.
+                // its table from, plus `TS_TRACED` iff the view and receiver
+                // can participate in a cycle.
                 if !*on_stack
-                    && let Some(view) = self.witnesses.get(vtable).and_then(|t| t.view)
+                    && let Some(table) = self.witnesses.get(vtable)
                 {
-                    let kp = self.t();
-                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
-                    self.line_fmt(format_args!("store i32 {}, ptr {kp}", TS_OBJ_IFACE | (view << 8)));
+                    let traced = table.view.is_none_or(|v| self.cyclic.is_traced_iface(v))
+                        && self.cyclic.traced_child(&table.receiver).is_some();
+                    if table.view.is_some() || traced {
+                        let view = table.view.unwrap_or(0);
+                        let kind =
+                            TS_OBJ_IFACE | (view << 8) | if traced { TS_TRACED } else { 0 };
+                        let kp = self.t();
+                        self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
+                        self.line_fmt(format_args!("store i32 {kind}, ptr {kp}"));
+                    }
                 }
                 (w, "ptr".into())
             }
@@ -11883,6 +12087,50 @@ impl<'a> Emitter<'a> {
                         &format!("double {callee}(ptr {s}, {arg})"),
                     );
                     return (t, "double".into());
+                }
+                if !self.rc_check && self.a.tagged_slots(&Ty::Unknown).is_some() {
+                    if matches!(*name, "ts_array_unknown_at" | "ts_array_view_get") && args.len() == 2 {
+                        let (a, a_ll) = self.operand(b, &args[0]);
+                        let a = self.coerce(&a, &a_ll, "ptr");
+                        let (i, i_ll) = self.operand(b, &args[1]);
+                        let i = self.coerce(&i, &i_ll, "i64");
+                        let _ = self.elem_ops_symbol(&Ty::Unknown);
+                        let callee = if *name == "ts_array_unknown_at" {
+                            self.used_arr_unk_at = true;
+                            self.rt_used("ts_array_unknown_at");
+                            "@ts.arr.unk.at"
+                        } else {
+                            self.used_arr_view_get = true;
+                            self.rt_used("ts_array_view_get");
+                            "@ts.arr.view.get"
+                        };
+                        let t = self.t();
+                        self.call_line(
+                            &format!("{t} = "),
+                            &format!("ptr {callee}(ptr {a}, i64 {i})"),
+                        );
+                        return (t, "ptr".into());
+                    }
+                    if matches!(*name, "ts_array_store_unknown" | "ts_array_view_set") && args.len() == 3 {
+                        let (a, a_ll) = self.operand(b, &args[0]);
+                        let a = self.coerce(&a, &a_ll, "ptr");
+                        let (i, i_ll) = self.operand(b, &args[1]);
+                        let i = self.coerce(&i, &i_ll, "i64");
+                        let (v, v_ll) = self.operand(b, &args[2]);
+                        let v = self.coerce(&v, &v_ll, "ptr");
+                        let _ = self.elem_ops_symbol(&Ty::Unknown);
+                        let callee = if *name == "ts_array_store_unknown" {
+                            self.used_arr_unk_store = true;
+                            self.rt_used("ts_array_store_unknown");
+                            "@ts.arr.unk.store"
+                        } else {
+                            self.used_arr_view_set = true;
+                            self.rt_used("ts_array_view_set");
+                            "@ts.arr.view.set"
+                        };
+                        self.call_line("", &format!("void {callee}(ptr {a}, i64 {i}, ptr {v})"));
+                        return (String::new(), "void".into());
+                    }
                 }
                 let Some(mut sig) = rt::find(name) else {
                     panic!("internal: no runtime helper named `{name}`")
@@ -13665,6 +13913,310 @@ fn str_char_code_at_thunk() -> String {
      ret double %d\nslow:\n  \
      %r = call double @ts_str_char_code_at(ptr %s, double %i)\n  ret double %r\n}\n";
     format!("{int_form}{double_form}")
+}
+
+fn promote_unk_thunk(trace_len: usize) -> String {
+    format!(
+        "\ndefine internal void @ts.promote.unk(ptr noundef %obj, ptr %val, i32 %child) alwaysinline #0 {{\n\
+         entry:\n  \
+         %okp = getelementptr inbounds i8, ptr %obj, i64 -4\n  \
+         %ok = load i32, ptr %okp\n  \
+         %otr = and i32 %ok, {TS_TRACED}\n  \
+         %already = icmp ne i32 %otr, 0\n  \
+         br i1 %already, label %done, label %chk_slot\n\
+         chk_slot:\n  \
+         %zi = ptrtoint ptr %val to i64\n  \
+         %tag64 = and i64 %zi, 7\n  \
+         %tag = trunc i64 %tag64 to i32\n  \
+         %sh = shl i32 %tag, 1\n  \
+         %sh2 = add i32 %sh, 2\n  \
+         %ck0 = lshr i32 %child, %sh2\n  \
+         %ck = and i32 %ck0, 3\n  \
+         %is_obj = icmp eq i32 %ck, 1\n  \
+         br i1 %is_obj, label %chk_bare, label %slow\n\
+         chk_bare:\n  \
+         %barei = and i64 %zi, -8\n  \
+         %bare_z = icmp eq i64 %barei, 0\n  \
+         br i1 %bare_z, label %done, label %chk_val\n\
+         chk_val:\n  \
+         %bare = inttoptr i64 %barei to ptr\n  \
+         %vkp = getelementptr inbounds i8, ptr %bare, i64 -4\n  \
+         %vk = load i32, ptr %vkp\n  \
+         %vtr = and i32 %vk, {TS_TRACED}\n  \
+         %vtr_nz = icmp ne i32 %vtr, 0\n  \
+         br i1 %vtr_nz, label %slow, label %chk_plain\n\
+         chk_plain:\n  \
+         %vtag = and i32 %vk, 255\n  \
+         %is_plain = icmp eq i32 %vtag, {TS_OBJ_PLAIN}\n  \
+         br i1 %is_plain, label %chk_imm, label %chk_iface\n\
+         chk_iface:\n  \
+         %is_iface = icmp eq i32 %vtag, {TS_OBJ_IFACE}\n  \
+         br i1 %is_iface, label %done, label %slow\n\
+         chk_imm:\n  \
+         %vid0 = lshr i32 %vk, 8\n  \
+         %vid = and i32 %vid0, 524287\n  \
+         %inb = icmp ult i32 %vid, {trace_len}\n  \
+         br i1 %inb, label %chk_flags, label %slow\n\
+         chk_flags:\n  \
+         %vid64 = zext i32 %vid to i64\n  \
+         %fp = getelementptr inbounds {{ ptr, ptr, i64, ptr, i32, i32 }}, ptr @tsi_trace_table, i64 %vid64, i32 5\n  \
+         %flags = load i32, ptr %fp\n  \
+         %imm = and i32 %flags, 1\n  \
+         %is_imm = icmp ne i32 %imm, 0\n  \
+         br i1 %is_imm, label %done, label %slow\n\
+         slow:\n  \
+         tail call void @ts_obj_promote_if_cyclic(ptr %obj, ptr %val, i32 %child)\n  \
+         ret void\n\
+         done:\n  \
+         ret void\n\
+         }}\n"
+    )
+}
+
+fn promote_obj_thunk(trace_len: usize) -> String {
+    format!(
+        "\ndefine internal void @ts.promote.obj(ptr noundef %obj, ptr %val, i32 %child) alwaysinline #0 {{\n\
+         entry:\n  \
+         %isnull = icmp eq ptr %val, null\n  \
+         br i1 %isnull, label %done, label %chk_obj\n\
+         chk_obj:\n  \
+         %okp = getelementptr inbounds i8, ptr %obj, i64 -4\n  \
+         %ok = load i32, ptr %okp\n  \
+         %otr = and i32 %ok, {TS_TRACED}\n  \
+         %already = icmp ne i32 %otr, 0\n  \
+         br i1 %already, label %done, label %chk_val\n\
+         chk_val:\n  \
+         %vkp = getelementptr inbounds i8, ptr %val, i64 -4\n  \
+         %vk = load i32, ptr %vkp\n  \
+         %vtr = and i32 %vk, {TS_TRACED}\n  \
+         %vtr_nz = icmp ne i32 %vtr, 0\n  \
+         br i1 %vtr_nz, label %slow, label %chk_plain\n\
+         chk_plain:\n  \
+         %vtag = and i32 %vk, 255\n  \
+         %is_plain = icmp eq i32 %vtag, {TS_OBJ_PLAIN}\n  \
+         br i1 %is_plain, label %chk_imm, label %chk_iface\n\
+         chk_iface:\n  \
+         %is_iface = icmp eq i32 %vtag, {TS_OBJ_IFACE}\n  \
+         br i1 %is_iface, label %done, label %slow\n\
+         chk_imm:\n  \
+         %vid0 = lshr i32 %vk, 8\n  \
+         %vid = and i32 %vid0, 524287\n  \
+         %inb = icmp ult i32 %vid, {trace_len}\n  \
+         br i1 %inb, label %chk_flags, label %slow\n\
+         chk_flags:\n  \
+         %vid64 = zext i32 %vid to i64\n  \
+         %fp = getelementptr inbounds {{ ptr, ptr, i64, ptr, i32, i32 }}, ptr @tsi_trace_table, i64 %vid64, i32 5\n  \
+         %flags = load i32, ptr %fp\n  \
+         %imm = and i32 %flags, 1\n  \
+         %is_imm = icmp ne i32 %imm, 0\n  \
+         br i1 %is_imm, label %done, label %slow\n\
+         slow:\n  \
+         tail call void @ts_obj_promote_if_cyclic(ptr %obj, ptr %val, i32 %child)\n  \
+         ret void\n\
+         done:\n  \
+         ret void\n\
+         }}\n"
+    )
+}
+
+fn promote_head_thunk() -> String {
+    format!(
+        "\ndefine internal void @ts.promote.head(ptr noundef %obj, ptr %val, i32 %child) alwaysinline #0 {{\n\
+         entry:\n  \
+         %isnull = icmp eq ptr %val, null\n  \
+         br i1 %isnull, label %done, label %chk_obj\n\
+         chk_obj:\n  \
+         %okp = getelementptr inbounds i8, ptr %obj, i64 -4\n  \
+         %ok = load i32, ptr %okp\n  \
+         %otr = and i32 %ok, {TS_TRACED}\n  \
+         %already = icmp ne i32 %otr, 0\n  \
+         br i1 %already, label %done, label %slow\n\
+         slow:\n  \
+         tail call void @ts_obj_promote_if_cyclic(ptr %obj, ptr %val, i32 %child)\n  \
+         ret void\n\
+         done:\n  \
+         ret void\n\
+         }}\n"
+    )
+}
+
+fn arr_unk_get_thunk(
+    fn_name: &str,
+    cold_name: &str,
+    ptr_bytes: u64,
+    counted: u8,
+    num_inline: bool,
+) -> String {
+    let cmp = if num_inline { "icmp sgt" } else { "icmp ne" };
+    let dup_part = if counted < 8 {
+        format!(
+            "  %vi = ptrtoint ptr %v to i64\n  \
+             %vtag = and i64 %vi, 7\n  \
+             %vcnt = icmp uge i64 %vtag, {counted}\n  \
+             %vptr = {cmp} i64 %vi, 0\n  \
+             %vneed = and i1 %vptr, %vcnt\n  \
+             br i1 %vneed, label %dup, label %ret\n\
+             dup:\n  \
+             call void @ts.dup.Unknown(ptr %v)\n  \
+             br label %ret\n\
+             ret:\n  \
+             ret ptr %v\n"
+        )
+    } else {
+        "  ret ptr %v\n".to_string()
+    };
+    format!(
+        "\ndefine internal ptr @{fn_name}(ptr %a, i64 %i) alwaysinline #1 {{\n\
+         entry:\n  \
+         %isnull = icmp eq ptr %a, null\n  \
+         br i1 %isnull, label %cold, label %chk\n\
+         chk:\n  \
+         %kp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 1\n  \
+         %kind = load i32, ptr %kp\n  \
+         %vbit = and i32 %kind, 8192\n  \
+         %not_view = icmp eq i32 %vbit, 0\n  \
+         %eopsp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 6\n  \
+         %eops = load ptr, ptr %eopsp\n  \
+         %is_unk = icmp eq ptr %eops, @ts.eops.Unknown\n  \
+         %esp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 4\n  \
+         %es = load i64, ptr %esp\n  \
+         %is_ptr = icmp eq i64 %es, {ptr_bytes}\n  \
+         %lenp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 2\n  \
+         %len = load i64, ptr %lenp\n  \
+         %inb = icmp ult i64 %i, %len\n  \
+         %g1 = and i1 %not_view, %is_unk\n  \
+         %g2 = and i1 %is_ptr, %inb\n  \
+         %fast = and i1 %g1, %g2\n  \
+         br i1 %fast, label %hit, label %cold\n\
+         hit:\n  \
+         %datap = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 5\n  \
+         %data = load ptr, ptr %datap\n  \
+         %ep = getelementptr inbounds ptr, ptr %data, i64 %i\n  \
+         %v = load ptr, ptr %ep\n\
+         {dup_part}\
+         cold:\n  \
+         %r = call ptr @{cold_name}(ptr %a, i64 %i)\n  \
+         ret ptr %r\n\
+         }}\n"
+    )
+}
+
+fn arr_unk_set_thunk(
+    fn_name: &str,
+    cold_name: &str,
+    ptr_bytes: u64,
+    counted: u8,
+    num_inline: bool,
+) -> String {
+    let cmp = if num_inline { "icmp sgt" } else { "icmp ne" };
+    let (ow_body, ap_body) = if counted < 8 {
+        (
+            format!(
+                "  %vi1 = ptrtoint ptr %v to i64\n  \
+                 %vtag1 = and i64 %vi1, 7\n  \
+                 %vcnt1 = icmp uge i64 %vtag1, {counted}\n  \
+                 %vptr1 = {cmp} i64 %vi1, 0\n  \
+                 %vneed1 = and i1 %vptr1, %vcnt1\n  \
+                 br i1 %vneed1, label %ow_dup, label %ow_store\n\
+                 ow_dup:\n  \
+                 call void @ts.dup.Unknown(ptr %v)\n  \
+                 br label %ow_store\n\
+                 ow_store:\n  \
+                 %datap1 = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 5\n  \
+                 %data1 = load ptr, ptr %datap1\n  \
+                 %ep1 = getelementptr inbounds ptr, ptr %data1, i64 %i\n  \
+                 %old = load ptr, ptr %ep1\n  \
+                 store ptr %v, ptr %ep1\n  \
+                 %oi = ptrtoint ptr %old to i64\n  \
+                 %otag = and i64 %oi, 7\n  \
+                 %ocnt = icmp uge i64 %otag, {counted}\n  \
+                 %optr = {cmp} i64 %oi, 0\n  \
+                 %oneed = and i1 %optr, %ocnt\n  \
+                 br i1 %oneed, label %ow_drop, label %done\n\
+                 ow_drop:\n  \
+                 call void @ts.drop.Unknown(ptr %old)\n  \
+                 ret void\n"
+            ),
+            format!(
+                "  %vi2 = ptrtoint ptr %v to i64\n  \
+                 %vtag2 = and i64 %vi2, 7\n  \
+                 %vcnt2 = icmp uge i64 %vtag2, {counted}\n  \
+                 %vptr2 = {cmp} i64 %vi2, 0\n  \
+                 %vneed2 = and i1 %vptr2, %vcnt2\n  \
+                 br i1 %vneed2, label %ap_dup, label %ap_store\n\
+                 ap_dup:\n  \
+                 call void @ts.dup.Unknown(ptr %v)\n  \
+                 br label %ap_store\n\
+                 ap_store:\n  \
+                 %datap2 = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 5\n  \
+                 %data2 = load ptr, ptr %datap2\n  \
+                 %ep2 = getelementptr inbounds ptr, ptr %data2, i64 %len\n  \
+                 store ptr %v, ptr %ep2\n  \
+                 %nlen = add i64 %len, 1\n  \
+                 store i64 %nlen, ptr %lenp\n  \
+                 ret void\n"
+            ),
+        )
+    } else {
+        (
+            "  %datap1 = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 5\n  \
+             %data1 = load ptr, ptr %datap1\n  \
+             %ep1 = getelementptr inbounds ptr, ptr %data1, i64 %i\n  \
+             store ptr %v, ptr %ep1\n  \
+             ret void\n"
+                .to_string(),
+            "  %datap2 = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 5\n  \
+             %data2 = load ptr, ptr %datap2\n  \
+             %ep2 = getelementptr inbounds ptr, ptr %data2, i64 %len\n  \
+             store ptr %v, ptr %ep2\n  \
+             %nlen = add i64 %len, 1\n  \
+             store i64 %nlen, ptr %lenp\n  \
+             ret void\n"
+                .to_string(),
+        )
+    };
+    let done_block = if counted < 8 { "done:\n  ret void\n" } else { "" };
+    format!(
+        "\ndefine internal void @{fn_name}(ptr %a, i64 %i, ptr %v) alwaysinline #1 {{\n\
+         entry:\n  \
+         %isnull = icmp eq ptr %a, null\n  \
+         br i1 %isnull, label %cold, label %chk\n\
+         chk:\n  \
+         %kp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 1\n  \
+         %kind = load i32, ptr %kp\n  \
+         %vbit = and i32 %kind, 8192\n  \
+         %not_view = icmp eq i32 %vbit, 0\n  \
+         %eopsp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 6\n  \
+         %eops = load ptr, ptr %eopsp\n  \
+         %is_unk = icmp eq ptr %eops, @ts.eops.Unknown\n  \
+         %esp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 4\n  \
+         %es = load i64, ptr %esp\n  \
+         %is_ptr = icmp eq i64 %es, {ptr_bytes}\n  \
+         %g1 = and i1 %not_view, %is_unk\n  \
+         %fast = and i1 %g1, %is_ptr\n  \
+         br i1 %fast, label %len_chk, label %cold\n\
+         len_chk:\n  \
+         %lenp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 2\n  \
+         %len = load i64, ptr %lenp\n  \
+         %inb = icmp ult i64 %i, %len\n  \
+         br i1 %inb, label %overwrite, label %chk_append\n\
+         overwrite:\n\
+         {ow_body}\
+         chk_append:\n  \
+         %at_end = icmp eq i64 %i, %len\n  \
+         %capp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 3\n  \
+         %cap = load i64, ptr %capp\n  \
+         %has_cap = icmp slt i64 %len, %cap\n  \
+         %can_append = and i1 %at_end, %has_cap\n  \
+         br i1 %can_append, label %append, label %cold\n\
+         append:\n\
+         {ap_body}\
+         {done_block}\
+         cold:\n  \
+         call void @{cold_name}(ptr %a, i64 %i, ptr %v)\n  \
+         ret void\n\
+         }}\n"
+    )
 }
 
 fn drop_is(ty: &Ty, helper: &str) -> bool {

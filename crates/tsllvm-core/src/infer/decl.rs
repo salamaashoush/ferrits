@@ -2308,7 +2308,16 @@ impl<'a> Infer<'a> {
         let fresh = !self.alias_unions.contains_key(&(from, name.to_string()));
         let at = self.reserve_union(from, name);
         if fresh {
-            self.deferred_unions.push(crate::infer::DeferredUnion { at, from, name: name.to_string(), body, span });
+            let (awaits_ifaces, awaits_classes) = self.pending_layouts_in(&t);
+            self.deferred_unions.push(crate::infer::DeferredUnion {
+                at,
+                from,
+                name: name.to_string(),
+                body,
+                span,
+                awaits_ifaces,
+                awaits_classes,
+            });
         }
         opt_if(Ty::Union(at), nullish)
     }
@@ -2653,6 +2662,20 @@ impl<'a> Infer<'a> {
             })
     }
 
+    fn pending_layouts_in(&self, t: &Ty) -> (Vec<u32>, Vec<String>) {
+        let Ty::Sum(i) = t.inner() else { return (Vec::new(), Vec::new()) };
+        let mut ifaces = Vec::new();
+        let mut classes = Vec::new();
+        for m in &self.a.sums[*i as usize].members {
+            match m {
+                Ty::Shape(s) | Ty::Iface(s) if self.interface_pending(*s) => ifaces.push(*s),
+                Ty::Class(c) if self.class_pending(c) => classes.push(c.clone()),
+                _ => {}
+            }
+        }
+        (ifaces, classes)
+    }
+
     /// `Analysis::shape_ty` guarded against vacuous `Ty::Dict` collapse while a
     /// shape's fields have not been populated yet (e.g. a self-reference inside
     /// `signature_fields` after `index_value` has been recorded).
@@ -2845,8 +2868,15 @@ impl<'a> Infer<'a> {
         self.drain_deferred_joins(false);
         let unions = std::mem::take(&mut self.deferred_unions);
         let mut filled_union = false;
-        for u in unions {
+        for mut u in unions {
             if !self.a.unions[u.at as usize].members.is_empty() {
+                continue;
+            }
+            if !last
+                && (u.awaits_ifaces.iter().any(|&id| self.interface_pending(id))
+                    || u.awaits_classes.iter().any(|c| self.class_pending(c)))
+            {
+                self.deferred_unions.push(u);
                 continue;
             }
             let outer = std::mem::replace(&mut self.file, u.from);
@@ -2862,7 +2892,12 @@ impl<'a> Infer<'a> {
                     self.fill_reserved_union(u.at, *built);
                     filled_union = true;
                 }
-                _ if !last && self.awaits_layouts(&t) => self.deferred_unions.push(u),
+                _ if !last && self.awaits_layouts(&t) => {
+                    let (ifaces, classes) = self.pending_layouts_in(&t);
+                    u.awaits_ifaces = ifaces;
+                    u.awaits_classes = classes;
+                    self.deferred_unions.push(u);
+                }
                 _ => self.err(u.span, format!(
                     "`{}` is a union of interfaces with no member that tells them apart once they are whole, and it was read as one before they were",
                     u.name
@@ -3711,7 +3746,11 @@ impl<'a> Infer<'a> {
         // A member naming its own class's constructor, `static of(): typeof
         // C`, is read while the class's members still are: the constructor
         // has no parameters yet, so the signature is read again once it has.
-        if self.defining_class.as_deref() == Some(key) {
+        // Likewise, any `typeof C` read before `define_classes` has filled `C`
+        // (e.g. during `declare_consts(ConstStage::Types)`) observes an empty
+        // placeholder constructor and must not be cached as final.
+        if self.defining_class.as_deref() == Some(key) || self.class_pending(key) {
+            self.base_unfilled = true;
             self.sig_deferred = true;
         }
         let info = &self.a.classes[key];
@@ -5668,10 +5707,9 @@ impl<'a> Infer<'a> {
                     .shapes
                     .push(Shape { name: Some(name.to_string()), ..Default::default() });
                 self.instantiations.insert(id.clone(), self.a.shape_ty(idx));
-                if let Some(log) = &mut self.fresh_instances {
-                    log.push(id.clone());
-                }
                 self.a.shape_origin.insert(idx, (name.to_string(), id.2.clone()));
+                let outer_unfilled = std::mem::take(&mut self.base_unfilled);
+                let outer_unnamed = std::mem::take(&mut self.key_unnamed);
                 let save = self.file;
                 self.file = g.file;
                 self.type_params.push(args);
@@ -5695,6 +5733,12 @@ impl<'a> Infer<'a> {
                 };
                 self.type_params.pop();
                 self.file = save;
+                let provisional = self.base_unfilled || self.key_unnamed;
+                self.base_unfilled = outer_unfilled || self.base_unfilled;
+                self.key_unnamed = outer_unnamed || self.key_unnamed;
+                if provisional && let Some(log) = &mut self.fresh_instances {
+                    log.push(id.clone());
+                }
                 let ty = built.unwrap_or_else(|| self.a.shape_ty(idx));
                 self.instantiations.insert(id, ty.clone());
                 return ty;
@@ -5786,7 +5830,7 @@ impl<'a> Infer<'a> {
                 self.instances_open.insert(id.clone(), None);
                 self.instances_held.insert(id.clone(), (self.type_container_depth, None));
             }
-            let errs_before = self.errors.len();
+            let errs_before = self.errors.len() as u64 + self.quiet_errors;
             let outer_unfilled = std::mem::take(&mut self.base_unfilled);
             let outer_unnamed = std::mem::take(&mut self.key_unnamed);
             let save = self.file;
@@ -5837,11 +5881,11 @@ impl<'a> Infer<'a> {
                 };
                 if !key_unnamed
                     && !self.member_read_pending
-                    && self.errors.len() == errs_before
+                    && (self.errors.len() as u64 + self.quiet_errors) == errs_before
                     && answer != Ty::Error
                     && self.erased_depth == 0
                 {
-                    if let Some(log) = &mut self.fresh_instances {
+                    if provisional && let Some(log) = &mut self.fresh_instances {
                         log.push(id.clone());
                     }
                     self.alias_sums.insert(id, (answer.clone(), None));
@@ -5851,15 +5895,13 @@ impl<'a> Infer<'a> {
             let can_cache_base = outermost
                 && !provisional
                 && !self.member_read_pending
-                && self.errors.len() == errs_before
+                && (self.errors.len() as u64 + self.quiet_errors) == errs_before
                 && t != Ty::Error
+                && !self.awaits_layouts(&t)
                 && self.instances_held.values().all(|(_, sum)| sum.is_none());
             let can_cache = can_cache_base && self.erased_depth == 0;
             let Some(idx) = reserved else {
                 if can_cache {
-                    if let Some(log) = &mut self.fresh_instances {
-                        log.push(id.clone());
-                    }
                     self.instantiations.insert(id, t.clone());
                 } else if can_cache_base && self.erased_depth > 0 {
                     self.erased_instantiations.insert(id, t.clone());
@@ -5873,9 +5915,6 @@ impl<'a> Infer<'a> {
                     self.a.shapes[idx as usize] = filled;
                     let answer = self.a.shape_ty(idx);
                     if can_cache {
-                        if let Some(log) = &mut self.fresh_instances {
-                            log.push(id.clone());
-                        }
                         self.instantiations.insert(id, answer.clone());
                     }
                     answer
@@ -6729,12 +6768,15 @@ impl<'a> Infer<'a> {
         let Ty::Union(built) = *t.inner() else {
             if self.awaits_layouts(&t) && self.tagged_as_written(from, name, body) {
                 if !self.deferred_unions.iter().any(|u| u.at == idx) {
+                    let (awaits_ifaces, awaits_classes) = self.pending_layouts_in(&t);
                     self.deferred_unions.push(crate::infer::DeferredUnion {
                         at: idx,
                         from,
                         name: name.to_string(),
                         body,
                         span,
+                        awaits_ifaces,
+                        awaits_classes,
                     });
                 }
                 return Some(opt_if(Ty::Union(idx), t.nullish().unwrap_or_default()));
@@ -6992,12 +7034,15 @@ impl<'a> Infer<'a> {
             let fresh = !self.alias_unions.contains_key(&(from, n.to_string()));
             let at = self.reserve_union(from, n);
             if fresh {
+                let (awaits_ifaces, awaits_classes) = self.pending_layouts_in(&t);
                 self.deferred_unions.push(crate::infer::DeferredUnion {
                     at,
                     from,
                     name: n.to_string(),
                     body,
                     span,
+                    awaits_ifaces,
+                    awaits_classes,
                 });
             }
             return Some(opt_if(Ty::Union(at), nullish));
@@ -9557,7 +9602,8 @@ impl<'a> Infer<'a> {
                 // memo the arms are rebuilt against a reservation that is
                 // empty the first time and full afterwards, and the same alias
                 // reads as two types.
-                if let Some(&i) = self.alias_unions.get(&(from, n.clone()))
+                let key = (from, n.clone());
+                if let Some(&i) = self.alias_unions.get(&key)
                     && (!self.a.unions[i as usize].members.is_empty()
                         || self.deferred_unions.iter().any(|u| u.at == i))
                 {
@@ -9573,32 +9619,69 @@ impl<'a> Infer<'a> {
                     }
                     return opt_if(Ty::Union(i), nullish);
                 }
-                if let Some(i) = self.plain_alias_sums.get(&(from, n.clone()))
+                if let Some(i) = self.plain_alias_sums.get(&key)
                     && !self.a.sums[*i as usize].members.is_empty()
                 {
                     return Ty::Sum(*i);
                 }
-                if !self.expanding.contains(&(from, n.clone()))
+                if !self.expanding.contains(&key) {
+                    let cached = self
+                        .plain_alias_cache
+                        .get(&key)
+                        .filter(|ty| !(self.erased_depth > 0 && **ty == Ty::Never))
+                        .or_else(|| {
+                            if self.erased_depth > 0 {
+                                self.erased_plain_alias_cache.get(&key)
+                            } else {
+                                None
+                            }
+                        })
+                        .cloned();
+                    if let Some(ty) = cached {
+                        return match ty {
+                            Ty::Shape(i) | Ty::Iface(i) => {
+                                if self.interface_pending(i)
+                                    || self.deferred_joins.iter().any(|j| j.at == i)
+                                    || self.active_generic_shapes.iter().any(|(_, _, s)| *s == i)
+                                    || (self.a.shapes[i as usize].fields.is_empty()
+                                        && self.a.shapes[i as usize].index_value.is_none()
+                                        && self.a.shapes[i as usize].name.is_some())
+                                {
+                                    self.base_unfilled = true;
+                                }
+                                self.shape_ty(i)
+                            }
+                            other => other,
+                        };
+                    }
+                }
+                if !self.expanding.contains(&key)
                     && matches!(body, TSType::TSUnionType(_))
                     && self.tagged_as_written(from, &n, body)
                     && let Some(u) = self.reserved_union_pass(from, &n, body, span)
                 {
                     return u;
                 }
-                if !self.expanding.insert((from, n.clone())) {
-                    self.recursed.insert((from, n.clone()));
+                if !self.expanding.insert(key.clone()) {
+                    self.recursed.insert(key.clone());
                     // The reservation, where `reserved_union_pass` or
                     // `reserved_sum_pass` has opened one. Otherwise the
                     // occurrence stands for the cell, and the exit decides
                     // which of the two the cycle earned.
-                    if let Some(i) = self.alias_unions.get(&(from, n.clone())) {
+                    if let Some(i) = self.alias_unions.get(&key) {
                         return Ty::Union(*i);
                     }
-                    if let Some(i) = self.plain_alias_sums.get(&(from, n.clone())) {
+                    if let Some(i) = self.plain_alias_sums.get(&key) {
                         return Ty::Sum(*i);
                     }
                     return Self::cycle_shape(body);
                 }
+                let errs_before = self.errors.len() as u64 + self.quiet_errors;
+                let outer_unfilled = std::mem::take(&mut self.base_unfilled);
+                let outer_unnamed = std::mem::take(&mut self.key_unnamed);
+                let outer_sig_deferred = std::mem::take(&mut self.sig_deferred);
+                let outer_params = std::mem::take(&mut self.type_params);
+                let outer_any = std::mem::take(&mut self.any_type_params);
                 let save = self.file;
                 let cells = self.cells;
                 self.file = from;
@@ -9612,9 +9695,33 @@ impl<'a> Infer<'a> {
                 let t = self.resolve(body);
                 self.ns_scope = outer;
                 self.file = save;
-                self.expanding.remove(&(from, n.clone()));
-                if !self.recursed.remove(&(from, n.clone())) {
-                    return self.union_awaiting_interfaces(from, &n, body, span, t);
+                self.any_type_params = outer_any;
+                self.type_params = outer_params;
+                let provisional = self.base_unfilled || self.key_unnamed || self.sig_deferred;
+                self.base_unfilled = outer_unfilled || self.base_unfilled;
+                self.key_unnamed = outer_unnamed || self.key_unnamed;
+                self.sig_deferred = outer_sig_deferred || self.sig_deferred;
+                self.expanding.remove(&key);
+                if !self.recursed.remove(&key) {
+                    let res = self.union_awaiting_interfaces(from, &n, body, span, t);
+                    if !provisional
+                        && !self.member_read_pending
+                        && (self.errors.len() as u64 + self.quiet_errors) == errs_before
+                        && !matches!(res, Ty::Error)
+                        && !self.awaits_layouts(&res)
+                        && self.recursed.is_empty()
+                        && self.instances_held.values().all(|(_, sum)| sum.is_none())
+                        && !self.alias_unions.contains_key(&key)
+                        && !self.plain_alias_sums.contains_key(&key)
+                        && self.in_mapped_constraint == 0
+                    {
+                        if self.erased_depth == 0 && self.in_type_param_constraint == 0 {
+                            self.plain_alias_cache.insert(key, res.clone());
+                        } else if self.erased_depth > 0 {
+                            self.erased_plain_alias_cache.insert(key, res.clone());
+                        }
+                    }
+                    return res;
                 }
                 if let Some(closed) = self.close_recursive_plain_alias(from, &n, body, span, t, cells) {
                     return closed;
@@ -10398,6 +10505,17 @@ impl<'a> Infer<'a> {
                 }
                 match t.inner() {
                     t if t.named_shape().is_some() || matches!(t, Ty::Class(_)) => {
+                        if let Some(i) = t.named_shape()
+                            && (self.interface_pending(i)
+                                || self.active_generic_shapes.iter().any(|(_, _, s)| *s == i)
+                                || self.deferred_joins.iter().any(|j| j.at == i))
+                        {
+                            self.base_unfilled = true;
+                        } else if let Ty::Class(c) = t
+                            && self.class_pending(c)
+                        {
+                            self.base_unfilled = true;
+                        }
                         let mut names: Vec<String> = self.projection_members(t)
                             .unwrap_or_default().into_iter().map(|(name, _)| name.to_string()).collect();
                         names.sort();
@@ -15564,12 +15682,17 @@ impl<'a> Infer<'a> {
         })?;
         let save_file = self.file;
         let before = self.errors.len();
+        let outer_unfilled = provisional.then(|| std::mem::take(&mut self.base_unfilled));
+        let outer_unnamed = provisional.then(|| std::mem::take(&mut self.key_unnamed));
         let outer = provisional.then(|| self.fresh_instances.replace(Vec::new()));
         self.file = d;
         let t = self.resolve(&ann.type_annotation);
         self.file = save_file;
         let discarded = outer.is_some_and(|o| self.discard_provisional_instances(o));
-        if self.errors.len() == before && !discarded && !t.refused() {
+        let hit_provisional = provisional && (self.base_unfilled || self.key_unnamed);
+        if let Some(u) = outer_unfilled { self.base_unfilled = u; }
+        if let Some(u) = outer_unnamed { self.key_unnamed = u; }
+        if self.errors.len() == before && !discarded && !hit_provisional && !t.refused() {
             Some(t)
         } else {
             self.errors.truncate(before);
@@ -16299,9 +16422,14 @@ impl<'a> Infer<'a> {
                         // here would be one missing every inherited member and
                         // would be kept for the whole program. The walk builds
                         // it again where everything it needs exists.
+                        let outer_unfilled = std::mem::take(&mut self.base_unfilled);
+                        let outer_unnamed = std::mem::take(&mut self.key_unnamed);
                         let outer = self.fresh_instances.replace(Vec::new());
                         let t = self.resolve(&a.type_annotation);
-                        let provisional = self.discard_provisional_instances(outer);
+                        let discarded = self.discard_provisional_instances(outer);
+                        let provisional = discarded || self.base_unfilled || self.key_unnamed;
+                        self.base_unfilled = outer_unfilled;
+                        self.key_unnamed = outer_unnamed;
                         if self.errors.len() == before && !provisional {
                             Some(t)
                         } else {
