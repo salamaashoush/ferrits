@@ -3604,11 +3604,19 @@ impl<'a> Builder<'a> {
         if !has_required || !matches!(source, Ty::Class(_) | Ty::Shape(_)) {
             return false;
         }
-        // An open shape (carrying a `rest` property bag / prototype chain, e.g.
-        // `Object.create(SuccessProto)`) can hold dynamic/inherited members
-        // missing from its static field list for a by-name view.
+        // An open shape or class (carrying a `rest` property bag or per-instance
+        // prototype `@@instance_proto`, e.g. `Object.create(SuccessProto)` or
+        // `new ExitPrimitive(...)`) can hold dynamic/inherited members missing
+        // from its static field list for a by-name view.
         let open_shape = sh.index_value.is_none()
-            && matches!(source, Ty::Shape(s) if crate::infer::shape_rest_slot(self.a, *s).is_some());
+            && match source {
+                Ty::Shape(s) => crate::infer::shape_rest_slot(self.a, *s).is_some(),
+                Ty::Class(c) => {
+                    crate::infer::class_rest_slot(self.a, c).is_some()
+                        || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                }
+                _ => false,
+            };
         sh.fields.iter().all(|f| {
             if f.optional || f.ty.is_opt() {
                 return true;
@@ -3759,7 +3767,12 @@ impl<'a> Builder<'a> {
                     && (existing_witness_receivers.contains(source)
                         || relation.satisfies_view(source, shape)
                         || (has_js
-                            && matches!(source, Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some())
+                            && matches!(
+                                source,
+                                Ty::Class(c)
+                                    if crate::infer::class_rest_slot(self.a, c).is_some()
+                                        || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                            )
                             && js_rel.satisfies_view(source, shape))
                         || js_shape_for_view(source)
                         || obj_has_required(source)
@@ -4087,6 +4100,21 @@ impl<'a> Builder<'a> {
             any_boxed = true;
             self.terminate(Term::If { cond: is_sym, then: boxed, else_: not_sym });
             self.start(not_sym);
+        }
+        if by_name
+            && matches!(of, Ty::Sum(_))
+            && let Some(members) = self.a.tagged_members(of).map(|ms| ms.to_vec())
+        {
+            for member in members {
+                if !matches!(member, Ty::Symbol | Ty::UniqueSym(_)) || handled_non_desc.contains(&member) {
+                    continue;
+                }
+                let is = self.narrow_test(&value, of, &member).unwrap_or(Operand::Const(Const::Bool(false)));
+                let not_sym = self.fresh();
+                any_boxed = true;
+                self.terminate(Term::If { cond: is, then: boxed, else_: not_sym });
+                self.start(not_sym);
+            }
         }
         // A direct `Ty::Iface(other)` member of a `Ty::Sum` may wrap an
         // underlying runtime value (such as a `Record<string, unknown>` or
@@ -4645,7 +4673,12 @@ impl<'a> Builder<'a> {
         if ret_rel.compatible(cls, &Ty::Iface(view)) {
             return true;
         }
-        if matches!(cls.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some()) {
+        if matches!(
+            cls.inner(),
+            Ty::Class(c)
+                if crate::infer::class_rest_slot(self.a, c).is_some()
+                    || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+        ) {
             let js_rel = crate::relation::TypeRelation { a: self.a, boxed: &boxed, assuming: &assuming, widened: &widened, viewed: &viewed, no_views: true, type_level: false, js_erased: true };
             if js_rel.satisfies_view(cls.inner(), view) {
                 return true;
@@ -5754,6 +5787,30 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn class_dynamic_has(&mut self, object: &Operand, class: &str, key: Operand) -> R<Operand> {
+        let has_rest = crate::infer::class_rest_slot(self.a, class).is_some();
+        let has_proto = self.a.classes.get(class).is_some_and(|ci| ci.instance_proto.is_some());
+        if has_rest && has_proto {
+            let in_rest = self.class_rest_has(object, class, key.clone())?;
+            let out = self.temp(Ty::Bool, Repr::Int);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(in_rest.clone())));
+            let (done, check_proto) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: in_rest, then: done, else_: check_proto });
+            self.start(check_proto);
+            let in_proto = self.class_instance_proto_has(object, class, key)?;
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(in_proto)));
+            self.terminate(Term::Goto(done));
+            self.start(done);
+            Ok(Operand::Copy(Place::Local(out)))
+        } else if has_rest {
+            self.class_rest_has(object, class, key)
+        } else if has_proto {
+            self.class_instance_proto_has(object, class, key)
+        } else {
+            Ok(Operand::Const(Const::Bool(false)))
+        }
+    }
+
     /// `name in value` for a value of this class: its own fields, the
     /// prototype's members, and what a class under it adds, which the
     /// object's header says it is.
@@ -5778,10 +5835,12 @@ impl<'a> Builder<'a> {
                     .is_none_or(|b| !self.class_proto_member(b, name)))
                 .cloned()
                 .collect::<Vec<_>>());
+            let has_dynamic = crate::infer::class_rest_slot(self.a, c).is_some()
+                || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some());
             if roots.is_empty() {
-                if crate::infer::class_rest_slot(self.a, c).is_some() {
+                if has_dynamic {
                     let key = Operand::Const(Const::Str(self.intern(name)));
-                    return self.class_rest_has(&subject, c, key);
+                    return self.class_dynamic_has(&subject, c, key);
                 }
                 return Ok(yes(false));
             }
@@ -5813,9 +5872,9 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(join));
                 self.start(next);
             }
-            if crate::infer::class_rest_slot(self.a, c).is_some() {
+            if has_dynamic {
                 let key = Operand::Const(Const::Str(self.intern(name)));
-                let found = self.class_rest_has(&subject, c, key)?;
+                let found = self.class_dynamic_has(&subject, c, key)?;
                 self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
             }
             self.terminate(Term::Goto(join));
@@ -6373,7 +6432,7 @@ impl<'a> Builder<'a> {
                 return (RValue::Recast { value, from: *from, to: shape }, want.clone(), wr);
             }
         }
-        (RValue::IfaceNew { value, vtable }, want.clone(), wr)
+        (RValue::IfaceNew { value, vtable, on_stack: false }, want.clone(), wr)
     }
 
     pub(in crate::build) fn reference_identity(&mut self, value: Operand, ty: &Ty) -> Operand {
@@ -10328,6 +10387,7 @@ impl<'a> Builder<'a> {
                     Ty::Class(c) => {
                         b.a.member_has_field(t, prop)
                             || crate::infer::class_rest_slot(b.a, c).is_some()
+                            || b.a.classes.get(c.as_str()).is_some_and(|ci| ci.instance_proto.is_some())
                     }
                     _ => false,
                 },
@@ -10351,7 +10411,7 @@ impl<'a> Builder<'a> {
                         let key = Operand::Const(Const::Str(b.intern(prop)));
                         match holder {
                             Ty::Shape(shape) => b.rest_entry(&object, *shape, key)?,
-                            Ty::Class(class) => b.class_rest_has(&object, class, key)?,
+                            Ty::Class(class) => b.class_dynamic_has(&object, class, key)?,
                             _ => Operand::Const(Const::Bool(false)),
                         }
                     };

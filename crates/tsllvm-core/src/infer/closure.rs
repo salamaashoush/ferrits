@@ -411,19 +411,25 @@ impl<'a> Infer<'a> {
     fn finish_free_vars(&self, fv: FreeVars<'_, 'a>) -> Vec<SymbolId> {
         let mut seen = HashSet::default();
         let mut out = Vec::new();
-        for s in fv.referenced {
-            if fv.declared.contains(&s) || self.a.is_global.contains(&s) {
-                continue;
+        let mut push_capture = |sym: SymbolId| {
+            if fv.declared.contains(&sym) || self.a.is_global.contains(&sym) {
+                return;
             }
             // Under the instantiation being typed, because a parameter of a
             // generic body has its type there and not in the program's own
             // map. Reading the plain one dropped every capture of the second
             // instantiation, and the lifted body then had no local for it.
-            if self.var_ty_of(s).is_none() {
-                continue; // a function or class name, reachable directly
+            if self.var_ty_of(sym).is_none() {
+                return; // a function or class name, reachable directly
             }
-            if seen.insert(s) {
-                out.push(s);
+            if seen.insert(sym) {
+                out.push(sym);
+            }
+        };
+        for s in fv.referenced {
+            push_capture(s);
+            if let Some(&proto_sym) = self.a.proto_ctor_proto_sym.get(&s) {
+                push_capture(proto_sym);
             }
         }
         out

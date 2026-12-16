@@ -2689,6 +2689,12 @@ impl<'a> Infer<'a> {
         if self.augmenting.contains_key(&d.node_id()) {
             return None;
         }
+        let index_only = d.extends.is_empty()
+            && matches!(d.body.body.as_slice(), [TSSignature::TSIndexSignature(_)]);
+        let single_base = d.body.body.is_empty() && d.extends.len() == 1;
+        if !index_only && !single_base {
+            return None;
+        }
         let merged = self
             .interface_declarations
             .values()
@@ -2696,12 +2702,6 @@ impl<'a> Infer<'a> {
             .count()
             > 1;
         if merged {
-            return None;
-        }
-        let index_only = d.extends.is_empty()
-            && matches!(d.body.body.as_slice(), [TSSignature::TSIndexSignature(_)]);
-        let single_base = d.body.body.is_empty() && d.extends.len() == 1;
-        if !index_only && !single_base {
             return None;
         }
         let key = (d_file, d_name.clone());
@@ -5726,6 +5726,19 @@ impl<'a> Infer<'a> {
                     other => other.clone(),
                 };
             }
+            if self.erased_depth > 0
+                && let Some(ty) = self.erased_instantiations.get(&id)
+            {
+                return match ty {
+                    Ty::Shape(i) | Ty::Iface(i) => {
+                        if self.a.shapes[*i as usize].fields.is_empty() {
+                            self.base_unfilled = true;
+                        }
+                        self.shape_ty(*i)
+                    }
+                    other => other.clone(),
+                };
+            }
             if lays_out(g.body)
                 && let Some(reserved) = self.instances_open.get(&id).copied()
             {
@@ -5835,19 +5848,21 @@ impl<'a> Infer<'a> {
                 }
                 return answer;
             }
-            let can_cache = outermost
+            let can_cache_base = outermost
                 && !provisional
                 && !self.member_read_pending
                 && self.errors.len() == errs_before
                 && t != Ty::Error
-                && self.erased_depth == 0
                 && self.instances_held.values().all(|(_, sum)| sum.is_none());
+            let can_cache = can_cache_base && self.erased_depth == 0;
             let Some(idx) = reserved else {
                 if can_cache {
                     if let Some(log) = &mut self.fresh_instances {
                         log.push(id.clone());
                     }
                     self.instantiations.insert(id, t.clone());
+                } else if can_cache_base && self.erased_depth > 0 {
+                    self.erased_instantiations.insert(id, t.clone());
                 }
                 return t;
             };
@@ -10373,7 +10388,11 @@ impl<'a> Infer<'a> {
                     self.collect_member(Ty::Str, &mut members);
                     self.collect_member(Ty::Num, &mut members);
                     let symbols: Vec<_> = self.projection_members(&t).unwrap_or_default().into_iter()
-                        .filter_map(|(name, _)| name.starts_with("@@").then(|| Ty::UniqueSym(name.to_string()))).collect();
+                        .filter_map(|(name, _)| {
+                            (name.starts_with("@@") && name != crate::infer::INSTANCE_PROTO_FIELD)
+                                .then(|| Ty::UniqueSym(name.to_string()))
+                        })
+                        .collect();
                     for symbol in symbols { self.collect_member(symbol, &mut members); }
                     return self.assemble_union(o.span, members);
                 }
@@ -11073,10 +11092,15 @@ impl<'a> Infer<'a> {
         }
         for (p, t) in parts.iter().zip(written) {
             let idx = match p.inner() {
-                // A view is its layout's members for the join: what comes
-                // out is a layout of every member, and whether that is
-                // read as a view again is the next pass's to say.
-                Ty::Shape(idx) | Ty::Iface(idx) => *idx,
+                // A view (or a named interface carrying methods, even when
+                // expanded out of a discriminated union such as `Exit & { [args] }`)
+                // stays a zero-copy view across intersections rather than
+                // demoting to a copy-by-value shape layout.
+                Ty::Iface(idx) => {
+                    force_iface = true;
+                    *idx
+                }
+                Ty::Shape(idx) => *idx,
                 // An index signature says the keys are not known and a layout
                 // beside it says which of them are, and a type here is one or
                 // the other. The layout is what the join answers: a key only
@@ -11355,8 +11379,7 @@ impl<'a> Infer<'a> {
         // Unless the brands differ, which is that same example: the join asks
         // for what `Brand<T>` asks for and `Defect` alone does not, so it is a
         // layout of its own, and one that begins the way `Defect` does.
-        if !force_iface
-            && let [only] = contributors[..]
+        if let [only] = contributors[..]
             && self.a.shapes[only as usize].fields.len() == fields.len()
             // By name rather than in order: the join reads each part in the
             // order it enumerates and the layout is in the order it lays out,
@@ -11370,15 +11393,24 @@ impl<'a> Infer<'a> {
         {
             let own = &self.a.shapes[only as usize];
             if own.brands == brands {
+                if force_iface {
+                    self.viewed.borrow_mut().insert(only);
+                    return Ty::Iface(only);
+                }
                 return Ty::Shape(only);
             }
-            let (fields, iface) = (own.fields.clone(), own.iface);
+            let (fields, iface) = (own.fields.clone(), own.iface || force_iface);
             let res = self.intern_ordered(fields, iface, brands);
             self.propagate_this_origins(res, &contributors);
+            if force_iface {
+                self.viewed.borrow_mut().insert(res);
+                return Ty::Iface(res);
+            }
             return Ty::Shape(res);
         }
         if force_iface {
             let res = self.intern_branded(fields, true, brands);
+            self.viewed.borrow_mut().insert(res);
             self.propagate_this_origins(res, &contributors);
             return Ty::Iface(res);
         }
@@ -11723,6 +11755,7 @@ impl<'a> Infer<'a> {
                 setters: HashMap::default(),
                 statics: vec![],
                 proto: vec![],
+                instance_proto: None,
                 static_methods: HashMap::default(),
                 static_getters: HashMap::default(),
                 static_setters: HashMap::default(),
@@ -11842,6 +11875,7 @@ impl<'a> Infer<'a> {
                 setters: HashMap::default(),
                 statics: vec![],
                 proto: vec![],
+                instance_proto: None,
                 hidden: HashSet::default(),
                 static_methods: HashMap::default(),
                 static_getters: HashMap::default(),
@@ -11917,6 +11951,7 @@ impl<'a> Infer<'a> {
                 setters: HashMap::default(),
                 statics: vec![],
                 proto: vec![],
+                instance_proto: None,
                 hidden: HashSet::default(),
                 static_methods: HashMap::default(),
                 static_getters: HashMap::default(),
@@ -11993,6 +12028,7 @@ impl<'a> Infer<'a> {
                     setters: HashMap::default(),
                     statics: vec![],
                     proto: vec![],
+                    instance_proto: None,
                     hidden: if name == "SuppressedError" {
                         ["error", "suppressed"].into_iter().map(String::from).collect()
                     } else { HashSet::default() },
@@ -16244,7 +16280,7 @@ impl<'a> Infer<'a> {
     /// The second half of `declare_consts`: what one `const` is, from its
     /// annotation or from an initialiser simple enough to be looked at.
     fn declare_const_type(&mut self, sym: SymbolId, id: &BindingIdentifier<'a>, d: &'a VariableDeclarator<'a>) {
-                if self.a.var_ty.contains_key(&sym) {
+                if self.a.var_ty.contains_key(&sym) || self.a.proto_ctors.contains_key(&sym) {
                     return;
                 }
                 let t = match &d.type_annotation {
@@ -17820,6 +17856,7 @@ pub(super) fn blank_class(name: String) -> ClassInfo {
         setters: HashMap::default(),
         statics: vec![],
         proto: vec![],
+        instance_proto: None,
         hidden: HashSet::default(),
         static_methods: HashMap::default(),
                 static_getters: HashMap::default(),

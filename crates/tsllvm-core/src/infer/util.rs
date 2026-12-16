@@ -124,7 +124,14 @@ impl<'a> Infer<'a> {
     /// and the first is a line the reader can act on. The package's own
     /// position is in the message.
     pub(super) fn reached(&mut self, home: crate::loader::FileId, name: &str, span: Span) {
+        if self.deferred_errs.is_empty() {
+            return;
+        }
         let Some(held) = self.deferred_errs.remove(&(home, name.to_string())) else { return };
+        if self.quiet {
+            self.quiet_errors += held.len() as u64;
+            return;
+        }
         for e in held {
             let unit = self.graph.unit(e.file);
             let line = unit.source[..e.span.start.min(unit.source.len() as u32) as usize]

@@ -950,6 +950,121 @@ impl<'a> Builder<'a> {
         Ok(Operand::Copy(Place::Local(out)))
     }
 
+    /// Read a dynamic property from a class's per-instance prototype (`@@instance_proto`) as `unknown`.
+    pub(in crate::build) fn class_instance_proto_get(
+        &mut self,
+        object: &Operand,
+        class: &str,
+        key: Operand,
+    ) -> R<Operand> {
+        let Some(proto_idx) = self
+            .a
+            .classes
+            .get(class)
+            .and_then(|ci| ci.instance_proto.as_ref())
+            .map(|(idx, _)| *idx)
+        else {
+            let (rv, _, _) = self.convert(
+                RValue::Use(Operand::Const(Const::Undef)),
+                Ty::Undef,
+                Repr::F64,
+                &Ty::Unknown,
+                Repr::F64,
+            );
+            return Ok(self.materialise(rv, Ty::Unknown, Repr::F64));
+        };
+        let cty = Ty::Class(class.to_string());
+        let obj_local = match object.local() {
+            Some(l) => l,
+            None => self
+                .into_temp(RValue::Use(object.clone()), cty.clone(), Repr::F64)
+                .local()
+                .expect("materialised class"),
+        };
+        let proto = self.into_temp(
+            RValue::Load(Place::Field {
+                base: obj_local,
+                index: proto_idx,
+                owner: FieldOwner::Class(class.to_string()),
+            }),
+            Ty::Unknown,
+            Repr::F64,
+        );
+        let self_unk = if self.can_widen_to_unknown(&cty) {
+            let (srv, st, sr) = self.convert(
+                RValue::Use(Operand::Copy(Place::Local(obj_local))),
+                cty,
+                Repr::F64,
+                &Ty::Unknown,
+                Repr::F64,
+            );
+            self.materialise(srv, st, sr)
+        } else {
+            Operand::Const(Const::Undef)
+        };
+        let getter = self.map_proto_getter();
+        let rv = self.user_call(getter, vec![proto, key, self_unk], Ty::Unknown, Repr::F64);
+        Ok(self.into_temp(rv, Ty::Unknown, Repr::F64))
+    }
+
+    /// Check whether a class's per-instance prototype (`@@instance_proto`) holds `key`.
+    pub(in crate::build) fn class_instance_proto_has(
+        &mut self,
+        object: &Operand,
+        class: &str,
+        key: Operand,
+    ) -> R<Operand> {
+        let Some(proto_idx) = self
+            .a
+            .classes
+            .get(class)
+            .and_then(|ci| ci.instance_proto.as_ref())
+            .map(|(idx, _)| *idx)
+        else {
+            return Ok(Operand::Const(Const::Bool(false)));
+        };
+        let cty = Ty::Class(class.to_string());
+        let obj_local = match object.local() {
+            Some(l) => l,
+            None => self
+                .into_temp(RValue::Use(object.clone()), cty, Repr::F64)
+                .local()
+                .expect("materialised class"),
+        };
+        let proto = self.into_temp(
+            RValue::Load(Place::Field {
+                base: obj_local,
+                index: proto_idx,
+                owner: FieldOwner::Class(class.to_string()),
+            }),
+            Ty::Unknown,
+            Repr::F64,
+        );
+        let out = self.temp(Ty::Bool, Repr::Int);
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(false)))));
+        let is_nullish = self.is_nullish(proto.clone(), &Ty::Unknown);
+        let (check_bb, join_bb) = (self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: is_nullish, then: join_bb, else_: check_bb });
+        self.start(check_bb);
+        let has_fn = self.property_has_getter(&Ty::Unknown, true)?;
+        let raw = self.user_call(
+            has_fn,
+            vec![proto, key, Operand::Const(Const::Int(1))],
+            Ty::Num,
+            Repr::Int,
+        );
+        let raw = self.into_temp(raw, Ty::Num, Repr::Int);
+        let found = self.into_temp(
+            RValue::Binary(BinOp::Ne, raw, Operand::Const(Const::Int(0))),
+            Ty::Bool,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(found)));
+        self.terminate(Term::Goto(join_bb));
+        self.start(join_bb);
+        Ok(Operand::Copy(Place::Local(out)))
+    }
+
     /// Delete `key` from an `open` class's overflow record if allocated.
     pub(in crate::build) fn class_rest_delete(&mut self, object: &Operand, class: &str, key: Operand) -> R<()> {
         let rest = self.class_rest_of(object, class)?;

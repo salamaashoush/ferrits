@@ -303,7 +303,19 @@ impl<'a> Builder<'a> {
                 continue;
             };
             let Some(sym) = self.sym_of(id) else { continue };
+            let factory_site = self
+                .a
+                .factory_site_decls
+                .get(&d.node_id())
+                .and_then(|s| self.a.factory_sites.get(s))
+                .cloned();
             if let Some((name, ty, repr)) = self.globals.get(&sym).cloned() {
+                if let Some(site) = factory_site {
+                    let (rv, got_ty, got_repr) = self.lower_factory_site(&site)?;
+                    let (rv, _, _) = self.convert(rv, got_ty, got_repr, &ty, repr);
+                    self.emit(StmtKind::Assign(Place::Global(name), rv));
+                    continue;
+                }
                 if let Some(init) = &d.init {
                     let (rv, _, _) = self.expr_as(init, &ty, repr)?;
                     self.emit(StmtKind::Assign(Place::Global(name.clone()), rv));
@@ -353,12 +365,18 @@ impl<'a> Builder<'a> {
                     RValue::NewCell(zero_of(&ty, repr)),
                 ));
             }
-            let init_val = match &d.init {
-                Some(init) => {
-                    let (rv, t, r) = self.expr_as(init, &ty, repr)?;
-                    Some(self.materialise(rv, t, r))
+            let init_val = if let Some(site) = factory_site {
+                let (rv, got_ty, got_repr) = self.lower_factory_site(&site)?;
+                let (rv, t, r) = self.convert(rv, got_ty, got_repr, &ty, repr);
+                Some(self.materialise(rv, t, r))
+            } else {
+                match &d.init {
+                    Some(init) => {
+                        let (rv, t, r) = self.expr_as(init, &ty, repr)?;
+                        Some(self.materialise(rv, t, r))
+                    }
+                    None => None,
                 }
-                None => None,
             };
             if let Some(v) = init_val {
                 let dest = if boxed { Place::Cell(l) } else { Place::Local(l) };
@@ -393,6 +411,210 @@ impl<'a> Builder<'a> {
             }
         }
         Ok(boxed_locals)
+    }
+
+    /// Lower a specialized prototype-factory declaration (`const exitSucceed = makeExit({...})`):
+    /// evaluates non-method `argObj` properties once, populates `@@factory_options` (when read),
+    /// evaluates pre-`Proto` `const` initializers into hidden static globals, initializes `C$k`'s
+    /// static `proto` slots, emits all lifted specialized bodies, and returns the static closure
+    /// thunk for the site binding.
+    fn lower_factory_site(
+        &mut self,
+        site: &crate::infer::FactorySite,
+    ) -> R<(RValue, Ty, Repr)> {
+        let save_file = self.file;
+        let save_scope = self.scope;
+        let graph = self.graph;
+
+        // 1. Evaluate each non-method property of `argObj` once in source order under `site.scope`.
+        self.file = site.site_file;
+        self.scope = site.scope;
+        let mut eval_props: HashMap<String, (Operand, Ty, Repr)> = HashMap::default();
+        if let Some(local) = graph.unit(site.site_file).local_node_id(site.arg_obj)
+            && let oxc_ast::AstKind::ObjectExpression(arg_obj) =
+                graph.unit(site.site_file).semantic.nodes().kind(local)
+        {
+            for (prop_name, prop_idx) in &site.site_props {
+                if let Some(ObjectPropertyKind::ObjectProperty(pr)) = arg_obj.properties.get(*prop_idx) {
+                    let (rv, t, r) = self.expr(&pr.value)?;
+                    let op = self.materialise(rv, t.clone(), r);
+                    eval_props.insert(prop_name.clone(), (op, t, r));
+                }
+            }
+        }
+
+        // 2. Materialize `@@factory_options` if any pre-`Proto` const or template member reads `options`.
+        let mut opt_local: Option<LocalId> = None;
+        if let Some(opt_sid) = site.options_shape
+            && let Some(shape) = self.a.shapes.get(opt_sid as usize).cloned()
+        {
+            let mut fields = Vec::with_capacity(shape.fields.len());
+            for sf in &shape.fields {
+                if let Some((op, t, r)) = eval_props.get(&sf.name) {
+                    let (cv, ct, cr) =
+                        self.convert(RValue::Use(op.clone()), t.clone(), *r, &sf.ty, sf.repr);
+                    fields.push(self.materialise(cv, ct, cr));
+                } else {
+                    fields.push(zero_of(&sf.ty, sf.repr));
+                }
+            }
+            let opt_ty = Ty::Shape(opt_sid);
+            let opt_val = self.into_temp(
+                RValue::Object {
+                    shape: opt_sid,
+                    fields,
+                    present: crate::mir::Presence::all(),
+                    spread: Vec::new(),
+                    on_stack: false,
+                },
+                opt_ty,
+                Repr::F64,
+            );
+            let g = crate::infer::Analysis::static_global(&site.class, "@@factory_options");
+            self.emit(StmtKind::Assign(Place::Global(g), RValue::Use(opt_val.clone())));
+            opt_local = opt_val.local();
+        }
+
+        // 3. Evaluate pre-`Proto` `const` bindings in declaration order and store into hidden statics.
+        let mut pre_locals: Vec<(SymbolId, LocalId)> = Vec::new();
+        if !site.pre_consts.is_empty() {
+            self.file = site.factory_file;
+            self.scope = site.scope;
+            let mut saved_vars: Vec<(SymbolId, Option<LocalId>)> = Vec::new();
+            if let Some(ol) = opt_local {
+                saved_vars.push((site.options_sym, self.vars.insert(site.options_sym, ol)));
+            }
+            for pre in &site.pre_consts {
+                if let Some(local) = graph
+                    .unit(site.factory_file)
+                    .local_node_id(pre.declarator)
+                    && let oxc_ast::AstKind::VariableDeclarator(d) =
+                        graph.unit(site.factory_file).semantic.nodes().kind(local)
+                    && let Some(init) = &d.init
+                {
+                    let (rv, _, _) = self.expr_as(init, &pre.ty, Repr::F64)?;
+                    let pre_val = self.into_temp(rv, pre.ty.clone(), Repr::F64);
+                    let g = crate::infer::Analysis::static_global(&site.class, &pre.static_field);
+                    self.emit(StmtKind::Assign(
+                        Place::Global(g),
+                        RValue::Use(pre_val.clone()),
+                    ));
+                    if let Some(pl) = pre_val.local() {
+                        saved_vars.push((pre.sym, self.vars.insert(pre.sym, pl)));
+                        pre_locals.push((pre.sym, pl));
+                    }
+                }
+            }
+            for (sym, prev) in saved_vars.into_iter().rev() {
+                match prev {
+                    Some(l) => {
+                        self.vars.insert(sym, l);
+                    }
+                    None => {
+                        self.vars.remove(&sym);
+                    }
+                }
+            }
+        }
+
+        // 4. Initialize each static `proto` slot on `site.class`.
+        for (slot_name, init_kind) in &site.proto_inits {
+            let Some(slot_field) = self
+                .a
+                .classes
+                .get(&site.class)
+                .and_then(|ci| ci.proto.iter().find(|f| f.name == *slot_name))
+                .cloned()
+            else {
+                continue;
+            };
+            let (rv, t, r) = match init_kind {
+                crate::infer::FactoryProtoSlotInit::SiteProp(prop_name) => {
+                    if let Some((op, t, r)) = eval_props.get(prop_name) {
+                        (RValue::Use(op.clone()), t.clone(), *r)
+                    } else {
+                        (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)
+                    }
+                }
+                crate::infer::FactoryProtoSlotInit::TemplateProp { prop_idx, nullish_rhs } => {
+                    self.file = site.proto_file;
+                    self.scope = site.scope;
+                    let mut saved_vars: Vec<(SymbolId, Option<LocalId>)> = Vec::new();
+                    if let Some(ol) = opt_local {
+                        saved_vars.push((site.options_sym, self.vars.insert(site.options_sym, ol)));
+                        if site.proto_options_sym != site.options_sym {
+                            saved_vars.push((
+                                site.proto_options_sym,
+                                self.vars.insert(site.proto_options_sym, ol),
+                            ));
+                        }
+                    }
+                    if site.proto_file == site.factory_file {
+                        for &(psym, pl) in &pre_locals {
+                            saved_vars.push((psym, self.vars.insert(psym, pl)));
+                        }
+                    }
+                    let expr_res = if let Some(local) =
+                        graph.unit(site.proto_file).local_node_id(site.proto_obj)
+                        && let oxc_ast::AstKind::ObjectExpression(proto_obj) =
+                            graph.unit(site.proto_file).semantic.nodes().kind(local)
+                        && let Some(ObjectPropertyKind::ObjectProperty(pr)) =
+                            proto_obj.properties.get(*prop_idx)
+                    {
+                        let expr = if *nullish_rhs {
+                            if let Expression::LogicalExpression(l) =
+                                crate::infer::cast_inner(&pr.value)
+                            {
+                                &l.right
+                            } else {
+                                &pr.value
+                            }
+                        } else {
+                            &pr.value
+                        };
+                        self.expr_as(expr, &slot_field.ty, slot_field.repr)
+                    } else {
+                        Ok((RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64))
+                    };
+                    for (sym, prev) in saved_vars.into_iter().rev() {
+                        match prev {
+                            Some(l) => {
+                                self.vars.insert(sym, l);
+                            }
+                            None => {
+                                self.vars.remove(&sym);
+                            }
+                        }
+                    }
+                    expr_res?
+                }
+                crate::infer::FactoryProtoSlotInit::Undef => {
+                    (RValue::Use(Operand::Const(Const::Undef)), Ty::Undef, Repr::F64)
+                }
+            };
+            let (cv, _, _) = self.convert(rv, t, r, &slot_field.ty, slot_field.repr);
+            let g = crate::infer::Analysis::proto_global(&site.class, slot_name);
+            self.emit(StmtKind::Assign(Place::Global(g), cv));
+        }
+
+        self.scope = save_scope;
+        self.file = save_file;
+
+        // 5. Emit all specialized methods/getters/ctor/wrapper/thunk into `self.extra`.
+        self.build_factory_site_bodies(site)?;
+
+        // 6. Answer the immortal static closure thunk for the site binding.
+        let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(
+            site.params.clone(),
+            site.ret_ty.clone(),
+            site.min_args,
+            site.rest,
+        )));
+        let rv = self.static_closure(
+            site.thunk_fn.clone(),
+            crate::ty::FunctionKind::NonConstructor,
+        );
+        Ok((rv, fn_ty, Repr::F64))
     }
 
     /// A statement list, with each `using` in it opening a scope over what
@@ -2684,6 +2906,27 @@ impl<'a> Builder<'a> {
     fn delegate_protocol(
         &mut self, subject: Operand, ity: &Ty, span: Span, result: Option<(Ty, Repr)>,
     ) -> R<Option<Operand>> {
+        if self.a.is_single_shot_iterable(ity) {
+            let elem = self.body.yields.clone().unwrap_or(Ty::Unknown);
+            let (rv, t, r) = self.convert(RValue::Use(subject), ity.clone(), Repr::F64, &elem, Repr::F64);
+            let handed = self.materialise(rv, t, r);
+            self.suspend_yield(handed)?;
+            if let Some((ty, repr)) = result {
+                let takes = self
+                    .a
+                    .iteration_protocol(ity)
+                    .and_then(|p| match (p.next_rest, p.next_params.first()) {
+                        (true, Some(Ty::Array(e))) => Some((**e).clone()),
+                        (false, Some(t)) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(Ty::Unknown);
+                let sent = self.take_sent(&takes, Repr::F64)?;
+                let (rv, _, _) = self.convert(RValue::Use(sent), takes, Repr::F64, &ty, repr);
+                return Ok(Some(self.materialise(rv, ty, repr)));
+            }
+            return Ok(None);
+        }
         let (iterator, ity_iter, _) = self.call_protocol_member(subject, ity, crate::infer::ITERATOR, Vec::new(), span)?;
         if matches!(ity_iter.inner(), Ty::Gen(..) | Ty::Iter(_)) {
             return self.delegate_to(iterator, ity_iter, span, result);

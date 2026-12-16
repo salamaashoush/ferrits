@@ -75,12 +75,27 @@ pub struct Cyclic {
     tagged: HashMap<Ty, Vec<(Ty, crate::ty::SumSlot, u8)>>,
     tuple_of: HashMap<Vec<Ty>, u32>,
     union_members: HashMap<u32, Vec<FieldOwner>>,
-    /// Shapes that only enter a cycle through synthetic dynamic writers
-    /// (`ts.shape.set.*` or dynamic non-constructor function properties). They
-    /// retain their trace-table entry and candidate drop path, are allocated
-    /// without `TS_TRACED`, and are promoted to `TS_TRACED` at runtime if
-    /// mutated dynamically.
+    /// Shapes allocated without `TS_TRACED`: either only entering a cycle
+    /// through synthetic dynamic writers (`ts.shape.set.*` or dynamic
+    /// non-constructor function properties) or guarded on every followed-field
+    /// write (`guarded_shapes`). They retain their trace-table entry and
+    /// candidate drop path and are promoted to `TS_TRACED` at runtime when
+    /// needed.
     pub lazy_shapes: HashSet<u32>,
+    /// Classes allocated without `TS_TRACED` and promoted lazily by
+    /// value-guarded store barriers when a potentially cyclic value is stored.
+    pub lazy_classes: HashSet<String>,
+    /// Shapes in `lazy_shapes` whose `RValue::Object` initializers and field
+    /// stores emit value-guarded promotion barriers.
+    guarded_shapes: HashSet<u32>,
+    /// `(owner, index)` pairs whose `Place::Field` writes can land on a lazy
+    /// class or guarded lazy shape and therefore emit a value-guarded
+    /// promotion barrier.
+    guarded_fields: HashSet<(FieldOwner, u32)>,
+    /// Layout identifiers in `table` whose followed fields are provably never
+    /// mutated after construction (and whose `this` never escapes a
+    /// constructor before initialization completes).
+    immutable_ids: HashSet<u32>,
     /// Interface views whose live receivers can reach a traced value.
     traced_ifaces: HashSet<u32>,
     /// Whether any live described type can reach a traced value.
@@ -98,6 +113,27 @@ impl Cyclic {
 
     pub fn is_lazy_shape(&self, shape: u32) -> bool {
         self.lazy_shapes.contains(&shape)
+    }
+
+    pub fn is_lazy_class(&self, class: &str) -> bool {
+        self.lazy_classes.contains(class)
+    }
+
+    pub fn is_guarded_shape(&self, shape: u32) -> bool {
+        self.guarded_shapes.contains(&shape)
+    }
+
+    pub fn is_immutable_id(&self, id: usize) -> bool {
+        self.immutable_ids.contains(&(id as u32))
+    }
+
+    /// Child encoding for the value-guarded promotion barrier on a store to
+    /// `(owner, index)`, or `None` where no lazy layout can be written here.
+    pub fn store_guard_child(&self, owner: &FieldOwner, index: u32, ty: &Ty) -> Option<u32> {
+        if !self.guarded_fields.contains(&(owner.clone(), index)) {
+            return None;
+        }
+        self.traced_child(ty)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2018,6 +2054,393 @@ struct MirFacts {
     written_shape_rest: HashSet<u32>,
     live_envs: HashSet<u32>,
     live_cell_tys: Vec<Ty>,
+    mutated_shapes: HashSet<u32>,
+    mutated_tuples: HashSet<u32>,
+    mutated_classes_outside_ctor: HashSet<String>,
+    error_family: HashSet<String>,
+}
+
+fn ctor_class_name<'a>(a: &Analysis, sym: &'a str) -> Option<&'a str> {
+    let bare = sym.trim_start_matches('@');
+    let cls = bare.strip_prefix("ts.")?.strip_suffix(".ctor")?;
+    a.classes.contains_key(cls).then_some(cls)
+}
+
+fn count_local_defs(body: &Body) -> Vec<u32> {
+    let mut defs = vec![0u32; body.locals.len()];
+    for &p in &body.params {
+        if let Some(d) = defs.get_mut(p as usize) {
+            *d += 1;
+        }
+    }
+    for block in &body.blocks {
+        for st in &block.stmts {
+            if let StmtKind::Assign(Place::Local(l), _) = &st.kind
+                && let Some(d) = defs.get_mut(*l as usize)
+            {
+                *d += 1;
+            }
+        }
+        if let Some(l) = terminator_writes(&block.term)
+            && let Some(d) = defs.get_mut(l as usize)
+        {
+            *d += 1;
+        }
+    }
+    defs
+}
+
+fn place_reads_any(p: &Place, set: &HashSet<LocalId>) -> bool {
+    match p {
+        Place::Local(_) | Place::Global(_) => false,
+        Place::Field { base, .. } | Place::Cell(base) => set.contains(base),
+        Place::Index { base, index } => {
+            set.contains(base) || index.local().is_some_and(|l| set.contains(&l))
+        }
+    }
+}
+
+fn rvalue_reads_any(rv: &RValue, set: &HashSet<LocalId>) -> bool {
+    let mut found = false;
+    rvalue_reads(rv, &mut |op| {
+        if let Some(l) = op.local()
+            && set.contains(&l)
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+fn stmt_mentions_any(st: &Stmt, set: &HashSet<LocalId>) -> bool {
+    let (reads, write) = statement_effects(&st.kind);
+    write.is_some_and(|l| set.contains(&l)) || reads.into_iter().any(|l| set.contains(&l))
+}
+
+fn super_ctor_call_target<'a>(
+    a: &Analysis,
+    sym: &'a str,
+    args: &[Operand],
+    aliases: &HashSet<LocalId>,
+) -> Option<&'a str> {
+    let base = ctor_class_name(a, sym)?;
+    let first = args.first()?.local()?;
+    if !aliases.contains(&first) {
+        return None;
+    }
+    if args[1..].iter().any(|arg| arg.local().is_some_and(|l| aliases.contains(&l))) {
+        return None;
+    }
+    Some(base)
+}
+
+/// Classes whose constructor (`ts.<C>.ctor`, if emitted) provably never lets
+/// `this` escape to any other object, function, global, or return value before
+/// completing all field writes (including transitively across `super(...)`).
+/// Also returns the local aliases of `this` inside each such constructor body.
+fn compute_non_escaping_ctors(
+    a: &Analysis,
+    bodies: &[Body],
+) -> (HashSet<String>, HashMap<usize, HashSet<LocalId>>) {
+    let mut raw: HashMap<String, (bool, Vec<String>)> = HashMap::default();
+    let mut ctor_aliases: HashMap<usize, HashSet<LocalId>> = HashMap::default();
+    for (bi, body) in bodies.iter().enumerate() {
+        let Some(cls) = ctor_class_name(a, &body.name) else { continue };
+        let Some(&this_local) = body.params.first() else {
+            raw.insert(cls.to_string(), (true, Vec::new()));
+            continue;
+        };
+        if body.locals.get(this_local as usize).is_none_or(|d| d.cell) {
+            raw.insert(cls.to_string(), (true, Vec::new()));
+            continue;
+        }
+        let defs = count_local_defs(body);
+        let mut aliases: HashSet<LocalId> = HashSet::default();
+        aliases.insert(this_local);
+        loop {
+            let mut grew = false;
+            for block in &body.blocks {
+                for st in &block.stmts {
+                    if let StmtKind::Assign(
+                        Place::Local(d),
+                        RValue::Use(
+                            Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
+                        ),
+                    ) = &st.kind
+                        && aliases.contains(src)
+                        && defs.get(*d as usize).copied() == Some(1)
+                        && body.locals.get(*d as usize).is_some_and(|ld| !ld.cell)
+                        && aliases.insert(*d)
+                    {
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let mut escaped = false;
+        let mut super_deps: Vec<String> = Vec::new();
+        'scan: for block in &body.blocks {
+            for st in &block.stmts {
+                match &st.kind {
+                    StmtKind::Dup(_)
+                    | StmtKind::Drop(_)
+                    | StmtKind::StorageLive(_)
+                    | StmtKind::StorageDead(_) => {}
+                    StmtKind::Assign(place, rv) => {
+                        if let Place::Local(d) = place
+                            && aliases.contains(d)
+                        {
+                            continue;
+                        }
+                        if let Place::Field { base, .. } = place
+                            && aliases.contains(base)
+                        {
+                            if rvalue_reads_any(rv, &aliases) {
+                                escaped = true;
+                                break 'scan;
+                            }
+                            continue;
+                        }
+                        if place_reads_any(place, &aliases) {
+                            escaped = true;
+                            break 'scan;
+                        }
+                        match rv {
+                            RValue::Load(Place::Field { base, .. }) if aliases.contains(base) => {}
+                            RValue::Call { func: Callee::Static(sym), args }
+                                if rvalue_reads_any(rv, &aliases) =>
+                            {
+                                if let Some(base) = super_ctor_call_target(a, sym, args, &aliases) {
+                                    super_deps.push(base.to_string());
+                                } else {
+                                    escaped = true;
+                                    break 'scan;
+                                }
+                            }
+                            _ => {
+                                if rvalue_reads_any(rv, &aliases) {
+                                    escaped = true;
+                                    break 'scan;
+                                }
+                            }
+                        }
+                    }
+                    StmtKind::Eval(rv) => match rv {
+                        RValue::Call { func: Callee::Static(sym), args }
+                            if rvalue_reads_any(rv, &aliases) =>
+                        {
+                            if let Some(base) = super_ctor_call_target(a, sym, args, &aliases) {
+                                super_deps.push(base.to_string());
+                            } else {
+                                escaped = true;
+                                break 'scan;
+                            }
+                        }
+                        _ => {
+                            if rvalue_reads_any(rv, &aliases) {
+                                escaped = true;
+                                break 'scan;
+                            }
+                        }
+                    },
+                }
+            }
+            match &block.term {
+                Term::Call { func: Callee::Static(sym), args, dest, .. } => {
+                    let dest_touches = dest.as_ref().is_some_and(|p| match p {
+                        Place::Local(l) => aliases.contains(l),
+                        other => place_reads_any(other, &aliases),
+                    });
+                    if dest_touches {
+                        escaped = true;
+                        break 'scan;
+                    }
+                    if args.iter().any(|arg| arg.local().is_some_and(|l| aliases.contains(&l))) {
+                        if let Some(base) = super_ctor_call_target(a, sym, args, &aliases) {
+                            super_deps.push(base.to_string());
+                        } else {
+                            escaped = true;
+                            break 'scan;
+                        }
+                    }
+                }
+                term => {
+                    let dest_touches = match term {
+                        Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } => {
+                            match p {
+                                Place::Local(l) => aliases.contains(l),
+                                other => place_reads_any(other, &aliases),
+                            }
+                        }
+                        _ => false,
+                    };
+                    if dest_touches || terminator_reads(term).into_iter().any(|l| aliases.contains(&l))
+                    {
+                        escaped = true;
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if !escaped {
+            ctor_aliases.insert(bi, aliases);
+        }
+        raw.insert(cls.to_string(), (escaped, super_deps));
+    }
+
+    let mut non_escaping: HashSet<String> = a
+        .classes
+        .keys()
+        .filter(|c| raw.get(*c).is_none_or(|(esc, _)| !*esc))
+        .cloned()
+        .collect();
+    loop {
+        let mut changed = false;
+        for (cls, (esc, deps)) in &raw {
+            if *esc || !non_escaping.contains(cls) {
+                continue;
+            }
+            if deps.iter().any(|dep| !non_escaping.contains(dep)) {
+                non_escaping.remove(cls);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (non_escaping, ctor_aliases)
+}
+
+/// Statement positions `(body_idx, block_id, stmt_idx)` that initialize a
+/// freshly allocated `RValue::New` instance along a straight-line pre-escape
+/// prefix (handling constructors that `inline::run` inlined into their caller).
+fn collect_inlined_init_writes(
+    a: &Analysis,
+    bodies: &[Body],
+    non_escaping_ctors: &HashSet<String>,
+) -> HashSet<(usize, usize, usize)> {
+    let mut init_writes: HashSet<(usize, usize, usize)> = HashSet::default();
+    for (bi, body) in bodies.iter().enumerate() {
+        let has_new = body.blocks.iter().any(|blk| {
+            blk.stmts
+                .iter()
+                .any(|st| matches!(st.kind, StmtKind::Assign(Place::Local(_), RValue::New { .. })))
+        });
+        if !has_new {
+            continue;
+        }
+        let defs = count_local_defs(body);
+        let mut pred_count = vec![0u32; body.blocks.len()];
+        if let Some(p) = pred_count.get_mut(ENTRY as usize) {
+            *p += 1;
+        }
+        for blk in &body.blocks {
+            for succ in blk.term.successors() {
+                if let Some(p) = pred_count.get_mut(succ as usize) {
+                    *p += 1;
+                }
+            }
+        }
+        for (bb, blk) in body.blocks.iter().enumerate() {
+            for (si, st) in blk.stmts.iter().enumerate() {
+                let StmtKind::Assign(Place::Local(obj), RValue::New { class: new_cls, .. }) =
+                    &st.kind
+                else {
+                    continue;
+                };
+                if defs.get(*obj as usize).copied() != Some(1)
+                    || body.locals.get(*obj as usize).is_none_or(|d| d.cell)
+                {
+                    continue;
+                }
+                let mut aliases: HashSet<LocalId> = HashSet::default();
+                aliases.insert(*obj);
+                let mut cur_bb = bb;
+                let mut start_si = si + 1;
+                let mut visited: HashSet<usize> = HashSet::default();
+                visited.insert(bb);
+                'walk: loop {
+                    let cur_blk = &body.blocks[cur_bb];
+                    for (cur_si, cur_st) in cur_blk.stmts.iter().enumerate().skip(start_si) {
+                        match &cur_st.kind {
+                            StmtKind::Dup(_)
+                            | StmtKind::Drop(_)
+                            | StmtKind::StorageLive(_)
+                            | StmtKind::StorageDead(_) => continue,
+                            StmtKind::Assign(
+                                Place::Local(d),
+                                RValue::Use(
+                                    Operand::Copy(Place::Local(src))
+                                    | Operand::Move(Place::Local(src)),
+                                ),
+                            ) if aliases.contains(src)
+                                && defs.get(*d as usize).copied() == Some(1)
+                                && body.locals.get(*d as usize).is_some_and(|ld| !ld.cell) =>
+                            {
+                                aliases.insert(*d);
+                                continue;
+                            }
+                            StmtKind::Assign(
+                                Place::Field { base, owner: FieldOwner::Class(owner_cls), .. },
+                                rv,
+                            ) if aliases.contains(base)
+                                && (*owner_cls == *new_cls
+                                    || crate::infer::Infer::derives_from(a, new_cls, owner_cls))
+                                && !rvalue_reads_any(rv, &aliases) =>
+                            {
+                                init_writes.insert((bi, cur_bb, cur_si));
+                                continue;
+                            }
+                            StmtKind::Assign(
+                                Place::Local(d),
+                                RValue::Load(Place::Field { base, .. }),
+                            ) if aliases.contains(base) && !aliases.contains(d) => continue,
+                            StmtKind::Eval(RValue::Call { func: Callee::Static(sym), args })
+                                if super_ctor_call_target(a, sym, args, &aliases)
+                                    .is_some_and(|base| non_escaping_ctors.contains(base)) =>
+                            {
+                                continue;
+                            }
+                            _ => {
+                                if stmt_mentions_any(cur_st, &aliases) {
+                                    break 'walk;
+                                }
+                            }
+                        }
+                    }
+                    match &cur_blk.term {
+                        Term::Goto(next)
+                            if pred_count.get(*next as usize).copied() == Some(1)
+                                && visited.insert(*next as usize) =>
+                        {
+                            cur_bb = *next as usize;
+                            start_si = 0;
+                        }
+                        Term::Call {
+                            func: Callee::Static(sym),
+                            args,
+                            dest: None,
+                            ret,
+                            unwind: None,
+                        } if super_ctor_call_target(a, sym, args, &aliases)
+                            .is_some_and(|base| non_escaping_ctors.contains(base))
+                            && pred_count.get(*ret as usize).copied() == Some(1)
+                            && visited.insert(*ret as usize) =>
+                        {
+                            cur_bb = *ret as usize;
+                            start_si = 0;
+                        }
+                        _ => break 'walk,
+                    }
+                }
+            }
+        }
+    }
+    init_writes
 }
 
 fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
@@ -2027,6 +2450,12 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
     let mut raw_shape_rest: Vec<u32> = Vec::new();
     let mut live_envs: HashSet<u32> = HashSet::default();
     let mut live_cell_tys: Vec<Ty> = Vec::new();
+    let mut mutated_shapes: HashSet<u32> = HashSet::default();
+    let mut mutated_tuples: HashSet<u32> = HashSet::default();
+    let mut mutated_classes_outside_ctor: HashSet<String> = HashSet::default();
+
+    let (non_escaping_ctors, ctor_aliases) = compute_non_escaping_ctors(a, bodies);
+    let init_writes = collect_inlined_init_writes(a, bodies, &non_escaping_ctors);
 
     // Runtime-constructed error classes whose constructors are synthesized in
     // LLVM IR rather than MIR bodies (matching `prune_unreachable` roots).
@@ -2041,6 +2470,12 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
         if a.classes.contains_key(name) {
             live_classes.insert(name.clone());
             error_roots.push(name.as_str());
+        }
+    }
+    let mut error_family: HashSet<String> = error_roots.iter().map(|s| (*s).to_string()).collect();
+    for c in a.classes.keys() {
+        if error_roots.iter().any(|root| crate::infer::Infer::derives_from(a, c, root)) {
+            error_family.insert(c.clone());
         }
     }
     for name in error_roots {
@@ -2143,12 +2578,14 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
         }
     }
 
-    for body in bodies {
+    for (bi, body) in bodies.iter().enumerate() {
+        let ctor_cls = ctor_class_name(a, &body.name).filter(|c| non_escaping_ctors.contains(*c));
+        let body_ctor_aliases = ctor_cls.and_then(|_| ctor_aliases.get(&bi));
         if let Some(es) = body.env_shape {
             live_envs.insert(rep_of(reps, es));
         }
-        for block in &body.blocks {
-            for st in &block.stmts {
+        for (bb, block) in body.blocks.iter().enumerate() {
+            for (si, st) in block.stmts.iter().enumerate() {
                 match &st.kind {
                     StmtKind::Assign(p, rv) => {
                         note_place_ref(body, p, reps, &mut live_envs, &mut live_cell_tys);
@@ -2160,6 +2597,46 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
                             &mut written_class_rest,
                             &mut raw_shape_rest,
                         );
+                        if let Place::Field { base, owner, .. } = p {
+                            match owner {
+                                FieldOwner::Shape(s) => {
+                                    mutated_shapes.insert(*s);
+                                }
+                                FieldOwner::Tuple(t) => {
+                                    mutated_tuples.insert(*t);
+                                }
+                                FieldOwner::Union(u) => {
+                                    if let Some(info) = a.unions.get(*u as usize) {
+                                        for (_, m) in &info.members {
+                                            match m {
+                                                FieldOwner::Shape(s) => {
+                                                    mutated_shapes.insert(*s);
+                                                }
+                                                FieldOwner::Tuple(t) => {
+                                                    mutated_tuples.insert(*t);
+                                                }
+                                                FieldOwner::Class(c) => {
+                                                    mutated_classes_outside_ctor.insert(c.clone());
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                FieldOwner::Class(c) => {
+                                    let is_ctor_self_write = ctor_cls.is_some_and(|cc| {
+                                        (cc == c || crate::infer::Infer::derives_from(a, cc, c))
+                                            && body_ctor_aliases
+                                                .is_some_and(|al| al.contains(base))
+                                    });
+                                    let is_inlined_init = init_writes.contains(&(bi, bb, si));
+                                    if !is_ctor_self_write && !is_inlined_init {
+                                        mutated_classes_outside_ctor.insert(c.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         if matches!(rv, RValue::NewCell(_))
                             && let Place::Local(l) = p
                             && let Some(d) = body.locals.get(*l as usize)
@@ -2222,6 +2699,38 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
                         &mut written_class_rest,
                         &mut raw_shape_rest,
                     );
+                    if let Place::Field { owner, .. } = p {
+                        match owner {
+                            FieldOwner::Shape(s) => {
+                                mutated_shapes.insert(*s);
+                            }
+                            FieldOwner::Tuple(t) => {
+                                mutated_tuples.insert(*t);
+                            }
+                            FieldOwner::Union(u) => {
+                                if let Some(info) = a.unions.get(*u as usize) {
+                                    for (_, m) in &info.members {
+                                        match m {
+                                            FieldOwner::Shape(s) => {
+                                                mutated_shapes.insert(*s);
+                                            }
+                                            FieldOwner::Tuple(t) => {
+                                                mutated_tuples.insert(*t);
+                                            }
+                                            FieldOwner::Class(c) => {
+                                                mutated_classes_outside_ctor.insert(c.clone());
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            FieldOwner::Class(c) => {
+                                mutated_classes_outside_ctor.insert(c.clone());
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -2351,6 +2860,66 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
         }
     }
 
+    // Propagate shape mutability across rest-slot writes, layout twins, and
+    // reverse widened links (writing through a wider shape mutates any
+    // narrower shape that widens to it).
+    mutated_shapes.extend(written_shape_rest.iter().copied());
+    let mut rev_widened: HashMap<u32, Vec<u32>> = HashMap::default();
+    for (&narrow, widers) in &a.widened {
+        for &wider in widers.iter() {
+            rev_widened.entry(wider).or_default().push(narrow);
+        }
+    }
+    let mut shape_queue: Vec<u32> = mutated_shapes.iter().copied().collect();
+    while let Some(s) = shape_queue.pop() {
+        if let Some(twins) = a.layout_twins.get(s as usize) {
+            for &t in twins.iter() {
+                if mutated_shapes.insert(t) {
+                    shape_queue.push(t);
+                }
+            }
+        }
+        if let Some(narrowers) = rev_widened.get(&s) {
+            for &n in narrowers {
+                if mutated_shapes.insert(n) {
+                    shape_queue.push(n);
+                }
+            }
+        }
+    }
+
+    // Any class with a rest map, runtime-written Error layout, native backing,
+    // escaping constructor, or deferred-downcast family cannot be marked
+    // immutable; propagate mutability down every inheritance chain.
+    mutated_classes_outside_ctor.extend(written_class_rest.iter().cloned());
+    mutated_classes_outside_ctor.extend(error_family.iter().cloned());
+    for c in a.classes.keys() {
+        if crate::infer::Infer::native_of(a, c).is_some() || !non_escaping_ctors.contains(c) {
+            mutated_classes_outside_ctor.insert(c.clone());
+        }
+    }
+    for c in &deferred {
+        let root = family_root(c);
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if mutated_classes_outside_ctor.insert(cur.clone())
+                && let Some(kids) = direct_children.get(&cur)
+            {
+                stack.extend(kids.iter().cloned());
+            }
+        }
+    }
+    let mut cls_queue: Vec<String> = mutated_classes_outside_ctor.iter().cloned().collect();
+    while let Some(cur) = cls_queue.pop() {
+        if let Some(kids) = direct_children.get(&cur) {
+            for child in kids {
+                if mutated_classes_outside_ctor.insert(child.clone()) {
+                    cls_queue.push(child.clone());
+                }
+            }
+        }
+    }
+
     MirFacts {
         live_classes,
         live_class_ancestors,
@@ -2360,6 +2929,10 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
         written_shape_rest,
         live_envs,
         live_cell_tys,
+        mutated_shapes,
+        mutated_tuples,
+        mutated_classes_outside_ctor,
+        error_family,
     }
 }
 
@@ -2812,6 +3385,120 @@ pub fn analyse(
         }
     }
 
+    // Value-guarded lazy `TS_TRACED` for small/immutable candidate shapes and
+    // classes: allocate without `TS_TRACED` and promote lazily on any store of
+    // a potentially cyclic value into a followed field.
+    let mut followed_by_owner: HashMap<FieldOwner, Vec<u32>> = HashMap::default();
+    for (owner, idx) in &followed {
+        followed_by_owner.entry(owner.clone()).or_default().push(*idx);
+    }
+    let mut guarded_shapes: HashSet<u32> = HashSet::default();
+    let mut lazy_classes: HashSet<String> = HashSet::default();
+    for owner in &full.candidate {
+        let fcount = followed_by_owner.get(owner).map_or(0, Vec::len);
+        match owner {
+            FieldOwner::Shape(s)
+                if !facts.written_shape_rest.contains(s) && fcount <= 2 =>
+            {
+                lazy_shapes.insert(*s);
+                guarded_shapes.insert(*s);
+            }
+            FieldOwner::Class(c)
+                if a.classes.contains_key(c)
+                    && crate::infer::Infer::native_of(a, c).is_none()
+                    && !facts.error_family.contains(c)
+                    && !facts.written_class_rest.contains(c)
+                    && (fcount <= 2
+                        || (!facts.mutated_classes_outside_ctor.contains(c) && fcount <= 4)) =>
+            {
+                lazy_classes.insert(c.clone());
+            }
+            _ => {}
+        }
+    }
+
+    // Every `(owner, index)` whose `Place::Field` store can land on a guarded
+    // lazy shape or lazy class (including through layout twins, widened
+    // shapes, base-class receivers, and deferred-downcast families).
+    let mut guarded_fields: HashSet<(FieldOwner, u32)> = HashSet::default();
+    for &s in &guarded_shapes {
+        if let Some(idxs) = followed_by_owner.get(&FieldOwner::Shape(s)) {
+            for &idx in idxs {
+                guarded_fields.insert((FieldOwner::Shape(s), idx));
+                if let Some(twins) = a.layout_twins.get(s as usize) {
+                    for &t in twins.iter() {
+                        guarded_fields.insert((FieldOwner::Shape(t), idx));
+                    }
+                }
+            }
+        }
+        let mut wseen: HashSet<u32> = HashSet::default();
+        let mut wstack: Vec<u32> = a.widened.get(&s).map(|v| v.to_vec()).unwrap_or_default();
+        while let Some(w) = wstack.pop() {
+            if !wseen.insert(w) {
+                continue;
+            }
+            if let Some(sh) = a.shapes.get(w as usize) {
+                for (fi, f) in sh.fields.iter().enumerate() {
+                    if crate::own::table::runtime_counts(&f.ty) {
+                        guarded_fields.insert((FieldOwner::Shape(w), fi as u32));
+                    }
+                }
+            }
+            if let Some(more) = a.widened.get(&w) {
+                wstack.extend(more.iter().copied());
+            }
+        }
+    }
+    let family_root_of = |start: &str| -> String {
+        let mut root = start.to_string();
+        for _ in 0..=a.classes.len() {
+            let Some(b) = a.classes.get(&root).and_then(|ci| ci.base.clone()) else { break };
+            root = b;
+        }
+        root
+    };
+    let mut deferred_roots: HashSet<String> = HashSet::default();
+    for c in &a.deferred_targets {
+        deferred_roots.insert(family_root_of(c));
+    }
+    for c in &lazy_classes {
+        let Some(idxs) = followed_by_owner.get(&FieldOwner::Class(c.clone())) else { continue };
+        for &idx in idxs {
+            guarded_fields.insert((FieldOwner::Class(c.clone()), idx));
+        }
+        let mut cur = a.classes.get(c).and_then(|ci| ci.base.as_deref());
+        for _ in 0..=a.classes.len() {
+            let Some(base) = cur else { break };
+            let n = a.classes.get(base).map_or(0, |ci| ci.fields.len() as u32);
+            for &idx in idxs {
+                if idx < n {
+                    guarded_fields.insert((FieldOwner::Class(base.to_string()), idx));
+                }
+            }
+            cur = a.classes.get(base).and_then(|ci| ci.base.as_deref());
+        }
+        let root = family_root_of(c);
+        if deferred_roots.contains(&root) {
+            let mut seen: HashSet<String> = HashSet::default();
+            let mut stack = vec![root];
+            while let Some(member) = stack.pop() {
+                if !seen.insert(member.clone()) {
+                    continue;
+                }
+                let n = a.classes.get(&member).map_or(0, |ci| ci.fields.len() as u32);
+                for &idx in idxs {
+                    if idx < n {
+                        guarded_fields.insert((FieldOwner::Class(member.clone()), idx));
+                    }
+                }
+                if let Some(kids) = facts.direct_children.get(&member) {
+                    stack.extend(kids.iter().cloned());
+                }
+            }
+        }
+    }
+
     // A shape keeps the number a discriminated union already writes into the
     // `kind` word, so the tag and the trace table read the same field.
     // Anything else takes a number past every shape.
@@ -2838,8 +3525,29 @@ pub fn analyse(
     // size, so they are one entry; the shape is the one it is written under.
     let mut owners: Vec<(&FieldOwner, u32)> = id.iter().map(|(o, i)| (o, *i)).collect();
     owners.sort_by_key(|(o, _)| owner_key(o));
+    let mut owners_by_id: HashMap<u32, Vec<&FieldOwner>> = HashMap::default();
     for (o, i) in owners {
         table[i as usize].get_or_insert_with(|| o.clone());
+        owners_by_id.entry(i).or_default().push(o);
+    }
+    // A trace-table entry is `TS_TRACE_IMMUTABLE` iff every layout sharing its
+    // identifier is provably never mutated after construction (and either
+    // eagerly traced or guarded on every construction/field write).
+    let mut immutable_ids: HashSet<u32> = HashSet::default();
+    for (lid, list) in owners_by_id {
+        let all_immutable = !list.is_empty()
+            && list.iter().all(|o| match o {
+                FieldOwner::Shape(s) => {
+                    !facts.mutated_shapes.contains(s)
+                        && (!lazy_shapes.contains(s) || guarded_shapes.contains(s))
+                }
+                FieldOwner::Tuple(t) => !facts.mutated_tuples.contains(t),
+                FieldOwner::Class(c) => !facts.mutated_classes_outside_ctor.contains(c),
+                _ => false,
+            });
+        if all_immutable {
+            immutable_ids.insert(lid);
+        }
     }
     let union_members = a
         .unions
@@ -2857,6 +3565,10 @@ pub fn analyse(
         tuple_of: a.tuple_shape.clone(),
         union_members,
         lazy_shapes,
+        lazy_classes,
+        guarded_shapes,
+        guarded_fields,
+        immutable_ids,
         traced_ifaces: HashSet::default(),
         has_traced_described: false,
     };

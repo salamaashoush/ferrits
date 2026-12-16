@@ -52,9 +52,14 @@ static inline int elem_needs_rc_any(int32_t any, void *v) {
   (void)v;
   return 1;
 #else
+#if TSI_NUM_INLINE
+  // Single signed branch skips both `undefined` (0) and inline numbers (bit 63
+  // set, `< 0`) before touching `tsi_null` or any tag/RC memory.
+  if ((intptr_t)v <= 0 || v == tsi_null) return 0;
+#else
   if (!v || v == tsi_null) return 0;
+#endif
   if (any == TSI_ANY_UNKNOWN) {
-    if (!tsi_num_is_cell(v)) return 0;
     const uintptr_t w = (uintptr_t)v;
     const uint32_t tag = (uint32_t)(w & 7u);
     if (tag) {
@@ -80,7 +85,11 @@ static inline __attribute__((always_inline)) void elem_dup_unknown_fast(void *v,
 #if defined(TS_STATS) || defined(TS_RC_CHECK)
   vdup(v);
 #else
-  if (!v || v == tsi_null || !tsi_num_is_cell(v)) return;
+#if TSI_NUM_INLINE
+  if ((intptr_t)v <= 0 || v == tsi_null) return;
+#else
+  if (!v || v == tsi_null) return;
+#endif
   const uintptr_t w = (uintptr_t)v;
   const uint32_t tag = (uint32_t)(w & 7u);
   if (tag) {
@@ -110,7 +119,11 @@ static inline __attribute__((always_inline)) void elem_drop_unknown_fast(void *v
 #if defined(TS_STATS) || defined(TS_RC_CHECK)
   vdrop(v);
 #else
-  if (!v || v == tsi_null || !tsi_num_is_cell(v)) return;
+#if TSI_NUM_INLINE
+  if ((intptr_t)v <= 0 || v == tsi_null) return;
+#else
+  if (!v || v == tsi_null) return;
+#endif
   const uintptr_t w = (uintptr_t)v;
   const uint32_t tag = (uint32_t)(w & 7u);
   if (tag) {
@@ -172,6 +185,52 @@ static inline __attribute__((always_inline)) void elem_drop_unknown_fast(void *v
   }
   vdrop(v);
 #endif
+}
+
+static inline void elem_dup_fast(const TsElemOps *ops, void *v) {
+  if (!ops || !ops->dup) return;
+  if (ops->any == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, ops->dup);
+  else if (ops->any == TSI_ANY_STR) map_str_dup_fast((TsString *)v);
+  else if (elem_needs_rc_any(ops->any, v)) ops->dup(v);
+}
+
+static inline void elem_drop_fast(const TsElemOps *ops, void *v) {
+  if (!ops || !ops->drop) return;
+  if (ops->any == TSI_ANY_UNKNOWN) elem_drop_unknown_fast(v, ops->drop);
+  else if (ops->any == TSI_ANY_STR) map_str_drop_fast((TsString *)v);
+  else if (elem_needs_rc_any(ops->any, v)) ops->drop(v);
+}
+
+static inline void array_dup_range(const TsElemOps *ops, const char *at, int64_t w, int64_t n) {
+  if (!ops || !ops->dup || n <= 0) return;
+  if (ops->any == TSI_ANY_STR) {
+    for (int64_t i = 0; i < n; i++, at += w) map_str_dup_fast((TsString *)ts_load_ptr(at));
+  } else if (ops->any == TSI_ANY_UNKNOWN) {
+    void (*dup)(void *) = ops->dup;
+    for (int64_t i = 0; i < n; i++, at += w) elem_dup_unknown_fast(ts_load_ptr(at), dup);
+  } else {
+    void (*dup)(void *) = ops->dup;
+    for (int64_t i = 0; i < n; i++, at += w) {
+      void *v = ts_load_ptr(at);
+      if (elem_needs_rc_any(TSI_ANY_NONE, v)) dup(v);
+    }
+  }
+}
+
+static inline void array_drop_range(const TsElemOps *ops, const char *at, int64_t w, int64_t n) {
+  if (!ops || !ops->drop || n <= 0) return;
+  if (ops->any == TSI_ANY_STR) {
+    for (int64_t i = 0; i < n; i++, at += w) map_str_drop_fast((TsString *)ts_load_ptr(at));
+  } else if (ops->any == TSI_ANY_UNKNOWN) {
+    void (*drop)(void *) = ops->drop;
+    for (int64_t i = 0; i < n; i++, at += w) elem_drop_unknown_fast(ts_load_ptr(at), drop);
+  } else {
+    void (*drop)(void *) = ops->drop;
+    for (int64_t i = 0; i < n; i++, at += w) {
+      void *v = ts_load_ptr(at);
+      if (elem_needs_rc_any(TSI_ANY_NONE, v)) drop(v);
+    }
+  }
 }
 
 // Heap-allocated small arrays carry a 48-byte (6-word) inline buffer directly
@@ -647,23 +706,7 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
     // array: its last external reference is being released, so an element
     // that reaches back would be a cycle, which is the
     // collector's and not this loop's.
-    const char *at = a->data;
-    const int64_t w = a->elem_size;
-    const int64_t n = a->len;
-    if (ops->any == TSI_ANY_STR) {
-      for (int64_t i = 0; i < n; i++, at += w) map_str_drop_fast((TsString *)ts_load_ptr(at));
-    } else if (ops->any == TSI_ANY_UNKNOWN) {
-      void (*drop)(void *) = ops->drop;
-      for (int64_t i = 0; i < n; i++, at += w) {
-        elem_drop_unknown_fast(ts_load_ptr(at), drop);
-      }
-    } else {
-      void (*drop)(void *) = ops->drop;
-      for (int64_t i = 0; i < n; i++, at += w) {
-        void *v = ts_load_ptr(at);
-        if (elem_needs_rc_any(TSI_ANY_NONE, v)) drop(v);
-      }
-    }
+    array_drop_range(ops, a->data, a->elem_size, a->len);
   }
   if ((uint32_t)a->kind & TS_BUFFERED) {
     tsi_cycle_free((TsCounted *)a);
@@ -689,11 +732,7 @@ __attribute__((noinline)) static void array_free(TsArray *a) {
 // with it, so what is let go here is only what it holds.
 static void array_region_release(void *p) {
   TsArray *a = p;
-  if (a->eops && a->eops->drop) {
-    void (*drop)(void *) = a->eops->drop;
-    const char *at = a->data;
-    for (int64_t i = 0, n = a->len; i < n; i++, at += a->elem_size) drop(ts_load_ptr(at));
-  }
+  array_drop_range(a->eops, a->data, a->elem_size, a->len);
   if (a->owner) {
     tsi_view_release(a->owner, a);
     a->owner = NULL;
@@ -724,10 +763,8 @@ TsArray *ts_array_new_in(void *region, int64_t elem_size, int64_t len, const TsE
 }
 
 void ts_array_frame_release(TsArray *a) {
-  if (!a || !a->eops || !a->eops->drop) return;
-  void (*drop)(void *) = a->eops->drop;
-  const char *at = a->data;
-  for (int64_t i = 0, n = a->len; i < n; i++, at += a->elem_size) drop(ts_load_ptr(at));
+  if (!a) return;
+  array_drop_range(a->eops, a->data, a->elem_size, a->len);
 }
 
 static void array_retain_all(TsArray *r);
@@ -762,9 +799,7 @@ TsArray *ts_array_lend(TsArray *a) {
 /// release its payload must not retain it either, and one that will must,
 /// whichever array the bytes were copied from.
 static void array_retain_all(TsArray *r) {
-  if (!r->eops || !r->eops->dup) return;
-  for (int64_t i = 0; i < r->len; i++)
-    r->eops->dup(ts_load_ptr(r->data + i * r->elem_size));
+  array_dup_range(r->eops, r->data, r->elem_size, r->len);
 }
 
 // The element operations for the types the runtime itself builds arrays of.
@@ -912,12 +947,29 @@ void ts_array_set_length(TsArray *a, double n) {
   }
   a->len = want;
   if (!a->eops || !a->eops->drop) return;
-  void (*drop)(void *) = a->eops->drop;
-  for (int64_t i = want; i < had; i++) {
-    char *at = a->data + i * a->elem_size;
-    void *e = ts_load_ptr(at);
-    memset(at, 0, (size_t)a->elem_size);
-    drop(e);
+  const TsElemOps *ops = a->eops;
+  void (*drop)(void *) = ops->drop;
+  if (ops->any == TSI_ANY_UNKNOWN) {
+    for (int64_t i = want; i < had; i++) {
+      char *at = a->data + i * a->elem_size;
+      void *e = ts_load_ptr(at);
+      memset(at, 0, (size_t)a->elem_size);
+      elem_drop_unknown_fast(e, drop);
+    }
+  } else if (ops->any == TSI_ANY_STR) {
+    for (int64_t i = want; i < had; i++) {
+      char *at = a->data + i * a->elem_size;
+      void *e = ts_load_ptr(at);
+      memset(at, 0, (size_t)a->elem_size);
+      map_str_drop_fast((TsString *)e);
+    }
+  } else {
+    for (int64_t i = want; i < had; i++) {
+      char *at = a->data + i * a->elem_size;
+      void *e = ts_load_ptr(at);
+      memset(at, 0, (size_t)a->elem_size);
+      if (elem_needs_rc_any(TSI_ANY_NONE, e)) drop(e);
+    }
   }
 }
 
@@ -1150,9 +1202,7 @@ void *ts_array_view_get(TsArray *a, int64_t index) {
     return v->read_ptr(v->backing, index);
   }
   void *val = ts_load_ptr(a->data + index * a->elem_size);
-  if (a->eops && a->eops->dup && elem_needs_rc_any(a->eops->any, val)) {
-    a->eops->dup(val);
-  }
+  elem_dup_fast(a->eops, val);
   return val;
 }
 
@@ -1163,9 +1213,7 @@ void ts_array_view_set(TsArray *a, int64_t index, void *val) {
     return;
   }
   if (index < 0) return;
-  if (a->eops && a->eops->dup && elem_needs_rc_any(a->eops->any, val)) {
-    a->eops->dup(val);
-  }
+  elem_dup_fast(a->eops, val);
   if (index >= a->len) {
     while (a->len < index) {
       void *z = ts_array_push_slot(a);
@@ -1177,7 +1225,7 @@ void ts_array_view_set(TsArray *a, int64_t index, void *val) {
   char *at = a->data + index * a->elem_size;
   if (a->eops && a->eops->drop) {
     void *old = ts_load_ptr(at);
-    if (elem_needs_rc_any(a->eops->any, old)) a->eops->drop(old);
+    elem_drop_fast(a->eops, old);
   }
   ts_store_ptr(at, val);
 }
@@ -1188,9 +1236,7 @@ void ts_array_view_push(TsArray *a, void *val) {
     v->write_ptr(v->backing, -1, val);
     return;
   }
-  if (a->eops && a->eops->dup && elem_needs_rc_any(a->eops->any, val)) {
-    a->eops->dup(val);
-  }
+  elem_dup_fast(a->eops, val);
   ts_store_ptr(ts_array_push_slot(a), val);
 }
 
@@ -1200,9 +1246,7 @@ void ts_array_view_unshift(TsArray *a, void *val) {
     v->write_ptr(v->backing, -2, val);
     return;
   }
-  if (a->eops && a->eops->dup && elem_needs_rc_any(a->eops->any, val)) {
-    a->eops->dup(val);
-  }
+  elem_dup_fast(a->eops, val);
   ts_store_ptr(ts_array_unshift_slot(a), val);
 }
 
@@ -1213,9 +1257,7 @@ void ts_array_view_insert(TsArray *a, double at, void *val) {
     v->write_ptr(v->backing, -3 - idx, val);
     return;
   }
-  if (a->eops && a->eops->dup && elem_needs_rc_any(a->eops->any, val)) {
-    a->eops->dup(val);
-  }
+  elem_dup_fast(a->eops, val);
   ts_store_ptr(ts_array_insert_slot(a, at), val);
 }
 
@@ -1228,7 +1270,7 @@ void *ts_array_view_pop(TsArray *a) {
     void *slot = ts_array_pop_slot(raw);
     if (raw->eops && raw->eops->drop) {
       void *old = ts_load_ptr(slot);
-      if (elem_needs_rc_any(raw->eops->any, old)) raw->eops->drop(old);
+      elem_drop_fast(raw->eops, old);
     }
     return res;
   }
@@ -1244,7 +1286,7 @@ void *ts_array_view_shift(TsArray *a) {
     void *slot = ts_array_shift_slot(raw);
     if (raw->eops && raw->eops->drop) {
       void *old = ts_load_ptr(slot);
-      if (elem_needs_rc_any(raw->eops->any, old)) raw->eops->drop(old);
+      elem_drop_fast(raw->eops, old);
     }
     return res;
   }
@@ -1366,8 +1408,7 @@ void ts_array_splice_drop(TsArray *a, double start, double count, int32_t has_co
   if (n < 0) n = 0;
   if (n > a->len - f) n = a->len - f;
   if (n == 0) return;
-  if (a->eops && a->eops->drop)
-    for (int64_t i = 0; i < n; i++) a->eops->drop(ts_load_ptr(a->data + (f + i) * es));
+  array_drop_range(a->eops, a->data + f * es, es, n);
   memmove(a->data + f * es, a->data + (f + n) * es, (size_t)((a->len - f - n) * es));
   a->len -= n;
 }
@@ -1400,8 +1441,8 @@ void ts_array_copy_within(TsArray *a, double target, double start, double end,
   if (n > a->len - t) n = a->len - t;
   if (n <= 0) return;
   if (a->eops && a->eops->dup) {
-    for (int64_t i = 0; i < n; i++) a->eops->dup(ts_load_ptr(a->data + (f + i) * es));
-    for (int64_t i = 0; i < n; i++) a->eops->drop(ts_load_ptr(a->data + (t + i) * es));
+    array_dup_range(a->eops, a->data + f * es, es, n);
+    array_drop_range(a->eops, a->data + t * es, es, n);
   }
   memmove(a->data + t * es, a->data + f * es, (size_t)(n * es));
 }
@@ -1424,7 +1465,7 @@ static void flat_into(TsArray *out, TsArray *a, int64_t depth) {
     }
     void *slot = ts_array_push_slot(out);
     memcpy(slot, a->data + i * es, (size_t)es);
-    if (out->eops && out->eops->dup) out->eops->dup(ts_load_ptr(slot));
+    elem_dup_fast(out->eops, ts_load_ptr(slot));
   }
 }
 
@@ -2078,11 +2119,7 @@ void tsi_map_persist(TsMap *m) {
 // cycle. Once any non-constructor function has had a dynamic property attached
 // at runtime, fall back conservatively for numbered layouts.
 static inline int plain_may_cycle(uint32_t kind) {
-  if (kind & TS_TRACED) return 1;
-  if (__builtin_expect(__atomic_load_n(&tsi_dyn_fn_mutated, __ATOMIC_RELAXED) != 0, 0)
-      && (TS_KIND_TAG(kind) != 0 || (tsi_trace_count > 0 && tsi_trace_table[0].release != NULL)))
-    return 1;
-  return 0;
+  return tsi_plain_may_cycle(kind);
 }
 
 // Whether a value `val` stored under `ops` can participate in a collectable
@@ -4343,7 +4380,7 @@ static int unknown_into_slot(const TsElemOps *ops, void *value, uint64_t *stored
   const int slot = value && value != tsi_null ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
   switch (ops ? ops->any : TSI_ANY_NONE) {
     case TSI_ANY_UNKNOWN:
-      if (ops->dup && value) ops->dup(value);
+      if (ops->dup && value) elem_dup_unknown_fast(value, ops->dup);
       *stored = (uint64_t)bits;
       return 1;
     case TSI_ANY_OPT_NUM:
@@ -4437,7 +4474,7 @@ void ts_array_store_unknown(TsArray *a, int64_t index, void *value) {
   char *at = a->data + index * a->elem_size;
   if (a->eops && a->eops->drop) {
     void *old = ts_load_ptr(at);
-    if (old) a->eops->drop(old);
+    if (old) elem_drop_fast(a->eops, old);
   }
   memcpy(at, &stored, (size_t)a->elem_size);
 }
@@ -4445,8 +4482,14 @@ void ts_array_store_unknown(TsArray *a, int64_t index, void *value) {
 // `list.push(value)` the same way.
 void ts_array_push_unknown(TsArray *a, void *value) {
   a = array_unwrap(a);
+  const TsElemOps *ops = a->eops;
+  if (__builtin_expect(ops && ops->any == TSI_ANY_UNKNOWN && a->elem_size == TS_PTR, 1)) {
+    if (ops->dup && value) elem_dup_unknown_fast(value, ops->dup);
+    ts_store_ptr(ts_array_push_slot(a), value);
+    return;
+  }
   uint64_t stored = 0;
-  if (!unknown_into_slot(a->eops, value, &stored)) unknown_slot_refused();
+  if (!unknown_into_slot(ops, value, &stored)) unknown_slot_refused();
   memcpy(ts_array_push_slot(a), &stored, (size_t)a->elem_size);
 }
 
@@ -4456,7 +4499,7 @@ int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out) {
   const TsElemOps *ops = array->eops;
   if (__builtin_expect(ops && ops->any == TSI_ANY_UNKNOWN && array->elem_size == TS_PTR, 1)) {
     void *v = ts_load_ptr(array->data + position * TS_PTR);
-    if (ops->dup && elem_needs_rc_any(TSI_ANY_UNKNOWN, v)) ops->dup(v);
+    if (ops->dup) elem_dup_unknown_fast(v, ops->dup);
     *out = (uint64_t)(uintptr_t)v;
     return 1;
   }
@@ -4473,7 +4516,7 @@ int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out) {
   int slot;
   switch (ops ? ops->any : TSI_ANY_NONE) {
     case TSI_ANY_UNKNOWN:
-      if (ops->dup) ops->dup(value);
+      if (ops->dup) elem_dup_unknown_fast(value, ops->dup);
       *out = bits;
       return 1;
     case TSI_ANY_OPT_NUM:

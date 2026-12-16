@@ -460,6 +460,46 @@ pub fn program_objects(
     objects
 }
 
+/// Effective cgroup v2 memory limit in bytes on Linux, if finite.
+/// Checks both `/sys/fs/cgroup/memory.max` (namespaced containers) and the
+/// process's own cgroup hierarchy from `/proc/self/cgroup` (e.g. `systemd-run
+/// -p MemoryMax=4G`), returning the tightest finite limit.
+#[cfg(target_os = "linux")]
+fn cgroup_memory_limit() -> Option<u64> {
+    let parse_max = |path: &Path| -> Option<u64> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let s = raw.trim();
+        if s.is_empty() || s == "max" {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    };
+    let root = Path::new("/sys/fs/cgroup");
+    let mut best = parse_max(&root.join("memory.max"));
+    if let Ok(cg) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in cg.lines() {
+            if let Some(rel) = line.strip_prefix("0::") {
+                let rel = rel.trim().trim_start_matches('/');
+                let mut cur = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
+                while cur.starts_with(root) && cur != root {
+                    if let Some(limit) = parse_max(&cur.join("memory.max")) {
+                        best = Some(best.map_or(limit, |b| b.min(limit)));
+                    }
+                    if !cur.pop() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_memory_limit() -> Option<u64> {
+    None
+}
+
 /// Compiles each module shard directly in-process via `llvm-backend`.
 ///
 /// Parallelised across worker threads with zero temporary `.ll` files and zero
@@ -516,7 +556,9 @@ pub fn program_objects_llvm(
         // Schedule the largest shards first (LPT) so straggler CGUs start at t=0,
         // bounded by a dynamic in-flight IR byte budget so mega-shards do not
         // expand concurrently in LLVM and spike RSS.
-        const BYTE_BUDGET: usize = 160 * 1024 * 1024;
+        const DEFAULT_BYTE_BUDGET: usize = 160 * 1024 * 1024;
+        const CGROUP_CAP_THRESHOLD: u64 = 6 * 1024 * 1024 * 1024;
+        const LARGE_IR_THRESHOLD: usize = 20 * 1024 * 1024;
         const TRIM_THRESHOLD: usize = 8 * 1024 * 1024;
         type QueueState = (std::collections::VecDeque<(usize, String, PathBuf)>, usize);
         struct ActiveBudget<'a> {
@@ -536,9 +578,22 @@ pub fn program_objects_llvm(
             }
         }
 
+        let total_ir_bytes: usize = pending.iter().map(|(_, text, _)| text.len()).sum();
+        let (byte_budget, worker_cap) = match cgroup_memory_limit() {
+            Some(limit) if limit <= CGROUP_CAP_THRESHOLD => {
+                // Scale proportionally (`4 GiB` -> `64 MiB`), floored at `16 MiB`.
+                let budget = usize::try_from(limit / 64)
+                    .unwrap_or(DEFAULT_BYTE_BUDGET)
+                    .clamp(16 * 1024 * 1024, DEFAULT_BYTE_BUDGET);
+                let cap = if total_ir_bytes > LARGE_IR_THRESHOLD { 4 } else { 8 };
+                (budget, cap)
+            }
+            _ => (DEFAULT_BYTE_BUDGET, 8),
+        };
+
         pending.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.len()));
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        let max_workers = cores.min(pending.len()).clamp(1, 8);
+        let max_workers = cores.min(pending.len()).clamp(1, worker_cap);
         let state = std::sync::Mutex::new((std::collections::VecDeque::from(pending), 0usize));
         let cv = std::sync::Condvar::new();
         let state_ref = &state;
@@ -558,7 +613,7 @@ pub fn program_objects_llvm(
                                             break None;
                                         };
                                         let sz = front.1.len();
-                                        if guard.1 == 0 || guard.1.saturating_add(sz) <= BYTE_BUDGET {
+                                        if guard.1 == 0 || guard.1.saturating_add(sz) <= byte_budget {
                                             let Some(popped) = guard.0.pop_front() else {
                                                 break None;
                                             };

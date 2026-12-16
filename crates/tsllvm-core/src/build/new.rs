@@ -567,10 +567,47 @@ impl<'a> Builder<'a> {
         // A function whose prototype the program set: the object, then the
         // function run with it as `this`.
         if let Expression::Identifier(id) = n.callee.without_parentheses()
-            && let Some((class, runs)) = self.sym_of_ref(id).and_then(|s| self.a.proto_ctors.get(&s)).cloned()
+            && let Some(ctor_sym) = self.sym_of_ref(id)
+            && let Some((class, runs)) = self.a.proto_ctors.get(&ctor_sym).cloned()
         {
             let ty = Ty::Class(class.clone());
-            let object = self.into_temp(RValue::New { class, args: Vec::new(), on_stack: false, ctor: false }, ty.clone(), Repr::F64);
+            let object = self.into_temp(
+                RValue::New { class: class.clone(), args: Vec::new(), on_stack: false, ctor: false },
+                ty.clone(),
+                Repr::F64,
+            );
+            if let Some(proto_idx) = self
+                .a
+                .classes
+                .get(&class)
+                .and_then(|ci| ci.instance_proto.as_ref())
+                .map(|(idx, _)| *idx)
+                && let Some(&proto_sym) = self.a.proto_ctor_proto_sym.get(&ctor_sym)
+                && let Some(obj_local) = object.local()
+            {
+                let (prv, pty, prepr) = if let Some((gname, gty, grepr)) = self.globals.get(&proto_sym).cloned() {
+                    (RValue::Load(Place::Global(gname)), gty, grepr)
+                } else if let Some(&l) = self.vars.get(&proto_sym) {
+                    let lty = self.body.ty_of(l).clone();
+                    let lrepr = self.body.repr_of(l);
+                    let place = if self.body.locals[l as usize].boxed {
+                        Place::Cell(l)
+                    } else {
+                        Place::Local(l)
+                    };
+                    (RValue::Use(Operand::Copy(place)), lty, lrepr)
+                } else {
+                    let (frv, fty, frepr) = self.expr(&n.callee)?;
+                    let fn_op = self.materialise(frv, fty, frepr);
+                    self.function_property_get(fn_op, "prototype", &Ty::Unknown, Repr::F64)
+                };
+                let (urv, ut, ur) = self.convert(prv, pty, prepr, &Ty::Unknown, Repr::F64);
+                let proto_unk = self.materialise(urv, ut, ur);
+                self.emit(StmtKind::Assign(
+                    Place::Field { base: obj_local, index: proto_idx, owner: FieldOwner::Class(class) },
+                    RValue::Use(proto_unk),
+                ));
+            }
             if runs {
                 let (rv, fty, repr) = self.expr(&n.callee)?;
                 let Ty::Fn(sig) = fty.inner().clone() else {

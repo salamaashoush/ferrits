@@ -23,6 +23,10 @@ struct Template {
     fixed: Vec<bool>,
     stmts: Vec<Stmt>,
     result: Option<Operand>,
+    ret: (Ty, Repr),
+    is_lambda: bool,
+    uses_env: bool,
+    has_argc: bool,
 }
 
 struct Flow {
@@ -30,6 +34,19 @@ struct Flow {
     params: Vec<LocalId>,
     fixed: Vec<bool>,
     blocks: Vec<Block>,
+    ret: (Ty, Repr),
+    is_lambda: bool,
+    uses_env: bool,
+    has_argc: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LambdaSig<'a> {
+    locals: &'a [LocalDecl],
+    params: &'a [LocalId],
+    ret: &'a (Ty, Repr),
+    uses_env: bool,
+    has_argc: bool,
 }
 
 /// Which of `params` nothing in `blocks` assigns.
@@ -151,8 +168,9 @@ fn bind_params(
         let shared = match arg {
             Operand::Copy(Place::Local(a)) if fixed => {
                 let decl = &body.locals[*a as usize];
-                let want = &locals[param as usize].ty;
-                let same = decl.ty == *want || matches!((&decl.ty, want), (Ty::Class(_), Ty::Class(_)));
+                let want = &locals[param as usize];
+                let same = (decl.ty == want.ty || matches!((&decl.ty, &want.ty), (Ty::Class(_), Ty::Class(_))))
+                    && decl.repr == want.repr;
                 (!decl.boxed && !decl.cell && decl.borrows.is_none() && same).then_some(*a)
             }
             _ => None,
@@ -182,11 +200,111 @@ fn is_helper(name: &str) -> bool {
         || name.starts_with("vt.")
 }
 
+fn place_mentions(p: &Place, target: LocalId) -> bool {
+    match p {
+        Place::Local(l) | Place::Field { base: l, .. } | Place::Cell(l) => *l == target,
+        Place::Index { base, index } => *base == target || operand_mentions(index, target),
+        Place::Global(_) => false,
+    }
+}
+
+fn operand_mentions(o: &Operand, target: LocalId) -> bool {
+    o.place().is_some_and(|p| place_mentions(p, target))
+}
+
+fn callee_mentions(func: &Callee, target: LocalId) -> bool {
+    match func {
+        Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(..) => false,
+        Callee::Virtual { recv, .. }
+        | Callee::Closure(recv)
+        | Callee::Bound { witness: recv, .. }
+        | Callee::Lambda { closure: recv, .. }
+        | Callee::Foreign { ptr: recv, .. } => operand_mentions(recv, target),
+    }
+}
+
+/// Returns `Some(uses_env)` if a lambda body's environment parameter (`0`) is
+/// either completely unused (`false`) or only read via `RValue::Load(Place::Field
+/// { base: 0, owner: FieldOwner::Env(_), .. })` (`true`).
+fn check_lambda_env(body: &Body) -> Option<bool> {
+    if body.params.first() != Some(&0) {
+        return None;
+    }
+    if let Some(argc) = body.argc
+        && (argc == 0 || body.params.last() != Some(&argc))
+    {
+        return None;
+    }
+    let mut uses_env = false;
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StmtKind::StorageLive(0) | StmtKind::StorageDead(0) => return None,
+                StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                StmtKind::Dup(o) | StmtKind::Drop(o) => {
+                    if operand_mentions(o, 0) {
+                        return None;
+                    }
+                }
+                StmtKind::Assign(
+                    Place::Local(dest),
+                    RValue::Load(Place::Field { base: 0, owner: FieldOwner::Env(_), .. }),
+                ) if *dest != 0 => {
+                    uses_env = true;
+                }
+                StmtKind::Assign(dest, rv) => {
+                    if place_mentions(dest, 0) {
+                        return None;
+                    }
+                    let mut bad = false;
+                    crate::mir::rvalue_reads(rv, &mut |o| {
+                        bad |= operand_mentions(o, 0);
+                    });
+                    if bad {
+                        return None;
+                    }
+                }
+                StmtKind::Eval(rv) => {
+                    let mut bad = false;
+                    crate::mir::rvalue_reads(rv, &mut |o| {
+                        bad |= operand_mentions(o, 0);
+                    });
+                    if bad {
+                        return None;
+                    }
+                }
+            }
+        }
+        let term_bad = match &block.term {
+            Term::Goto(_) | Term::Return(None) | Term::Park | Term::Resume | Term::Unreachable => false,
+            Term::If { cond, .. } => operand_mentions(cond, 0),
+            Term::Switch { scrutinee, .. } => operand_mentions(scrutinee, 0),
+            Term::Call { func, args, dest, .. } => {
+                callee_mentions(func, 0)
+                    || args.iter().any(|a| operand_mentions(a, 0))
+                    || dest.as_ref().is_some_and(|p| place_mentions(p, 0))
+            }
+            Term::Await { promise, dest, .. } => {
+                operand_mentions(promise, 0)
+                    || dest.as_ref().is_some_and(|p| place_mentions(p, 0))
+            }
+            Term::Return(Some(o)) | Term::Yield { value: o, .. } | Term::Throw { value: o, .. } => {
+                operand_mentions(o, 0)
+            }
+        };
+        if term_bad {
+            return None;
+        }
+    }
+    Some(uses_env)
+}
+
 fn eligible(body: &Body) -> bool {
     !body.is_entry && !body.is_worker && !body.is_teardown && !body.is_async && !body.is_generator
         && !body.returns_bits && !body.noinline && !body.is_module_init && !body.lazy_init
         && !body.small
-        && body.env_shape.is_none() && body.coroutine.is_none()
+        && (body.env_shape.is_none() || check_lambda_env(body).is_some())
+        && body.coroutine.is_none()
         && !is_helper(&body.name)
         && body.locals.len() <= MAX_LOCALS
         && !body.params.iter().any(|&p| body.locals[p as usize].boxed)
@@ -267,6 +385,12 @@ fn flow(body: &Body) -> Option<Flow> {
     if !eligible(body) || body.blocks.len() > MAX_BLOCKS
         || body.blocks.iter().map(|b| b.stmts.len()).sum::<usize>() > MAX_STATEMENTS
     { return None; }
+    let (is_lambda, uses_env) = if body.env_shape.is_some() {
+        (true, check_lambda_env(body)?)
+    } else {
+        (false, false)
+    };
+    let has_argc = is_lambda && body.argc.is_some();
     let mut blocks = body.blocks.clone();
     for block in &mut blocks {
         if block.catches { return None; }
@@ -292,7 +416,7 @@ fn flow(body: &Body) -> Option<Flow> {
             Term::If { cond, .. } if simple(cond) => {}
             Term::Switch { scrutinee, .. } if simple(scrutinee) => {}
             Term::Call { func, args, dest, unwind, .. }
-                if !matches!(func, Callee::Closure(_) | Callee::Lambda { .. }) =>
+                if !matches!(func, Callee::Closure(_)) =>
             {
                 let mut valid = true;
                 if !callee_operand(func, |o| valid &= simple(o))
@@ -310,7 +434,16 @@ fn flow(body: &Body) -> Option<Flow> {
     }
     let fixed = fixed_params(&body.params, &blocks);
     fold_param_copies(&body.locals, &body.params, &fixed, &mut blocks);
-    Some(Flow { locals: body.locals.clone(), params: body.params.clone(), fixed, blocks })
+    Some(Flow {
+        locals: body.locals.clone(),
+        params: body.params.clone(),
+        fixed,
+        blocks,
+        ret: body.ret.clone(),
+        is_lambda,
+        uses_env,
+        has_argc,
+    })
 }
 
 fn operands(rv: &mut RValue, mut visit: impl FnMut(&mut Operand)) -> bool {
@@ -353,6 +486,10 @@ fn operands(rv: &mut RValue, mut visit: impl FnMut(&mut Operand)) -> bool {
         | RValue::Call { func: Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(..), args } => {
             for arg in args { visit(arg); }
         }
+        RValue::Call { func: Callee::Lambda { closure, .. }, args } => {
+            visit(closure);
+            for arg in args { visit(arg); }
+        }
         RValue::Tuple { items, length, .. } => {
             visit(length);
             for item in items { visit(item); }
@@ -372,6 +509,12 @@ fn operands(rv: &mut RValue, mut visit: impl FnMut(&mut Operand)) -> bool {
 
 fn template(body: &Body) -> Option<Template> {
     if !eligible(body) { return None; }
+    let (is_lambda, uses_env) = if body.env_shape.is_some() {
+        (true, check_lambda_env(body)?)
+    } else {
+        (false, false)
+    };
+    let has_argc = is_lambda && body.argc.is_some();
     let first = body.blocks.first()?;
     let Term::Return(result) = &first.term else { return None };
     if first.stmts.len() > MAX_STATEMENTS { return None; }
@@ -399,15 +542,142 @@ fn template(body: &Body) -> Option<Template> {
     block.term = Term::Return(result.clone());
     fold_param_copies(&body.locals, &body.params, &fixed, std::slice::from_mut(&mut block));
     let Term::Return(result) = block.term else { unreachable!() };
-    Some(Template { locals: body.locals.clone(), params: body.params.clone(), fixed, stmts: block.stmts, result })
+    Some(Template {
+        locals: body.locals.clone(),
+        params: body.params.clone(),
+        fixed,
+        stmts: block.stmts,
+        result,
+        ret: body.ret.clone(),
+        is_lambda,
+        uses_env,
+        has_argc,
+    })
 }
 
+fn operand_ty_repr(body: &Body, op: &Operand) -> Option<(Ty, Repr)> {
+    match op {
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+            let d = body.locals.get(*l as usize)?;
+            (!d.boxed && !d.cell).then(|| (d.ty.clone(), d.repr))
+        }
+        Operand::Const(Const::Int(_)) => Some((Ty::Num, Repr::Int)),
+        Operand::Const(Const::F64(_)) => Some((Ty::Num, Repr::F64)),
+        Operand::Const(Const::Bool(_)) => Some((Ty::Bool, Repr::Int)),
+        Operand::Const(Const::Null) => Some((Ty::Null, Repr::F64)),
+        Operand::Const(Const::Undef) => Some((Ty::Undef, Repr::F64)),
+        Operand::Const(Const::Str(_)) => Some((Ty::Str, Repr::F64)),
+        _ => None,
+    }
+}
+
+fn inline_ty_compatible(got: &Ty, got_repr: Repr, want: &Ty, want_repr: Repr) -> bool {
+    if got.is_num() && want.is_num() {
+        return true;
+    }
+    if got.ll_repr(got_repr) != want.ll_repr(want_repr) {
+        return false;
+    }
+    got == want
+        || (got.is_bool() && want.is_bool())
+        || (got.is_str() && want.is_str())
+        || matches!((got, want), (Ty::Any | Ty::Unknown, Ty::Any | Ty::Unknown))
+        || matches!((got.inner(), want.inner()), (Ty::Class(_), Ty::Class(_)))
+        || (matches!(got, Ty::Null | Ty::Undef) && matches!(want, Ty::Opt(..)))
+}
+
+fn lambda_call_compatible(
+    body: &Body,
+    closure: &Operand,
+    args: &[Operand],
+    dest: Option<&Place>,
+    sig: LambdaSig<'_>,
+) -> Option<LocalId> {
+    let expected_args = if sig.has_argc {
+        sig.params.len().checked_sub(1)?
+    } else {
+        sig.params.len()
+    };
+    if args.is_empty() || args.len() != expected_args {
+        return None;
+    }
+    let Some(Place::Local(clo_local)) = closure.place() else { return None };
+    let clo_decl = body.locals.get(*clo_local as usize)?;
+    if clo_decl.boxed || clo_decl.cell {
+        return None;
+    }
+    if !sig.uses_env && !matches!(clo_decl.ty, Ty::Fn(_)) {
+        return None;
+    }
+    match dest {
+        None => {
+            if sig.ret.0 != Ty::Void {
+                return None;
+            }
+        }
+        Some(Place::Local(d)) => {
+            let dd = body.locals.get(*d as usize)?;
+            if dd.boxed || dd.cell {
+                return None;
+            }
+            if !inline_ty_compatible(&sig.ret.0, sig.ret.1, &dd.ty, dd.repr) {
+                return None;
+            }
+        }
+        Some(_) => return None,
+    }
+    let user_args = if sig.has_argc { args } else { &args[..args.len() - 1] };
+    let user_params = sig.params.get(1..)?;
+    if user_args.len() != user_params.len() {
+        return None;
+    }
+    for (&param, arg) in user_params.iter().zip(user_args) {
+        let want = sig.locals.get(param as usize)?;
+        if want.boxed || want.cell {
+            return None;
+        }
+        let (arg_ty, arg_repr) = operand_ty_repr(body, arg)?;
+        if !inline_ty_compatible(&arg_ty, arg_repr, &want.ty, want.repr) {
+            return None;
+        }
+    }
+    Some(*clo_local)
+}
+
+#[cfg(test)]
 fn expand_flow(body: &mut Body, index: usize, flow: &Flow, out: &mut Vec<Stmt>) {
+    expand_flow_with(body, index, flow, None, out);
+}
+
+fn expand_flow_with(body: &mut Body, index: usize, flow: &Flow, closure: Option<LocalId>, out: &mut Vec<Stmt>) {
     let Term::Call { args, dest, ret, unwind, .. } = body.blocks[index].term.clone() else { unreachable!() };
     let span = body.blocks[index].span;
+    let env_local = if flow.is_lambda && flow.uses_env {
+        let clo = closure.expect("lambda flow has closure local");
+        let env = body.new_temp(Ty::Undef, Repr::F64);
+        body.locals[env as usize].borrows = Some(clo);
+        out.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(env),
+                RValue::Load(Place::Field { base: clo, index: 1, owner: FieldOwner::Closure }),
+            ),
+            span,
+        ));
+        Some(env)
+    } else {
+        None
+    };
     let offset = body.locals.len() as LocalId;
     let entry = body.blocks.len() as BlockId;
-    let (subst, copies) = bind_params(body, &flow.locals, &flow.params, &flow.fixed, &args, offset);
+    let (mut subst, copies) = if flow.is_lambda {
+        let user_args = if flow.has_argc { &args[..] } else { &args[..args.len() - 1] };
+        bind_params(body, &flow.locals, &flow.params[1..], &flow.fixed[1..], user_args, offset)
+    } else {
+        bind_params(body, &flow.locals, &flow.params, &flow.fixed, &args, offset)
+    };
+    if let Some(env) = env_local {
+        subst.insert(flow.params[0], env);
+    }
     body.locals.extend(flow.locals.iter().cloned());
     for decl in &mut body.locals[offset as usize..] {
         for r in [&mut decl.region, &mut decl.borrows].into_iter().flatten() {
@@ -465,9 +735,40 @@ fn expand_flow(body: &mut Body, index: usize, flow: &Flow, out: &mut Vec<Stmt>) 
     body.blocks[index].term = Term::Goto(entry);
 }
 
-fn expand(body: &mut Body, template: &Template, args: &[Operand], dest: Option<Place>, span: oxc_span::Span) -> Vec<Stmt> {
+fn expand(
+    body: &mut Body,
+    template: &Template,
+    closure: Option<LocalId>,
+    args: &[Operand],
+    dest: Option<Place>,
+    span: oxc_span::Span,
+) -> Vec<Stmt> {
+    let mut out = Vec::new();
+    let env_local = if template.is_lambda && template.uses_env {
+        let clo = closure.expect("lambda template has closure local");
+        let env = body.new_temp(Ty::Undef, Repr::F64);
+        body.locals[env as usize].borrows = Some(clo);
+        out.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(env),
+                RValue::Load(Place::Field { base: clo, index: 1, owner: FieldOwner::Closure }),
+            ),
+            span,
+        ));
+        Some(env)
+    } else {
+        None
+    };
     let offset = body.locals.len() as LocalId;
-    let (subst, copies) = bind_params(body, &template.locals, &template.params, &template.fixed, args, offset);
+    let (mut subst, copies) = if template.is_lambda {
+        let user_args = if template.has_argc { args } else { &args[..args.len() - 1] };
+        bind_params(body, &template.locals, &template.params[1..], &template.fixed[1..], user_args, offset)
+    } else {
+        bind_params(body, &template.locals, &template.params, &template.fixed, args, offset)
+    };
+    if let Some(env) = env_local {
+        subst.insert(template.params[0], env);
+    }
     body.locals.extend(template.locals.iter().cloned());
     for decl in &mut body.locals[offset as usize..] {
         for r in [&mut decl.region, &mut decl.borrows].into_iter().flatten() {
@@ -475,7 +776,6 @@ fn expand(body: &mut Body, template: &Template, args: &[Operand], dest: Option<P
         }
     }
     let rename = |o: &mut Operand| rename_operand(o, offset, &subst);
-    let mut out = Vec::new();
     for (local, arg) in copies {
         out.push(Stmt::new(StmtKind::Assign(Place::Local(local), RValue::Use(arg)), span));
     }
@@ -501,12 +801,15 @@ fn cost(body: &Body) -> usize {
 
 fn template_cost(template: &Template, destination: bool, replaces_statement: bool) -> usize {
     (template.locals.len() + template.params.len() + template.stmts.len()
-        + usize::from(destination && template.result.is_some())).saturating_sub(usize::from(replaces_statement))
+        + usize::from(destination && template.result.is_some())
+        + 2 * usize::from(template.uses_env)).saturating_sub(usize::from(replaces_statement))
 }
 
 fn flow_cost(flow: &Flow, destination: bool) -> usize {
-    flow.locals.len() + flow.params.len() + flow.blocks.len() + flow.blocks.iter().map(|block|
-        block.stmts.len() + usize::from(destination && matches!(block.term, Term::Return(Some(_))))).sum::<usize>()
+    flow.locals.len() + flow.params.len() + flow.blocks.len()
+        + 2 * usize::from(flow.uses_env)
+        + flow.blocks.iter().map(|block|
+            block.stmts.len() + usize::from(destination && matches!(block.term, Term::Return(Some(_))))).sum::<usize>()
 }
 
 fn spend(budget: &mut usize, cost: usize) -> bool {
@@ -518,11 +821,11 @@ fn spend(budget: &mut usize, cost: usize) -> bool {
 fn static_calls(body: &Body) -> impl Iterator<Item = &str> {
     body.blocks.iter().flat_map(|block| {
         block.stmts.iter().filter_map(|stmt| match &stmt.kind {
-            StmtKind::Assign(_, RValue::Call { func: Callee::Static(name), .. })
-            | StmtKind::Eval(RValue::Call { func: Callee::Static(name), .. }) => Some(name.as_str()),
+            StmtKind::Assign(_, RValue::Call { func: Callee::Static(name) | Callee::Lambda { func: name, .. }, .. })
+            | StmtKind::Eval(RValue::Call { func: Callee::Static(name) | Callee::Lambda { func: name, .. }, .. }) => Some(name.as_str()),
             _ => None,
         }).chain(match &block.term {
-            Term::Call { func: Callee::Static(name), .. } => Some(name.as_str()),
+            Term::Call { func: Callee::Static(name) | Callee::Lambda { func: name, .. }, .. } => Some(name.as_str()),
             _ => None,
         })
     }).map(|name| name.trim_start_matches('@'))
@@ -535,35 +838,120 @@ fn sweep(body: &mut Body, templates: &HashMap<String, Template>, flows: &HashMap
         let mut out = Vec::new();
         for stmt in stmts {
             let call = match &stmt.kind {
-                StmtKind::Assign(dest, RValue::Call { func: Callee::Static(name), args }) => Some((name, args, Some(dest.clone()))),
-                StmtKind::Eval(RValue::Call { func: Callee::Static(name), args }) => Some((name, args, None)),
+                StmtKind::Assign(dest, RValue::Call { func, args }) => Some((func, args, Some(dest.clone()))),
+                StmtKind::Eval(RValue::Call { func, args }) => Some((func, args, None)),
                 _ => None,
             };
-            if let Some((name, args, dest)) = call
-                && let Some(template) = templates.get(name.trim_start_matches('@'))
-                && args.len() == template.params.len()
-                && spend(budget, template_cost(template, dest.is_some(), true))
-            {
-                out.extend(expand(body, template, args, dest, stmt.span));
-                changed = true;
-            } else { out.push(stmt); }
+            let mut inlined = false;
+            if let Some((func, args, dest)) = call {
+                match func {
+                    Callee::Static(name) => {
+                        if let Some(template) = templates.get(name.trim_start_matches('@'))
+                            && !template.is_lambda
+                            && args.len() == template.params.len()
+                            && spend(budget, template_cost(template, dest.is_some(), true))
+                        {
+                            out.extend(expand(body, template, None, args, dest, stmt.span));
+                            changed = true;
+                            inlined = true;
+                        }
+                    }
+                    Callee::Lambda { func: name, closure } => {
+                        if let Some(template) = templates.get(name.trim_start_matches('@'))
+                            && template.is_lambda
+                            && let Some(clo) = lambda_call_compatible(
+                                body,
+                                closure,
+                                args,
+                                dest.as_ref(),
+                                LambdaSig {
+                                    locals: &template.locals,
+                                    params: &template.params,
+                                    ret: &template.ret,
+                                    uses_env: template.uses_env,
+                                    has_argc: template.has_argc,
+                                },
+                            )
+                            && spend(budget, template_cost(template, dest.is_some(), true))
+                        {
+                            out.extend(expand(body, template, Some(clo), args, dest, stmt.span));
+                            changed = true;
+                            inlined = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !inlined {
+                out.push(stmt);
+            }
         }
-        if let Term::Call { func: Callee::Static(name), args, dest, ret, .. } = &body.blocks[index].term
-            && let Some(template) = templates.get(name.trim_start_matches('@'))
-            && args.len() == template.params.len()
-            && spend(budget, template_cost(template, dest.is_some(), false))
-        {
-            let (args, dest, ret) = (args.clone(), dest.clone(), *ret);
-            out.extend(expand(body, template, &args, dest, body.blocks[index].span));
-            body.blocks[index].term = Term::Goto(ret);
-            changed = true;
-        } else if let Term::Call { func: Callee::Static(name), args, dest, .. } = &body.blocks[index].term
-            && let Some(flow) = flows.get(name.trim_start_matches('@'))
-            && args.len() == flow.params.len()
-            && spend(budget, flow_cost(flow, dest.is_some()))
-        {
-            expand_flow(body, index, flow, &mut out);
-            changed = true;
+        match &body.blocks[index].term {
+            Term::Call { func: Callee::Static(name), args, dest, ret, .. } => {
+                let bare = name.trim_start_matches('@');
+                if let Some(template) = templates.get(bare)
+                    && !template.is_lambda
+                    && args.len() == template.params.len()
+                    && spend(budget, template_cost(template, dest.is_some(), false))
+                {
+                    let (args, dest, ret) = (args.clone(), dest.clone(), *ret);
+                    out.extend(expand(body, template, None, &args, dest, body.blocks[index].span));
+                    body.blocks[index].term = Term::Goto(ret);
+                    changed = true;
+                } else if let Some(flow) = flows.get(bare)
+                    && !flow.is_lambda
+                    && args.len() == flow.params.len()
+                    && spend(budget, flow_cost(flow, dest.is_some()))
+                {
+                    expand_flow_with(body, index, flow, None, &mut out);
+                    changed = true;
+                }
+            }
+            Term::Call { func: Callee::Lambda { func: name, closure }, args, dest, ret, .. } => {
+                let bare = name.trim_start_matches('@');
+                if let Some(template) = templates.get(bare)
+                    && template.is_lambda
+                    && let Some(clo) = lambda_call_compatible(
+                        body,
+                        closure,
+                        args,
+                        dest.as_ref(),
+                        LambdaSig {
+                            locals: &template.locals,
+                            params: &template.params,
+                            ret: &template.ret,
+                            uses_env: template.uses_env,
+                            has_argc: template.has_argc,
+                        },
+                    )
+                    && spend(budget, template_cost(template, dest.is_some(), false))
+                {
+                    let (args, dest, ret) = (args.clone(), dest.clone(), *ret);
+                    out.extend(expand(body, template, Some(clo), &args, dest, body.blocks[index].span));
+                    body.blocks[index].term = Term::Goto(ret);
+                    changed = true;
+                } else if let Some(flow) = flows.get(bare)
+                    && flow.is_lambda
+                    && let Some(clo) = lambda_call_compatible(
+                        body,
+                        closure,
+                        args,
+                        dest.as_ref(),
+                        LambdaSig {
+                            locals: &flow.locals,
+                            params: &flow.params,
+                            ret: &flow.ret,
+                            uses_env: flow.uses_env,
+                            has_argc: flow.has_argc,
+                        },
+                    )
+                    && spend(budget, flow_cost(flow, dest.is_some()))
+                {
+                    expand_flow_with(body, index, flow, Some(clo), &mut out);
+                    changed = true;
+                }
+            }
+            _ => {}
         }
         body.blocks[index].stmts = out;
     }

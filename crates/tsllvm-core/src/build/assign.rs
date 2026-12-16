@@ -1019,6 +1019,19 @@ impl<'a> Builder<'a> {
             },
             _ => unreachable!("a member has a written or computed name"),
         };
+        if a.operator == AssignmentOperator::Assign
+            && matches!(base, Ty::Fn(_))
+            && name == "prototype"
+            && let Some(proto_class) = self.a.proto_objects.get(&a.node_id()).cloned()
+        {
+            let (rrv, rty, rrepr) = self.expr(&a.right)?;
+            let rhs = self.materialise(rrv, rty.clone(), rrepr);
+            self.store_proto_slots(&proto_class, &rhs, &rty, None, a.span)?;
+            self.function_property_set(receiver, &name, RValue::Use(rhs.clone()), rty.clone(), rrepr);
+            let want = self.node_ty(a.node_id());
+            let wr = self.node_repr(a.node_id());
+            return Ok(Some(self.convert(RValue::Use(rhs), rty, rrepr, &want, wr)));
+        }
         let field = if dynamic || matches!(base, Ty::Fn(_)) && name == "prototype" {
             crate::infer::Field { optional: false, name: name.clone(), ty: Ty::Unknown, repr: Repr::F64 }
         } else {

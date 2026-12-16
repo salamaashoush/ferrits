@@ -1177,6 +1177,24 @@ impl<'a> Emitter<'a> {
                          store ptr %name, ptr %np\n  ret void\n}}\n", slot + 1);
                     continue;
                 }
+                let counted = self.unknown_counted_tag();
+                let dup_cause = if !self.rc_check && counted < 8 {
+                    let cmp = if self.num_inline() { "icmp sgt" } else { "icmp ne" };
+                    format!(
+                        "%cz = ptrtoint ptr %c to i64\n  \
+                         %ctag = and i64 %cz, 7\n  \
+                         %ccnt = icmp uge i64 %ctag, {counted}\n  \
+                         %cptr = {cmp} i64 %cz, 0\n  \
+                         %cneed = and i1 %cptr, %ccnt\n  \
+                         br i1 %cneed, label %cdup, label %cstore\n\
+                         cdup:\n  \
+                         call void @{dup_unknown}(ptr %c)\n  \
+                         br label %cstore\n\
+                         cstore:\n  "
+                    )
+                } else {
+                    format!("call void @{dup_unknown}(ptr %c)\n  ")
+                };
                 let cause = match options {
                     Some(o) => format!(
                         "  %hasopt = icmp ne ptr %o, null\n  \
@@ -1184,7 +1202,7 @@ impl<'a> Emitter<'a> {
                          opt:\n  \
                          %cp = getelementptr inbounds %S.{o}, ptr %o, i32 0, i32 0\n  \
                          %c = load ptr, ptr %cp\n  \
-                         call void @{dup_unknown}(ptr %c)\n  \
+                         {dup_cause}\
                          %cf = getelementptr inbounds %C.{sub}, ptr %arg.this, i32 0, i32 {}\n  \
                          store ptr %c, ptr %cf\n  \
                          br label %done\n\
@@ -2606,7 +2624,7 @@ impl<'a> Emitter<'a> {
             // follow, so the layout is numbered and traced, and one the
             // runtime builds has to say so the same way or the collector
             // refuses it as a root.
-            let kind = self.kind_word(&FieldOwner::Class("Error".into())).unwrap_or(0);
+            let kind = self.eager_kind_word(&FieldOwner::Class("Error".into())).unwrap_or(0);
             let _ = writeln!(
                 entry,
                 "  call void @ts_set_error_layout(i64 {off}, i64 {name_off}, i64 {size}, ptr {vt}, ptr {ops}, i64 {kind})"
@@ -2615,7 +2633,7 @@ impl<'a> Emitter<'a> {
                 let mut layouts = Vec::new();
                 for name in &self.a.synth_errors {
                     let size = self.class_size(name);
-                    let kind = self.kind_word(&FieldOwner::Class(name.clone())).unwrap_or(0);
+                    let kind = self.eager_kind_word(&FieldOwner::Class(name.clone())).unwrap_or(0);
                     let symbol = format!("ts.error.name.{name}");
                     self.emit_deferred_or_pending(format!("@{symbol}"), Self::napi_cstr(&symbol, name));
                     layouts.push(format!("{{ ptr, i64, ptr, i64 }} {{ ptr @{symbol}, i64 {size}, ptr @vt.{name}, i64 {kind} }}"));
@@ -2752,7 +2770,7 @@ impl<'a> Emitter<'a> {
             }
             if let Some((c_off, c_size, c_vt, c_ops)) = self.cancel_layout() {
                 self.rt_used("ts_set_cancel_layout");
-                let kind = self.kind_word(&FieldOwner::Class("CancellationError".into())).unwrap_or(0);
+                let kind = self.eager_kind_word(&FieldOwner::Class("CancellationError".into())).unwrap_or(0);
                 let _ = writeln!(
                     entry,
                     "  call void @ts_set_cancel_layout(i64 {c_off}, i64 {c_size}, ptr {c_vt}, ptr {c_ops}, i64 {kind})"
@@ -2843,9 +2861,17 @@ impl<'a> Emitter<'a> {
             (false, true) => format!("noinline {group}"),
             (false, false) => group.to_string(),
         };
+        let bare_name = b.name.trim_start_matches('@');
+        let huge_dispatch = b.blocks.len() > 64
+            && (bare_name.starts_with("ts.desc.")
+                || bare_name.starts_with("ts.unknown.")
+                || bare_name.starts_with("ts.any.")
+                || bare_name.starts_with("ts.property.")
+                || bare_name.starts_with("ts.described.")
+                || bare_name.starts_with("ts.object."));
         let attrs = if b.small {
             format!("optsize minsize {attrs}")
-        } else if entry_init {
+        } else if entry_init || huge_dispatch {
             format!("optsize {attrs}")
         } else {
             attrs
@@ -3337,6 +3363,48 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(self.body, "fbd{n}:");
                 return;
             }
+            // A witness in the frame: release what it carries without freeing
+            // the witness itself.
+            if matches!(ty.inner(), Ty::Iface(_)) {
+                let (v, _) = self.operand(b, o);
+                let n = self.tmp;
+                let is_null = self.t();
+                self.line_fmt(format_args!("{is_null} = icmp eq ptr {v}, null"));
+                if ty.nullish().is_some_and(|nu| nu.null) {
+                    let is_js_null = self.t();
+                    self.line_fmt(format_args!("{is_js_null} = icmp eq ptr {v}, {NULL_VALUE}"));
+                    let skip = self.t();
+                    self.line_fmt(format_args!("{skip} = or i1 {is_null}, {is_js_null}"));
+                    self.line_fmt(format_args!("br i1 {skip}, label %fid{n}, label %fir{n}"));
+                } else {
+                    self.line_fmt(format_args!("br i1 {is_null}, label %fid{n}, label %fir{n}"));
+                }
+                let _ = writeln!(self.body, "fir{n}:");
+                let data = self.t();
+                self.line_fmt(format_args!("{data} = load ptr, ptr {v}"));
+                let tp = self.t();
+                self.line_fmt(format_args!("{tp} = getelementptr inbounds %TsIface, ptr {v}, i32 0, i32 1"));
+                let vt = self.t();
+                self.line_fmt(format_args!("{vt} = load ptr, ptr {tp}"));
+                let ops = self.t();
+                self.line_fmt(format_args!("{ops} = load ptr, ptr {vt}"));
+                let no_ops = self.t();
+                self.line_fmt(format_args!("{no_ops} = icmp eq ptr {ops}, null"));
+                self.line_fmt(format_args!("br i1 {no_ops}, label %fid{n}, label %fio{n}"));
+                let _ = writeln!(self.body, "fio{n}:");
+                let dp = self.t();
+                self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsElemOps, ptr {ops}, i32 0, i32 1"));
+                let drop_fn = self.t();
+                self.line_fmt(format_args!("{drop_fn} = load ptr, ptr {dp}"));
+                let no_drop = self.t();
+                self.line_fmt(format_args!("{no_drop} = icmp eq ptr {drop_fn}, null"));
+                self.line_fmt(format_args!("br i1 {no_drop}, label %fid{n}, label %fic{n}"));
+                let _ = writeln!(self.body, "fic{n}:");
+                self.line_fmt(format_args!("call void {drop_fn}(ptr {data})"));
+                self.line_fmt(format_args!("br label %fid{n}"));
+                let _ = writeln!(self.body, "fid{n}:");
+                return;
+            }
             let Some(owner) = self.layout_of(&ty) else { return };
             let (fields, _) = self.layout_fields(&owner);
             if fields.is_empty() {
@@ -3445,11 +3513,21 @@ impl<'a> Emitter<'a> {
         }
         if has_unk {
             let dup = unk_dup.as_deref().unwrap();
-            let _ = write!(out,
-                "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %missing\nunwrap.unk:\n  call void @{dup}(ptr %p)\n  %uw = call ptr @ts_alloc(i64 {})\n  store ptr %p, ptr %uw\n  %utp = getelementptr inbounds %TsIface, ptr %uw, i32 0, i32 1\n  store ptr @{unk_sym}, ptr %utp\n  %uwk = getelementptr inbounds i8, ptr %uw, i64 -4\n  store i32 {}, ptr %uwk\n  ret ptr %uw\n",
-                self.iface_size(),
-                TS_OBJ_IFACE | (view << 8)
-            );
+            let counted = self.unknown_counted_tag();
+            if !self.rc_check && counted < 8 {
+                let cmp = if self.num_inline() { "icmp sgt" } else { "icmp ne" };
+                let _ = write!(out,
+                    "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %missing\nunwrap.unk:\n  %ucnt = icmp uge i64 %ptag, {counted}\n  %uptr = {cmp} i64 %pi, 0\n  %uneed = and i1 %uptr, %ucnt\n  br i1 %uneed, label %unwrap.unk.dup, label %unwrap.unk.alloc\nunwrap.unk.dup:\n  call void @{dup}(ptr %p)\n  br label %unwrap.unk.alloc\nunwrap.unk.alloc:\n  %uw = call ptr @ts_alloc(i64 {})\n  store ptr %p, ptr %uw\n  %utp = getelementptr inbounds %TsIface, ptr %uw, i32 0, i32 1\n  store ptr @{unk_sym}, ptr %utp\n  %uwk = getelementptr inbounds i8, ptr %uw, i64 -4\n  store i32 {}, ptr %uwk\n  ret ptr %uw\n",
+                    self.iface_size(),
+                    TS_OBJ_IFACE | (view << 8)
+                );
+            } else {
+                let _ = write!(out,
+                    "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %missing\nunwrap.unk:\n  call void @{dup}(ptr %p)\n  %uw = call ptr @ts_alloc(i64 {})\n  store ptr %p, ptr %uw\n  %utp = getelementptr inbounds %TsIface, ptr %uw, i32 0, i32 1\n  store ptr @{unk_sym}, ptr %utp\n  %uwk = getelementptr inbounds i8, ptr %uw, i64 -4\n  store i32 {}, ptr %uwk\n  ret ptr %uw\n",
+                    self.iface_size(),
+                    TS_OBJ_IFACE | (view << 8)
+                );
+            }
         }
         let _ = write!(out,
             "lay:\n  %lay.obj = phi ptr [ %p, %read ], [ %inner, %unwrap.lay ]\n  %lay.id = phi i32 [ %id, %read ], [ %iid, %unwrap.lay ]\n  switch i32 %lay.id, label {miss_label} [{}]\n",
@@ -4623,7 +4701,7 @@ impl<'a> Emitter<'a> {
                 self.rt_used("ts_napi_get");
                 let size = self.a.shapes[shape as usize].size;
                 let obj = napi_tmp(o, t, format!("call ptr @ts_alloc(i64 {size})"));
-                if let Some(k) = self.kind_word(&FieldOwner::Shape(shape)) {
+                if let Some(k) = self.eager_kind_word(&FieldOwner::Shape(shape)) {
                     *t += 1;
                     let kp = format!("%t{t}");
                     let _ = writeln!(o, "  {kp} = getelementptr inbounds i8, ptr {obj}, i64 -4");
@@ -7581,7 +7659,7 @@ impl<'a> Emitter<'a> {
         let dst = self.t();
         self.rt_used("ts_alloc");
         self.line_fmt(format_args!("{dst} = call ptr @ts_alloc(i64 {size})"));
-        if let Some(k) = self.kind_word(owner) {
+        if let Some(k) = self.eager_kind_word(owner) {
             let kp = self.t();
             self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {dst}, i64 -4"));
             self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
@@ -7636,6 +7714,17 @@ impl<'a> Emitter<'a> {
     /// carries its number so the slot can release it as what it is. Nothing
     /// else pays for any of the three.
     fn kind_word(&self, owner: &FieldOwner) -> Option<u32> {
+        self.kind_word_inner(owner, true)
+    }
+
+    /// The `kind` word with `TS_TRACED` set eagerly even for lazy layouts,
+    /// used where fields are populated outside guarded MIR stores (clones,
+    /// N-API deserialization, runtime-constructed `Error` layouts).
+    fn eager_kind_word(&self, owner: &FieldOwner) -> Option<u32> {
+        self.kind_word_inner(owner, false)
+    }
+
+    fn kind_word_inner(&self, owner: &FieldOwner, allow_lazy: bool) -> Option<u32> {
         let owner = &self.representative(owner);
         let union_member =
             self.a.unions.iter().any(|u| u.members.iter().any(|(_, m)| m == owner));
@@ -7659,7 +7748,9 @@ impl<'a> Emitter<'a> {
         let id = traced.or_else(|| self.a.layout_id(owner)).unwrap_or(0);
         // Nineteen bits, `TS_ID_MASK`: the one above them is `TS_OLD`.
         debug_assert!(id < 1 << 19, "layout number {id} does not fit the kind word");
-        let lazy = matches!(owner, FieldOwner::Shape(i) if self.cyclic.is_lazy_shape(*i));
+        let lazy = allow_lazy
+            && (matches!(owner, FieldOwner::Shape(i) if self.cyclic.is_lazy_shape(*i))
+                || matches!(owner, FieldOwner::Class(c) if self.cyclic.is_lazy_class(c)));
         let flag = if traced.is_some() && !lazy { TS_TRACED } else { 0 };
         Some(TS_OBJ_PLAIN | (id << 8) | flag)
     }
@@ -7861,12 +7952,14 @@ impl<'a> Emitter<'a> {
             size: u64,
             start: usize,
             count: usize,
+            flags: u32,
         }
         let mut meta: Vec<Option<TraceMeta>> = Vec::new();
         let mut crel_dedup: HashMap<CrelDedupKey, String> = HashMap::default();
-        for slot in &table {
+        for (slot_id, slot) in table.iter().enumerate() {
             match slot {
                 Some(owner) => {
+                    let flags = u32::from(self.cyclic.is_immutable_id(slot_id));
                     let (fields, size) = self.layout_fields(owner);
                     if matches!(owner, FieldOwner::Closure) {
                         bodies.push_str(&self.layout_cyclic_release_body(owner));
@@ -7877,6 +7970,7 @@ impl<'a> Emitter<'a> {
                             size,
                             start: 0,
                             count: 0,
+                            flags: 0,
                         }));
                     } else {
                         let crel_key: Option<CrelDedupKey> = fields
@@ -7917,6 +8011,7 @@ impl<'a> Emitter<'a> {
                             size,
                             start,
                             count,
+                            flags,
                         }));
                     }
                 }
@@ -7927,7 +8022,7 @@ impl<'a> Emitter<'a> {
         let mut rows: Vec<String> = Vec::with_capacity(meta.len());
         for entry in meta {
             match entry {
-                Some(TraceMeta { trace_fn, crel, size, start, count }) => {
+                Some(TraceMeta { trace_fn, crel, size, start, count, flags }) => {
                     let trace_ptr = match trace_fn {
                         Some(sym) => format!("ptr @{sym}"),
                         None => "ptr null".to_string(),
@@ -7940,10 +8035,10 @@ impl<'a> Emitter<'a> {
                         )
                     };
                     rows.push(format!(
-                        "{{ ptr, ptr, i64, ptr, i32 }} {{ {trace_ptr}, ptr @{crel}, i64 {size}, {fields_ptr}, i32 {count} }}"
+                        "{{ ptr, ptr, i64, ptr, i32, i32 }} {{ {trace_ptr}, ptr @{crel}, i64 {size}, {fields_ptr}, i32 {count}, i32 {flags} }}"
                     ));
                 }
-                None => rows.push("{ ptr, ptr, i64, ptr, i32 } zeroinitializer".to_string()),
+                None => rows.push("{ ptr, ptr, i64, ptr, i32, i32 } zeroinitializer".to_string()),
             }
         }
         let fields_global = if total_fields == 0 {
@@ -7955,7 +8050,7 @@ impl<'a> Emitter<'a> {
             )
         };
         format!(
-            "{bodies}{fields_global}\n@tsi_trace_table = constant [{n} x {{ ptr, ptr, i64, ptr, i32 }}] [{rows}]\n\
+            "{bodies}{fields_global}\n@tsi_trace_table = constant [{n} x {{ ptr, ptr, i64, ptr, i32, i32 }}] [{rows}]\n\
              @tsi_trace_count = constant i32 {n}\n",
             n = rows.len(),
             rows = rows.join(", ")
@@ -8493,6 +8588,124 @@ impl<'a> Emitter<'a> {
         !live.iter().any(|other| crate::ty::builtin(other).is_some_and(|o| o.counts == info.counts))
     }
 
+    /// Lowest tag in `Ty::Unknown` whose member is reference-counted.
+    /// Tags below this (`0` = `undefined`/`null`, `1` = `boolean`) are never
+    /// heap-counted, so `@ts.dup.Unknown` and `@ts.drop.Unknown` are no-ops.
+    fn unknown_counted_tag(&self) -> u8 {
+        let slots = self.a.tagged_slots(&Ty::Unknown).unwrap_or_default();
+        crate::ty::sum_thresholds(&slots).0
+    }
+
+    /// Guard a direct `@ts.dup.Unknown` / `@ts.drop.Unknown` call with an
+    /// inline non-heap fast-skip for `undefined` (`0`), `null` (tag 0),
+    /// `boolean` (tag 1), and 64-bit inline numbers (`ptrtoint < 0`).
+    fn emit_unknown_rc_call(&mut self, sym: &str, v: &str, prefix: &str) {
+        let counted = self.unknown_counted_tag();
+        if counted == 8 {
+            return;
+        }
+        let n = self.tmp;
+        let (call, done) = (format!("{prefix}c{n}"), format!("{prefix}d{n}"));
+        let z = self.t();
+        self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
+        let tag = self.t();
+        self.line_fmt(format_args!("{tag} = and i64 {z}, 7"));
+        let is_counted = self.t();
+        self.line_fmt(format_args!("{is_counted} = icmp uge i64 {tag}, {counted}"));
+        let ptr_like = self.t();
+        let cmp = if self.num_inline() { "icmp sgt" } else { "icmp ne" };
+        self.line_fmt(format_args!("{ptr_like} = {cmp} i64 {z}, 0"));
+        let need = self.t();
+        self.line_fmt(format_args!("{need} = and i1 {ptr_like}, {is_counted}"));
+        self.line_fmt(format_args!("br i1 {need}, label %{call}, label %{done}"));
+        let _ = writeln!(self.body, "{call}:");
+        self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
+        self.line_fmt(format_args!("br label %{done}"));
+        let _ = writeln!(self.body, "{done}:");
+    }
+
+    /// Emit a value-guarded lazy `TS_TRACED` promotion barrier after storing
+    /// `val` (of type `ty`) into a followed field of `obj`. For tagged sums
+    /// (`Ty::Unknown` / `Ty::Sum`), inlines a non-heap/non-traced-tag fast
+    /// skip so inline numbers, `undefined`, `null`, booleans, and strings
+    /// avoid the runtime call completely.
+    fn emit_lazy_promote_guard(&mut self, obj: &str, val: &str, ty: &Ty, child: u32) {
+        if val == "null" || val == NULL_VALUE {
+            return;
+        }
+        if (child & 3) == crate::own::cycles::CHILD_TAGGED {
+            let mut traced_mask: u8 = 0;
+            for t in 0..8u32 {
+                if ((child >> (2 + 2 * t)) & 3) != 0 {
+                    traced_mask |= 1u8 << t;
+                }
+            }
+            if traced_mask == 0 {
+                return;
+            }
+            self.rt_used("ts_obj_promote_if_cyclic");
+            let n = self.tmp;
+            let (call, done) = (format!("lpc{n}"), format!("lpd{n}"));
+            let z = self.t();
+            self.line_fmt(format_args!("{z} = ptrtoint ptr {val} to i64"));
+            let ptr_like = self.t();
+            let cmp = if self.num_inline() { "icmp sgt" } else { "icmp ne" };
+            self.line_fmt(format_args!("{ptr_like} = {cmp} i64 {z}, 0"));
+            let tag = self.t();
+            self.line_fmt(format_args!("{tag} = and i64 {z}, 7"));
+            let min_t = traced_mask.trailing_zeros() as u8;
+            let max_t = 7 - traced_mask.leading_zeros() as u8;
+            let contiguous = ((1u16 << (max_t + 1)) - (1u16 << min_t)) as u8 == traced_mask;
+            let is_suffix = contiguous
+                && (max_t == 7
+                    || self
+                        .a
+                        .tagged_slots(ty.inner())
+                        .is_some_and(|slots| slots.iter().all(|(_, _, t)| *t <= max_t)));
+            let tag_ok = if min_t == max_t {
+                let eq = self.t();
+                self.line_fmt(format_args!("{eq} = icmp eq i64 {tag}, {min_t}"));
+                eq
+            } else if is_suffix {
+                let ge = self.t();
+                self.line_fmt(format_args!("{ge} = icmp uge i64 {tag}, {min_t}"));
+                ge
+            } else {
+                let sh = self.t();
+                self.line_fmt(format_args!("{sh} = lshr i64 {}, {tag}", u64::from(traced_mask)));
+                let bit = self.t();
+                self.line_fmt(format_args!("{bit} = and i64 {sh}, 1"));
+                let nz = self.t();
+                self.line_fmt(format_args!("{nz} = icmp ne i64 {bit}, 0"));
+                nz
+            };
+            let need = self.t();
+            self.line_fmt(format_args!("{need} = and i1 {ptr_like}, {tag_ok}"));
+            self.line_fmt(format_args!("br i1 {need}, label %{call}, label %{done}"));
+            let _ = writeln!(self.body, "{call}:");
+            self.line_fmt(format_args!(
+                "call void @ts_obj_promote_if_cyclic(ptr {obj}, ptr {val}, i32 {})",
+                child as i32
+            ));
+            self.line_fmt(format_args!("br label %{done}"));
+            let _ = writeln!(self.body, "{done}:");
+            return;
+        }
+        self.rt_used("ts_obj_promote_if_cyclic");
+        let n = self.tmp;
+        let (call, done) = (format!("lpc{n}"), format!("lpd{n}"));
+        let nz = self.t();
+        self.line_fmt(format_args!("{nz} = icmp ne ptr {val}, null"));
+        self.line_fmt(format_args!("br i1 {nz}, label %{call}, label %{done}"));
+        let _ = writeln!(self.body, "{call}:");
+        self.line_fmt(format_args!(
+            "call void @ts_obj_promote_if_cyclic(ptr {obj}, ptr {val}, i32 {})",
+            child as i32
+        ));
+        self.line_fmt(format_args!("br label %{done}"));
+        let _ = writeln!(self.body, "{done}:");
+    }
+
     /// One reference taken, by whatever this type counts with.
     ///
     /// The mirror of `emit_release`, and the reason it exists is the tagged
@@ -8503,18 +8716,8 @@ impl<'a> Emitter<'a> {
             return;
         }
         if let Some(sym) = self.tagged_retain(ty) {
-            if matches!(ty.inner(), Ty::Unknown) && !self.rc_check && !self.compact_rc && self.num_inline() {
-                let n = self.tmp;
-                let (call, done) = (format!("urc{n}"), format!("urd{n}"));
-                let z = self.t();
-                self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
-                let ptr_like = self.t();
-                self.line_fmt(format_args!("{ptr_like} = icmp sgt i64 {z}, 0"));
-                self.line_fmt(format_args!("br i1 {ptr_like}, label %{call}, label %{done}"));
-                let _ = writeln!(self.body, "{call}:");
-                self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
-                self.line_fmt(format_args!("br label %{done}"));
-                let _ = writeln!(self.body, "{done}:");
+            if matches!(ty.inner(), Ty::Unknown) && !self.rc_check && !self.compact_rc {
+                self.emit_unknown_rc_call(&sym, v, "ur");
                 return;
             }
             self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
@@ -8833,18 +9036,8 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(self.body, "{done}:");
             return;
         }
-        if matches!(owner, FieldOwner::Unknown) && !self.rc_check && !self.compact_rc && self.num_inline() {
-            let n = self.tmp;
-            let (call, done) = (format!("udc{n}"), format!("udd{n}"));
-            let z = self.t();
-            self.line_fmt(format_args!("{z} = ptrtoint ptr {v} to i64"));
-            let ptr_like = self.t();
-            self.line_fmt(format_args!("{ptr_like} = icmp sgt i64 {z}, 0"));
-            self.line_fmt(format_args!("br i1 {ptr_like}, label %{call}, label %{done}"));
-            let _ = writeln!(self.body, "{call}:");
-            self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
-            self.line_fmt(format_args!("br label %{done}"));
-            let _ = writeln!(self.body, "{done}:");
+        if matches!(owner, FieldOwner::Unknown) && !self.rc_check && !self.compact_rc {
+            self.emit_unknown_rc_call(&sym, v, "ud");
             return;
         }
         self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
@@ -9115,6 +9308,12 @@ impl<'a> Emitter<'a> {
                     self.line_fmt(format_args!("store i32 {w}, ptr {p}{tag}"));
                 } else {
                     self.line_fmt(format_args!("store {ll} {v}, ptr {p}{tag}"));
+                }
+                if ll == "ptr"
+                    && let Some(fty) = self.field_ty(owner, *index)
+                    && let Some(child) = self.cyclic.store_guard_child(owner, *index, &fty)
+                {
+                    self.emit_lazy_promote_guard(&obj, v, &fty, child);
                 }
                 // Writing a property is what makes it one. Doing it here
                 // rather than at each of the places that store a field is what
@@ -10369,12 +10568,31 @@ impl<'a> Emitter<'a> {
             // The witness: the value and the table of its methods bound to
             // it, behind a pointer so a slot of an interface type is the eight
             // bytes every other slot is.
-            RValue::IfaceNew { value, vtable } => {
+            RValue::IfaceNew { value, vtable, on_stack } => {
                 let (v, _) = self.operand(b, value);
-                self.rt_used("ts_alloc");
                 let w = self.t();
-                let iface_size = self.iface_size();
-                self.line_fmt(format_args!("{w} = call ptr @ts_alloc(i64 {iface_size})"));
+                if *on_stack {
+                    // The frame's, header written once in the entry block: a
+                    // count of zero reads as persistent, and its owner lets go
+                    // of what it carries.
+                    let total = TS_HDR as u64 + self.iface_size();
+                    let kind = self
+                        .witnesses
+                        .get(vtable)
+                        .and_then(|t| t.view)
+                        .map_or(TS_OBJ_IFACE, |view| TS_OBJ_IFACE | (view << 8));
+                    let raw = self.t();
+                    self.frame_allocas.push(format!("{raw} = alloca [{total} x i8], align 16"));
+                    self.frame_allocas.push(format!("store i32 0, ptr {raw}"));
+                    let kp = self.t();
+                    self.frame_allocas.push(format!("{kp} = getelementptr inbounds i8, ptr {raw}, i64 4"));
+                    self.frame_allocas.push(format!("store i32 {kind}, ptr {kp}"));
+                    self.line_fmt(format_args!("{w} = getelementptr inbounds i8, ptr {raw}, i64 {TS_HDR}"));
+                } else {
+                    self.rt_used("ts_alloc");
+                    let iface_size = self.iface_size();
+                    self.line_fmt(format_args!("{w} = call ptr @ts_alloc(i64 {iface_size})"));
+                }
                 self.line_fmt(format_args!("store ptr {v}, ptr {w}"));
                 let tp = self.t();
                 self.line_fmt(format_args!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
@@ -10382,7 +10600,9 @@ impl<'a> Emitter<'a> {
                 // The header says it is a witness and of which view, for a
                 // method that reads `this` through another view to find
                 // its table from.
-                if let Some(view) = self.witnesses.get(vtable).and_then(|t| t.view) {
+                if !*on_stack
+                    && let Some(view) = self.witnesses.get(vtable).and_then(|t| t.view)
+                {
                     let kp = self.t();
                     self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
                     self.line_fmt(format_args!("store i32 {}, ptr {kp}", TS_OBJ_IFACE | (view << 8)));
@@ -10462,6 +10682,7 @@ impl<'a> Emitter<'a> {
                     && crate::infer::shape_rest_slot(self.a, *shape).is_none();
                 let obj = self.t();
                 let mut kind_written = false;
+                let mut heap_alloc = false;
                 if *on_stack {
                     // The frame's, on the same terms as a frame object of a
                     // class: eight header bytes zeroed once in the entry
@@ -10481,9 +10702,11 @@ impl<'a> Emitter<'a> {
                     let k = kind.unwrap_or(TS_OBJ_PLAIN);
                     self.line_fmt(format_args!("{obj} = call ptr @ts_alloc_raw(i64 {size}, i32 {k})"));
                     kind_written = true;
+                    heap_alloc = true;
                 } else {
                     self.rt_used("ts_alloc");
                     self.line_fmt(format_args!("{obj} = call ptr @ts_alloc(i64 {size})"));
+                    heap_alloc = true;
                 }
                 if !kind_written
                     && let Some(k) = kind
@@ -10492,6 +10715,7 @@ impl<'a> Emitter<'a> {
                     self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {obj}, i64 -4"));
                     self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
                 }
+                let guard_init = heap_alloc && self.cyclic.is_guarded_shape(*shape);
                 for (i, f) in fields.iter().enumerate() {
                     let (v, ll) = self.operand(b, f);
                     let want = self.field_ll(&FieldOwner::Shape(*shape), i as u32);
@@ -10501,6 +10725,24 @@ impl<'a> Emitter<'a> {
                         "{p} = getelementptr inbounds %S.{shape}, ptr {obj}, i32 0, i32 {i}"
                     ));
                     self.line_fmt(format_args!("store {want} {v}, ptr {p}"));
+                    if guard_init
+                        && want == "ptr"
+                        && !matches!(
+                            f,
+                            Operand::Const(
+                                Const::Undef
+                                    | Const::Null
+                                    | Const::Bool(_)
+                                    | Const::F64(_)
+                                    | Const::Int(_)
+                                    | Const::Str(_)
+                            )
+                        )
+                        && let Some(fty) = self.field_ty(&owner, i as u32)
+                        && let Some(child) = self.cyclic.store_guard_child(&owner, i as u32, &fty)
+                    {
+                        self.emit_lazy_promote_guard(&obj, &v, &fty, child);
+                    }
                 }
                 // The presence words, after the fields. What the literal wrote
                 // outright is a constant; what a spread carried over is the
@@ -10782,7 +11024,18 @@ impl<'a> Emitter<'a> {
                         if self.is_inline_desc(ty) {
                             (bare, "ptr".into())
                         } else if !self.layout_to_desc.is_empty()
-                            && matches!(ty.inner(), Ty::Class(_) | Ty::Shape(_) | Ty::Described)
+                            && matches!(
+                                ty.inner(),
+                                Ty::Class(_)
+                                    | Ty::Shape(_)
+                                    | Ty::Union(_)
+                                    | Ty::Tuple(_)
+                                    | Ty::Iface(_)
+                                    | Ty::Sum(_)
+                                    | Ty::Described
+                                    | Ty::Unknown
+                                    | Ty::Any
+                            )
                         {
                             let t = self.t();
                             self.line_fmt(format_args!("{t} = call ptr @ts.desc.unbox(ptr {bare})"));
@@ -11040,6 +11293,30 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("{t} = load {ll}, ptr {p}"));
                 (t, ll.into())
             }
+        }
+    }
+
+    fn field_ty(&self, owner: &FieldOwner, index: u32) -> Option<Ty> {
+        match owner {
+            FieldOwner::Class(c) => {
+                if let Some(f) = self.a.classes.get(c).and_then(|i| i.fields.get(index as usize)) {
+                    Some(f.ty.clone())
+                } else if crate::infer::class_rest_slot(self.a, c) == Some(index) {
+                    Some(crate::infer::rest_ty())
+                } else {
+                    None
+                }
+            }
+            FieldOwner::Shape(i) => {
+                if let Some(f) = self.a.shapes.get(*i as usize).and_then(|s| s.fields.get(index as usize)) {
+                    Some(f.ty.clone())
+                } else if crate::infer::shape_rest_slot(self.a, *i) == Some(index) {
+                    Some(crate::infer::rest_ty())
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 

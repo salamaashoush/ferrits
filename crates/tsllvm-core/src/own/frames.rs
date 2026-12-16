@@ -40,7 +40,8 @@ pub fn mark(body: &mut Body) -> bool {
                 | RValue::Array { on_stack: true, .. }
                 | RValue::Object { on_stack: true, .. }
                 | RValue::Tuple { on_stack: true, .. }
-                | RValue::SumNew { on_stack: true, .. } => owns[i] = true,
+                | RValue::SumNew { on_stack: true, .. }
+                | RValue::IfaceNew { on_stack: true, .. } => owns[i] = true,
                 // A constant names no object, so a local that is sometimes
                 // `undefined` still names one frame object or nothing, and
                 // its owner's release tests for nothing.
@@ -75,7 +76,7 @@ pub fn mark(body: &mut Body) -> bool {
     let mut boxed: Vec<LocalId> = Vec::new();
     for b in &body.blocks {
         for st in &b.stmts {
-            let StmtKind::Assign(_, RValue::SumNew { value, .. }) = &st.kind else { continue };
+            let StmtKind::Assign(_, RValue::SumNew { value, .. } | RValue::IfaceNew { value, .. }) = &st.kind else { continue };
             if let Some(Place::Local(l)) = value.place() {
                 boxed.push(*l);
             }
@@ -197,7 +198,8 @@ pub fn mark(body: &mut Body) -> bool {
                     | RValue::Array { on_stack, .. }
                     | RValue::Object { on_stack, .. }
                     | RValue::Tuple { on_stack, .. }
-                    | RValue::SumNew { on_stack, .. } => *on_stack = false,
+                    | RValue::SumNew { on_stack, .. }
+                    | RValue::IfaceNew { on_stack, .. } => *on_stack = false,
                     _ => {}
                 }
             }

@@ -781,6 +781,13 @@ typedef struct TsTraceField {
 // traced pointer fields in `fields[0..field_count]`. `release` lets go of the
 // children tracing did *not* hand over and gives the block back, which is the
 // ordinary finaliser minus the part the trial decrement already accounted for.
+// A `TsTraceEntry.flags` bit set by the emitter when a layout's followed fields
+// are provably never mutated after construction (and `this` never escapes a
+// constructor before all writes complete). An instance of such a layout whose
+// `TS_TRACED` bit is still clear has no cyclic descendants now and can never
+// acquire any later.
+#define TS_TRACE_IMMUTABLE 1u
+
 typedef struct TsTraceEntry {
   void (*trace)(TsCounted *h, TsTrace *t);
   void (*release)(TsCounted *h);
@@ -790,6 +797,7 @@ typedef struct TsTraceEntry {
   int64_t size;
   const TsTraceField *fields;
   uint32_t field_count;
+  uint32_t flags;
 } TsTraceEntry;
 
 extern const TsTraceEntry tsi_trace_table[];
@@ -822,6 +830,9 @@ void tsi_cycle_finish(void);
 
 struct TsMap;
 struct TsMap *ts_map_new_proto(void *proto, void *get_cb, void *has_cb);
+struct TsGen;
+void *ts_gen_step_try_reuse(struct TsGen *g);
+void ts_gen_step_cache_set(struct TsGen *g, void *step, const TsElemOps *ops);
 
 // A typed array's element width, as the compiler's `ty::Prim` numbers it.
 //
@@ -1373,6 +1384,28 @@ void ts_share_value(void *p, void (*f)(void *));
 int32_t ts_obj_release(void *p);
 extern int32_t tsi_dyn_fn_mutated;
 void ts_obj_mark_traced(void *obj, void *val);
+void ts_obj_promote_if_cyclic(void *obj, void *val, int32_t child);
+
+// Whether a `TS_OBJ_PLAIN` layout with `kind` can participate in a collectable
+// cycle (now or after future mutation). An already-traced object returns 1.
+// An untraced object whose layout is in `tsi_trace_table` returns 0 iff its
+// entry carries `TS_TRACE_IMMUTABLE` (provably never mutated after construction
+// and never escaping before initialization completes); mutable lazy layouts
+// conservatively return 1 because they may later be mutated to close a cycle.
+static inline int tsi_plain_may_cycle(uint32_t kind) {
+  if (kind & TS_TRACED) return 1;
+  const int32_t id = TS_KIND_TAG(kind);
+  if (id >= 0 && id < tsi_trace_count) {
+    const TsTraceEntry *e = &tsi_trace_table[id];
+    if (e->release != NULL || e->trace != NULL) {
+      return (e->flags & TS_TRACE_IMMUTABLE) == 0;
+    }
+  }
+  if (__builtin_expect(__atomic_load_n(&tsi_dyn_fn_mutated, __ATOMIC_RELAXED) != 0, 0)
+      && (id != 0 || (tsi_trace_count > 0 && tsi_trace_table[0].release != NULL)))
+    return 1;
+  return 0;
+}
 void *ts_closure_new(void *code, void *env);
 
 // A witness: a value and the table of its methods bound to it.

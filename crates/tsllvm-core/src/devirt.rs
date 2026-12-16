@@ -1,31 +1,50 @@
-//! Turning a call through a closure into a direct call.
+//! Turning calls through closures into direct calls.
 //!
 //! `a.map((x) => x * 2)` builds a closure and then calls it through the code
 //! pointer inside it, once per element. LLVM cannot see through that: the
 //! indirect call survives `-O3`, the lambda never inlines, and a loop that
 //! would otherwise vectorise cannot.
 //!
-//! It is also unnecessary. The builder emitted `RValue::Closure { func, .. }`
-//! naming the function a few statements earlier, and the value reaches the call
-//! through a chain of copies. Following that chain to a fixed point recovers
-//! the name, and the call becomes direct. The environment still comes out of
-//! the object, because the closure may have travelled, but a direct call
-//! inlines and an inlined environment load folds away.
-//!
-//! The analysis is deliberately simple: a local holds a known lambda when every
-//! assignment to it is either that lambda or a copy of a local that does. One
-//! assignment from anywhere else and the local is unknown, which is the safe
-//! answer.
+//! This module provides two complementary analyses:
+//! 1. **Whole-program Steensgaard points-to (`run_whole_program`)**: tracks
+//!    closure flow across parameters, returns, per-slot closure environments,
+//!    object/class/tuple fields, containers, cells, and module globals in
+//!    linear time. When a `Callee::Closure` site's equivalence class never
+//!    reads from `LOOSE` (`unknown`/runtime/foreign sources) and holds strictly
+//!    one ABI-compatible target, it rewrites the call unconditionally to
+//!    `Callee::Lambda`. When `guard_poly` is enabled and the class holds 2..=3
+//!    ABI-compatible targets, it emits a guarded code-pointer dispatch.
+//! 2. **Intra-procedural copy propagation + type-based guarding (`run`)**:
+//!    recovers known lambdas assigned within a single body and guards calls
+//!    whose `Ty::Fn` has at most `MAX_TARGETS` closures program-wide.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+
+use crate::infer::Analysis;
 use crate::mir::*;
+use crate::rt::{Answer, Contents, Keeps};
 use crate::ty::{Repr, Ty};
 
-/// How many lambdas of one type a call is tested against before it falls
-/// back to the indirect call: few enough that the tests cost less than the
-/// call they avoid, and enough for a type a handful of lambdas share.
+/// How many lambdas a call is tested against before falling back to an indirect
+/// call: few enough that the tests cost less than the call they avoid, and
+/// enough for a callback a handful of lambdas share.
 const MAX_TARGETS: usize = 3;
+
+const NONE: u32 = u32::MAX;
+/// The class every loosely typed or external position feeds/reads.
+const LOOSE: u32 = 0;
+
+/// Program-wide tables needed by whole-program closure devirtualisation.
+pub struct DevirtCtx<'a> {
+    pub analysis: &'a Analysis,
+    pub witnesses: &'a BTreeMap<String, WitnessTable>,
+    pub envs: &'a [Vec<EnvSlot>],
+    pub fn_thunks: &'a BTreeSet<String>,
+    pub global_types: &'a HashMap<String, Ty>,
+}
 
 /// The lambdas each function type's closures are made from, where there are
 /// few enough of them to test for, in the order the program first makes them.
@@ -57,7 +76,8 @@ pub fn targets(bodies: &[Body]) -> HashMap<Ty, Vec<String>> {
     targets.into_iter().filter_map(|(ty, list)| list.filter(|l| !l.is_empty()).map(|l| (ty, l))).collect()
 }
 
-pub fn run(body: &mut Body, targets: &HashMap<Ty, Vec<String>>) -> usize {
+/// Intra-procedural copy-propagation devirtualisation (no speculative guards).
+pub fn run_local(body: &mut Body) -> usize {
     let n = body.locals.len();
     // `None` is "nothing assigned yet", `Some(None)` is "known to be unknown".
     let mut known: Vec<Option<Option<String>>> = vec![None; n];
@@ -147,13 +167,20 @@ pub fn run(body: &mut Body, targets: &HashMap<Ty, Vec<String>>) -> usize {
             rewrite(func);
         }
     }
-    hits + guard_targets(body, targets)
+    hits
+}
+
+pub fn run(body: &mut Body, targets: &HashMap<Ty, Vec<String>>) -> usize {
+    run_local(body) + guard_targets(body, targets)
 }
 
 fn guard_targets(body: &mut Body, targets: &HashMap<Ty, Vec<String>>) -> usize {
     let initial_blocks = body.blocks.len();
     let mut hits = 0;
     for block in 0..initial_blocks as BlockId {
+        if body.blocks[block as usize].unlikely {
+            continue;
+        }
         let target = match &body.blocks[block as usize].term {
             Term::Call { func, .. } => guarded_targets(body, func, targets),
             _ => None,
@@ -209,7 +236,11 @@ fn guard_targets(body: &mut Body, targets: &HashMap<Ty, Vec<String>>) -> usize {
 fn guarded_targets(body: &Body, callee: &Callee, targets: &HashMap<Ty, Vec<String>>) -> Option<(Operand, Vec<String>)> {
     let Callee::Closure(closure) = callee else { return None };
     let Some(Place::Local(local)) = closure.place() else { return None };
-    let list = targets.get(body.ty_of(*local).inner())?;
+    let decl = &body.locals[*local as usize];
+    if decl.boxed || decl.cell {
+        return None;
+    }
+    let list = targets.get(decl.ty.inner())?;
     Some((closure.clone(), list.clone()))
 }
 
@@ -237,4 +268,2264 @@ fn branch_on_code(body: &mut Body, block: BlockId, closure: Operand, targets: &[
     }
     body.blocks[at as usize].unlikely = true;
     (directs, at)
+}
+
+// ---------------------------------------------------------------------------
+// Whole-program Steensgaard monomorphic closure devirtualisation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Key {
+    Field(FieldOwner, u32),
+    Contents(Ty),
+    Cell(Ty),
+    Ret(u32),
+    Global(String),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SlotKey {
+    Virtual(String, u32),
+    Bound(Option<u32>, u32),
+}
+
+#[derive(Default)]
+struct SlotHub {
+    params: Vec<Option<(u32, bool)>>,
+    ret: Option<(u32, bool)>,
+}
+
+struct ClosureCall {
+    callee: u32,
+    args: Vec<u32>,
+    dest: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ClosureAbi {
+    params: Vec<&'static str>,
+    ret: &'static str,
+}
+
+enum CallPlan {
+    Mono(String),
+    Poly(Vec<String>),
+}
+
+enum CallLoc {
+    Stmt(BlockId, usize),
+    Term(BlockId),
+}
+
+struct MonoEdit {
+    loc: CallLoc,
+    target: String,
+}
+
+struct PolyGuard {
+    loc: CallLoc,
+    targets: Vec<String>,
+}
+
+#[derive(Default)]
+struct BodyEdits {
+    mono: Vec<MonoEdit>,
+    poly: Vec<PolyGuard>,
+}
+
+fn has_closure_call(body: &Body) -> bool {
+    body.blocks.iter().any(|b| {
+        matches!(b.term, Term::Call { func: Callee::Closure(_), .. })
+            || b.stmts.iter().any(|st| {
+                matches!(
+                    st.kind,
+                    StmtKind::Assign(_, RValue::Call { func: Callee::Closure(_), .. })
+                        | StmtKind::Eval(RValue::Call { func: Callee::Closure(_), .. })
+                )
+            })
+    })
+}
+
+fn fn_typed(ty: &Ty) -> bool {
+    matches!(ty.inner(), Ty::Fn(_))
+}
+
+fn container(ty: &Ty) -> Option<Ty> {
+    match ty.inner() {
+        t @ (Ty::Array(_) | Ty::Dict(_) | Ty::Set(_) | Ty::Map(..) | Ty::Promise(_) | Ty::Iter(_)) => {
+            Some(t.clone())
+        }
+        Ty::ReadableStream(_) | Ty::StreamController(_) => {
+            Some(Ty::ReadableStream(Arc::new(Ty::Unknown)))
+        }
+        Ty::WritableStream(_) | Ty::WritableController => {
+            Some(Ty::WritableStream(Arc::new(Ty::Unknown)))
+        }
+        t @ (Ty::EventTarget | Ty::StreamWrap) => Some(t.clone()),
+        _ => None,
+    }
+}
+
+fn holds_functions(ty: &Ty) -> bool {
+    matches!(
+        ty.inner(),
+        Ty::EventTarget
+            | Ty::ReadableStream(_)
+            | Ty::StreamController(_)
+            | Ty::WritableStream(_)
+            | Ty::WritableController
+            | Ty::StreamWrap
+    )
+}
+
+fn held(ty: &Ty) -> Option<Ty> {
+    match ty.inner() {
+        Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Iter(e) => Some((**e).clone()),
+        Ty::Map(_, v) => Some((**v).clone()),
+        _ => None,
+    }
+}
+
+fn bits_locals(b: &Body) -> HashSet<LocalId> {
+    let mut out = HashSet::default();
+    for block in &b.blocks {
+        for st in &block.stmts {
+            if let StmtKind::Assign(p, rv) = &st.kind {
+                match rv {
+                    RValue::ToBits(_) => {
+                        if let Place::Local(l) = p {
+                            out.insert(*l);
+                        }
+                    }
+                    RValue::FromBits(
+                        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)),
+                        _,
+                    ) => {
+                        out.insert(*l);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+fn compute_loose(
+    a: &Analysis,
+    witnesses: &BTreeMap<String, WitnessTable>,
+) -> (Vec<bool>, HashSet<u32>) {
+    let mut receivers: HashMap<u32, Vec<&Ty>> = HashMap::default();
+    for table in witnesses.values() {
+        if let Some(view) = table.view {
+            receivers.entry(view).or_default().push(&table.receiver);
+        }
+    }
+    let mut sum_loose = vec![false; a.sums.len()];
+    let mut iface_loose: HashSet<u32> = HashSet::default();
+    let ty_loose = |ty: &Ty, sum_loose: &[bool], iface_loose: &HashSet<u32>| -> bool {
+        match ty.inner() {
+            Ty::Unknown | Ty::Described | Ty::Fn(_) => true,
+            Ty::Sum(s) => sum_loose.get(*s as usize).copied().unwrap_or(true),
+            Ty::Iface(v) => iface_loose.contains(v),
+            _ => false,
+        }
+    };
+    loop {
+        let mut changed = false;
+        for (i, sum) in a.sums.iter().enumerate() {
+            if !sum_loose[i]
+                && sum.members.iter().any(|m| ty_loose(m, &sum_loose, &iface_loose))
+            {
+                sum_loose[i] = true;
+                changed = true;
+            }
+        }
+        for (&view, rs) in &receivers {
+            if !iface_loose.contains(&view)
+                && rs.iter().any(|r| ty_loose(r, &sum_loose, &iface_loose))
+            {
+                iface_loose.insert(view);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (sum_loose, iface_loose)
+}
+
+/// Returns `true` if a `Callee::Runtime` helper can never invoke a callback
+/// argument it is handed.
+fn is_non_invoking_rt(name: &str, contents: Contents) -> bool {
+    matches!(
+        contents,
+        Contents::Untouched | Contents::AddsElements | Contents::AddsValues | Contents::WritesValues
+    ) && !name.contains("sort")
+        && !name.contains("then")
+        && !name.contains("timer")
+        && !name.contains("timeout")
+        && !name.contains("interval")
+        && !name.contains("immediate")
+        && !name.contains("listener")
+        && !name.contains("stream")
+        && !name.contains("promise")
+        && !name.contains("callback")
+        && !name.contains("hook")
+        && !name.contains("spawn")
+}
+
+struct PointsTo<'a> {
+    ctx: &'a DevirtCtx<'a>,
+    bodies: &'a [Body],
+    by_name: HashMap<&'a str, u32>,
+    local_base: Vec<u32>,
+    local_elem: Vec<u32>,
+    parent: Vec<u32>,
+    rank: Vec<u8>,
+    fns: Vec<HashSet<u32>>,
+    reads_loose: Vec<bool>,
+    to_loose: Vec<u32>,
+    keys: HashMap<Key, u32>,
+    names: Vec<String>,
+    /// Resolved `(body_idx, param_offset)` for each symbol in `names`.
+    /// Lifted lambdas (`env_shape.is_some()`) have `offset = 1`; thunks over
+    /// top-level functions (`ts.<key>.thunk`) have `offset = 0`.
+    name_body: Vec<Option<(u32, usize)>>,
+    name_id: HashMap<String, u32>,
+    closure_calls: Vec<ClosureCall>,
+    runtime_callbacks: Vec<u32>,
+    escaped_fnrefs: HashSet<String>,
+    bound: HashSet<(u32, u32)>,
+    slots: HashMap<(String, u32), (Vec<u32>, bool)>,
+    witness_entries: HashMap<(u32, u32), (Vec<u32>, bool)>,
+    witness_entries_any: HashMap<u32, (Vec<u32>, bool)>,
+    slot_hubs: HashMap<SlotKey, SlotHub>,
+    declaring: HashMap<(String, u32), String>,
+    shape_group: Vec<u32>,
+    sum_loose: Vec<bool>,
+    iface_loose: HashSet<u32>,
+}
+
+impl<'a> PointsTo<'a> {
+    fn new(bodies: &'a [Body], ctx: &'a DevirtCtx<'a>) -> Self {
+        let a = ctx.analysis;
+        let (sum_loose, iface_loose) = compute_loose(a, ctx.witnesses);
+        let by_name: HashMap<&'a str, u32> = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.name.trim_start_matches('@'), i as u32))
+            .collect();
+        let mut local_base = Vec::with_capacity(bodies.len());
+        let mut total = 0u32;
+        for b in bodies {
+            local_base.push(total);
+            total += b.locals.len() as u32;
+        }
+        let mut pt = PointsTo {
+            ctx,
+            bodies,
+            by_name,
+            local_base,
+            local_elem: vec![NONE; total as usize],
+            parent: Vec::new(),
+            rank: Vec::new(),
+            fns: Vec::new(),
+            reads_loose: Vec::new(),
+            to_loose: Vec::new(),
+            keys: HashMap::default(),
+            names: Vec::new(),
+            name_body: Vec::new(),
+            name_id: HashMap::default(),
+            closure_calls: Vec::new(),
+            runtime_callbacks: Vec::new(),
+            escaped_fnrefs: HashSet::default(),
+            bound: HashSet::default(),
+            slots: HashMap::default(),
+            witness_entries: HashMap::default(),
+            witness_entries_any: HashMap::default(),
+            slot_hubs: HashMap::default(),
+            declaring: HashMap::default(),
+            shape_group: Vec::new(),
+            sum_loose,
+            iface_loose,
+        };
+        let loose = pt.fresh();
+        debug_assert_eq!(loose, LOOSE);
+        for (bi, b) in bodies.iter().enumerate() {
+            let bits = bits_locals(b);
+            for (li, d) in b.locals.iter().enumerate() {
+                let e = if bits.contains(&(li as LocalId)) {
+                    LOOSE
+                } else {
+                    pt.elem_of(&d.ty)
+                };
+                pt.local_elem[pt.local_base[bi] as usize + li] = e;
+            }
+        }
+        pt.build_tables();
+        pt
+    }
+
+    fn is_loose(&self, ty: &Ty) -> bool {
+        match ty.inner() {
+            Ty::Unknown | Ty::Described => true,
+            Ty::Sum(s) => self.sum_loose.get(*s as usize).copied().unwrap_or(true),
+            Ty::Iface(v) => self.iface_loose.contains(v),
+            _ => false,
+        }
+    }
+
+    fn is_provably_fn_free_index_base(&self, ty: &Ty) -> bool {
+        match ty.inner() {
+            Ty::Str
+            | Ty::StrLit(_)
+            | Ty::StrSet(_)
+            | Ty::TypedArray(_)
+            | Ty::ArrayBuffer
+            | Ty::SharedArrayBuffer
+            | Ty::DataView => true,
+            Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) => !self.is_loose(e) && !fn_typed(e),
+            _ => false,
+        }
+    }
+
+    fn build_tables(&mut self) {
+        let a = self.ctx.analysis;
+        let mut descendants: HashMap<&str, Vec<&str>> = HashMap::default();
+        for k in &a.class_order {
+            let mut c = Some(k.as_str());
+            for _ in 0..=a.classes.len() {
+                let Some(name) = c else { break };
+                descendants.entry(name).or_default().push(k.as_str());
+                c = a.classes.get(name).and_then(|i| i.base.as_deref());
+            }
+        }
+        for (class, info) in &a.classes {
+            let subs = descendants.get(class.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            for (slot, vslot) in info.vslots.iter().enumerate() {
+                let mut impls = Vec::new();
+                let mut has_ext = false;
+                for &k in subs {
+                    let Some(sub) = a.classes.get(k) else { continue };
+                    if sub.abstract_members.contains(vslot) {
+                        continue;
+                    }
+                    if let Some(symbol) = a.slot_impl(k, vslot) {
+                        if let Some(&bid) = self.by_name.get(symbol.trim_start_matches('@')) {
+                            impls.push(bid);
+                        } else {
+                            has_ext = true;
+                        }
+                    }
+                }
+                impls.sort_unstable();
+                impls.dedup();
+                if !impls.is_empty() || has_ext {
+                    self.slots.insert((class.clone(), slot as u32 + 2), (impls, has_ext));
+                }
+            }
+            for (i, fd) in info.fields.iter().enumerate() {
+                let mut by = class.clone();
+                for _ in 0..=a.classes.len() {
+                    let Some(base) = a.classes.get(&by).and_then(|c| c.base.clone()) else { break };
+                    if !a.classes.get(&base).and_then(|b| b.fields.get(i)).is_some_and(|g| g.name == fd.name) {
+                        break;
+                    }
+                    by = base;
+                }
+                self.declaring.insert((class.clone(), i as u32), by);
+            }
+        }
+        for table in self.ctx.witnesses.values() {
+            for (slot, entry) in table.entries.iter().chain(&table.properties).enumerate() {
+                let Some(e) = entry else { continue };
+                let slot = slot as u32;
+                let bid = self.by_name.get(e.trim_start_matches('@')).copied();
+                if let Some(view) = table.view {
+                    let dst = self.witness_entries.entry((view, slot)).or_default();
+                    match bid {
+                        Some(b) => dst.0.push(b),
+                        None => dst.1 = true,
+                    }
+                }
+                let any_dst = self.witness_entries_any.entry(slot).or_default();
+                match bid {
+                    Some(b) => any_dst.0.push(b),
+                    None => any_dst.1 = true,
+                }
+            }
+        }
+        for (ids, _) in self.witness_entries.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        for (ids, _) in self.witness_entries_any.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        let n = a.shapes.len() as u32;
+        let mut parent: Vec<u32> = (0..n).collect();
+        fn root(parent: &mut [u32], x: u32) -> u32 {
+            let mut r = x;
+            while parent[r as usize] != r {
+                r = parent[r as usize];
+            }
+            parent[x as usize] = r;
+            r
+        }
+        let pairs = a
+            .layout_twins
+            .iter()
+            .enumerate()
+            .filter(|(i, ts)| ts.first() == Some(&(*i as u32)))
+            .flat_map(|(i, ts)| ts.iter().map(move |t| (i as u32, *t)))
+            .chain(a.widened.iter().flat_map(|(i, ws)| ws.iter().map(move |w| (*i, *w))));
+        for (x, y) in pairs {
+            if x < n && y < n {
+                let (rx, ry) = (root(&mut parent, x), root(&mut parent, y));
+                if rx != ry {
+                    parent[rx.max(ry) as usize] = rx.min(ry);
+                }
+            }
+        }
+        self.shape_group = (0..n).map(|i| root(&mut parent, i)).collect();
+    }
+
+    fn fresh(&mut self) -> u32 {
+        let n = self.parent.len() as u32;
+        self.parent.push(n);
+        self.rank.push(0);
+        self.fns.push(HashSet::default());
+        self.reads_loose.push(false);
+        n
+    }
+
+    fn elem_of(&mut self, ty: &Ty) -> u32 {
+        if self.is_loose(ty) {
+            LOOSE
+        } else if fn_typed(ty) {
+            self.fresh()
+        } else {
+            NONE
+        }
+    }
+
+    fn find(&mut self, x: u32) -> u32 {
+        let mut r = x;
+        while self.parent[r as usize] != r {
+            r = self.parent[r as usize];
+        }
+        let mut cur = x;
+        while self.parent[cur as usize] != r {
+            let next = self.parent[cur as usize];
+            self.parent[cur as usize] = r;
+            cur = next;
+        }
+        r
+    }
+
+    fn find_const(&self, mut x: u32) -> u32 {
+        while self.parent[x as usize] != x {
+            x = self.parent[x as usize];
+        }
+        x
+    }
+
+    fn union(&mut self, x: u32, y: u32) {
+        let (mut x, mut y) = (self.find(x), self.find(y));
+        if x == y {
+            return;
+        }
+        if self.rank[x as usize] < self.rank[y as usize] {
+            std::mem::swap(&mut x, &mut y);
+        }
+        if self.rank[x as usize] == self.rank[y as usize] {
+            self.rank[x as usize] += 1;
+        }
+        self.parent[y as usize] = x;
+        let moved = std::mem::take(&mut self.fns[y as usize]);
+        let into = &mut self.fns[x as usize];
+        if moved.len() > into.len() {
+            let prev = std::mem::replace(into, moved);
+            into.extend(prev);
+        } else {
+            into.extend(moved);
+        }
+        self.reads_loose[x as usize] |= self.reads_loose[y as usize];
+    }
+
+    fn flow(&mut self, to: u32, from: u32) {
+        if to == NONE || from == NONE || (to == LOOSE && from == LOOSE) {
+            return;
+        }
+        if to == LOOSE {
+            self.to_loose.push(from);
+        } else if from == LOOSE {
+            let r = self.find(to);
+            self.reads_loose[r as usize] = true;
+        } else {
+            self.union(to, from);
+        }
+    }
+
+    fn resolve_symbol(&self, bare: &str) -> Option<(u32, usize)> {
+        if let Some(&bid) = self.by_name.get(bare) {
+            let offset = usize::from(self.bodies[bid as usize].env_shape.is_some());
+            return Some((bid, offset));
+        }
+        if let Some(key) = bare.strip_prefix("ts.").and_then(|s| s.strip_suffix(".thunk"))
+            && let Some(sig) = self.ctx.analysis.fns.get(key)
+            && let Some(&bid) = self.by_name.get(sig.ll_name.trim_start_matches('@'))
+        {
+            return Some((bid, 0));
+        }
+        None
+    }
+
+    fn func(&mut self, name: &str) -> u32 {
+        let bare = name.trim_start_matches('@');
+        if let Some(&i) = self.name_id.get(bare) {
+            return i;
+        }
+        let i = self.names.len() as u32;
+        let resolved = self.resolve_symbol(bare);
+        self.names.push(bare.to_string());
+        self.name_body.push(resolved);
+        self.name_id.insert(bare.to_string(), i);
+        i
+    }
+
+    fn make(&mut self, at: u32, func: u32) {
+        let at = if at == NONE { LOOSE } else { at };
+        let r = self.find(at);
+        self.fns[r as usize].insert(func);
+    }
+
+    fn key(&mut self, k: Key, ty: Option<&Ty>) -> u32 {
+        if let Some(&e) = self.keys.get(&k) {
+            return e;
+        }
+        let e = match ty {
+            Some(t) if self.is_loose(t) => LOOSE,
+            _ => self.fresh(),
+        };
+        self.keys.insert(k, e);
+        e
+    }
+
+    fn local(&self, b: usize, l: LocalId) -> u32 {
+        self.local_elem
+            .get(self.local_base[b] as usize + l as usize)
+            .copied()
+            .unwrap_or(NONE)
+    }
+
+    fn field_ty(&self, owner: &FieldOwner, index: u32) -> Option<Ty> {
+        let pick = |fs: &[crate::infer::Field]| fs.get(index as usize).map(|f| f.ty.clone());
+        match owner {
+            FieldOwner::Class(c) => self.ctx.analysis.classes.get(c).and_then(|i| pick(&i.fields)),
+            FieldOwner::Shape(i) | FieldOwner::Tuple(i) => {
+                self.ctx.analysis.shapes.get(*i as usize).and_then(|s| pick(&s.fields))
+            }
+            FieldOwner::Env(e) => {
+                self.ctx.envs.get(*e as usize).and_then(|s| s.get(index as usize)).map(|slot| slot.ty.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn env_slot(&mut self, env_shape: u32, index: u32) -> u32 {
+        let ty = self.field_ty(&FieldOwner::Env(env_shape), index);
+        if ty.as_ref().is_some_and(|t| !self.is_loose(t) && !fn_typed(t)) {
+            return NONE;
+        }
+        self.key(Key::Field(FieldOwner::Env(env_shape), index), ty.as_ref())
+    }
+
+    fn field(&mut self, owner: &FieldOwner, index: u32) -> u32 {
+        if matches!(
+            owner,
+            FieldOwner::Closure
+                | FieldOwner::Union(_)
+                | FieldOwner::Sum(_)
+                | FieldOwner::Unknown
+                | FieldOwner::Cell(_)
+        ) {
+            return LOOSE;
+        }
+        let ty = self.field_ty(owner, index);
+        if ty.as_ref().is_some_and(|t| !self.is_loose(t) && !fn_typed(t)) {
+            return NONE;
+        }
+        let k = match owner {
+            FieldOwner::Class(c) => {
+                let by = self
+                    .declaring
+                    .get(&(c.clone(), index))
+                    .cloned()
+                    .unwrap_or_else(|| c.clone());
+                Key::Field(FieldOwner::Class(by), index)
+            }
+            FieldOwner::Shape(i) | FieldOwner::Tuple(i) => Key::Field(
+                FieldOwner::Shape(self.shape_group.get(*i as usize).copied().unwrap_or(*i)),
+                index,
+            ),
+            FieldOwner::Env(e) => Key::Field(FieldOwner::Env(*e), index),
+            FieldOwner::Frame(f) => Key::Field(FieldOwner::Frame(*f), index),
+            FieldOwner::Closure
+            | FieldOwner::Union(_)
+            | FieldOwner::Sum(_)
+            | FieldOwner::Unknown
+            | FieldOwner::Cell(_) => unreachable!(),
+        };
+        self.key(k, ty.as_ref())
+    }
+
+    fn contents(&mut self, ty: &Ty) -> u32 {
+        match ty.inner() {
+            Ty::Array(e) | Ty::Dict(e) | Ty::Set(e) | Ty::Promise(e) | Ty::Iter(e) => {
+                if !self.is_loose(e) && !fn_typed(e) {
+                    return NONE;
+                }
+            }
+            Ty::Map(_, v) => {
+                if !self.is_loose(v) && !fn_typed(v) {
+                    return NONE;
+                }
+            }
+            Ty::ReadableStream(_)
+            | Ty::StreamController(_)
+            | Ty::WritableStream(_)
+            | Ty::WritableController
+            | Ty::EventTarget
+            | Ty::StreamWrap => {}
+            _ => return NONE,
+        }
+        let Some(c) = container(ty) else { return NONE };
+        let held_ty = held(&c);
+        self.key(Key::Contents(c), held_ty.as_ref())
+    }
+
+    fn cell(&mut self, ty: &Ty) -> u32 {
+        let inner = ty.inner();
+        if !self.is_loose(inner) && !fn_typed(inner) {
+            return NONE;
+        }
+        self.key(Key::Cell(inner.clone()), Some(inner))
+    }
+
+    fn ret(&mut self, b: u32) -> u32 {
+        let body = &self.bodies[b as usize];
+        if body.is_async || body.is_generator || body.returns_bits {
+            return LOOSE;
+        }
+        let ty = body.ret.0.clone();
+        if !self.is_loose(&ty) && !fn_typed(&ty) {
+            return NONE;
+        }
+        self.key(Key::Ret(b), Some(&ty))
+    }
+
+    fn local_ty(&self, b: usize, l: LocalId) -> Ty {
+        self.bodies[b].locals[l as usize].ty.clone()
+    }
+
+    fn place(&mut self, b: usize, p: &Place) -> u32 {
+        match p {
+            Place::Local(l) => self.local(b, *l),
+            Place::Field { owner, index, .. } => self.field(owner, *index),
+            Place::Index { base, .. } => {
+                let ty = self.local_ty(b, *base);
+                let c = self.contents(&ty);
+                if c != NONE {
+                    c
+                } else if self.is_provably_fn_free_index_base(&ty) {
+                    NONE
+                } else {
+                    LOOSE
+                }
+            }
+            Place::Cell(l) => {
+                let d = &self.bodies[b].locals[*l as usize];
+                match d.borrows {
+                    Some(c) if !d.cell => {
+                        let ty = self.local_ty(b, c);
+                        let elem = self.contents(&ty);
+                        if elem != NONE {
+                            elem
+                        } else if !self.is_loose(&d.ty) && !fn_typed(&d.ty) {
+                            NONE
+                        } else {
+                            LOOSE
+                        }
+                    }
+                    _ => {
+                        let ty = d.ty.clone();
+                        self.cell(&ty)
+                    }
+                }
+            }
+            Place::Global(name) => {
+                if let Some(ty) = self.ctx.global_types.get(name) {
+                    if !self.is_loose(ty) && !fn_typed(ty) {
+                        return NONE;
+                    }
+                    self.key(Key::Global(name.clone()), Some(ty))
+                } else {
+                    self.key(Key::Global(name.clone()), None)
+                }
+            }
+        }
+    }
+
+    fn place_readonly(&self, b: usize, p: &Place) -> u32 {
+        match p {
+            Place::Local(l) => self.local(b, *l),
+            Place::Field { owner, index, .. } => {
+                let k = match owner {
+                    FieldOwner::Class(c) => {
+                        let by = self
+                            .declaring
+                            .get(&(c.clone(), *index))
+                            .cloned()
+                            .unwrap_or_else(|| c.clone());
+                        Key::Field(FieldOwner::Class(by), *index)
+                    }
+                    FieldOwner::Shape(i) | FieldOwner::Tuple(i) => Key::Field(
+                        FieldOwner::Shape(self.shape_group.get(*i as usize).copied().unwrap_or(*i)),
+                        *index,
+                    ),
+                    FieldOwner::Env(e) => Key::Field(FieldOwner::Env(*e), *index),
+                    FieldOwner::Frame(f) => Key::Field(FieldOwner::Frame(*f), *index),
+                    FieldOwner::Closure
+                    | FieldOwner::Union(_)
+                    | FieldOwner::Sum(_)
+                    | FieldOwner::Unknown
+                    | FieldOwner::Cell(_) => return LOOSE,
+                };
+                self.keys.get(&k).copied().unwrap_or(NONE)
+            }
+            Place::Index { base, .. } => {
+                let ty = self.local_ty(b, *base);
+                let Some(c) = container(&ty) else {
+                    return if self.is_provably_fn_free_index_base(&ty) { NONE } else { LOOSE };
+                };
+                self.keys.get(&Key::Contents(c)).copied().unwrap_or(NONE)
+            }
+            Place::Cell(l) => {
+                let d = &self.bodies[b].locals[*l as usize];
+                match d.borrows {
+                    Some(c) if !d.cell => {
+                        let ty = self.local_ty(b, c);
+                        let Some(cont) = container(&ty) else {
+                            return if !self.is_loose(&d.ty) && !fn_typed(&d.ty) { NONE } else { LOOSE };
+                        };
+                        self.keys.get(&Key::Contents(cont)).copied().unwrap_or(NONE)
+                    }
+                    _ => self.keys.get(&Key::Cell(d.ty.inner().clone())).copied().unwrap_or(NONE),
+                }
+            }
+            Place::Global(name) => self.keys.get(&Key::Global(name.clone())).copied().unwrap_or(NONE),
+        }
+    }
+
+    fn place_ty_opt(&self, b: usize, p: &Place) -> Option<Ty> {
+        match p {
+            Place::Local(l) | Place::Cell(l) => Some(self.local_ty(b, *l)),
+            Place::Field { owner, index, .. } => self.field_ty(owner, *index),
+            Place::Global(name) => self.ctx.global_types.get(name).cloned(),
+            Place::Index { base, .. } => match self.local_ty(b, *base).inner() {
+                Ty::Array(e) | Ty::Dict(e) => Some((**e).clone()),
+                Ty::TypedArray(_) => Some(Ty::Num),
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Some(Ty::Str),
+                _ => None,
+            },
+        }
+    }
+
+    fn place_ty(&self, b: usize, p: &Place) -> Ty {
+        self.place_ty_opt(b, p).unwrap_or(Ty::Unknown)
+    }
+
+    fn operand(&mut self, b: usize, op: &Operand) -> u32 {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.place(b, p),
+            Operand::Const(Const::FnRef(name)) => {
+                self.escaped_fnrefs.insert(name.trim_start_matches('@').to_string());
+                LOOSE
+            }
+            Operand::Const(_) => NONE,
+        }
+    }
+
+    fn operand_readonly(&self, b: usize, op: &Operand) -> u32 {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.place_readonly(b, p),
+            Operand::Const(Const::FnRef(_)) => LOOSE,
+            Operand::Const(_) => NONE,
+        }
+    }
+
+    fn operand_ty(&self, b: usize, op: &Operand) -> Ty {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.place_ty(b, p),
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn bind(&mut self, args: &[u32], dest: u32, callee: u32, offset: usize) {
+        let n_params = self.bodies[callee as usize].params.len();
+        for (k, &arg) in args.iter().enumerate() {
+            let idx = k + offset;
+            if idx < n_params {
+                let param_local = self.bodies[callee as usize].params[idx];
+                let p = self.local(callee as usize, param_local);
+                self.flow(p, arg);
+            }
+        }
+        let ret = self.ret(callee);
+        self.flow(dest, ret);
+    }
+
+    fn poison_body_params_and_ret(&mut self, callee: u32, offset: usize) {
+        let n_params = self.bodies[callee as usize].params.len();
+        for pi in offset..n_params {
+            let param_local = self.bodies[callee as usize].params[pi];
+            let p = self.local(callee as usize, param_local);
+            self.flow(p, LOOSE);
+        }
+        let ret = self.ret(callee);
+        self.flow(LOOSE, ret);
+    }
+
+    fn slot_targets(&self, key: &SlotKey) -> (&[u32], bool) {
+        match key {
+            SlotKey::Virtual(class, slot) => self
+                .slots
+                .get(&(class.clone(), *slot))
+                .map(|(v, ext)| (v.as_slice(), *ext))
+                .unwrap_or((&[], true)),
+            SlotKey::Bound(Some(view), slot) => self
+                .witness_entries
+                .get(&(*view, *slot))
+                .map(|(v, ext)| (v.as_slice(), *ext))
+                .unwrap_or((&[], true)),
+            SlotKey::Bound(None, slot) => self
+                .witness_entries_any
+                .get(slot)
+                .map(|(v, ext)| (v.as_slice(), *ext))
+                .unwrap_or((&[], true)),
+        }
+    }
+
+    fn compute_slot_param(&mut self, key: &SlotKey, k: usize, offset: usize) -> (u32, bool) {
+        let idx = k + offset;
+        let (targets, has_ext) = self.slot_targets(key);
+        let mut any_loose = has_ext;
+        let mut typed = Vec::new();
+        for &t in targets {
+            let body = &self.bodies[t as usize];
+            if idx < body.params.len() {
+                let p = self.local(t as usize, body.params[idx]);
+                if p == LOOSE {
+                    any_loose = true;
+                } else if p != NONE {
+                    typed.push(p);
+                }
+            }
+        }
+        let mut typed_hub = NONE;
+        for p in typed {
+            if typed_hub == NONE {
+                typed_hub = p;
+            } else {
+                self.union(typed_hub, p);
+            }
+        }
+        (typed_hub, any_loose)
+    }
+
+    fn compute_slot_ret(&mut self, key: &SlotKey) -> (u32, bool) {
+        let (targets, has_ext) = self.slot_targets(key);
+        let targets: Vec<u32> = targets.to_vec();
+        let mut any_loose = has_ext;
+        let mut typed_hub = NONE;
+        for t in targets {
+            let r = self.ret(t);
+            if r == LOOSE {
+                any_loose = true;
+            } else if r != NONE {
+                if typed_hub == NONE {
+                    typed_hub = r;
+                } else {
+                    self.union(typed_hub, r);
+                }
+            }
+        }
+        (typed_hub, any_loose)
+    }
+
+    fn bind_slot(&mut self, key: SlotKey, args: &[u32], dest: u32, offset: usize) {
+        for (k, &arg) in args.iter().enumerate() {
+            if arg == NONE {
+                continue;
+            }
+            let cached = self
+                .slot_hubs
+                .get(&key)
+                .and_then(|h| h.params.get(k))
+                .and_then(|x| *x);
+            let (typed_hub, any_loose) = match cached {
+                Some(pair) => pair,
+                None => {
+                    let pair = self.compute_slot_param(&key, k, offset);
+                    let hub = self.slot_hubs.entry(key.clone()).or_default();
+                    if hub.params.len() <= k {
+                        hub.params.resize(k + 1, None);
+                    }
+                    hub.params[k] = Some(pair);
+                    pair
+                }
+            };
+            if typed_hub != NONE {
+                self.flow(typed_hub, arg);
+            }
+            if any_loose {
+                self.flow(LOOSE, arg);
+            }
+        }
+        if dest != NONE {
+            let cached = self.slot_hubs.get(&key).and_then(|h| h.ret);
+            let (typed_hub, any_loose) = match cached {
+                Some(pair) => pair,
+                None => {
+                    let pair = self.compute_slot_ret(&key);
+                    let hub = self.slot_hubs.entry(key.clone()).or_default();
+                    hub.ret = Some(pair);
+                    pair
+                }
+            };
+            if typed_hub != NONE {
+                self.flow(dest, typed_hub);
+            }
+            if any_loose {
+                self.flow(dest, LOOSE);
+            }
+        }
+    }
+
+    fn rvalue(&mut self, b: usize, rv: &RValue, dst: u32, dst_ty: &Ty) {
+        match rv {
+            RValue::Use(op)
+            | RValue::Cast { val: op, .. }
+            | RValue::ViewOf { value: op, .. }
+            | RValue::Recast { value: op, .. }
+            | RValue::IfaceIdentity(op)
+            | RValue::SumNew { value: op, .. }
+            | RValue::SumGet { value: op, .. }
+            | RValue::SumRetag { value: op, .. }
+            | RValue::IfaceNew { value: op, .. }
+            | RValue::Box(op, _)
+            | RValue::Unbox(op, _)
+            | RValue::FromBits(op, _)
+            | RValue::ToBits(op) => {
+                let s = self.operand(b, op);
+                self.flow(dst, s);
+            }
+            RValue::Load(p) => {
+                let s = self.place(b, p);
+                self.flow(dst, s);
+            }
+            RValue::New { class, args, ctor: true, .. } => {
+                let mut nodes = vec![NONE];
+                for x in args {
+                    nodes.push(self.operand(b, x));
+                }
+                if let Some(&c) = self.by_name.get(format!("ts.{class}.ctor").as_str()) {
+                    if nodes.iter().any(|&n| n != NONE) {
+                        self.bind(&nodes, NONE, c, 0);
+                    }
+                } else {
+                    for n in nodes {
+                        self.flow(LOOSE, n);
+                    }
+                }
+            }
+            RValue::New { ctor: false, .. } => {}
+            RValue::Array { elem, items, .. } => {
+                let c = self.contents(&Ty::Array(Arc::new(elem.clone())));
+                for x in items {
+                    let s = self.operand(b, x);
+                    self.flow(c, s);
+                }
+            }
+            RValue::Object { shape, fields, .. } => {
+                for (k, x) in fields.iter().enumerate() {
+                    let key = self.field(&FieldOwner::Shape(*shape), k as u32);
+                    let s = self.operand(b, x);
+                    self.flow(key, s);
+                }
+            }
+            RValue::Tuple { shape, items, .. } => {
+                for (k, x) in items.iter().enumerate() {
+                    let key = self.field(&FieldOwner::Tuple(*shape), k as u32);
+                    let s = self.operand(b, x);
+                    self.flow(key, s);
+                }
+            }
+            RValue::Closure { func, env, env_shape, kind, .. } => {
+                let f = self.func(func);
+                self.make(dst, f);
+                for (k, x) in env.iter().enumerate() {
+                    let slot = self.env_slot(*env_shape, k as u32);
+                    let s = self.operand(b, x);
+                    self.flow(slot, s);
+                }
+                if *kind == ClosureKind::Class {
+                    let self_slot = self.env_slot(*env_shape, 0);
+                    self.make(self_slot, f);
+                } else if *kind == ClosureKind::Founder {
+                    let self_slot = self.env_slot(*env_shape, FAMILY_HEAD);
+                    self.make(self_slot, f);
+                }
+            }
+            RValue::Member { func, env_shape, slot, .. } => {
+                let f = self.func(func);
+                self.make(dst, f);
+                let env_s = self.env_slot(*env_shape, *slot);
+                self.make(env_s, f);
+            }
+            RValue::NewCell(op) => {
+                let c = self.cell(dst_ty);
+                let s = self.operand(b, op);
+                self.flow(c, s);
+            }
+            RValue::Call { func, args } => self.call(b, func, args, dst, dst_ty),
+            // Code-pointer equality checks (`branch_on_code`) compare against
+            // `Const::FnRef` without escaping the function pointer.
+            RValue::Binary(BinOp::Eq | BinOp::Ne, l, r) => {
+                if !matches!(l, Operand::Const(Const::FnRef(_))) {
+                    let _ = self.operand(b, l);
+                }
+                if !matches!(r, Operand::Const(Const::FnRef(_))) {
+                    let _ = self.operand(b, r);
+                }
+            }
+            RValue::Binary(_, l, r) => {
+                let _ = self.operand(b, l);
+                let _ = self.operand(b, r);
+            }
+            RValue::Integer { .. }
+            | RValue::Unary(..)
+            | RValue::Len(_)
+            | RValue::IsInstance { .. }
+            | RValue::IsExactClass { .. }
+            | RValue::UnionTag { .. }
+            | RValue::UnionIndex(_)
+            | RValue::SumTag(_)
+            | RValue::DescIs { .. }
+            | RValue::DescWord(_)
+            | RValue::DescId(_)
+            | RValue::ConcatN(_)
+            | RValue::AppendN(_) => {}
+            RValue::NativeNew { .. } | RValue::FfiPool(_) | RValue::NapiExports(_) => {
+                self.flow(dst, LOOSE);
+            }
+            RValue::NapiFrom(inner) => {
+                let s = self.operand(b, &inner.0);
+                self.flow(LOOSE, s);
+                self.flow(dst, LOOSE);
+            }
+            RValue::NapiInto(inner) => {
+                let s = self.operand(b, &inner.0);
+                self.flow(LOOSE, s);
+                self.flow(dst, LOOSE);
+            }
+            RValue::NapiCall(inner) => {
+                let s0 = self.operand(b, &inner.0);
+                let s1 = self.operand(b, &inner.1);
+                self.flow(LOOSE, s0);
+                self.flow(LOOSE, s1);
+                for a in &inner.2 {
+                    let sa = self.operand(b, a);
+                    self.flow(LOOSE, sa);
+                }
+                self.flow(dst, LOOSE);
+            }
+            RValue::NapiNew(inner) => {
+                let s0 = self.operand(b, &inner.0);
+                self.flow(LOOSE, s0);
+                for a in &inner.1 {
+                    let sa = self.operand(b, a);
+                    self.flow(LOOSE, sa);
+                }
+                self.flow(dst, LOOSE);
+            }
+        }
+    }
+
+    fn call(&mut self, b: usize, func: &Callee, args: &[Operand], dest: u32, dest_ty: &Ty) {
+        let nodes: Vec<u32> = args.iter().map(|x| self.operand(b, x)).collect();
+        match func {
+            Callee::Static(name) => {
+                let bare = name.trim_start_matches('@');
+                if let Some(&t) = self.by_name.get(bare) {
+                    if dest != NONE || nodes.iter().any(|&n| n != NONE) {
+                        self.bind(&nodes, dest, t, 0);
+                    }
+                } else if let Some(row) = crate::rt::find(bare) {
+                    self.helper(b, bare, args, &nodes, (dest, dest_ty), row.own);
+                } else {
+                    for &n in &nodes {
+                        self.flow(LOOSE, n);
+                    }
+                    self.flow(dest, LOOSE);
+                }
+            }
+            Callee::Virtual { class, slot, .. } => {
+                if dest == NONE && nodes.iter().all(|&n| n == NONE) {
+                    return;
+                }
+                let key = SlotKey::Virtual(class.clone(), *slot);
+                let (targets, has_ext) = self.slot_targets(&key);
+                if targets.is_empty() {
+                    for &n in &nodes {
+                        self.flow(LOOSE, n);
+                    }
+                    self.flow(dest, LOOSE);
+                } else if targets.len() == 1 && !has_ext {
+                    let t = targets[0];
+                    self.bind(&nodes, dest, t, 0);
+                } else {
+                    self.bind_slot(key, &nodes, dest, 0);
+                }
+            }
+            Callee::Bound { witness, slot } => {
+                if *slot == WitnessTable::ALWAYS_NULL_SLOT {
+                    return;
+                }
+                let user_nodes = &nodes[..nodes.len().saturating_sub(1)];
+                if dest == NONE && user_nodes.iter().all(|&n| n == NONE) {
+                    return;
+                }
+                let view = match self.operand_ty(b, witness).inner() {
+                    Ty::Iface(v) => Some(*v),
+                    _ => None,
+                };
+                let key = SlotKey::Bound(view, *slot);
+                let (targets, has_ext) = self.slot_targets(&key);
+                if targets.is_empty() {
+                    for &n in user_nodes {
+                        self.flow(LOOSE, n);
+                    }
+                    self.flow(dest, LOOSE);
+                } else if targets.len() == 1 && !has_ext {
+                    let t = targets[0];
+                    self.bind(user_nodes, dest, t, 1);
+                } else {
+                    self.bind_slot(key, user_nodes, dest, 1);
+                }
+            }
+            Callee::Lambda { func, .. } => {
+                let user_nodes = &nodes[..nodes.len().saturating_sub(1)];
+                if let Some((t, offset)) = self.resolve_symbol(func.trim_start_matches('@')) {
+                    if dest != NONE || user_nodes.iter().any(|&n| n != NONE) {
+                        self.bind(user_nodes, dest, t, offset);
+                    }
+                } else {
+                    for &n in user_nodes {
+                        self.flow(LOOSE, n);
+                    }
+                    self.flow(dest, LOOSE);
+                }
+            }
+            Callee::Closure(op) => {
+                let callee = self.operand(b, op);
+                let user_nodes = &nodes[..nodes.len().saturating_sub(1)];
+                if callee == NONE {
+                    for &n in user_nodes {
+                        self.flow(LOOSE, n);
+                    }
+                    self.flow(dest, LOOSE);
+                } else {
+                    self.closure_calls.push(ClosureCall {
+                        callee,
+                        args: user_nodes.to_vec(),
+                        dest,
+                    });
+                }
+            }
+            Callee::Runtime(name) => {
+                if let Some(row) = crate::rt::find(name) {
+                    self.helper(b, name, args, &nodes, (dest, dest_ty), row.own);
+                } else {
+                    for &n in &nodes {
+                        self.flow(LOOSE, n);
+                    }
+                    self.flow(dest, LOOSE);
+                }
+            }
+            Callee::Native(_) | Callee::Foreign { .. } => {
+                for &n in &nodes {
+                    self.flow(LOOSE, n);
+                }
+                self.flow(dest, LOOSE);
+            }
+            Callee::Intrinsic(..) => {}
+        }
+    }
+
+    fn methods(&mut self, ty: &Ty) -> Vec<u32> {
+        let fields: Vec<(FieldOwner, usize)> = match ty.inner() {
+            Ty::Shape(i) => self
+                .ctx
+                .analysis
+                .shapes
+                .get(*i as usize)
+                .map_or(Vec::new(), |s| (0..s.fields.len()).map(|k| (FieldOwner::Shape(*i), k)).collect()),
+            Ty::Class(c) => self
+                .ctx
+                .analysis
+                .classes
+                .get(c)
+                .map_or(Vec::new(), |s| (0..s.fields.len()).map(|k| (FieldOwner::Class(c.clone()), k)).collect()),
+            _ => Vec::new(),
+        };
+        let fns: Vec<(FieldOwner, usize)> = fields
+            .into_iter()
+            .filter(|(o, k)| self.field_ty(o, *k as u32).is_some_and(|t| fn_typed(&t)))
+            .collect();
+        fns.into_iter().map(|(o, k)| self.field(&o, k as u32)).collect()
+    }
+
+    fn helper(
+        &mut self,
+        b: usize,
+        name: &str,
+        args: &[Operand],
+        nodes: &[u32],
+        dest: (u32, &Ty),
+        own: crate::rt::Own,
+    ) {
+        let (dest, dest_ty) = dest;
+        let a = self.ctx.analysis;
+        let tys: Vec<Ty> = args
+            .iter()
+            .map(|x| match self.operand_ty(b, x) {
+                Ty::Class(c) if crate::infer::Infer::native_of(a, &c) == Some(Ty::EventTarget) => {
+                    Ty::EventTarget
+                }
+                t => t,
+            })
+            .collect();
+        let held_nodes: Vec<u32> = tys.iter().map(|t| self.contents(t)).collect();
+        let keeps = |i: usize| match own.keeps {
+            Keeps::Any => true,
+            Keeps::Nothing => false,
+            Keeps::Into(list) => list.iter().any(|k| *k as usize == i),
+        };
+        for (c, &held_c) in held_nodes.iter().enumerate() {
+            if held_c == NONE || (matches!(own.keeps, Keeps::Into(_)) && c != 0) {
+                continue;
+            }
+            for (j, &arg) in nodes.iter().enumerate() {
+                if j != c && keeps(j) {
+                    self.flow(held_c, arg);
+                }
+            }
+        }
+        let made = match own.answers {
+            Answer::Fresh | Answer::From(_) => self.contents(dest_ty),
+            _ => NONE,
+        };
+        for (c, held_c) in held_nodes
+            .iter()
+            .enumerate()
+            .map(|(c, &h)| (Some(c), h))
+            .chain(std::iter::once((None, made)))
+        {
+            if held_c == NONE {
+                continue;
+            }
+            let ty = match c {
+                Some(c) => &tys[c],
+                None => dest_ty,
+            };
+            for (j, &arg) in nodes.iter().enumerate() {
+                if Some(j) == c || !keeps(j) {
+                    continue;
+                }
+                if c.is_none() {
+                    self.flow(held_c, arg);
+                }
+                if holds_functions(ty) {
+                    for m in self.methods(&tys[j]) {
+                        self.flow(held_c, m);
+                    }
+                }
+            }
+        }
+        if dest != NONE {
+            match own.answers {
+                Answer::Arg(i) => {
+                    if let Some(&arg) = nodes.get(i as usize) {
+                        self.flow(dest, arg);
+                    } else {
+                        self.flow(dest, LOOSE);
+                    }
+                }
+                Answer::Slot(i) => {
+                    if let Some(&h) = held_nodes.get(i as usize)
+                        && h != NONE
+                    {
+                        self.flow(dest, h);
+                    } else {
+                        self.flow(dest, LOOSE);
+                    }
+                }
+                Answer::From(k) => {
+                    if let Some(&h) = held_nodes.get(k as usize)
+                        && h != NONE
+                    {
+                        self.flow(dest, h);
+                    } else {
+                        self.flow(dest, LOOSE);
+                    }
+                }
+                Answer::Fresh => {
+                    // Sound conservative rule: a runtime helper returning a fresh
+                    // function-typed or loose value may have obtained it outside
+                    // MIR (e.g. a runtime-built closure or untyped table).
+                    self.flow(dest, LOOSE);
+                }
+            }
+        }
+        if !is_non_invoking_rt(name, own.contents) {
+            for (&n, t) in nodes.iter().zip(&tys) {
+                if n != NONE && (fn_typed(t) || self.is_loose(t)) {
+                    self.runtime_callbacks.push(n);
+                }
+            }
+        }
+    }
+
+    fn read(&mut self) {
+        for (b, body) in self.bodies.iter().enumerate() {
+            for block in &body.blocks {
+                for st in &block.stmts {
+                    match &st.kind {
+                        StmtKind::Assign(p, rv) => {
+                            let ty = self.place_ty(b, p);
+                            let dst = self.place(b, p);
+                            self.rvalue(b, rv, dst, &ty);
+                        }
+                        StmtKind::Eval(rv) => self.rvalue(b, rv, NONE, &Ty::Void),
+                        StmtKind::Dup(_)
+                        | StmtKind::Drop(_)
+                        | StmtKind::StorageLive(_)
+                        | StmtKind::StorageDead(_) => {}
+                    }
+                }
+                match &block.term {
+                    Term::Call { func, args, dest, .. } => {
+                        let dst = dest.as_ref().map_or(NONE, |p| self.place(b, p));
+                        let ty = dest.as_ref().map_or(Ty::Void, |p| self.place_ty(b, p));
+                        self.call(b, func, args, dst, &ty);
+                    }
+                    Term::Await { dest: Some(p), .. } => {
+                        let dst = self.place(b, p);
+                        self.flow(dst, LOOSE);
+                    }
+                    Term::Return(Some(op)) => {
+                        let ret = self.ret(b as u32);
+                        let s = self.operand(b, op);
+                        self.flow(ret, s);
+                    }
+                    Term::Yield { value: op, .. } | Term::Throw { value: op, .. } => {
+                        let s = self.operand(b, op);
+                        self.flow(LOOSE, s);
+                    }
+                    Term::Goto(_)
+                    | Term::If { .. }
+                    | Term::Switch { .. }
+                    | Term::Await { dest: None, .. }
+                    | Term::Return(None)
+                    | Term::Park
+                    | Term::Resume
+                    | Term::Unreachable => {}
+                }
+            }
+        }
+        let escaped: Vec<String> = self.escaped_fnrefs.iter().cloned().collect();
+        for name in escaped {
+            if let Some((t, offset)) = self.resolve_symbol(&name)
+                && self.bodies[t as usize].coroutine.is_none()
+            {
+                self.poison_body_params_and_ret(t, offset);
+            }
+        }
+    }
+
+    fn loose_fns(&mut self) -> Vec<u32> {
+        let root = self.find(LOOSE);
+        let mut seen_roots: HashSet<u32> = HashSet::default();
+        seen_roots.insert(root);
+        let mut out: Vec<u32> = self.fns[root as usize].iter().copied().collect();
+        let sources = self.to_loose.clone();
+        for s in sources {
+            let r = self.find(s);
+            if seen_roots.insert(r) {
+                out.extend(self.fns[r as usize].iter().copied());
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn settle(&mut self) {
+        let mut bound_loose_calls: HashSet<u32> = HashSet::default();
+        let mut poisoned_bodies: HashSet<u32> = HashSet::default();
+        let mut any_loose_call = false;
+        let mut seen_closure: Vec<(u32, usize)> = vec![(NONE, 0); self.closure_calls.len()];
+        let mut seen_rt: Vec<(u32, usize)> = vec![(NONE, 0); self.runtime_callbacks.len()];
+        loop {
+            let mut grew = false;
+            for (i, seen_entry) in seen_closure.iter_mut().enumerate() {
+                let callee = self.closure_calls[i].callee;
+                if callee == NONE {
+                    continue;
+                }
+                let r = self.find(callee);
+                if callee == LOOSE || self.reads_loose[r as usize] {
+                    any_loose_call = true;
+                    if bound_loose_calls.insert(i as u32) {
+                        grew = true;
+                        let (args, dest) =
+                            (self.closure_calls[i].args.clone(), self.closure_calls[i].dest);
+                        for arg in args {
+                            self.flow(LOOSE, arg);
+                        }
+                        self.flow(dest, LOOSE);
+                    }
+                    continue;
+                }
+                let len = self.fns[r as usize].len();
+                if len == 0 || *seen_entry == (r, len) {
+                    continue;
+                }
+                *seen_entry = (r, len);
+                let direct: Vec<u32> = self.fns[r as usize].iter().copied().collect();
+                for f in direct {
+                    match self.name_body[f as usize] {
+                        Some((t, offset)) => {
+                            if !self.bound.insert((i as u32, t)) {
+                                continue;
+                            }
+                            grew = true;
+                            let (args, dest) = (
+                                self.closure_calls[i].args.clone(),
+                                self.closure_calls[i].dest,
+                            );
+                            self.bind(&args, dest, t, offset);
+                        }
+                        None => {
+                            if bound_loose_calls.insert(i as u32) {
+                                grew = true;
+                                let (args, dest) = (
+                                    self.closure_calls[i].args.clone(),
+                                    self.closure_calls[i].dest,
+                                );
+                                for arg in args {
+                                    self.flow(LOOSE, arg);
+                                }
+                                self.flow(dest, LOOSE);
+                            }
+                        }
+                    }
+                }
+            }
+            for (i, seen_entry) in seen_rt.iter_mut().enumerate() {
+                let e = self.runtime_callbacks[i];
+                if e == NONE {
+                    continue;
+                }
+                let r = self.find(e);
+                if e == LOOSE || self.reads_loose[r as usize] {
+                    any_loose_call = true;
+                    continue;
+                }
+                let len = self.fns[r as usize].len();
+                if len == 0 || *seen_entry == (r, len) {
+                    continue;
+                }
+                *seen_entry = (r, len);
+                let direct: Vec<u32> = self.fns[r as usize].iter().copied().collect();
+                for f in direct {
+                    if let Some((t, offset)) = self.name_body[f as usize]
+                        && poisoned_bodies.insert(t)
+                    {
+                        grew = true;
+                        self.poison_body_params_and_ret(t, offset);
+                    }
+                }
+            }
+            if any_loose_call {
+                let loose_fns = self.loose_fns();
+                for f in loose_fns {
+                    if let Some((t, offset)) = self.name_body[f as usize]
+                        && poisoned_bodies.insert(t)
+                    {
+                        grew = true;
+                        self.poison_body_params_and_ret(t, offset);
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+
+    /// LLVM closure-entry ABI for a candidate devirtualisation target, or `None`
+    /// if the symbol is not a callable closure entry in the emitted module.
+    fn target_abi(&self, bare: &str) -> Option<ClosureAbi> {
+        if let Some(&bid) = self.by_name.get(bare) {
+            let body = &self.bodies[bid as usize];
+            if body.env_shape.is_none()
+                || body.coroutine.is_some()
+                || body.is_entry
+                || body.is_worker
+                || body.is_teardown
+                || body.returns_bits
+            {
+                return None;
+            }
+            let mut params: Vec<&'static str> = body
+                .params
+                .iter()
+                .map(|&p| {
+                    let d = &body.locals[p as usize];
+                    if p == 0 {
+                        "ptr"
+                    } else if body.argc == Some(p) {
+                        "i64"
+                    } else if d.ty.is_num() {
+                        "double"
+                    } else if d.boxed || d.cell || d.ty == Ty::Void {
+                        "ptr"
+                    } else {
+                        d.ty.ll_repr(body.repr_of(p))
+                    }
+                })
+                .collect();
+            if body.argc.is_none() {
+                params.push("i64");
+            }
+            let ret = if body.ret.0.is_num() {
+                "double"
+            } else {
+                body.ret.0.ll_ret_repr(body.ret.1)
+            };
+            return Some(ClosureAbi { params, ret });
+        }
+        if let Some(key) = bare.strip_prefix("ts.").and_then(|s| s.strip_suffix(".thunk"))
+            && self.ctx.fn_thunks.contains(key)
+            && let Some(sig) = self.ctx.analysis.fns.get(key)
+        {
+            let mut params = Vec::with_capacity(sig.params.len() + 3);
+            params.push("ptr");
+            if sig.receiver.is_some() {
+                params.push("ptr");
+            }
+            for ty in &sig.params {
+                params.push(if ty.is_num() { "double" } else { ty.ll() });
+            }
+            params.push("i64");
+            let ret_ty = sig.call_result();
+            let ret = if ret_ty.is_num() { "double" } else { ret_ty.ll_ret() };
+            return Some(ClosureAbi { params, ret });
+        }
+        None
+    }
+
+    fn place_ll(&self, body: &Body, place: &Place) -> Option<&'static str> {
+        match place {
+            Place::Local(l) => {
+                let d = body.locals.get(*l as usize)?;
+                Some(if d.boxed { "ptr" } else { d.ty.ll_repr(d.repr) })
+            }
+            Place::Cell(l) => {
+                let d = body.locals.get(*l as usize)?;
+                Some(d.ty.ll_repr(d.repr))
+            }
+            Place::Field { owner, index, .. } => match owner {
+                FieldOwner::Class(c) => {
+                    let info = self.ctx.analysis.classes.get(c)?;
+                    match info.fields.get(*index as usize) {
+                        Some(f) => Some(f.ty.ll_held(f.repr)),
+                        None if *index < info.fields.len() as u32 + info.presence_words => Some("i32"),
+                        None => Some("ptr"),
+                    }
+                }
+                FieldOwner::Shape(i) | FieldOwner::Tuple(i) => {
+                    let sh = self.ctx.analysis.shapes.get(*i as usize)?;
+                    sh.fields.get(*index as usize).map(|f| f.ty.ll_held(f.repr))
+                }
+                FieldOwner::Env(e) => {
+                    self.ctx.envs.get(*e as usize)?.get(*index as usize).map(|s| s.ll)
+                }
+                _ => None,
+            },
+            Place::Index { base, .. } => match body.locals.get(*base as usize)?.ty.inner() {
+                Ty::Array(e) => Some(e.ll_repr(self.ctx.analysis.elem_repr(e))),
+                Ty::TypedArray(p) if p.is_big() => Some("ptr"),
+                Ty::TypedArray(p) => Some(p.store_repr().ll()),
+                _ => Some("ptr"),
+            },
+            Place::Global(g) => self.ctx.global_types.get(g).map(Ty::ll),
+        }
+    }
+
+    fn operand_ll(&self, body: &Body, op: &Operand) -> Option<&'static str> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.place_ll(body, p),
+            Operand::Const(c) => Some(match c {
+                Const::Int(_) | Const::FrameSize(_) => "i64",
+                Const::F64(_) => "double",
+                Const::Bool(_) => "i1",
+                Const::Str(_)
+                | Const::Null
+                | Const::Undef
+                | Const::FnRef(_)
+                | Const::Global(_)
+                | Const::ElemOps(_)
+                | Const::ValueOps(_)
+                | Const::CloneOf(_)
+                | Const::ShareOf(_)
+                | Const::PublishOf(_)
+                | Const::AnyOps(_)
+                | Const::BigIntSlot(_)
+                | Const::IntlSlot(_) => "ptr",
+            }),
+        }
+    }
+
+    fn call_abi(&self, b: usize, args: &[Operand], dest: Option<&Place>) -> Option<ClosureAbi> {
+        if args.is_empty() {
+            return None;
+        }
+        let body = &self.bodies[b];
+        let mut params = Vec::with_capacity(args.len() + 1);
+        params.push("ptr");
+        let last = args.len() - 1;
+        for (i, arg) in args.iter().enumerate() {
+            let ll = self.operand_ll(body, arg)?;
+            let want = if i == last {
+                "i64"
+            } else if ll == "i64" {
+                "double"
+            } else if ll == "void" {
+                "ptr"
+            } else {
+                ll
+            };
+            params.push(want);
+        }
+        let ret = match dest {
+            Some(p) => {
+                let ty = self.place_ty_opt(b, p)?;
+                if ty.is_num() { "double" } else { ty.ll_ret() }
+            }
+            None => "void",
+        };
+        Some(ClosureAbi { params, ret })
+    }
+
+    fn plan_call(
+        &self,
+        b: usize,
+        op: &Operand,
+        args: &[Operand],
+        dest: Option<&Place>,
+        allow_poly: bool,
+    ) -> Option<CallPlan> {
+        let e = self.operand_readonly(b, op);
+        if e == NONE || e == LOOSE {
+            return None;
+        }
+        let r = self.find_const(e);
+        if self.reads_loose[r as usize] {
+            return None;
+        }
+        let set = &self.fns[r as usize];
+        if set.is_empty() {
+            return None;
+        }
+        let call_abi = self.call_abi(b, args, dest)?;
+        if set.len() == 1 {
+            let &fid = set.iter().next()?;
+            let bare = &self.names[fid as usize];
+            let target_abi = self.target_abi(bare)?;
+            if target_abi == call_abi {
+                return Some(CallPlan::Mono(bare.clone()));
+            }
+            return None;
+        }
+        if allow_poly && set.len() <= MAX_TARGETS {
+            let Some(Place::Local(l)) = op.place() else { return None };
+            let decl = &self.bodies[b].locals[*l as usize];
+            if decl.boxed || decl.cell {
+                return None;
+            }
+            let mut list: Vec<String> = Vec::with_capacity(set.len());
+            for &fid in set {
+                let bare = &self.names[fid as usize];
+                let target_abi = self.target_abi(bare)?;
+                if target_abi != call_abi {
+                    return None;
+                }
+                list.push(bare.clone());
+            }
+            list.sort();
+            return Some(CallPlan::Poly(list));
+        }
+        None
+    }
+
+    fn plan_edits(&self, guard_poly: bool) -> Vec<BodyEdits> {
+        let mut all = Vec::with_capacity(self.bodies.len());
+        for (bi, body) in self.bodies.iter().enumerate() {
+            let mut edits = BodyEdits::default();
+            for (block_idx, block) in body.blocks.iter().enumerate() {
+                let allow_poly = guard_poly && !body.small && !block.unlikely;
+                let bid = block_idx as BlockId;
+                for (si, st) in block.stmts.iter().enumerate() {
+                    let call = match &st.kind {
+                        StmtKind::Assign(dest, RValue::Call { func: Callee::Closure(op), args }) => {
+                            Some((op, args.as_slice(), Some(dest)))
+                        }
+                        StmtKind::Eval(RValue::Call { func: Callee::Closure(op), args }) => {
+                            Some((op, args.as_slice(), None))
+                        }
+                        _ => None,
+                    };
+                    let Some((op, args, dest)) = call else { continue };
+                    match self.plan_call(bi, op, args, dest, allow_poly) {
+                        Some(CallPlan::Mono(target)) => {
+                            edits.mono.push(MonoEdit { loc: CallLoc::Stmt(bid, si), target });
+                        }
+                        Some(CallPlan::Poly(targets)) => {
+                            edits.poly.push(PolyGuard { loc: CallLoc::Stmt(bid, si), targets });
+                        }
+                        None => {}
+                    }
+                }
+                if let Term::Call { func: Callee::Closure(op), args, dest, .. } = &block.term {
+                    match self.plan_call(bi, op, args, dest.as_ref(), allow_poly) {
+                        Some(CallPlan::Mono(target)) => {
+                            edits.mono.push(MonoEdit { loc: CallLoc::Term(bid), target });
+                        }
+                        Some(CallPlan::Poly(targets)) => {
+                            edits.poly.push(PolyGuard { loc: CallLoc::Term(bid), targets });
+                        }
+                        None => {}
+                    }
+                }
+            }
+            all.push(edits);
+        }
+        all
+    }
+}
+
+fn apply_body_edits(body: &mut Body, edits: BodyEdits) -> usize {
+    let mut hits = 0;
+    for edit in edits.mono {
+        match edit.loc {
+            CallLoc::Stmt(bid, si) => {
+                match &mut body.blocks[bid as usize].stmts[si].kind {
+                    StmtKind::Assign(_, RValue::Call { func, .. })
+                    | StmtKind::Eval(RValue::Call { func, .. }) => {
+                        if let Callee::Closure(op) = func {
+                            *func = Callee::Lambda { func: edit.target, closure: op.clone() };
+                            hits += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            CallLoc::Term(bid) => {
+                if let Term::Call { func, .. } = &mut body.blocks[bid as usize].term
+                    && let Callee::Closure(op) = func
+                {
+                    *func = Callee::Lambda { func: edit.target, closure: op.clone() };
+                    hits += 1;
+                }
+            }
+        }
+    }
+    if edits.poly.is_empty() {
+        return hits;
+    }
+    // Group per-block guards so `Term` runs before `Stmt`s in reverse statement
+    // order (splitting at higher statement indices preserves lower indices).
+    let mut term_guards: Vec<(BlockId, Vec<String>)> = Vec::new();
+    let mut stmt_guards: Vec<(BlockId, usize, Vec<String>)> = Vec::new();
+    for g in edits.poly {
+        match g.loc {
+            CallLoc::Term(bid) => term_guards.push((bid, g.targets)),
+            CallLoc::Stmt(bid, si) => stmt_guards.push((bid, si, g.targets)),
+        }
+    }
+    for (bid, list) in term_guards {
+        let closure = match &body.blocks[bid as usize].term {
+            Term::Call { func: Callee::Closure(c), .. } => c.clone(),
+            _ => continue,
+        };
+        let original = std::mem::replace(&mut body.blocks[bid as usize].term, Term::Unreachable);
+        let Term::Call { func, args, dest, ret, unwind } = original else { unreachable!() };
+        let (directs, fallback) = branch_on_code(body, bid, closure.clone(), &list);
+        for (direct, target) in directs.into_iter().zip(list) {
+            body.blocks[direct as usize].term = Term::Call {
+                func: Callee::Lambda { func: target, closure: closure.clone() },
+                args: args.clone(),
+                dest: dest.clone(),
+                ret,
+                unwind,
+            };
+        }
+        body.blocks[fallback as usize].term = Term::Call { func, args, dest, ret, unwind };
+        hits += 1;
+    }
+    stmt_guards.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    for (bid, index, list) in stmt_guards {
+        let closure = match &body.blocks[bid as usize].stmts[index].kind {
+            StmtKind::Assign(_, RValue::Call { func: Callee::Closure(c), .. })
+            | StmtKind::Eval(RValue::Call { func: Callee::Closure(c), .. }) => c.clone(),
+            _ => continue,
+        };
+        let join = body.new_block();
+        body.blocks[join as usize].stmts = body.blocks[bid as usize].stmts.split_off(index + 1);
+        body.blocks[join as usize].term =
+            std::mem::replace(&mut body.blocks[bid as usize].term, Term::Unreachable);
+        let original = body.blocks[bid as usize].stmts.pop().expect("call statement");
+        let (directs, fallback) = branch_on_code(body, bid, closure.clone(), &list);
+        for (direct, target) in directs.into_iter().zip(list) {
+            let mut specialized = original.clone();
+            match &mut specialized.kind {
+                StmtKind::Assign(_, RValue::Call { func, .. })
+                | StmtKind::Eval(RValue::Call { func, .. }) => {
+                    *func = Callee::Lambda { func: target, closure: closure.clone() };
+                }
+                _ => unreachable!(),
+            }
+            body.blocks[direct as usize].stmts.push(specialized);
+            body.blocks[direct as usize].term = Term::Goto(join);
+        }
+        body.blocks[fallback as usize].stmts.push(original);
+        body.blocks[fallback as usize].term = Term::Goto(join);
+        hits += 1;
+    }
+    hits
+}
+
+/// Whole-program Steensgaard monomorphic closure devirtualisation.
+///
+/// Rewrites every `Callee::Closure` call whose points-to equivalence class
+/// holds strictly one ABI-compatible target (and never reads from `LOOSE`) to
+/// an unconditional `Callee::Lambda`. When `guard_poly` is true, also guards
+/// call sites with 2..=`MAX_TARGETS` exact targets in non-cold/non-helper
+/// blocks. Returns the number of devirtualised call sites per body.
+pub fn run_whole_program(
+    bodies: &mut [Body],
+    ctx: &DevirtCtx<'_>,
+    guard_poly: bool,
+) -> Vec<usize> {
+    if bodies.is_empty() || !bodies.iter().any(has_closure_call) {
+        return vec![0; bodies.len()];
+    }
+    let edits = {
+        let mut pt = PointsTo::new(bodies, ctx);
+        pt.read();
+        pt.settle();
+        pt.plan_edits(guard_poly)
+    };
+    bodies
+        .iter_mut()
+        .zip(edits)
+        .map(|(body, body_edits)| apply_body_edits(body, body_edits))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ty::{FnTy, FunctionKind};
+    use oxc_span::Span;
+
+    fn num_fn_ty() -> Ty {
+        Ty::Fn(Arc::new(FnTy {
+            params: vec![Ty::Num],
+            ret: Ty::Num,
+            min_args: 1,
+            rest: false,
+            overloads: None,
+            any: false,
+            construct: false,
+            callable_constructor: false,
+            abstract_construct: false,
+            properties: None,
+            this_param: None,
+        }))
+    }
+
+    fn make_lambda(name: &str, env_shape: u32) -> Body {
+        let mut b = Body::new(name.into(), (Ty::Num, Repr::F64));
+        b.env_shape = Some(env_shape);
+        let env = b.new_local(Ty::Undef, Repr::F64, None);
+        let x = b.new_local(Ty::Num, Repr::F64, None);
+        b.params.extend([env, x]);
+        b.new_block();
+        b.blocks[0].term = Term::Return(Some(Operand::Copy(Place::Local(x))));
+        b
+    }
+
+    fn make_hof(name: &str, fn_ty: Ty) -> Body {
+        let mut b = Body::new(name.into(), (Ty::Num, Repr::F64));
+        let cb = b.new_local(fn_ty, Repr::F64, None);
+        let x = b.new_local(Ty::Num, Repr::F64, None);
+        let res = b.new_local(Ty::Num, Repr::F64, None);
+        b.params.extend([cb, x]);
+        let entry = b.new_block();
+        let ret_bb = b.new_block();
+        b.blocks[entry as usize].term = Term::Call {
+            func: Callee::Closure(Operand::Copy(Place::Local(cb))),
+            args: vec![Operand::Copy(Place::Local(x)), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(res)),
+            ret: ret_bb,
+            unwind: None,
+        };
+        b.blocks[ret_bb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(res))));
+        b
+    }
+
+    #[test]
+    fn monomorphic_callback_across_function_boundary_devirtualises() {
+        let fty = num_fn_ty();
+        let lam = make_lambda("lam1", 0);
+        let hof = make_hof("hof", fty.clone());
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let clo = main.new_local(fty, Repr::F64, None);
+        let out = main.new_local(Ty::Num, Repr::F64, None);
+        let b0 = main.new_block();
+        let b1 = main.new_block();
+        main.blocks[b0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(clo),
+                RValue::Closure {
+                    func: "lam1".into(),
+                    env: Vec::new(),
+                    env_shape: 0,
+                    kind: ClosureKind::Static,
+                    function_kind: FunctionKind::Arrow,
+                },
+            ),
+            Span::default(),
+        ));
+        main.blocks[b0 as usize].term = Term::Call {
+            func: Callee::Static("hof".into()),
+            args: vec![Operand::Copy(Place::Local(clo)), Operand::Const(Const::F64(3.0f64.to_bits()))],
+            dest: Some(Place::Local(out)),
+            ret: b1,
+            unwind: None,
+        };
+        main.blocks[b1 as usize].term = Term::Return(None);
+
+        let mut bodies = vec![main, hof, lam];
+        let analysis = Analysis::default();
+        let witnesses = BTreeMap::new();
+        let envs = vec![Vec::new()];
+        let fn_thunks = BTreeSet::new();
+        let global_types = HashMap::default();
+        let ctx = DevirtCtx {
+            analysis: &analysis,
+            witnesses: &witnesses,
+            envs: &envs,
+            fn_thunks: &fn_thunks,
+            global_types: &global_types,
+        };
+        let hits = run_whole_program(&mut bodies, &ctx, false);
+        assert_eq!(hits[1], 1);
+        assert!(matches!(
+            &bodies[1].blocks[0].term,
+            Term::Call { func: Callee::Lambda { func, .. }, .. } if func == "lam1"
+        ));
+    }
+
+    #[test]
+    fn polymorphic_callback_stays_indirect_without_guard_poly() {
+        let fty = num_fn_ty();
+        let lam1 = make_lambda("lam1", 0);
+        let lam2 = make_lambda("lam2", 0);
+        let hof = make_hof("hof", fty.clone());
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let c1 = main.new_local(fty.clone(), Repr::F64, None);
+        let c2 = main.new_local(fty, Repr::F64, None);
+        let out = main.new_local(Ty::Num, Repr::F64, None);
+        let b0 = main.new_block();
+        let b1 = main.new_block();
+        let b2 = main.new_block();
+        main.blocks[b0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(c1),
+                RValue::Closure {
+                    func: "lam1".into(),
+                    env: Vec::new(),
+                    env_shape: 0,
+                    kind: ClosureKind::Static,
+                    function_kind: FunctionKind::Arrow,
+                },
+            ),
+            Span::default(),
+        ));
+        main.blocks[b0 as usize].term = Term::Call {
+            func: Callee::Static("hof".into()),
+            args: vec![Operand::Copy(Place::Local(c1)), Operand::Const(Const::F64(1.0f64.to_bits()))],
+            dest: Some(Place::Local(out)),
+            ret: b1,
+            unwind: None,
+        };
+        main.blocks[b1 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(c2),
+                RValue::Closure {
+                    func: "lam2".into(),
+                    env: Vec::new(),
+                    env_shape: 0,
+                    kind: ClosureKind::Static,
+                    function_kind: FunctionKind::Arrow,
+                },
+            ),
+            Span::default(),
+        ));
+        main.blocks[b1 as usize].term = Term::Call {
+            func: Callee::Static("hof".into()),
+            args: vec![Operand::Copy(Place::Local(c2)), Operand::Const(Const::F64(2.0f64.to_bits()))],
+            dest: Some(Place::Local(out)),
+            ret: b2,
+            unwind: None,
+        };
+        main.blocks[b2 as usize].term = Term::Return(None);
+
+        let mut bodies = vec![main, hof, lam1, lam2];
+        let analysis = Analysis::default();
+        let witnesses = BTreeMap::new();
+        let envs = vec![Vec::new()];
+        let fn_thunks = BTreeSet::new();
+        let global_types = HashMap::default();
+        let ctx = DevirtCtx {
+            analysis: &analysis,
+            witnesses: &witnesses,
+            envs: &envs,
+            fn_thunks: &fn_thunks,
+            global_types: &global_types,
+        };
+        let hits = run_whole_program(&mut bodies, &ctx, false);
+        assert_eq!(hits[1], 0);
+        assert!(matches!(&bodies[1].blocks[0].term, Term::Call { func: Callee::Closure(_), .. }));
+
+        let poly_hits = run_whole_program(&mut bodies, &ctx, true);
+        assert_eq!(poly_hits[1], 1);
+    }
+
+    #[test]
+    fn env_slots_stay_distinct_per_slot_index() {
+        let fty = num_fn_ty();
+        let lam1 = make_lambda("lam1", 0);
+        let lam2 = make_lambda("lam2", 0);
+
+        // Wrapper lambda capturing both lam1 (slot 0) and lam2 (slot 1) in env_shape 1.
+        let mut wrap = Body::new("wrap".into(), (Ty::Num, Repr::F64));
+        wrap.env_shape = Some(1);
+        let env = wrap.new_local(Ty::Undef, Repr::F64, None);
+        let x = wrap.new_local(Ty::Num, Repr::F64, None);
+        let f0 = wrap.new_local(fty.clone(), Repr::F64, None);
+        let f1 = wrap.new_local(fty.clone(), Repr::F64, None);
+        let r0 = wrap.new_local(Ty::Num, Repr::F64, None);
+        let r1 = wrap.new_local(Ty::Num, Repr::F64, None);
+        wrap.params.extend([env, x]);
+        let b0 = wrap.new_block();
+        let b1 = wrap.new_block();
+        let b2 = wrap.new_block();
+        wrap.blocks[b0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(f0),
+                RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(1) }),
+            ),
+            Span::default(),
+        ));
+        wrap.blocks[b0 as usize].term = Term::Call {
+            func: Callee::Closure(Operand::Copy(Place::Local(f0))),
+            args: vec![Operand::Copy(Place::Local(x)), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(r0)),
+            ret: b1,
+            unwind: None,
+        };
+        wrap.blocks[b1 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(f1),
+                RValue::Load(Place::Field { base: env, index: 1, owner: FieldOwner::Env(1) }),
+            ),
+            Span::default(),
+        ));
+        wrap.blocks[b1 as usize].term = Term::Call {
+            func: Callee::Closure(Operand::Copy(Place::Local(f1))),
+            args: vec![Operand::Copy(Place::Local(r0)), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(r1)),
+            ret: b2,
+            unwind: None,
+        };
+        wrap.blocks[b2 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(r1))));
+
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let c1 = main.new_local(fty.clone(), Repr::F64, None);
+        let c2 = main.new_local(fty.clone(), Repr::F64, None);
+        let cw = main.new_local(fty.clone(), Repr::F64, None);
+        let b0 = main.new_block();
+        main.blocks[b0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(c1),
+                    RValue::Closure {
+                        func: "lam1".into(),
+                        env: Vec::new(),
+                        env_shape: 0,
+                        kind: ClosureKind::Static,
+                        function_kind: FunctionKind::Arrow,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(c2),
+                    RValue::Closure {
+                        func: "lam2".into(),
+                        env: Vec::new(),
+                        env_shape: 0,
+                        kind: ClosureKind::Static,
+                        function_kind: FunctionKind::Arrow,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cw),
+                    RValue::Closure {
+                        func: "wrap".into(),
+                        env: vec![Operand::Copy(Place::Local(c1)), Operand::Copy(Place::Local(c2))],
+                        env_shape: 1,
+                        kind: ClosureKind::Fresh,
+                        function_kind: FunctionKind::Arrow,
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        main.blocks[b0 as usize].term = Term::Return(None);
+
+        let mut bodies = vec![main, wrap, lam1, lam2];
+        let analysis = Analysis::default();
+        let witnesses = BTreeMap::new();
+        let envs = vec![
+            Vec::new(),
+            vec![
+                EnvSlot { ll: "ptr", ty: fty.clone(), cell: false },
+                EnvSlot { ll: "ptr", ty: fty, cell: false },
+            ],
+        ];
+        let fn_thunks = BTreeSet::new();
+        let global_types = HashMap::default();
+        let ctx = DevirtCtx {
+            analysis: &analysis,
+            witnesses: &witnesses,
+            envs: &envs,
+            fn_thunks: &fn_thunks,
+            global_types: &global_types,
+        };
+        let hits = run_whole_program(&mut bodies, &ctx, false);
+        assert_eq!(hits[1], 2);
+        assert!(matches!(
+            &bodies[1].blocks[0].term,
+            Term::Call { func: Callee::Lambda { func, .. }, .. } if func == "lam1"
+        ));
+        assert!(matches!(
+            &bodies[1].blocks[1].term,
+            Term::Call { func: Callee::Lambda { func, .. }, .. } if func == "lam2"
+        ));
+    }
+
+    #[test]
+    fn loose_source_blocks_devirtualisation() {
+        let fty = num_fn_ty();
+        let lam = make_lambda("lam1", 0);
+        let hof = make_hof("hof", fty.clone());
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let clo = main.new_local(fty, Repr::F64, None);
+        let unk = main.new_local(Ty::Unknown, Repr::F64, None);
+        let out = main.new_local(Ty::Num, Repr::F64, None);
+        let b0 = main.new_block();
+        let b1 = main.new_block();
+        main.blocks[b0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(clo),
+                    RValue::Closure {
+                        func: "lam1".into(),
+                        env: Vec::new(),
+                        env_shape: 0,
+                        kind: ClosureKind::Static,
+                        function_kind: FunctionKind::Arrow,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(clo), RValue::Use(Operand::Copy(Place::Local(unk)))),
+                Span::default(),
+            ),
+        ]);
+        main.blocks[b0 as usize].term = Term::Call {
+            func: Callee::Static("hof".into()),
+            args: vec![Operand::Copy(Place::Local(clo)), Operand::Const(Const::F64(3.0f64.to_bits()))],
+            dest: Some(Place::Local(out)),
+            ret: b1,
+            unwind: None,
+        };
+        main.blocks[b1 as usize].term = Term::Return(None);
+
+        let mut bodies = vec![main, hof, lam];
+        let analysis = Analysis::default();
+        let witnesses = BTreeMap::new();
+        let envs = vec![Vec::new()];
+        let fn_thunks = BTreeSet::new();
+        let global_types = HashMap::default();
+        let ctx = DevirtCtx {
+            analysis: &analysis,
+            witnesses: &witnesses,
+            envs: &envs,
+            fn_thunks: &fn_thunks,
+            global_types: &global_types,
+        };
+        let hits = run_whole_program(&mut bodies, &ctx, true);
+        assert_eq!(hits[1], 0);
+    }
 }

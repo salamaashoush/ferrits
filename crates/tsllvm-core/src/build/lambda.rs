@@ -1709,6 +1709,23 @@ impl<'a> Builder<'a> {
                 }
             }
             let Some(decl) = self.method_decls.get(&symbol).cloned() else {
+                // Specialized prototype-factory methods have their AST node tracked in
+                // `Analysis::factory_sites` rather than `method_decls`.
+                let factory_hit = self.a.factory_sites.values().find_map(|site| {
+                    let ci = self.a.classes.get(&site.class)?;
+                    site.members.iter().find_map(|m| {
+                        let sig = match m.kind {
+                            crate::infer::MixinMemberKind::Method => ci.methods.get(&m.name)?,
+                            _ => return None,
+                        };
+                        (sig.ll_name == symbol).then(|| (site.clone(), m.clone()))
+                    })
+                });
+                if let Some((site, member)) = factory_hit {
+                    let built = self.build_factory_member(&site, &member, true)?;
+                    out.push(built);
+                    continue;
+                }
                 // Builtin class methods (such as `Error.prototype.toString`) have
                 // no user AST body; calling them detached with `undefined` as
                 // `this` throws a `TypeError` as Node does.
@@ -3320,6 +3337,407 @@ impl<'a> Builder<'a> {
             return self.finish_adapter_body(rv, ret, Repr::F64, &dst.ret);
         }
         self.finish_adapter_body(rv, ret, Repr::F64, &dst.ret)
+    }
+
+    /// Emit all lifted MIR bodies for a specialized prototype-factory call site:
+    /// every specialized method/getter/setter on `site.class`, its `ts.<class>.ctor`
+    /// helper (when `ctor_runs`), its direct static constructor wrapper `site.wrapper_fn`,
+    /// and its closure thunk `site.thunk_fn`. Guarded by `self.lifted` so it runs once.
+    pub(in crate::build) fn build_factory_site_bodies(
+        &mut self,
+        site: &crate::infer::FactorySite,
+    ) -> R<()> {
+        if !self.lifted.insert(site.wrapper_fn.clone()) {
+            return Ok(());
+        }
+        for member in &site.members {
+            let built = self.build_factory_member(site, member, false)?;
+            self.extra.push(built);
+        }
+        if site.ctor_runs {
+            let ctor_body = self.build_factory_ctor(site)?;
+            self.extra.push(ctor_body);
+        }
+        let wrapper_body = self.build_factory_wrapper(site);
+        self.extra.push(wrapper_body);
+        let thunk_body = self.build_factory_thunk(site);
+        self.extra.push(thunk_body);
+        Ok(())
+    }
+
+    pub(in crate::build) fn build_factory_member(
+        &mut self,
+        site: &crate::infer::FactorySite,
+        member: &crate::infer::FactorySiteMember,
+        detached: bool,
+    ) -> R<Body> {
+        let Some(ci) = self.a.classes.get(&site.class) else {
+            return err(
+                member.file,
+                self.span,
+                format!("specialized factory class `{}` is missing", site.class),
+            );
+        };
+        let sig = match member.kind {
+            crate::infer::MixinMemberKind::Method => ci.methods.get(&member.name),
+            crate::infer::MixinMemberKind::Get => ci.getters.get(&member.name),
+            crate::infer::MixinMemberKind::Set => ci.setters.get(&member.name),
+            crate::infer::MixinMemberKind::Field => None,
+        }
+        .cloned();
+        let Some(sig) = sig else {
+            return err(
+                member.file,
+                self.span,
+                format!("`{}.{}` has no signature", site.class, member.name),
+            );
+        };
+
+        let graph = self.graph;
+        let unit = graph.unit(member.file);
+        let Some(local) = unit.local_node_id(member.node) else {
+            return err(
+                member.file,
+                self.span,
+                format!("`{}.{}` AST node not found", site.class, member.name),
+            );
+        };
+        let (params, lam_body, span): (&'a FormalParameters<'a>, LamBody<'a>, Span) =
+            match unit.semantic.nodes().kind(local) {
+                oxc_ast::AstKind::Function(f) => {
+                    let Some(fb) = &f.body else {
+                        return err(member.file, f.span, "factory method has no body");
+                    };
+                    (&f.params, LamBody::Block(fb), f.span)
+                }
+                oxc_ast::AstKind::ArrowFunctionExpression(a) => {
+                    let body = match &a.body {
+                        ArrowFunctionBody::FunctionBody(fb) => LamBody::Block(fb),
+                        other => match other.as_expression() {
+                            Some(e) => LamBody::Expr(e),
+                            None => return err(member.file, a.span, "factory arrow has no body"),
+                        },
+                    };
+                    (&a.params, body, a.span)
+                }
+                _ => return err(member.file, self.span, "factory member is not a function"),
+            };
+
+        let saved = self.swap_out();
+        let save_file = std::mem::replace(&mut self.file, member.file);
+        let save_scope = std::mem::replace(&mut self.scope, site.scope);
+        let save_span = std::mem::replace(&mut self.span, span);
+        let save_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        let save_param_cells = std::mem::take(&mut self.param_cells);
+        let save_param_boxes = std::mem::take(&mut self.param_boxes);
+        let save_param_patterns = std::mem::take(&mut self.param_patterns);
+        let save_owned_rest = self.owned_rest.take();
+
+        let res = (|| -> R<Body> {
+            self.detached = detached;
+            let raw = sig.ll_name.trim_start_matches('@');
+            let name = if detached { format!("{raw}.detached") } else { raw.to_string() };
+            self.body = Body::new(name, (sig.ret.clone(), sig.ret_repr));
+            self.body.self_class = Some(site.class.clone());
+            self.body.is_async = sig.is_async;
+
+            let this = self.body.new_local(
+                Ty::Class(site.class.clone()),
+                Repr::F64,
+                Some("this".into()),
+            );
+            self.body.params.push(this);
+            self.this_local = Some(this);
+
+            for (i, p) in params.items.iter().enumerate() {
+                let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+                let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                self.bind_param(&p.pattern, p.initializer.as_deref(), ty, repr);
+            }
+            if let Some(rest) = &params.rest {
+                let i = params.items.len();
+                let ty = sig.params.get(i).cloned().unwrap_or(Ty::Void);
+                let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                let l = self.bind_param(&rest.rest.argument, None, ty, repr);
+                self.own_rest(&rest.rest.argument, l);
+            }
+            let named = params.items.len() + usize::from(params.rest.is_some());
+            self.bind_unnamed_params(named, &sig.params, &sig.param_repr);
+            self.reserve_argc(sig.takes_argc());
+
+            let entry = self.fresh();
+            self.reachable.clear();
+            self.start_entry(entry);
+
+            if member.from_template {
+                if let Some(opt_sid) = site.options_shape {
+                    let opt_g = crate::infer::Analysis::static_global(&site.class, "@@factory_options");
+                    let ol = self.body.new_local(
+                        Ty::Shape(opt_sid),
+                        Repr::F64,
+                        Some("options".into()),
+                    );
+                    self.emit(StmtKind::Assign(
+                        Place::Local(ol),
+                        RValue::Load(Place::Global(opt_g)),
+                    ));
+                    self.vars.insert(site.options_sym, ol);
+                    if site.proto_options_sym != site.options_sym {
+                        self.vars.insert(site.proto_options_sym, ol);
+                    }
+                }
+                if member.file == site.factory_file {
+                    for pre in &site.pre_consts {
+                        let pre_g =
+                            crate::infer::Analysis::static_global(&site.class, &pre.static_field);
+                        let pl = self.body.new_local(
+                            pre.ty.clone(),
+                            Repr::F64,
+                            Some(pre.static_field.clone()),
+                        );
+                        self.emit(StmtKind::Assign(
+                            Place::Local(pl),
+                            RValue::Load(Place::Global(pre_g)),
+                        ));
+                        self.vars.insert(pre.sym, pl);
+                    }
+                }
+            }
+
+            self.create_param_cells();
+            self.flush_param_cells();
+            self.unpack_params()?;
+            if sig.reads_arguments {
+                let shift = self.body.params.len() - sig.params.len() - 1;
+                let parameters = self.body.params[shift..shift + sig.params.len()].to_vec();
+                let argc = self.argc.expect("arguments needs a count");
+                if self.params_immutable(params) {
+                    self.prepare_lazy_arguments(parameters, sig.rest, argc);
+                } else {
+                    self.materialize_arguments(&parameters, sig.rest, argc)?;
+                }
+            }
+            self.parameter_defaults(params, &sig.params, &sig.param_repr)?;
+            match lam_body {
+                LamBody::Block(fb) => {
+                    self.scoped(&fb.statements)?;
+                    if sig.ret == Ty::Void {
+                        self.terminate(Term::Return(None));
+                    } else if crate::infer::check::voidable_ret(&sig.ret) {
+                        let v = self.into_temp(
+                            RValue::Use(Operand::Const(Const::Undef)),
+                            sig.ret.clone(),
+                            Repr::F64,
+                        );
+                        self.terminate(Term::Return(Some(v)));
+                    } else {
+                        self.terminate(Term::Unreachable);
+                    }
+                }
+                LamBody::Expr(e) => {
+                    if sig.ret == Ty::Void {
+                        let (rv, t, r) = self.expr(e)?;
+                        self.into_temp(rv, t, r);
+                        self.terminate(Term::Return(None));
+                    } else {
+                        let (rv, _, _) = self.expr_as(e, &sig.ret, sig.ret_repr)?;
+                        let out = self.into_temp(rv, sig.ret.clone(), sig.ret_repr);
+                        self.terminate(Term::Return(Some(out)));
+                    }
+                }
+            }
+            Ok(std::mem::replace(
+                &mut self.body,
+                Body::new(String::new(), (Ty::Void, Repr::Int)),
+            ))
+        })();
+
+        self.owned_rest = save_owned_rest;
+        self.param_patterns = save_param_patterns;
+        self.param_boxes = save_param_boxes;
+        self.param_cells = save_param_cells;
+        self.unwind_entry = save_unwind_entry;
+        self.span = save_span;
+        self.scope = save_scope;
+        self.file = save_file;
+        self.swap_in(saved);
+        res
+    }
+
+    fn build_factory_ctor(&mut self, site: &crate::infer::FactorySite) -> R<Body> {
+        let graph = self.graph;
+        let unit = graph.unit(site.factory_file);
+        let Some(local) = unit.local_node_id(site.ctor_fn) else {
+            return err(site.factory_file, self.span, "factory constructor AST node not found");
+        };
+        let oxc_ast::AstKind::Function(f) = unit.semantic.nodes().kind(local) else {
+            return err(site.factory_file, self.span, "factory constructor is not a function");
+        };
+        let Some(fbody) = &f.body else {
+            return err(site.factory_file, f.span, "factory constructor has no body");
+        };
+
+        let saved = self.swap_out();
+        let save_file = std::mem::replace(&mut self.file, site.factory_file);
+        let save_scope = std::mem::replace(&mut self.scope, site.scope);
+        let save_span = std::mem::replace(&mut self.span, f.span);
+        let save_unwind_entry = std::mem::take(&mut self.unwind_entry);
+        let save_param_cells = std::mem::take(&mut self.param_cells);
+        let save_param_boxes = std::mem::take(&mut self.param_boxes);
+        let save_param_patterns = std::mem::take(&mut self.param_patterns);
+        let save_owned_rest = self.owned_rest.take();
+
+        let res = (|| -> R<Body> {
+            self.body = Body::new(format!("ts.{}.ctor", site.class), (Ty::Void, Repr::Int));
+            self.body.self_class = Some(site.class.clone());
+            let this = self.body.new_local(
+                Ty::Class(site.class.clone()),
+                Repr::F64,
+                Some("this".into()),
+            );
+            self.body.params.push(this);
+            self.this_local = Some(this);
+
+            let param_repr = vec![Repr::F64; site.params.len()];
+            for (i, p) in f.params.items.iter().enumerate() {
+                let ty = site.params.get(i).cloned().unwrap_or(Ty::Unknown);
+                self.bind_param(&p.pattern, p.initializer.as_deref(), ty, Repr::F64);
+            }
+            if let Some(rest) = &f.params.rest {
+                let i = f.params.items.len();
+                let ty = site
+                    .params
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| Ty::Array(Arc::new(Ty::Unknown)));
+                let l = self.bind_param(&rest.rest.argument, None, ty, Repr::F64);
+                self.own_rest(&rest.rest.argument, l);
+            }
+            let named = f.params.items.len() + usize::from(f.params.rest.is_some());
+            self.bind_unnamed_params(named, &site.params, &param_repr);
+            let takes_argc = site.min_args < site.params.len() || site.rest;
+            self.reserve_argc(takes_argc);
+
+            let entry = self.fresh();
+            self.reachable.clear();
+            self.start_entry(entry);
+
+            self.create_param_cells();
+            self.flush_param_cells();
+            self.unpack_params()?;
+            self.parameter_defaults(&f.params, &site.params, &param_repr)?;
+            self.scoped(&fbody.statements)?;
+            self.terminate(Term::Return(None));
+
+            Ok(std::mem::replace(
+                &mut self.body,
+                Body::new(String::new(), (Ty::Void, Repr::Int)),
+            ))
+        })();
+
+        self.owned_rest = save_owned_rest;
+        self.param_patterns = save_param_patterns;
+        self.param_boxes = save_param_boxes;
+        self.param_cells = save_param_cells;
+        self.unwind_entry = save_unwind_entry;
+        self.span = save_span;
+        self.scope = save_scope;
+        self.file = save_file;
+        self.swap_in(saved);
+        res
+    }
+
+    fn build_factory_wrapper(&mut self, site: &crate::infer::FactorySite) -> Body {
+        let saved = self.swap_out();
+        let save_unwind_entry = std::mem::take(&mut self.unwind_entry);
+
+        let cls_ty = Ty::Class(site.class.clone());
+        self.body = Body::new(site.wrapper_fn.clone(), (cls_ty.clone(), Repr::F64));
+        let mut param_locals = Vec::with_capacity(site.params.len());
+        for (i, t) in site.params.iter().enumerate() {
+            let l = self.body.new_local(t.clone(), Repr::F64, Some(format!("p{i}")));
+            self.body.params.push(l);
+            param_locals.push(l);
+        }
+        let takes_argc = site.min_args < site.params.len() || site.rest;
+        self.reserve_argc(takes_argc);
+
+        let entry = self.fresh();
+        self.reachable.clear();
+        self.start_entry(entry);
+
+        let obj = self.into_temp(
+            RValue::New {
+                class: site.class.clone(),
+                args: Vec::new(),
+                on_stack: false,
+                ctor: false,
+            },
+            cls_ty,
+            Repr::F64,
+        );
+        if site.ctor_runs {
+            let mut ctor_args = Vec::with_capacity(param_locals.len() + 2);
+            ctor_args.push(obj.clone());
+            for l in param_locals {
+                ctor_args.push(Operand::Copy(Place::Local(l)));
+            }
+            if let Some(argc) = self.argc {
+                ctor_args.push(Operand::Copy(Place::Local(argc)));
+            }
+            let rv = self.call_with(
+                Callee::Static(format!("ts.{}.ctor", site.class)),
+                ctor_args,
+                Ty::Void,
+                Repr::Int,
+            );
+            self.emit(StmtKind::Eval(rv));
+        }
+        self.terminate(Term::Return(Some(obj)));
+
+        let built = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.unwind_entry = save_unwind_entry;
+        self.swap_in(saved);
+        built
+    }
+
+    fn build_factory_thunk(&mut self, site: &crate::infer::FactorySite) -> Body {
+        let saved = self.swap_out();
+        let save_unwind_entry = std::mem::take(&mut self.unwind_entry);
+
+        let fn_ty = crate::ty::FnTy::with_rest(
+            site.params.clone(),
+            site.ret_ty.clone(),
+            site.min_args,
+            site.rest,
+        );
+        let (_, taken, count) = self.start_adapter_body(&site.thunk_fn, &fn_ty, Ty::Undef, None);
+        let mut call_args: Vec<Operand> = taken.iter().map(|&l| Operand::Copy(Place::Local(l))).collect();
+        if site.min_args < site.params.len() || site.rest {
+            call_args.push(Operand::Copy(Place::Local(count)));
+        }
+        let cls_ty = Ty::Class(site.class.clone());
+        let rv = self.call_with(
+            Callee::Static(site.wrapper_fn.clone()),
+            call_args,
+            cls_ty.clone(),
+            Repr::F64,
+        );
+        let built = self.finish_adapter_body(rv, cls_ty, Repr::F64, &site.ret_ty);
+
+        self.unwind_entry = save_unwind_entry;
+        self.swap_in(saved);
+
+        let js_name = self.graph.symbol_name(site.site_sym);
+        let js_len = site.min_args as u32;
+        self.record_fn_meta(
+            &site.thunk_fn,
+            js_name,
+            js_len,
+            super::FnKind::Plain,
+            None,
+        );
+        built
     }
 }
 

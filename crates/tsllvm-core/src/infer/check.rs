@@ -4430,7 +4430,7 @@ impl<'a> Infer<'a> {
                     }
                 }
                 // And every view a copied type reaches through its layouts.
-                let mut walked: Vec<u32> = Vec::new();
+                let mut walked: HashSet<u32> = HashSet::default();
                 let mut queue: Vec<Ty> = self.cloned.borrow().clone();
                 while let Some(t) = queue.pop() {
                     views_in(&t, &viewed, &mut found);
@@ -4445,8 +4445,7 @@ impl<'a> Infer<'a> {
                     }
                     layouts_in(&t, &mut layouts);
                     for i in layouts {
-                        if walked.contains(&i) { continue; }
-                        walked.push(i);
+                        if !walked.insert(i) { continue; }
                         queue.extend(self.a.shapes[i as usize].fields.iter().map(|f| f.ty.clone()));
                     }
                 }
@@ -6620,6 +6619,26 @@ impl<'a> Infer<'a> {
             if self.a.js_enum_decls.contains(&d.node_id()) {
                 continue;
             }
+            // A specialized prototype-factory call site (`const exitSucceed = makeExit({...})`)
+            // is typed under its own concrete class and scope in `tc_factory_sites` so its
+            // methods bind `this` to `C$k` rather than the factory's erased contextual type.
+            if let Some(&site_sym) = self.a.factory_site_decls.get(&d.node_id())
+                && let Some(site) = self.a.factory_sites.get(&site_sym)
+            {
+                let fn_ty = self.a.var_ty.get(&site_sym).cloned().unwrap_or_else(|| {
+                    Ty::Fn(Arc::new(crate::ty::FnTy::with_rest(
+                        site.params.clone(),
+                        site.ret_ty.clone(),
+                        site.min_args,
+                        site.rest,
+                    )))
+                });
+                self.set_var_ty(site_sym, fn_ty.clone());
+                if let Some(init) = &d.init {
+                    self.set_ty(init.node_id(), fn_ty);
+                }
+                continue;
+            }
             // A declarator that names a module was bound when imports were
             // collected. There is no value to check. Collecting walks the
             // statements a module's top level runs, so one inside a function,
@@ -6748,7 +6767,10 @@ impl<'a> Infer<'a> {
                     self.a.ty.insert(e.node_id(), u.clone());
                     u
                 }
-                (None, Some(e)) if dts_ty.is_some() => {
+                (None, Some(e))
+                    if dts_ty.is_some()
+                        && !self.binding_sym(id).is_some_and(|s| self.a.proto_ctors.contains_key(&s)) =>
+                {
                     let want = dts_ty.expect("checked");
                     self.pre_bind(id, &want, decl.kind);
                     let got = self.init_scope(id, |me| me.tc_expr(e, Some(&want)));
@@ -6756,6 +6778,11 @@ impl<'a> Infer<'a> {
                     want
                 }
                 (None, None) if dts_ty.is_some() => dts_ty.expect("checked"),
+                (Some(_), Some(e))
+                    if self.binding_sym(id).is_some_and(|s| self.a.proto_ctors.contains_key(&s)) =>
+                {
+                    self.init_scope(id, |me| me.tc_expr(e, None))
+                }
                 (Some(a), Some(e)) => {
                     let want = self.declared_binding(id, &a.type_annotation);
                     // Bound before the initializer is typed, not after.

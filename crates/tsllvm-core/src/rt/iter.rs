@@ -26,6 +26,8 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_gen_reject_current", "void", &[], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_gen_dup", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     rt("ts_gen_drop", "void", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_gen_step_try_reuse", "ptr", &["ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
+    rt("ts_gen_step_cache_set", "void", &["ptr", "ptr", "ptr"], f(Flag::NOUNWIND, Flag::LOOP)),
     // An async generator steps by entering its body, which is the program's
     // own code and throws whatever that throws. `ts_agen_drop` runs the
     // frame's release, which is the compiler's code for the same reason.

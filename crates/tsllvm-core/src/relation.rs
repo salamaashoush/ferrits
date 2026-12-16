@@ -1943,6 +1943,7 @@ impl TypeRelation<'_> {
         // only when every union holding `b` (and every `Sum` containing one of
         // those unions) can safely demote to a tagged `Sum` in `apply_views_with`.
         if !self.a.viewed.contains(&b)
+            && !self.viewed.borrow().contains(&b)
             && self.a.union_shapes.contains(&b)
             && !self.can_demote_union_shape(b)
         {
@@ -2620,7 +2621,13 @@ impl TypeRelation<'_> {
                     None
                 }
             }
-            (Ty::Class(_), Ty::Union(u)) => {
+            (Ty::Class(c), Ty::Union(u)) => {
+                if self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                    && self.compatible(got, &Ty::Unknown)
+                {
+                    let read = self.asserted_in(&Ty::Unknown, want, seen)?;
+                    return Some(Asserted::Erased(Box::new(read)));
+                }
                 let info = &self.a.unions[*u as usize];
                 let tag = info.tag.clone();
                 let numeric = info.numeric;
@@ -2656,6 +2663,15 @@ impl TypeRelation<'_> {
                     .collect();
                 // An arm the class's discriminants name outright comes first.
                 let named = candidates.iter().position(|m| self.a.class_discriminants(g, m) == Some(true));
+                if let Ty::Class(c) = g
+                    && self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                    && candidates.len() > 1
+                    && named.is_none()
+                    && self.compatible(g, &Ty::Unknown)
+                    && let Some(read) = self.asserted_in(&Ty::Unknown, want, seen)
+                {
+                    return Some(Asserted::Erased(Box::new(read)));
+                }
                 let ordered = named.into_iter().map(|i| candidates[i].clone())
                     .chain(candidates.iter().enumerate().filter(|(i, _)| Some(*i) != named).map(|(_, m)| m.clone()));
                 for member in ordered {
@@ -2918,7 +2934,19 @@ impl TypeRelation<'_> {
         {
             return false;
         }
-        sh.fields.iter().all(|f| {
+        sh.fields
+            .iter()
+            .all(|f| self.satisfies_field_in(got, i, f, narrowing, seen))
+    }
+
+    fn satisfies_field_in(
+        &self,
+        got: &Ty,
+        i: u32,
+        f: &Field,
+        narrowing: bool,
+        seen: &mut FxHashSet<(Ty, Ty)>,
+    ) -> bool {
             let Ty::Fn(_) = f.ty.inner() else {
                 // A data member is read and written through the witness's
                 // table, so the value has to hold one of that name at a
@@ -2960,14 +2988,27 @@ impl TypeRelation<'_> {
                         {
                             self.compatible(v, &f.ty)
                         } else if let Ty::Class(c) = got.inner()
+                            && (narrowing || self.js_erased)
+                            && self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                        {
+                            if narrowing {
+                                self.compatible(&f.ty, &Ty::Unknown)
+                                    || f.ty.is_opt()
+                                    || self.asserted_in(&Ty::Unknown, &f.ty, seen).is_some()
+                            } else {
+                                self.compatible(&Ty::Unknown, &f.ty)
+                            }
+                        } else if let Ty::Class(c) = got.inner()
                             && self.js_erased
                             && !narrowing
-                            && crate::infer::class_rest_slot(self.a, c).is_some()
+                            && (crate::infer::class_rest_slot(self.a, c).is_some()
+                                || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()))
                             && self.a.bound_method(got, &f.name).is_none()
-                            && self.a.shapes[i as usize].fields.iter().any(|sf| {
-                                self.a.data_member(got, &sf.name).is_some()
-                                    || self.a.bound_method(got, &sf.name).is_some()
-                            })
+                            && (self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                                || self.a.shapes[i as usize].fields.iter().any(|sf| {
+                                    self.a.data_member(got, &sf.name).is_some()
+                                        || self.a.bound_method(got, &sf.name).is_some()
+                                }))
                         {
                             true
                         } else {
@@ -3002,9 +3043,12 @@ impl TypeRelation<'_> {
                 // member declared required is already refused here, so this
                 // only makes the two agree.
                 None => (narrowing && self.member_for(got, &f.name) == Some(Ty::Unknown))
-                    || (f.ty.is_opt() && !self.declares(got, &f.name)),
+                    || ((narrowing || self.js_erased)
+                        && matches!(got.inner(), Ty::Class(c) if self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())))
+                    || (f.ty.is_opt()
+                        && (!self.declares(got, &f.name)
+                            || self.member_for(got, &f.name) == Some(Ty::Undef))),
             }
-        })
     }
 
     /// Why one of node's modules does not answer a member of a structural

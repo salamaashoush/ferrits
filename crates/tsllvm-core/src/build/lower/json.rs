@@ -1458,6 +1458,43 @@ impl<'a> Builder<'a> {
             let out = self.into_temp(rv, sig.ret.clone(), sig.ret_repr);
             return self.json_write(w, out, &sig.ret, sig.ret_repr, span);
         }
+        let done_bb = if ci.instance_proto.is_some()
+            && let Some((_, desc_tag)) = self.a.slot_of(&Ty::Unknown, &Ty::Described)
+        {
+            let key = Operand::Const(Const::Str(self.intern("toJSON")));
+            let prop = self.class_instance_proto_get(&v, cname, key)?;
+            let is_fn = self.into_temp(
+                RValue::DescIs {
+                    value: prop.clone(),
+                    ask: crate::mir::DescAsk::Word("function"),
+                    tag: desc_tag,
+                },
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (call_bb, fields_bb, done_bb) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is_fn, then: call_bb, else_: fields_bb });
+            self.start(call_bb);
+            let cty = Ty::Class(cname.to_string());
+            let this_unk = if self.can_widen_to_unknown(&cty) {
+                let (trv, tt, tr) = self.convert(RValue::Use(v.clone()), cty, Repr::F64, &Ty::Unknown, Repr::F64);
+                self.materialise(trv, tt, tr)
+            } else {
+                Operand::Const(Const::Undef)
+            };
+            let json_key = self.json_key_operand();
+            let (krv, kt, kr) = self.convert(RValue::Use(json_key), Ty::Str, Repr::F64, &Ty::Unknown, Repr::F64);
+            let key_unk = self.materialise(krv, kt, kr);
+            let helper = self.unknown_fn_caller(1)?;
+            let rv = self.user_call(helper, vec![prop, this_unk, key_unk], Ty::Unknown, Repr::F64);
+            let out = self.into_temp(rv, Ty::Unknown, Repr::F64);
+            self.json_write(w, out, &Ty::Unknown, Repr::F64, span)?;
+            self.terminate(Term::Goto(done_bb));
+            self.start(fields_bb);
+            Some(done_bb)
+        } else {
+            None
+        };
         let Some(base) = v.local() else {
             return err(self.file, span, "writing this object is not supported yet in the MIR builder");
         };
@@ -1465,7 +1502,7 @@ impl<'a> Builder<'a> {
         self.emit(StmtKind::Eval(open));
         let mut lead = self.json_compact.then_some("");
         for (i, f) in ci.fields.iter().enumerate() {
-            if !ci.json_field(&f.name) || json_field_unwritten(&f.ty) {
+            if f.name == crate::infer::INSTANCE_PROTO_FIELD || !ci.json_field(&f.name) || json_field_unwritten(&f.ty) {
                 continue;
             }
             let f = f.clone();
@@ -1483,6 +1520,10 @@ impl<'a> Builder<'a> {
         }
         let close = self.rt_call("ts_json_obj_close", vec![w.clone()], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(close));
+        if let Some(done_bb) = done_bb {
+            self.terminate(Term::Goto(done_bb));
+            self.start(done_bb);
+        }
         Ok(())
     }
 

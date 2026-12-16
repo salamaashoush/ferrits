@@ -143,7 +143,10 @@ impl<'a> Builder<'a> {
                             }
                         }
                     }
-                    Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some() => {
+                    Ty::Class(c)
+                        if crate::infer::class_rest_slot(self.a, c).is_some()
+                            || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()) =>
+                    {
                         open_classes.push((id as i64, c.clone()));
                     }
                     _ => {}
@@ -233,7 +236,28 @@ impl<'a> Builder<'a> {
                             cty,
                             Repr::F64,
                         );
-                        let held = self.class_rest_get(&object, &class, key.clone())?;
+                        let has_rest = crate::infer::class_rest_slot(self.a, &class).is_some();
+                        let has_ip = self.a.classes.get(&class).is_some_and(|ci| ci.instance_proto.is_some());
+                        let held = if has_rest && has_ip {
+                            let in_rest = self.class_rest_has(&object, &class, key.clone())?;
+                            let (rest_bb, proto_bb, done_bb) = (self.fresh(), self.fresh(), self.fresh());
+                            let res = self.temp(Ty::Unknown, Repr::F64);
+                            self.terminate(Term::If { cond: in_rest, then: rest_bb, else_: proto_bb });
+                            self.start(rest_bb);
+                            let rv = self.class_rest_get(&object, &class, key.clone())?;
+                            self.emit(StmtKind::Assign(Place::Local(res), RValue::Use(rv)));
+                            self.terminate(Term::Goto(done_bb));
+                            self.start(proto_bb);
+                            let pv = self.class_instance_proto_get(&object, &class, key.clone())?;
+                            self.emit(StmtKind::Assign(Place::Local(res), RValue::Use(pv)));
+                            self.terminate(Term::Goto(done_bb));
+                            self.start(done_bb);
+                            Operand::Copy(Place::Local(res))
+                        } else if has_rest {
+                            self.class_rest_get(&object, &class, key.clone())?
+                        } else {
+                            self.class_instance_proto_get(&object, &class, key.clone())?
+                        };
                         self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(held)));
                         self.terminate(Term::Goto(join));
                     }
@@ -453,7 +477,10 @@ impl<'a> Builder<'a> {
             .any(|t| match t {
                 Ty::Fn(_) => true,
                 Ty::Shape(i) => crate::infer::shape_rest_slot(self.a, *i).is_some(),
-                Ty::Class(c) => crate::infer::class_rest_slot(self.a, c).is_some(),
+                Ty::Class(c) => {
+                    crate::infer::class_rest_slot(self.a, c).is_some()
+                        || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                }
                 _ => false,
             })
             || (self.defer_witnesses && !self.a.described.is_empty());
@@ -483,6 +510,72 @@ impl<'a> Builder<'a> {
             return Ok((rv, Ty::Unknown, Repr::F64));
         }
         let getter = self.desc_member_getter(prop, mode, any_rest)?;
+        // Inline fast-path for `.done` / `.value` on `iter_step_shape`
+        // (`{ done: boolean, value: unknown }`) so hot generator/iterator
+        // loops bypass the outlined `ts.desc.get` switch on hit.
+        let iter_step_fast = if matches!(prop, "done" | "value")
+            && matches!(of.inner(), Ty::Unknown | Ty::Any)
+            && let Some(sid) = self.a.iter_step_shape
+            && !self.a.widened_layout(sid)
+            && !self.a.widened.contains_key(&sid)
+            && self.known_desc_id(&Ty::Shape(sid)).is_some()
+        {
+            self.a.shapes.get(sid as usize).and_then(|shape| {
+                shape
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, f)| f.name == prop && !f.optional)
+                    .map(|(idx, f)| (sid, idx as u32, f.ty.clone(), f.repr))
+            })
+        } else {
+            None
+        };
+        if let Some((sid, idx, field_ty, field_repr)) = iter_step_fast {
+            let step_ty = Ty::Shape(sid);
+            let tag = self.desc_tag(&Ty::Unknown);
+            let is_step = self.into_temp(
+                RValue::DescIs {
+                    value: subject.clone(),
+                    ask: crate::mir::DescAsk::Exact(step_ty.clone()),
+                    tag,
+                },
+                Ty::Bool,
+                Repr::Int,
+            );
+            let out = self.temp(Ty::Unknown, Repr::F64);
+            let (hit, miss, join) = (self.fresh(), self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is_step, then: hit, else_: miss });
+
+            self.start(hit);
+            let raw = self.into_temp(
+                RValue::SumGet {
+                    value: subject.clone(),
+                    ty: step_ty,
+                    slot: crate::ty::SumSlot::Desc,
+                },
+                Ty::Shape(sid),
+                Repr::F64,
+            );
+            let raw_local = raw.local().expect("temp local");
+            let place = Place::Field {
+                base: raw_local,
+                index: idx,
+                owner: FieldOwner::Shape(sid),
+            };
+            let (conv, _, _) =
+                self.convert(RValue::Load(place), field_ty, field_repr, &Ty::Unknown, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), conv));
+            self.terminate(Term::Goto(join));
+
+            self.start(miss);
+            let fallback = self.user_call(getter, vec![subject.clone()], Ty::Unknown, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), fallback));
+            self.terminate(Term::Goto(join));
+
+            self.start(join);
+            return Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Unknown, Repr::F64));
+        }
         let rv = self.user_call(getter, vec![subject.clone()], Ty::Unknown, Repr::F64);
         Ok((rv, Ty::Unknown, Repr::F64))
     }
@@ -1881,6 +1974,15 @@ impl<'a> Builder<'a> {
             let g = Analysis::proto_global(&owner, name);
             return Ok(Some((RValue::Load(Place::Global(g)), f.ty, f.repr)));
         }
+        // A per-instance prototype (`@@instance_proto`): read dynamically through `map_proto_getter`.
+        if field.is_none()
+            && let Ty::Class(class) = base.inner()
+            && self.a.classes.get(class).is_some_and(|ci| ci.instance_proto.is_some())
+        {
+            let key = Operand::Const(Const::Str(self.intern(name)));
+            let val = self.class_instance_proto_get(recv, class, key)?;
+            return Ok(Some((RValue::Use(val), Ty::Unknown, Repr::F64)));
+        }
         let Some((index, owner, field)) = field else { return Ok(None) };
         let Some(base) = recv.local() else { return err(self.file, span, "a field read needs its receiver in a local") };
         let place = Place::Field { base, index: index as u32, owner: owner.clone() };
@@ -2083,9 +2185,11 @@ impl<'a> Builder<'a> {
                 self.described_holds(t, prop)
                     || matches!(t, Ty::Shape(i) if crate::infer::shape_rest_slot(self.a, *i).is_some())
                     || matches!(t, Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some()
+                        || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
                         || self.a.class_order.iter().any(|k| crate::infer::Infer::derives_from(self.a, k, c)
                             && (self.described_holds(&Ty::Class(k.clone()), prop)
-                                || crate::infer::class_rest_slot(self.a, k).is_some())))
+                                || crate::infer::class_rest_slot(self.a, k).is_some()
+                                || self.a.classes.get(k).is_some_and(|ci| ci.instance_proto.is_some()))))
             });
             if declared {
                 let (rv, t, r) = self.described_member_read_impl(&o, &Ty::Unknown, prop, DescribedMiss::Runtime)?;
@@ -2274,7 +2378,8 @@ impl<'a> Builder<'a> {
                 // value such as a truthiness check) on arms that do not declare it.
                 if !b.described_holds(&member, prop)
                     && !matches!(member, Ty::Iface(_) | Ty::Dict(_) | Ty::Any | Ty::Unknown | Ty::Described)
-                    && !matches!(&member, Ty::Class(c) if crate::infer::class_rest_slot(b.a, c).is_some())
+                    && !matches!(&member, Ty::Class(c) if crate::infer::class_rest_slot(b.a, c).is_some()
+                        || b.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()))
                     && !matches!(&member, Ty::Shape(s) if b.may_hold_rest(*s))
                 {
                     if want.is_opt() || matches!(want.inner(), Ty::Unknown | Ty::Any | Ty::Undef) {
@@ -2446,10 +2551,35 @@ impl<'a> Builder<'a> {
                     return self.class_method_value(name, prop, o, &ty, repr, span, MethodThis::Detached);
                 }
                 // An `open` class reading an undeclared property `obj.extra`:
-                // look up in its `class_rest_slot` overflow record.
-                if crate::infer::class_rest_slot(self.a, name).is_some() {
+                // look up in its `class_rest_slot` overflow record, falling
+                // back to `@@instance_proto` when present.
+                let has_rest = crate::infer::class_rest_slot(self.a, name).is_some();
+                let has_ip = info.instance_proto.is_some();
+                if has_rest && has_ip {
+                    let key = Operand::Const(Const::Str(self.intern(prop)));
+                    let in_rest = self.class_rest_has(&o, name, key.clone())?;
+                    let (rest_bb, proto_bb, join_bb) = (self.fresh(), self.fresh(), self.fresh());
+                    let res = self.temp(Ty::Unknown, Repr::F64);
+                    self.terminate(Term::If { cond: in_rest, then: rest_bb, else_: proto_bb });
+                    self.start(rest_bb);
+                    let rv = self.class_rest_get(&o, name, key.clone())?;
+                    self.emit(StmtKind::Assign(Place::Local(res), RValue::Use(rv)));
+                    self.terminate(Term::Goto(join_bb));
+                    self.start(proto_bb);
+                    let pv = self.class_instance_proto_get(&o, name, key)?;
+                    self.emit(StmtKind::Assign(Place::Local(res), RValue::Use(pv)));
+                    self.terminate(Term::Goto(join_bb));
+                    self.start(join_bb);
+                    return Ok(self.convert(RValue::Use(Operand::Copy(Place::Local(res))), Ty::Unknown, Repr::F64, &ty, repr));
+                }
+                if has_rest {
                     let key = Operand::Const(Const::Str(self.intern(prop)));
                     let val = self.class_rest_get(&o, name, key)?;
+                    return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
+                }
+                if has_ip {
+                    let key = Operand::Const(Const::Str(self.intern(prop)));
+                    let val = self.class_instance_proto_get(&o, name, key)?;
                     return Ok(self.convert(RValue::Use(val), Ty::Unknown, Repr::F64, &ty, repr));
                 }
                 // A member neither this class nor any under it has, read
@@ -2732,10 +2862,11 @@ impl<'a> Builder<'a> {
                 return Ok(self.convert(rv, Ty::Unknown, Repr::F64, &ty, repr));
             }
         }
-        // Dynamic index read `obj[k]` on an `open` class: dispatch through
-        // `property_getter` (declared fields/getters first, then `class_rest_slot`).
+        // Dynamic index read `obj[k]` on an `open` or `instance_proto` class:
+        // dispatch through `property_getter`.
         if let Ty::Class(cname) = ot.inner()
-            && crate::infer::class_rest_slot(self.a, cname).is_some()
+            && (crate::infer::class_rest_slot(self.a, cname).is_some()
+                || self.a.classes.get(cname).is_some_and(|ci| ci.instance_proto.is_some()))
         {
             let declared = match self.a.index_plan(self.scope, index.node_id()) {
                 Some(crate::infer::IndexKey::Named(name)) => self.a.data_member(ot.inner(), name).is_some(),

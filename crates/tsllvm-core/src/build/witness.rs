@@ -138,7 +138,15 @@ impl<'a> Builder<'a> {
         }
         let held = self.a.data_member(&receiver, &field.name)
             .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Unknown).then_some(Ty::Unknown))
-            .or_else(|| (operation == 0 && matches!(receiver.inner(), Ty::Dict(_))).then_some(Ty::Unknown))
+            .or_else(|| {
+                (operation == 0
+                    && (matches!(receiver.inner(), Ty::Dict(_))
+                        || matches!(
+                            receiver.inner(),
+                            Ty::Class(c) if self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                        )))
+                .then_some(Ty::Unknown)
+            })
             .or_else(|| {
                 (matches!(receiver.inner(), Ty::Class(c) if c == "Error")
                     && !matches!(field.ty.inner(), Ty::Fn(_))
@@ -149,7 +157,12 @@ impl<'a> Builder<'a> {
             self.a.bound_method(&receiver, &field.name)
         } else { None };
         let may_rest = matches!(receiver.inner(), Ty::Shape(s) if self.may_hold_rest(*s))
-            || matches!(receiver.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some());
+            || matches!(
+                receiver.inner(),
+                Ty::Class(c)
+                    if crate::infer::class_rest_slot(self.a, c).is_some()
+                        || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+            );
         // Fast dedup: any receiver that lacks this field (and has no overflow
         // rest record or Dict storage) returns `undefined` converted to `field.ty`,
         // independent of the receiver. For non-`double` returns, leave the slot
@@ -840,11 +853,12 @@ impl<'a> Builder<'a> {
                         && self.a.class_order.iter().all(|sub| {
                             !crate::infer::Infer::derives_from(self.a, sub, cls)
                                 || (self.a.classes.get(sub).is_some_and(|ci| {
-                                    ci.fields.iter().all(|f| {
-                                        f.name.starts_with('#')
-                                            || f.name.starts_with("@@")
-                                            || f.name != member
-                                    })
+                                    (!inherited || ci.instance_proto.is_none())
+                                        && ci.fields.iter().all(|f| {
+                                            f.name.starts_with('#')
+                                                || f.name.starts_with("@@")
+                                                || f.name != member
+                                        })
                                 }) && (!inherited || !self.class_proto_names(sub).iter().any(|n| n == &member)))
                         })
                 }
@@ -872,7 +886,12 @@ impl<'a> Builder<'a> {
         }
         if access == PropertyAccess::Present {
             let may_rest = matches!(receiver.inner(), Ty::Shape(s) if self.may_hold_rest(*s))
-                || matches!(receiver.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some());
+                || matches!(
+                    receiver.inner(),
+                    Ty::Class(c)
+                        if crate::infer::class_rest_slot(self.a, c).is_some()
+                            || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                );
             if self.a.data_member(&receiver, &member).is_none()
                 && self.a.bound_method(&receiver, &member).is_none()
                 && !may_rest
@@ -959,7 +978,12 @@ impl<'a> Builder<'a> {
         }
         if access == PropertyAccess::Delete {
             let may_rest = matches!(receiver.inner(), Ty::Shape(s) if self.may_hold_rest(*s))
-                || matches!(receiver.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some());
+                || matches!(
+                    receiver.inner(),
+                    Ty::Class(c)
+                        if crate::infer::class_rest_slot(self.a, c).is_some()
+                            || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                );
             if self.a.data_member(&receiver, &member).is_none()
                 && !may_rest
                 && !matches!(receiver.inner(), Ty::Dict(_) | Ty::Fn(_) | Ty::Unknown | Ty::Any | Ty::Iface(_))
@@ -1062,7 +1086,12 @@ impl<'a> Builder<'a> {
         if held.is_none()
             && access == PropertyAccess::Read
             && !matches!(receiver.inner(), Ty::Shape(s) if self.may_hold_rest(*s))
-            && !matches!(receiver.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some())
+            && !matches!(
+                receiver.inner(),
+                Ty::Class(c)
+                    if crate::infer::class_rest_slot(self.a, c).is_some()
+                        || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+            )
             && !matches!(receiver.inner(), Ty::Dict(_))
         {
             return;
@@ -1296,11 +1325,33 @@ impl<'a> Builder<'a> {
                 RValue::Unary(UnOp::Not, absent)
             }
             (None, Ty::Class(c))
-                if crate::infer::class_rest_slot(self.a, c).is_some()
+                if (crate::infer::class_rest_slot(self.a, c).is_some()
+                    || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()))
                     && self.a.bound_method(receiver, member).is_none() =>
             {
                 let key = Operand::Const(Const::Str(self.intern(member)));
-                let value = self.class_rest_get(&recv, c, key)?;
+                let has_rest = crate::infer::class_rest_slot(self.a, c).is_some();
+                let has_ip = self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some());
+                let value = if has_rest && has_ip {
+                    let in_rest = self.class_rest_has(&recv, c, key.clone())?;
+                    let (rest_bb, proto_bb, join_bb) = (self.fresh(), self.fresh(), self.fresh());
+                    let res = self.temp(Ty::Unknown, Repr::F64);
+                    self.terminate(Term::If { cond: in_rest, then: rest_bb, else_: proto_bb });
+                    self.start(rest_bb);
+                    let rv = self.class_rest_get(&recv, c, key.clone())?;
+                    self.emit(StmtKind::Assign(Place::Local(res), RValue::Use(rv)));
+                    self.terminate(Term::Goto(join_bb));
+                    self.start(proto_bb);
+                    let pv = self.class_instance_proto_get(&recv, c, key)?;
+                    self.emit(StmtKind::Assign(Place::Local(res), RValue::Use(pv)));
+                    self.terminate(Term::Goto(join_bb));
+                    self.start(join_bb);
+                    Operand::Copy(Place::Local(res))
+                } else if has_rest {
+                    self.class_rest_get(&recv, c, key)?
+                } else {
+                    self.class_instance_proto_get(&recv, c, key)?
+                };
                 let absent = self.is_nullish(value, &Ty::Unknown);
                 RValue::Unary(UnOp::Not, absent)
             }
@@ -1506,6 +1557,21 @@ impl<'a> Builder<'a> {
             })?;
             return Ok(self.finish_adapter_body(RValue::Use(built), want.clone(), Repr::F64, &want));
         }
+        if let Ty::Class(c) = receiver.inner().clone()
+            && self.a.classes.get(&c).is_some_and(|ci| ci.instance_proto.is_some())
+        {
+            let built = self.shape_from(target, None, |b, field| {
+                if let Some(held) = b.a.data_member(receiver, &field.name) {
+                    let (rv, t, _r) = b.member_value(recv.clone(), receiver, &field.name, &held)?;
+                    let (rv, ty, repr) = b.adapt_one(rv, t, &field.ty, field.repr);
+                    return Ok((b.materialise(rv, ty.clone(), repr), ty, repr));
+                }
+                let key = Operand::Const(Const::Str(b.intern(&field.name)));
+                let value = b.class_instance_proto_get(&recv, &c, key)?;
+                Ok((value, Ty::Unknown, Repr::F64))
+            })?;
+            return Ok(self.finish_adapter_body(RValue::Use(built), want.clone(), Repr::F64, &want));
+        }
         if let Ty::Dict(v) = receiver.inner().clone() {
             let built = self.shape_from(target, None, |b, field| {
                 let key = Operand::Const(Const::Str(b.intern(&field.name)));
@@ -1570,9 +1636,33 @@ impl<'a> Builder<'a> {
                 let value = self.rest_value(&recv, *shape, key)?;
                 (RValue::Use(value), Ty::Unknown, Repr::F64)
             }
-            (None, Ty::Class(c)) if crate::infer::class_rest_slot(self.a, c).is_some() => {
+            (None, Ty::Class(c))
+                if crate::infer::class_rest_slot(self.a, c).is_some()
+                    || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()) =>
+            {
                 let key = Operand::Const(Const::Str(self.intern(member)));
-                let value = self.class_rest_get(&recv, c, key)?;
+                let has_rest = crate::infer::class_rest_slot(self.a, c).is_some();
+                let has_ip = self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some());
+                let value = if has_rest && has_ip {
+                    let in_rest = self.class_rest_has(&recv, c, key.clone())?;
+                    let (rest_bb, proto_bb, join_bb) = (self.fresh(), self.fresh(), self.fresh());
+                    let res = self.temp(Ty::Unknown, Repr::F64);
+                    self.terminate(Term::If { cond: in_rest, then: rest_bb, else_: proto_bb });
+                    self.start(rest_bb);
+                    let rv = self.class_rest_get(&recv, c, key.clone())?;
+                    self.emit(StmtKind::Assign(Place::Local(res), RValue::Use(rv)));
+                    self.terminate(Term::Goto(join_bb));
+                    self.start(proto_bb);
+                    let pv = self.class_instance_proto_get(&recv, c, key)?;
+                    self.emit(StmtKind::Assign(Place::Local(res), RValue::Use(pv)));
+                    self.terminate(Term::Goto(join_bb));
+                    self.start(join_bb);
+                    Operand::Copy(Place::Local(res))
+                } else if has_rest {
+                    self.class_rest_get(&recv, c, key)?
+                } else {
+                    self.class_instance_proto_get(&recv, c, key)?
+                };
                 (RValue::Use(value), Ty::Unknown, Repr::F64)
             }
             // A record's members are its keys, the name a key like any
@@ -3258,13 +3348,26 @@ impl<'a> Builder<'a> {
             (self.closure_call_n(Callee::Bound { witness: recv, slot: slot as u32 }, args,
                 Operand::Copy(Place::Local(count)), source.ret.clone(), Repr::F64),
                 source.ret.clone(), Repr::F64)
-        } else if bound_source.is_none() && matches!(receiver.inner(), Ty::Dict(_) | Ty::Unknown) {
-            // Dynamically looked-up method on a `TsMap` (walking `TsMap.proto`)
-            // or `unknown`: unbox with `this: any` and pass the boxed receiver.
+        } else if bound_source.is_none()
+            && (matches!(receiver.inner(), Ty::Dict(_) | Ty::Unknown)
+                || (self.a.data_member(receiver, member).is_none()
+                    && matches!(
+                        receiver.inner(),
+                        Ty::Class(c) if self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                    )))
+        {
+            // Dynamically looked-up method on a `TsMap` (walking `TsMap.proto`),
+            // an `instance_proto` class, or `unknown`: unbox with `this: any`
+            // and pass the boxed receiver.
             let (value, ty, repr) = match receiver.inner() {
                 Ty::Dict(_) => {
                     let key = Operand::Const(Const::Str(self.intern(member)));
                     (self.record_value(recv.clone(), key), Ty::Unknown, Repr::F64)
+                }
+                Ty::Class(c) => {
+                    let key = Operand::Const(Const::Str(self.intern(member)));
+                    let got = self.class_instance_proto_get(&recv, c, key)?;
+                    (RValue::Use(got), Ty::Unknown, Repr::F64)
                 }
                 _ => self.member_value(recv.clone(), receiver, member, &Ty::Unknown)?,
             };

@@ -930,6 +930,75 @@ impl<'a> Builder<'a> {
         self.materialise(boxed, Ty::Unknown, Repr::F64)
     }
 
+    /// Build `{ value, done }` boxed into `Ty::Unknown` for a `Ty::Gen` step,
+    /// reusing `g->step_cache` in place whenever the previous turn's step did
+    /// not escape (`rc == 1`).
+    fn step_dict_unknown_for_gen(&mut self, generator: Operand, value: Operand, done: Operand) -> Operand {
+        let Some(sid) = self.a.iter_step_shape else {
+            return self.step_dict_unknown(value, done);
+        };
+        let step_ty = Ty::Shape(sid);
+        let obj = self.temp(step_ty.clone(), Repr::F64);
+        let cached_call = self.rt_call(
+            "ts_gen_step_try_reuse",
+            vec![generator.clone()],
+            step_ty.clone(),
+            Repr::F64,
+        );
+        let cached = self.into_temp(cached_call, step_ty.clone(), Repr::F64);
+        let has_cached = self.into_temp(
+            RValue::Binary(BinOp::Ne, cached.clone(), Operand::Const(Const::Undef)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let (reuse_bb, alloc_bb, join_bb) = (self.fresh(), self.fresh(), self.fresh());
+        self.terminate(Term::If { cond: has_cached, then: reuse_bb, else_: alloc_bb });
+
+        self.start(reuse_bb);
+        let cached_local = cached.local().expect("temp local");
+        // Fields are in alphabetical layout order: index 0 = `done`, index 1 = `value`.
+        // `own::count` releases the previous `value` field before overwriting index 1.
+        self.emit(StmtKind::Assign(
+            Place::Field { base: cached_local, index: 0, owner: FieldOwner::Shape(sid) },
+            RValue::Use(done.clone()),
+        ));
+        self.emit(StmtKind::Assign(
+            Place::Field { base: cached_local, index: 1, owner: FieldOwner::Shape(sid) },
+            RValue::Use(value.clone()),
+        ));
+        self.emit(StmtKind::Assign(Place::Local(obj), RValue::Use(cached)));
+        self.terminate(Term::Goto(join_bb));
+
+        self.start(alloc_bb);
+        let made = RValue::Object {
+            shape: sid,
+            fields: vec![done, value],
+            present: crate::mir::Presence::all(),
+            spread: Vec::new(),
+            on_stack: false,
+        };
+        let fresh_obj = self.into_temp(made, step_ty.clone(), Repr::F64);
+        let cache_call = self.rt_call(
+            "ts_gen_step_cache_set",
+            vec![generator, fresh_obj.clone(), Operand::Const(Const::ElemOps(step_ty.clone()))],
+            Ty::Void,
+            Repr::Int,
+        );
+        self.emit(StmtKind::Eval(cache_call));
+        self.emit(StmtKind::Assign(Place::Local(obj), RValue::Use(fresh_obj)));
+        self.terminate(Term::Goto(join_bb));
+
+        self.start(join_bb);
+        let (boxed, _, _) = self.convert(
+            RValue::Use(Operand::Copy(Place::Local(obj))),
+            step_ty,
+            Repr::F64,
+            &Ty::Unknown,
+            Repr::F64,
+        );
+        self.materialise(boxed, Ty::Unknown, Repr::F64)
+    }
+
     /// One dynamic step (`next`/`return`/`throw`) of a boxed `Ty::Gen`,
     /// returning `{ value, done }` as a `Record<string, unknown>` boxed into
     /// `Ty::Unknown`.
@@ -962,13 +1031,13 @@ impl<'a> Builder<'a> {
         if is_non_boxable_step_ty(returned) {
             self.emit(StmtKind::Assign(Place::Local(val), RValue::Use(Operand::Const(Const::Undef))));
         } else {
-            let result = self.generator_result(recv, returned, &Ty::Unknown, Repr::F64)?;
+            let result = self.generator_result(recv.clone(), returned, &Ty::Unknown, Repr::F64)?;
             self.emit(StmtKind::Assign(Place::Local(val), RValue::Use(result)));
         }
         self.terminate(Term::Goto(join));
 
         self.start(join);
-        Ok(self.step_dict_unknown(Operand::Copy(Place::Local(val)), done))
+        Ok(self.step_dict_unknown_for_gen(recv, Operand::Copy(Place::Local(val)), done))
     }
 
     /// One dynamic `next()` step of a boxed `Ty::Iter`, returning

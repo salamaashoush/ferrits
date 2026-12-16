@@ -159,6 +159,19 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     b.declare_globals();
     b.declare_statics();
     let mut all = b.build_all()?;
+    let global_types = b.global_types();
+    let global_type_map: rustc_hash::FxHashMap<String, crate::ty::Ty> =
+        global_types.iter().cloned().collect();
+    {
+        let devirt_ctx = devirt::DevirtCtx {
+            analysis,
+            witnesses: &b.witnesses,
+            envs: &b.envs,
+            fn_thunks: &b.fn_thunks,
+            global_types: &global_type_map,
+        };
+        devirt::run_whole_program(&mut all, &devirt_ctx, false);
+    }
     let targets = devirt::targets(&all);
     for body in &mut all {
         devirt::run(body, &targets);
@@ -167,7 +180,20 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     let mutable_fields = crate::facts::mutable_fields(analysis, &all);
     crate::forward::run(&mut all);
     crate::fold::globals(&mut all, &mut b.strings, analysis.target.ptr_bytes);
+    {
+        let devirt_ctx = devirt::DevirtCtx {
+            analysis,
+            witnesses: &b.witnesses,
+            envs: &b.envs,
+            fn_thunks: &b.fn_thunks,
+            global_types: &global_type_map,
+        };
+        devirt::run_whole_program(&mut all, &devirt_ctx, true);
+    }
     crate::inline::run(&mut all, analysis);
+    for body in &mut all {
+        devirt::run_local(body);
+    }
     for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
     crate::fold::globals(&mut all, &mut b.strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut all, &b.strings);
@@ -745,7 +771,7 @@ fn link_impl(
         let direct_cg = direct_llvm_opts(opt, lto, sanitize, debug_symbols, cflags_user, tc);
         let n_shards = if direct_cg.is_some() { shard_count_llvm(ir) } else { shard_count(ir) };
         let t_split = std::time::Instant::now();
-        let import_bodies = !matches!(opt.as_str(), "-O0" | "-O1") && lto != Lto::Fat;
+        let import_bodies = !matches!(opt.as_str(), "-O0" | "-O1") && lto == Lto::Off;
         let chunks = shard::split_opts(ir, n_shards, import_bodies);
         // Free the monolithic IR buffer before LLVM codegen allocates contexts.
         drop(owned_ir);
@@ -2323,10 +2349,23 @@ fn build_mir_initial(
     // for is one the walk can follow. It used to run inside the counting loop
     // below, which is after this: a `parMap` whose body called a helper bound
     // to a local was refused for naming no body, and it named one all along.
+    let global_type_map: rustc_hash::FxHashMap<String, crate::ty::Ty> =
+        global_types.iter().cloned().collect();
+    let devirt_ctx = devirt::DevirtCtx {
+        analysis,
+        witnesses: &b.witnesses,
+        envs: &b.envs,
+        fn_thunks: &b.fn_thunks,
+        global_types: &global_type_map,
+    };
+    let mut direct = devirt::run_whole_program(&mut bodies, &devirt_ctx, false);
     let targets = devirt::targets(&bodies);
-    let direct: Vec<usize> = crate::mir::par_map_lpt(&mut bodies, 24, |body| {
+    let local_direct: Vec<usize> = crate::mir::par_map_lpt(&mut bodies, 24, |body| {
         devirt::run(body, &targets)
     });
+    for (d, l) in direct.iter_mut().zip(local_direct) {
+        *d += l;
+    }
     drop(targets);
     if let Some(e) = b.check_parallel(&bodies) {
         return Err(vec![e]);
@@ -2420,7 +2459,25 @@ fn finish_mir_and_emit(
     }
     let ts = std::time::Instant::now();
     crate::fold::globals(&mut bodies, &mut strings, analysis.target.ptr_bytes);
+    direct.resize(bodies.len(), 0);
+    {
+        let global_type_map: rustc_hash::FxHashMap<String, crate::ty::Ty> =
+            global_types.iter().cloned().collect();
+        let devirt_ctx = devirt::DevirtCtx {
+            analysis,
+            witnesses: &witnesses,
+            envs: &envs,
+            fn_thunks: &fn_thunks,
+            global_types: &global_type_map,
+        };
+        for (d, h) in direct.iter_mut().zip(devirt::run_whole_program(&mut bodies, &devirt_ctx, true)) {
+            *d += h;
+        }
+    }
     crate::inline::run(&mut bodies, analysis);
+    for (d, body) in direct.iter_mut().zip(bodies.iter_mut()) {
+        *d += devirt::run_local(body);
+    }
     llvm_backend::elf_link::trim_heap();
     if phase {
         eprintln!("  inline: {} ms", ts.elapsed().as_millis());

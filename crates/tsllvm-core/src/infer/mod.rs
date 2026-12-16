@@ -68,6 +68,10 @@ pub use decl::{ASYNC_ITERATOR, DISPOSE, ITERATOR, TO_PRIMITIVE, field_name, iter
 pub use call::shown_key;
 pub use expr::MATH_INTEGRAL;
 
+/// Hidden field name storing the per-instance prototype object for multi-call
+/// factory constructors (`F.prototype = Proto` inside a factory function).
+pub const INSTANCE_PROTO_FIELD: &str = "@@instance_proto";
+
 pub(crate) fn tag_literal_matching(ty: &Ty, numeric: bool) -> Option<String> {
     match (numeric, ty) {
         (true, Ty::NumSet(ns)) if ns.len() == 1 => Some(ns[0].to_string()),
@@ -511,6 +515,10 @@ pub struct ClassInfo {
     /// instance that has no member of the name itself. A closure in one
     /// takes the instance as its receiver.
     pub proto: Vec<Field>,
+    /// Per-instance prototype slot `(field_index, proto_ty)` for multi-call
+    /// factory constructors whose local `Proto` object is allocated per factory
+    /// invocation (`F.prototype = Proto`).
+    pub instance_proto: Option<(u32, Ty)>,
     /// Fields that are not enumerable: what `Object.defineProperty(this, k,
     /// { value, enumerable: false })` in the constructor put there, and
     /// `Error`'s own `message`, `name` and `cause`, which node keeps off
@@ -873,6 +881,16 @@ impl Analysis {
             let Some(ci) = self.classes.get(&k) else { continue };
             if let Some(f) = ci.proto.iter().find(|f| f.name == name) {
                 return Some((k, f.clone()));
+            }
+            let shadowed = (ci.methods.contains_key(name)
+                && !ci
+                    .abstract_members
+                    .iter()
+                    .any(|s| matches!(s, VSlot::Method(n) if n == name)))
+                || ci.getters.contains_key(name)
+                || ci.setters.contains_key(name);
+            if shadowed {
+                continue;
             }
             if let Some(base) = &ci.base {
                 queue.push_back(base.clone());
@@ -1251,6 +1269,277 @@ impl Analysis {
             }
         }
         Some(IterationProtocol { iterator, next_params, next_rest, step, yielded, returned })
+    }
+
+    /// Whether `ity` is statically proven in this closed world to only ever be
+    /// backed by a `SingleShotGen`-style `[Symbol.iterator]()` returning
+    /// `new SingleShotGen(this)`, so `yield* subject` can yield `subject` once
+    /// and receive the resumed value directly without allocating an iterator or
+    /// step records.
+    pub fn is_single_shot_iterable(&self, ity: &Ty) -> bool {
+        if ity.is_opt()
+            || self.single_shot_classes.is_empty()
+            || self.has_unknown_iter_write
+            || self.iteration_protocol(ity).is_none()
+        {
+            return false;
+        }
+        match ity {
+            Ty::Class(c) => self.class_is_single_shot_iterable(c),
+            Ty::Iface(view) | Ty::Shape(view) => self.view_is_single_shot_iterable(*view),
+            Ty::Fn(sig) => self.fn_is_single_shot_iterable(sig),
+            _ => false,
+        }
+    }
+
+    fn class_is_single_shot_iterable(&self, c: &str) -> bool {
+        let mut targets: Vec<&str> = self
+            .class_order
+            .iter()
+            .map(String::as_str)
+            .filter(|k| Infer::derives_from(self, k, c) && self.instantiated.contains(*k))
+            .collect();
+        if targets.is_empty() {
+            targets.push(c);
+        }
+        targets.into_iter().all(|k| {
+            if self.non_single_shot_iter_classes.contains(k) {
+                return false;
+            }
+            let Some(ci) = self.classes.get(k) else {
+                return false;
+            };
+            if ci.field(ITERATOR).is_some() || ci.getters.contains_key(ITERATOR) {
+                return false;
+            }
+            if let Some(sig) = ci.methods.get(ITERATOR) {
+                return self.single_shot_protos.contains(&sig.ll_name);
+            }
+            if let Some((owner, _)) = self.proto_slot(k, ITERATOR) {
+                return !self.non_single_shot_iter_protos.contains(&owner)
+                    && self.single_shot_protos.contains(&owner);
+            }
+            if ci.instance_proto.is_some() {
+                return self.single_shot_protos.contains(k) || self.single_shot_classes.contains(k);
+            }
+            false
+        })
+    }
+
+    fn view_is_single_shot_iterable(&self, view: u32) -> bool {
+        let Some(sh) = self.shapes.get(view as usize) else {
+            return false;
+        };
+        if sh.field(ITERATOR).is_none() {
+            return false;
+        }
+        // An interface whose only required member is `[Symbol.iterator]`
+        // (e.g. `Iterable<T>`) is satisfied by arrays, sets, maps, strings,
+        // generators, and arbitrary user iterables.
+        if sh.fields.iter().all(|f| f.name == ITERATOR || f.optional || f.ty.is_opt()) {
+            return false;
+        }
+        if self.has_unbranded_non_single_shot_obj
+            && !sh.fields.iter().any(|f| !f.optional && !f.ty.is_opt() && f.name.starts_with("~effect/"))
+        {
+            return false;
+        }
+        let boxed = std::cell::RefCell::default();
+        let assuming = std::cell::RefCell::default();
+        let widened = std::cell::RefCell::default();
+        let viewed = std::cell::RefCell::default();
+        let rel = crate::relation::TypeRelation {
+            a: self,
+            boxed: &boxed,
+            assuming: &assuming,
+            widened: &widened,
+            viewed: &viewed,
+            no_views: true,
+            type_level: false,
+            js_erased: false,
+        };
+        let view_ty = Ty::Iface(view);
+        let any_ty = Arc::new(Ty::Any);
+        let builtins = [
+            Ty::Str,
+            Ty::Array(Arc::clone(&any_ty)),
+            Ty::Set(Arc::clone(&any_ty)),
+            Ty::Map(Arc::clone(&any_ty), Arc::clone(&any_ty)),
+            Ty::Iter(Arc::clone(&any_ty)),
+            Ty::Gen(Arc::clone(&any_ty), Arc::clone(&any_ty), Arc::clone(&any_ty)),
+        ];
+        if builtins.iter().any(|b| rel.satisfies_view(b, view)) {
+            return false;
+        }
+        for cls in &self.non_single_shot_iter_classes {
+            if !self.instantiated.contains(cls) {
+                continue;
+            }
+            let cand = Ty::Class(cls.clone());
+            if crate::relation::discriminants_agree(self, &cand, &view_ty)
+                && rel.satisfies_view(&cand, view)
+            {
+                return false;
+            }
+        }
+        for &sid in &self.non_single_shot_iter_shapes {
+            if sid == view {
+                return false;
+            }
+            let cand = Ty::Shape(sid);
+            if crate::relation::discriminants_agree(self, &cand, &view_ty)
+                && rel.satisfies_view(&cand, view)
+            {
+                return false;
+            }
+        }
+        for proto in &self.non_single_shot_iter_protos {
+            let cand = Ty::Class(proto.clone());
+            if crate::relation::discriminants_agree(self, &cand, &view_ty)
+                && rel.satisfies_view(&cand, view)
+            {
+                return false;
+            }
+        }
+        for name in &self.single_shot_protos {
+            if let Some(sid_str) = name.strip_prefix("shape:")
+                && let Ok(sid) = sid_str.parse::<u32>()
+            {
+                let cand = Ty::Shape(sid);
+                if crate::relation::discriminants_agree(self, &cand, &view_ty)
+                    && rel.satisfies_view(&cand, view)
+                {
+                    return true;
+                }
+                continue;
+            }
+            if self.classes.contains_key(name) {
+                let cand = Ty::Class(name.clone());
+                if crate::relation::discriminants_agree(self, &cand, &view_ty)
+                    && rel.satisfies_view(&cand, view)
+                {
+                    return true;
+                }
+            }
+        }
+        let view_brands: Vec<(&str, Option<&str>)> = sh
+            .fields
+            .iter()
+            .filter(|f| {
+                !f.optional
+                    && !f.ty.is_opt()
+                    && (f.name.starts_with("~effect/")
+                        || matches!(f.ty.inner(), Ty::StrLit(_) | Ty::UniqueSym(_))
+                        || self.shape_tags.contains_key(&(view, f.name.clone())))
+            })
+            .map(|f| {
+                let tag = match f.ty.inner() {
+                    Ty::StrLit(s) => Some(s.as_str()),
+                    _ => self.shape_tags.get(&(view, f.name.clone())).map(String::as_str),
+                };
+                (f.name.as_str(), tag)
+            })
+            .collect();
+        for (brand_name, brand_tag) in view_brands {
+            let shared = self.single_shot_protos.iter().any(|name| {
+                if let Some(sid_str) = name.strip_prefix("shape:")
+                    && let Ok(sid) = sid_str.parse::<u32>()
+                {
+                    let Some(s) = self.shapes.get(sid as usize) else { return false };
+                    let Some((_, f)) = s.field(brand_name) else { return false };
+                    if brand_name.starts_with("~effect/") {
+                        return true;
+                    }
+                    return match brand_tag {
+                        Some(want_tag) => {
+                            let got_tag = match f.ty.inner() {
+                                Ty::StrLit(l) => Some(l.as_str()),
+                                _ => self.shape_tags.get(&(sid, brand_name.to_string())).map(String::as_str),
+                            };
+                            got_tag == Some(want_tag)
+                        }
+                        None => true,
+                    };
+                }
+                if !self.classes.contains_key(name) {
+                    return false;
+                }
+                let Some(got) = self.data_member(&Ty::Class(name.clone()), brand_name) else {
+                    return false;
+                };
+                if brand_name.starts_with("~effect/") {
+                    return true;
+                }
+                match brand_tag {
+                    Some(want_tag) => {
+                        let got_tag = match got.inner() {
+                            Ty::StrLit(l) => Some(l.as_str()),
+                            _ => self.class_tags.get(&(name.clone(), brand_name.to_string())).map(String::as_str),
+                        };
+                        got_tag == Some(want_tag)
+                    }
+                    None => true,
+                }
+            });
+            if shared {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn fn_is_single_shot_iterable(&self, sig: &crate::ty::FnTy) -> bool {
+        if let Some(class) = class_constructed(sig) {
+            if self.static_member(&class, ITERATOR).is_some() {
+                let mut targets: Vec<&str> = self
+                    .class_order
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|k| Infer::derives_from(self, k, &class) && self.instantiated.contains(*k))
+                    .collect();
+                if targets.is_empty() {
+                    targets.push(class.as_str());
+                }
+                return targets.into_iter().all(|k| match self.static_member(k, ITERATOR) {
+                    Some(StaticMember::Method(mkey)) => self.single_shot_protos.contains(&mkey),
+                    Some(StaticMember::Field(owner, _)) => {
+                        self.single_shot_protos.contains(&format!("static_field:{owner}"))
+                    }
+                    _ => false,
+                });
+            }
+            for k in self.class_order.iter().filter(|k| Infer::derives_from(self, k, &class)) {
+                if let Some(member) = self.static_member(k, ITERATOR) {
+                    let ok = match member {
+                        StaticMember::Method(mkey) => self.single_shot_protos.contains(&mkey),
+                        StaticMember::Field(owner, _) => {
+                            self.single_shot_protos.contains(&format!("static_field:{owner}"))
+                        }
+                        StaticMember::Getter(_) => false,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+            if let Some(props) = sig.properties
+                && self.shapes.get(props as usize).is_some_and(|sh| sh.field(ITERATOR).is_some())
+            {
+                return self.view_is_single_shot_iterable(props);
+            }
+            let mut cur = Some(class);
+            while let Some(k) = cur {
+                if let Some(base_sig) = self.class_base_signatures.get(&k)
+                    && let Some(props) = base_sig.properties
+                    && self.shapes.get(props as usize).is_some_and(|sh| sh.field(ITERATOR).is_some())
+                {
+                    return self.view_is_single_shot_iterable(props);
+                }
+                cur = self.classes.get(&k).and_then(|ci| ci.base.clone());
+            }
+            return false;
+        }
+        sig.properties.is_some_and(|props| self.view_is_single_shot_iterable(props))
     }
 
     /// The key a static member's body is typed under, for the member as
@@ -1978,49 +2267,108 @@ impl Analysis {
         if self.viewed.is_empty() {
             return t.clone();
         }
+        self.viewed_ty_opt(t).unwrap_or_else(|| t.clone())
+    }
+
+    fn viewed_ty_opt(&self, t: &Ty) -> Option<Ty> {
         match t {
-            Ty::Shape(i) if self.viewed.contains(i) => Ty::Iface(*i),
-            Ty::Opt(inner, n) => self.viewed_ty(inner).opt_with(*n),
-            Ty::Array(e) => Ty::Array(Arc::new(self.viewed_ty(e))),
-            Ty::ArrayMin(e, minimum) => Ty::ArrayMin(Arc::new(self.viewed_ty(e)), *minimum),
+            Ty::Shape(i) if self.viewed.contains(i) => Some(Ty::Iface(*i)),
+            Ty::Opt(inner, n) => self.viewed_ty_opt(inner).map(|v| v.opt_with(*n)),
+            Ty::Array(e) => self.viewed_ty_opt(e).map(|v| Ty::Array(Arc::new(v))),
+            Ty::ArrayMin(e, minimum) => self.viewed_ty_opt(e).map(|v| Ty::ArrayMin(Arc::new(v), *minimum)),
             Ty::OpenTuple(o) => {
-                let mut head = crate::ty::TupleTy::default();
-                for (i, t) in o.head.iter().enumerate() {
-                    head.push(self.viewed_ty(t), o.head.is_optional(i));
+                let array = self.viewed_ty_opt(&o.array);
+                let rest = self.viewed_ty_opt(&o.rest);
+                let head_changed: Vec<Option<Ty>> = o.head.iter().map(|e| self.viewed_ty_opt(e)).collect();
+                if array.is_none() && rest.is_none() && head_changed.iter().all(Option::is_none) {
+                    return None;
                 }
-                Ty::OpenTuple(Arc::new(crate::ty::OpenTupleTy {
-                    array: self.viewed_ty(&o.array),
+                let mut head = crate::ty::TupleTy::default();
+                for (i, (orig, ch)) in o.head.iter().zip(head_changed).enumerate() {
+                    head.push(ch.unwrap_or_else(|| orig.clone()), o.head.is_optional(i));
+                }
+                Some(Ty::OpenTuple(Arc::new(crate::ty::OpenTupleTy {
+                    array: array.unwrap_or_else(|| o.array.clone()),
                     head,
-                    rest: self.viewed_ty(&o.rest),
+                    rest: rest.unwrap_or_else(|| o.rest.clone()),
                     min_len: o.min_len,
-                }))
+                })))
             }
-            Ty::Indexed { object, value } => Ty::Indexed {
-                object: Arc::new(self.viewed_ty(object)), value: Arc::new(self.viewed_ty(value)),
-            },
-            Ty::Dict(e) => Ty::Dict(Arc::new(self.viewed_ty(e))),
-            Ty::Set(e) => Ty::Set(Arc::new(self.viewed_ty(e))),
-            Ty::Promise(e) => Ty::Promise(Arc::new(self.viewed_ty(e))),
-            Ty::Iter(e) => Ty::Iter(Arc::new(self.viewed_ty(e))),
-            Ty::Gen(e, r, n) => Ty::Gen(Arc::new(self.viewed_ty(e)), Arc::new(self.viewed_ty(r)), Arc::new(self.viewed_ty(n))),
-            Ty::AsyncGen(e) => Ty::AsyncGen(Arc::new(self.viewed_ty(e))),
-            Ty::Map(k, v) => Ty::Map(Arc::new(self.viewed_ty(k)), Arc::new(self.viewed_ty(v))),
+            Ty::Indexed { object, value } => {
+                let o = self.viewed_ty_opt(object);
+                let v = self.viewed_ty_opt(value);
+                if o.is_none() && v.is_none() {
+                    return None;
+                }
+                Some(Ty::Indexed {
+                    object: Arc::new(o.unwrap_or_else(|| (**object).clone())),
+                    value: Arc::new(v.unwrap_or_else(|| (**value).clone())),
+                })
+            }
+            Ty::Dict(e) => self.viewed_ty_opt(e).map(|v| Ty::Dict(Arc::new(v))),
+            Ty::Set(e) => self.viewed_ty_opt(e).map(|v| Ty::Set(Arc::new(v))),
+            Ty::Promise(e) => self.viewed_ty_opt(e).map(|v| Ty::Promise(Arc::new(v))),
+            Ty::Iter(e) => self.viewed_ty_opt(e).map(|v| Ty::Iter(Arc::new(v))),
+            Ty::Gen(e, r, n) => {
+                let e2 = self.viewed_ty_opt(e);
+                let r2 = self.viewed_ty_opt(r);
+                let n2 = self.viewed_ty_opt(n);
+                if e2.is_none() && r2.is_none() && n2.is_none() {
+                    return None;
+                }
+                Some(Ty::Gen(
+                    Arc::new(e2.unwrap_or_else(|| (**e).clone())),
+                    Arc::new(r2.unwrap_or_else(|| (**r).clone())),
+                    Arc::new(n2.unwrap_or_else(|| (**n).clone())),
+                ))
+            }
+            Ty::AsyncGen(e) => self.viewed_ty_opt(e).map(|v| Ty::AsyncGen(Arc::new(v))),
+            Ty::Map(k, v) => {
+                let k2 = self.viewed_ty_opt(k);
+                let v2 = self.viewed_ty_opt(v);
+                if k2.is_none() && v2.is_none() {
+                    return None;
+                }
+                Some(Ty::Map(
+                    Arc::new(k2.unwrap_or_else(|| (**k).clone())),
+                    Arc::new(v2.unwrap_or_else(|| (**v).clone())),
+                ))
+            }
             Ty::Tuple(items) => {
+                let changed: Vec<Option<Ty>> = items.as_slice().iter().map(|e| self.viewed_ty_opt(e)).collect();
+                if changed.iter().all(Option::is_none) {
+                    return None;
+                }
                 let mut out = crate::ty::TupleTy::default();
                 let required = items.required_count();
-                for (i, e) in items.as_slice().iter().enumerate() {
-                    out.push(self.viewed_ty(e), i >= required);
+                for (i, (orig, ch)) in items.as_slice().iter().zip(changed).enumerate() {
+                    out.push(ch.unwrap_or_else(|| orig.clone()), i >= required);
                 }
-                Ty::Tuple(out)
+                Some(Ty::Tuple(out))
             }
             Ty::Fn(f) => {
+                let params_ch: Vec<Option<Ty>> = f.params.iter().map(|p| self.viewed_ty_opt(p)).collect();
+                let ret_ch = self.viewed_ty_opt(&f.ret);
+                let this_ch = f.this_param.as_ref().and_then(|t| self.viewed_ty_opt(t));
+                if ret_ch.is_none() && this_ch.is_none() && params_ch.iter().all(Option::is_none) {
+                    return None;
+                }
                 let mut g = (**f).clone();
-                g.params = g.params.iter().map(|p| self.viewed_ty(p)).collect();
-                g.ret = self.viewed_ty(&g.ret);
-                g.this_param = g.this_param.as_ref().map(|t| Arc::new(self.viewed_ty(t)));
-                Ty::Fn(Arc::new(g))
+                g.params = f
+                    .params
+                    .iter()
+                    .zip(params_ch)
+                    .map(|(orig, ch)| ch.unwrap_or_else(|| orig.clone()))
+                    .collect();
+                if let Some(r) = ret_ch {
+                    g.ret = r;
+                }
+                if let Some(tp) = this_ch {
+                    g.this_param = Some(Arc::new(tp));
+                }
+                Some(Ty::Fn(Arc::new(g)))
             }
-            other => other.clone(),
+            _ => None,
         }
     }
 
@@ -2296,6 +2644,20 @@ impl Analysis {
             }
             if let Some(t) = &mut l.this_param {
                 rewrite(&viewed, demoted, t);
+            }
+        }
+        for site in self.factory_sites.values_mut() {
+            for p in &mut site.params {
+                rewrite(&viewed, demoted, p);
+            }
+            rewrite(&viewed, demoted, &mut site.ret_ty);
+            for pre in &mut site.pre_consts {
+                rewrite(&viewed, demoted, &mut pre.ty);
+            }
+            for m in &mut site.members {
+                if let Some(t) = &mut m.ctx_ret {
+                    rewrite(&viewed, demoted, t);
+                }
             }
         }
         for lc in self.local_calls.values_mut() {
@@ -2868,6 +3230,27 @@ impl Analysis {
         s
     }
 
+    /// Resolve a binding symbol (through import aliases and top-level `const`
+    /// re-export aliases) to a specialized prototype-factory call site, if any.
+    pub fn resolve_factory_site(&self, sym: SymbolId) -> Option<&FactorySite> {
+        let mut cur = self.aliased(sym);
+        for _ in 0..16 {
+            if let Some(site) = self.factory_sites.get(&cur) {
+                return Some(site);
+            }
+            if let Some(&next) = self.factory_site_aliases.get(&cur) {
+                let next = self.aliased(next);
+                if next == cur {
+                    break;
+                }
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
     /// Whether `unknown as T` has a reading. What a document holds is strings,
     /// numbers, booleans, `null`, arrays and records, so `T` is readable where
     /// it is made of those and of layouts whose fields are.
@@ -3129,7 +3512,7 @@ pub struct Es5Class {
 }
 
 /// Kind of member installed onto a class prototype from a static object-literal mixin.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MixinMemberKind {
     Method,
     Get,
@@ -3149,6 +3532,85 @@ pub struct MixinMember {
     pub kind: MixinMemberKind,
     /// For Method/Get/Set: the `Function` node id; for Field: the property value expression node id.
     pub node: NodeId,
+}
+
+/// How one static prototype slot on a specialized factory-site class is
+/// initialized at the factory call site.
+#[derive(Clone, Debug)]
+pub enum FactoryProtoSlotInit {
+    /// From a non-method property of the call-site's `argObj`, already evaluated once.
+    SiteProp(String),
+    /// From property `prop_idx` of the factory's `proto_obj` in `proto_file`
+    /// (`nullish_rhs == true` selects the RHS of `options[k] ?? default`).
+    TemplateProp { prop_idx: usize, nullish_rhs: bool },
+    /// Omitted optional `options[k]` with no default: initialized to `undefined`.
+    Undef,
+}
+
+/// One specialized method, getter, or setter installed on a factory-site class.
+#[derive(Clone, Debug)]
+pub struct FactorySiteMember {
+    pub name: String,
+    pub kind: MixinMemberKind,
+    pub file: FileId,
+    /// `Function` or `ArrowFunctionExpression` node id in `file`.
+    pub node: NodeId,
+    /// True if `node` came from the factory/helper template (so `options` and
+    /// pre-`Proto` consts are bound when compiling it).
+    pub from_template: bool,
+    /// Contextual return type hint (e.g. from `checked_lowered`), if any.
+    pub ctx_ret: Option<Ty>,
+    /// True if the function has an explicit return type annotation in source.
+    pub explicit_ret: bool,
+}
+
+/// One pre-`Proto` `const` binding in a prototype factory (e.g. `const opHash = Hash.string(options.op)`).
+#[derive(Clone, Debug)]
+pub struct FactoryPreConst {
+    pub sym: SymbolId,
+    /// `VariableDeclarator` node id in `factory_file`.
+    pub declarator: NodeId,
+    /// Hidden static field name on the specialized class (e.g. `"@@factory_pre$0"`).
+    pub static_field: String,
+    pub ty: Ty,
+}
+
+/// Metadata for one specialized prototype-factory call site (`const f = makeFactory({ ... })`).
+#[derive(Clone, Debug)]
+pub struct FactorySite {
+    pub site_sym: SymbolId,
+    pub declarator: NodeId,
+    pub call: NodeId,
+    pub arg_obj: NodeId,
+    pub site_file: FileId,
+    /// Non-zero scope id isolating all typed AST nodes, `scoped_var_ty`,
+    /// `scoped_repr`, and `scoped_key_names` for this specialization.
+    pub scope: u32,
+    pub class: String,
+    pub factory_file: FileId,
+    pub proto_file: FileId,
+    pub proto_obj: NodeId,
+    pub options_sym: SymbolId,
+    pub proto_options_sym: SymbolId,
+    pub ctor_fn: NodeId,
+    pub ctor_runs: bool,
+    /// Non-method properties of `arg_obj` in source order: `(prop_name, prop_idx_in_arg_obj)`.
+    pub site_props: Vec<(String, usize)>,
+    /// Shape id of `@@factory_options` when any pre-`Proto` const or template
+    /// member reads `options`.
+    pub options_shape: Option<u32>,
+    pub pre_consts: Vec<FactoryPreConst>,
+    pub proto_inits: Vec<(String, FactoryProtoSlotInit)>,
+    pub members: Vec<FactorySiteMember>,
+    /// Bare MIR symbol name (without `@`) of the direct static constructor wrapper.
+    pub wrapper_fn: String,
+    /// Bare MIR symbol name (without `@`) of the closure thunk stored in the site binding.
+    pub thunk_fn: String,
+    pub params: Vec<Ty>,
+    pub min_args: usize,
+    pub rest: bool,
+    pub ret_ty: Ty,
+    pub ret_fn_node: NodeId,
 }
 
 /// What one member of a file module namespace resolves to when viewed through a
@@ -3495,6 +3957,31 @@ pub struct Analysis {
     /// The flag says whether `new` runs the function, which one with an
     /// empty body has nothing to do.
     pub proto_ctors: HashMap<SymbolId, (String, bool)>,
+    /// For multi-call factory constructors (`F.prototype = Proto` inside a
+    /// factory function), maps constructor `SymbolId` to its local `Proto`
+    /// `SymbolId` so closures capturing `F` also capture `Proto` and `new F`
+    /// populates the per-instance `@@instance_proto` slot.
+    pub proto_ctor_proto_sym: HashMap<SymbolId, SymbolId>,
+    /// Structurally detected `SingleShotGen` iterator classes.
+    pub single_shot_classes: HashSet<String>,
+    /// Prototypes, classes, method `ll_name`s, and `shape:<id>` markers proven
+    /// to implement `[Symbol.iterator]()` via `return new <SingleShotGen>(this)`.
+    pub single_shot_protos: HashSet<String>,
+    /// Function AST nodes proven to be `[Symbol.iterator]() { return new <SingleShotGen>(this) }`.
+    pub single_shot_iter_fns: HashSet<NodeId>,
+    /// Classes with a `[Symbol.iterator]` not proven to be single-shot.
+    pub non_single_shot_iter_classes: HashSet<String>,
+    /// Concrete object-literal shapes with a `[Symbol.iterator]` not proven to be single-shot.
+    pub non_single_shot_iter_shapes: HashSet<u32>,
+    /// Prototype-object classes with a `[Symbol.iterator]` not proven to be single-shot.
+    pub non_single_shot_iter_protos: HashSet<String>,
+    /// True if any dynamic/untrackable `[Symbol.iterator]` write was observed.
+    pub has_unknown_iter_write: bool,
+    /// True if an unbranded object literal (no spread, no `~effect/` brand)
+    /// with a non-single-shot or dynamic-symbol `[Symbol.iterator]` was typed
+    /// as `any`/`unknown`/`Record`, disqualifying unbranded views while
+    /// preserving soundness for `~effect/`-branded views.
+    pub has_unbranded_non_single_shot_obj: bool,
     /// The same functions by node, for the `this` their bodies write.
     pub ctor_this: HashMap<NodeId, String>,
     /// The cast around such a function where its `const` casts it, which is
@@ -3514,6 +4001,14 @@ pub struct Analysis {
     pub es5_classes: HashMap<String, Es5Class>,
     /// Members statically mixed onto a class prototype, keyed by `ClassInfo` name.
     pub class_mixins: HashMap<String, Vec<MixinMember>>,
+    /// Specialized prototype-factory call sites, keyed by the site's binding `SymbolId`.
+    pub factory_sites: HashMap<SymbolId, FactorySite>,
+    /// Specialized prototype-factory call sites indexed by `VariableDeclarator` `NodeId`.
+    pub factory_site_decls: HashMap<NodeId, SymbolId>,
+    /// Top-level `const` re-export aliases (`const a = b` / `const a = ns.b`) targeting a factory site.
+    pub factory_site_aliases: HashMap<SymbolId, SymbolId>,
+    /// Deterministic order of specialized prototype-factory call sites.
+    pub factory_site_order: Vec<SymbolId>,
     /// Top-level mixin application calls whose work is lowered statically onto the target class.
     pub mixin_calls: HashSet<NodeId>,
     /// Object literals whose members are compiled directly as members of their target class.
@@ -5545,6 +6040,7 @@ pub struct Infer<'a> {
     /// Shapes are reserved before their body is read; completion can replace
     /// the reservation with a callable or dictionary type.
     instantiations: HashMap<InstantiationKey, Ty>,
+    erased_instantiations: HashMap<InstantiationKey, Ty>,
     /// Active generic interface declarations currently on the instantiation
     /// stack `(file, name, reserved_shape_idx)`, used to detect self-expanding
     /// polymorphic towers (`Foo<T>` -> `Wrap<Foo<T>>` -> `Foo<Wrap<...>>`)
@@ -6551,6 +7047,7 @@ fn typed<'a>(
         pending_instances: Vec::new(),
         return_inference_depth: 0,
         instantiations: HashMap::default(),
+        erased_instantiations: HashMap::default(),
         active_generic_shapes: Vec::new(),
         unifying_shape_ifaces: HashSet::default(),
         instances_open: HashMap::default(),
@@ -6817,6 +7314,17 @@ fn typed<'a>(
     // `ZonedDateTime.toPlainDate`, and this is what that cost. One pass
     // collects everything and the pass below binds against it; the errors it
     // can raise are the ones that pass raises again, so they are dropped.
+    let phase = std::env::var_os("TSLLVM_PHASES").is_some();
+    let mut tp = std::time::Instant::now();
+    let mut mark_phase = |name: &str| {
+        if phase {
+            let ms = tp.elapsed().as_millis();
+            if ms >= 100 {
+                eprintln!("      typed.{name}: {ms} ms");
+            }
+            tp = std::time::Instant::now();
+        }
+    };
     if graph.cycle {
         let quiet = inf.errors.len();
         let taken = inf.taken.clone();
@@ -6878,9 +7386,11 @@ fn typed<'a>(
             }
         }
         inf.lowered_types.clear();
+        inf.erased_instantiations.clear();
         if let Some(c) = &mut inf.checked {
             c.reset_round();
         }
+        mark_phase("cycle_pass1");
     }
     // Dependency-first, so that by the time a file's imports are bound the
     // file they name has had its declarations collected. File at a time and
@@ -6892,6 +7402,7 @@ fn typed<'a>(
     // any class is defined, so a class extending one finds it.
     let sources: Vec<FileId> = graph.order.iter().copied().filter(|f| !graph.unit(*f).declaration).collect();
     inf.prototype_classes(&sources);
+    mark_phase("prototype_classes");
     for f in graph.order.clone() {
         inf.file = f;
         let body = &graph.unit(f).program.body;
@@ -6918,6 +7429,7 @@ fn typed<'a>(
         inf.empties |= inf.has_empty();
     }
     inf.fill_deferred_joins(true);
+    mark_phase("pass2_decls");
     // A `.d.ts` has no bodies to check and nothing to run. Its types are
     // collected above; its values are an error at whichever import reaches
     // for one, which `bind_import` reports against the import rather than
@@ -6979,7 +7491,9 @@ fn typed<'a>(
         inf.resolve_base_expressions();
     }
     inf.prototype_objects();
+    mark_phase("prototype_objects");
     inf.apply_prototype_mixins();
+    mark_phase("apply_prototype_mixins");
     for (cname, mname, file, span) in std::mem::take(&mut inf.pending_iface_methods) {
         let supplied = inf.a.classes.get(&cname).is_some_and(|info| {
             info.methods.contains_key(&mname)
@@ -7020,10 +7534,13 @@ fn typed<'a>(
         inf.settle_static_receivers(&key);
     }
     inf.infer_members();
+    mark_phase("infer_members_1");
     inf.infer_params();
+    mark_phase("infer_params");
     // Re-run once so JS class fields assigned from parameters that
     // `infer_params` just settled can pick up their types.
     inf.infer_members();
+    mark_phase("infer_members_2");
     // Once more, a constructor's unannotated parameters having settled.
     for key in inf.a.class_order.clone() {
         inf.settle_static_receivers(&key);
@@ -7069,7 +7586,11 @@ fn typed<'a>(
             inf.infer_returns(body);
         }
     }
+    mark_phase("infer_returns");
+    inf.infer_factory_site_returns();
+    mark_phase("infer_factory_site_returns");
     inf.settle_own_slots();
+    mark_phase("settle_own_slots");
     // `TSLLVM_NO_CHECKPOINT` reads on past the declarations with errors in
     // them, for measuring how far a package is from compiling: what the
     // bodies would say once the declarations are clean. Like
@@ -7125,7 +7646,10 @@ fn typed<'a>(
     inf.lowered_types.clear();
     inf.described_index.borrow_mut().take();
     inf.each_file(|inf, p| inf.typecheck(p));
+    mark_phase("typecheck");
     inf.tc_proto_accessors();
+    inf.tc_factory_sites();
+    mark_phase("tc_factory_sites");
     // After the bodies, since an alias may name a value's type, `typeof`
     // a `const` that only the pass above has typed.
     inf.each_file(|inf, p| inf.check_aliases(&p.body));
@@ -7149,6 +7673,7 @@ fn typed<'a>(
             break;
         }
     }
+    mark_phase("drain");
     inf.settle_any_receivers();
     Ok(inf)
 }
@@ -7271,11 +7796,19 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
                     tags.push((gname.clone(), lit));
                 }
             }
+            for f in &ci.proto {
+                if !tags.iter().any(|(n, _)| n == &f.name)
+                    && let Some(lit) = discriminant_tag(f.ty.inner())
+                {
+                    tags.push((f.name.clone(), lit));
+                }
+            }
         }
         for (name, lit) in tags {
             inf.a.class_tags.insert((c.clone(), name), lit);
         }
     }
+    inf.detect_single_shot_iterables();
     erase_literal_types(&mut inf.a);
 
     // Tuples borrow the structural-layout machinery, so every tuple type that
@@ -7769,6 +8302,18 @@ fn erase_literal_types(a: &mut Analysis) {
     for l in a.lambdas.values_mut() {
         l.params.iter_mut().for_each(erase_ty);
         erase_ty(&mut l.ret);
+    }
+    for site in a.factory_sites.values_mut() {
+        site.params.iter_mut().for_each(erase_ty);
+        erase_ty(&mut site.ret_ty);
+        for pre in &mut site.pre_consts {
+            erase_ty(&mut pre.ty);
+        }
+        for m in &mut site.members {
+            if let Some(t) = &mut m.ctx_ret {
+                erase_ty(t);
+            }
+        }
     }
     for sh in &mut a.shapes {
         if let Some(value) = &mut sh.index_value { erase_ty(value); }

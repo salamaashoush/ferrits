@@ -3625,7 +3625,7 @@ fn rvalue_names(rv: &RValue, out: &mut Vec<String>, vcalls: &mut Vec<(String, u3
         | RValue::SumRetag { value, .. } => {
             operand_names(value, out);
         }
-        RValue::IfaceNew { value, vtable } => {
+        RValue::IfaceNew { value, vtable, .. } => {
             operand_names(value, out);
             out.push(vtable.trim_start_matches('@').to_string());
         }
@@ -4453,7 +4453,7 @@ pub enum RValue {
     /// A witness over a value, as the pair `{ value, table }` behind a
     /// pointer. The table is a module constant naming that value's type's
     /// methods bound to it, and the release for what it carries.
-    IfaceNew { value: Operand, vtable: String },
+    IfaceNew { value: Operand, vtable: String, on_stack: bool },
     /// The witness of a value through a view, chosen by the layout number
     /// in the value's header: what a method's `this` is, the object it was
     /// called on being any layout that has the members. `ts.view.<shape>`
@@ -4987,7 +4987,10 @@ impl std::fmt::Display for RValue {
             RValue::DescWord(value) => write!(f, "typeof {value}"),
             RValue::DescId(value) => write!(f, "descid {value}"),
             RValue::SumTag(o) => write!(f, "sumtag {o}"),
-            RValue::IfaceNew { value, vtable } => write!(f, "witness {value} : {vtable}"),
+            RValue::IfaceNew { value, vtable, on_stack } => {
+                let frame = if *on_stack { "frame " } else { "" };
+                write!(f, "{frame}witness {value} : {vtable}")
+            }
             RValue::ViewOf { value, view } => write!(f, "view {value} as object#{view}"),
             RValue::Recast { value, from, to } => write!(f, "recast {value} from object#{from} to object#{to}"),
             RValue::IfaceIdentity(o) => write!(f, "witnessed {o}"),

@@ -134,63 +134,161 @@ impl<'a> Infer<'a> {
             for node in sem.nodes().iter() {
                 let AstKind::AssignmentExpression(a) = node.kind() else { continue };
                 let Some(ctor) = self.prototype_write(a) else { continue };
-                let Some((file, declarator, binding, init)) = self.module_const(ctor.proto) else { continue };
-                let proto = self.proto_class(ctor.proto, file, declarator, binding, init);
-                let class = self.unique(&ctor.name);
-                self.a.proto_parents.insert(class.clone(), proto);
-                self.a.class_order.push(class.clone());
-                self.forget_members(&class);
-                self.a.classes.insert(class.clone(), blank_class(class.clone()));
-                self.a.proto_ctors.insert(ctor.sym, (class.clone(), ctor.runs));
-                self.a.ctor_this.insert(ctor.function, class.clone());
-                self.a.prototype_writes.insert(ctor.write);
-                if let Some(init) = ctor.init {
-                    self.a.ctor_inits.insert(init);
+                match ctor.proto {
+                    CtorProto::Sym(proto_sym) => {
+                        if let Some((file, declarator, binding, init)) = self
+                            .module_const(proto_sym)
+                            .or_else(|| self.single_call_iife_const(proto_sym))
+                        {
+                            let proto = self.proto_class(proto_sym, file, declarator, binding, init);
+                            let class = self.unique(&ctor.name);
+                            self.a.proto_parents.insert(class.clone(), proto);
+                            self.a.class_order.push(class.clone());
+                            self.forget_members(&class);
+                            self.a.classes.insert(class.clone(), blank_class(class.clone()));
+                            self.a.proto_ctors.insert(ctor.sym, (class.clone(), ctor.runs));
+                            self.a.ctor_this.insert(ctor.function, class.clone());
+                            self.a.prototype_writes.insert(ctor.write);
+                            if let Some(init) = ctor.init {
+                                self.a.ctor_inits.insert(init);
+                            }
+                            self.proto_plan.ctors.push((f, ctor.function, ctor.init, class));
+                        } else if self.local_factory_proto_const(
+                            proto_sym,
+                            ctor.sym,
+                            ctor.function,
+                            ctor.write,
+                        ) {
+                            let class = self.unique(&ctor.name);
+                            let mut info = blank_class(class.clone());
+                            info.instance_proto = Some((0, Ty::Unknown));
+                            info.hidden.insert(crate::infer::INSTANCE_PROTO_FIELD.to_string());
+                            self.a.class_order.push(class.clone());
+                            self.forget_members(&class);
+                            self.a.classes.insert(class.clone(), info);
+                            self.a.proto_ctors.insert(ctor.sym, (class.clone(), ctor.runs));
+                            self.a.proto_ctor_proto_sym.insert(ctor.sym, proto_sym);
+                            self.a.ctor_this.insert(ctor.function, class.clone());
+                            self.a.prototype_writes.insert(ctor.write);
+                            self.a.es5_skipped_writes.insert(ctor.write);
+                            if let Some(init) = ctor.init {
+                                self.a.ctor_inits.insert(init);
+                            }
+                            self.proto_plan.ctors.push((f, ctor.function, ctor.init, class));
+                        }
+                    }
+                    CtorProto::InlineObj(obj_node) => {
+                        let proto = self.proto_class_inline(&ctor.name, f, ctor.write, obj_node);
+                        let class = self.unique(&ctor.name);
+                        self.a.proto_parents.insert(class.clone(), proto);
+                        self.a.class_order.push(class.clone());
+                        self.forget_members(&class);
+                        self.a.classes.insert(class.clone(), blank_class(class.clone()));
+                        self.a.proto_ctors.insert(ctor.sym, (class.clone(), ctor.runs));
+                        self.a.ctor_this.insert(ctor.function, class.clone());
+                        self.a.prototype_writes.insert(ctor.write);
+                        if let Some(init) = ctor.init {
+                            self.a.ctor_inits.insert(init);
+                        }
+                        self.proto_plan.ctors.push((f, ctor.function, ctor.init, class));
+                    }
                 }
-                self.proto_plan.ctors.push((f, ctor.function, ctor.init, class));
             }
             for node in sem.nodes().iter() {
                 let AstKind::VariableDeclarator(d) = node.kind() else { continue };
                 let (BindingPattern::BindingIdentifier(id), Some(init)) = (&d.id, &d.init) else { continue };
                 let Expression::CallExpression(call) = crate::infer::cast_inner(init) else { continue };
-                let Some(class) = self.class_iife(call) else { continue };
                 let Some(local) = id.symbol_id.get() else { continue };
                 let sym = self.global_sym(local);
-                self.a.ctor_values.insert(sym, class.clone());
-                self.a.class_inits.insert(call.node_id(), class);
+                match self.class_iife(call) {
+                    Some(IifeCtor::Pure(class)) => {
+                        self.a.ctor_values.insert(sym, class.clone());
+                        self.a.class_inits.insert(call.node_id(), class);
+                    }
+                    Some(IifeCtor::Runs { class, runs, ret_cast }) => {
+                        self.a.proto_ctors.insert(sym, (class, runs));
+                        if let Some(rc) = ret_cast {
+                            self.a.ctor_inits.insert(rc);
+                        }
+                        let outer = init.without_parentheses().node_id();
+                        if outer != call.node_id() {
+                            self.a.ctor_inits.insert(outer);
+                        }
+                    }
+                    None => {}
+                }
             }
         }
     }
 
     /// `(function () { function F() {} F.prototype = P; return F })()`, or
     /// the same with an arrow or a `const F = function`: a call that defines
-    /// one constructor function, sets its prototype and answers it, which is
-    /// its class and nothing else.
-    fn class_iife(&self, call: &'a CallExpression<'a>) -> Option<String> {
+    /// one constructor function, sets its prototype and answers it. Returns
+    /// `IifeCtor::Pure` when the IIFE has no other statements or `proto_objects`
+    /// (so codegen may skip running it), and `IifeCtor::Runs` when the IIFE
+    /// defines prototype objects or helpers that must execute at module load.
+    fn class_iife(&self, call: &'a CallExpression<'a>) -> Option<IifeCtor> {
         if !call.arguments.is_empty() {
             return None;
         }
         let statements = match call.callee.without_parentheses() {
-            Expression::FunctionExpression(f) if f.params.items.is_empty() && !f.r#async && !f.generator => &f.body.as_ref()?.statements,
-            Expression::ArrowFunctionExpression(f) if f.params.items.is_empty() && !f.r#async => match &f.body {
-                ArrowFunctionBody::FunctionBody(b) => &b.statements,
-                _ => return None,
-            },
+            Expression::FunctionExpression(f)
+                if f.params.items.is_empty() && f.params.rest.is_none() && !f.r#async && !f.generator =>
+            {
+                &f.body.as_ref()?.statements
+            }
+            Expression::ArrowFunctionExpression(f)
+                if f.params.items.is_empty() && f.params.rest.is_none() && !f.r#async =>
+            {
+                match &f.body {
+                    ArrowFunctionBody::FunctionBody(b) => &b.statements,
+                    _ => return None,
+                }
+            }
             _ => return None,
         };
         let (Statement::ReturnStatement(r), rest) = statements.split_last()? else { return None };
-        let Expression::Identifier(answered) = crate::infer::cast_inner(r.argument.as_ref()?) else { return None };
+        let r_arg = r.argument.as_ref()?;
+        let Expression::Identifier(answered) = crate::infer::cast_inner(r_arg) else { return None };
         let sym = self.sym_of(answered)?;
-        let (class, _) = self.a.proto_ctors.get(&sym)?;
+        let (class, runs) = self.a.proto_ctors.get(&sym)?;
+        let runs = *runs;
         let only_it = rest.iter().all(|st| match st {
             Statement::FunctionDeclaration(f) => f.id.as_ref().is_some_and(|id| id.name == answered.name),
             Statement::VariableDeclaration(v) => v.declarations.iter().all(|d| {
-                matches!(&d.id, BindingPattern::BindingIdentifier(id) if id.name == answered.name)
+                !self.a.proto_objects.contains_key(&d.node_id())
+                    && matches!(&d.id, BindingPattern::BindingIdentifier(id) if id.name == answered.name)
             }),
-            Statement::ExpressionStatement(e) => self.a.prototype_writes.contains(&e.expression.without_parentheses().node_id()),
+            Statement::ExpressionStatement(e) => {
+                let expr_id = e.expression.without_parentheses().node_id();
+                self.a.prototype_writes.contains(&expr_id) && !self.a.proto_objects.contains_key(&expr_id)
+            }
             _ => false,
         });
-        only_it.then(|| class.clone())
+        if only_it {
+            return Some(IifeCtor::Pure(class.clone()));
+        }
+        let unit = self.graph.unit(self.file);
+        let call_local = unit.local_node_id(call.node_id())?;
+        let nodes = unit.semantic.nodes();
+        if nodes.ancestor_ids(call_local).any(|anc| {
+            matches!(
+                nodes.kind(anc),
+                AstKind::Function(_)
+                    | AstKind::ArrowFunctionExpression(_)
+                    | AstKind::Class(_)
+                    | AstKind::ForStatement(_)
+                    | AstKind::ForInStatement(_)
+                    | AstKind::ForOfStatement(_)
+                    | AstKind::WhileStatement(_)
+                    | AstKind::DoWhileStatement(_)
+            )
+        }) {
+            return None;
+        }
+        let r_outer = r_arg.without_parentheses().node_id();
+        let ret_cast = (r_outer != answered.node_id()).then_some(r_outer);
+        Some(IifeCtor::Runs { class: class.clone(), runs, ret_cast })
     }
 
     pub(super) fn prototype_objects(&mut self) {
@@ -241,7 +339,12 @@ impl<'a> Infer<'a> {
                     continue;
                 }
                 let Some(sym) = self.sym_of(p) else { continue };
-                let Some((file, declarator, binding, init)) = self.module_const(sym) else { continue };
+                let Some((file, declarator, binding, init)) = self
+                    .module_const(sym)
+                    .or_else(|| self.single_call_iife_const(sym))
+                else {
+                    continue;
+                };
                 let proto = self.proto_class(sym, file, declarator, binding, init);
                 let cw = self.created_writes(at, descriptors);
                 sites.push(Site {
@@ -267,17 +370,17 @@ impl<'a> Infer<'a> {
             // keeps the interface's exact field type (`Array<Fn> | undefined`)
             // rather than widening to `unknown` (which would copy arrays on
             // every view read and lose in-place `.push(...)` mutations).
-            let declared_ret: Option<Ty> = init.and_then(|init_node| {
-                let local = self.graph.unit(file).local_node_id(init_node)?;
-                let span = self.sem().nodes().kind(local).span();
-                let ty = self.checked_lowered(init_node, span)?;
-                match ty.inner() {
-                    Ty::Fn(sig) if sig.construct => Some(sig.ret.clone()),
-                    _ => None,
-                }
-            });
+            let declared_ret: Option<Ty> = self.declared_ctor_ret(file, function, init);
             let mut absent = false;
             let mut fields = Vec::new();
+            if self.a.classes[&class].instance_proto.is_some() {
+                fields.push(Field {
+                    optional: false,
+                    name: crate::infer::INSTANCE_PROTO_FIELD.to_string(),
+                    ty: Ty::Unknown,
+                    repr: Repr::F64,
+                });
+            }
             for w in self.constructor_writes(function) {
                 absent |= !w.always;
                 let base = if matches!(w.ty, Ty::Undef | Ty::Null | Ty::Never) {
@@ -296,6 +399,7 @@ impl<'a> Infer<'a> {
             }
             self.a.classes.get_mut(&class).expect("registered").fields = fields;
         }
+        self.specialize_prototype_factories();
         let mut protos = std::mem::take(&mut self.proto_plan.protos);
         // One class per prototype and set of own properties, which is what
         // an engine's hidden class is: the objects one factory makes share
@@ -400,7 +504,7 @@ impl<'a> Infer<'a> {
                 }
                 None => {
                     if let Some((psym, pfile, pdecl, pbinding, pinit)) = self.helper_proto_parent(init) {
-                        let parent_class = match protos.iter().find(|(s, ..)| *s == psym) {
+                        let parent_class = match protos.iter().find(|(s, ..)| *s == Some(psym)) {
                             Some((_, existing, ..)) => existing.clone(),
                             None => {
                                 let created = self.proto_class(psym, pfile, pdecl, pbinding, pinit);
@@ -455,7 +559,7 @@ impl<'a> Infer<'a> {
                                 && let Some(psym) = self.sym_of(p_id)
                                 && let Some((pfile, pdecl, pbinding, pinit)) = self.module_const(psym)
                             {
-                                let parent_class = match protos.iter().find(|(s, ..)| *s == psym) {
+                                let parent_class = match protos.iter().find(|(s, ..)| *s == Some(psym)) {
                                     Some((_, existing, ..)) => existing.clone(),
                                     None => {
                                         let created = self.proto_class(psym, pfile, pdecl, pbinding, pinit);
@@ -525,12 +629,16 @@ impl<'a> Infer<'a> {
                     slots
                 }
             };
+            let reads_args = self.proto_object_reads_arguments(init, 0);
             let adjusted: Vec<(String, Ty)> = slots
                 .into_iter()
                 .map(|(name, ty)| {
                     let ty = match ty {
                         Ty::Fn(sig) => {
                             let mut sig = method_receiver(Arc::unwrap_or_clone(sig));
+                            if reads_args.contains(&name) {
+                                sig.rest = super::argument_tail(&mut sig.params, sig.rest, true);
+                            }
                             // A shared base prototype whose `[Symbol.iterator]()` returns
                             // `new SingleShotGen(this)` (e.g. Option/Result `CommonProto`)
                             // binds `T` to the prototype's own shape, which lacks subclass
@@ -600,6 +708,7 @@ impl<'a> Infer<'a> {
             let target_idx = cs.explicit_target.or_else(|| self.enclosing_target_shape(cs.declarator, false));
             self.align_proto_variance_brands(&cs.class, &cs.proto, target_idx);
         }
+        self.align_factory_site_brands();
     }
 
     /// Align `~effect/*` variance-object brand slots inherited from `proto_parent`
@@ -701,6 +810,72 @@ impl<'a> Infer<'a> {
     /// Extract literal property types (string/boolean/integer literals, including
     /// those spread from module-level `const` object literals like `...Proto` in
     /// `ProtoUtc`/`ProtoZoned`) from a prototype object literal initializer.
+    /// Collect names of function properties on a prototype object literal (or
+    /// spread base prototype constants) whose body reads `arguments`.
+    /// `checked_properties` returns `tsc`'s declared 0-arg signature for those
+    /// methods (e.g. `pipe() { return pipeArguments(this, arguments) }`), so
+    /// without appending the synthetic rest tail (`argument_tail`) any witness
+    /// call or proto-slot init drops all call arguments.
+    fn proto_object_reads_arguments(&mut self, init: NodeId, depth: u8) -> HashSet<String> {
+        let mut out: HashSet<String> = HashSet::default();
+        if depth > 4 {
+            return out;
+        }
+        let unit = self.graph.unit(self.file);
+        let Some(local) = unit.local_node_id(init) else {
+            return out;
+        };
+        let obj = match unit.semantic.nodes().kind(local) {
+            AstKind::ObjectExpression(obj) => obj,
+            AstKind::CallExpression(c) if is_object_define_properties(c) => {
+                if let Some(Expression::ObjectExpression(o)) = c
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .map(|e| e.without_parentheses())
+                {
+                    o
+                } else {
+                    return out;
+                }
+            }
+            _ => return out,
+        };
+        for prop in &obj.properties {
+            match prop {
+                ObjectPropertyKind::SpreadProperty(sp) => {
+                    if let Expression::Identifier(id) = crate::infer::cast_inner(&sp.argument)
+                        && let Some(sym) = self.sym_of(id)
+                        && let Some((pfile, _, _, pinit)) = self
+                            .module_const(self.a.aliased(sym))
+                            .or_else(|| self.single_call_iife_const(self.a.aliased(sym)))
+                    {
+                        let save = self.file;
+                        self.file = pfile;
+                        let spread_reads = self.proto_object_reads_arguments(pinit, depth + 1);
+                        self.file = save;
+                        out.extend(spread_reads);
+                    }
+                }
+                ObjectPropertyKind::ObjectProperty(p) if p.kind == PropertyKind::Init => {
+                    let Some(name) = self.key_name(&p.key) else {
+                        continue;
+                    };
+                    if let Expression::FunctionExpression(f) = crate::infer::cast_inner(&p.value)
+                        && let Some(b) = &f.body
+                        && LamBody::Block(b).reads_arguments()
+                    {
+                        out.insert(name);
+                    } else {
+                        out.remove(&name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     fn proto_object_literals(&mut self, init: NodeId, depth: u8) -> HashMap<String, Ty> {
         let mut out: HashMap<String, Ty> = HashMap::default();
         if depth > 4 {
@@ -718,7 +893,9 @@ impl<'a> Infer<'a> {
                 ObjectPropertyKind::SpreadProperty(sp) => {
                     if let Expression::Identifier(id) = crate::infer::cast_inner(&sp.argument)
                         && let Some(sym) = self.sym_of(id)
-                        && let Some((pfile, _, _, pinit)) = self.module_const(self.a.aliased(sym))
+                        && let Some((pfile, _, _, pinit)) = self
+                            .module_const(self.a.aliased(sym))
+                            .or_else(|| self.single_call_iife_const(self.a.aliased(sym)))
                     {
                         let save = self.file;
                         self.file = pfile;
@@ -1118,7 +1295,7 @@ impl<'a> Infer<'a> {
         binding: NodeId,
         init: NodeId,
     ) -> String {
-        if let Some((_, class, ..)) = self.proto_plan.protos.iter().find(|(s, ..)| *s == sym) {
+        if let Some((_, class, ..)) = self.proto_plan.protos.iter().find(|(s, ..)| *s == Some(sym)) {
             return class.clone();
         }
         let class = self.unique(&format!("{}.prototype", self.graph.symbol_name(sym)));
@@ -1127,11 +1304,84 @@ impl<'a> Infer<'a> {
         self.a.class_order.push(class.clone());
         self.forget_members(&class);
         self.a.classes.insert(class.clone(), blank_class(class.clone()));
-        self.proto_plan.protos.push((sym, class.clone(), file, binding, init));
+        self.proto_plan.protos.push((Some(sym), class.clone(), file, binding, init));
         class
     }
 
-    /// `F.prototype = P` with `F` a function this file binds and `P` a name:
+    /// A prototype class for an inline object-literal assignment
+    /// (`Stream.prototype = { ... }`) at module top level or inside a
+    /// single-call module IIFE.
+    fn proto_class_inline(
+        &mut self,
+        name: &str,
+        file: FileId,
+        write_node: NodeId,
+        obj_node: NodeId,
+    ) -> String {
+        let class = self.unique(&format!("{name}.prototype"));
+        self.a.proto_objects.insert(write_node, class.clone());
+        self.a.class_order.push(class.clone());
+        self.forget_members(&class);
+        self.a.classes.insert(class.clone(), blank_class(class.clone()));
+        self.proto_plan.protos.push((None, class.clone(), file, obj_node, obj_node));
+        class
+    }
+
+    /// Resolve a constructor's declared instance return type from its outer
+    /// cast node (`init`), or from the enclosing `VariableDeclarator`'s
+    /// explicit type annotation when `init` is `as any`.
+    fn declared_ctor_ret(&mut self, file: FileId, function: NodeId, init: Option<NodeId>) -> Option<Ty> {
+        if let Some(init_node) = init
+            && let Some(local) = self.graph.unit(file).local_node_id(init_node)
+        {
+            let span = self.graph.unit(file).semantic.nodes().kind(local).span();
+            if let Some(ty) = self.checked_lowered(init_node, span)
+                && let Ty::Fn(sig) = ty.inner()
+                && sig.construct
+            {
+                return Some(sig.ret.clone());
+            }
+        }
+        let local_fn = self.graph.unit(file).local_node_id(function)?;
+        let nodes = self.graph.unit(file).semantic.nodes();
+        let mut declarator = None;
+        for anc in nodes.ancestor_ids(local_fn) {
+            match nodes.kind(anc) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSNonNullExpression(_) => continue,
+                AstKind::VariableDeclarator(d) => {
+                    declarator = Some(d);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let d = declarator?;
+        let ann = d.type_annotation.as_ref()?;
+        if let BindingPattern::BindingIdentifier(id) = &d.id
+            && let Some(ty) = self.checked_lowered(id.node_id(), id.span)
+            && let Ty::Fn(sig) = ty.inner()
+            && sig.construct
+        {
+            return Some(sig.ret.clone());
+        }
+        let mark = self.error_mark();
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let ty = self.resolve(&ann.type_annotation);
+        if self.error_mark() != mark {
+            self.rollback_errors(mark);
+        }
+        self.quiet = quiet;
+        match ty.inner() {
+            Ty::Fn(sig) if sig.construct => Some(sig.ret.clone()),
+            _ => None,
+        }
+    }
+
+    /// `F.prototype = P` with `F` a function this file binds and `P` a name
+    /// or an inline object literal at module top level / single-call IIFE:
     /// a function expression a `const` holds, however it is cast, or a
     /// declared function with nothing in its body.
     fn prototype_write(&self, a: &'a AssignmentExpression<'a>) -> Option<Ctor> {
@@ -1140,11 +1390,21 @@ impl<'a> Infer<'a> {
         }
         let AssignmentTarget::StaticMemberExpression(m) = &a.left else { return None };
         let Expression::Identifier(f) = &m.object else { return None };
-        let Expression::Identifier(p) = a.right.without_parentheses() else { return None };
         if m.property.name != "prototype" {
             return None;
         }
         let sem = self.sem();
+        let proto = match crate::infer::cast_inner(&a.right) {
+            Expression::Identifier(p) => CtorProto::Sym(self.sym_of(p)?),
+            Expression::ObjectExpression(o) => {
+                let a_local = self.graph.unit(self.file).local_node_id(a.node_id())?;
+                if !is_top_level_or_single_call_iife(sem.nodes(), a_local) {
+                    return None;
+                }
+                CtorProto::InlineObj(o.node_id())
+            }
+            _ => return None,
+        };
         let local = sem.scoping().get_reference(f.reference_id.get()?).symbol_id()?;
         let declared = sem.scoping().symbol_declaration(local);
         let (function, init) = match sem.nodes().kind(declared) {
@@ -1180,8 +1440,163 @@ impl<'a> Infer<'a> {
             function: function.node_id(),
             init,
             write: a.node_id(),
-            proto: self.sym_of(p)?,
+            proto,
         })
+    }
+
+    /// A `const` declared directly inside a 0-param, 0-arg single-call module
+    /// IIFE with no enclosing function, arrow, class, or loop up to `Program`.
+    fn single_call_iife_const(&self, sym: SymbolId) -> Option<(FileId, NodeId, NodeId, NodeId)> {
+        let i = sym.index();
+        let (file, unit) = self.graph.units.iter().enumerate().rev().find(|(_, u)| i >= u.sym_base)?;
+        let local = SymbolId::from_usize(i - unit.sym_base);
+        let scoping = unit.semantic.scoping();
+        if local.index() >= scoping.symbols_len() {
+            return None;
+        }
+        let nodes = unit.semantic.nodes();
+        let declared = scoping.symbol_declaration(local);
+        let AstKind::VariableDeclarator(d) = nodes.kind(declared) else { return None };
+        let AstKind::VariableDeclaration(v) = nodes.parent_kind(declared) else { return None };
+        if v.kind != VariableDeclarationKind::Const {
+            return None;
+        }
+        let decl_node = nodes.parent_id(declared);
+        let body_node = nodes.parent_id(decl_node);
+        if !matches!(nodes.kind(body_node), AstKind::FunctionBody(_)) {
+            return None;
+        }
+        let fn_node = nodes.parent_id(body_node);
+        if !is_single_call_module_iife(nodes, fn_node) {
+            return None;
+        }
+        let BindingPattern::BindingIdentifier(id) = &d.id else { return None };
+        let init = crate::infer::cast_inner(d.init.as_ref()?);
+        Some((file as FileId, d.node_id(), id.node_id(), init.node_id()))
+    }
+
+    /// Multi-call factory constructor check: `const Proto = ...; const F = function...;
+    /// F.prototype = Proto;` inside the same enclosing function `E`, where `F`
+    /// never escapes `E` except as the direct callee of `new F(...)` and `F`
+    /// has no valued `return` statement.
+    fn local_factory_proto_const(
+        &self,
+        proto_sym: SymbolId,
+        ctor_sym: SymbolId,
+        ctor_fn: NodeId,
+        write_node: NodeId,
+    ) -> bool {
+        let unit = self.graph.unit(self.file);
+        let proto_owner = self.graph.units.iter().enumerate().rev().find(|(_, u)| proto_sym.index() >= u.sym_base);
+        if proto_owner.is_none_or(|(f, _)| f as FileId != self.file) {
+            return false;
+        }
+        let ctor_owner = self.graph.units.iter().enumerate().rev().find(|(_, u)| ctor_sym.index() >= u.sym_base);
+        if ctor_owner.is_none_or(|(f, _)| f as FileId != self.file) {
+            return false;
+        }
+        let proto_local = SymbolId::from_usize(proto_sym.index() - unit.sym_base);
+        let ctor_local = SymbolId::from_usize(ctor_sym.index() - unit.sym_base);
+        let scoping = unit.semantic.scoping();
+        if proto_local.index() >= scoping.symbols_len() || ctor_local.index() >= scoping.symbols_len() {
+            return false;
+        }
+        let nodes = unit.semantic.nodes();
+        let proto_decl = scoping.symbol_declaration(proto_local);
+        let AstKind::VariableDeclarator(proto_d) = nodes.kind(proto_decl) else { return false };
+        if proto_d.init.is_none() {
+            return false;
+        }
+        let AstKind::VariableDeclaration(proto_v) = nodes.parent_kind(proto_decl) else { return false };
+        if proto_v.kind != VariableDeclarationKind::Const {
+            return false;
+        }
+        let proto_v_node = nodes.parent_id(proto_decl);
+        let body_node = nodes.parent_id(proto_v_node);
+        if !matches!(nodes.kind(body_node), AstKind::FunctionBody(_)) {
+            return false;
+        }
+        let enclosing_fn = nodes.parent_id(body_node);
+        if !matches!(
+            nodes.kind(enclosing_fn),
+            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
+        ) {
+            return false;
+        }
+        // `ctor_sym` and `write_node` must belong to the same enclosing function `E`
+        // and not sit inside a loop or nested function inside `E`.
+        let ctor_decl = scoping.symbol_declaration(ctor_local);
+        let Some(write_local) = unit.local_node_id(write_node) else { return false };
+        let same_top_fn = |start: NodeId| -> bool {
+            for anc in nodes.ancestor_ids(start) {
+                if anc == enclosing_fn {
+                    return true;
+                }
+                match nodes.kind(anc) {
+                    AstKind::Function(_)
+                    | AstKind::ArrowFunctionExpression(_)
+                    | AstKind::Class(_)
+                    | AstKind::ForStatement(_)
+                    | AstKind::ForInStatement(_)
+                    | AstKind::ForOfStatement(_)
+                    | AstKind::WhileStatement(_)
+                    | AstKind::DoWhileStatement(_) => return false,
+                    _ => {}
+                }
+            }
+            false
+        };
+        if !same_top_fn(ctor_decl) || !same_top_fn(write_local) {
+            return false;
+        }
+        // Escape check: every reference to `ctor_sym` must be either the LHS
+        // object of `write_node` or the direct callee of a `NewExpression`
+        // inside `E` (including closures nested inside `E`).
+        let AstKind::AssignmentExpression(write_assign) = nodes.kind(write_local) else { return false };
+        let write_lhs_ref = match &write_assign.left {
+            AssignmentTarget::StaticMemberExpression(m) => match m.object.without_parentheses() {
+                Expression::Identifier(id) => id.reference_id.get(),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(write_lhs_ref) = write_lhs_ref else { return false };
+        for &ref_id in scoping.get_resolved_reference_ids(ctor_local) {
+            if ref_id == write_lhs_ref {
+                continue;
+            }
+            let ref_node = scoping.get_reference(ref_id).node_id();
+            if !nodes.ancestor_ids(ref_node).any(|anc| anc == enclosing_fn) {
+                return false;
+            }
+            let mut is_new_callee = false;
+            for anc in nodes.ancestor_ids(ref_node) {
+                match nodes.kind(anc) {
+                    AstKind::ParenthesizedExpression(_) => continue,
+                    AstKind::NewExpression(ne) => {
+                        if let Expression::Identifier(id) = ne.callee.without_parentheses()
+                            && id.reference_id.get() == Some(ref_id)
+                        {
+                            is_new_callee = true;
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if !is_new_callee {
+                return false;
+            }
+        }
+        // Constructor body must have no `ReturnStatement` with `argument.is_some()`.
+        let Some(ctor_fn_local) = unit.local_node_id(ctor_fn) else { return false };
+        let AstKind::Function(f) = nodes.kind(ctor_fn_local) else { return false };
+        if let Some(body) = &f.body
+            && fn_body_has_valued_return(body)
+        {
+            return false;
+        }
+        true
     }
 
     /// What a constructor function writes onto `this` in its own body, each
@@ -2815,14 +3230,24 @@ struct ProtoAccessor {
 /// What the first pass found for the second to lay out.
 #[derive(Default)]
 pub(super) struct Plan {
-    /// Prototype objects: the binding, the class of its slots, and where it
-    /// is declared.
-    protos: Vec<(SymbolId, String, FileId, NodeId, NodeId)>,
+    /// Prototype objects: optional binding symbol (`None` for inline
+    /// `F.prototype = { ... }`), the class of its slots, and where it is declared.
+    protos: Vec<(Option<SymbolId>, String, FileId, NodeId, NodeId)>,
     /// Constructor functions: the file, the function's node, optional outer cast
     /// node, and its class.
     ctors: Vec<(FileId, NodeId, Option<NodeId>, String)>,
     /// Prototype descriptor accessors to type-check once bodies are walked.
     accessors: Vec<(String, ProtoAccessor)>,
+}
+
+enum CtorProto {
+    Sym(SymbolId),
+    InlineObj(NodeId),
+}
+
+enum IifeCtor {
+    Pure(String),
+    Runs { class: String, runs: bool, ret_cast: Option<NodeId> },
 }
 
 /// A function whose `prototype` is set to a prototype object.
@@ -2834,7 +3259,7 @@ struct Ctor {
     /// The initialiser around the function where it is cast.
     init: Option<NodeId>,
     write: NodeId,
-    proto: SymbolId,
+    proto: CtorProto,
 }
 
 /// One place an object is made out of a prototype.
@@ -2859,6 +3284,7 @@ struct Site {
 }
 
 /// One property a program writes onto a created object.
+#[derive(Clone)]
 struct Write {
     name: String,
     ty: Ty,
@@ -2866,4 +3292,4259 @@ struct Write {
     lit: Option<Ty>,
     span: Span,
     always: bool,
+}
+
+/// Whether `fn_local` is a 0-param, non-async, non-generator function or arrow
+/// expression that is the direct callee of a 0-arg `CallExpression` with no
+/// enclosing function, arrow, class, or loop up to `Program`.
+fn is_single_call_module_iife(nodes: &oxc_semantic::AstNodes<'_>, fn_local: NodeId) -> bool {
+    let fn_node_id = match nodes.kind(fn_local) {
+        AstKind::Function(f)
+            if f.params.items.is_empty()
+                && f.params.rest.is_none()
+                && !f.r#async
+                && !f.generator =>
+        {
+            f.node_id()
+        }
+        AstKind::ArrowFunctionExpression(f)
+            if f.params.items.is_empty() && f.params.rest.is_none() && !f.r#async =>
+        {
+            f.node_id()
+        }
+        _ => return false,
+    };
+    let mut call_local = None;
+    for anc in nodes.ancestor_ids(fn_local) {
+        match nodes.kind(anc) {
+            AstKind::ParenthesizedExpression(_) => continue,
+            AstKind::CallExpression(call)
+                if call.arguments.is_empty()
+                    && call.callee.without_parentheses().node_id() == fn_node_id =>
+            {
+                call_local = Some(anc);
+                break;
+            }
+            _ => return false,
+        }
+    }
+    let Some(call_local) = call_local else { return false };
+    !nodes.ancestor_ids(call_local).any(|anc| {
+        matches!(
+            nodes.kind(anc),
+            AstKind::Function(_)
+                | AstKind::ArrowFunctionExpression(_)
+                | AstKind::Class(_)
+                | AstKind::ForStatement(_)
+                | AstKind::ForInStatement(_)
+                | AstKind::ForOfStatement(_)
+                | AstKind::WhileStatement(_)
+                | AstKind::DoWhileStatement(_)
+        )
+    })
+}
+
+/// Whether `at` sits at module top level or directly inside a single-call
+/// module IIFE (with no enclosing loop or other function).
+fn is_top_level_or_single_call_iife(nodes: &oxc_semantic::AstNodes<'_>, at: NodeId) -> bool {
+    for anc in nodes.ancestor_ids(at) {
+        match nodes.kind(anc) {
+            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => {
+                return is_single_call_module_iife(nodes, anc);
+            }
+            AstKind::Class(_)
+            | AstKind::ForStatement(_)
+            | AstKind::ForInStatement(_)
+            | AstKind::ForOfStatement(_)
+            | AstKind::WhileStatement(_)
+            | AstKind::DoWhileStatement(_) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether `body` contains any `return <expr>;` statement belonging directly
+/// to this function (ignoring nested functions and arrows).
+fn fn_body_has_valued_return(body: &FunctionBody<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Finder {
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Finder {
+        fn visit_return_statement(&mut self, r: &ReturnStatement<'a>) {
+            if r.argument.is_some() {
+                self.found = true;
+            }
+        }
+        fn visit_function(&mut self, _: &Function<'a>, _: oxc_syntax::scope::ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    let mut finder = Finder { found: false };
+    finder.visit_function_body(body);
+    finder.found
+}
+
+/// Structural AST detector for `SingleShotGen`-shaped iterator classes:
+/// - no `super_class`, no `return`/`throw` methods, no accessors or unknown methods
+/// - 1-arg constructor setting `this.<val> = p0` and `this.<done> = false`
+///   (allowing TS parameter property and/or field initializer `<done> = false`)
+/// - `next(a)` matching:
+///   - `if (this.<done>) { this.<val> = a; return this } this.<done> = true; return { value: this.<val>, done: false }`
+///     (or returning `{ value: a, done: true }` in the done branch)
+///   - or ternary `return this.<done> ? { value: a, done: true } : ((this.<done> = true), { value: this.<val>, done: false })`
+fn is_single_shot_gen_class(class: &Class<'_>) -> bool {
+    if class.heritage.is_some() {
+        return false;
+    }
+    let mut ctor: Option<&Function<'_>> = None;
+    let mut next_fn: Option<&Function<'_>> = None;
+    let mut done_from_field: Option<String> = None;
+
+    for el in &class.body.body {
+        match el {
+            ClassElement::PropertyDefinition(p) => {
+                if p.r#static {
+                    continue;
+                }
+                let Some(name) = field_name(&p.key) else {
+                    return false;
+                };
+                if let Some(val) = &p.value {
+                    if matches!(crate::infer::cast_inner(val), Expression::BooleanLiteral(b) if !b.value) {
+                        done_from_field = Some(name);
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            ClassElement::MethodDefinition(m) => {
+                if m.r#static {
+                    continue;
+                }
+                match m.kind {
+                    MethodDefinitionKind::Constructor => {
+                        ctor = Some(m.value.as_ref());
+                    }
+                    MethodDefinitionKind::Method => match field_name(&m.key).as_deref() {
+                        Some("next") => next_fn = Some(m.value.as_ref()),
+                        Some("return" | "throw") => return false,
+                        Some(k) if k == crate::infer::ITERATOR => {
+                            let f = m.value.as_ref();
+                            if f.r#async
+                                || f.generator
+                                || !f.params.items.is_empty()
+                                || f.params.rest.is_some()
+                            {
+                                return false;
+                            }
+                            let Some(b) = &f.body else { return false };
+                            if b.statements.len() != 1 {
+                                return false;
+                            }
+                            let Statement::ReturnStatement(r) = &b.statements[0] else {
+                                return false;
+                            };
+                            let Some(arg) = &r.argument else { return false };
+                            if !matches!(crate::infer::cast_inner(arg), Expression::ThisExpression(_)) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    },
+                    MethodDefinitionKind::Get | MethodDefinitionKind::Set => return false,
+                }
+            }
+            ClassElement::StaticBlock(_) | ClassElement::TSIndexSignature(_) => {}
+            _ => return false,
+        }
+    }
+
+    let (Some(ctor), Some(next_fn)) = (ctor, next_fn) else {
+        return false;
+    };
+    if ctor.r#async || ctor.generator || ctor.params.rest.is_some() || ctor.params.items.len() != 1 {
+        return false;
+    }
+    let BindingPattern::BindingIdentifier(p0) = &ctor.params.items[0].pattern else {
+        return false;
+    };
+    let p0_name = p0.name.as_str();
+    let mut val_field = super::is_param_property(&ctor.params.items[0]).then(|| p0_name.to_string());
+    let mut done_field = done_from_field;
+    let Some(ctor_body) = &ctor.body else {
+        return false;
+    };
+    for stmt in &ctor_body.statements {
+        let Statement::ExpressionStatement(es) = stmt else {
+            return false;
+        };
+        let Expression::AssignmentExpression(a) = es.expression.without_parentheses() else {
+            return false;
+        };
+        if a.operator != AssignmentOperator::Assign {
+            return false;
+        }
+        let AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+            return false;
+        };
+        if !matches!(m.object.without_parentheses(), Expression::ThisExpression(_)) {
+            return false;
+        }
+        let prop = m.property.name.as_str();
+        match crate::infer::cast_inner(&a.right) {
+            Expression::Identifier(id) if id.name == p0_name => {
+                val_field = Some(prop.to_string());
+            }
+            Expression::BooleanLiteral(b) if !b.value => {
+                done_field = Some(prop.to_string());
+            }
+            _ => return false,
+        }
+    }
+    let (Some(val_field), Some(done_field)) = (val_field, done_field) else {
+        return false;
+    };
+    if val_field == done_field {
+        return false;
+    }
+
+    if next_fn.r#async
+        || next_fn.generator
+        || next_fn.params.rest.is_some()
+        || next_fn.params.items.len() != 1
+    {
+        return false;
+    }
+    let BindingPattern::BindingIdentifier(a_id) = &next_fn.params.items[0].pattern else {
+        return false;
+    };
+    let a_name = a_id.name.as_str();
+    let Some(body) = &next_fn.body else {
+        return false;
+    };
+
+    let is_this_prop = |e: &Expression<'_>, prop: &str| -> bool {
+        matches!(
+            crate::infer::cast_inner(e),
+            Expression::StaticMemberExpression(m)
+                if matches!(m.object.without_parentheses(), Expression::ThisExpression(_))
+                    && m.property.name == prop
+        )
+    };
+    let is_this_assign_ident = |e: &Expression<'_>, prop: &str, ident: &str| -> bool {
+        matches!(
+            crate::infer::cast_inner(e),
+            Expression::AssignmentExpression(a)
+                if a.operator == AssignmentOperator::Assign
+                    && matches!(
+                        &a.left,
+                        AssignmentTarget::StaticMemberExpression(m)
+                            if matches!(m.object.without_parentheses(), Expression::ThisExpression(_))
+                                && m.property.name == prop
+                    )
+                    && matches!(crate::infer::cast_inner(&a.right), Expression::Identifier(id) if id.name == ident)
+        )
+    };
+    let is_this_assign_bool = |e: &Expression<'_>, prop: &str, expected: bool| -> bool {
+        matches!(
+            crate::infer::cast_inner(e),
+            Expression::AssignmentExpression(a)
+                if a.operator == AssignmentOperator::Assign
+                    && matches!(
+                        &a.left,
+                        AssignmentTarget::StaticMemberExpression(m)
+                            if matches!(m.object.without_parentheses(), Expression::ThisExpression(_))
+                                && m.property.name == prop
+                    )
+                    && matches!(crate::infer::cast_inner(&a.right), Expression::BooleanLiteral(b) if b.value == expected)
+        )
+    };
+    let is_iter_obj = |e: &Expression<'_>, expected_done: bool, check_val: &dyn Fn(&Expression<'_>) -> bool| -> bool {
+        let Expression::ObjectExpression(obj) = crate::infer::cast_inner(e) else {
+            return false;
+        };
+        if obj.properties.len() != 2 {
+            return false;
+        }
+        let mut saw_value = false;
+        let mut saw_done = false;
+        for prop in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                return false;
+            };
+            if p.kind != PropertyKind::Init {
+                return false;
+            }
+            match p.key.static_name().as_deref() {
+                Some("value") => {
+                    if !check_val(crate::infer::cast_inner(&p.value)) {
+                        return false;
+                    }
+                    saw_value = true;
+                }
+                Some("done") => {
+                    if !matches!(crate::infer::cast_inner(&p.value), Expression::BooleanLiteral(b) if b.value == expected_done)
+                    {
+                        return false;
+                    }
+                    saw_done = true;
+                }
+                _ => return false,
+            }
+        }
+        saw_value && saw_done
+    };
+    fn unwrap_block<'s, 'a>(stmts: &'s [Statement<'a>]) -> &'s [Statement<'a>] {
+        if let [Statement::BlockStatement(b)] = stmts {
+            b.body.as_slice()
+        } else {
+            stmts
+        }
+    }
+    let is_done_branch = |stmts: &[Statement<'_>]| -> bool {
+        match unwrap_block(stmts) {
+            [Statement::ExpressionStatement(e0), Statement::ReturnStatement(r1)] => {
+                if !is_this_assign_ident(&e0.expression, &val_field, a_name) {
+                    return false;
+                }
+                let Some(arg) = &r1.argument else { return false };
+                let inner = crate::infer::cast_inner(arg);
+                (val_field == "value"
+                    && done_field == "done"
+                    && matches!(inner, Expression::ThisExpression(_)))
+                    || is_iter_obj(inner, true, &|v| matches!(v, Expression::Identifier(id) if id.name == a_name))
+            }
+            [Statement::ReturnStatement(r0)] => {
+                let Some(arg) = &r0.argument else { return false };
+                is_iter_obj(arg, true, &|v| matches!(v, Expression::Identifier(id) if id.name == a_name))
+            }
+            _ => false,
+        }
+    };
+    let is_yield_branch = |stmts: &[Statement<'_>]| -> bool {
+        match unwrap_block(stmts) {
+            [Statement::ExpressionStatement(e0), Statement::ReturnStatement(r1)] => {
+                if !is_this_assign_bool(&e0.expression, &done_field, true) {
+                    return false;
+                }
+                let Some(arg) = &r1.argument else { return false };
+                is_iter_obj(arg, false, &|v| is_this_prop(v, &val_field))
+            }
+            _ => false,
+        }
+    };
+
+    match body.statements.as_slice() {
+        [Statement::IfStatement(ifs), _, _]
+            if ifs.alternate.is_none() && is_this_prop(&ifs.test, &done_field) =>
+        {
+            is_done_branch(std::slice::from_ref(&ifs.consequent))
+                && is_yield_branch(&body.statements[1..])
+        }
+        [Statement::IfStatement(ifs)] if is_this_prop(&ifs.test, &done_field) => {
+            ifs.alternate.as_ref().is_some_and(|alt| {
+                is_done_branch(std::slice::from_ref(&ifs.consequent))
+                    && is_yield_branch(std::slice::from_ref(alt))
+            })
+        }
+        [Statement::ReturnStatement(r)] => {
+            let Some(arg) = &r.argument else { return false };
+            let Expression::ConditionalExpression(ce) = crate::infer::cast_inner(arg) else {
+                return false;
+            };
+            if !is_this_prop(&ce.test, &done_field) {
+                return false;
+            }
+            if !is_iter_obj(&ce.consequent, true, &|v| matches!(v, Expression::Identifier(id) if id.name == a_name)) {
+                return false;
+            }
+            let Expression::SequenceExpression(seq) = crate::infer::cast_inner(&ce.alternate) else {
+                return false;
+            };
+            seq.expressions.len() == 2
+                && is_this_assign_bool(&seq.expressions[0], &done_field, true)
+                && is_iter_obj(&seq.expressions[1], false, &|v| is_this_prop(v, &val_field))
+        }
+        _ => false,
+    }
+}
+
+enum ObjIterStatus {
+    SingleShot(NodeId),
+    NonSingleShot,
+    NoOwnIter {
+        spread_syms: Vec<SymbolId>,
+        has_unknown_spread: bool,
+    },
+}
+
+impl<'a> Infer<'a> {
+    fn sym_in_file(&self, file: FileId, id: &IdentifierReference<'_>) -> Option<SymbolId> {
+        let unit = self.graph.unit(file);
+        let local = unit.semantic.scoping().get_reference(id.reference_id.get()?).symbol_id()?;
+        Some(self.a.aliased(SymbolId::from_usize(unit.sym_base + local.index())))
+    }
+
+    fn resolve_export_in_file(&self, mut file: FileId, mut name: String) -> Option<&Export<'a>> {
+        for _ in 0..8 {
+            let exp = self.exports.get(file as usize)?.get(&name)?;
+            if let Some((next_file, next_name)) = &exp.via {
+                file = *next_file;
+                name = next_name.clone();
+            } else {
+                return Some(exp);
+            }
+        }
+        None
+    }
+
+    fn is_single_shot_iter_fn(
+        &self,
+        file: FileId,
+        f: &Function<'a>,
+        single_shot_decls: &HashSet<(FileId, NodeId)>,
+    ) -> bool {
+        if f.r#async || f.generator || !f.params.items.is_empty() || f.params.rest.is_some() {
+            return false;
+        }
+        let Some(body) = &f.body else { return false };
+        if body.statements.len() != 1 {
+            return false;
+        }
+        let Statement::ReturnStatement(r) = &body.statements[0] else {
+            return false;
+        };
+        let Some(arg) = &r.argument else { return false };
+        let Expression::NewExpression(ne) = crate::infer::cast_inner(arg) else {
+            return false;
+        };
+        if ne.arguments.len() != 1 {
+            return false;
+        }
+        let Some(first_arg) = ne.arguments[0].as_expression() else {
+            return false;
+        };
+        if !matches!(crate::infer::cast_inner(first_arg), Expression::ThisExpression(_)) {
+            return false;
+        }
+        if let Some(Ty::Class(c)) = self.a.ty.get(&ne.node_id())
+            && self.a.single_shot_classes.contains(c)
+        {
+            return true;
+        }
+        match ne.callee.without_parentheses() {
+            Expression::Identifier(id) => {
+                if self
+                    .a
+                    .class_scope
+                    .get(file as usize)
+                    .and_then(|m| m.get(id.name.as_str()))
+                    .is_some_and(|c| self.a.single_shot_classes.contains(c))
+                {
+                    return true;
+                }
+                self.a
+                    .generic_class_decls
+                    .get(file as usize)
+                    .and_then(|m| m.get(id.name.as_str()))
+                    .is_some_and(|d| single_shot_decls.contains(d))
+            }
+            Expression::StaticMemberExpression(m) => {
+                let Expression::Identifier(ns) = m.object.without_parentheses() else {
+                    return false;
+                };
+                let Some(ns_sym) = self.sym_in_file(file, ns) else {
+                    return false;
+                };
+                let Some(Dep::File(dep_file)) = self.a.namespaces.get(&ns_sym).copied() else {
+                    return false;
+                };
+                let Some(exp) = self.resolve_export_in_file(dep_file, m.property.name.to_string()) else {
+                    return false;
+                };
+                exp.class
+                    .as_ref()
+                    .is_some_and(|c| self.a.single_shot_classes.contains(c))
+                    || exp
+                        .generic_class
+                        .as_ref()
+                        .is_some_and(|g| single_shot_decls.contains(&(g.file, g.decl.node_id())))
+            }
+            _ => false,
+        }
+    }
+
+    fn helper_call_return_expr(&self, file: FileId, call: &'a CallExpression<'a>) -> Option<(FileId, &'a Expression<'a>)> {
+        match call.callee.without_parentheses() {
+            Expression::Identifier(id) => {
+                if let Some(g) = self.generic_fns.get(file as usize).and_then(|m| m.get(id.name.as_str())) {
+                    let expr = match g.decl {
+                        GenericSyntax::Fn(f) => single_return_expr(f.body.as_deref()?)?,
+                        GenericSyntax::Arrow(a) => arrow_return_expr(a)?,
+                        _ => return None,
+                    };
+                    Some((g.file, expr))
+                } else {
+                    let sym = self.sym_in_file(file, id)?;
+                    self.resolve_fn_return_expr(sym)
+                }
+            }
+            Expression::StaticMemberExpression(m) => {
+                let Expression::Identifier(ns) = m.object.without_parentheses() else {
+                    return None;
+                };
+                let ns_sym = self.sym_in_file(file, ns)?;
+                let Dep::File(dep_file) = *self.a.namespaces.get(&ns_sym)? else {
+                    return None;
+                };
+                let exp = self.resolve_export_in_file(dep_file, m.property.name.to_string())?;
+                if let Some(g) = &exp.generic_fn {
+                    let expr = match g.decl {
+                        GenericSyntax::Fn(f) => single_return_expr(f.body.as_deref()?)?,
+                        GenericSyntax::Arrow(a) => arrow_return_expr(a)?,
+                        _ => return None,
+                    };
+                    Some((g.file, expr))
+                } else {
+                    let sym = exp.var?;
+                    self.resolve_fn_return_expr(self.a.aliased(sym))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn expr_is_single_shot_iter_fn(
+        &self,
+        file: FileId,
+        expr: &'a Expression<'a>,
+        single_shot_decls: &HashSet<(FileId, NodeId)>,
+    ) -> Option<NodeId> {
+        match crate::infer::cast_inner(expr) {
+            Expression::FunctionExpression(fe) => {
+                if self.is_single_shot_iter_fn(file, fe, single_shot_decls) {
+                    Some(fe.node_id())
+                } else {
+                    None
+                }
+            }
+            Expression::Identifier(id) => {
+                let sym = self.sym_in_file(file, id)?;
+                let i = sym.index();
+                let (decl_file, unit) =
+                    self.graph.units.iter().enumerate().rev().find(|(_, u)| i >= u.sym_base)?;
+                let local = SymbolId::from_usize(i - unit.sym_base);
+                let scoping = unit.semantic.scoping();
+                if local.index() >= scoping.symbols_len() {
+                    return None;
+                }
+                let decl = scoping.symbol_declaration(local);
+                match unit.semantic.nodes().kind(decl) {
+                    AstKind::Function(f) => {
+                        if self.is_single_shot_iter_fn(decl_file as FileId, f, single_shot_decls) {
+                            Some(f.node_id())
+                        } else {
+                            None
+                        }
+                    }
+                    AstKind::VariableDeclarator(d) => {
+                        let AstKind::VariableDeclaration(v) = unit.semantic.nodes().parent_kind(decl) else {
+                            return None;
+                        };
+                        if v.kind != VariableDeclarationKind::Const {
+                            return None;
+                        }
+                        let init = d.init.as_ref()?;
+                        let Expression::FunctionExpression(fe) = crate::infer::cast_inner(init) else {
+                            return None;
+                        };
+                        if self.is_single_shot_iter_fn(decl_file as FileId, fe, single_shot_decls) {
+                            Some(fe.node_id())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn inspect_object_iter(
+        &self,
+        file: FileId,
+        obj: &'a ObjectExpression<'a>,
+        single_shot_decls: &HashSet<(FileId, NodeId)>,
+    ) -> ObjIterStatus {
+        let mut own: Option<Option<NodeId>> = None;
+        let mut spread_syms: Vec<SymbolId> = Vec::new();
+        let mut has_unknown_spread = false;
+        for prop in &obj.properties {
+            match prop {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    if super::member_name(&self.a, &p.key).as_deref() == Some(crate::infer::ITERATOR) {
+                        spread_syms.clear();
+                        has_unknown_spread = false;
+                        if p.kind == PropertyKind::Init {
+                            own = Some(self.expr_is_single_shot_iter_fn(file, &p.value, single_shot_decls));
+                        } else {
+                            own = Some(None);
+                        }
+                    }
+                }
+                ObjectPropertyKind::SpreadProperty(sp) => {
+                    if let Expression::Identifier(id) = crate::infer::cast_inner(&sp.argument)
+                        && let Some(sym) = self.sym_in_file(file, id)
+                    {
+                        spread_syms.push(sym);
+                    } else {
+                        has_unknown_spread = true;
+                    }
+                }
+            }
+        }
+        match own {
+            Some(None) => ObjIterStatus::NonSingleShot,
+            Some(Some(fn_node)) => {
+                if spread_syms.is_empty() && !has_unknown_spread {
+                    ObjIterStatus::SingleShot(fn_node)
+                } else {
+                    ObjIterStatus::NonSingleShot
+                }
+            }
+            None => ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread },
+        }
+    }
+
+    fn inspect_descriptor_iter(
+        &self,
+        file: FileId,
+        desc: &'a ObjectExpression<'a>,
+        single_shot_decls: &HashSet<(FileId, NodeId)>,
+    ) -> Option<NodeId> {
+        let mut value_expr: Option<&'a Expression<'a>> = None;
+        for p in &desc.properties {
+            let ObjectPropertyKind::ObjectProperty(pr) = p else { return None };
+            match pr.key.static_name().as_deref() {
+                Some("get" | "set") => return None,
+                Some("value") => value_expr = Some(&pr.value),
+                _ => {}
+            }
+        }
+        self.expr_is_single_shot_iter_fn(file, value_expr?, single_shot_decls)
+    }
+
+    /// Closed-world structural detector for `SingleShotGen`-backed iterables
+    /// (`Effect`, `Option`, `Result`, `Exit`, `Context.Service`, and custom
+    /// single-shot yieldables), populating `single_shot_classes`,
+    /// `single_shot_protos`, `single_shot_iter_fns`, `non_single_shot_iter_*`,
+    /// and `has_unknown_iter_write`.
+    pub(super) fn detect_single_shot_iterables(&mut self) {
+        let save_file = self.file;
+        let mut single_shot_decls: HashSet<(FileId, NodeId)> = HashSet::default();
+        for &f in &self.code {
+            let unit = self.graph.unit(f);
+            for node in unit.semantic.nodes().iter() {
+                let AstKind::Class(class) = node.kind() else { continue };
+                if is_single_shot_gen_class(class) {
+                    single_shot_decls.insert((f, class.node_id()));
+                }
+            }
+        }
+        if single_shot_decls.is_empty() {
+            return;
+        }
+        for (cname, &(cfile, cnode, _)) in &self.a.class_declarations {
+            if single_shot_decls.contains(&(cfile, cnode)) {
+                self.a.single_shot_classes.insert(cname.clone());
+            }
+        }
+        for &(f, cnode) in &single_shot_decls {
+            if let Some(home) = self.a.static_home.get(&(f, cnode)) {
+                self.a.single_shot_classes.insert(home.clone());
+            }
+        }
+        if self.a.single_shot_classes.is_empty() {
+            for &(f, cnode) in &single_shot_decls {
+                let unit = self.graph.unit(f);
+                if let Some(local) = unit.local_node_id(cnode)
+                    && let AstKind::Class(class) = unit.semantic.nodes().kind(local)
+                    && let Some(id) = &class.id
+                {
+                    self.a.single_shot_classes.insert(id.name.to_string());
+                }
+            }
+        }
+
+        // Phase 2: Analyze `proto_objects` and module/local `const` object literals.
+        let mut sym_to_proto_class: HashMap<SymbolId, String> = HashMap::default();
+        let mut proto_object_inits: HashSet<NodeId> = HashSet::default();
+        let mut single_shot_const_syms: HashSet<SymbolId> = HashSet::default();
+        let mut non_single_shot_const_syms: HashSet<SymbolId> = HashSet::default();
+        let mut proto_spreads: Vec<(String, Option<SymbolId>, Vec<SymbolId>, bool)> = Vec::new();
+        let mut const_obj_spreads: Vec<(SymbolId, NodeId, Vec<SymbolId>, bool)> = Vec::new();
+
+        for &f in &self.code.clone() {
+            self.file = f;
+            let unit = self.graph.unit(f);
+            for (local_id, node) in unit.semantic.nodes().iter_enumerated() {
+                match node.kind() {
+                    AstKind::VariableDeclarator(d) => {
+                        let pclass = self.a.proto_objects.get(&d.node_id()).cloned();
+                        let sym = match &d.id {
+                            BindingPattern::BindingIdentifier(id) => id
+                                .symbol_id
+                                .get()
+                                .map(|local| self.a.aliased(SymbolId::from_usize(unit.sym_base + local.index()))),
+                            _ => None,
+                        };
+                        if let (Some(s), Some(pc)) = (sym, &pclass) {
+                            sym_to_proto_class.insert(s, pc.clone());
+                        }
+                        let Some(init) = &d.init else { continue };
+                        let inner = crate::infer::cast_inner(init);
+                        if let Some(pc) = pclass {
+                            if let Expression::ObjectExpression(obj) = inner {
+                                proto_object_inits.insert(obj.node_id());
+                                match self.inspect_object_iter(f, obj, &single_shot_decls) {
+                                    ObjIterStatus::SingleShot(fn_node) => {
+                                        self.a.single_shot_iter_fns.insert(fn_node);
+                                        self.a.single_shot_protos.insert(pc);
+                                        if let Some(s) = sym {
+                                            single_shot_const_syms.insert(s);
+                                        }
+                                    }
+                                    ObjIterStatus::NonSingleShot => {
+                                        self.a.non_single_shot_iter_protos.insert(pc);
+                                        if let Some(s) = sym {
+                                            non_single_shot_const_syms.insert(s);
+                                        }
+                                    }
+                                    ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
+                                        proto_spreads.push((pc, sym, spread_syms, has_unknown_spread));
+                                    }
+                                }
+                            } else if let Expression::CallExpression(call) = inner {
+                                self.classify_proto_call(
+                                    f,
+                                    call,
+                                    &pc,
+                                    sym,
+                                    0,
+                                    &single_shot_decls,
+                                    &mut single_shot_const_syms,
+                                    &mut non_single_shot_const_syms,
+                                    &mut proto_spreads,
+                                );
+                            }
+                        } else if let Some(s) = sym
+                            && let Expression::ObjectExpression(obj) = inner
+                            && matches!(
+                                unit.semantic.nodes().parent_kind(local_id),
+                                AstKind::VariableDeclaration(v) if v.kind == VariableDeclarationKind::Const
+                            )
+                        {
+                            match self.inspect_object_iter(f, obj, &single_shot_decls) {
+                                ObjIterStatus::SingleShot(fn_node) => {
+                                    self.a.single_shot_iter_fns.insert(fn_node);
+                                    single_shot_const_syms.insert(s);
+                                    if let Some(Ty::Shape(sid) | Ty::Iface(sid)) = self.a.ty.get(&obj.node_id()) {
+                                        self.a.single_shot_protos.insert(format!("shape:{sid}"));
+                                    }
+                                }
+                                ObjIterStatus::NonSingleShot => {
+                                    non_single_shot_const_syms.insert(s);
+                                }
+                                ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread }
+                                    if !spread_syms.is_empty() =>
+                                {
+                                    const_obj_spreads.push((s, obj.node_id(), spread_syms, has_unknown_spread));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    AstKind::AssignmentExpression(a) => {
+                        let Some(pc) = self.a.proto_objects.get(&a.node_id()).cloned() else {
+                            continue;
+                        };
+                        let inner = crate::infer::cast_inner(&a.right);
+                        if let Expression::ObjectExpression(obj) = inner {
+                            proto_object_inits.insert(obj.node_id());
+                            match self.inspect_object_iter(f, obj, &single_shot_decls) {
+                                ObjIterStatus::SingleShot(fn_node) => {
+                                    self.a.single_shot_iter_fns.insert(fn_node);
+                                    self.a.single_shot_protos.insert(pc);
+                                }
+                                ObjIterStatus::NonSingleShot => {
+                                    self.a.non_single_shot_iter_protos.insert(pc);
+                                }
+                                ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
+                                    proto_spreads.push((pc, None, spread_syms, has_unknown_spread));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Fixpoint propagation across spreads and `proto_parents`.
+        let proto_class_set: HashSet<String> = self.a.proto_objects.values().cloned().collect();
+        let proto_parents_snap: Vec<(String, String)> =
+            self.a.proto_parents.iter().map(|(c, p)| (c.clone(), p.clone())).collect();
+        let limit = self.a.classes.len().saturating_add(16);
+        for _ in 0..limit {
+            let mut changed = false;
+            for (pc, sym, spreads, has_unknown) in &proto_spreads {
+                if self.a.single_shot_protos.contains(pc) || self.a.non_single_shot_iter_protos.contains(pc) {
+                    continue;
+                }
+                let has_non_ss = *has_unknown
+                    || spreads.iter().any(|s| {
+                        non_single_shot_const_syms.contains(s)
+                            || sym_to_proto_class
+                                .get(s)
+                                .is_some_and(|p| self.a.non_single_shot_iter_protos.contains(p))
+                    });
+                if has_non_ss {
+                    self.a.non_single_shot_iter_protos.insert(pc.clone());
+                    if let Some(s) = sym {
+                        non_single_shot_const_syms.insert(*s);
+                    }
+                    changed = true;
+                    continue;
+                }
+                let has_ss = spreads.iter().any(|s| {
+                    single_shot_const_syms.contains(s)
+                        || sym_to_proto_class
+                            .get(s)
+                            .is_some_and(|p| self.a.single_shot_protos.contains(p))
+                });
+                if has_ss {
+                    self.a.single_shot_protos.insert(pc.clone());
+                    if let Some(s) = sym {
+                        single_shot_const_syms.insert(*s);
+                    }
+                    changed = true;
+                }
+            }
+            for (sym, obj_node, spreads, has_unknown) in &const_obj_spreads {
+                if single_shot_const_syms.contains(sym) || non_single_shot_const_syms.contains(sym) {
+                    continue;
+                }
+                let has_non_ss = *has_unknown
+                    || spreads.iter().any(|s| {
+                        non_single_shot_const_syms.contains(s)
+                            || sym_to_proto_class
+                                .get(s)
+                                .is_some_and(|p| self.a.non_single_shot_iter_protos.contains(p))
+                    });
+                if has_non_ss {
+                    non_single_shot_const_syms.insert(*sym);
+                    changed = true;
+                    continue;
+                }
+                let has_ss = spreads.iter().any(|s| {
+                    single_shot_const_syms.contains(s)
+                        || sym_to_proto_class
+                            .get(s)
+                            .is_some_and(|p| self.a.single_shot_protos.contains(p))
+                });
+                if has_ss {
+                    single_shot_const_syms.insert(*sym);
+                    if let Some(Ty::Shape(sid) | Ty::Iface(sid)) = self.a.ty.get(obj_node) {
+                        self.a.single_shot_protos.insert(format!("shape:{sid}"));
+                    }
+                    changed = true;
+                }
+            }
+            for (child, parent) in &proto_parents_snap {
+                if self.a.single_shot_protos.contains(child)
+                    || self.a.non_single_shot_iter_protos.contains(child)
+                    || self.a.non_single_shot_iter_classes.contains(child)
+                {
+                    continue;
+                }
+                let child_defines_own = self.a.classes.get(child).is_some_and(|ci| {
+                    ci.proto.iter().any(|f| f.name == crate::infer::ITERATOR)
+                        || ci.methods.contains_key(crate::infer::ITERATOR)
+                        || ci.getters.contains_key(crate::infer::ITERATOR)
+                        || ci.field(crate::infer::ITERATOR).is_some()
+                });
+                if child_defines_own {
+                    continue;
+                }
+                if self.a.single_shot_protos.contains(parent) {
+                    self.a.single_shot_protos.insert(child.clone());
+                    changed = true;
+                } else if self.a.non_single_shot_iter_protos.contains(parent) {
+                    if proto_class_set.contains(child) {
+                        self.a.non_single_shot_iter_protos.insert(child.clone());
+                    } else {
+                        self.a.non_single_shot_iter_classes.insert(child.clone());
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Phase 3: Analyze multi-call factory constructors (`instance_proto` classes).
+        let mut local_factory_proto_inits: HashSet<NodeId> = HashSet::default();
+        let factory_pairs: Vec<(SymbolId, SymbolId)> =
+            self.a.proto_ctor_proto_sym.iter().map(|(&c, &p)| (c, p)).collect();
+        for (ctor_sym, proto_sym) in factory_pairs {
+            let Some((class, _)) = self.a.proto_ctors.get(&ctor_sym).cloned() else {
+                continue;
+            };
+            let i = proto_sym.index();
+            let Some((pfile, unit)) = self.graph.units.iter().enumerate().rev().find(|(_, u)| i >= u.sym_base) else {
+                continue;
+            };
+            let local = SymbolId::from_usize(i - unit.sym_base);
+            let scoping = unit.semantic.scoping();
+            if local.index() >= scoping.symbols_len() {
+                continue;
+            }
+            let decl = scoping.symbol_declaration(local);
+            let AstKind::VariableDeclarator(d) = unit.semantic.nodes().kind(decl) else {
+                continue;
+            };
+            let Some(init) = &d.init else { continue };
+            let pfile = pfile as FileId;
+            self.file = pfile;
+            let inner = crate::infer::cast_inner(init);
+            match inner {
+                Expression::ObjectExpression(obj) => {
+                    local_factory_proto_inits.insert(obj.node_id());
+                    match self.inspect_object_iter(pfile, obj, &single_shot_decls) {
+                        ObjIterStatus::SingleShot(fn_node) => {
+                            self.a.single_shot_iter_fns.insert(fn_node);
+                            self.a.single_shot_protos.insert(class);
+                        }
+                        ObjIterStatus::NonSingleShot => {
+                            self.a.non_single_shot_iter_classes.insert(class);
+                        }
+                        ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
+                            let has_non_ss = has_unknown_spread
+                                || spread_syms.iter().any(|s| {
+                                    non_single_shot_const_syms.contains(s)
+                                        || sym_to_proto_class
+                                            .get(s)
+                                            .is_some_and(|p| self.a.non_single_shot_iter_protos.contains(p))
+                                });
+                            let has_ss = !has_non_ss
+                                && spread_syms.iter().any(|s| {
+                                    single_shot_const_syms.contains(s)
+                                        || sym_to_proto_class
+                                            .get(s)
+                                            .is_some_and(|p| self.a.single_shot_protos.contains(p))
+                                });
+                            if has_ss {
+                                self.a.single_shot_protos.insert(class);
+                            } else if has_non_ss || !spread_syms.is_empty() {
+                                self.a.non_single_shot_iter_classes.insert(class);
+                            }
+                        }
+                    }
+                }
+                Expression::CallExpression(call)
+                    if self.call_produces_single_shot_proto(
+                        pfile,
+                        call,
+                        0,
+                        &single_shot_decls,
+                        &single_shot_const_syms,
+                        &non_single_shot_const_syms,
+                        &sym_to_proto_class,
+                    ) =>
+                {
+                    self.a.single_shot_protos.insert(class);
+                }
+                _ => {
+                    self.a.non_single_shot_iter_classes.insert(class);
+                }
+            }
+        }
+
+        // Phase 4: Inspect class declarations, mixins, ES5 classes, and overrides.
+        for (cname, &(cfile, cnode, _)) in &self.a.class_declarations.clone() {
+            let unit = self.graph.unit(cfile);
+            let Some(local) = unit.local_node_id(cnode) else { continue };
+            let AstKind::Class(class) = unit.semantic.nodes().kind(local) else { continue };
+            for el in &class.body.body {
+                match el {
+                    ClassElement::MethodDefinition(m)
+                        if super::member_name(&self.a, &m.key).as_deref()
+                            == Some(crate::infer::ITERATOR) =>
+                    {
+                        if m.value.body.is_none() {
+                            continue;
+                        }
+                        if m.r#static {
+                            if m.kind == MethodDefinitionKind::Method
+                                && self.is_single_shot_iter_fn(cfile, &m.value, &single_shot_decls)
+                            {
+                                self.a.single_shot_iter_fns.insert(m.value.node_id());
+                                if let Some(mkey) = self
+                                    .a
+                                    .classes
+                                    .get(cname)
+                                    .and_then(|ci| ci.static_methods.get(crate::infer::ITERATOR))
+                                    .cloned()
+                                {
+                                    self.a.single_shot_protos.insert(mkey);
+                                }
+                            }
+                        } else if m.kind == MethodDefinitionKind::Method
+                            && self.is_single_shot_iter_fn(cfile, &m.value, &single_shot_decls)
+                        {
+                            self.a.single_shot_iter_fns.insert(m.value.node_id());
+                            if let Some(sig) = self
+                                .a
+                                .classes
+                                .get(cname)
+                                .and_then(|ci| ci.methods.get(crate::infer::ITERATOR))
+                                .cloned()
+                            {
+                                self.a.single_shot_protos.insert(sig.ll_name);
+                            }
+                            self.a.single_shot_protos.insert(cname.clone());
+                        } else {
+                            self.a.non_single_shot_iter_classes.insert(cname.clone());
+                        }
+                    }
+                    ClassElement::PropertyDefinition(p)
+                        if super::member_name(&self.a, &p.key).as_deref()
+                            == Some(crate::infer::ITERATOR) =>
+                    {
+                        if p.r#static {
+                            if let Some(val) = &p.value
+                                && let Some(fn_node) =
+                                    self.expr_is_single_shot_iter_fn(cfile, val, &single_shot_decls)
+                            {
+                                self.a.single_shot_iter_fns.insert(fn_node);
+                                self.a.single_shot_protos.insert(format!("static_field:{cname}"));
+                            }
+                        } else {
+                            self.a.non_single_shot_iter_classes.insert(cname.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for (cname, members) in &self.a.class_mixins.clone() {
+            for m in members {
+                if m.name != crate::infer::ITERATOR {
+                    continue;
+                }
+                if m.kind == MixinMemberKind::Method {
+                    let unit = self.graph.unit(m.file);
+                    if let Some(local) = unit.local_node_id(m.node)
+                        && let AstKind::Function(fe) = unit.semantic.nodes().kind(local)
+                        && self.is_single_shot_iter_fn(m.file, fe, &single_shot_decls)
+                    {
+                        self.a.single_shot_iter_fns.insert(m.node);
+                        if let Some(sig) = self
+                            .a
+                            .classes
+                            .get(cname)
+                            .and_then(|ci| ci.methods.get(crate::infer::ITERATOR))
+                            .cloned()
+                        {
+                            self.a.single_shot_protos.insert(sig.ll_name);
+                        }
+                        self.a.single_shot_protos.insert(cname.clone());
+                        continue;
+                    }
+                }
+                self.a.non_single_shot_iter_classes.insert(cname.clone());
+            }
+        }
+
+        for (cname, es5) in &self.a.es5_classes.clone() {
+            for (mname, fn_node) in &es5.methods {
+                if mname != crate::infer::ITERATOR {
+                    continue;
+                }
+                let unit = self.graph.unit(es5.file);
+                if let Some(local) = unit.local_node_id(*fn_node)
+                    && let AstKind::Function(fe) = unit.semantic.nodes().kind(local)
+                    && self.is_single_shot_iter_fn(es5.file, fe, &single_shot_decls)
+                {
+                    self.a.single_shot_iter_fns.insert(*fn_node);
+                    if let Some(sig) = self
+                        .a
+                        .classes
+                        .get(cname)
+                        .and_then(|ci| ci.methods.get(crate::infer::ITERATOR))
+                        .cloned()
+                    {
+                        self.a.single_shot_protos.insert(sig.ll_name);
+                    }
+                    self.a.single_shot_protos.insert(cname.clone());
+                } else {
+                    self.a.non_single_shot_iter_classes.insert(cname.clone());
+                }
+            }
+        }
+
+        for (ll_name, list) in &self.a.proto_method_overrides {
+            for (target, mname, _) in list {
+                if mname == crate::infer::ITERATOR && !self.a.single_shot_protos.contains(ll_name) {
+                    self.a.non_single_shot_iter_classes.insert(target.clone());
+                    self.a.single_shot_protos.remove(target);
+                }
+            }
+        }
+        for (&(_scope, call_node), (target, names)) in &self.a.proto_assigns.clone() {
+            if !names.iter().any(|n| n == crate::infer::ITERATOR) {
+                continue;
+            }
+            if !self.a.single_shot_protos.contains(target) {
+                let is_ss_assign = self.code.clone().into_iter().find_map(|f| {
+                    let unit = self.graph.unit(f);
+                    let local = unit.local_node_id(call_node)?;
+                    let AstKind::CallExpression(call) = unit.semantic.nodes().kind(local) else {
+                        return None;
+                    };
+                    let mut saw_ss = false;
+                    for arg in call.arguments.iter().skip(1) {
+                        let Some(e) = arg.as_expression() else { return Some(false) };
+                        let inner = crate::infer::cast_inner(e);
+                        let src_ok = match inner {
+                            Expression::ObjectExpression(obj) => {
+                                match self.inspect_object_iter(f, obj, &single_shot_decls) {
+                                    ObjIterStatus::SingleShot(fn_node) => {
+                                        self.a.single_shot_iter_fns.insert(fn_node);
+                                        saw_ss = true;
+                                        true
+                                    }
+                                    ObjIterStatus::NonSingleShot => false,
+                                    ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
+                                        if has_unknown_spread
+                                            || spread_syms.iter().any(|s| {
+                                                non_single_shot_const_syms.contains(s)
+                                                    || sym_to_proto_class.get(s).is_some_and(|p| {
+                                                        self.a.non_single_shot_iter_protos.contains(p)
+                                                    })
+                                            })
+                                        {
+                                            false
+                                        } else {
+                                            if spread_syms.iter().any(|s| {
+                                                single_shot_const_syms.contains(s)
+                                                    || sym_to_proto_class.get(s).is_some_and(|p| {
+                                                        self.a.single_shot_protos.contains(p)
+                                                    })
+                                            }) {
+                                                saw_ss = true;
+                                            }
+                                            true
+                                        }
+                                    }
+                                }
+                            }
+                            Expression::CallExpression(c) => {
+                                if self.call_produces_single_shot_proto(
+                                    f,
+                                    c,
+                                    0,
+                                    &single_shot_decls,
+                                    &single_shot_const_syms,
+                                    &non_single_shot_const_syms,
+                                    &sym_to_proto_class,
+                                ) {
+                                    saw_ss = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Expression::Identifier(id) => {
+                                let Some(s) = self.sym_in_file(f, id) else { return Some(false) };
+                                if single_shot_const_syms.contains(&s)
+                                    || sym_to_proto_class
+                                        .get(&s)
+                                        .is_some_and(|p| self.a.single_shot_protos.contains(p))
+                                {
+                                    saw_ss = true;
+                                    true
+                                } else if non_single_shot_const_syms.contains(&s) {
+                                    false
+                                } else {
+                                    // Local `const proto = makePrimitiveProto(...)` inside an IIFE
+                                    // (such as Effect's `YieldableError`).
+                                    let si = s.index();
+                                    let resolved = self
+                                        .graph
+                                        .units
+                                        .iter()
+                                        .enumerate()
+                                        .rev()
+                                        .find(|(_, u)| si >= u.sym_base)
+                                        .and_then(|(df, du)| {
+                                            let loc = SymbolId::from_usize(si - du.sym_base);
+                                            let sc = du.semantic.scoping();
+                                            if loc.index() >= sc.symbols_len() {
+                                                return None;
+                                            }
+                                            let decl = sc.symbol_declaration(loc);
+                                            let AstKind::VariableDeclarator(d) = du.semantic.nodes().kind(decl) else {
+                                                return None;
+                                            };
+                                            let init = crate::infer::cast_inner(d.init.as_ref()?);
+                                            Some((df as FileId, init))
+                                        });
+                                    match resolved {
+                                        Some((df, Expression::CallExpression(c)))
+                                            if self.call_produces_single_shot_proto(
+                                                df,
+                                                c,
+                                                0,
+                                                &single_shot_decls,
+                                                &single_shot_const_syms,
+                                                &non_single_shot_const_syms,
+                                                &sym_to_proto_class,
+                                            ) =>
+                                        {
+                                            saw_ss = true;
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !src_ok {
+                            return Some(false);
+                        }
+                    }
+                    Some(saw_ss)
+                });
+                if is_ss_assign == Some(true) {
+                    self.a.single_shot_protos.insert(target.clone());
+                    if let Some(sig) = self
+                        .a
+                        .classes
+                        .get(target)
+                        .and_then(|ci| ci.methods.get(crate::infer::ITERATOR))
+                        .cloned()
+                    {
+                        self.a.single_shot_protos.insert(sig.ll_name);
+                    }
+                    if let Some((owner, _)) = self.a.proto_slot(target, crate::infer::ITERATOR) {
+                        self.a.single_shot_protos.insert(owner);
+                    }
+                } else {
+                    self.a.non_single_shot_iter_classes.insert(target.clone());
+                }
+            }
+        }
+
+        // Propagate single-shot status down class inheritance chains (in case a
+        // subclass appears before its base in `class_order`) before classifying
+        // remaining classes with `[Symbol.iterator]`.
+        loop {
+            let mut grew = false;
+            for c in self.a.class_order.clone() {
+                if proto_class_set.contains(&c)
+                    || self.a.unbuilt_classes.contains(&c)
+                    || self.a.single_shot_protos.contains(&c)
+                    || self.a.non_single_shot_iter_classes.contains(&c)
+                {
+                    continue;
+                }
+                let Some(ci) = self.a.classes.get(&c) else { continue };
+                let base_ss = {
+                    let mut cur = ci.base.clone();
+                    let mut ok = false;
+                    let mut depth = 0;
+                    while let Some(b) = cur {
+                        if depth > 64 {
+                            break;
+                        }
+                        depth += 1;
+                        if self.a.single_shot_protos.contains(&b) {
+                            ok = true;
+                            break;
+                        }
+                        cur = self.a.classes.get(&b).and_then(|bi| bi.base.clone());
+                    }
+                    ok
+                };
+                let method_ss = ci
+                    .methods
+                    .get(crate::infer::ITERATOR)
+                    .is_some_and(|sig| self.a.single_shot_protos.contains(&sig.ll_name));
+                let proto_ss = self
+                    .a
+                    .proto_slot(&c, crate::infer::ITERATOR)
+                    .is_some_and(|(owner, _)| {
+                        self.a.single_shot_protos.contains(&owner)
+                            && !self.a.non_single_shot_iter_protos.contains(&owner)
+                    });
+                if (method_ss || proto_ss || base_ss) && !ci.getters.contains_key(crate::infer::ITERATOR) {
+                    self.a.single_shot_protos.insert(c);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        for c in self.a.class_order.clone() {
+            if proto_class_set.contains(&c) {
+                if let Some(ci) = self.a.classes.get(&c)
+                    && (ci.proto.iter().any(|f| f.name == crate::infer::ITERATOR)
+                        || ci.methods.contains_key(crate::infer::ITERATOR)
+                        || ci.getters.contains_key(crate::infer::ITERATOR))
+                    && !self.a.single_shot_protos.contains(&c)
+                {
+                    self.a.non_single_shot_iter_protos.insert(c);
+                }
+                continue;
+            }
+            if self.a.unbuilt_classes.contains(&c) || self.a.single_shot_protos.contains(&c) {
+                continue;
+            }
+            let Some(ci) = self.a.classes.get(&c) else { continue };
+            let is_abstract_iter = ci
+                .abstract_members
+                .iter()
+                .any(|s| matches!(s, super::VSlot::Method(n) if n == crate::infer::ITERATOR));
+            if ci.methods.contains_key(crate::infer::ITERATOR) {
+                if !is_abstract_iter {
+                    self.a.non_single_shot_iter_classes.insert(c);
+                }
+            } else if ci.field(crate::infer::ITERATOR).is_some()
+                || ci.getters.contains_key(crate::infer::ITERATOR)
+                || self.a.proto_slot(&c, crate::infer::ITERATOR).is_some()
+            {
+                self.a.non_single_shot_iter_classes.insert(c);
+            }
+        }
+
+        // Phase 5: Scan evaluated files for non-single-shot object literals and
+        // dynamic `[Symbol.iterator]` writes.
+        let mut scoped_by_node: HashMap<NodeId, Vec<Ty>> = HashMap::default();
+        for (&(_, nid), ty) in &self.a.scoped_ty {
+            scoped_by_node.entry(nid).or_default().push(ty.clone());
+        }
+        for &f in &self.code.clone() {
+            self.file = f;
+            let unit = self.graph.unit(f);
+            for node in unit.semantic.nodes().iter() {
+                match node.kind() {
+                    AstKind::ObjectExpression(obj) => {
+                        if proto_object_inits.contains(&obj.node_id())
+                            || local_factory_proto_inits.contains(&obj.node_id())
+                        {
+                            continue;
+                        }
+                        let may_carry_brand = obj.properties.iter().any(|prop| match prop {
+                            ObjectPropertyKind::SpreadProperty(_) => true,
+                            ObjectPropertyKind::ObjectProperty(p) => {
+                                if let Some(name) = super::member_name(&self.a, &p.key) {
+                                    name.starts_with("~effect/")
+                                } else {
+                                    p.computed
+                                        && p.key.as_expression().is_some_and(|ke| {
+                                            !matches!(self.a.ty.get(&ke.node_id()).map(Ty::inner), Some(Ty::Symbol))
+                                        })
+                                }
+                            }
+                        });
+                        for prop in &obj.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = prop else { continue };
+                            if p.computed
+                                && super::member_name(&self.a, &p.key).is_none()
+                                && let Some(ke) = p.key.as_expression()
+                                && matches!(self.a.ty.get(&ke.node_id()).map(Ty::inner), Some(Ty::Symbol))
+                            {
+                                if may_carry_brand {
+                                    self.a.has_unknown_iter_write = true;
+                                } else {
+                                    self.a.has_unbranded_non_single_shot_obj = true;
+                                }
+                            }
+                        }
+                        match self.inspect_object_iter(f, obj, &single_shot_decls) {
+                            ObjIterStatus::SingleShot(fn_node) => {
+                                self.a.single_shot_iter_fns.insert(fn_node);
+                                if let Some(Ty::Shape(sid) | Ty::Iface(sid)) = self.a.ty.get(&obj.node_id()) {
+                                    self.a.single_shot_protos.insert(format!("shape:{sid}"));
+                                }
+                                if let Some(tys) = scoped_by_node.get(&obj.node_id()) {
+                                    for t in tys {
+                                        if let Ty::Shape(sid) | Ty::Iface(sid) = t.inner() {
+                                            self.a.single_shot_protos.insert(format!("shape:{sid}"));
+                                        }
+                                    }
+                                }
+                            }
+                            ObjIterStatus::NonSingleShot => {
+                                self.record_non_single_shot_node(obj.node_id(), &scoped_by_node, may_carry_brand);
+                            }
+                            ObjIterStatus::NoOwnIter { spread_syms, .. } => {
+                                if spread_syms.iter().any(|s| {
+                                    non_single_shot_const_syms.contains(s)
+                                        || sym_to_proto_class
+                                            .get(s)
+                                            .is_some_and(|p| self.a.non_single_shot_iter_protos.contains(p))
+                                }) {
+                                    self.record_non_single_shot_node(obj.node_id(), &scoped_by_node, may_carry_brand);
+                                }
+                            }
+                        }
+                    }
+                    AstKind::AssignmentExpression(a) => {
+                        if self.a.es5_skipped_writes.contains(&a.node_id())
+                            || self.a.prototype_writes.contains(&a.node_id())
+                            || self.a.proto_objects.contains_key(&a.node_id())
+                        {
+                            continue;
+                        }
+                        let AssignmentTarget::ComputedMemberExpression(cm) = &a.left else {
+                            continue;
+                        };
+                        let is_iter_key = super::decl::well_known_symbol_of(&cm.expression)
+                            == Some(crate::infer::ITERATOR)
+                            || self.a.key_name(0, cm.expression.node_id())
+                                == Some(crate::infer::ITERATOR);
+                        let is_dynamic_sym = !is_iter_key
+                            && self.a.key_name(0, cm.expression.node_id()).is_none()
+                            && matches!(self.a.ty.get(&cm.expression.node_id()).map(Ty::inner), Some(Ty::Symbol));
+                        if !is_iter_key && !is_dynamic_sym {
+                            continue;
+                        }
+                        if is_dynamic_sym
+                            && self.a.ty.get(&a.right.node_id()).is_some_and(|t| {
+                                matches!(
+                                    t.inner(),
+                                    Ty::Str
+                                        | Ty::StrLit(_)
+                                        | Ty::StrSet(_)
+                                        | Ty::Num
+                                        | Ty::NumSet(_)
+                                        | Ty::Bool
+                                        | Ty::BoolLit(_)
+                                        | Ty::Symbol
+                                        | Ty::UniqueSym(_)
+                                        | Ty::Null
+                                        | Ty::Undef
+                                        | Ty::Void
+                                )
+                            })
+                        {
+                            continue;
+                        }
+                        if is_iter_key
+                            && let Some(fn_node) =
+                                self.expr_is_single_shot_iter_fn(f, &a.right, &single_shot_decls)
+                        {
+                            self.a.single_shot_iter_fns.insert(fn_node);
+                            continue;
+                        }
+                        self.record_iter_write_target(&cm.object);
+                    }
+                    AstKind::CallExpression(c) => {
+                        if self.a.proto_defines.contains(&c.node_id()) {
+                            continue;
+                        }
+                        let Some((target, key_expr, desc)) = super::define_property_call(c) else {
+                            continue;
+                        };
+                        let is_iter_key = super::decl::well_known_symbol_of(key_expr)
+                            == Some(crate::infer::ITERATOR)
+                            || self.a.key_name(0, key_expr.node_id()) == Some(crate::infer::ITERATOR);
+                        let is_dynamic_sym = !is_iter_key
+                            && self.a.key_name(0, key_expr.node_id()).is_none()
+                            && matches!(self.a.ty.get(&key_expr.node_id()).map(Ty::inner), Some(Ty::Symbol));
+                        if !is_iter_key && !is_dynamic_sym {
+                            continue;
+                        }
+                        if is_dynamic_sym {
+                            let non_callable_desc = !desc.properties.iter().any(|p| {
+                                matches!(p, ObjectPropertyKind::SpreadProperty(_))
+                                    || matches!(
+                                        p,
+                                        ObjectPropertyKind::ObjectProperty(pr)
+                                            if pr.key.static_name().as_deref() == Some("get")
+                                    )
+                            }) && desc.properties.iter().any(|p| {
+                                matches!(
+                                    p,
+                                    ObjectPropertyKind::ObjectProperty(pr)
+                                        if pr.key.static_name().as_deref() == Some("value")
+                                            && self.a.ty.get(&pr.value.node_id()).is_some_and(|t| {
+                                                matches!(
+                                                    t.inner(),
+                                                    Ty::Str
+                                                        | Ty::StrLit(_)
+                                                        | Ty::StrSet(_)
+                                                        | Ty::Num
+                                                        | Ty::NumSet(_)
+                                                        | Ty::Bool
+                                                        | Ty::BoolLit(_)
+                                                        | Ty::Symbol
+                                                        | Ty::UniqueSym(_)
+                                                        | Ty::Null
+                                                        | Ty::Undef
+                                                        | Ty::Void
+                                                )
+                                            })
+                                )
+                            });
+                            if non_callable_desc {
+                                continue;
+                            }
+                        }
+                        if is_iter_key
+                            && let Some(fn_node) =
+                                self.inspect_descriptor_iter(f, desc, &single_shot_decls)
+                        {
+                            self.a.single_shot_iter_fns.insert(fn_node);
+                            continue;
+                        }
+                        self.record_iter_write_target(target);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.file = save_file;
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn classify_proto_call(
+        &mut self,
+        file: FileId,
+        call: &'a CallExpression<'a>,
+        pclass: &str,
+        sym: Option<SymbolId>,
+        depth: u8,
+        single_shot_decls: &HashSet<(FileId, NodeId)>,
+        single_shot_const_syms: &mut HashSet<SymbolId>,
+        non_single_shot_const_syms: &mut HashSet<SymbolId>,
+        proto_spreads: &mut Vec<(String, Option<SymbolId>, Vec<SymbolId>, bool)>,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        if let Some((p_id, descs)) = create_argument(call) {
+            if let Some(desc_map) = descs {
+                for p in &desc_map.properties {
+                    let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
+                    if super::member_name(&self.a, &pr.key).as_deref() == Some(crate::infer::ITERATOR) {
+                        if let Expression::ObjectExpression(d) = pr.value.without_parentheses()
+                            && let Some(fn_node) =
+                                self.inspect_descriptor_iter(file, d, single_shot_decls)
+                        {
+                            self.a.single_shot_iter_fns.insert(fn_node);
+                            self.a.single_shot_protos.insert(pclass.to_string());
+                            if let Some(s) = sym {
+                                single_shot_const_syms.insert(s);
+                            }
+                        } else {
+                            self.a.non_single_shot_iter_protos.insert(pclass.to_string());
+                            if let Some(s) = sym {
+                                non_single_shot_const_syms.insert(s);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            if let Some(psym) = self.sym_in_file(file, p_id) {
+                proto_spreads.push((pclass.to_string(), sym, vec![psym], false));
+            }
+            return;
+        }
+        if is_object_define_properties(call) {
+            if let Some(desc_expr) = call.arguments.get(1).and_then(|a| a.as_expression())
+                && let Expression::ObjectExpression(desc_map) = desc_expr.without_parentheses()
+            {
+                for p in &desc_map.properties {
+                    let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
+                    if super::member_name(&self.a, &pr.key).as_deref() == Some(crate::infer::ITERATOR) {
+                        if let Expression::ObjectExpression(d) = pr.value.without_parentheses()
+                            && let Some(fn_node) =
+                                self.inspect_descriptor_iter(file, d, single_shot_decls)
+                        {
+                            self.a.single_shot_iter_fns.insert(fn_node);
+                            self.a.single_shot_protos.insert(pclass.to_string());
+                            if let Some(s) = sym {
+                                single_shot_const_syms.insert(s);
+                            }
+                        } else {
+                            self.a.non_single_shot_iter_protos.insert(pclass.to_string());
+                            if let Some(s) = sym {
+                                non_single_shot_const_syms.insert(s);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            if let Some(base_expr) = call.arguments.first().and_then(|a| a.as_expression()) {
+                match crate::infer::cast_inner(base_expr) {
+                    Expression::ObjectExpression(obj) => {
+                        match self.inspect_object_iter(file, obj, single_shot_decls) {
+                            ObjIterStatus::SingleShot(fn_node) => {
+                                self.a.single_shot_iter_fns.insert(fn_node);
+                                self.a.single_shot_protos.insert(pclass.to_string());
+                                if let Some(s) = sym {
+                                    single_shot_const_syms.insert(s);
+                                }
+                            }
+                            ObjIterStatus::NonSingleShot => {
+                                self.a.non_single_shot_iter_protos.insert(pclass.to_string());
+                                if let Some(s) = sym {
+                                    non_single_shot_const_syms.insert(s);
+                                }
+                            }
+                            ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
+                                proto_spreads.push((
+                                    pclass.to_string(),
+                                    sym,
+                                    spread_syms,
+                                    has_unknown_spread,
+                                ));
+                            }
+                        }
+                    }
+                    Expression::CallExpression(base_c) => {
+                        self.classify_proto_call(
+                            file,
+                            base_c,
+                            pclass,
+                            sym,
+                            depth + 1,
+                            single_shot_decls,
+                            single_shot_const_syms,
+                            non_single_shot_const_syms,
+                            proto_spreads,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if is_object_assign(call) {
+            let mut spreads = Vec::new();
+            let mut has_unknown = false;
+            let mut own: Option<Option<NodeId>> = None;
+            for arg in &call.arguments {
+                let Some(e) = arg.as_expression() else { continue };
+                match crate::infer::cast_inner(e) {
+                    Expression::ObjectExpression(obj) => {
+                        match self.inspect_object_iter(file, obj, single_shot_decls) {
+                            ObjIterStatus::SingleShot(fn_node) => {
+                                spreads.clear();
+                                has_unknown = false;
+                                own = Some(Some(fn_node));
+                            }
+                            ObjIterStatus::NonSingleShot => {
+                                spreads.clear();
+                                has_unknown = false;
+                                own = Some(None);
+                            }
+                            ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
+                                spreads.extend(spread_syms);
+                                has_unknown |= has_unknown_spread;
+                            }
+                        }
+                    }
+                    Expression::CallExpression(c) if create_argument(c).is_some() => {
+                        if let Some((p_id, _)) = create_argument(c)
+                            && let Some(psym) = self.sym_in_file(file, p_id)
+                        {
+                            spreads.push(psym);
+                        }
+                    }
+                    Expression::Identifier(id) => {
+                        if let Some(s) = self.sym_in_file(file, id) {
+                            spreads.push(s);
+                        } else {
+                            has_unknown = true;
+                        }
+                    }
+                    _ => {
+                        has_unknown = true;
+                    }
+                }
+            }
+            match own {
+                Some(Some(fn_node)) if spreads.is_empty() && !has_unknown => {
+                    self.a.single_shot_iter_fns.insert(fn_node);
+                    self.a.single_shot_protos.insert(pclass.to_string());
+                    if let Some(s) = sym {
+                        single_shot_const_syms.insert(s);
+                    }
+                }
+                Some(None) => {
+                    self.a.non_single_shot_iter_protos.insert(pclass.to_string());
+                    if let Some(s) = sym {
+                        non_single_shot_const_syms.insert(s);
+                    }
+                }
+                _ if !spreads.is_empty() || has_unknown => {
+                    proto_spreads.push((pclass.to_string(), sym, spreads, has_unknown));
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some((fn_file, ret_expr)) = self.helper_call_return_expr(file, call) {
+            match crate::infer::cast_inner(ret_expr) {
+                Expression::ObjectExpression(obj) => {
+                    match self.inspect_object_iter(fn_file, obj, single_shot_decls) {
+                        ObjIterStatus::SingleShot(fn_node) => {
+                            self.a.single_shot_iter_fns.insert(fn_node);
+                            self.a.single_shot_protos.insert(pclass.to_string());
+                            if let Some(s) = sym {
+                                single_shot_const_syms.insert(s);
+                            }
+                        }
+                        ObjIterStatus::NonSingleShot => {
+                            self.a.non_single_shot_iter_protos.insert(pclass.to_string());
+                            if let Some(s) = sym {
+                                non_single_shot_const_syms.insert(s);
+                            }
+                        }
+                        ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
+                            proto_spreads.push((pclass.to_string(), sym, spread_syms, has_unknown_spread));
+                        }
+                    }
+                }
+                Expression::CallExpression(inner_c) => {
+                    self.classify_proto_call(
+                        fn_file,
+                        inner_c,
+                        pclass,
+                        sym,
+                        depth + 1,
+                        single_shot_decls,
+                        single_shot_const_syms,
+                        non_single_shot_const_syms,
+                        proto_spreads,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn call_produces_single_shot_proto(
+        &self,
+        file: FileId,
+        call: &'a CallExpression<'a>,
+        depth: u8,
+        single_shot_decls: &HashSet<(FileId, NodeId)>,
+        single_shot_const_syms: &HashSet<SymbolId>,
+        non_single_shot_const_syms: &HashSet<SymbolId>,
+        sym_to_proto_class: &HashMap<SymbolId, String>,
+    ) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let is_ss_sym = |s: SymbolId| -> bool {
+            let s = self.a.aliased(s);
+            if non_single_shot_const_syms.contains(&s) {
+                return false;
+            }
+            single_shot_const_syms.contains(&s)
+                || sym_to_proto_class
+                    .get(&s)
+                    .is_some_and(|p| self.a.single_shot_protos.contains(p))
+        };
+        if let Some((p_id, descs)) = create_argument(call) {
+            if let Some(desc_map) = descs {
+                for p in &desc_map.properties {
+                    let ObjectPropertyKind::ObjectProperty(pr) = p else { continue };
+                    if super::member_name(&self.a, &pr.key).as_deref() == Some(crate::infer::ITERATOR) {
+                        return matches!(
+                            pr.value.without_parentheses(),
+                            Expression::ObjectExpression(d)
+                                if self.inspect_descriptor_iter(file, d, single_shot_decls).is_some()
+                        );
+                    }
+                }
+            }
+            return self.sym_in_file(file, p_id).is_some_and(is_ss_sym);
+        }
+        if is_object_assign(call) {
+            let mut saw_ss = false;
+            for arg in &call.arguments {
+                let Some(e) = arg.as_expression() else { return false };
+                match crate::infer::cast_inner(e) {
+                    Expression::ObjectExpression(obj) => {
+                        match self.inspect_object_iter(file, obj, single_shot_decls) {
+                            ObjIterStatus::SingleShot(_) => saw_ss = true,
+                            ObjIterStatus::NonSingleShot => return false,
+                            ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
+                                if has_unknown_spread {
+                                    return false;
+                                }
+                                for s in spread_syms {
+                                    if is_ss_sym(s) {
+                                        saw_ss = true;
+                                    } else if non_single_shot_const_syms.contains(&s) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Expression::CallExpression(c) if create_argument(c).is_some() => {
+                        let Some((p_id, _)) = create_argument(c) else { return false };
+                        if self.sym_in_file(file, p_id).is_some_and(is_ss_sym) {
+                            saw_ss = true;
+                        } else {
+                            return false;
+                        }
+                    }
+                    Expression::Identifier(id) => {
+                        let Some(s) = self.sym_in_file(file, id) else { return false };
+                        if is_ss_sym(s) {
+                            saw_ss = true;
+                        } else if non_single_shot_const_syms.contains(&s) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            return saw_ss;
+        }
+        if let Some((fn_file, ret_expr)) = self.helper_call_return_expr(file, call) {
+            return match crate::infer::cast_inner(ret_expr) {
+                Expression::ObjectExpression(obj) => {
+                    match self.inspect_object_iter(fn_file, obj, single_shot_decls) {
+                        ObjIterStatus::SingleShot(_) => true,
+                        ObjIterStatus::NonSingleShot => false,
+                        ObjIterStatus::NoOwnIter { spread_syms, has_unknown_spread } => {
+                            !has_unknown_spread
+                                && !spread_syms.iter().any(|s| non_single_shot_const_syms.contains(s))
+                                && spread_syms.iter().copied().any(is_ss_sym)
+                        }
+                    }
+                }
+                Expression::CallExpression(inner_c) => self.call_produces_single_shot_proto(
+                    fn_file,
+                    inner_c,
+                    depth + 1,
+                    single_shot_decls,
+                    single_shot_const_syms,
+                    non_single_shot_const_syms,
+                    sym_to_proto_class,
+                ),
+                _ => false,
+            };
+        }
+        false
+    }
+
+    fn record_non_single_shot_ty(&mut self, t: &Ty, may_carry_brand: bool) {
+        match t.inner() {
+            Ty::Shape(s) | Ty::Iface(s) => {
+                self.a.non_single_shot_iter_shapes.insert(*s);
+            }
+            Ty::Class(c) => {
+                self.a.non_single_shot_iter_classes.insert(c.clone());
+                self.a.single_shot_protos.remove(c);
+            }
+            Ty::Dict(_) | Ty::Any | Ty::Unknown => {
+                if may_carry_brand {
+                    self.a.has_unknown_iter_write = true;
+                } else {
+                    self.a.has_unbranded_non_single_shot_obj = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_non_single_shot_node(
+        &mut self,
+        nid: NodeId,
+        scoped_by_node: &HashMap<NodeId, Vec<Ty>>,
+        may_carry_brand: bool,
+    ) {
+        if let Some(ty) = self.a.ty.get(&nid).cloned() {
+            self.record_non_single_shot_ty(&ty, may_carry_brand);
+        }
+        if let Some(tys) = scoped_by_node.get(&nid) {
+            for t in tys {
+                self.record_non_single_shot_ty(t, may_carry_brand);
+            }
+        }
+    }
+
+    fn record_iter_write_target(&mut self, target: &'a Expression<'a>) {
+        if let Some(owner) = prototype_owner(target)
+            && let Some(cname) = self.class_value(owner)
+        {
+            self.a.non_single_shot_iter_classes.insert(cname.clone());
+            self.a.single_shot_protos.remove(&cname);
+            return;
+        }
+        match self.a.ty.get(&target.node_id()).cloned().as_ref().map(Ty::inner) {
+            Some(Ty::Class(c)) => {
+                self.a.non_single_shot_iter_classes.insert(c.clone());
+                self.a.single_shot_protos.remove(c);
+            }
+            Some(Ty::Shape(s) | Ty::Iface(s)) => {
+                self.a.non_single_shot_iter_shapes.insert(*s);
+            }
+            _ => {
+                self.a.has_unknown_iter_write = true;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prototype-Factory Recognition & Call-Site Specialization
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum FactoryTemplateKey {
+    Static(String),
+    OptionsProp(String),
+}
+
+#[derive(Clone)]
+enum FactoryTemplateVal {
+    OptionsProp {
+        key: String,
+        /// `(prop_idx_in_proto_obj, rhs_node)` when written as `options[k] ?? default`.
+        default: Option<(usize, NodeId)>,
+    },
+    InlineMethod(NodeId),
+    Expr {
+        prop_idx: usize,
+        node: NodeId,
+    },
+}
+
+#[derive(Clone)]
+struct FactoryTemplateProp {
+    key: FactoryTemplateKey,
+    val: FactoryTemplateVal,
+}
+
+#[derive(Clone)]
+struct FactoryTemplateAccessor {
+    key: FactoryTemplateKey,
+    is_get: bool,
+    fn_node: NodeId,
+}
+
+#[derive(Clone)]
+struct RecognizedFactory {
+    factory_file: FileId,
+    factory_fn: NodeId,
+    options_sym: SymbolId,
+    proto_file: FileId,
+    proto_obj: NodeId,
+    proto_options_sym: SymbolId,
+    base_proto_sym: Option<SymbolId>,
+    pre_consts: Vec<(SymbolId, NodeId)>,
+    props: Vec<FactoryTemplateProp>,
+    accessors: Vec<FactoryTemplateAccessor>,
+    ctor_name: String,
+    ctor_fn: NodeId,
+    ctor_runs: bool,
+    ctor_writes: Vec<(Write, Option<usize>)>,
+    ret_fn_node: NodeId,
+    /// `true` when the `Proto` expression (or helper return / argument) carries
+    /// an explicit `as any` / `as unknown` assertion bridging method return types.
+    proto_erased: bool,
+}
+
+fn expr_casts_any(mut e: &Expression<'_>) -> bool {
+    loop {
+        match e {
+            Expression::ParenthesizedExpression(p) => e = &p.expression,
+            Expression::TSAsExpression(a) => {
+                if matches!(a.type_annotation, TSType::TSAnyKeyword(_)) {
+                    return true;
+                }
+                e = &a.expression;
+            }
+            Expression::TSTypeAssertion(a) => {
+                if matches!(a.type_annotation, TSType::TSAnyKeyword(_)) {
+                    return true;
+                }
+                e = &a.expression;
+            }
+            Expression::TSNonNullExpression(n) => e = &n.expression,
+            Expression::TSSatisfiesExpression(s) => e = &s.expression,
+            _ => return false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OptionsUse {
+    used: bool,
+    safe: bool,
+}
+
+struct FactorySiteCandidate {
+    site_file: FileId,
+    declarator: NodeId,
+    site_sym: SymbolId,
+    call_node: NodeId,
+    arg_obj_node: NodeId,
+    factory_fn: NodeId,
+}
+
+impl<'a> Infer<'a> {
+    /// Discover all prototype-factory functions (built on `local_factory_proto_const`
+    /// constructors) and specialize their module-top-level / single-call-IIFE call sites
+    /// into concrete static-prototype classes with concrete `this`.
+    fn specialize_prototype_factories(&mut self) {
+        let factories = self.recognize_prototype_factories();
+        if factories.is_empty() {
+            return;
+        }
+        let save_file = self.file;
+        let mut site_counts: HashMap<String, usize> = HashMap::default();
+        let files = self.code.clone();
+        for f in files {
+            self.file = f;
+            let candidates: Vec<FactorySiteCandidate> = {
+                let unit = self.graph.unit(f);
+                let nodes = unit.semantic.nodes();
+                let mut found = Vec::new();
+                for (local_id, node) in nodes.iter_enumerated() {
+                    let AstKind::VariableDeclarator(d) = node.kind() else { continue };
+                    let AstKind::VariableDeclaration(v) = nodes.parent_kind(local_id) else {
+                        continue;
+                    };
+                    if v.kind != VariableDeclarationKind::Const || v.declare {
+                        continue;
+                    }
+                    if !is_top_level_or_single_call_iife(nodes, local_id) {
+                        continue;
+                    }
+                    let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+                    let Some(local_sym) = id.symbol_id.get() else { continue };
+                    let site_sym = self.global_sym(local_sym);
+                    let Some(init) = &d.init else { continue };
+                    let Expression::CallExpression(call) = crate::infer::cast_inner(init) else {
+                        continue;
+                    };
+                    if call.optional || call.arguments.len() != 1 {
+                        continue;
+                    }
+                    let Some(arg_expr) = call.arguments[0].as_expression() else { continue };
+                    let Expression::ObjectExpression(arg_obj) = crate::infer::cast_inner(arg_expr)
+                    else {
+                        continue;
+                    };
+                    let Some(factory_fn) = self.resolve_factory_callee(call) else { continue };
+                    if !factories.contains_key(&factory_fn) {
+                        continue;
+                    }
+                    found.push(FactorySiteCandidate {
+                        site_file: f,
+                        declarator: d.node_id(),
+                        site_sym,
+                        call_node: call.node_id(),
+                        arg_obj_node: arg_obj.node_id(),
+                        factory_fn,
+                    });
+                }
+                found
+            };
+
+            for cand in candidates {
+                let factory = factories[&cand.factory_fn].clone();
+                self.specialize_factory_site(cand, &factory, &mut site_counts);
+            }
+        }
+        self.file = save_file;
+        self.collect_factory_site_aliases();
+    }
+
+    fn resolve_factory_callee(&self, call: &'a CallExpression<'a>) -> Option<NodeId> {
+        match call.callee.without_parentheses() {
+            Expression::Identifier(id) => {
+                if let Some(g) = self.generic_fns[self.file as usize].get(id.name.as_str()) {
+                    return Some(g.body.as_ref().map_or(g.decl.node_id(), |(_, b)| b.node_id()));
+                }
+                let sym = self.a.aliased(self.sym_of(id)?);
+                self.fn_decl_node_of_sym(sym)
+            }
+            Expression::StaticMemberExpression(m) => {
+                let Expression::Identifier(ns) = m.object.without_parentheses() else {
+                    return None;
+                };
+                let dep_file = self.namespace_file(ns)?;
+                let export = self.exports[dep_file as usize].get(m.property.name.as_str())?;
+                if let Some(g) = &export.generic_fn {
+                    return Some(g.body.as_ref().map_or(g.decl.node_id(), |(_, b)| b.node_id()));
+                }
+                let sym = self.a.aliased(export.var?);
+                self.fn_decl_node_of_sym(sym)
+            }
+            _ => None,
+        }
+    }
+
+    fn fn_decl_node_of_sym(&self, sym: SymbolId) -> Option<NodeId> {
+        let i = sym.index();
+        let (_, unit) = self.graph.units.iter().enumerate().rev().find(|(_, u)| i >= u.sym_base)?;
+        let local = SymbolId::from_usize(i - unit.sym_base);
+        let scoping = unit.semantic.scoping();
+        if local.index() >= scoping.symbols_len() {
+            return None;
+        }
+        let decl = scoping.symbol_declaration(local);
+        match unit.semantic.nodes().kind(decl) {
+            AstKind::Function(f) => Some(f.node_id()),
+            AstKind::VariableDeclarator(d) => match crate::infer::cast_inner(d.init.as_ref()?) {
+                Expression::ArrowFunctionExpression(a) => Some(a.node_id()),
+                Expression::FunctionExpression(f) => Some(f.node_id()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn recognize_prototype_factories(&mut self) -> HashMap<NodeId, RecognizedFactory> {
+        let mut out: HashMap<NodeId, RecognizedFactory> = HashMap::default();
+        let pairs: Vec<(SymbolId, SymbolId)> = self
+            .a
+            .proto_ctor_proto_sym
+            .iter()
+            .map(|(&c, &p)| (c, p))
+            .collect();
+        let save_file = self.file;
+        for (ctor_sym, proto_sym) in pairs {
+            let Some((ctor_class, ctor_runs)) = self.a.proto_ctors.get(&ctor_sym).cloned() else {
+                continue;
+            };
+            let i = ctor_sym.index();
+            let Some((f_idx, _)) = self
+                .graph
+                .units
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, u)| i >= u.sym_base)
+            else {
+                continue;
+            };
+            let ffile = f_idx as FileId;
+            self.file = ffile;
+            if let Some(factory) = self.match_prototype_factory(ffile, ctor_sym, proto_sym, &ctor_class, ctor_runs) {
+                out.insert(factory.factory_fn, factory);
+            }
+        }
+        self.file = save_file;
+        out
+    }
+
+    fn match_prototype_factory(
+        &mut self,
+        ffile: FileId,
+        ctor_sym: SymbolId,
+        proto_sym: SymbolId,
+        ctor_class: &str,
+        ctor_runs: bool,
+    ) -> Option<RecognizedFactory> {
+        let graph = self.graph;
+        let unit = graph.unit(ffile);
+        let ctor_local = SymbolId::from_usize(ctor_sym.index() - unit.sym_base);
+        let proto_local = SymbolId::from_usize(proto_sym.index() - unit.sym_base);
+        let scoping = unit.semantic.scoping();
+        let nodes = unit.semantic.nodes();
+        if ctor_local.index() >= scoping.symbols_len() || proto_local.index() >= scoping.symbols_len() {
+            return None;
+        }
+        let proto_decl = scoping.symbol_declaration(proto_local);
+        let proto_v_node = nodes.parent_id(proto_decl);
+        let body_node = nodes.parent_id(proto_v_node);
+        let AstKind::FunctionBody(body) = nodes.kind(body_node) else {
+            return None;
+        };
+        let enclosing_local = nodes.parent_id(body_node);
+        // Must be a module-level function declaration or `const F = (...) => { ... }` / `function(...)`.
+        let (factory_fn, options_local_sym) = match nodes.kind(enclosing_local) {
+            AstKind::Function(f) => {
+                if f.r#async || f.generator || f.params.rest.is_some() || f.params.items.len() != 1 {
+                    return None;
+                }
+                let p = &f.params.items[0];
+                if p.initializer.is_some() {
+                    return None;
+                }
+                let BindingPattern::BindingIdentifier(pid) = &p.pattern else {
+                    return None;
+                };
+                if !is_top_level_or_single_call_iife(nodes, enclosing_local) {
+                    return None;
+                }
+                (f.node_id(), pid.symbol_id.get()?)
+            }
+            AstKind::ArrowFunctionExpression(a) => {
+                if a.r#async || a.params.rest.is_some() || a.params.items.len() != 1 {
+                    return None;
+                }
+                let p = &a.params.items[0];
+                if p.initializer.is_some() {
+                    return None;
+                }
+                let BindingPattern::BindingIdentifier(pid) = &p.pattern else {
+                    return None;
+                };
+                if !is_top_level_or_single_call_iife(nodes, enclosing_local) {
+                    return None;
+                }
+                (a.node_id(), pid.symbol_id.get()?)
+            }
+            _ => return None,
+        };
+        let options_sym = self.global_sym(options_local_sym);
+
+        // Locate constructor AST node.
+        let ctor_decl_local = scoping.symbol_declaration(ctor_local);
+        let ctor_fn = match nodes.kind(ctor_decl_local) {
+            AstKind::Function(f) => f.node_id(),
+            AstKind::VariableDeclarator(d) => match crate::infer::cast_inner(d.init.as_ref()?) {
+                Expression::FunctionExpression(f) => f.node_id(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+
+        // Classify every statement in `body.statements`:
+        //   0+ pre-Proto `const`s
+        //   `const Proto = <init>`
+        //   ctor declaration (`const C = function...` or `function C...`)
+        //   `C.prototype = Proto`
+        //   final `return <wrapper or C>`
+        let (last_stmt, prefix) = body.statements.split_last()?;
+        let Statement::ReturnStatement(ret_stmt) = last_stmt else {
+            return None;
+        };
+        let ret_arg = ret_stmt.argument.as_ref()?;
+        let ret_fn_node = self.match_factory_return(ret_arg, ctor_sym)?;
+
+        let mut pre_consts: Vec<(SymbolId, NodeId)> = Vec::new();
+        let mut proto_init_raw: Option<&'a Expression<'a>> = None;
+        let mut proto_init_expr: Option<&'a Expression<'a>> = None;
+        let mut saw_ctor = false;
+        let mut saw_proto_write = false;
+
+        for st in prefix {
+            match st {
+                Statement::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Const => {
+                    for d in &vd.declarations {
+                        let BindingPattern::BindingIdentifier(id) = &d.id else {
+                            return None;
+                        };
+                        let sym = self.global_sym(id.symbol_id.get()?);
+                        let init = d.init.as_ref()?;
+                        if sym == proto_sym {
+                            if proto_init_expr.is_some() {
+                                return None;
+                            }
+                            proto_init_raw = Some(init);
+                            proto_init_expr = Some(crate::infer::cast_inner(init));
+                        } else if sym == ctor_sym {
+                            if proto_init_expr.is_none() || saw_ctor {
+                                return None;
+                            }
+                            saw_ctor = true;
+                        } else if proto_init_expr.is_none() {
+                            pre_consts.push((sym, d.node_id()));
+                        } else {
+                            // Unrecognized const after Proto.
+                            return None;
+                        }
+                    }
+                }
+                Statement::FunctionDeclaration(f) => {
+                    let Some(id) = &f.id else { return None };
+                    let sym = self.global_sym(id.symbol_id.get()?);
+                    if sym == ctor_sym && proto_init_expr.is_some() && !saw_ctor {
+                        saw_ctor = true;
+                    } else {
+                        return None;
+                    }
+                }
+                Statement::ExpressionStatement(es) => {
+                    let expr_id = es.expression.without_parentheses().node_id();
+                    if self.a.prototype_writes.contains(&expr_id) && saw_ctor && !saw_proto_write {
+                        saw_proto_write = true;
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let proto_init_raw = proto_init_raw?;
+        let proto_init_expr = proto_init_expr?;
+        if !saw_ctor || !saw_proto_write {
+            return None;
+        }
+
+        // Resolve `Proto` template: direct ObjectExpression or helper call `H(options)`.
+        let (proto_file, proto_obj_expr, proto_options_sym, helper_erased) = match proto_init_expr {
+            Expression::ObjectExpression(obj) => (ffile, &**obj, options_sym, false),
+            Expression::CallExpression(call) => self.resolve_proto_helper_call(call, options_sym)?,
+            _ => return None,
+        };
+        let proto_erased = expr_casts_any(proto_init_raw) || helper_erased;
+
+        // Parse the prototype ObjectExpression template in `proto_file`.
+        let save_file = self.file;
+        self.file = proto_file;
+        let parsed = self.parse_proto_template(proto_obj_expr, proto_options_sym);
+        self.file = save_file;
+        let (base_proto_sym, props, accessors) = parsed?;
+
+        // Extract constructor writes along with parameter-forwarding indices.
+        self.file = ffile;
+        let ctor_writes = self.constructor_writes_with_params(ctor_fn);
+
+        Some(RecognizedFactory {
+            factory_file: ffile,
+            factory_fn,
+            options_sym,
+            proto_file,
+            proto_obj: proto_obj_expr.node_id(),
+            proto_options_sym,
+            base_proto_sym,
+            pre_consts,
+            props,
+            accessors,
+            ctor_name: ctor_class.to_string(),
+            ctor_fn,
+            ctor_runs,
+            ctor_writes,
+            ret_fn_node,
+            proto_erased,
+        })
+    }
+
+    /// Match the factory's final `return` expression:
+    /// - `return function(...a) { return new C(...a) }`
+    /// - `return (...a) => new C(...a)` (or `{ return new C(...a) }`)
+    /// - `return C`
+    ///
+    /// Returns the `NodeId` of the returned function/arrow (or `ctor` identifier node).
+    fn match_factory_return(&self, ret_arg: &'a Expression<'a>, ctor_sym: SymbolId) -> Option<NodeId> {
+        let inner = crate::infer::cast_inner(ret_arg);
+        match inner {
+            Expression::Identifier(id) if self.sym_of(id) == Some(ctor_sym) => Some(id.node_id()),
+            Expression::FunctionExpression(f) => {
+                if f.r#async || f.generator || f.params.rest.is_some() {
+                    return None;
+                }
+                let body = f.body.as_ref()?;
+                let ret = single_return_expr(body)?;
+                self.matches_new_forwarding(ret, ctor_sym, &f.params)?;
+                Some(f.node_id())
+            }
+            Expression::ArrowFunctionExpression(a) => {
+                if a.r#async || a.params.rest.is_some() {
+                    return None;
+                }
+                let ret = arrow_return_expr(a)?;
+                self.matches_new_forwarding(ret, ctor_sym, &a.params)?;
+                Some(a.node_id())
+            }
+            _ => None,
+        }
+    }
+
+    fn matches_new_forwarding(
+        &self,
+        ret: &'a Expression<'a>,
+        ctor_sym: SymbolId,
+        params: &'a FormalParameters<'a>,
+    ) -> Option<()> {
+        let Expression::NewExpression(ne) = crate::infer::cast_inner(ret) else {
+            return None;
+        };
+        let Expression::Identifier(callee) = ne.callee.without_parentheses() else {
+            return None;
+        };
+        if self.sym_of(callee) != Some(ctor_sym) {
+            return None;
+        }
+        if ne.arguments.len() != params.items.len() {
+            return None;
+        }
+        for (param, arg) in params.items.iter().zip(&ne.arguments) {
+            if param.initializer.is_some() {
+                return None;
+            }
+            let BindingPattern::BindingIdentifier(pid) = &param.pattern else {
+                return None;
+            };
+            let p_sym = self.global_sym(pid.symbol_id.get()?);
+            let arg_expr = arg.as_expression()?;
+            let Expression::Identifier(aid) = crate::infer::cast_inner(arg_expr) else {
+                return None;
+            };
+            if self.sym_of(aid) != Some(p_sym) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Resolve `H(options)` where `H` is a single-parameter function/arrow whose
+    /// single return expression (after casts) is an `ObjectExpression`.
+    fn resolve_proto_helper_call(
+        &self,
+        call: &'a CallExpression<'a>,
+        options_sym: SymbolId,
+    ) -> Option<(FileId, &'a ObjectExpression<'a>, SymbolId, bool)> {
+        if call.optional || call.arguments.len() != 1 {
+            return None;
+        }
+        let arg = call.arguments[0].as_expression()?;
+        let arg_erased = expr_casts_any(arg);
+        let Expression::Identifier(arg_id) = crate::infer::cast_inner(arg) else {
+            return None;
+        };
+        if self.sym_of(arg_id) != Some(options_sym) {
+            return None;
+        }
+        let (hfile, hparams, hret): (FileId, &'a FormalParameters<'a>, &'a Expression<'a>) =
+            match call.callee.without_parentheses() {
+                Expression::Identifier(id) => {
+                    if let Some(g) = self.generic_fns[self.file as usize].get(id.name.as_str()) {
+                        let (gfile, gsyn) = g.body.as_ref().map_or((g.file, g.decl), |(bf, b)| (*bf, *b));
+                        let (ps, expr) = match gsyn {
+                            GenericSyntax::Fn(f) => (&f.params, single_return_expr(f.body.as_deref()?)?),
+                            GenericSyntax::Arrow(a) => (&a.params, arrow_return_expr(a)?),
+                            _ => return None,
+                        };
+                        (gfile, ps, expr)
+                    } else {
+                        let sym = self.a.aliased(self.sym_of(id)?);
+                        self.resolve_fn_params_and_return(sym)?
+                    }
+                }
+                Expression::StaticMemberExpression(m) => {
+                    let Expression::Identifier(ns) = m.object.without_parentheses() else {
+                        return None;
+                    };
+                    let dep_file = self.namespace_file(ns)?;
+                    let export = self.exports[dep_file as usize].get(m.property.name.as_str())?;
+                    if let Some(g) = &export.generic_fn {
+                        let (gfile, gsyn) = g.body.as_ref().map_or((g.file, g.decl), |(bf, b)| (*bf, *b));
+                        let (ps, expr) = match gsyn {
+                            GenericSyntax::Fn(f) => (&f.params, single_return_expr(f.body.as_deref()?)?),
+                            GenericSyntax::Arrow(a) => (&a.params, arrow_return_expr(a)?),
+                            _ => return None,
+                        };
+                        (gfile, ps, expr)
+                    } else {
+                        let sym = self.a.aliased(export.var?);
+                        self.resolve_fn_params_and_return(sym)?
+                    }
+                }
+                _ => return None,
+            };
+        if hparams.rest.is_some() || hparams.items.len() != 1 || hparams.items[0].initializer.is_some() {
+            return None;
+        }
+        let BindingPattern::BindingIdentifier(hpid) = &hparams.items[0].pattern else {
+            return None;
+        };
+        let hunit = self.graph.unit(hfile);
+        let h_opt_sym = SymbolId::from_usize(hunit.sym_base + hpid.symbol_id.get()?.index());
+        let ret_erased = expr_casts_any(hret);
+        let Expression::ObjectExpression(obj) = crate::infer::cast_inner(hret) else {
+            return None;
+        };
+        Some((hfile, &**obj, h_opt_sym, arg_erased || ret_erased))
+    }
+
+    fn resolve_fn_params_and_return(
+        &self,
+        sym: SymbolId,
+    ) -> Option<(FileId, &'a FormalParameters<'a>, &'a Expression<'a>)> {
+        let i = sym.index();
+        let (file, unit) = self.graph.units.iter().enumerate().rev().find(|(_, u)| i >= u.sym_base)?;
+        let local = SymbolId::from_usize(i - unit.sym_base);
+        let scoping = unit.semantic.scoping();
+        if local.index() >= scoping.symbols_len() {
+            return None;
+        }
+        let declared = scoping.symbol_declaration(local);
+        let (ps, expr) = match unit.semantic.nodes().kind(declared) {
+            AstKind::Function(f) => (&f.params, single_return_expr(f.body.as_deref()?)?),
+            AstKind::VariableDeclarator(d) => match crate::infer::cast_inner(d.init.as_ref()?) {
+                Expression::ArrowFunctionExpression(a) => (&a.params, arrow_return_expr(a)?),
+                Expression::FunctionExpression(f) => (&f.params, single_return_expr(f.body.as_deref()?)?),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((file as FileId, ps, expr))
+    }
+
+    /// Match `options.k` or `options[<static_key>]` for `options_sym` in `self.file`.
+    fn options_member_key(&mut self, expr: &'a Expression<'a>, options_sym: SymbolId) -> Option<String> {
+        match crate::infer::cast_inner(expr) {
+            Expression::StaticMemberExpression(m) => {
+                let Expression::Identifier(id) = crate::infer::cast_inner(&m.object) else {
+                    return None;
+                };
+                (self.sym_of(id) == Some(options_sym)).then(|| m.property.name.to_string())
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let Expression::Identifier(id) = crate::infer::cast_inner(&m.object) else {
+                    return None;
+                };
+                if self.sym_of(id) != Some(options_sym) {
+                    return None;
+                }
+                self.key_name_of(&m.expression)
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_proto_template(
+        &mut self,
+        obj: &'a ObjectExpression<'a>,
+        options_sym: SymbolId,
+    ) -> Option<(Option<SymbolId>, Vec<FactoryTemplateProp>, Vec<FactoryTemplateAccessor>)> {
+        let mut base_proto_sym: Option<SymbolId> = None;
+        let mut props: Vec<FactoryTemplateProp> = Vec::new();
+        let mut accessors: Vec<FactoryTemplateAccessor> = Vec::new();
+
+        for (prop_idx, item) in obj.properties.iter().enumerate() {
+            match item {
+                ObjectPropertyKind::SpreadProperty(sp) => {
+                    if base_proto_sym.is_some() {
+                        return None;
+                    }
+                    let Expression::Identifier(id) = crate::infer::cast_inner(&sp.argument) else {
+                        return None;
+                    };
+                    let sym = self.a.aliased(self.sym_of(id)?);
+                    if self.module_const(sym).is_none() && self.single_call_iife_const(sym).is_none() {
+                        return None;
+                    }
+                    base_proto_sym = Some(sym);
+                }
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    let key = if let Some(name) = self.key_name(&p.key) {
+                        FactoryTemplateKey::Static(name)
+                    } else if p.computed
+                        && let Some(ke) = p.key.as_expression()
+                        && let Some(opt_k) = self.options_member_key(ke, options_sym)
+                    {
+                        FactoryTemplateKey::OptionsProp(opt_k)
+                    } else {
+                        return None;
+                    };
+                    match p.kind {
+                        PropertyKind::Get | PropertyKind::Set => {
+                            let Expression::FunctionExpression(fe) = p.value.without_parentheses() else {
+                                return None;
+                            };
+                            if fe.body.is_none() || fe.r#async || fe.generator {
+                                return None;
+                            }
+                            accessors.push(FactoryTemplateAccessor {
+                                key,
+                                is_get: p.kind == PropertyKind::Get,
+                                fn_node: fe.node_id(),
+                            });
+                        }
+                        PropertyKind::Init => {
+                            let val_inner = crate::infer::cast_inner(&p.value);
+                            let val = if let Some(opt_k) = self.options_member_key(val_inner, options_sym) {
+                                FactoryTemplateVal::OptionsProp { key: opt_k, default: None }
+                            } else if let Expression::LogicalExpression(l) = val_inner
+                                && l.operator == LogicalOperator::Coalesce
+                                && let Some(opt_k) = self.options_member_key(&l.left, options_sym)
+                            {
+                                FactoryTemplateVal::OptionsProp {
+                                    key: opt_k,
+                                    default: Some((prop_idx, l.right.node_id())),
+                                }
+                            } else if let Expression::FunctionExpression(fe) = val_inner
+                                && fe.body.is_some()
+                                && !fe.r#async
+                                && !fe.generator
+                            {
+                                FactoryTemplateVal::InlineMethod(fe.node_id())
+                            } else {
+                                FactoryTemplateVal::Expr {
+                                    prop_idx,
+                                    node: p.value.node_id(),
+                                }
+                            };
+                            props.push(FactoryTemplateProp { key, val });
+                        }
+                    }
+                }
+            }
+        }
+        Some((base_proto_sym, props, accessors))
+    }
+
+    fn constructor_writes_with_params(&mut self, function: NodeId) -> Vec<(Write, Option<usize>)> {
+        let graph = self.graph;
+        let unit = graph.unit(self.file);
+        let Some(local) = unit.local_node_id(function) else {
+            return Vec::new();
+        };
+        let nodes = unit.semantic.nodes();
+        let param_syms: Vec<Option<SymbolId>> = match nodes.kind(local) {
+            AstKind::Function(f) => f
+                .params
+                .items
+                .iter()
+                .map(|p| match &p.pattern {
+                    BindingPattern::BindingIdentifier(id) => id.symbol_id.get().map(|s| self.global_sym(s)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut out: Vec<(Write, Option<usize>)> = Vec::new();
+        for (at, node) in nodes.iter_enumerated() {
+            let AstKind::AssignmentExpression(a) = node.kind() else { continue };
+            if a.operator != AssignmentOperator::Assign {
+                continue;
+            }
+            let is_this = match &a.left {
+                AssignmentTarget::StaticMemberExpression(m) => {
+                    matches!(m.object, Expression::ThisExpression(_))
+                }
+                AssignmentTarget::ComputedMemberExpression(m) => {
+                    matches!(m.object, Expression::ThisExpression(_))
+                }
+                _ => false,
+            };
+            if !is_this {
+                continue;
+            }
+            let owner = nodes
+                .ancestor_ids(at)
+                .find(|&n| matches!(nodes.kind(n), AstKind::Function(_)));
+            if owner != Some(local) {
+                continue;
+            }
+            let name = match &a.left {
+                AssignmentTarget::StaticMemberExpression(m) => m.property.name.to_string(),
+                AssignmentTarget::ComputedMemberExpression(m) => {
+                    let Some(name) = self.key_name_of(&m.expression) else { continue };
+                    name
+                }
+                _ => unreachable!(),
+            };
+            let statement = nodes.parent_id(at);
+            let always = matches!(nodes.kind(statement), AstKind::ExpressionStatement(_))
+                && matches!(nodes.parent_kind(statement), AstKind::FunctionBody(_))
+                && nodes.parent_id(nodes.parent_id(statement)) == local;
+            let param_idx = match crate::infer::cast_inner(&a.right) {
+                Expression::Identifier(id) => self
+                    .sym_of(id)
+                    .and_then(|s| param_syms.iter().position(|ps| *ps == Some(s))),
+                _ => None,
+            };
+            let ty = self
+                .checked_lowered(a.right.node_id(), a.right.span())
+                .unwrap_or(Ty::Unknown);
+            match out.iter_mut().find(|(w, _)| w.name == name) {
+                Some((w, pi)) => {
+                    w.always |= always;
+                    if *pi != param_idx {
+                        *pi = None;
+                    }
+                }
+                None => out.push((
+                    Write { name, ty, lit: None, span: a.right.span(), always },
+                    param_idx,
+                )),
+            }
+        }
+        out
+    }
+
+    /// Check how `options_sym` is referenced inside `root_node` (in `self.file`):
+    /// `used` = whether any reference occurs, `safe` = every reference is solely
+    /// `options.<k>` or `options[<static_k>]` with `<k>` in `allowed_keys`.
+    fn inspect_options_use(
+        &mut self,
+        file: FileId,
+        root_node: NodeId,
+        options_sym: SymbolId,
+        allowed_keys: &HashSet<String>,
+    ) -> OptionsUse {
+        let save_file = self.file;
+        self.file = file;
+        let graph = self.graph;
+        let unit = graph.unit(file);
+        let Some(root_local) = unit.local_node_id(root_node) else {
+            self.file = save_file;
+            return OptionsUse { used: false, safe: false };
+        };
+        let sym_owner = self
+            .graph
+            .units
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, u)| options_sym.index() >= u.sym_base);
+        if sym_owner.is_none_or(|(f, _)| f as FileId != file) {
+            self.file = save_file;
+            return OptionsUse { used: false, safe: true };
+        }
+        let local_sym = SymbolId::from_usize(options_sym.index() - unit.sym_base);
+        let scoping = unit.semantic.scoping();
+        if local_sym.index() >= scoping.symbols_len() {
+            self.file = save_file;
+            return OptionsUse { used: false, safe: true };
+        }
+        let nodes = unit.semantic.nodes();
+        let mut used = false;
+        let mut safe = true;
+        let ref_ids: Vec<_> = scoping.get_resolved_reference_ids(local_sym).to_vec();
+        for ref_id in ref_ids {
+            let ref_node = scoping.get_reference(ref_id).node_id();
+            let inside = ref_node == root_local || nodes.ancestor_ids(ref_node).any(|a| a == root_local);
+            if !inside {
+                continue;
+            }
+            used = true;
+            // Climb through parentheses/casts to see the immediate consumer.
+            let mut parent = nodes.parent_id(ref_node);
+            while matches!(
+                nodes.kind(parent),
+                AstKind::ParenthesizedExpression(_)
+                    | AstKind::TSAsExpression(_)
+                    | AstKind::TSSatisfiesExpression(_)
+                    | AstKind::TSNonNullExpression(_)
+            ) {
+                parent = nodes.parent_id(parent);
+            }
+            let key_ok = match nodes.kind(parent) {
+                AstKind::StaticMemberExpression(m) => {
+                    matches!(crate::infer::cast_inner(&m.object), Expression::Identifier(id) if id.reference_id.get() == Some(ref_id))
+                        && allowed_keys.contains(m.property.name.as_str())
+                }
+                AstKind::ComputedMemberExpression(m) => {
+                    matches!(crate::infer::cast_inner(&m.object), Expression::Identifier(id) if id.reference_id.get() == Some(ref_id))
+                        && self
+                            .key_name_of(&m.expression)
+                            .is_some_and(|k| allowed_keys.contains(&k))
+                }
+                _ => false,
+            };
+            if !key_ok {
+                safe = false;
+                break;
+            }
+        }
+        self.file = save_file;
+        OptionsUse { used, safe }
+    }
+
+    fn resolve_site_fn_ty(
+        &mut self,
+        file: FileId,
+        declarator: NodeId,
+        site_sym: SymbolId,
+        call_node: NodeId,
+    ) -> Option<crate::ty::FnTy> {
+        if let Some(ty) = self.a.var_ty.get(&site_sym)
+            && let Ty::Fn(f) = ty.inner()
+        {
+            return Some((**f).clone());
+        }
+        let graph = self.graph;
+        let unit = graph.unit(file);
+        if let Some(local) = unit.local_node_id(declarator)
+            && let AstKind::VariableDeclarator(d) = unit.semantic.nodes().kind(local)
+        {
+            if let Some(ann) = &d.type_annotation {
+                let save = self.file;
+                self.file = file;
+                let mark = self.error_mark();
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let resolved = self.resolve(&ann.type_annotation);
+                if self.error_mark() != mark {
+                    self.rollback_errors(mark);
+                }
+                self.quiet = quiet;
+                self.file = save;
+                if let Ty::Fn(f) = resolved.inner() {
+                    return Some((**f).clone());
+                }
+            }
+            if let BindingPattern::BindingIdentifier(id) = &d.id {
+                let save = self.file;
+                self.file = file;
+                let lowered = self.checked_lowered(id.node_id(), id.span);
+                self.file = save;
+                if let Some(ty) = lowered
+                    && let Ty::Fn(f) = ty.inner()
+                {
+                    return Some((**f).clone());
+                }
+            }
+        }
+        let save = self.file;
+        self.file = file;
+        let span = unit
+            .local_node_id(call_node)
+            .map(|l| unit.semantic.nodes().kind(l).span())
+            .unwrap_or_default();
+        let lowered = self.checked_lowered(call_node, span);
+        self.file = save;
+        if let Some(ty) = lowered
+            && let Ty::Fn(f) = ty.inner()
+        {
+            return Some((**f).clone());
+        }
+        None
+    }
+
+    fn literal_or_const_ty(&mut self, expr: &'a Expression<'a>) -> Option<Ty> {
+        let inner = crate::infer::cast_inner(expr);
+        if let Some(lit) = super::decl::narrow_literal_ty(inner) {
+            return Some(lit);
+        }
+        if let Expression::Identifier(id) = inner
+            && let Some(sym) = self.sym_of(id)
+        {
+            let target = self.a.aliased(sym);
+            if let Some(text) = self.a.const_str.get(&target) {
+                return Some(Ty::StrLit(text.clone()));
+            }
+            if let Some(ty) = self.a.var_ty.get(&target)
+                && matches!(ty, Ty::StrLit(_) | Ty::UniqueSym(_) | Ty::BoolLit(_) | Ty::NumSet(_))
+            {
+                return Some(ty.clone());
+            }
+        }
+        self.checked_literal(expr.node_id(), expr.span())
+    }
+
+    fn expr_is_method_fn(&self, expr: &'a Expression<'a>) -> Option<NodeId> {
+        match crate::infer::cast_inner(expr) {
+            Expression::FunctionExpression(fe) if fe.body.is_some() && !fe.r#async && !fe.generator => {
+                Some(fe.node_id())
+            }
+            Expression::ArrowFunctionExpression(a) if !a.r#async => Some(a.node_id()),
+            _ => None,
+        }
+    }
+
+    fn default_fn_target(&self, file: FileId, node: NodeId) -> Option<(FileId, NodeId, bool)> {
+        let unit = self.graph.unit(file);
+        let local = unit.local_node_id(node)?;
+        match unit.semantic.nodes().kind(local) {
+            AstKind::Function(fe) if fe.body.is_some() && !fe.r#async && !fe.generator => {
+                Some((file, fe.node_id(), true))
+            }
+            AstKind::ArrowFunctionExpression(a) if !a.r#async => Some((file, a.node_id(), true)),
+            AstKind::IdentifierReference(id) => {
+                let lref = id.reference_id.get()?;
+                let lsym = unit.semantic.scoping().get_reference(lref).symbol_id()?;
+                let sym = self.a.aliased(SymbolId::from_usize(unit.sym_base + lsym.index()));
+                let i = sym.index();
+                let (tfile, tunit) = self
+                    .graph
+                    .units
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, u)| i >= u.sym_base)?;
+                let tlocal = SymbolId::from_usize(i - tunit.sym_base);
+                let tscoping = tunit.semantic.scoping();
+                if tlocal.index() >= tscoping.symbols_len()
+                    || tscoping.symbol_scope_id(tlocal) != tscoping.root_scope_id()
+                {
+                    return None;
+                }
+                let decl = tscoping.symbol_declaration(tlocal);
+                match tunit.semantic.nodes().kind(decl) {
+                    AstKind::Function(f) if f.body.is_some() && !f.r#async && !f.generator => {
+                        Some((tfile as FileId, f.node_id(), false))
+                    }
+                    AstKind::VariableDeclarator(d) => match crate::infer::cast_inner(d.init.as_ref()?) {
+                        Expression::FunctionExpression(f)
+                            if f.body.is_some() && !f.r#async && !f.generator =>
+                        {
+                            Some((tfile as FileId, f.node_id(), false))
+                        }
+                        Expression::ArrowFunctionExpression(a) if !a.r#async => {
+                            Some((tfile as FileId, a.node_id(), false))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn fn_has_non_module_captures(&self, file: FileId, fn_node: NodeId) -> bool {
+        let unit = self.graph.unit(file);
+        let Some(local) = unit.local_node_id(fn_node) else { return true };
+        let scoping = unit.semantic.scoping();
+        let root_scope = scoping.root_scope_id();
+        let (params, body) = match unit.semantic.nodes().kind(local) {
+            AstKind::Function(f) => {
+                let Some(b) = &f.body else { return true };
+                (&f.params, LamBody::Block(b))
+            }
+            AstKind::ArrowFunctionExpression(a) => {
+                let body = match &a.body {
+                    ArrowFunctionBody::FunctionBody(b) => LamBody::Block(b),
+                    other => match other.as_expression() {
+                        Some(e) => LamBody::Expr(e),
+                        None => return true,
+                    },
+                };
+                (&a.params, body)
+            }
+            _ => return true,
+        };
+        let free = self.free_vars(params, &body);
+        for sym in free {
+            if sym.index() < unit.sym_base {
+                continue;
+            }
+            let lsym = SymbolId::from_usize(sym.index() - unit.sym_base);
+            if lsym.index() < scoping.symbols_len() && scoping.symbol_scope_id(lsym) != root_scope {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn build_factory_member_sig(
+        &mut self,
+        class: &str,
+        member_name: &str,
+        kind: MixinMemberKind,
+        file: FileId,
+        fn_node: NodeId,
+    ) -> Option<(FnSig, Option<Ty>, bool, bool)> {
+        let save_file = self.file;
+        self.file = file;
+        let graph = self.graph;
+        let unit = graph.unit(file);
+        let local = unit.local_node_id(fn_node)?;
+        let (params, ret_ann, span, reads_this, reads_args) =
+            match unit.semantic.nodes().kind(local) {
+                AstKind::Function(f) => {
+                    let b = f.body.as_deref()?;
+                    (
+                        &f.params,
+                        f.return_type.as_deref(),
+                        f.span,
+                        super::closure::function_reads_receiver(f),
+                        LamBody::Block(b).reads_arguments(),
+                    )
+                }
+                AstKind::ArrowFunctionExpression(a) => {
+                    let lam_body = match &a.body {
+                        ArrowFunctionBody::FunctionBody(b) => LamBody::Block(b),
+                        other => LamBody::Expr(other.as_expression()?),
+                    };
+                    (
+                        &a.params,
+                        a.return_type.as_deref(),
+                        a.span,
+                        super::closure::reads_this(&lam_body),
+                        false,
+                    )
+                }
+                _ => {
+                    self.file = save_file;
+                    return None;
+                }
+            };
+        let checked = self.checked_lowered(fn_node, span).and_then(|t| match t.inner() {
+            Ty::Fn(f) => Some((**f).clone()),
+            _ => None,
+        });
+        let sym_part = crate::infer::symbolic(member_name);
+        let ll_name = match kind {
+            MixinMemberKind::Method => format!("@ts.{class}.{sym_part}"),
+            MixinMemberKind::Get => format!("@ts.{class}.get${sym_part}"),
+            MixinMemberKind::Set => format!("@ts.{class}.set${sym_part}"),
+            MixinMemberKind::Field => {
+                self.file = save_file;
+                return None;
+            }
+        };
+        let mut ptys = Vec::new();
+        let mut ast_min = 0usize;
+        let mut seen_opt = false;
+        for (idx, item) in params.items.iter().enumerate() {
+            let pty = if let Some(ann) = &item.type_annotation {
+                self.resolve(&ann.type_annotation)
+            } else if let Some(ct) = checked.as_ref().and_then(|c| c.params.get(idx)) {
+                ct.clone()
+            } else if let BindingPattern::BindingIdentifier(pid) = &item.pattern {
+                self.checked_lowered(pid.node_id(), pid.span)
+                    .unwrap_or(Ty::Unknown)
+            } else {
+                Ty::Unknown
+            };
+            let is_opt = item.optional || item.initializer.is_some();
+            if is_opt {
+                seen_opt = true;
+            }
+            if !seen_opt {
+                ast_min += 1;
+            }
+            let pty = if is_opt { pty.opt() } else { pty };
+            ptys.push(pty);
+        }
+        let mut has_rest = params.rest.is_some();
+        if let Some(rest) = &params.rest {
+            let rty = rest
+                .type_annotation
+                .as_ref()
+                .map(|a| self.resolve(&a.type_annotation))
+                .or_else(|| checked.as_ref().and_then(|c| c.params.last().cloned()))
+                .unwrap_or_else(|| Ty::Array(Arc::new(Ty::Unknown)));
+            ptys.push(rty);
+        }
+        has_rest = super::argument_tail(&mut ptys, has_rest, reads_args);
+        let mut min_args = match &checked {
+            Some(c) if !has_rest => ast_min.min(c.min_args).min(ptys.len()),
+            _ => ast_min,
+        };
+        if !has_rest {
+            while min_args > 0
+                && params
+                    .items
+                    .get(min_args - 1)
+                    .is_some_and(|it| it.type_annotation.is_none())
+                && ptys[min_args - 1].nullish().is_some_and(|n| n.undef)
+            {
+                min_args -= 1;
+            }
+        }
+        // Mark trailing parameters past `min_args` optional so omitted args are `T | undefined`.
+        for p in ptys.iter_mut().skip(min_args) {
+            if !has_rest {
+                *p = p.clone().opt();
+            }
+        }
+        let explicit_ret = ret_ann.is_some();
+        let ctx_ret = checked
+            .as_ref()
+            .map(|c| c.ret.clone())
+            .filter(|t| !matches!(t, Ty::Error));
+        let ret = if kind == MixinMemberKind::Set {
+            Ty::Void
+        } else if let Some(ann) = ret_ann {
+            self.resolve(&ann.type_annotation)
+        } else if let Some(cr) = &ctx_ret {
+            cr.clone()
+        } else {
+            Ty::Unknown
+        };
+        let n = ptys.len();
+        let sig = FnSig {
+            function_kind: crate::ty::FunctionKind::NonConstructor,
+            reads_arguments: reads_args,
+            min_args,
+            rest: has_rest,
+            is_async: false,
+            is_generator: false,
+            yields: Ty::Void,
+            sent: Ty::Unknown,
+            ll_name,
+            params: ptys,
+            ret,
+            param_repr: vec![Repr::F64; n],
+            ret_repr: Repr::F64,
+            receiver: None,
+            properties: None,
+            predicate: None,
+        };
+        self.file = save_file;
+        Some((sig, ctx_ret, explicit_ret, reads_this))
+    }
+
+    fn specialize_factory_site(
+        &mut self,
+        cand: FactorySiteCandidate,
+        factory: &RecognizedFactory,
+        site_counts: &mut HashMap<String, usize>,
+    ) {
+        let FactorySiteCandidate {
+            site_file,
+            declarator,
+            site_sym,
+            call_node,
+            arg_obj_node,
+            ..
+        } = cand;
+        self.file = site_file;
+        let graph = self.graph;
+        let Some(arg_obj_local) = graph.unit(site_file).local_node_id(arg_obj_node) else {
+            return;
+        };
+        let AstKind::ObjectExpression(arg_obj) =
+            graph.unit(site_file).semantic.nodes().kind(arg_obj_local)
+        else {
+            return;
+        };
+
+        // Parse every property of `argObj`: reject spreads, accessors, or dynamic keys.
+        struct SiteArgProp {
+            name: String,
+            prop_idx: usize,
+            method_fn: Option<NodeId>,
+            lit_ty: Option<Ty>,
+            checked_ty: Ty,
+        }
+        let mut arg_props: Vec<SiteArgProp> = Vec::new();
+        for (prop_idx, p) in arg_obj.properties.iter().enumerate() {
+            let ObjectPropertyKind::ObjectProperty(pr) = p else {
+                return;
+            };
+            if pr.kind != PropertyKind::Init {
+                return;
+            }
+            let Some(name) = self.key_name(&pr.key) else {
+                return;
+            };
+            let method_fn = self.expr_is_method_fn(&pr.value);
+            if let Some(mnode) = method_fn
+                && self.fn_has_non_module_captures(site_file, mnode)
+            {
+                return;
+            }
+            let lit_ty = if method_fn.is_none() {
+                self.literal_or_const_ty(&pr.value)
+            } else {
+                None
+            };
+            let checked_ty = lit_ty
+                .clone()
+                .or_else(|| self.checked_lowered(pr.value.node_id(), pr.value.span()))
+                .unwrap_or(Ty::Unknown);
+            if let Some(existing) = arg_props.iter_mut().find(|ap| ap.name == name) {
+                *existing = SiteArgProp {
+                    name,
+                    prop_idx,
+                    method_fn,
+                    lit_ty,
+                    checked_ty,
+                };
+            } else {
+                arg_props.push(SiteArgProp {
+                    name,
+                    prop_idx,
+                    method_fn,
+                    lit_ty,
+                    checked_ty,
+                });
+            }
+        }
+
+        // Helper to resolve a `FactoryTemplateKey` against `arg_props`.
+        let resolve_key = |key: &FactoryTemplateKey| -> Option<String> {
+            match key {
+                FactoryTemplateKey::Static(s) => Some(s.clone()),
+                FactoryTemplateKey::OptionsProp(k) => {
+                    let ap = arg_props.iter().find(|p| p.name == *k)?;
+                    match ap.lit_ty.as_ref()? {
+                        Ty::StrLit(s) | Ty::UniqueSym(s) => Some(s.clone()),
+                        Ty::NumSet(vs) if vs.len() == 1 => Some(vs[0].to_string()),
+                        _ => None,
+                    }
+                }
+            }
+        };
+
+        // All non-method value keys in `argObj` are eligible for `@@factory_options`.
+        let site_value_keys: HashSet<String> = arg_props
+            .iter()
+            .filter(|p| p.method_fn.is_none())
+            .map(|p| p.name.clone())
+            .collect();
+
+        // Check `options` usage across all pre-Proto consts, template Exprs, template methods & accessors.
+        let mut options_used = false;
+        for &(_, pre_decl) in &factory.pre_consts {
+            let u = self.inspect_options_use(
+                factory.factory_file,
+                pre_decl,
+                factory.options_sym,
+                &site_value_keys,
+            );
+            if !u.safe {
+                return;
+            }
+            options_used |= u.used;
+        }
+        for prop in &factory.props {
+            if resolve_key(&prop.key).is_none() {
+                return;
+            }
+            match &prop.val {
+                FactoryTemplateVal::InlineMethod(fn_node) => {
+                    let u = self.inspect_options_use(
+                        factory.proto_file,
+                        *fn_node,
+                        factory.proto_options_sym,
+                        &site_value_keys,
+                    );
+                    if !u.safe {
+                        return;
+                    }
+                    options_used |= u.used;
+                }
+                FactoryTemplateVal::Expr { node, .. } => {
+                    let u = self.inspect_options_use(
+                        factory.proto_file,
+                        *node,
+                        factory.proto_options_sym,
+                        &site_value_keys,
+                    );
+                    if !u.safe {
+                        return;
+                    }
+                    options_used |= u.used;
+                }
+                FactoryTemplateVal::OptionsProp { key, default } => {
+                    if !arg_props.iter().any(|p| p.name == *key)
+                        && let Some((_, def_node)) = default
+                    {
+                        let u = self.inspect_options_use(
+                            factory.proto_file,
+                            *def_node,
+                            factory.proto_options_sym,
+                            &site_value_keys,
+                        );
+                        if !u.safe {
+                            return;
+                        }
+                        options_used |= u.used;
+                    }
+                }
+            }
+        }
+        for acc in &factory.accessors {
+            if resolve_key(&acc.key).is_none() {
+                return;
+            }
+            let u = self.inspect_options_use(
+                factory.proto_file,
+                acc.fn_node,
+                factory.proto_options_sym,
+                &site_value_keys,
+            );
+            if !u.safe {
+                return;
+            }
+            options_used |= u.used;
+        }
+
+        // Resolve the site function's declared signature.
+        let Some(site_fn_ty) = self.resolve_site_fn_ty(site_file, declarator, site_sym, call_node)
+        else {
+            return;
+        };
+
+        // Mint unique class name `C$k` and dedicated `scope`.
+        let idx = site_counts.entry(factory.ctor_name.clone()).or_insert(0);
+        let candidate_name = format!("{}${}", factory.ctor_name, *idx);
+        *idx += 1;
+        let class = self.unique(&candidate_name);
+        let scope = self.fresh_scope();
+
+        let mut info = blank_class(class.clone());
+        info.instance_proto = None;
+
+        // Build `C$k`'s own fields from `C`'s constructor writes, refining parameter-assigned fields
+        // from `site_fn_ty.params`.
+        let mut has_absent = false;
+        for (w, param_idx) in &factory.ctor_writes {
+            has_absent |= !w.always;
+            let base = param_idx
+                .and_then(|pi| site_fn_ty.params.get(pi))
+                .filter(|t| !matches!(t, Ty::Error | Ty::Void))
+                .cloned()
+                .unwrap_or_else(|| w.ty.clone());
+            let ty = if w.always { base } else { base.opt() };
+            info.fields.push(Field {
+                optional: !w.always,
+                name: w.name.clone(),
+                ty,
+                repr: Repr::F64,
+            });
+        }
+        if has_absent {
+            self.a.observed_class_properties.insert(class.clone());
+        }
+
+        // Link `proto_parent` if `Proto` spreads `...BaseProto`.
+        if let Some(base_sym) = factory.base_proto_sym
+            && let Some((pfile, pdecl, pbinding, pinit)) = self
+                .module_const(base_sym)
+                .or_else(|| self.single_call_iife_const(base_sym))
+        {
+            let parent_class = self.proto_class(base_sym, pfile, pdecl, pbinding, pinit);
+            self.a.proto_parents.insert(class.clone(), parent_class);
+        }
+
+        // Build `options_shape` and hidden static field `@@factory_options` if needed.
+        let options_shape = if options_used {
+            let opt_fields: Vec<Field> = arg_props
+                .iter()
+                .filter(|p| p.method_fn.is_none())
+                .map(|p| Field {
+                    optional: false,
+                    name: p.name.clone(),
+                    ty: p.checked_ty.clone(),
+                    repr: Repr::F64,
+                })
+                .collect();
+            let sid = self.intern_shape(opt_fields);
+            info.statics.push(Field {
+                optional: false,
+                name: "@@factory_options".to_string(),
+                ty: Ty::Shape(sid),
+                repr: Repr::F64,
+            });
+            info.hidden.insert("@@factory_options".to_string());
+            Some(sid)
+        } else {
+            None
+        };
+
+        // Register hidden static fields for pre-`Proto` consts.
+        let mut pre_consts: Vec<FactoryPreConst> = Vec::new();
+        for (i, &(psym, pdecl)) in factory.pre_consts.iter().enumerate() {
+            let static_field = format!("@@factory_pre${i}");
+            let pre_ty = self.a.var_ty.get(&psym).cloned().unwrap_or(Ty::Unknown);
+            info.statics.push(Field {
+                optional: false,
+                name: static_field.clone(),
+                ty: pre_ty.clone(),
+                repr: Repr::F64,
+            });
+            info.hidden.insert(static_field.clone());
+            pre_consts.push(FactoryPreConst {
+                sym: psym,
+                declarator: pdecl,
+                static_field,
+                ty: pre_ty,
+            });
+        }
+
+        // Install `Proto` template properties & `argObj` methods/values onto `C$k`.
+        let mut proto_inits: Vec<(String, FactoryProtoSlotInit)> = Vec::new();
+        let mut members: Vec<FactorySiteMember> = Vec::new();
+        let mut reading_this_ll: Vec<String> = Vec::new();
+
+        for prop in &factory.props {
+            let Some(slot_name) = resolve_key(&prop.key) else {
+                return;
+            };
+            match &prop.val {
+                FactoryTemplateVal::OptionsProp { key, default } => {
+                    if let Some(ap) = arg_props.iter().find(|p| p.name == *key) {
+                        if let Some(mnode) = ap.method_fn {
+                            let Some((mut sig, ctx_ret, mut explicit_ret, reads_this)) = self
+                                .build_factory_member_sig(
+                                    &class,
+                                    &slot_name,
+                                    MixinMemberKind::Method,
+                                    site_file,
+                                    mnode,
+                                )
+                            else {
+                                return;
+                            };
+                            if factory.proto_erased && !explicit_ret {
+                                sig.ret = Ty::Any;
+                                explicit_ret = true;
+                            }
+                            if reads_this {
+                                reading_this_ll.push(sig.ll_name.clone());
+                            }
+                            info.proto.retain(|f| f.name != slot_name);
+                            proto_inits.retain(|(n, _)| n != &slot_name);
+                            info.methods.insert(slot_name.clone(), sig);
+                            members.retain(|m| !(m.name == slot_name && m.kind == MixinMemberKind::Method));
+                            members.push(FactorySiteMember {
+                                name: slot_name,
+                                kind: MixinMemberKind::Method,
+                                file: site_file,
+                                node: mnode,
+                                from_template: false,
+                                ctx_ret,
+                                explicit_ret,
+                            });
+                        } else {
+                            let ty = ap.checked_ty.clone();
+                            info.methods.remove(&slot_name);
+                            members.retain(|m| !(m.name == slot_name && m.kind == MixinMemberKind::Method));
+                            info.proto.retain(|f| f.name != slot_name);
+                            proto_inits.retain(|(n, _)| n != &slot_name);
+                            info.proto.push(Field {
+                                optional: false,
+                                name: slot_name.clone(),
+                                ty,
+                                repr: Repr::F64,
+                            });
+                            proto_inits.push((slot_name, FactoryProtoSlotInit::SiteProp(ap.name.clone())));
+                        }
+                    } else if let Some((prop_idx, def_node)) = *default {
+                        if let Some((df_file, df_node, is_inline)) =
+                            self.default_fn_target(factory.proto_file, def_node)
+                        {
+                            let Some((sig, ctx_ret, explicit_ret, reads_this)) = self
+                                .build_factory_member_sig(
+                                    &class,
+                                    &slot_name,
+                                    MixinMemberKind::Method,
+                                    df_file,
+                                    df_node,
+                                )
+                            else {
+                                return;
+                            };
+                            if reads_this {
+                                reading_this_ll.push(sig.ll_name.clone());
+                            }
+                            info.proto.retain(|f| f.name != slot_name);
+                            proto_inits.retain(|(n, _)| n != &slot_name);
+                            info.methods.insert(slot_name.clone(), sig);
+                            members.retain(|m| !(m.name == slot_name && m.kind == MixinMemberKind::Method));
+                            members.push(FactorySiteMember {
+                                name: slot_name,
+                                kind: MixinMemberKind::Method,
+                                file: df_file,
+                                node: df_node,
+                                from_template: is_inline,
+                                ctx_ret,
+                                explicit_ret,
+                            });
+                        } else {
+                            self.file = factory.proto_file;
+                            let def_ty = self
+                                .checked_lowered(def_node, Span::default())
+                                .unwrap_or(Ty::Unknown);
+                            self.file = site_file;
+                            info.proto.retain(|f| f.name != slot_name);
+                            proto_inits.retain(|(n, _)| n != &slot_name);
+                            info.proto.push(Field {
+                                optional: false,
+                                name: slot_name.clone(),
+                                ty: def_ty,
+                                repr: Repr::F64,
+                            });
+                            proto_inits.push((
+                                slot_name,
+                                FactoryProtoSlotInit::TemplateProp {
+                                    prop_idx,
+                                    nullish_rhs: true,
+                                },
+                            ));
+                        }
+                    } else {
+                        // Omitted optional `options[k]` with no default -> `undefined` proto slot.
+                        info.proto.retain(|f| f.name != slot_name);
+                        proto_inits.retain(|(n, _)| n != &slot_name);
+                        info.proto.push(Field {
+                            optional: false,
+                            name: slot_name.clone(),
+                            ty: Ty::Undef,
+                            repr: Repr::F64,
+                        });
+                        proto_inits.push((slot_name, FactoryProtoSlotInit::Undef));
+                    }
+                }
+                FactoryTemplateVal::InlineMethod(fn_node) => {
+                    let Some((sig, ctx_ret, explicit_ret, reads_this)) = self
+                        .build_factory_member_sig(
+                            &class,
+                            &slot_name,
+                            MixinMemberKind::Method,
+                            factory.proto_file,
+                            *fn_node,
+                        )
+                    else {
+                        return;
+                    };
+                    if reads_this {
+                        reading_this_ll.push(sig.ll_name.clone());
+                    }
+                    info.proto.retain(|f| f.name != slot_name);
+                    proto_inits.retain(|(n, _)| n != &slot_name);
+                    info.methods.insert(slot_name.clone(), sig);
+                    members.retain(|m| !(m.name == slot_name && m.kind == MixinMemberKind::Method));
+                    members.push(FactorySiteMember {
+                        name: slot_name,
+                        kind: MixinMemberKind::Method,
+                        file: factory.proto_file,
+                        node: *fn_node,
+                        from_template: true,
+                        ctx_ret,
+                        explicit_ret,
+                    });
+                }
+                FactoryTemplateVal::Expr { prop_idx, node } => {
+                    self.file = factory.proto_file;
+                    let expr_opt = graph
+                        .unit(factory.proto_file)
+                        .local_node_id(factory.proto_obj)
+                        .and_then(|l| {
+                            let AstKind::ObjectExpression(po) =
+                                graph.unit(factory.proto_file).semantic.nodes().kind(l)
+                            else {
+                                return None;
+                            };
+                            let ObjectPropertyKind::ObjectProperty(pr) = po.properties.get(*prop_idx)?
+                            else {
+                                return None;
+                            };
+                            Some(&pr.value)
+                        });
+                    let slot_ty = expr_opt
+                        .and_then(|e| self.literal_or_const_ty(e))
+                        .or_else(|| self.checked_lowered(*node, Span::default()))
+                        .unwrap_or(Ty::Unknown);
+                    self.file = site_file;
+                    info.proto.retain(|f| f.name != slot_name);
+                    proto_inits.retain(|(n, _)| n != &slot_name);
+                    info.proto.push(Field {
+                        optional: false,
+                        name: slot_name.clone(),
+                        ty: slot_ty,
+                        repr: Repr::F64,
+                    });
+                    proto_inits.push((
+                        slot_name,
+                        FactoryProtoSlotInit::TemplateProp {
+                            prop_idx: *prop_idx,
+                            nullish_rhs: false,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Install template getters/setters (`get [options.prop]() { return this[args] }`).
+        for acc in &factory.accessors {
+            let Some(acc_name) = resolve_key(&acc.key) else {
+                return;
+            };
+            let kind = if acc.is_get {
+                MixinMemberKind::Get
+            } else {
+                MixinMemberKind::Set
+            };
+            let Some((sig, ctx_ret, explicit_ret, _)) = self.build_factory_member_sig(
+                &class,
+                &acc_name,
+                kind,
+                factory.proto_file,
+                acc.fn_node,
+            ) else {
+                return;
+            };
+            info.proto.retain(|f| f.name != acc_name);
+            proto_inits.retain(|(n, _)| n != &acc_name);
+            if acc.is_get {
+                info.getters.insert(acc_name.clone(), sig);
+            } else {
+                info.setters.insert(acc_name.clone(), sig);
+            }
+            members.retain(|m| !(m.name == acc_name && m.kind == kind));
+            members.push(FactorySiteMember {
+                name: acc_name,
+                kind,
+                file: factory.proto_file,
+                node: acc.fn_node,
+                from_template: true,
+                ctx_ret,
+                explicit_ret,
+            });
+        }
+
+        // Register the specialized class.
+        self.a.class_order.push(class.clone());
+        self.forget_members(&class);
+        self.a.classes.insert(class.clone(), info);
+        self.a.instantiated.insert(class.clone());
+        for ll in reading_this_ll {
+            self.a.methods_reading_this.insert(ll);
+        }
+        // Prevent `eligible_lazy_const_globals` from stubbing this declaration as a
+        // `PendingLazyInit` whose `lazy_writes` only tracks `g.<site>` — lowering it
+        // in `build_main` into a `lazy_init` chunk ensures `proto`/`static` writes and
+        // lifted specialized methods are all visible to `settle_live_witnesses`.
+        self.a.local_instances.entry((0, site_sym)).or_default();
+
+        // Ensure `site_sym` has its `Ty::Fn` in `var_ty`.
+        let fn_ty_val = Ty::Fn(Arc::new(site_fn_ty.clone()));
+        self.a.var_ty.entry(site_sym).or_insert(fn_ty_val);
+
+        let wrapper_fn = format!("ts.factory.{class}");
+        let thunk_fn = format!("ts.factory.{class}.thunk");
+        let site_props: Vec<(String, usize)> = arg_props
+            .iter()
+            .filter(|p| p.method_fn.is_none())
+            .map(|p| (p.name.clone(), p.prop_idx))
+            .collect();
+
+        let site = FactorySite {
+            site_sym,
+            declarator,
+            call: call_node,
+            arg_obj: arg_obj_node,
+            site_file,
+            scope,
+            class,
+            factory_file: factory.factory_file,
+            proto_file: factory.proto_file,
+            proto_obj: factory.proto_obj,
+            options_sym: factory.options_sym,
+            proto_options_sym: factory.proto_options_sym,
+            ctor_fn: factory.ctor_fn,
+            ctor_runs: factory.ctor_runs,
+            site_props,
+            options_shape,
+            pre_consts,
+            proto_inits,
+            members,
+            wrapper_fn,
+            thunk_fn,
+            params: site_fn_ty.params,
+            min_args: site_fn_ty.min_args,
+            rest: site_fn_ty.rest,
+            ret_ty: site_fn_ty.ret,
+            ret_fn_node: factory.ret_fn_node,
+        };
+        self.a.factory_site_decls.insert(declarator, site_sym);
+        self.a.factory_site_order.push(site_sym);
+        self.a.factory_sites.insert(site_sym, site);
+    }
+
+    /// Record top-level `const a = b` and `const a = ns.b` chains pointing at
+    /// specialized factory sites (e.g. `Effect.succeed` -> `internal.succeed` -> `exitSucceed`).
+    fn collect_factory_site_aliases(&mut self) {
+        if self.a.factory_sites.is_empty() {
+            return;
+        }
+        let save_file = self.file;
+        let files = self.code.clone();
+        for _ in 0..8 {
+            let mut changed = false;
+            for &f in &files {
+                self.file = f;
+                let body = &self.graph.unit(f).program.body;
+                for top in crate::loader::top_level(body) {
+                    let Some(Statement::VariableDeclaration(decl)) = top.as_stmt() else {
+                        continue;
+                    };
+                    if decl.kind != VariableDeclarationKind::Const || decl.declare {
+                        continue;
+                    }
+                    for d in &decl.declarations {
+                        let BindingPattern::BindingIdentifier(id) = &d.id else { continue };
+                        let Some(init) = &d.init else { continue };
+                        let Some(sym) = self.binding_sym(id) else { continue };
+                        if self.a.factory_sites.contains_key(&sym)
+                            || self.a.factory_site_aliases.contains_key(&sym)
+                        {
+                            continue;
+                        }
+                        let target = match crate::infer::cast_inner(init) {
+                            Expression::Identifier(rid) => self.sym_of(rid).map(|s| self.a.aliased(s)),
+                            Expression::StaticMemberExpression(m) => {
+                                if let Expression::Identifier(ns) = m.object.without_parentheses()
+                                    && let Some(dep_file) = self.namespace_file(ns)
+                                    && let Some(e) = self.exports[dep_file as usize].get(m.property.name.as_str())
+                                {
+                                    e.var.map(|s| self.a.aliased(s))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(t) = target
+                            && self.a.resolve_factory_site(t).is_some()
+                        {
+                            self.a.factory_site_aliases.insert(sym, t);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        self.file = save_file;
+    }
+
+    /// Align `~effect/*` variance-object brand slots inherited from `proto_parent`
+    /// on specialized factory-site classes against any target shapes in their return types.
+    fn align_factory_site_brands(&mut self) {
+        let order = self.a.factory_site_order.clone();
+        for site_sym in order {
+            let Some(site) = self.a.factory_sites.get(&site_sym).cloned() else {
+                continue;
+            };
+            let Some(parent) = self.a.proto_parents.get(&site.class).cloned() else {
+                continue;
+            };
+            let mut target_shapes: Vec<u32> = Vec::new();
+            let collect_shapes = |ty: &Ty, out: &mut Vec<u32>, a: &Analysis| match ty.inner() {
+                Ty::Shape(s) | Ty::Iface(s) => out.push(*s),
+                Ty::Union(u) => {
+                    if let Some(ui) = a.unions.get(*u as usize) {
+                        for (_, owner) in &ui.members {
+                            if let crate::mir::FieldOwner::Shape(s) = owner {
+                                out.push(*s);
+                            }
+                        }
+                    }
+                }
+                Ty::Sum(s) => {
+                    if let Some(si) = a.sums.get(*s as usize) {
+                        for m in &si.members {
+                            if let Ty::Shape(sh) | Ty::Iface(sh) = m.inner() {
+                                out.push(*sh);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            };
+            collect_shapes(&site.ret_ty, &mut target_shapes, &self.a);
+            for sid in target_shapes {
+                self.align_proto_variance_brands(&site.class, &parent, Some(sid));
+            }
+        }
+    }
+
+    /// Infer types for pre-`Proto` consts and return types for unannotated
+    /// specialized factory-site methods/getters before Pass A `typecheck`.
+    pub(super) fn infer_factory_site_returns(&mut self) {
+        let order = self.a.factory_site_order.clone();
+        if order.is_empty() {
+            return;
+        }
+        let save_file = self.file;
+        let save_scope = self.scope;
+        for site_sym in order {
+            let Some(mut site) = self.a.factory_sites.get(&site_sym).cloned() else {
+                continue;
+            };
+            self.scope = site.scope;
+            if let Some(opt_sid) = site.options_shape {
+                let opt_ty = Ty::Shape(opt_sid);
+                self.set_var_ty(site.options_sym, opt_ty.clone());
+                if site.proto_options_sym != site.options_sym {
+                    self.set_var_ty(site.proto_options_sym, opt_ty);
+                }
+            }
+
+            // 1. Infer pre-`Proto` const types under `site.scope`.
+            let graph = self.graph;
+            self.file = site.factory_file;
+            let mut updated_pre = false;
+            for pre in &mut site.pre_consts {
+                let Some(local) = graph.unit(site.factory_file).local_node_id(pre.declarator)
+                else {
+                    continue;
+                };
+                let AstKind::VariableDeclarator(d) =
+                    graph.unit(site.factory_file).semantic.nodes().kind(local)
+                else {
+                    continue;
+                };
+                let Some(init) = &d.init else { continue };
+                let quiet = std::mem::replace(&mut self.quiet, true);
+                let mark = self.error_mark();
+                let got = self.tc_expr(init, None);
+                if self.error_mark() != mark {
+                    self.rollback_errors(mark);
+                }
+                self.quiet = quiet;
+                if !matches!(got, Ty::Error | Ty::Void) {
+                    pre.ty = got.clone();
+                    self.set_var_ty(pre.sym, got.clone());
+                    if let Some(ci) = self.a.classes.get_mut(&site.class)
+                        && let Some(sf) = ci.statics.iter_mut().find(|f| f.name == pre.static_field)
+                    {
+                        sf.ty = got;
+                    }
+                    updated_pre = true;
+                }
+            }
+            if updated_pre
+                && let Some(stored) = self.a.factory_sites.get_mut(&site_sym)
+            {
+                stored.pre_consts = site.pre_consts.clone();
+            }
+
+            // 2. Infer return types for unannotated methods/getters under `site.scope`.
+            for member in &site.members {
+                if member.explicit_ret || member.kind == MixinMemberKind::Set {
+                    continue;
+                }
+                let sig = self.a.classes.get(&site.class).and_then(|ci| match member.kind {
+                    MixinMemberKind::Method => ci.methods.get(&member.name).cloned(),
+                    MixinMemberKind::Get => ci.getters.get(&member.name).cloned(),
+                    _ => None,
+                });
+                let Some(sig) = sig else { continue };
+                self.file = member.file;
+                let unit = graph.unit(member.file);
+                let Some(local) = unit.local_node_id(member.node) else { continue };
+                let ctx_hint = (!member.from_template).then_some(member.ctx_ret.as_ref()).flatten();
+                let fn_key = match member.kind {
+                    MixinMemberKind::Method => FnKey::Method(site.class.clone(), member.name.clone()),
+                    MixinMemberKind::Get => {
+                        FnKey::Method(site.class.clone(), format!("$get.{}", member.name))
+                    }
+                    _ => continue,
+                };
+                let inferred = match unit.semantic.nodes().kind(local) {
+                    AstKind::Function(f) => {
+                        let Some(body) = &f.body else { continue };
+                        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
+                        self.this_sym.push(Ty::Class(site.class.clone()));
+                        self.cur_class = Some(site.class.clone());
+                        self.bind_params(&f.params, &sig.params);
+                        let prev = self.cur_fn.replace(fn_key);
+                        let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+                        let got = self.body_return_ty(
+                            member.node,
+                            &body.statements,
+                            ctx_hint,
+                        );
+                        self.in_async = prev_async;
+                        self.cur_fn = prev;
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        self.binds_arguments.pop();
+                        got
+                    }
+                    AstKind::ArrowFunctionExpression(a) => {
+                        self.this_sym.push(Ty::Class(site.class.clone()));
+                        self.cur_class = Some(site.class.clone());
+                        self.bind_params(&a.params, &sig.params);
+                        let prev = self.cur_fn.replace(fn_key);
+                        let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+                        let got = match &a.body {
+                            ArrowFunctionBody::FunctionBody(b) => self.body_return_ty(
+                                member.node,
+                                &b.statements,
+                                ctx_hint,
+                            ),
+                            other => other.as_expression().map(|e| {
+                                let quiet = std::mem::replace(&mut self.quiet, true);
+                                let mark = self.error_mark();
+                                let t = self.tc_expr(e, ctx_hint);
+                                if self.error_mark() != mark {
+                                    self.rollback_errors(mark);
+                                }
+                                self.quiet = quiet;
+                                t
+                            }),
+                        };
+                        self.in_async = prev_async;
+                        self.cur_fn = prev;
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        got
+                    }
+                    _ => continue,
+                };
+                let settled = match inferred {
+                    Some(t) if !matches!(t, Ty::Error) => t,
+                    None => match &member.ctx_ret {
+                        Some(cr) if super::check::voidable_ret(cr) => cr.clone(),
+                        _ => Ty::Void,
+                    },
+                    _ => continue,
+                };
+                if let Some(ci) = self.a.classes.get_mut(&site.class) {
+                    match member.kind {
+                        MixinMemberKind::Method => {
+                            if let Some(msig) = ci.methods.get_mut(&member.name) {
+                                msig.ret = settled;
+                            }
+                        }
+                        MixinMemberKind::Get => {
+                            if let Some(gsig) = ci.getters.get_mut(&member.name) {
+                                gsig.ret = settled;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.scope = save_scope;
+        self.file = save_file;
+    }
+
+    /// Pass-A typecheck for all specialized prototype-factory sites:
+    /// types `argObj` value properties, pre-`Proto` consts, `TemplateProp` slots,
+    /// constructor body, and every specialized method/getter/setter under `site.scope`
+    /// with concrete `this = Ty::Class(site.class)`. Also seeds `repr` fixpoint
+    /// queues and triggers `views` / union demotion against `site.ret_ty` and aliases.
+    pub(super) fn tc_factory_sites(&mut self) {
+        let order = self.a.factory_site_order.clone();
+        if order.is_empty() {
+            return;
+        }
+        let save_file = self.file;
+        let save_scope = self.scope;
+        let aliases_snap: Vec<(SymbolId, SymbolId)> = self
+            .a
+            .factory_site_aliases
+            .iter()
+            .map(|(&a, &t)| (a, t))
+            .collect();
+
+        let graph = self.graph;
+        for site_sym in order {
+            let Some(site) = self.a.factory_sites.get(&site_sym).cloned() else {
+                continue;
+            };
+            self.scope = site.scope;
+
+            // 1. Type non-method value properties of `argObj` under `site.scope`.
+            self.file = site.site_file;
+            if let Some(local) = graph.unit(site.site_file).local_node_id(site.arg_obj)
+                && let AstKind::ObjectExpression(arg_obj) =
+                    graph.unit(site.site_file).semantic.nodes().kind(local)
+            {
+                for &(_, prop_idx) in &site.site_props {
+                    if let Some(ObjectPropertyKind::ObjectProperty(pr)) = arg_obj.properties.get(prop_idx) {
+                        self.tc_expr(&pr.value, None);
+                        self.local_instance_arrows
+                            .push((site.site_file, site.scope, &pr.value));
+                    }
+                }
+            }
+
+            // 2. Bind `options_sym` / `proto_options_sym` in `scoped_var_ty`.
+            if let Some(opt_sid) = site.options_shape {
+                let opt_ty = Ty::Shape(opt_sid);
+                self.set_var_ty(site.options_sym, opt_ty.clone());
+                self.a.scoped_var_repr.insert((site.scope, site.options_sym), Repr::F64);
+                if site.proto_options_sym != site.options_sym {
+                    self.set_var_ty(site.proto_options_sym, opt_ty);
+                    self.a
+                        .scoped_var_repr
+                        .insert((site.scope, site.proto_options_sym), Repr::F64);
+                }
+            }
+
+            // 3. Type pre-`Proto` consts under `site.scope`.
+            self.file = site.factory_file;
+            for pre in &site.pre_consts {
+                if let Some(local) = graph.unit(site.factory_file).local_node_id(pre.declarator)
+                    && let AstKind::VariableDeclarator(d) =
+                        graph.unit(site.factory_file).semantic.nodes().kind(local)
+                    && let Some(init) = &d.init
+                {
+                    let got = self.tc_expr(init, Some(&pre.ty));
+                    let ty = if matches!(pre.ty, Ty::Unknown | Ty::Error) && !matches!(got, Ty::Error) {
+                        got
+                    } else {
+                        pre.ty.clone()
+                    };
+                    self.set_var_ty(pre.sym, ty);
+                    self.a.scoped_var_repr.insert((site.scope, pre.sym), Repr::F64);
+                    self.local_instance_arrows
+                        .push((site.factory_file, site.scope, init));
+                }
+            }
+
+            // 4. Type any `TemplateProp` proto-slot value expressions under `site.scope`.
+            self.file = site.proto_file;
+            if let Some(local) = graph.unit(site.proto_file).local_node_id(site.proto_obj)
+                && let AstKind::ObjectExpression(proto_obj) =
+                    graph.unit(site.proto_file).semantic.nodes().kind(local)
+            {
+                for (slot_name, init_kind) in &site.proto_inits {
+                    let FactoryProtoSlotInit::TemplateProp { prop_idx, nullish_rhs } = init_kind else {
+                        continue;
+                    };
+                    let Some(ObjectPropertyKind::ObjectProperty(pr)) =
+                        proto_obj.properties.get(*prop_idx)
+                    else {
+                        continue;
+                    };
+                    let expr = if *nullish_rhs {
+                        let Expression::LogicalExpression(l) = crate::infer::cast_inner(&pr.value)
+                        else {
+                            continue;
+                        };
+                        &l.right
+                    } else {
+                        &pr.value
+                    };
+                    let want = self
+                        .a
+                        .classes
+                        .get(&site.class)
+                        .and_then(|ci| ci.proto.iter().find(|f| f.name == *slot_name))
+                        .map(|f| f.ty.clone());
+                    self.tc_expr(expr, want.as_ref());
+                    self.local_instance_arrows
+                        .push((site.proto_file, site.scope, expr));
+                }
+            }
+
+            // 5. Type `C`'s constructor body under `site.scope` with `this = Ty::Class(C$k)`.
+            if site.ctor_runs {
+                self.file = site.factory_file;
+                let unit = graph.unit(site.factory_file);
+                if let Some(local) = unit.local_node_id(site.ctor_fn)
+                    && let AstKind::Function(f) = unit.semantic.nodes().kind(local)
+                    && let Some(body) = &f.body
+                {
+                    let ctor_ll = format!("@ts.{}.ctor", site.class);
+                    let n = site.params.len();
+                    self.this_sym.push(Ty::Class(site.class.clone()));
+                    self.cur_class = Some(site.class.clone());
+                    self.bind_params(&f.params, &site.params);
+                    let prev = self.cur_fn.replace(FnKey::Ctor(site.class.clone()));
+                    let prev_async = std::mem::replace(&mut self.in_async, false);
+                    self.tc_seq(&body.statements);
+                    self.in_async = prev_async;
+                    self.cur_fn = prev;
+                    self.cur_class = None;
+                    self.this_sym.pop();
+                    self.a.lambdas.insert(
+                        (site.scope, site.ctor_fn),
+                        Lambda {
+                            function_kind: crate::ty::FunctionKind::NonConstructor,
+                            ll_name: ctor_ll,
+                            params: site.params.clone(),
+                            param_repr: vec![Repr::F64; n],
+                            ret: Ty::Void,
+                            ret_repr: Repr::Int,
+                            nat_ret: Repr::Int,
+                            captures: Vec::new(),
+                            captures_this: None,
+                            is_async: false,
+                            is_generator: false,
+                            yields: Ty::Void,
+                            sent: Ty::Unknown,
+                            rest: site.rest,
+                            min_args: site.min_args,
+                            reads_arguments: false,
+                            captures_arguments: false,
+                            this_param: Some(Ty::Class(site.class.clone())),
+                            spread_rest: None,
+                        },
+                    );
+                    self.local_instance_fns
+                        .push((site.factory_file, site.scope, f));
+                }
+            }
+
+            // 6. Type every specialized method / getter / setter with concrete `this = Ty::Class(C$k)`.
+            for member in &site.members {
+                let sig = self.a.classes.get(&site.class).and_then(|ci| match member.kind {
+                    MixinMemberKind::Method => ci.methods.get(&member.name).cloned(),
+                    MixinMemberKind::Get => ci.getters.get(&member.name).cloned(),
+                    MixinMemberKind::Set => ci.setters.get(&member.name).cloned(),
+                    MixinMemberKind::Field => None,
+                });
+                let Some(sig) = sig else { continue };
+                self.file = member.file;
+                let unit = graph.unit(member.file);
+                let Some(local) = unit.local_node_id(member.node) else { continue };
+                let fn_key = match member.kind {
+                    MixinMemberKind::Method => FnKey::Method(site.class.clone(), member.name.clone()),
+                    MixinMemberKind::Get => {
+                        FnKey::Method(site.class.clone(), format!("$get.{}", member.name))
+                    }
+                    MixinMemberKind::Set => {
+                        FnKey::Method(site.class.clone(), format!("$set.{}", member.name))
+                    }
+                    MixinMemberKind::Field => continue,
+                };
+                match unit.semantic.nodes().kind(local) {
+                    AstKind::Function(f) => {
+                        let Some(body) = &f.body else { continue };
+                        self.enter_arguments(sig.reads_arguments, &sig.params, sig.rest, f.span);
+                        self.this_sym.push(Ty::Class(site.class.clone()));
+                        self.cur_class = Some(site.class.clone());
+                        self.bind_params(&f.params, &sig.params);
+                        let prev = self.cur_fn.replace(fn_key);
+                        let prev_yield = self.yield_ty.take();
+                        let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+                        self.tc_seq(&body.statements);
+                        self.yield_ty = prev_yield;
+                        self.in_async = prev_async;
+                        self.cur_fn = prev;
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        self.binds_arguments.pop();
+                        self.a.lambdas.insert(
+                            (site.scope, member.node),
+                            Lambda {
+                                function_kind: sig.function_kind,
+                                ll_name: sig.ll_name.clone(),
+                                params: sig.params.clone(),
+                                param_repr: sig.param_repr.clone(),
+                                ret: sig.ret.clone(),
+                                ret_repr: sig.ret_repr,
+                                nat_ret: sig.ret_repr,
+                                captures: Vec::new(),
+                                captures_this: None,
+                                is_async: sig.is_async,
+                                is_generator: sig.is_generator,
+                                yields: sig.yields.clone(),
+                                sent: sig.sent.clone(),
+                                rest: sig.rest,
+                                min_args: sig.min_args,
+                                reads_arguments: sig.reads_arguments,
+                                captures_arguments: false,
+                                this_param: Some(Ty::Class(site.class.clone())),
+                                spread_rest: None,
+                            },
+                        );
+                        self.local_instance_fns.push((member.file, site.scope, f));
+                    }
+                    AstKind::ArrowFunctionExpression(a) => {
+                        self.this_sym.push(Ty::Class(site.class.clone()));
+                        self.cur_class = Some(site.class.clone());
+                        self.bind_params(&a.params, &sig.params);
+                        let prev = self.cur_fn.replace(fn_key);
+                        let prev_yield = self.yield_ty.take();
+                        let prev_async = std::mem::replace(&mut self.in_async, sig.is_async);
+                        match &a.body {
+                            ArrowFunctionBody::FunctionBody(b) => self.tc_seq(&b.statements),
+                            other => {
+                                if let Some(e) = other.as_expression() {
+                                    let got = self.tc_expr(e, Some(&sig.ret));
+                                    if sig.ret != Ty::Void {
+                                        self.check(e.span(), &got, &sig.ret);
+                                    }
+                                }
+                            }
+                        }
+                        self.yield_ty = prev_yield;
+                        self.in_async = prev_async;
+                        self.cur_fn = prev;
+                        self.cur_class = None;
+                        self.this_sym.pop();
+                        self.a.lambdas.insert(
+                            (site.scope, member.node),
+                            Lambda {
+                                function_kind: sig.function_kind,
+                                ll_name: sig.ll_name.clone(),
+                                params: sig.params.clone(),
+                                param_repr: sig.param_repr.clone(),
+                                ret: sig.ret.clone(),
+                                ret_repr: sig.ret_repr,
+                                nat_ret: sig.ret_repr,
+                                captures: Vec::new(),
+                                captures_this: None,
+                                is_async: sig.is_async,
+                                is_generator: sig.is_generator,
+                                yields: sig.yields.clone(),
+                                sent: sig.sent.clone(),
+                                rest: sig.rest,
+                                min_args: sig.min_args,
+                                reads_arguments: sig.reads_arguments,
+                                captures_arguments: false,
+                                this_param: Some(Ty::Class(site.class.clone())),
+                                spread_rest: None,
+                            },
+                        );
+                        // Walk the arrow body's expression/statements during repr fixpoint.
+                        if let ArrowFunctionBody::FunctionBody(_) = &a.body {
+                            // `local_instance_arrows` expects `&Expression`; obtain via parent ObjectProperty.
+                            if let Some(p_expr) = self.object_prop_value_expr(member.file, member.node) {
+                                self.local_instance_arrows
+                                    .push((member.file, site.scope, p_expr));
+                            }
+                        } else if let Some(e) = a.body.as_expression() {
+                            self.local_instance_arrows.push((member.file, site.scope, e));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // 7. Register structural views / union demotion (`Exit.Exit`, `Effect.Effect`, `Primitive`)
+            //    for `Ty::Class(site.class)` against `site.ret_ty` and any top-level alias return types.
+            self.file = site.site_file;
+            let cls_ty = Ty::Class(site.class.clone());
+            let _ = self.compatible(&cls_ty, &site.ret_ty);
+            for &(alias_sym, _) in &aliases_snap {
+                if self
+                    .a
+                    .resolve_factory_site(alias_sym)
+                    .is_some_and(|s| s.site_sym == site_sym)
+                    && let Some(Ty::Fn(af)) = self.a.var_ty.get(&alias_sym).map(Ty::inner)
+                {
+                    let aret = af.ret.clone();
+                    let _ = self.compatible(&cls_ty, &aret);
+                }
+            }
+        }
+        self.scope = save_scope;
+        self.file = save_file;
+    }
+
+    fn object_prop_value_expr(&self, file: FileId, node: NodeId) -> Option<&'a Expression<'a>> {
+        let unit = self.graph.unit(file);
+        let local = unit.local_node_id(node)?;
+        let nodes = unit.semantic.nodes();
+        for anc in nodes.ancestor_ids(local) {
+            match nodes.kind(anc) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSNonNullExpression(_) => continue,
+                AstKind::ObjectProperty(p) => return Some(&p.value),
+                AstKind::VariableDeclarator(d) => return d.init.as_ref(),
+                _ => break,
+            }
+        }
+        None
+    }
 }

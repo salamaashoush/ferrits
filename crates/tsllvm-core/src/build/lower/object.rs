@@ -2536,8 +2536,23 @@ impl<'a> Builder<'a> {
                         })?;
                         Ok(())
                     })?;
-                    if crate::infer::class_rest_slot(self.a, &class).is_some() {
+                    let has_rest = crate::infer::class_rest_slot(self.a, &class).is_some();
+                    let has_ip = self.a.classes.get(&class).is_some_and(|ci| ci.instance_proto.is_some());
+                    if has_rest && has_ip {
+                        let in_rest = self.class_rest_has(&receiver, &class, key.clone())?;
+                        let (rest_bb, proto_bb) = (self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: in_rest, then: rest_bb, else_: proto_bb });
+                        self.start(rest_bb);
+                        let val = self.class_rest_get(&receiver, &class, key.clone())?;
+                        self.terminate(Term::Return(Some(val)));
+                        self.start(proto_bb);
+                        let val = self.class_instance_proto_get(&receiver, &class, key)?;
+                        self.terminate(Term::Return(Some(val)));
+                    } else if has_rest {
                         let val = self.class_rest_get(&receiver, &class, key)?;
+                        self.terminate(Term::Return(Some(val)));
+                    } else if has_ip {
+                        let val = self.class_instance_proto_get(&receiver, &class, key)?;
                         self.terminate(Term::Return(Some(val)));
                     } else {
                         self.terminate(Term::Return(Some(Operand::Const(Const::Undef))));
@@ -3954,6 +3969,15 @@ impl<'a> Builder<'a> {
                     self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
                     self.terminate(Term::Goto(join));
                     self.start(after_rest);
+                }
+                if inherited && self.a.classes.get(&class).is_some_and(|ci| ci.instance_proto.is_some()) {
+                    let held = self.class_instance_proto_has(&object, &class, key.clone())?;
+                    let (found, after_proto) = (self.fresh(), self.fresh());
+                    self.terminate(Term::If { cond: held, then: found, else_: after_proto });
+                    self.start(found);
+                    self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(Operand::Const(Const::Bool(true)))));
+                    self.terminate(Term::Goto(join));
+                    self.start(after_proto);
                 }
                 let has_own_defines = self.a.getter_own_defines.keys().any(|(c, _)| {
                     c == &class
@@ -7508,7 +7532,11 @@ impl<'a> Builder<'a> {
                         .a
                         .classes
                         .get(k)
-                        .is_some_and(|ci| ci.fields.iter().any(|f| f.name.starts_with("@@")))
+                        .is_some_and(|ci| {
+                            ci.fields
+                                .iter()
+                                .any(|f| f.name.starts_with("@@") && f.name != crate::infer::INSTANCE_PROTO_FIELD)
+                        })
             }),
             _ => false,
         }
@@ -7589,7 +7617,7 @@ impl<'a> Builder<'a> {
                     let owner = FieldOwner::Class(held.to_string());
                     let fields = b.a.classes[held].fields.clone();
                     for (i, field) in fields.into_iter().enumerate() {
-                        if !field.name.starts_with("@@") {
+                        if !field.name.starts_with("@@") || field.name == crate::infer::INSTANCE_PROTO_FIELD {
                             continue;
                         }
                         let Some(sym_op) = b.symbol_operand_for_key(&field.name) else { continue };
@@ -7950,6 +7978,17 @@ impl<'a> Builder<'a> {
                                 b.start(done_bb);
                                 return Ok(());
                             }
+                            Ty::Class(c)
+                                if b.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()) =>
+                            {
+                                let proto_idx = b.a.classes[c].instance_proto.as_ref().expect("checked").0;
+                                let base = obj.local().expect("materialised class");
+                                RValue::Load(Place::Field {
+                                    base,
+                                    index: proto_idx,
+                                    owner: FieldOwner::Class(c.clone()),
+                                })
+                            }
                             Ty::Iface(_) => {
                                 let (urv, _, _) = b.convert(
                                     RValue::Use(obj),
@@ -8076,6 +8115,26 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Goto(join));
                 self.start(join);
                 Ok((RValue::Use(Operand::Copy(Place::Local(out))), Ty::Any, Repr::F64))
+            }
+            Ty::Class(c) if self.a.classes.get(&c).is_some_and(|ci| ci.instance_proto.is_some()) => {
+                let proto_idx = self.a.classes[&c].instance_proto.as_ref().expect("checked").0;
+                let base = match o.local() {
+                    Some(l) => l,
+                    None => self
+                        .into_temp(RValue::Use(o), Ty::Class(c.clone()), Repr::F64)
+                        .local()
+                        .expect("materialised class"),
+                };
+                let loaded = self.into_temp(
+                    RValue::Load(Place::Field {
+                        base,
+                        index: proto_idx,
+                        owner: FieldOwner::Class(c),
+                    }),
+                    Ty::Unknown,
+                    Repr::F64,
+                );
+                Ok(self.convert(RValue::Use(loaded), Ty::Unknown, Repr::F64, &Ty::Any, Repr::F64))
             }
             Ty::Unknown | Ty::Any => {
                 let helper = self.proto_of_unknown_helper()?;

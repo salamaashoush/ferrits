@@ -30,6 +30,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_box_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_obj_release", "i32", &["ptr"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_obj_mark_traced", "void", &["ptr", "ptr"], Flag::NOUNWIND).own(Own::READS),
+    rt("ts_obj_promote_if_cyclic", "void", &["ptr", "ptr", "i32"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_free", "void", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_alloc", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_region_new", "ptr", &[], Flag::NOUNWIND).own(Own::READS),

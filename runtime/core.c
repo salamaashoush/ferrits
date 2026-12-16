@@ -2152,6 +2152,59 @@ void ts_obj_mark_traced(void *obj, void *val) {
   mark_traced_unknown_at(val, 0);
 }
 
+// Whether `val` (read through `child`'s `TS_CHILD_*` encoding) can participate
+// in a collectable cycle now or after future mutation. Unwraps `TS_OBJ_IFACE`
+// and `TS_OBJ_DESC` up to depth 4 and delegates `TS_OBJ_PLAIN` to
+// `tsi_plain_may_cycle`.
+static inline int val_may_cycle_child(void *val, int32_t child) {
+  for (int depth = 0; depth < 4; depth++) {
+    if (!val || val == tsi_null || child == TS_CHILD_NONE) return 0;
+    if ((child & 3) == TS_CHILD_TAGGED && !tsi_num_is_cell(val)) return 0;
+    TsCounted *c = tsi_child_of(val, child);
+    if (!c || tsi_rc_read(&c->rc) <= 0) return 0;
+    const uint32_t kind = (uint32_t)c->kind;
+    const uint32_t tag = kind & TS_KIND_MASK;
+    if (kind & TS_TRACED) return 1;
+    if (tag == TS_OBJ_MAP) return 1;
+    if (tag == TS_OBJ_PLAIN) return tsi_plain_may_cycle(kind);
+    if (tag == TS_OBJ_IFACE) {
+      const TsIface *w = (const TsIface *)(const void *)((const char *)c + TS_HDR);
+      const TsElemOps *ops = (const TsElemOps *)w->vt[0];
+      if (!ops || ops->child == TS_CHILD_NONE) return 0;
+      val = w->data;
+      child = ops->child;
+      continue;
+    }
+    if (tag == TS_OBJ_DESC) {
+      const char *box = (const char *)c + TS_HDR;
+      int64_t id;
+      void *held;
+      memcpy(&id, box, sizeof id);
+      memcpy(&held, box + 8, sizeof held);
+      const TsElemOps *ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+      if (!ops || ops->child == TS_CHILD_NONE) return 0;
+      val = held;
+      child = ops->child;
+      continue;
+    }
+    return tsi_traceable(c);
+  }
+  return 1;
+}
+
+// Value-guarded lazy `TS_TRACED` promotion barrier for `TS_OBJ_PLAIN` shapes
+// and classes allocated without `TS_TRACED`: promotes `obj` iff `val` (decoded
+// via `child`) may participate in a collectable cycle.
+void ts_obj_promote_if_cyclic(void *obj, void *val, int32_t child) {
+  if (!obj || obj == tsi_null) return;
+  TsHeader *oh = ts_header(obj);
+  const uint32_t ok = (uint32_t)oh->kind;
+  if (__builtin_expect((ok & TS_TRACED) != 0 || tsi_rc_read(&oh->rc) <= 0, 0)) return;
+  if (val_may_cycle_child(val, child)) {
+    mark_traced_plain_fields(&oh->rc, &oh->kind, 0);
+  }
+}
+
 static void closure_note_mutated(TsClosureRef *closure, void *val, const TsElemOps *ops) {
   if (!closure) return;
   const int non_ctor = closure->prototype_desc == -1;

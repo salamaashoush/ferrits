@@ -3642,6 +3642,11 @@ typedef struct TsGen {
   const TsElemOps *pending_ops;
   int32_t has_pending;
   int32_t throwing;
+  // Cached `{ done, value }` step object (`iter_step_shape`) for Perceus
+  // in-place reuse across consecutive generator turns when the caller did not
+  // retain the previous step (`rc == 1`).
+  void *step_cache;
+  const TsElemOps *step_cache_ops;
 } TsGen;
 
 void *ts_gen_new(void (*resume)(void *), void *frame, void (*drop_frame)(void *),
@@ -3679,6 +3684,44 @@ static void gen_release_sent(TsGen *g) {
   g->sent_ops = NULL;
 }
 
+static void gen_release_step_cache(TsGen *g) {
+  if (!g->step_cache) return;
+  void *p = g->step_cache;
+  const TsElemOps *ops = g->step_cache_ops;
+  g->step_cache = NULL;
+  g->step_cache_ops = NULL;
+  if (ops && ops->drop) ops->drop(p);
+}
+
+// Perceus in-place reuse of the generator's cached `{ done, value }` step
+// object (`iter_step_shape`). Succeeds only while the generator is still live
+// and `g->step_cache` is uniquely held by this cache (`rc == 1`), returning
+// an owned reference (`rc == 2`: 1 kept by cache, 1 handed to caller) so the
+// caller can overwrite `done` and `value` in place with zero allocation.
+void *ts_gen_step_try_reuse(TsGen *g) {
+  if (!g || g->done || !g->step_cache) return NULL;
+  void *p = g->step_cache;
+  TsHeader *h = ts_header(p);
+  if (tsi_rc_read(&h->rc) != 1) return NULL;
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  ts_obj_dup(p);
+#else
+  h->rc = 2;
+#endif
+  return p;
+}
+
+// Cache a freshly allocated `iter_step_shape` object on `g` for reuse on the
+// next turn. Releases any previously cached (escaped) step object.
+void ts_gen_step_cache_set(TsGen *g, void *step, const TsElemOps *ops) {
+  if (!g || g->done || !step || !ops || !ops->dup || !ops->drop) return;
+  if (g->step_cache == step) return;
+  ops->dup(step);
+  gen_release_step_cache(g);
+  g->step_cache = step;
+  g->step_cache_ops = ops;
+}
+
 void ts_gen_dup(TsGen *g) {
   if (!g || g->rc == TS_RC_PERSISTENT) return;
 #ifdef TS_RC_CHECK
@@ -3702,6 +3745,7 @@ void ts_gen_drop(TsGen *g) {
   gen_release_value(g);
   gen_release_sent(g);
   gen_release_bits(&g->pending, g->pending_ops);
+  gen_release_step_cache(g);
   if (g->frame && g->drop_frame) g->drop_frame(g->frame);
   g->frame = NULL;
   tsi_bump_free(g, sizeof(TsGen));
@@ -3744,6 +3788,7 @@ int32_t ts_gen_next(TsGen *g) {
   if (!g->yielded) {
     g->done = 1;
     if (!g->returned) gen_release_value(g);
+    gen_release_step_cache(g);
     // Nothing is live across the end of the body, so the frame can go now
     // rather than waiting for the last reference to the generator.
     if (g->frame && g->drop_frame) g->drop_frame(g->frame);
@@ -3901,6 +3946,7 @@ int32_t ts_gen_resume(TsGen *g, int32_t how, uint64_t bits, const TsElemOps *ops
   if (g->done || !g->started) {
     if (!g->done) {
       g->done = 1;
+      gen_release_step_cache(g);
       if (g->frame && g->drop_frame) g->drop_frame(g->frame);
       g->frame = NULL;
     }
@@ -3973,6 +4019,7 @@ void ts_gen_close(void *value) {
   if (!g || g->done) return;
   if (!g->started) {
     g->done = 1;
+    gen_release_step_cache(g);
     if (g->frame && g->drop_frame) g->drop_frame(g->frame);
     g->frame = NULL;
     return;
