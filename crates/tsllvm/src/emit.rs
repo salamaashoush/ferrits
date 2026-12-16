@@ -826,9 +826,9 @@ impl<'a> Emitter<'a> {
 
     // ------------------------------------------------------------ module
 
-    pub fn analyse_cycles(&mut self, bodies: &[Body]) {
+    pub fn analyse_cycles(&mut self, bodies: &[Body], fresh_descs: &[Ty]) {
         self.env_representative = Arc::from(crate::mir::env_representatives(&self.envs));
-        self.desc_types = Arc::from(described_types(bodies, self.a));
+        self.desc_types = Arc::from(described_types(bodies, self.a, fresh_descs));
         self.function_properties = reaches_helper(bodies, |name| name.starts_with("ts_function_property_"));
         let live_desc_vec: Vec<Ty> = self.desc_types.iter().filter(|t| self.desc_live(t)).cloned().collect();
         self.cyclic = Arc::new(crate::own::cycles::analyse(
@@ -12914,7 +12914,11 @@ fn loop_blocks(b: &Body) -> (Vec<bool>, bool) {
     (in_loop, true)
 }
 
-pub(crate) fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Vec<Ty> {
+pub(crate) fn described_types(
+    bodies: &[Body],
+    a: &crate::infer::Analysis,
+    builder_fresh_descs: &[Ty],
+) -> Vec<Ty> {
     // The checker's set as well as the emitted widenings. The two differ over
     // a value that reaches a box without a `SumNew` writing it, which is what
     // a caught exception is: it travels as the value and its counting
@@ -12941,13 +12945,23 @@ pub(crate) fn described_types(bodies: &[Body], a: &crate::infer::Analysis) -> Ve
             }
         }
     }
-    // The builder's ids come first and in its order, because it switches on
-    // a box's id by its index in `Analysis::described_ids`. What only the
-    // bodies box goes after them, with every class deriving from one of them.
+    // The builder's ids come first and in its exact order
+    // (`Analysis::described_ids` followed by `Builder::fresh_descs`), because
+    // `RValue::DescId` switches index directly into both prefixes. Any
+    // remaining types only observed after building (such as
+    // `ts_function_property_` closures) go after them with their descendants.
     let mut ids = a.described_ids();
-    let fresh: Vec<Ty> = seen.into_iter().filter(|ty| !ids.contains(ty)).collect();
+    let mut id_set: rustc_hash::FxHashSet<Ty> = ids.iter().cloned().collect();
+    for ty in builder_fresh_descs {
+        if id_set.insert(ty.clone()) {
+            ids.push(ty.clone());
+        }
+    }
+    let fresh: Vec<Ty> = seen.into_iter().filter(|ty| !id_set.contains(ty)).collect();
     for ty in crate::infer::with_descendants(a, fresh) {
-        if !ids.contains(&ty) { ids.push(ty); }
+        if id_set.insert(ty.clone()) {
+            ids.push(ty);
+        }
     }
     ids
 }

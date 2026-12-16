@@ -172,7 +172,7 @@ pub fn mir_text(graph: &loader::Graph<'_>, analysis: &infer::Analysis) -> Result
     crate::fold::globals(&mut all, &mut b.strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut all, &b.strings);
     for body in &mut all { crate::fold::run(body, &mut b.strings, analysis.target.ptr_bytes); }
-    crate::own::storage::run(&mut all, analysis);
+    crate::own::storage::run(&mut all, analysis, &b.witnesses);
     let mut frames = std::mem::take(&mut b.frames);
     for body in &mut all {
         coro::split(body, &mut frames);
@@ -1820,6 +1820,7 @@ struct PruneTables<'a> {
     witnesses: &'a mut std::collections::BTreeMap<String, mir::WitnessTable>,
     envs: &'a [Vec<mir::EnvSlot>],
     global_types: &'a [(String, crate::ty::Ty)],
+    fresh_descs: &'a [crate::ty::Ty],
 }
 
 fn prune_unreachable(
@@ -1870,7 +1871,7 @@ fn prune_unreachable(
                 .push(sig.ll_name.trim_start_matches('@').to_string());
         }
     }
-    let described = emit::described_types(bodies, analysis);
+    let described = emit::described_types(bodies, analysis, tables.fresh_descs);
     let desc_ids: rustc_hash::FxHashMap<crate::ty::Ty, i64> = described
         .iter()
         .enumerate()
@@ -2262,6 +2263,7 @@ struct MirArtifacts {
     recasts: mir::Recasts,
     str_index_used: bool,
     adapted_array_targets: rustc_hash::FxHashSet<crate::ty::Ty>,
+    fresh_descs: Vec<crate::ty::Ty>,
     global_types: Vec<(String, crate::ty::Ty)>,
     global_defs: Vec<(String, &'static str, String, bool)>,
     icu: icu::Needs,
@@ -2307,6 +2309,7 @@ fn build_mir_initial(
             witnesses: &mut b.witnesses,
             envs: &b.envs,
             global_types: &global_types,
+            fresh_descs: &b.fresh_descs,
         };
         let _ = prune_unreachable(&mut bodies, &mut tables, &[], analysis, phase, "reach(pre)");
     }
@@ -2345,6 +2348,7 @@ fn build_mir_initial(
         recasts: std::mem::take(&mut b.recasts),
         str_index_used: b.str_index_used,
         adapted_array_targets: std::mem::take(&mut b.adapted_array_targets),
+        fresh_descs: std::mem::take(&mut b.fresh_descs),
         global_types,
         global_defs,
         icu: b.icu.clone(),
@@ -2385,6 +2389,7 @@ fn finish_mir_and_emit(
         mut recasts,
         str_index_used,
         adapted_array_targets,
+        fresh_descs,
         global_types,
         global_defs,
         icu,
@@ -2431,7 +2436,7 @@ fn finish_mir_and_emit(
         eprintln!("  fold+int: {} ms", ts.elapsed().as_millis());
     }
     let ts = std::time::Instant::now();
-    crate::own::storage::run(&mut bodies, analysis);
+    crate::own::storage::run(&mut bodies, analysis, &witnesses);
     if phase {
         eprintln!("  storage: {} ms", ts.elapsed().as_millis());
     }
@@ -2578,6 +2583,7 @@ fn finish_mir_and_emit(
             witnesses: &mut witnesses,
             envs: &envs,
             global_types: &global_types,
+            fresh_descs: &fresh_descs,
         };
         prune_unreachable(&mut bodies, &mut tables, &frames, analysis, phase, "reach")
     };
@@ -2611,7 +2617,7 @@ fn finish_mir_and_emit(
     e.fast_math = fast_math;
     e.rc_check = rc_check;
     let tc = std::time::Instant::now();
-    e.analyse_cycles(&bodies);
+    e.analyse_cycles(&bodies, &fresh_descs);
     if phase {
         eprintln!("  cycles: {} ms", tc.elapsed().as_millis());
     }
@@ -2699,6 +2705,7 @@ fn finish_mir_and_emit(
             || used_str_char_code_at
             || !e.cyclic.id.is_empty()
             || !analysis.described.is_empty()
+            || !fresh_descs.is_empty()
             || !analysis.widened.is_empty()
             || drains_port
             || starts_worker_by_value

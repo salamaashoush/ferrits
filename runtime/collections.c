@@ -1684,21 +1684,27 @@ enum { TS_MAP_KEY_NUM = 0, TS_MAP_KEY_STR = 1, TS_MAP_KEY_OBJ = 2 };
 // that is always empty, so every probe misses through the same loop with no
 // test in front of it.
 //
-// The inline room holds eight entries and sixteen index slots (320 bytes inline,
-// 408 bytes total for `TsMap`, fitting cleanly in the bump size classes): every
-// 1–8 key object or dictionary takes zero `map_block` allocations and zero
-// separate frees, while past eight the entries start at sixteen and the index at
-// thirty-two and both double from there. The probe is the same loop either way,
-// so a table of a thousand keys pays nothing for the small ones.
-#define TS_MAP_INLINE 8
-#define TS_MAP_FIRST 16
+// The inline room holds two entries and two inline symbol slots (200 bytes
+// total for `TsMap`, fitting cleanly in the bump size classes): every 1-2 key
+// object or dictionary stays in zero-hash linear mode (`index == map_no_index`)
+// with zero `map_block` or side-table allocations and zero separate frees,
+// while past two the entries start at eight and the index at eight and both
+// double from there. The probe is the same loop either way, so a table of a
+// thousand keys pays nothing for the small ones.
+#define TS_MAP_INLINE 2
+#define TS_MAP_FIRST 8
+#define TS_MAP_INLINE_SYMS 2
 static uint32_t map_no_index[1];
 
 
 typedef struct TsMap {
   int32_t rc;
   int32_t kind;
-  int32_t key_kind;
+  uint8_t key_kind;
+  // Number of live inline symbol-keyed entries (`0..TS_MAP_INLINE_SYMS`) while
+  // `symbols == NULL`. Always 0 once spilled into `symbols`.
+  uint8_t inline_sym_len;
+  uint16_t pad_;
   // Bit zero is the null prototype. The rest cache an ordered slot count:
   // appending invalidates by changing `used`, without work on that path.
   // Compaction and clear must invalidate before reusing a previous slot count.
@@ -1722,18 +1728,20 @@ typedef struct TsMap {
   const TsElemOps *vops;
   TsPropertyGet property_get;
   void *(*query)(void *, void *, int64_t);
-  // Lazily allocated side table for symbol-keyed properties on records, keyed
-  // by `TsSymbol *` pointer identity (`TS_MAP_KEY_OBJ` with `ts_elem_symbol`).
-  // NULL for string-only dicts/maps so they pay zero extra allocations and
-  // symbol keys never appear in `Object.keys` or `for...in`.
+  // Lazily allocated side table for symbol-keyed properties on records once
+  // more than `TS_MAP_INLINE_SYMS` distinct symbol keys are stored, keyed by
+  // `TsSymbol *` pointer identity (`TS_MAP_KEY_OBJ` with `ts_elem_symbol`).
+  // NULL for string-only and 1-2 symbol dicts/maps so they pay zero extra
+  // allocations and symbol keys never appear in `Object.keys` or `for...in`.
   struct TsMap *symbols;
   // Dynamic prototype chain link for objects created via `new fn()` /
   // `Object.create(proto)` / `Object.setPrototypeOf(obj, proto)`, stored as an
   // owned tagged `unknown` value (`NULL` means default `%Object.prototype%` or
   // null-proto when bit 0 of `flags` is set).
   void *proto;
+  void *inline_sym_k[TS_MAP_INLINE_SYMS];
+  uint64_t inline_sym_v[TS_MAP_INLINE_SYMS];
   MapEntry inline_entries[TS_MAP_INLINE];
-  uint32_t inline_index[2 * TS_MAP_INLINE];
 } TsMap;
 
 static void map_forget_order(TsMap *m) {
@@ -1756,6 +1764,26 @@ static void map_release_entry(TsMap *m, MapEntry *e) {
   if (vops && vops->drop) {
     void *v = ts_load_ptr((const char *)&e->val);
     if (elem_needs_rc(vops, v)) vops->drop(v);
+  }
+}
+
+static inline void map_value_drop(const TsElemOps *vops, uint64_t bits) {
+  if (vops && vops->drop) {
+    void *v;
+    memcpy(&v, &bits, sizeof v);
+    if (vops->any == TSI_ANY_UNKNOWN) elem_drop_unknown_fast(v, vops->drop);
+    else if (elem_needs_rc(vops, v)) vops->drop(v);
+  }
+}
+
+static void map_release_inline_syms(TsMap *m) {
+  const uint8_t n = m->inline_sym_len;
+  const TsElemOps *vops = m->vops;
+  m->inline_sym_len = 0;
+  for (uint8_t i = 0; i < n; i++) {
+    void *k = m->inline_sym_k[i];
+    if (elem_needs_rc(&ts_elem_symbol, k)) ts_elem_symbol.drop(k);
+    map_value_drop(vops, m->inline_sym_v[i]);
   }
 }
 
@@ -2046,18 +2074,74 @@ void tsi_map_persist(TsMap *m) {
   if (m->symbols) tsi_map_persist(m->symbols);
 }
 
-static int32_t map_kind(int32_t key_kind, const TsElemOps *kops,
-                        const TsElemOps *vops) {
-  int children = (key_kind == TS_MAP_KEY_OBJ && kops && kops->child)
-                 || (vops && vops->child);
-  return (int32_t)(TS_OBJ_MAP | (children ? TS_TRACED : 0));
+// Whether a value `val` stored under `ops` can participate in a collectable
+// cycle (now or after future mutation). Mutable containers (`TsMap`, traced
+// `TsArray`), witnesses/boxes (`TS_OBJ_IFACE`, `TS_OBJ_DESC`), and `TS_TRACED`
+// objects return 1; primitives, strings, immortal/persistent values, and
+// acyclic `TS_OBJ_PLAIN` layouts return 0.
+static inline int val_may_cycle(const TsElemOps *ops, void *val) {
+  if (!ops || ops->child == TS_CHILD_NONE || !val || val == tsi_null) return 0;
+  if (ops->any == TSI_ANY_UNKNOWN && tsi_unknown_ready()) {
+#if TSI_NUM_INLINE
+    if ((uintptr_t)val & TSI_NUM_MARK) return 0;
+#endif
+    const int slot = tsi_unknown_slot[(uintptr_t)val & 7];
+    if (slot == TSI_UNK_STR || slot == TSI_UNK_NUM || slot == TSI_UNK_BOOL || slot == TSI_UNK_NULL)
+      return 0;
+    void *bare = (void *)((uintptr_t)val & ~(uintptr_t)7);
+    if (!bare) return 0;
+    if (slot == TSI_UNK_REC) {
+      return tsi_rc_read(&((TsCounted *)bare)->rc) > 0;
+    }
+    if (slot == TSI_UNK_ARR) {
+      const TsArray *a = (const TsArray *)bare;
+      return tsi_rc_read(&a->rc) > 0
+             && (((uint32_t)a->kind & (TS_TRACED | TS_ARRAY_VIEW)) != 0);
+    }
+    if (slot == TSI_UNK_DESC) {
+      TsHeader *h = ts_header(bare);
+      if (tsi_rc_read(&h->rc) <= 0) return 0;
+      const uint32_t kind = (uint32_t)h->kind;
+      if ((kind & TS_KIND_MASK) == TS_OBJ_PLAIN) return (kind & TS_TRACED) != 0;
+      TsCounted *inner = tsi_child_of(val, ops->child);
+      if (!inner || tsi_rc_read(&inner->rc) <= 0) return 0;
+      const uint32_t ik = (uint32_t)inner->kind;
+      const uint32_t itag = ik & TS_KIND_MASK;
+      if (ik & TS_TRACED) return 1;
+      if (itag == TS_OBJ_MAP) return 1;
+      if (itag == TS_OBJ_PLAIN) return 0;
+      return tsi_traceable(inner);
+    }
+    return 0;
+  }
+  TsCounted *c = tsi_child_of(val, ops->child);
+  if (!c || tsi_rc_read(&c->rc) <= 0) return 0;
+  const uint32_t kind = (uint32_t)c->kind;
+  const uint32_t tag = kind & TS_KIND_MASK;
+  if (kind & TS_TRACED) return 1;
+  if (tag == TS_OBJ_MAP) return 1;
+  if (tag == TS_OBJ_PLAIN) return 0;
+  return tsi_traceable(c);
+}
+
+static inline void map_mark_traced_val(TsMap *m, const TsElemOps *ops, void *val) {
+  if (__builtin_expect(((uint32_t)m->kind & TS_TRACED) != 0 || m->rc <= 0, 0)) return;
+  if (val_may_cycle(ops, val)) m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
+}
+
+static inline void map_mark_traced_word(TsMap *m, const TsElemOps *ops, uint64_t bits) {
+  if (!ops || ops->child == TS_CHILD_NONE) return;
+  if (((uint32_t)m->kind & TS_TRACED) != 0 || m->rc <= 0) return;
+  void *val;
+  memcpy(&val, &bits, sizeof val);
+  if (val_may_cycle(ops, val)) m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
 }
 
 void tsi_map_null_proto(TsMap *m) { __atomic_fetch_or(&m->flags, 1u, __ATOMIC_RELAXED); }
 void ts_map_set_null_proto(TsMap *m) {
   if (!m) return;
   if (m->proto) {
-    if (tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop(m->proto);
+    if (tsi_unknown_ops && tsi_unknown_ops->drop) elem_drop_unknown_fast(m->proto, tsi_unknown_ops->drop);
     m->proto = NULL;
   }
   tsi_map_null_proto(m);
@@ -2069,27 +2153,24 @@ int32_t ts_map_is_null_proto(const TsMap *m) { return (int32_t)(__atomic_load_n(
 // value of `never`, so no slot is read under the operations it had.
 void ts_map_adopt_values(TsMap *m, const TsElemOps *vops) {
   if (m->vops == vops) return;
-  if (m->len != 0 || (m->symbols && m->symbols->len != 0)) trap("a record of nothing holds something");
+  if (m->len != 0 || m->inline_sym_len != 0 || (m->symbols && m->symbols->len != 0))
+    trap("a record of nothing holds something");
   m->vops = vops;
-  uint32_t keep = (uint32_t)m->kind & TS_IN_REGION;
-  if (m->proto && m->rc != TS_RC_PERSISTENT && tsi_unknown_ops
-      && tsi_child_of(m->proto, tsi_unknown_ops->child)) {
-    keep |= TS_TRACED;
-  }
-  m->kind = (int32_t)((uint32_t)map_kind(m->key_kind, m->kops, vops) | keep);
   if (m->symbols) ts_map_adopt_values(m->symbols, vops);
 }
 
 TsMap *ts_map_new(int32_t key_kind, const TsElemOps *kops, const TsElemOps *vops) {
   // Only the index has to arrive zeroed, a zero there meaning an empty slot.
   // The entries are bounded by `used` and every field below is assigned, so
-  // zeroing the whole block was four hundred bytes of memset per table.
+  // zeroing the whole block was hundreds of bytes of memset per table.
   TsMap *m = tsi_bump_k(sizeof(TsMap), TS_K_MAP);
   m->len = 0;
   m->used = 0;
   m->rc = 1;
-  m->kind = map_kind(key_kind, kops, vops);
-  m->key_kind = key_kind;
+  m->kind = TS_OBJ_MAP;
+  m->key_kind = (uint8_t)key_kind;
+  m->inline_sym_len = 0;
+  m->pad_ = 0;
   m->flags = 0;
   m->kops = kops;
   m->vops = vops;
@@ -2130,6 +2211,7 @@ static void map_region_release(void *p) {
     if (m->entries[i].live) map_release_entry(m, &m->entries[i]);
     else map_drop_kept(&m->entries[i]);
   }
+  if (m->inline_sym_len) map_release_inline_syms(m);
   if (m->symbols) {
     ts_map_drop(m->symbols);
     m->symbols = NULL;
@@ -2145,8 +2227,10 @@ TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, cons
   m->len = 0;
   m->used = 0;
   m->rc = TS_RC_PERSISTENT;
-  m->kind = map_kind(key_kind, kops, vops);
-  m->key_kind = key_kind;
+  m->kind = (int32_t)(TS_OBJ_MAP | TS_IN_REGION);
+  m->key_kind = (uint8_t)key_kind;
+  m->inline_sym_len = 0;
+  m->pad_ = 0;
   m->flags = 0;
   m->kops = kops;
   m->vops = vops;
@@ -2156,19 +2240,10 @@ TsMap *ts_map_new_in(void *region, int32_t key_kind, const TsElemOps *kops, cons
   m->proto = NULL;
   m->poisoned = 0;
   m->iterators = 0;
-  // The region's bytes arrive zeroed, so the inline entries are ready for
-  // their first keys with nothing to grow; string-keyed tables stay in
-  // linear-inline mode just like `ts_map_new`.
   m->cap = TS_MAP_INLINE;
   m->entries = m->inline_entries;
-  if (key_kind == TS_MAP_KEY_STR) {
-    m->index_cap = 1;
-    m->index = map_no_index;
-  } else {
-    m->index_cap = 2 * TS_MAP_INLINE;
-    m->index = m->inline_index;
-  }
-  m->kind = (int32_t)((uint32_t)m->kind | TS_IN_REGION);
+  m->index_cap = 1;
+  m->index = map_no_index;
   int counted = (kops && kops->drop) || (vops && vops->drop) || key_kind == TS_MAP_KEY_STR;
   if (!closed && counted) ts_region_adopt(region, m, map_region_release);
   return m;
@@ -2182,11 +2257,11 @@ static void map_reindex(TsMap *m, int64_t new_cap) {
     // cleared in place rather than given back and asked for again.
     memset(m->index, 0, sizeof *m->index * (size_t)new_cap);
     goto refill;
-  } else if (m->index != m->inline_index) {
+  } else {
     map_block_free(m, m->index, sizeof *m->index * (size_t)m->index_cap);
   }
-  m->index_cap = new_cap;
-  m->index = new_cap <= 2 * TS_MAP_INLINE ? m->inline_index : map_block(m, sizeof *m->index * (size_t)new_cap);
+  m->index_cap = (int32_t)new_cap;
+  m->index = map_block(m, sizeof *m->index * (size_t)new_cap);
   memset(m->index, 0, sizeof *m->index * (size_t)new_cap);
 refill:;
   for (int64_t i = 0; i < m->used; i++) {
@@ -2411,6 +2486,7 @@ static uint64_t *global_record_resolve(TsMap *m, TsString *key) {
 // its value for it.
 void ts_map_poison_str(TsMap *m, TsString *key, void *cell) {
   tsi_unknown_ops->dup(cell);
+  map_mark_traced_val(m, tsi_unknown_ops, cell);
   uint32_t h = str_hash(key);
   MapEntry *e = m->index == map_no_index ? map_find_str_linear(m, key) : map_find_str(m, h, key);
   if (!e && m->poisoned) e = map_find_poisoned(m, 0, key);
@@ -2769,7 +2845,9 @@ __attribute__((noinline, cold)) static void map_grow(TsMap *m) {
     if (moved && (m->len + 1) * 2 <= m->index_cap) map_reindex(m, m->index_cap);
   }
   if ((m->len + 1) * 2 > m->index_cap) {
-    map_reindex(m, m->index_cap < 2 * TS_MAP_INLINE ? 2 * TS_MAP_INLINE : m->index_cap * 2);
+    int64_t next = m->index_cap < 8 ? 8 : (int64_t)m->index_cap * 2;
+    while ((m->len + 1) * 2 > next) next *= 2;
+    map_reindex(m, next);
   }
 }
 
@@ -2830,7 +2908,7 @@ static inline uint64_t *map_add(TsMap *m, uint32_t h, double kn, TsString *ks) {
   return map_append(m, h, kn, ks);
 }
 
-uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
+static inline uint64_t *map_insert_raw(TsMap *m, double kn, TsString *ks) {
   if (m->key_kind == TS_MAP_KEY_STR && m->index == map_no_index) {
     MapEntry *found = m->used ? map_find_str_linear(m, ks) : NULL;
     if (found) return map_replace(m, found);
@@ -2851,7 +2929,19 @@ uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
   }
   uint32_t h = map_hash(m, kn, ks);
   MapEntry *found = map_find_hashed(m, h, kn, ks);
-  return found ? map_replace(m, found) : map_add(m, h, kn, ks);
+  if (found) return map_replace(m, found);
+  if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->child) {
+    map_mark_traced_val(m, m->kops, ks);
+  }
+  return map_add(m, h, kn, ks);
+}
+
+uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
+  uint64_t *slot = map_insert_raw(m, kn, ks);
+  if (m->vops && m->vops->child && m->rc > 0) {
+    m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
+  }
+  return slot;
 }
 
 void tsi_map_set_enumerable(TsMap *m, TsString *key, int enumerable) {
@@ -2873,13 +2963,15 @@ static inline __attribute__((always_inline)) void map_value_dup(TsMap *m, uint64
 
 void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits) {
   map_value_dup(m, bits);
-  uint64_t *slot = ts_map_insert(m, kn, ks);
+  map_mark_traced_word(m, m->vops, bits);
+  uint64_t *slot = map_insert_raw(m, kn, ks);
   *slot = bits;
 }
 
 void ts_map_set_int(TsMap *m, int64_t key, uint64_t bits) {
   map_want_kind(m, TS_MAP_KEY_NUM);
   map_value_dup(m, bits);
+  map_mark_traced_word(m, m->vops, bits);
   uint32_t h = hash_int(key);
   double kn = (double)key;
   MapEntry *found = map_find_num(m, h, kn, 0);
@@ -2890,6 +2982,7 @@ void ts_map_set_int(TsMap *m, int64_t key, uint64_t bits) {
 void ts_map_set_f64(TsMap *m, double key, uint64_t bits) {
   map_want_kind(m, TS_MAP_KEY_NUM);
   map_value_dup(m, bits);
+  map_mark_traced_word(m, m->vops, bits);
   uint32_t h = tsi_hash_number(key);
   MapEntry *found = map_find_num(m, h, key, key != key);
   uint64_t *slot = found ? map_replace(m, found) : map_append(m, h, key, NULL);
@@ -2911,6 +3004,7 @@ void ts_map_set_str_hint(TsMap *m, TsString *key, uint64_t bits, int32_t fresh) 
   if (__builtin_expect(fresh && m->index == map_no_index && m->poisoned == 0 && m->used < TS_MAP_INLINE, 1)) {
     map_want_kind(m, TS_MAP_KEY_STR);
     map_value_dup(m, bits);
+    map_mark_traced_word(m, m->vops, bits);
     map_str_dup_fast(key);
     MapEntry *e = &m->entries[m->used++];
     e->kn = 0;
@@ -2933,10 +3027,12 @@ void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
     if (found) {
       if (found->val == bits) return;
       map_value_dup(m, bits);
+      map_mark_traced_word(m, m->vops, bits);
       *map_replace(m, found) = bits;
       return;
     }
     map_value_dup(m, bits);
+    map_mark_traced_word(m, m->vops, bits);
     if (__builtin_expect(m->poisoned == 0 && m->used < TS_MAP_INLINE, 1)) {
       map_str_dup_fast(key);
       MapEntry *e = &m->entries[m->used++];
@@ -2952,6 +3048,7 @@ void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
     }
   } else {
     map_value_dup(m, bits);
+    map_mark_traced_word(m, m->vops, bits);
   }
   map_set_str_slow(m, key, bits);
 }
@@ -3000,6 +3097,7 @@ void ts_map_clear(TsMap *m) {
   m->poisoned = 0;
   if (!m->iterators) m->used = 0;
   if (m->index != map_no_index) memset(m->index, 0, sizeof *m->index * (size_t)m->index_cap);
+  if (m->inline_sym_len) map_release_inline_syms(m);
   if (m->symbols) ts_map_clear(m->symbols);
 }
 
@@ -3019,56 +3117,13 @@ void ts_map_dup(TsMap *m) {
   m->rc++;
 }
 
-// Whether a small table currently holds any child the cycle collector would
-// follow (`tsi_map_trace`). A table with none has out-degree zero in the cycle
-// graph and cannot lie on a cycle; skipping `tsi_cycle_candidate` avoids
-// buffering empty maps and transient primitive-valued records.
-static inline int map_has_traced_child(const TsMap *m) {
-  if (m->symbols && child_is_live_traced((TsCounted *)m->symbols)) return 1;
-  if (m->proto && tsi_unknown_ops && unknown_is_live_traced(m->proto, tsi_unknown_ops->child)) return 1;
-  if (m->len == 0) return 0;
-  if (m->used > 16) return 1;
-  if (__builtin_expect(!m->poisoned && m->key_kind == TS_MAP_KEY_STR && m->vops && m->vops->any == TSI_ANY_UNKNOWN, 1)) {
-    const MapEntry *entries = m->entries;
-    const int64_t used = m->used;
-    const int32_t vchild = m->vops->child;
-    if (m->len == used) {
-      for (int64_t i = 0; i < used; i++) {
-        if (unknown_is_live_traced(ts_load_ptr((const char *)&entries[i].val), vchild)) return 1;
-      }
-      return 0;
-    }
-    for (int64_t i = 0; i < used; i++) {
-      if (entries[i].live && unknown_is_live_traced(ts_load_ptr((const char *)&entries[i].val), vchild)) return 1;
-    }
-    return 0;
-  }
-  const int check_k = m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->child;
-  const int32_t kchild = check_k ? m->kops->child : TS_CHILD_NONE;
-  const int check_v = (m->vops && m->vops->child) || m->poisoned;
-  for (int64_t i = 0; i < m->used; i++) {
-    const MapEntry *e = &m->entries[i];
-    if (!e->live) continue;
-    if (check_k && child_is_live_traced(tsi_child_of(e->ks, kchild))) return 1;
-    if (check_v) {
-      const TsElemOps *vops = entry_vops(m, e);
-      if (vops && vops->child && child_is_live_traced(tsi_child_of(ts_load_ptr((const char *)&e->val), vops->child)))
-        return 1;
-    }
-  }
-  return 0;
-}
-
-__attribute__((noinline)) static void map_maybe_buffer(TsMap *m) {
-  if (map_has_traced_child(m)) tsi_cycle_candidate((TsCounted *)m);
-}
-
 __attribute__((noinline)) static void map_free(TsMap *m) {
   MapEntry *entries = m->entries;
   const int64_t used = m->used;
-  if (__builtin_expect(used == 0 && !m->symbols && !m->proto && !((uint32_t)m->kind & TS_BUFFERED)
+  if (__builtin_expect(used == 0 && m->inline_sym_len == 0 && !m->symbols && !m->proto
+                       && !((uint32_t)m->kind & TS_BUFFERED)
                        && (!entries || entries == m->inline_entries)
-                       && (m->index == map_no_index || m->index == m->inline_index), 0)) {
+                       && m->index == map_no_index, 0)) {
 #ifdef TS_RC_CHECK
     memset(m, TS_POISON, sizeof(TsMap));
 #endif
@@ -3133,18 +3188,19 @@ __attribute__((noinline)) static void map_free(TsMap *m) {
       else map_drop_kept(&entries[i]);
     }
   }
+  if (m->inline_sym_len) map_release_inline_syms(m);
   if (m->symbols) {
     ts_map_drop(m->symbols);
     m->symbols = NULL;
   }
   if (m->proto) {
-    if (tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop(m->proto);
+    if (tsi_unknown_ops && tsi_unknown_ops->drop) elem_drop_unknown_fast(m->proto, tsi_unknown_ops->drop);
     m->proto = NULL;
   }
   if ((uint32_t)m->kind & TS_BUFFERED) {
     tsi_cycle_free((TsCounted *)m);
   } else if (__builtin_expect((!m->entries || m->entries == m->inline_entries)
-                              && (m->index == map_no_index || m->index == m->inline_index), 1)) {
+                              && m->index == map_no_index, 1)) {
 #ifdef TS_RC_CHECK
     memset(m, TS_POISON, sizeof(TsMap));
 #endif
@@ -3166,7 +3222,8 @@ void ts_map_drop(TsMap *m) {
     rc_fail("drop of a map with a corrupt kind, probably already freed", m);
 #endif
   if (--m->rc > 0) {
-    if (((uint32_t)m->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED) map_maybe_buffer(m);
+    if (((uint32_t)m->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED)
+      tsi_cycle_candidate((TsCounted *)m);
     return;
   }
   tsi_stat_rc(TS_RCS_MAP, TS_RCS_FREED);
@@ -3177,10 +3234,11 @@ void ts_map_drop(TsMap *m) {
 // child remains readable throughout the release pass.
 void tsi_map_free_blocks(TsMap *m) {
   if (m->entries && m->entries != m->inline_entries) map_block_free(m, m->entries, sizeof(MapEntry) * (size_t)m->cap);
-  if (m->index != map_no_index && m->index != m->inline_index)
+  if (m->index != map_no_index)
     map_block_free(m, m->index, sizeof *m->index * (size_t)m->index_cap);
   m->entries = NULL;
   m->index = NULL;
+  m->inline_sym_len = 0;
   m->symbols = NULL;
   m->proto = NULL;
 #ifdef TS_RC_CHECK
@@ -3190,6 +3248,12 @@ void tsi_map_free_blocks(TsMap *m) {
 }
 
 void tsi_map_trace(TsMap *m, TsTrace *t) {
+  if (m->inline_sym_len && m->vops && m->vops->child) {
+    const int32_t vchild = m->vops->child;
+    for (uint8_t i = 0, n = m->inline_sym_len; i < n; i++) {
+      tsi_trace_push(t, tsi_child_of(ts_load_ptr((const char *)&m->inline_sym_v[i]), vchild));
+    }
+  }
   if (m->symbols) tsi_trace_push(t, (TsCounted *)m->symbols);
   if (m->proto && tsi_unknown_ops) tsi_trace_push(t, tsi_child_of(m->proto, tsi_unknown_ops->child));
   for (int64_t i = 0; i < m->used; i++) {
@@ -3220,6 +3284,15 @@ void tsi_map_release(TsMap *m) {
     else if (m->key_kind == TS_MAP_KEY_OBJ)
       map_release_untraced(e->ks, m->kops);
     map_release_untraced(ts_load_ptr((const char *)&e->val), entry_vops(m, e));
+  }
+  if (m->inline_sym_len) {
+    const uint8_t n = m->inline_sym_len;
+    m->inline_sym_len = 0;
+    for (uint8_t i = 0; i < n; i++) {
+      void *k = m->inline_sym_k[i];
+      if (elem_needs_rc(&ts_elem_symbol, k)) ts_elem_symbol.drop(k);
+      map_release_untraced(ts_load_ptr((const char *)&m->inline_sym_v[i]), m->vops);
+    }
   }
   if (m->symbols) {
     map_release_untraced(m->symbols, &ts_elem_map);
@@ -3278,26 +3351,68 @@ static inline TsMap *map_proto_as_rec(void *u) {
   return (TsMap *)((uintptr_t)u & ~(uintptr_t)7);
 }
 
+TsMap *ts_map_new_proto(void *proto, void *get_cb, void *has_cb) {
+  if (get_cb && __atomic_load_n(&map_proto_get_cb, __ATOMIC_RELAXED) != (TsMapProtoGet)get_cb)
+    __atomic_store_n(&map_proto_get_cb, (TsMapProtoGet)get_cb, __ATOMIC_RELAXED);
+  if (has_cb && __atomic_load_n(&map_proto_has_cb, __ATOMIC_RELAXED) != (TsPropertyHas)has_cb)
+    __atomic_store_n(&map_proto_has_cb, (TsPropertyHas)has_cb, __ATOMIC_RELAXED);
+  TsMap *m = tsi_bump_k(sizeof(TsMap), TS_K_MAP);
+  m->rc = 1;
+  m->kind = TS_OBJ_MAP;
+  m->key_kind = TS_MAP_KEY_STR;
+  m->inline_sym_len = 0;
+  m->pad_ = 0;
+  m->flags = 0;
+  m->len = 0;
+  m->used = 0;
+  m->cap = TS_MAP_INLINE;
+  m->index_cap = 1;
+  m->iterators = 0;
+  m->poisoned = 0;
+  m->entries = m->inline_entries;
+  m->index = map_no_index;
+  m->kops = NULL;
+  m->vops = tsi_unknown_ops;
+  m->property_get = NULL;
+  m->query = NULL;
+  m->symbols = NULL;
+  if (proto && ts_is_js_object(proto)) {
+    if (tsi_unknown_ops && tsi_unknown_ops->dup) elem_dup_unknown_fast(proto, tsi_unknown_ops->dup);
+    m->proto = proto;
+    if (val_may_cycle(tsi_unknown_ops, proto)) m->kind = (int32_t)(TS_OBJ_MAP | TS_TRACED);
+  } else {
+    m->proto = NULL;
+  }
+  return m;
+}
+
 void ts_map_set_proto(TsMap *m, void *proto, void *get_cb, void *has_cb) {
-  if (get_cb) __atomic_store_n(&map_proto_get_cb, (TsMapProtoGet)get_cb, __ATOMIC_RELAXED);
-  if (has_cb) __atomic_store_n(&map_proto_has_cb, (TsPropertyHas)has_cb, __ATOMIC_RELAXED);
+  if (get_cb && __atomic_load_n(&map_proto_get_cb, __ATOMIC_RELAXED) != (TsMapProtoGet)get_cb)
+    __atomic_store_n(&map_proto_get_cb, (TsMapProtoGet)get_cb, __ATOMIC_RELAXED);
+  if (has_cb && __atomic_load_n(&map_proto_has_cb, __ATOMIC_RELAXED) != (TsPropertyHas)has_cb)
+    __atomic_store_n(&map_proto_has_cb, (TsPropertyHas)has_cb, __ATOMIC_RELAXED);
   if (!m) return;
   if (!ts_is_js_object(proto)) return;
-  void *cur = proto;
-  for (;;) {
-    TsMap *pm = map_proto_as_rec(cur);
-    if (!pm) break;
-    if (pm == m) tsi_throw_named("TypeError", "Cyclic __proto__ value");
-    cur = pm->proto;
+  // A freshly constructed empty object with `rc == 1` cannot be referenced by
+  // any prototype chain link (`pm->proto` owns a reference), so only a direct
+  // self-proto call needs checking.
+  if (__builtin_expect(m->rc == 1 && !m->proto && m->len == 0 && m->inline_sym_len == 0 && !m->symbols, 1)) {
+    if (__builtin_expect(map_proto_as_rec(proto) == m, 0))
+      tsi_throw_named("TypeError", "Cyclic __proto__ value");
+  } else {
+    void *cur = proto;
+    for (;;) {
+      TsMap *pm = map_proto_as_rec(cur);
+      if (!pm) break;
+      if (pm == m) tsi_throw_named("TypeError", "Cyclic __proto__ value");
+      cur = pm->proto;
+    }
   }
-  if (tsi_unknown_ops && tsi_unknown_ops->dup) tsi_unknown_ops->dup(proto);
-  if (m->proto && tsi_unknown_ops && tsi_unknown_ops->drop) tsi_unknown_ops->drop(m->proto);
+  if (tsi_unknown_ops && tsi_unknown_ops->dup) elem_dup_unknown_fast(proto, tsi_unknown_ops->dup);
+  if (m->proto && tsi_unknown_ops && tsi_unknown_ops->drop) elem_drop_unknown_fast(m->proto, tsi_unknown_ops->drop);
   m->proto = proto;
   __atomic_fetch_and(&m->flags, ~1u, __ATOMIC_RELAXED);
-  if (m->rc != TS_RC_PERSISTENT && tsi_unknown_ops
-      && tsi_child_of(proto, tsi_unknown_ops->child)) {
-    m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
-  }
+  map_mark_traced_val(m, tsi_unknown_ops, proto);
 }
 
 void *ts_map_get_proto(TsMap *m) {
@@ -3331,7 +3446,13 @@ int32_t tsi_map_proto_has_sym(TsMap *m, void *sym) {
   for (;;) {
     TsMap *pm = map_proto_as_rec(cur);
     if (!pm) break;
-    if (pm->symbols && ts_map_slot(pm->symbols, 0, (TsString *)sym) != NULL) return 1;
+    if (!pm->symbols) {
+      for (uint8_t i = 0, n = pm->inline_sym_len; i < n; i++) {
+        if (pm->inline_sym_k[i] == sym) return 1;
+      }
+    } else if (ts_map_slot(pm->symbols, 0, (TsString *)sym) != NULL) {
+      return 1;
+    }
     cur = pm->proto;
   }
   return 0;
@@ -3458,8 +3579,10 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   if (m->key_kind == TS_MAP_KEY_OBJ || m->poisoned) return NULL;
   TsMap *d = tsi_bump_k(sizeof(TsMap), TS_K_MAP);
   d->rc = 1;
-  d->kind = map_kind(m->key_kind, m->kops, m->vops);
+  d->kind = (int32_t)(TS_OBJ_MAP | ((uint32_t)m->kind & TS_TRACED));
   d->key_kind = m->key_kind;
+  d->inline_sym_len = 0;
+  d->pad_ = 0;
   // Node's clone answers an ordinary object for one made without a prototype,
   // the copy getting `%Object.prototype%` whatever the source had.
   d->flags = 0;
@@ -3484,8 +3607,7 @@ TsMap *tsi_map_dense_copy(const TsMap *m) {
   }
   d->index = map_no_index;
   if (m->index != map_no_index) {
-    d->index = m->index == m->inline_index ? d->inline_index
-                                           : tsi_bump_k(sizeof *m->index * (size_t)m->index_cap, TS_K_MAP);
+    d->index = tsi_bump_k(sizeof *m->index * (size_t)m->index_cap, TS_K_MAP);
     memcpy(d->index, m->index, sizeof *m->index * (size_t)m->index_cap);
   }
   return d;
@@ -3516,6 +3638,7 @@ TsMap *ts_dict_from_map(TsMap *m) {
       memcpy(&v, &e->val, sizeof v);
       d->vops->dup(v);
     }
+    map_mark_traced_word(d, d->vops, e->val);
   }
   return d;
 }
@@ -3527,6 +3650,10 @@ void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val) {
   MapEntry *e = &m->entries[i];
   e->ks = ks;
   e->val = tsi_ptr_word(val);
+  if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->child) {
+    map_mark_traced_val(m, m->kops, ks);
+  }
+  map_mark_traced_val(m, m->vops, val);
 }
 
 // The key alone, for a copy whose value is not a pointer and was carried
@@ -3534,6 +3661,9 @@ void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val) {
 void tsi_map_put_key(TsMap *m, int64_t i, void *ks) {
   map_forget_order(m);
   m->entries[i].ks = ks;
+  if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->child) {
+    map_mark_traced_val(m, m->kops, ks);
+  }
 }
 
 // The value as the word the slot holds, which is a number's bits or a
@@ -4837,16 +4967,74 @@ int32_t ts_set_is_disjoint_from(TsMap *a, TsMap *b) {
   return 1;
 }
 
-static inline TsMap *dict_symbols_mut(TsMap *m) {
+__attribute__((noinline, cold)) static TsMap *dict_symbols_spill(TsMap *m) {
   if (!m->symbols) {
-    m->symbols = ts_map_new(TS_MAP_KEY_OBJ, &ts_elem_symbol, m->vops);
+    TsMap *s = ts_map_new(TS_MAP_KEY_OBJ, &ts_elem_symbol, m->vops);
+    const uint8_t n = m->inline_sym_len;
+    m->inline_sym_len = 0;
+    for (uint8_t i = 0; i < n; i++) {
+      void *k = m->inline_sym_k[i];
+      uint64_t v = m->inline_sym_v[i];
+      ts_map_set_value(s, 0, (TsString *)k, v);
+      if (elem_needs_rc(&ts_elem_symbol, k)) ts_elem_symbol.drop(k);
+      map_value_drop(m->vops, v);
+    }
+    m->symbols = s;
   }
   return m->symbols;
 }
 
+static void dict_set_sym_impl(TsMap *m, void *sym, uint64_t bits) {
+  if (!m->symbols) {
+    const uint8_t n = m->inline_sym_len;
+    for (uint8_t i = 0; i < n; i++) {
+      if (m->inline_sym_k[i] == sym) {
+        if (m->inline_sym_v[i] == bits) return;
+        map_value_dup(m, bits);
+        map_mark_traced_word(m, m->vops, bits);
+        uint64_t old = m->inline_sym_v[i];
+        m->inline_sym_v[i] = bits;
+        map_value_drop(m->vops, old);
+        return;
+      }
+    }
+    if (n < TS_MAP_INLINE_SYMS) {
+      map_value_dup(m, bits);
+      map_mark_traced_word(m, m->vops, bits);
+      if (elem_needs_rc(&ts_elem_symbol, sym)) ts_elem_symbol.dup(sym);
+      m->inline_sym_k[n] = sym;
+      m->inline_sym_v[n] = bits;
+      m->inline_sym_len = (uint8_t)(n + 1);
+      return;
+    }
+  }
+  map_mark_traced_word(m, m->vops, bits);
+  ts_map_set_value(dict_symbols_spill(m), 0, (TsString *)sym, bits);
+}
+
 static void map_extend_symbols(TsMap *into, TsMap *from) {
-  if (!into || !from || into == from || !from->symbols || from->symbols->len == 0) return;
-  ts_map_extend(dict_symbols_mut(into), from->symbols);
+  if (!into || !from || into == from) return;
+  if (from->inline_sym_len) {
+    const int boxes = into->vops && into->vops->any == TSI_ANY_UNKNOWN && from->vops
+                      && from->vops->any != TSI_ANY_UNKNOWN && ts_map_values_boxable(from);
+    for (uint8_t i = 0, n = from->inline_sym_len; i < n; i++) {
+      void *k = from->inline_sym_k[i];
+      if (boxes) {
+        uint64_t word = ts_map_slot_unknown(from, &from->inline_sym_v[i]);
+        dict_set_sym_impl(into, k, word);
+        tsi_unknown_ops->drop((void *)(uintptr_t)word);
+      } else {
+        dict_set_sym_impl(into, k, from->inline_sym_v[i]);
+      }
+    }
+    return;
+  }
+  if (!from->symbols || from->symbols->len == 0) return;
+  TsMap *dst_syms = dict_symbols_spill(into);
+  ts_map_extend(dst_syms, from->symbols);
+  if (((uint32_t)dst_syms->kind & TS_TRACED) && into->rc > 0) {
+    into->kind = (int32_t)((uint32_t)into->kind | TS_TRACED);
+  }
 }
 
 void ts_map_extend(TsMap *into, TsMap *from) {
@@ -4886,6 +5074,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
             if (vany == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, vdup);
             else if (elem_needs_rc_any(vany, v)) vdup(v);
           }
+          map_mark_traced_word(into, vops, val);
           MapEntry *d = &dst[w++];
           d->kn = 0;
           d->ks = ks;
@@ -4915,16 +5104,14 @@ void ts_map_extend(TsMap *into, TsMap *from) {
           into->entries = map_block(into, sizeof(MapEntry) * (size_t)cap);
         }
       }
-      int64_t want_idx = 2 * TS_MAP_INLINE;
+      int64_t want_idx = 8;
       while (want_idx < (int64_t)need * 2) want_idx *= 2;
       if (into->index == map_no_index || want_idx > into->index_cap) {
-        if (into->index != map_no_index && into->index != into->inline_index) {
+        if (into->index != map_no_index) {
           map_block_free(into, into->index, sizeof *into->index * (size_t)into->index_cap);
         }
         into->index_cap = (int32_t)want_idx;
-        into->index = want_idx <= 2 * TS_MAP_INLINE
-                          ? into->inline_index
-                          : map_block(into, sizeof *into->index * (size_t)want_idx);
+        into->index = map_block(into, sizeof *into->index * (size_t)want_idx);
       }
       memset(into->index, 0, sizeof *into->index * (size_t)into->index_cap);
       const uint64_t mask = (uint64_t)(into->index_cap - 1);
@@ -4943,6 +5130,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
           if (vany == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, vdup);
           else if (elem_needs_rc_any(vany, v)) vdup(v);
         }
+        map_mark_traced_word(into, vops, val);
         uint32_t h = e->hash ? e->hash : str_hash(ks);
         MapEntry *d = &dst[w];
         d->kn = 0;
@@ -4981,6 +5169,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
             if (vany == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, vdup);
             else if (elem_needs_rc_any(vany, v)) vdup(v);
           }
+          map_mark_traced_word(into, vops, val);
           *map_replace(into, found) = val;
           continue;
         }
@@ -4990,6 +5179,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
           if (vany == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, vdup);
           else if (elem_needs_rc_any(vany, v)) vdup(v);
         }
+        map_mark_traced_word(into, vops, val);
         if (into->used < TS_MAP_INLINE) {
           map_str_dup_fast(ks);
           MapEntry *d = &into->entries[into->used++];
@@ -5016,6 +5206,7 @@ void ts_map_extend(TsMap *into, TsMap *from) {
         if (vany == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(v, vdup);
         else if (elem_needs_rc_any(vany, v)) vdup(v);
       }
+      map_mark_traced_word(into, vops, val);
       uint64_t *slot = found ? map_replace(into, found) : map_append(into, h, 0, ks);
       *slot = val;
     }
@@ -5086,7 +5277,7 @@ TsArray *ts_record_values_unknown(TsMap *m) {
 int32_t ts_map_narrow_values(TsMap *m, const TsElemOps *to) {
   if (m->vops == to) return 1;
   if (!m->vops || m->vops->any != TSI_ANY_UNKNOWN || !to) return 0;
-  if (m->symbols && m->symbols->len > 0) return 0;
+  if (m->inline_sym_len != 0 || (m->symbols && m->symbols->len > 0)) return 0;
   int want;
   switch (to->any) {
     case TSI_ANY_STR: want = TSI_UNK_STR; break;
@@ -5219,41 +5410,76 @@ void ts_map_set_str_unknown(TsMap *m, TsString *key, void *value) {
 }
 
 uint64_t *ts_dict_get_sym(TsMap *m, void *sym) {
-  if (!m || !m->symbols) return NULL;
+  if (!m) return NULL;
+  if (!m->symbols) {
+    for (uint8_t i = 0, n = m->inline_sym_len; i < n; i++) {
+      if (m->inline_sym_k[i] == sym) return &m->inline_sym_v[i];
+    }
+    return NULL;
+  }
   return ts_map_slot(m->symbols, 0, (TsString *)sym);
 }
 
 void ts_dict_set_sym(TsMap *m, void *sym, uint64_t bits) {
   if (!m) return;
-  ts_map_set_value(dict_symbols_mut(m), 0, (TsString *)sym, bits);
+  dict_set_sym_impl(m, sym, bits);
 }
 
 void ts_dict_set_sym_unknown(TsMap *m, void *sym, void *value) {
   if (!m) return;
-  TsMap *syms = dict_symbols_mut(m);
-  const TsElemOps *ops = syms->vops;
+  const TsElemOps *ops = m->vops;
   const int32_t any = ops ? ops->any : TSI_ANY_NONE;
-  if (any == TSI_ANY_UNKNOWN) {
-    ts_map_set_value(syms, 0, (TsString *)sym, (uint64_t)(uintptr_t)value);
-    return;
-  }
-  uint64_t stored = map_unbox_unknown_value(ops, value);
-  ts_map_set_value(syms, 0, (TsString *)sym, stored);
+  const uint64_t stored = any == TSI_ANY_UNKNOWN ? (uint64_t)(uintptr_t)value
+                                                 : map_unbox_unknown_value(ops, value);
+  dict_set_sym_impl(m, sym, stored);
 }
 
 int32_t ts_dict_has_sym(TsMap *m, void *sym) {
-  if (!m || !m->symbols) return 0;
+  if (!m) return 0;
+  if (!m->symbols) {
+    for (uint8_t i = 0, n = m->inline_sym_len; i < n; i++) {
+      if (m->inline_sym_k[i] == sym) return 1;
+    }
+    return 0;
+  }
   return ts_map_slot(m->symbols, 0, (TsString *)sym) != NULL;
 }
 
 int32_t ts_dict_del_sym(TsMap *m, void *sym) {
-  if (!m || !m->symbols) return 0;
+  if (!m) return 0;
+  if (!m->symbols) {
+    const uint8_t n = m->inline_sym_len;
+    for (uint8_t i = 0; i < n; i++) {
+      if (m->inline_sym_k[i] == sym) {
+        void *k = m->inline_sym_k[i];
+        uint64_t v = m->inline_sym_v[i];
+        for (uint8_t j = (uint8_t)(i + 1); j < n; j++) {
+          m->inline_sym_k[j - 1] = m->inline_sym_k[j];
+          m->inline_sym_v[j - 1] = m->inline_sym_v[j];
+        }
+        m->inline_sym_len = (uint8_t)(n - 1);
+        if (elem_needs_rc(&ts_elem_symbol, k)) ts_elem_symbol.drop(k);
+        map_value_drop(m->vops, v);
+        return 1;
+      }
+    }
+    return 0;
+  }
   return ts_map_delete(m->symbols, 0, (TsString *)sym);
 }
 
 TsArray *ts_dict_own_symbols(TsMap *m) {
-  if (!m || !m->symbols || m->symbols->len == 0) {
-    return ts_array_new(TS_PTR, 0, &ts_elem_symbol);
+  if (!m) return ts_array_new(TS_PTR, 0, &ts_elem_symbol);
+  if (!m->symbols) {
+    const uint8_t n = m->inline_sym_len;
+    TsArray *out = ts_array_new(TS_PTR, (int64_t)n, &ts_elem_symbol);
+    for (uint8_t i = 0; i < n; i++) {
+      void *k = m->inline_sym_k[i];
+      if (elem_needs_rc(&ts_elem_symbol, k)) ts_elem_symbol.dup(k);
+      ts_store_ptr(out->data + (int64_t)i * TS_PTR, k);
+    }
+    return out;
   }
+  if (m->symbols->len == 0) return ts_array_new(TS_PTR, 0, &ts_elem_symbol);
   return map_keys(m->symbols, 1);
 }

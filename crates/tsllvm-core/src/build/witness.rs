@@ -3163,6 +3163,28 @@ impl<'a> Builder<'a> {
         (out_rv, ret.clone(), Repr::F64)
     }
 
+    fn witness_unknown_fn_caller(&mut self, n_pos: usize) -> R<String> {
+        let js_nullable = self.is_js_nullable_narrow();
+        let name = format!("ts.unknown.fn_call.{n_pos}.{}", u8::from(js_nullable));
+        if !self.lifted.insert(name.clone()) {
+            return Ok(name);
+        }
+        if self.defer_witnesses {
+            self.defer_helper(DeferredHelper::UnknownFnCall { name: name.clone(), n_pos });
+            return Ok(name);
+        }
+        match self.build_unknown_fn_caller_body(&name, n_pos) {
+            Ok(body) => {
+                self.extra.push(body);
+                Ok(name)
+            }
+            Err(e) => {
+                self.lifted.remove(&name);
+                Err(e)
+            }
+        }
+    }
+
     fn witness_entry(
         &mut self, symbol: &str, receiver: &Ty, member: &str, held: Option<&Ty>,
         bound_source: Option<&crate::ty::FnTy>, target: &crate::ty::FnTy,
@@ -3232,17 +3254,61 @@ impl<'a> Builder<'a> {
                 }
                 _ => self.member_value(recv.clone(), receiver, member, &Ty::Unknown)?,
             };
-            let mut callable_sig = target.clone();
-            callable_sig.this_param = Some(Arc::new(Ty::Any));
-            let callable = Ty::Fn(Arc::new(callable_sig.clone()));
-            let (value, ty, repr) = self.adapt_one(value, ty, &callable, repr);
-            let callee = self.materialise(value, ty, repr);
-            let mut args = self.adapter_arguments(&input, &callable_sig, &[]);
-            args.insert(0, Operand::Const(Const::Undef));
-            self.with_receiver(&mut args, &callable_sig, recv, receiver);
-            (self.closure_call_n(Callee::Closure(callee), args,
-                Operand::Copy(Place::Local(count)), callable_sig.ret.clone(), Repr::F64),
-                callable_sig.ret.clone(), Repr::F64)
+            let fast_unknown_call = !target.rest
+                && !target.construct
+                && !target.abstract_construct
+                && target.params.len() <= 4
+                && target.min_args == target.params.len()
+                && target
+                    .params
+                    .iter()
+                    .all(|p| !p.is_opt() && *p != Ty::Never && self.can_widen_to_unknown(p))
+                && self.can_narrow_from_unknown(&target.ret);
+            if fast_unknown_call {
+                let (fn_rv, fn_ty, fn_r) = self.convert(value, ty, repr, &Ty::Unknown, Repr::F64);
+                let fn_val = self.materialise(fn_rv, fn_ty, fn_r);
+                let this_arg = if self.a.tagged_member_of(&Ty::Unknown, receiver.inner()).is_some()
+                    || matches!(
+                        receiver.inner(),
+                        Ty::Unknown | Ty::Any | Ty::Iface(_) | Ty::Sum(_) | Ty::Null | Ty::Undef
+                    )
+                    || self.a.described.contains(receiver.inner())
+                {
+                    let (trv, _, _) =
+                        self.convert(RValue::Use(recv), receiver.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
+                    self.materialise(trv, Ty::Unknown, Repr::F64)
+                } else {
+                    Operand::Const(Const::Undef)
+                };
+                let n_pos = target.params.len();
+                let mut call_args = Vec::with_capacity(2 + n_pos);
+                call_args.push(fn_val);
+                call_args.push(this_arg);
+                for (&local, param_ty) in taken.iter().zip(&target.params) {
+                    let (arv, at, ar) = self.convert(
+                        RValue::Use(Operand::Copy(Place::Local(local))),
+                        param_ty.clone(),
+                        Repr::F64,
+                        &Ty::Unknown,
+                        Repr::F64,
+                    );
+                    call_args.push(self.materialise(arv, at, ar));
+                }
+                let helper = self.witness_unknown_fn_caller(n_pos)?;
+                (self.user_call(helper, call_args, Ty::Unknown, Repr::F64), Ty::Unknown, Repr::F64)
+            } else {
+                let mut callable_sig = target.clone();
+                callable_sig.this_param = Some(Arc::new(Ty::Any));
+                let callable = Ty::Fn(Arc::new(callable_sig.clone()));
+                let (value, ty, repr) = self.adapt_one(value, ty, &callable, repr);
+                let callee = self.materialise(value, ty, repr);
+                let mut args = self.adapter_arguments(&input, &callable_sig, &[]);
+                args.insert(0, Operand::Const(Const::Undef));
+                self.with_receiver(&mut args, &callable_sig, recv, receiver);
+                (self.closure_call_n(Callee::Closure(callee), args,
+                    Operand::Copy(Place::Local(count)), callable_sig.ret.clone(), Repr::F64),
+                    callable_sig.ret.clone(), Repr::F64)
+            }
         } else if let Some(held) = held {
             let (value, ty, repr) = self.member_value(recv.clone(), receiver, member, held)?;
             let callable = Ty::Fn(Arc::new(source.clone()));

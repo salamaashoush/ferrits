@@ -895,18 +895,37 @@ impl<'a> Builder<'a> {
         Ok((answer, ty, Repr::F64))
     }
 
-    /// Build `{ value, done }` as a `Record<string, unknown>` boxed into
-    /// `Ty::Unknown`, shared by dynamic `Generator` and `Iterator` steps.
+    /// Build `{ value, done }` boxed into `Ty::Unknown`, shared by dynamic
+    /// `Generator` and `Iterator` steps.
+    ///
+    /// Uses the compiled 24-byte `iter_step_shape` layout (inlined directly
+    /// under `TS_OBJ_PLAIN` with zero `TsDesc` wrapper or `TsMap` allocation)
+    /// whenever `Analysis::iter_step_shape` is populated.
     fn step_dict_unknown(&mut self, value: Operand, done: Operand) -> Operand {
+        if let Some(sid) = self.a.iter_step_shape {
+            // Fields are in alphabetical layout order: index 0 = `done`, index 1 = `value`.
+            let made = RValue::Object {
+                shape: sid,
+                fields: vec![done, value],
+                present: crate::mir::Presence::all(),
+                spread: Vec::new(),
+                on_stack: false,
+            };
+            let obj = self.into_temp(made, Ty::Shape(sid), Repr::F64);
+            let (boxed, _, _) =
+                self.convert(RValue::Use(obj), Ty::Shape(sid), Repr::F64, &Ty::Unknown, Repr::F64);
+            return self.materialise(boxed, Ty::Unknown, Repr::F64);
+        }
         let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
         let made = self.dict_new(&Ty::Unknown, dict_ty.clone());
         let obj = self.into_temp(made, dict_ty.clone(), Repr::F64);
+        let fresh = Operand::Const(Const::Int(1));
         let k_value = Operand::Const(Const::Str(self.intern("value")));
-        self.dict_set(obj.clone(), k_value, value);
+        self.dict_set_hint(obj.clone(), k_value, value, fresh.clone());
         let (done_rv, _, _) = self.convert(RValue::Use(done), Ty::Bool, Repr::Int, &Ty::Unknown, Repr::F64);
         let done_u = self.materialise(done_rv, Ty::Unknown, Repr::F64);
         let k_done = Operand::Const(Const::Str(self.intern("done")));
-        self.dict_set(obj.clone(), k_done, done_u);
+        self.dict_set_hint(obj.clone(), k_done, done_u, fresh);
         let (boxed, _, _) = self.convert(RValue::Use(obj), dict_ty, Repr::F64, &Ty::Unknown, Repr::F64);
         self.materialise(boxed, Ty::Unknown, Repr::F64)
     }

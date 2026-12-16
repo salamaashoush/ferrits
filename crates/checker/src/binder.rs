@@ -417,12 +417,13 @@ fn bind_module_statements(s: &mut Symbols, file: FileId, f: &SourceFile<'_>, mod
                     let ModuleExportName::IdentifierReference(r) = &spec.local else { continue };
                     let name = spec.exported.name().to_string();
                     match referenced(s, r) {
-                        Some(sym) => put(s, &name, sym),
-                        // A name the module's own scope does not bind, which
-                        // in a declaration file is a global its `global`
-                        // block declares: an alias, resolved once every file
-                        // is bound. `node:buffer` exports `Buffer` this way.
-                        None => {
+                        Some(sym) if s.get(sym).name == name => put(s, &name, sym),
+                        // Either a renamed local export (`export { A as B }`),
+                        // whose exported symbol must carry the exported name
+                        // `B`, or a name the module's own scope does not bind
+                        // (such as a global declared in a declaration file's
+                        // `global` block, e.g. `node:buffer`'s `Buffer`).
+                        _ => {
                             let id = alias(s, &name, spec.node_id());
                             put(s, &name, id);
                         }

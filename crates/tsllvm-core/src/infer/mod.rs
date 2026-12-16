@@ -2742,6 +2742,17 @@ impl std::fmt::Display for Shown<'_> {
     }
 }
 
+/// Whether two field types share identical runtime layout, reference counting,
+/// and drop behaviour.
+fn same_runtime_field_ty(a: &Ty, b: &Ty) -> bool {
+    a == b
+        || matches!((a, b), (Ty::Any, Ty::Unknown) | (Ty::Unknown, Ty::Any))
+        || matches!(
+            (a, b),
+            (Ty::Opt(x, n1), Ty::Opt(y, n2)) if n1 == n2 && same_runtime_field_ty(x, y)
+        )
+}
+
 impl Analysis {
     /// A handle on a worker whose file is this one: what `postMessage` on it
     /// takes, and what its `message` listener is handed.
@@ -2770,10 +2781,21 @@ impl Analysis {
             || (!x.iface
                 && !y.iface
                 && x.size == y.size
-                && x.index_value == y.index_value
+                && match (&x.index_value, &y.index_value) {
+                    (None, None) => true,
+                    (Some(ix), Some(iy)) => same_runtime_field_ty(ix, iy),
+                    _ => false,
+                }
                 && x.fields.len() == y.fields.len()
+                && shape_presence_words(self, a) == shape_presence_words(self, b)
+                && shape_order_slot(self, a) == shape_order_slot(self, b)
+                && shape_log(self, a) == shape_log(self, b)
+                && shape_rest_slot(self, a) == shape_rest_slot(self, b)
                 && x.fields.iter().zip(&y.fields).all(|(f, g)| {
-                    f.name == g.name && f.ty == g.ty && f.repr == g.repr && f.optional == g.optional
+                    f.name == g.name
+                        && same_runtime_field_ty(&f.ty, &g.ty)
+                        && f.repr == g.repr
+                        && f.optional == g.optional
                 }))
     }
 
@@ -3439,6 +3461,9 @@ pub struct Analysis {
     pub private_in_targets: HashMap<(u32, NodeId), PrivateInTarget>,
     /// Interned `{ source?: string }` shape for ES2026 `JSON.parse` revivers.
     pub json_reviver_ctx_shape: Option<u32>,
+    /// Compiled `{ done: boolean, value: unknown }` shape for dynamic generator
+    /// and iterator steps boxed into `Ty::Unknown`.
+    pub iter_step_shape: Option<u32>,
     /// `Object.assign(C.prototype, source)` calls, by node: the class and
     /// the names copied, for the builder to store into the slots.
     pub proto_assigns: HashMap<(u32, NodeId), (String, Vec<String>)>,
@@ -7462,6 +7487,40 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
         expanded.sort();
         expanded.dedup();
         inf.a.described = expanded;
+    }
+    // When any `Generator` or `Iterator` can be boxed into `unknown`, reserve a
+    // dedicated compiled `{ done: boolean, value: unknown }` layout so dynamic
+    // `next()`/`return()`/`throw()` steps allocate a 24-byte inline `TS_OBJ_PLAIN`
+    // struct instead of a 296-byte `TsMap`. Allocated after `widened_closed` and
+    // `viewed_closed` with a singleton `layout_twins` entry so it never gets
+    // pulled into user shapes' views or widenings and always stays inline-desc.
+    if inf.a.described.iter().any(|t| matches!(t.inner(), Ty::Gen(..) | Ty::Iter(_))) {
+        let sid = inf.a.shapes.len() as u32;
+        inf.a.shapes.push(Shape {
+            name: None,
+            index_value: None,
+            iface: false,
+            fields: vec![
+                Field { optional: false, name: "done".into(), ty: Ty::Bool, repr: Repr::F64 },
+                Field { optional: false, name: "value".into(), ty: Ty::Unknown, repr: Repr::F64 },
+            ],
+            size: 0,
+            keys: vec!["value".into(), "done".into()],
+            written_keys: vec![vec!["value".into(), "done".into()]],
+            written_order: vec![0],
+            key_orders: Vec::new(),
+            declared_keys: Vec::new(),
+            key_conflict: false,
+            null_proto: false,
+            brands: Vec::new(),
+            ordered: false,
+            open: false,
+        });
+        inf.a.layout_twins.push(Arc::from([sid]));
+        inf.a.iter_step_shape = Some(sid);
+        inf.a.described.push(Ty::Shape(sid));
+        inf.a.described.sort();
+        inf.a.described.dedup();
     }
     inf.settle_key_logs();
     // A box of a class may hold one derived from it, and the writer switches

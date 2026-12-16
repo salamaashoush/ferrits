@@ -558,6 +558,9 @@ impl<'a> Builder<'a> {
                 }
                 scanned_bodies = bodies.len();
                 if !fresh_descs.is_empty() {
+                    // Strictly append-only across settle rounds: every prior
+                    // `fresh_descs[k]` stays at `cached_len + k`, matching
+                    // `RValue::DescId` switch arms and `emit::described_types`.
                     for ty in
                         crate::infer::with_descendants(self.a, fresh_descs.into_iter().collect())
                     {
@@ -572,17 +575,10 @@ impl<'a> Builder<'a> {
                             } else if root_tys.contains(&ty) {
                                 desc_roots.insert(id);
                             }
-                            desc_list.push(ty);
+                            desc_list.push(ty.clone());
+                            self.fresh_desc_index.insert(ty.clone(), id);
+                            self.fresh_descs.push(ty);
                         }
-                    }
-                    let cached_len = self.cached_described_ids.len();
-                    self.fresh_descs = desc_list[cached_len..].to_vec();
-                    // Sync `self.fresh_desc_index` with `self.fresh_descs` BEFORE
-                    // `self.live_descs_filter` is set or any helper reads `desc_allowed()`.
-                    self.fresh_desc_index.clear();
-                    self.fresh_desc_index.reserve(self.fresh_descs.len());
-                    for (idx, ty) in self.fresh_descs.iter().enumerate() {
-                        self.fresh_desc_index.insert(ty.clone(), (cached_len + idx) as i64);
                     }
                 }
             }

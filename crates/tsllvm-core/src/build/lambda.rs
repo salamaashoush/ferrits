@@ -2901,8 +2901,8 @@ impl<'a> Builder<'a> {
         env_shape: u32,
     ) -> Body {
         // Adapting a regular JS function into a constructor signature (`new (...) => R`):
-        // implement ECMA-262 `[[Construct]]` by creating a fresh `TsMap`, attaching
-        // `callee.prototype` via `ts_map_set_proto`, invoking `callee` with the new
+        // implement ECMA-262 `[[Construct]]` by creating a fresh `TsMap` with
+        // `callee.prototype` via `ts_map_new_proto`, invoking `callee` with the new
         // object as `this`, and returning the call result iff it is a JS object.
         if dst.construct && !src.construct {
             let (env, _this_local, taken, count) =
@@ -2913,8 +2913,6 @@ impl<'a> Builder<'a> {
                 Repr::F64,
             );
             let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
-            let obj_rv = self.dict_new(&Ty::Unknown, dict_ty.clone());
-            let obj = self.into_temp(obj_rv, dict_ty.clone(), Repr::F64);
             let proto_key = Operand::Const(Const::Str(self.intern("prototype")));
             let proto_rv = self.rt_call(
                 "ts_function_property_get",
@@ -2931,13 +2929,13 @@ impl<'a> Builder<'a> {
                     Operand::Const(Const::Undef)
                 }
             };
-            let set_p = self.rt_call(
-                "ts_map_set_proto",
-                vec![obj.clone(), proto, get_cb, has_cb],
-                Ty::Void,
-                Repr::Int,
+            let obj_rv = self.rt_call(
+                "ts_map_new_proto",
+                vec![proto, get_cb, has_cb],
+                dict_ty.clone(),
+                Repr::F64,
             );
-            self.emit(StmtKind::Eval(set_p));
+            let obj = self.into_temp(obj_rv, dict_ty.clone(), Repr::F64);
             let input = AdapterInput { sig: dst, taken: &taken, count };
             let mut given = self.adapter_arguments(&input, src, &[]);
             let stashed_this = if let Some(src_this) = &src.this_param {

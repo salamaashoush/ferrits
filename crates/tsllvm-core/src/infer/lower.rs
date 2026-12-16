@@ -103,7 +103,8 @@ pub(super) fn is_round_invariant(t: &Ty) -> bool {
                 && is_round_invariant(&o.rest)
         }
         Ty::Fn(f) => {
-            f.params.iter().all(is_round_invariant)
+            f.properties.is_none()
+                && f.params.iter().all(is_round_invariant)
                 && is_round_invariant(&f.ret)
                 && f.this_param.as_ref().is_none_or(|tp| is_round_invariant(tp))
         }
@@ -3006,9 +3007,14 @@ impl<'a> Infer<'a> {
         // -> `EffectIterator<Effect<A, E, R>>` -> `Success<Effect<A, E, R>>`),
         // preserving symbol properties, overloaded inherited methods, and
         // nominal/guard identity.
-        if let Ty::Shape(i) | Ty::Iface(i) = t
+        let decl_shape = match t {
+            Ty::Shape(i) | Ty::Iface(i) => Some(*i),
+            Ty::Fn(f) => f.properties,
+            _ => None,
+        };
+        if let Some(i) = decl_shape
             && !self.checked().raising.contains(t)
-            && let Some((unit, node, args)) = self.shape_declaration(*i)
+            && let Some((unit, node, args)) = self.shape_declaration(i)
             && let Some(file) = self.checked().file_of.get(unit as usize).copied().flatten()
         {
             self.checked().raising.push(t.clone());
@@ -3082,7 +3088,19 @@ impl<'a> Infer<'a> {
                     Some(t) => t,
                     None => self.checked().checker.intrinsic_type("unknown")?,
                 };
-                self.checked().checker.function_type(&params, f.min_args, f.rest, ret, f.construct)
+                let fn_tid = self.checked().checker.function_type(&params, f.min_args, f.rest, ret, f.construct);
+                if let Some(prop_shape) = f.properties
+                    && !self.a.member_fields(&crate::mir::FieldOwner::Shape(prop_shape)).is_empty()
+                    && !self.checked().raising.contains(t)
+                {
+                    self.checked().raising.push(t.clone());
+                    let props_tid = self.raise(&Ty::Shape(prop_shape));
+                    self.checked().raising.pop();
+                    if let Some(props_tid) = props_tid {
+                        return Some(self.checked().checker.get_intersection_type(&[fn_tid, props_tid], None));
+                    }
+                }
+                fn_tid
             }
             Ty::Union(u) => {
                 if let Some(((unit, name), _)) = self.alias_unions.iter().find(|(_, id)| **id == *u) {

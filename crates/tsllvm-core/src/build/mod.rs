@@ -803,10 +803,12 @@ pub struct Builder<'a> {
     /// from `Ty` to `desc_id` (`i as i64`).
     cached_described_ids: Vec<Ty>,
     cached_described_index: HashMap<Ty, i64>,
-    /// Types only the builder boxes, past the end of `cached_described_ids`:
-    /// their ids are the emitter's to number, so a described switch asks for
-    /// each by `DescIs` rather than by an id it does not have.
-    fresh_descs: Vec<Ty>,
+    /// Builder-only described types appended monotonically after `cached_described_ids`.
+    ///
+    /// `fresh_descs[k]` has runtime `desc_id` equal to `cached_described_ids.len() + k`
+    /// and is threaded through `driver.rs` into `emit.rs` so `RValue::DescId` switches
+    /// index directly into both prefixes.
+    pub fresh_descs: Vec<Ty>,
     pub(in crate::build) fresh_desc_index: HashMap<Ty, i64>,
     /// Helpers queued while `defer_witnesses` is true and materialized in
     /// `settle_live_witnesses` only when their symbol is reachable.
@@ -1109,6 +1111,31 @@ pub fn json_key_order(sh: &crate::infer::Shape) -> Vec<String> {
         return sh.fields.iter().map(|f| f.name.clone()).collect();
     }
     sh.keys.clone()
+}
+
+impl<'a> Builder<'a> {
+    /// Runtime `desc_id` of `ty` across both `cached_described_ids` and `fresh_descs`.
+    pub(in crate::build) fn known_desc_id(&self, ty: &Ty) -> Option<i64> {
+        self.cached_described_index
+            .get(ty)
+            .or_else(|| self.fresh_desc_index.get(ty))
+            .copied()
+    }
+
+    /// All described `(desc_id, &Ty)` known to the builder in exact id order.
+    pub(in crate::build) fn all_described_ids(&self) -> impl Iterator<Item = (i64, &Ty)> {
+        let cached_len = self.cached_described_ids.len();
+        self.cached_described_ids
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| (i as i64, ty))
+            .chain(
+                self.fresh_descs
+                    .iter()
+                    .enumerate()
+                    .map(move |(k, ty)| ((cached_len + k) as i64, ty)),
+            )
+    }
 }
 
 pub(in crate::build) fn elem_ops_operand(elem: &Ty) -> Operand {

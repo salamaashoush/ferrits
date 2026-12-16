@@ -158,30 +158,46 @@ impl Summary {
         }
     }
 
-    fn join(&mut self, o: &Summary) {
-        fn or(a: &mut Vec<bool>, b: &[bool]) {
+    fn join(&mut self, o: &Summary) -> bool {
+        fn or(a: &mut Vec<bool>, b: &[bool]) -> bool {
+            let mut changed = false;
             if a.len() < b.len() {
                 a.resize(b.len(), false);
+                changed = true;
             }
-            for (x, y) in a.iter_mut().zip(b) {
-                *x |= *y;
+            for (x, &y) in a.iter_mut().zip(b) {
+                if y && !*x {
+                    *x = true;
+                    changed = true;
+                }
             }
+            changed
         }
-        or(&mut self.keeps, &o.keeps);
-        or(&mut self.answers, &o.answers);
-        or(&mut self.fresh_holds, &o.fresh_holds);
-        or(&mut self.cyclic, &o.cyclic);
-        or(&mut self.fills, &o.fills);
-        or(&mut self.fills_answer, &o.fills_answer);
-        or(&mut self.dirties, &o.dirties);
-        or(&mut self.grows, &o.grows);
-        self.fresh |= o.fresh;
+        let mut changed = false;
+        changed |= or(&mut self.keeps, &o.keeps);
+        changed |= or(&mut self.answers, &o.answers);
+        changed |= or(&mut self.fresh_holds, &o.fresh_holds);
+        changed |= or(&mut self.cyclic, &o.cyclic);
+        changed |= or(&mut self.fills, &o.fills);
+        changed |= or(&mut self.fills_answer, &o.fills_answer);
+        changed |= or(&mut self.dirties, &o.dirties);
+        changed |= or(&mut self.grows, &o.grows);
+        if o.fresh && !self.fresh {
+            self.fresh = true;
+            changed = true;
+        }
+        if o.answers_out && !self.answers_out {
+            self.answers_out = true;
+            changed = true;
+        }
         if self.held_by.len() < o.held_by.len() {
             self.held_by.resize(o.held_by.len(), Vec::new());
+            changed = true;
         }
         for (a, b) in self.held_by.iter_mut().zip(&o.held_by) {
-            or(a, b);
+            changed |= or(a, b);
         }
+        changed
     }
 
     fn flag(v: &[bool], i: usize) -> bool {
@@ -190,9 +206,10 @@ impl Summary {
 }
 
 /// One body's walk: what each local may name, and which value holds which.
-struct Walk<'x> {
+struct Walk<'x, 'a> {
     body: &'x Body,
     sums: &'x HashMap<String, Summary>,
+    a: &'x LayoutView<'a>,
     params: HashMap<LocalId, u32>,
     pts: Vec<Vec<Node>>,
     /// Lazily allocated hash sets for locals whose `pts[l]` exceeds 16 nodes.
@@ -275,8 +292,8 @@ fn rvalue_has_side_effect(rv: &RValue) -> bool {
     )
 }
 
-impl<'x> Walk<'x> {
-    fn new(body: &'x Body, sums: &'x HashMap<String, Summary>, params: bool) -> Self {
+impl<'x, 'a> Walk<'x, 'a> {
+    fn new(body: &'x Body, sums: &'x HashMap<String, Summary>, a: &'x LayoutView<'a>, params: bool) -> Self {
         let mut rpo_blocks = body.rpo();
         // Include unreachable blocks if any exist so behaviour matches iterating `0..blocks.len()`.
         if rpo_blocks.len() < body.blocks.len() {
@@ -324,6 +341,7 @@ impl<'x> Walk<'x> {
         let mut w = Walk {
             body,
             sums,
+            a,
             params: HashMap::default(),
             pts: vec![Vec::new(); nlocals],
             pts_set: vec![None; nlocals],
@@ -368,7 +386,9 @@ impl<'x> Walk<'x> {
             let hp = holder.pack();
             self.by_holder.entry(hp).or_default().push(held);
             self.by_held.entry(held.pack()).or_default().push(holder);
-            self.holder_ver.insert(hp, self.pass_id);
+            if holder != Node::Out {
+                self.holder_ver.insert(hp, self.pass_id);
+            }
         }
     }
 
@@ -405,7 +425,8 @@ impl<'x> Walk<'x> {
                 };
                 for &o in of {
                     push_unique(o.inside());
-                    if o.owner().is_none()
+                    if o != Node::Out
+                        && o.owner().is_none()
                         && let Some(helds) = self.by_holder.get(&o.pack())
                     {
                         for &held in helds {
@@ -661,7 +682,45 @@ impl<'x> Walk<'x> {
                 }
                 vec![Node::Out]
             }
-            Callee::Virtual { recv, .. } | Callee::Bound { witness: recv, .. } | Callee::Foreign { ptr: recv, .. } => {
+            Callee::Bound { witness: recv, slot } => {
+                if *slot == WitnessTable::ALWAYS_NULL_SLOT {
+                    return Vec::new();
+                }
+                let r = self.of(recv);
+                let a = self.a;
+                let sums = self.sums;
+                if let Some(view) = bound_view(self.body, recv, a)
+                    && let Some(targets) = a.bound.get(&(view, *slot))
+                    && targets.iter().all(|name| sums.contains_key(name.as_str()))
+                {
+                    let recv_nodes = if r.is_empty() {
+                        vec![Node::Out]
+                    } else {
+                        self.leave(&r);
+                        r
+                    };
+                    let mut bound_vals = Vec::with_capacity(1 + vals.len());
+                    bound_vals.push(recv_nodes);
+                    bound_vals.extend(vals);
+                    let mut answer = Vec::new();
+                    for name in targets {
+                        if let Some(s) = sums.get(name.as_str()) {
+                            for n in self.apply(s, &bound_vals, at) {
+                                if !answer.contains(&n) {
+                                    answer.push(n);
+                                }
+                            }
+                        }
+                    }
+                    return answer;
+                }
+                self.leave(&r);
+                for v in &vals {
+                    self.leave(v);
+                }
+                vec![Node::Out]
+            }
+            Callee::Virtual { recv, .. } | Callee::Foreign { ptr: recv, .. } => {
                 // A body this walk cannot name: everything handed to it, the
                 // receiver included, may be kept, and its answer may be global.
                 let r = self.of(recv);
@@ -776,7 +835,8 @@ impl<'x> Walk<'x> {
             Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base) => {
                 self.pts_ver[*base as usize] >= prev
                     || self.pts_of(*base).iter().any(|o| {
-                        o.owner().is_none()
+                        *o != Node::Out
+                            && o.owner().is_none()
                             && self.holder_ver.get(&o.pack()).copied().unwrap_or(0) >= prev
                     })
             }
@@ -862,8 +922,14 @@ impl<'x> Walk<'x> {
         let body = self.body;
         let rpo = std::mem::take(&mut self.rpo);
         for &(b, ref active) in &rpo {
+            if self.overflowed {
+                break;
+            }
             let blk = &body.blocks[b as usize];
             for &i in active {
+                if self.overflowed {
+                    break;
+                }
                 let st = &blk.stmts[i];
                 let at = Node::Site(b, i);
                 match &st.kind {
@@ -910,6 +976,9 @@ impl<'x> Walk<'x> {
                     StmtKind::Dup(_) | StmtKind::Drop(_) | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
                 }
             }
+            if self.overflowed {
+                break;
+            }
             let at = Node::Site(b, usize::MAX);
             match &blk.term {
                 Term::Call { func, args, dest, .. } => {
@@ -955,12 +1024,27 @@ impl<'x> Walk<'x> {
                     let v = self.of(value);
                     self.leave(&v);
                 }
-                Term::Await { promise, .. } => {
-                    if incremental && !self.operand_changed(promise, prev) {
+                Term::Await { promise, dest, .. } => {
+                    if incremental
+                        && !self.operand_changed(promise, prev)
+                        && !dest.as_ref().is_some_and(|p| self.dest_changed(p, prev))
+                    {
                         continue;
                     }
                     let v = self.of(promise);
                     self.leave(&v);
+                    match dest {
+                        Some(Place::Local(l)) if !scalar(&body.locals[*l as usize]) => {
+                            if !self.params.contains_key(l) {
+                                grew |= self.point(*l, &[Node::Out]);
+                            }
+                        }
+                        Some(Place::Field { base, .. } | Place::Index { base, .. } | Place::Cell(base)) => {
+                            let holders = self.pts_of(*base).to_vec();
+                            self.hold(&[Node::Out], &holders);
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
@@ -1088,9 +1172,7 @@ impl<'x> Walk<'x> {
         let heap = |n: &Node| matches!(n, Node::Site(..) | Node::Made(..)) && !framed.contains(n);
         let mut nodes: Vec<Node> = Vec::new();
         let mut idx_of: HashMap<Node, usize> = HashMap::default();
-        let mut holds: HashMap<Node, Vec<Node>> = HashMap::default();
         for &(held, holder) in &self.edges {
-            holds.entry(holder).or_default().push(held);
             if heap(&held) && heap(&holder) {
                 for n in [held, holder] {
                     idx_of.entry(n).or_insert_with(|| {
@@ -1101,75 +1183,82 @@ impl<'x> Walk<'x> {
                 }
             }
         }
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-        for &(held, holder) in &self.edges {
-            if let (Some(&u), Some(&v)) = (idx_of.get(&held), idx_of.get(&holder)) {
-                adj[u].push(v);
-            }
-        }
-        // O(V + E) iterative Tarjan SCC to find every heap node on a cycle.
-        let n = nodes.len();
-        let mut index = vec![usize::MAX; n];
-        let mut low = vec![0usize; n];
-        let mut on_stack = vec![false; n];
-        let mut tarjan_stack: Vec<usize> = Vec::new();
-        let mut call_stack: Vec<(usize, usize)> = Vec::new();
-        let mut next_idx = 0usize;
         let mut out: HashSet<Node> = HashSet::default();
-        for start in 0..n {
-            if index[start] != usize::MAX {
-                continue;
+        if !nodes.is_empty() {
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+            for &(held, holder) in &self.edges {
+                if let (Some(&u), Some(&v)) = (idx_of.get(&held), idx_of.get(&holder)) {
+                    adj[u].push(v);
+                }
             }
-            index[start] = next_idx;
-            low[start] = next_idx;
-            next_idx += 1;
-            tarjan_stack.push(start);
-            on_stack[start] = true;
-            call_stack.push((start, 0));
-            while let Some((v, ei)) = call_stack.last_mut() {
-                let v = *v;
-                if *ei < adj[v].len() {
-                    let w = adj[v][*ei];
-                    *ei += 1;
-                    if index[w] == usize::MAX {
-                        index[w] = next_idx;
-                        low[w] = next_idx;
-                        next_idx += 1;
-                        tarjan_stack.push(w);
-                        on_stack[w] = true;
-                        call_stack.push((w, 0));
-                    } else if on_stack[w] {
-                        low[v] = low[v].min(index[w]);
-                    }
-                } else {
-                    if low[v] == index[v] {
-                        let mut comp: Vec<usize> = Vec::new();
-                        while let Some(w) = tarjan_stack.pop() {
-                            on_stack[w] = false;
-                            comp.push(w);
-                            if w == v {
-                                break;
+            // O(V + E) iterative Tarjan SCC to find every heap node on a cycle.
+            let n = nodes.len();
+            let mut index = vec![usize::MAX; n];
+            let mut low = vec![0usize; n];
+            let mut on_stack = vec![false; n];
+            let mut tarjan_stack: Vec<usize> = Vec::new();
+            let mut call_stack: Vec<(usize, usize)> = Vec::new();
+            let mut next_idx = 0usize;
+            for start in 0..n {
+                if index[start] != usize::MAX {
+                    continue;
+                }
+                index[start] = next_idx;
+                low[start] = next_idx;
+                next_idx += 1;
+                tarjan_stack.push(start);
+                on_stack[start] = true;
+                call_stack.push((start, 0));
+                while let Some((v, ei)) = call_stack.last_mut() {
+                    let v = *v;
+                    if *ei < adj[v].len() {
+                        let w = adj[v][*ei];
+                        *ei += 1;
+                        if index[w] == usize::MAX {
+                            index[w] = next_idx;
+                            low[w] = next_idx;
+                            next_idx += 1;
+                            tarjan_stack.push(w);
+                            on_stack[w] = true;
+                            call_stack.push((w, 0));
+                        } else if on_stack[w] {
+                            low[v] = low[v].min(index[w]);
+                        }
+                    } else {
+                        if low[v] == index[v] {
+                            let mut comp: Vec<usize> = Vec::new();
+                            while let Some(w) = tarjan_stack.pop() {
+                                on_stack[w] = false;
+                                comp.push(w);
+                                if w == v {
+                                    break;
+                                }
+                            }
+                            if comp.len() > 1 || adj[v].contains(&v) {
+                                for u in comp {
+                                    out.insert(nodes[u]);
+                                }
                             }
                         }
-                        if comp.len() > 1 || adj[v].contains(&v) {
-                            for u in comp {
-                                out.insert(nodes[u]);
-                            }
+                        call_stack.pop();
+                        if let Some((parent, _)) = call_stack.last() {
+                            low[*parent] = low[*parent].min(low[v]);
                         }
-                    }
-                    call_stack.pop();
-                    if let Some((parent, _)) = call_stack.last() {
-                        low[*parent] = low[*parent].min(low[v]);
                     }
                 }
             }
         }
         out.extend(self.cyclic.iter().copied());
+        if out.is_empty() {
+            return out;
+        }
         let mut work: Vec<Node> = out.iter().copied().collect();
         while let Some(n) = work.pop() {
-            for &h in holds.get(&n).map(Vec::as_slice).unwrap_or_default() {
-                if out.insert(h) {
-                    work.push(h);
+            if let Some(helds) = self.by_holder.get(&n.pack()) {
+                for &h in helds {
+                    if out.insert(h) {
+                        work.push(h);
+                    }
                 }
             }
         }
@@ -1207,6 +1296,132 @@ fn opaque(body: &Body) -> bool {
     body.coroutine.is_some() || body.is_async || body.is_generator
 }
 
+/// Whether this body has already been split into a coroutine state machine.
+fn already_split(body: &Body) -> bool {
+    body.coroutine.as_ref().is_some_and(|c| c.state_slot.is_some())
+        || body.blocks.iter().any(|blk| matches!(blk.term, Term::Park))
+}
+
+/// Locals whose values must survive a coroutine suspension (`Term::Yield` or
+/// `Term::Await`), so nothing they name or hold can live on the C stack frame.
+fn suspended_locals(body: &Body) -> Vec<LocalId> {
+    let suspends: Vec<BlockId> = (0..body.blocks.len() as BlockId)
+        .filter(|&b| matches!(body.blocks[b as usize].term, Term::Yield { .. } | Term::Await { .. }))
+        .collect();
+    if suspends.is_empty() {
+        return Vec::new();
+    }
+    let live_out = crate::mir::live_out_sets(body);
+    let mut seen: HashSet<LocalId> = HashSet::default();
+    for b in suspends {
+        if let Some(live) = live_out.get(&b) {
+            seen.extend(live.iter().copied());
+        }
+        if let Term::Await { dest: Some(dest), .. } = &body.blocks[b as usize].term {
+            match dest {
+                Place::Field { base, .. } | Place::Cell(base) => {
+                    seen.insert(*base);
+                }
+                Place::Index { base, index } => {
+                    seen.insert(*base);
+                    if let Some(l) = index.local() {
+                        seen.insert(l);
+                    }
+                }
+                Place::Local(_) | Place::Global(_) => {}
+            }
+        }
+    }
+    let mut out: Vec<LocalId> = seen.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
+/// Closed-world dispatch targets for `Callee::Bound`, keyed by `(view_id, slot)`.
+///
+/// Maps each resolved interface slot to the bare names of all live witness-table
+/// entry bodies reachable at runtime. Slots absent from this map (unknown or
+/// missing entry, empty target list, or `WitnessTable::ALWAYS_NULL_SLOT`) are
+/// treated conservatively as opaque.
+type BoundTargets = HashMap<(u32, u32), Vec<String>>;
+
+fn build_bound_targets(
+    bodies: &[Body],
+    witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+) -> BoundTargets {
+    if witnesses.is_empty() {
+        return HashMap::default();
+    }
+    let known_bodies: HashSet<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
+    let mut targets: BoundTargets = HashMap::default();
+    let mut opaque_slots: HashSet<(u32, u32)> = HashSet::default();
+    let mut opaque_all_views: HashSet<u32> = HashSet::default();
+
+    for table in witnesses.values() {
+        let Some(view) = table.view else {
+            for (slot, entry) in table.entries.iter().chain(&table.properties).enumerate() {
+                if entry.is_some() {
+                    opaque_all_views.insert(slot as u32);
+                }
+            }
+            continue;
+        };
+        for (slot, entry) in table.entries.iter().chain(&table.properties).enumerate() {
+            let Some(fn_name) = entry.as_deref() else {
+                continue;
+            };
+            let slot = slot as u32;
+            let bare = fn_name.trim_start_matches('@');
+            if !known_bodies.contains(bare) {
+                opaque_slots.insert((view, slot));
+                continue;
+            }
+            let list = targets.entry((view, slot)).or_default();
+            if !list.iter().any(|existing| existing == bare) {
+                list.push(bare.to_string());
+            }
+        }
+    }
+
+    targets.retain(|&(view, slot), list| {
+        !opaque_slots.contains(&(view, slot))
+            && !opaque_all_views.contains(&slot)
+            && !list.is_empty()
+    });
+    targets
+}
+
+/// Interface view ID carried by a `Callee::Bound` witness operand, if statically
+/// typed as `Ty::Iface(v)` (including optional `Ty::Opt`).
+fn bound_view(body: &Body, witness: &Operand, a: &LayoutView<'_>) -> Option<u32> {
+    use crate::ty::Ty;
+    let ty = match witness {
+        Operand::Copy(p) | Operand::Move(p) => match p {
+            Place::Local(l) | Place::Cell(l) => body.locals.get(*l as usize).map(|d| &d.ty),
+            Place::Field { owner, index, .. } => {
+                let i = *index as usize;
+                match owner {
+                    FieldOwner::Class(c) => a.classes.get(c)?.fields.get(i).map(|f| &f.ty),
+                    FieldOwner::Shape(s) | FieldOwner::Tuple(s) => {
+                        a.shapes.get(*s as usize)?.fields.get(i).map(|f| &f.ty)
+                    }
+                    _ => None,
+                }
+            }
+            Place::Index { base, .. } => match body.locals.get(*base as usize).map(|d| d.ty.inner()) {
+                Some(Ty::Array(e) | Ty::Dict(e)) => Some(e.as_ref()),
+                _ => None,
+            },
+            Place::Global(_) => None,
+        },
+        _ => None,
+    }?;
+    match ty.inner() {
+        Ty::Iface(v) => Some(*v),
+        _ => None,
+    }
+}
+
 /// Immutable `Sync` projection of the `Analysis` fields read during storage
 /// planning so per-body summary, placement, and region walks can run in
 /// parallel across CPU cores without any `unsafe`.
@@ -1215,10 +1430,15 @@ struct LayoutView<'a> {
     shapes: &'a [crate::infer::Shape],
     slot_shapes: Vec<bool>,
     slot_classes: HashSet<&'a str>,
+    bound: BoundTargets,
 }
 
 impl<'a> LayoutView<'a> {
-    fn new(a: &'a Analysis) -> Self {
+    fn new(
+        a: &'a Analysis,
+        bodies: &[Body],
+        witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+    ) -> Self {
         let mut union_shapes: HashSet<u32> = HashSet::default();
         let mut union_classes: HashSet<&'a str> = HashSet::default();
         for u in &a.unions {
@@ -1257,7 +1477,8 @@ impl<'a> LayoutView<'a> {
             })
             .map(|(c, _)| c.as_str())
             .collect();
-        Self { classes: &a.classes, shapes: &a.shapes, slot_shapes, slot_classes }
+        let bound = build_bound_targets(bodies, witnesses);
+        Self { classes: &a.classes, shapes: &a.shapes, slot_shapes, slot_classes, bound }
     }
 }
 
@@ -1343,7 +1564,7 @@ fn summarise(body: &Body, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -
     if opaque(body) {
         return unknown_with_readonly_params(body);
     }
-    let mut w = Walk::new(body, sums, true);
+    let mut w = Walk::new(body, sums, a, true);
     w.settle();
     if w.overflowed {
         return unknown_with_readonly_params(body);
@@ -1390,7 +1611,7 @@ fn summarise(body: &Body, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -
             *d = true;
         }
     }
-    for at in grown(body, &w, sums) {
+    for at in grown(body, &w, sums, a) {
         if let Node::Param(j) = at
             && let Some(g) = s.grows.get_mut(j as usize)
         {
@@ -1402,7 +1623,7 @@ fn summarise(body: &Body, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -
 
 /// The arrays this body may resize or write the elements of: an index
 /// store, a helper that touches what it is handed, a callee that does.
-fn grown(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>) -> HashSet<Node> {
+fn grown(body: &Body, w: &Walk<'_, '_>, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -> HashSet<Node> {
     let arrayish = |o: &Operand| match o {
         Operand::Const(_) => false,
         _ => o.local().is_none_or(|l| {
@@ -1443,6 +1664,27 @@ fn grown(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>) -> HashSet<
                             crate::ty::NativeType::TsStrArray | crate::ty::NativeType::TsNumArray
                         )));
                 if !quiet {
+                    handed(&|_| true, out);
+                }
+            }
+            Callee::Bound { witness, slot } => {
+                if *slot == WitnessTable::ALWAYS_NULL_SLOT {
+                    return;
+                }
+                if let Some(view) = bound_view(body, witness, a)
+                    && let Some(targets) = a.bound.get(&(view, *slot))
+                    && targets.iter().all(|name| sums.contains_key(name.as_str()))
+                {
+                    handed(
+                        &|j| {
+                            targets.iter().any(|name| {
+                                let s = &sums[name.as_str()];
+                                j + 1 >= s.grows.len() || Summary::flag(&s.grows, j + 1)
+                            })
+                        },
+                        out,
+                    );
+                } else {
                     handed(&|_| true, out);
                 }
             }
@@ -1503,7 +1745,7 @@ fn objectish_field(a: &LayoutView<'_>, owner: &FieldOwner, index: u32) -> bool {
     ty.is_none_or(|t| objectish(&t))
 }
 
-fn dirtied(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -> HashSet<Node> {
+fn dirtied(body: &Body, w: &Walk<'_, '_>, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -> HashSet<Node> {
     let bits: HashSet<LocalId> = body
         .blocks
         .iter()
@@ -1573,6 +1815,32 @@ fn dirtied(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, a: &Layou
                     handed(out, &mut |j| {
                         sig.params.get(j).is_some_and(|p| !p.nocapture && !p.readonly)
                     });
+                }
+            }
+            Callee::Bound { witness, slot } => {
+                if *slot == WitnessTable::ALWAYS_NULL_SLOT {
+                    return;
+                }
+                if let Some(view) = bound_view(body, witness, a)
+                    && let Some(targets) = a.bound.get(&(view, *slot))
+                    && targets.iter().all(|name| sums.contains_key(name.as_str()))
+                {
+                    let unnamed: Vec<bool> = args.iter().map(|a| !known(a)).collect();
+                    handed(out, &mut |j| {
+                        let p = j + 1;
+                        targets.iter().any(|name| {
+                            let s = &sums[name.as_str()];
+                            p >= s.dirties.len()
+                                || Summary::flag(&s.dirties, p)
+                                || s.held_by.first().is_some_and(|row| Summary::flag(row, p))
+                                || (0..args.len()).any(|i| {
+                                    unnamed[i]
+                                        && s.held_by.get(i + 1).is_some_and(|row| Summary::flag(row, p))
+                                })
+                        })
+                    });
+                } else {
+                    handed(out, &mut |_| true);
                 }
             }
             Callee::Intrinsic(..) => {}
@@ -1651,9 +1919,10 @@ struct Placed {
     alone: Vec<(BlockId, usize)>,
 }
 
-fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Out>) -> Placed {
+fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Out>, a: &LayoutView<'_>) -> Placed {
     let mut placed = Placed { calls: Vec::new(), grouped: Vec::new(), alone: Vec::new() };
-    if opaque(body) {
+    let is_coro = opaque(body);
+    if is_coro && already_split(body) {
         return placed;
     }
     // Fast pre-check: skip the fixed-point Walk if the body has neither
@@ -1681,7 +1950,7 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
     if !has_candidate {
         return placed;
     }
-    let mut w = Walk::new(body, sums, false);
+    let mut w = Walk::new(body, sums, a, false);
     w.settle();
     if w.overflowed {
         return placed;
@@ -1690,8 +1959,22 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
     // the caller's objects: a store into either outlives the frame.
     let answered = w.answers.clone();
     w.leave(&answered);
+    // In a generator or async body, any local live across a `yield` or `await`
+    // is spilled into the heap coroutine frame before the C stack frame returns;
+    // marking every node it names as escaping prevents it (and anything it
+    // aliases or holds) from being stack-allocated.
+    if is_coro {
+        let mut suspended: Vec<Node> = Vec::new();
+        for l in suspended_locals(body) {
+            suspended.extend_from_slice(w.pts_of(l));
+        }
+        w.leave(&suspended);
+    }
+    if w.overflowed {
+        return placed;
+    }
     let gone = w.gone();
-    let loops = looping(body);
+    let loops = if is_coro { HashSet::default() } else { looping(body) };
     let mut shared_pts: HashSet<u64> = HashSet::default();
     for v in &w.pts {
         if v.len() > 1 {
@@ -1729,7 +2012,7 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
     }
     // An array handed only to calls that neither keep it nor change it, a
     // rest packed for the call above all.
-    let grows = grown(body, &w, sums);
+    let grows = grown(body, &w, sums, a);
     for (b, blk) in body.blocks.iter().enumerate() {
         for (i, st) in blk.stmts.iter().enumerate() {
             if let StmtKind::Assign(Place::Local(_), RValue::Array { on_stack: false, .. } | RValue::Tuple { on_stack: false, .. }) = &st.kind {
@@ -1768,32 +2051,37 @@ fn place(body: &Body, sums: &HashMap<String, Summary>, outs: &HashMap<String, Ou
             // sometimes this object and sometimes another is one the counting
             // pass keeps on the heap, and a counted local holding a frame
             // object reads its fields after the frame let go of them.
-            if w.pts.iter().any(|v| v.contains(&me) && v.len() > 1) {
+            if shared_pts.contains(&me.pack()) {
                 continue;
             }
             // Held by nothing but its own interior, and holding nothing that
             // holds it back.
-            let held = w.edges.iter().any(|&(h, holder)| h == me && holder != me.inside());
+            let held = w
+                .by_held
+                .get(&me.pack())
+                .is_some_and(|hs| hs.iter().any(|&holder| holder != me.inside()));
             if !held && !w.reaches_back(me) && !w.cyclic.contains(&me) {
                 placed.alone.push((b, i));
                 continue;
             }
-            if !loops.contains(&b) {
+            if !is_coro && !loops.contains(&b) {
                 roots.push((b, i, *l));
             }
         }
     }
-    let mut framed: HashSet<Node> = roots.iter().map(|&(b, i, _)| Node::Site(b, i)).collect();
-    loop {
-        let outliving = w.outliving(&framed);
-        let before = framed.len();
-        framed.retain(|n| !outliving.contains(n));
-        if framed.len() == before {
-            break;
+    if !roots.is_empty() {
+        let mut framed: HashSet<Node> = roots.iter().map(|&(b, i, _)| Node::Site(b, i)).collect();
+        loop {
+            let outliving = w.outliving(&framed);
+            let before = framed.len();
+            framed.retain(|n| !outliving.contains(n));
+            if framed.len() == before {
+                break;
+            }
         }
+        roots.retain(|&(b, i, _)| framed.contains(&Node::Site(b, i)));
+        placed.grouped = roots;
     }
-    roots.retain(|&(b, i, _)| framed.contains(&Node::Site(b, i)));
-    placed.grouped = roots;
     placed
 }
 
@@ -1871,7 +2159,7 @@ fn answers_fresh(body: &Body, sums: &HashMap<String, Summary>, a: &LayoutView<'_
             defs.entry(l).or_default().push((b as BlockId, usize::MAX));
         }
     }
-    let mut w = Walk::new(body, sums, false);
+    let mut w = Walk::new(body, sums, a, false);
     w.settle();
     let gone = w.gone();
     let mut sites = Vec::new();
@@ -2169,10 +2457,14 @@ fn read_rests(bodies: &mut [Body]) -> Vec<(usize, BlockId, usize, RValue, u32)> 
 /// arrays a body only reads, and the groups of frame objects, numbered so
 /// that no two bodies share one, inlining having already put callees' locals
 /// into their callers.
-pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
+pub fn run(
+    bodies: &mut Vec<Body>,
+    a: &Analysis,
+    witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+) {
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let t0 = std::time::Instant::now();
-    let view = LayoutView::new(a);
+    let view = LayoutView::new(a, bodies, witnesses);
     let rests = read_rests(bodies);
     let mut sums: HashMap<String, Summary> = HashMap::default();
     for body in bodies.iter() {
@@ -2206,11 +2498,34 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
                     RValue::Call { func: Callee::Static(n), .. }
                     | RValue::Closure { func: n, .. }
                     | RValue::Member { func: n, .. } => dep(n),
+                    RValue::Call { func: Callee::Bound { witness, slot }, .. }
+                        if *slot != WitnessTable::ALWAYS_NULL_SLOT =>
+                    {
+                        if let Some(v) = bound_view(body, witness, &view)
+                            && let Some(targets) = view.bound.get(&(v, *slot))
+                        {
+                            for name in targets {
+                                dep(name);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
-            if let Term::Call { func: Callee::Static(n), .. } = &blk.term {
-                dep(n);
+            match &blk.term {
+                Term::Call { func: Callee::Static(n), .. } => dep(n),
+                Term::Call { func: Callee::Bound { witness, slot }, .. }
+                    if *slot != WitnessTable::ALWAYS_NULL_SLOT =>
+                {
+                    if let Some(v) = bound_view(body, witness, &view)
+                        && let Some(targets) = view.bound.get(&(v, *slot))
+                    {
+                        for name in targets {
+                            dep(name);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2400,10 +2715,7 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
                     for (bi, s) in results {
                         visits[bi] += 1;
                         let cur = sums.get_mut(&bodies[bi].name).expect("a summary for every body");
-                        let mut next = cur.clone();
-                        next.join(&s);
-                        if next != *cur {
-                            *cur = next;
+                        if cur.join(&s) {
                             for &ci in &callers[bi] {
                                 if scc_id[ci] == cid && !queued[ci] {
                                     queued[ci] = true;
@@ -2432,10 +2744,7 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
                     let body = &bodies[bi];
                     let s = summarise(body, &sums, &view);
                     let cur = sums.get_mut(&body.name).expect("a summary for every body");
-                    let mut next = cur.clone();
-                    next.join(&s);
-                    if next != *cur {
-                        *cur = next;
+                    if cur.join(&s) {
                         for &ci in &callers[bi] {
                             if scc_id[ci] == cid && !queued[ci] {
                                 queued[ci] = true;
@@ -2566,10 +2875,14 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
     }
     let mut names: Vec<&String> = outs.keys().collect();
     names.sort();
-    let variants: Vec<Body> = names
-        .iter()
-        .filter_map(|n| bodies.iter().find(|b| &&b.name == n).map(|b| out_variant(b, &outs[*n], &outs, a)))
-        .collect();
+    let variants: Vec<Body> = {
+        let by_name: HashMap<&str, usize> =
+            bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+        names
+            .iter()
+            .filter_map(|n| by_name.get(n.as_str()).map(|&bi| out_variant(&bodies[bi], &outs[*n], &outs, a)))
+            .collect()
+    };
     for v in &variants {
         let s = summarise(v, &sums, &view);
         sums.insert(v.name.clone(), s);
@@ -2584,6 +2897,7 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
         let bodies_ref = &*bodies;
         let sums_ref = &sums;
         let outs_ref = &outs;
+        let view_ref = &view;
         let native_classes = crate::own::table::native_classes_handle();
         std::thread::scope(|s| {
             let handles: Vec<_> = bodies_ref
@@ -2592,7 +2906,7 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
                     let nc = std::sync::Arc::clone(&native_classes);
                     s.spawn(move || {
                         crate::own::table::with_native_classes(nc, || {
-                            slice.iter().map(|b| place(b, sums_ref, outs_ref)).collect::<Vec<_>>()
+                            slice.iter().map(|b| place(b, sums_ref, outs_ref, view_ref)).collect::<Vec<_>>()
                         })
                     })
                 })
@@ -2604,7 +2918,7 @@ pub fn run(bodies: &mut Vec<Body>, a: &Analysis) {
             merged
         })
     } else {
-        bodies.iter().map(|b| place(b, &sums, &outs)).collect()
+        bodies.iter().map(|b| place(b, &sums, &outs, &view)).collect()
     };
     let mut group: u32 = 0;
     for (body, placed) in bodies.iter_mut().zip(placed_all) {
@@ -2765,7 +3079,7 @@ fn live_at(body: &Body, live_out: &HashMap<BlockId, HashSet<LocalId>>, site: &Ca
 }
 
 /// What a call made and everything it holds, as the walk saw them.
-fn graph_of(w: &Walk<'_>, at: Node) -> HashSet<Node> {
+fn graph_of(w: &Walk<'_, '_>, at: Node) -> HashSet<Node> {
     let mut out: HashSet<Node> = [at, at.inside()].into_iter().collect();
     let mut work: Vec<Node> = vec![at, at.inside()];
     while let Some(holder) = work.pop() {
@@ -2816,7 +3130,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &LayoutVi
             if !has_region_call {
                 continue;
             }
-            let mut w = Walk::new(body, sums, false);
+            let mut w = Walk::new(body, sums, a, false);
             w.settle();
             if w.overflowed {
                 continue;
@@ -2893,7 +3207,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &LayoutVi
                 // Nothing from outside is ever stored into the graph: what the
                 // callee builds is all it holds, so what the variants prove
                 // about their own stores is all there is to know.
-                if stores_into(body, &w, sums, &graph, &site) {
+                if stores_into(body, &w, sums, a, &graph, &site) {
                     continue;
                 }
                 let tainted: Vec<LocalId> = (0..body.locals.len() as LocalId)
@@ -2976,7 +3290,7 @@ fn regions(bodies: &mut Vec<Body>, sums: &HashMap<String, Summary>, a: &LayoutVi
         v.name = format!("{bare}{REGION}");
         let r = crate::mir::push_param(&mut v, crate::ty::Ty::Region, crate::ty::Repr::F64, "region");
         let (members, calls) = {
-            let mut w = Walk::new(&v, sums, true);
+            let mut w = Walk::new(&v, sums, a, true);
             w.settle();
             if w.overflowed {
                 (Vec::new(), Vec::new())
@@ -3179,7 +3493,7 @@ fn body_regions(
         if potential < 2 {
             return None;
         }
-        let mut w = Walk::new(body, sums, false);
+        let mut w = Walk::new(body, sums, a, false);
         w.settle();
         if w.overflowed {
             return None;
@@ -3403,7 +3717,7 @@ fn reset_regions(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &Layou
             if !has_alloc {
                 continue;
             }
-            let mut w = Walk::new(body, sums, false);
+            let mut w = Walk::new(body, sums, a, false);
             w.settle();
             if w.overflowed {
                 continue;
@@ -3809,7 +4123,7 @@ enum Constant {
 }
 
 fn sealing(body: &Body, sums: &HashMap<String, Summary>, a: &LayoutView<'_>) -> Sealing {
-    let mut w = Walk::new(body, sums, true);
+    let mut w = Walk::new(body, sums, a, true);
     w.settle();
     if w.overflowed {
         let params: Vec<Node> = (0..body.params.len() as u32)
@@ -4239,7 +4553,14 @@ fn seal(bodies: &mut [Body], sums: &HashMap<String, Summary>, a: &LayoutView<'_>
 /// Whether anything in the body but the call that builds the graph stores
 /// into it: a field, element or slot store whose base may name a member, or
 /// another call that stores into an argument that may.
-fn stores_into(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, graph: &HashSet<Node>, site: &CallSite) -> bool {
+fn stores_into(
+    body: &Body,
+    w: &Walk<'_, '_>,
+    sums: &HashMap<String, Summary>,
+    a: &LayoutView<'_>,
+    graph: &HashSet<Node>,
+    site: &CallSite,
+) -> bool {
     let touches = |o: &Operand| w.of(o).iter().any(|n| graph.contains(n));
     let names = |l: LocalId| w.pts_of(l).iter().any(|n| graph.contains(n));
     let call_stores = |func: &Callee, args: &[Operand]| -> bool {
@@ -4268,6 +4589,34 @@ fn stores_into(body: &Body, w: &Walk<'_>, sums: &HashMap<String, Summary>, graph
                     args.iter().enumerate().any(|(i, a)| {
                         touches(a) && sig.params.get(i).is_some_and(|p| !p.nocapture && !p.readonly)
                     })
+                }
+            }
+            Callee::Bound { witness, slot } => {
+                if *slot == WitnessTable::ALWAYS_NULL_SLOT {
+                    false
+                } else if let Some(view) = bound_view(body, witness, a)
+                    && let Some(targets) = a.bound.get(&(view, *slot))
+                    && targets.iter().all(|name| sums.contains_key(name.as_str()))
+                {
+                    let recv_touched = touches(witness)
+                        && targets.iter().any(|name| {
+                            let s = &sums[name.as_str()];
+                            Summary::flag(&s.fills, 0)
+                                || s.held_by.iter().any(|row| Summary::flag(row, 0))
+                        });
+                    recv_touched
+                        || args.iter().enumerate().any(|(i, arg)| {
+                            let p = i + 1;
+                            touches(arg)
+                                && targets.iter().any(|name| {
+                                    let s = &sums[name.as_str()];
+                                    p >= s.fills.len()
+                                        || Summary::flag(&s.fills, p)
+                                        || s.held_by.iter().any(|row| Summary::flag(row, p))
+                                })
+                        })
+                } else {
+                    args.iter().any(touches)
                 }
             }
             _ => args.iter().any(touches),

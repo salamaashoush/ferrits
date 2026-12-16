@@ -817,6 +817,9 @@ int32_t tsi_doomed(TsCounted *h);
 void tsi_collect_cycles(void);
 void tsi_cycle_finish(void);
 
+struct TsMap;
+struct TsMap *ts_map_new_proto(void *proto, void *get_cb, void *has_cb);
+
 // A typed array's element width, as the compiler's `ty::Prim` numbers it.
 //
 // Written out on both sides rather than derived from an order, so that

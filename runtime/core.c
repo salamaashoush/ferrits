@@ -1521,6 +1521,9 @@ typedef struct {
   TsPropertyGet get;
   TsPropertyHas has;
   int32_t prototype_set;
+  int32_t has_proto_val;
+  TsString *proto_key;
+  void *proto_val;
 } ObjectProperties;
 
 static void function_properties_drop(TsClosureRef *closure, int cyclic) {
@@ -1689,7 +1692,20 @@ void ts_iface_drop(void *p) {
   if (!ts_obj_release(p)) {
     if (tsi_rc_read(&h->rc) > 0 && !((uint32_t)h->kind & TS_BUFFERED)) {
       const TsElemOps *ops = w->vt[0];
-      if (ops && ops->child != TS_CHILD_NONE) tsi_cycle_candidate(h);
+      if (ops && ops->child != TS_CHILD_NONE) {
+        void *data = w->data;
+        if (data && data != tsi_null) {
+          TsCounted *child = tsi_child_of(data, ops->child);
+          if (child && tsi_rc_read(&child->rc) > 0) {
+            const uint32_t ckind = (uint32_t)child->kind;
+            const uint32_t ctag = ckind & TS_KIND_MASK;
+            if ((ckind & TS_TRACED)
+                || (ctag != TS_OBJ_PLAIN && ctag != TS_OBJ_MAP && tsi_traceable(child))) {
+              tsi_cycle_candidate(h);
+            }
+          }
+        }
+      }
     }
     return;
   }
@@ -2003,10 +2019,53 @@ static TsMap *function_property_map(TsClosureRef *closure, const TsElemOps *ops)
   return ((ObjectProperties *)closure->properties)->own;
 }
 
+static inline void function_property_note(TsClosureRef *closure, TsString *name, void *property) {
+  if (__builtin_expect(name && name->len == 9 && memcmp(ts_str_flatten(name), "prototype", 9) == 0, 0)) {
+    ObjectProperties *props = closure->properties;
+    if (!props->proto_key) props->proto_key = name;
+    props->proto_val = property;
+    props->has_proto_val = 1;
+  }
+}
+
+static inline void function_property_dup_fast(void *v, const TsElemOps *ops) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  ops->dup(v);
+#else
+  if (!v || v == tsi_null) return;
+  if (ops->any == TSI_ANY_UNKNOWN) {
+    if (!tsi_num_is_cell(v)) return;
+    const uintptr_t w = (uintptr_t)v;
+    const uint32_t tag = (uint32_t)(w & 7u);
+    if (tag) {
+      if (tag == tsi_unknown_tag[TSI_UNK_BOOL]) return;
+      char *bare = (char *)(w & ~(uintptr_t)7u);
+      int32_t *rcp = NULL;
+      if (tag == tsi_unknown_tag[TSI_UNK_DESC] || tag == tsi_unknown_tag[TSI_UNK_NUM]) {
+        rcp = (int32_t *)(void *)(bare - TS_HDR);
+      } else if (tag == tsi_unknown_tag[TSI_UNK_STR] || tag == tsi_unknown_tag[TSI_UNK_REC]
+                 || tag == tsi_unknown_tag[TSI_UNK_ARR]) {
+        rcp = (int32_t *)(void *)bare;
+      }
+      if (rcp) {
+        int32_t rc = tsi_rc_read(rcp);
+        if (rc == TS_RC_PERSISTENT) return;
+        if (__builtin_expect(rc > 0, 1)) {
+          *rcp = rc + 1;
+          return;
+        }
+      }
+    }
+  }
+  ops->dup(v);
+#endif
+}
+
 void ts_function_property_set(void *value, TsString *name, void *property,
                               const TsElemOps *ops) {
   TsClosureRef *closure = function_property_receiver(value);
   ts_map_set_value(function_property_map(closure, ops), 0, name, (uint64_t)(uintptr_t)property);
+  function_property_note(closure, name, property);
 }
 
 void ts_fn_define_prop(void *value, TsString *name, void *property,
@@ -2017,12 +2076,12 @@ void ts_fn_define_prop(void *value, TsString *name, void *property,
   TsMap *own = function_property_map(closure, ops);
   ts_map_set_value(own, 0, name, (uint64_t)(uintptr_t)property);
   tsi_map_set_enumerable(own, name, enumerable);
+  function_property_note(closure, name, property);
 }
 
-static void function_property_initialize(TsClosureRef *closure, TsString *name) {
-  if (closure->prototype_desc == -1 || name->len != 9 ||
-      memcmp(ts_str_flatten(name), "prototype", 9) != 0 ||
-      (closure->properties && ts_map_slot(((ObjectProperties *)closure->properties)->own, 0, name))) return;
+static int function_property_initialize(TsClosureRef *closure, TsString *name) {
+  if (!name || closure->prototype_desc == -1 || name->len != 9 ||
+      memcmp(ts_str_flatten(name), "prototype", 9) != 0) return 0;
   TsMap *prototype = ts_map_new(1, &ts_elem_str, tsi_unknown_ops);
   if (closure->prototype_desc >= 0) {
     TsString *key = ts_str_new_lit("constructor");
@@ -2038,6 +2097,7 @@ static void function_property_initialize(TsClosureRef *closure, TsString *name) 
   // `Object.keys` of a function nothing was set on is empty in node.
   tsi_map_set_enumerable(ts_function_property_map_child(closure), name, 0);
   ts_map_drop(prototype);
+  return 1;
 }
 
 // `Object.keys` and `Object.values` of a function: the properties a program
@@ -2057,22 +2117,35 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
   (void)argc;
   TsClosureRef *closure = function_property_receiver(value);
   for (;;) {
-    function_property_initialize(closure, name);
-    TsMap *properties = ts_function_property_map_child(closure);
-    uint64_t *slot = properties ? ts_map_slot(properties, 0, name) : NULL;
-    if (slot) {
-      void *property;
-      memcpy(&property, slot, sizeof(property));
-      const TsElemOps *ops = tsi_map_vops(properties);
-      if (ops && ops->dup) ops->dup(property);
+    ObjectProperties *props = closure->properties;
+    if (__builtin_expect(props != NULL, 1)) {
+      if (__builtin_expect(props->has_proto_val && name == props->proto_key, 1)) {
+        void *property = props->proto_val;
+        const TsElemOps *ops = tsi_map_vops(props->own);
+        if (ops && ops->dup) function_property_dup_fast(property, ops);
+        return property;
+      }
+      uint64_t *slot = ts_map_slot_str(props->own, name);
+      if (slot) {
+        void *property;
+        memcpy(&property, slot, sizeof(property));
+        const TsElemOps *ops = tsi_map_vops(props->own);
+        if (ops && ops->dup) function_property_dup_fast(property, ops);
+        return property;
+      }
+    }
+    if (function_property_initialize(closure, name)) {
+      props = closure->properties;
+      void *property = props->proto_val;
+      const TsElemOps *ops = tsi_map_vops(props->own);
+      if (ops && ops->dup) function_property_dup_fast(property, ops);
       return property;
     }
-    ObjectProperties *prototype = closure->properties;
-    if (prototype && prototype->get == ts_function_property_get) {
-      closure = prototype->value;
+    if (props && props->get == ts_function_property_get) {
+      closure = props->value;
       continue;
     }
-    return prototype && prototype->get ? prototype->get(prototype->value, name, 1) : NULL;
+    return props && props->get ? props->get(props->value, name, 1) : NULL;
   }
 }
 

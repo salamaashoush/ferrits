@@ -1233,6 +1233,10 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
         needs_dep_sort: Vec::new(),
         dir_pkg_root: HashMap::default(),
         pkg_side_effects: HashMap::default(),
+        reached_as_value: Vec::new(),
+        value_upgrade_worklist: Vec::new(),
+        value_upgrade_queued: Vec::new(),
+        deferred_value: Vec::new(),
     };
 
     let metadata = l.resolver.clone_with_options(oxc_resolver::ResolveOptions {
@@ -1299,6 +1303,7 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
         );
     };
     l.entry = Some(entry_unit);
+    l.mark_value_reached(entry_unit);
     l.add_demand(entry_unit, &Demand::All);
 
     let mut next = 0;
@@ -1309,20 +1314,20 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
     // carries on over what they bring.
     let mut candidates: Vec<(FileId, String, Span, bool)> = Vec::new();
     let mut workers_by_value = false;
-    while next < l.units.len() || !l.demand_worklist.is_empty() {
+    while next < l.units.len() || !l.demand_worklist.is_empty() || !l.value_upgrade_worklist.is_empty() {
         l.resolve_references();
         if next < l.units.len() {
             let id = next as FileId;
             next += 1;
             l.scanned[id as usize] = true;
+            let defer_value = !l.units[id as usize].declaration
+                && l.units[id as usize].ambient.is_none()
+                && !l.reached_as_value[id as usize];
             let t = Instant::now();
             let scan = {
                 let u = &l.units[id as usize];
                 specifiers(u, &compilation, id, &mut l.errors)
             };
-            workers_by_value |= scan.by_value;
-            candidates.extend(scan.candidates.into_iter().map(|(lit, span, relative)| (id, lit, span, relative)));
-            let direct = scan.direct;
             for (spec, name) in &scan.type_imports {
                 let Some(module) = builtin(spec) else { continue };
                 if crate::api::module_export(module, name).is_some() { continue; }
@@ -1336,71 +1341,139 @@ pub fn load<'a>(entry: &Path, alloc: &'a Allocator, opts: &crate::options::Optio
             }
             let specs = scan.specs;
             let spec_demands = scan.spec_demands;
+            let type_spec_demands = scan.type_spec_demands;
             let reexports = scan.reexports;
-            l.units[id as usize].value_deps = scan.values;
-            l.units[id as usize].body_deps = scan.body;
-            l.units[id as usize].worker_specs = scan.workers;
-            l.units[id as usize].worklet_specs = scan.worklets;
-            let mut globals: Vec<_> = scan.globals.into_iter().collect();
-            for g in scan.members {
-                if !globals.contains(&g) {
-                    globals.push(g);
+            if defer_value {
+                for name in &scan.type_globals {
+                    let key = crate::api::global_library_key(name);
+                    if l.units[id as usize].dep(&key).is_some() {
+                        continue;
+                    }
+                    let Some(rel) = crate::api::libs::global_source_in(name, l.units[id as usize].worklet) else { continue };
+                    if rel == "lib/global/dom_compat.ts" && !l.units[id as usize].program.source_type.is_javascript() {
+                        continue;
+                    }
+                    let path = crate::runtime_dir().join(rel);
+                    if let Some(f) = l.add(&path, None) {
+                        l.add_demand(f, &Demand::All);
+                        l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
+                        l.units[id as usize].type_deps.insert(key);
+                    }
+                }
+                l.timing.scan += t.elapsed();
+                l.timing.specifiers += specs.len() + reexports.len();
+                let mut deferred_specs = Vec::new();
+                for (spec, span, pos) in specs {
+                    if let Some(type_demand) = type_spec_demands.get(&spec) {
+                        l.dep_ranks[id as usize].entry(spec.clone()).or_insert(1 + pos);
+                        l.attach_spec(
+                            id,
+                            AttachEdge { spec: spec.clone(), span, need_value: false, need_body: false },
+                            type_demand,
+                            &compilation,
+                        );
+                        if scan.values.contains(&spec) {
+                            deferred_specs.push((spec, span, pos));
+                        }
+                    } else {
+                        deferred_specs.push((spec, span, pos));
+                    }
+                }
+                l.deferred_value[id as usize] = Some(DeferredValueScan {
+                    specs: deferred_specs,
+                    spec_demands,
+                    values: scan.values,
+                    body: scan.body,
+                    globals: scan.globals,
+                    members: scan.members,
+                    workers: scan.workers,
+                    worklets: scan.worklets,
+                    direct: scan.direct,
+                    candidates: scan.candidates,
+                    by_value: scan.by_value,
+                });
+                if !reexports.is_empty() {
+                    l.has_reexports[id as usize] = true;
+                    l.reexports[id as usize] = reexports;
+                    l.process_reexports(id, &compilation);
+                }
+            } else {
+                workers_by_value |= scan.by_value;
+                candidates.extend(scan.candidates.into_iter().map(|(lit, span, relative)| (id, lit, span, relative)));
+                let direct = scan.direct;
+                l.units[id as usize].value_deps = scan.values;
+                l.units[id as usize].body_deps = scan.body;
+                l.units[id as usize].worker_specs = scan.workers;
+                l.units[id as usize].worklet_specs = scan.worklets;
+                let mut globals: Vec<_> = scan.globals.into_iter().collect();
+                for g in scan.members {
+                    if !globals.contains(&g) {
+                        globals.push(g);
+                    }
+                }
+                // The `lib/` modules this file reaches by naming a global rather than
+                // by importing one, and the ones it reaches by naming a *member* the
+                // library defines on a surface the table laid out. Each is added here
+                // rather than as a specifier because it is not one: no program can
+                // write the key these are filed under, and the only ways to the
+                // module are the global's name and one of those members'.
+                //
+                // The body runs, so it is an ordering constraint like any import, and
+                // it is added before the written specifiers are walked so that the
+                // module is in place by the time anything asks for it.
+                for name in globals {
+                    let key = crate::api::global_library_key(name);
+                    if l.units[id as usize].dep(&key).is_some() {
+                        continue;
+                    }
+                    let Some(rel) = crate::api::libs::global_source_in(name, l.units[id as usize].worklet) else { continue };
+                    if rel == "lib/global/dom_compat.ts" && !l.units[id as usize].program.source_type.is_javascript() {
+                        continue;
+                    }
+                    let path = crate::runtime_dir().join(rel);
+                    if let Some(f) = l.add(&path, None) {
+                        l.mark_value_reached(f);
+                        l.add_demand(f, &Demand::All);
+                        l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
+                        l.units[id as usize].value_deps.insert(key.clone());
+                        l.units[id as usize].body_deps.insert(key);
+                    }
+                }
+                l.timing.scan += t.elapsed();
+                l.timing.specifiers += specs.len() + reexports.len();
+                for (spec, span, pos) in specs {
+                    l.dep_ranks[id as usize].entry(spec.clone()).or_insert(1 + pos);
+                    let demand = spec_demands.get(&spec).cloned().unwrap_or(Demand::All);
+                    let need_value = l.units[id as usize].value_deps.contains(&spec);
+                    let need_body = l.units[id as usize].body_deps.contains(&spec);
+                    l.attach_spec(
+                        id,
+                        AttachEdge { spec, span, need_value, need_body },
+                        &demand,
+                        &compilation,
+                    );
+                }
+                if !reexports.is_empty() {
+                    l.has_reexports[id as usize] = true;
+                    l.reexports[id as usize] = reexports;
+                    l.process_reexports(id, &compilation);
+                }
+                for (lit, span, relative) in direct {
+                    l.entry_candidate(&compilation, id, &lit, relative, span);
                 }
             }
-            // The `lib/` modules this file reaches by naming a global rather than
-            // by importing one, and the ones it reaches by naming a *member* the
-            // library defines on a surface the table laid out. Each is added here
-            // rather than as a specifier because it is not one: no program can
-            // write the key these are filed under, and the only ways to the
-            // module are the global's name and one of those members'.
-            //
-            // The body runs, so it is an ordering constraint like any import, and
-            // it is added before the written specifiers are walked so that the
-            // module is in place by the time anything asks for it.
-            for name in globals {
-                let key = crate::api::global_library_key(name);
-                if l.units[id as usize].dep(&key).is_some() {
-                    continue;
-                }
-                let Some(rel) = crate::api::libs::global_source_in(name, l.units[id as usize].worklet) else { continue };
-                if rel == "lib/global/dom_compat.ts" && !l.units[id as usize].program.source_type.is_javascript() {
-                    continue;
-                }
-                let path = crate::runtime_dir().join(rel);
-                if let Some(f) = l.add(&path, None) {
-                    l.add_demand(f, &Demand::All);
-                    l.units[id as usize].deps.push((key.clone(), Dep::File(f)));
-                    l.units[id as usize].value_deps.insert(key.clone());
-                    l.units[id as usize].body_deps.insert(key);
-                }
-            }
-            l.timing.scan += t.elapsed();
-            l.timing.specifiers += specs.len() + reexports.len();
-            for (spec, span, pos) in specs {
-                l.dep_ranks[id as usize].entry(spec.clone()).or_insert(1 + pos);
-                let demand = spec_demands.get(&spec).cloned().unwrap_or(Demand::All);
-                let need_value = l.units[id as usize].value_deps.contains(&spec);
-                let need_body = l.units[id as usize].body_deps.contains(&spec);
-                l.attach_spec(
-                    id,
-                    AttachEdge { spec, span, need_value, need_body },
-                    &demand,
-                    &compilation,
-                );
-            }
-            if !reexports.is_empty() {
-                l.has_reexports[id as usize] = true;
-                l.reexports[id as usize] = reexports;
-                l.process_reexports(id, &compilation);
-            }
-            for (lit, span, relative) in direct {
-                l.entry_candidate(&compilation, id, &lit, relative, span);
-            }
+        } else if let Some(id) = l.value_upgrade_worklist.pop() {
+            l.value_upgrade_queued[id as usize] = false;
+            l.upgrade_to_value(id, &compilation, &mut workers_by_value, &mut candidates);
         } else if let Some(id) = l.demand_worklist.pop() {
             l.demand_queued[id as usize] = false;
             l.process_reexports(id, &compilation);
         }
-        if next == l.units.len() && l.demand_worklist.is_empty() && workers_by_value {
+        if next == l.units.len()
+            && l.demand_worklist.is_empty()
+            && l.value_upgrade_worklist.is_empty()
+            && workers_by_value
+        {
             for (from, lit, span, relative) in std::mem::take(&mut candidates) {
                 l.entry_candidate(&compilation, from, &lit, relative, span);
             }
@@ -1674,6 +1747,22 @@ struct ReexportEdge {
     kind: ReexportKind,
     forwarded: Demand,
     activated: bool,
+    value_attached: bool,
+}
+
+/// Value-only scan results deferred while a non-declaration unit is reached only for types.
+struct DeferredValueScan {
+    specs: Vec<(String, Span, usize)>,
+    spec_demands: HashMap<String, Demand>,
+    values: HashSet<String>,
+    body: HashSet<String>,
+    globals: HashSet<&'static str>,
+    members: HashSet<&'static str>,
+    workers: HashMap<String, String>,
+    worklets: HashMap<String, String>,
+    direct: Vec<(String, Span, bool)>,
+    candidates: Vec<(String, Span, bool)>,
+    by_value: bool,
 }
 
 struct AttachEdge {
@@ -1729,9 +1818,100 @@ struct Loader<'a> {
     dir_pkg_root: HashMap<PathBuf, Option<PathBuf>>,
     /// Cached `package.json` `"sideEffects"` policy per package directory.
     pkg_side_effects: HashMap<PathBuf, SideEffects>,
+    /// Whether each unit has been reached by at least one runtime (value) edge.
+    reached_as_value: Vec<bool>,
+    /// Already-scanned type-only units awaiting upgrade after a value edge arrived.
+    value_upgrade_worklist: Vec<FileId>,
+    value_upgrade_queued: Vec<bool>,
+    /// Deferred value-only scan data for units scanned while `!reached_as_value`.
+    deferred_value: Vec<Option<DeferredValueScan>>,
 }
 
 impl<'a> Loader<'a> {
+    /// Marks `target` as reachable at runtime, scheduling an upgrade if it was already
+    /// scanned while type-only.
+    fn mark_value_reached(&mut self, target: FileId) {
+        let idx = target as usize;
+        if self.reached_as_value[idx] {
+            return;
+        }
+        self.reached_as_value[idx] = true;
+        if self.scanned[idx]
+            && !self.units[idx].declaration
+            && self.units[idx].ambient.is_none()
+            && !self.value_upgrade_queued[idx]
+        {
+            self.value_upgrade_queued[idx] = true;
+            self.value_upgrade_worklist.push(target);
+        }
+    }
+
+    /// Replays deferred value imports, globals, workers, and re-exports once a type-only
+    /// unit becomes reachable at runtime.
+    fn upgrade_to_value(
+        &mut self,
+        id: FileId,
+        compilation: &crate::compilation::Compilation,
+        workers_by_value: &mut bool,
+        candidates: &mut Vec<(FileId, String, Span, bool)>,
+    ) {
+        if let Some(def) = self.deferred_value[id as usize].take() {
+            self.needs_dep_sort[id as usize] = true;
+            *workers_by_value |= def.by_value;
+            candidates.extend(def.candidates.into_iter().map(|(lit, span, relative)| (id, lit, span, relative)));
+            self.units[id as usize].worker_specs = def.workers;
+            self.units[id as usize].worklet_specs = def.worklets;
+            let mut globals: Vec<_> = def.globals.into_iter().collect();
+            for g in def.members {
+                if !globals.contains(&g) {
+                    globals.push(g);
+                }
+            }
+            for name in globals {
+                let key = crate::api::global_library_key(name);
+                if let Some(existing) = self.units[id as usize].dep(&key) {
+                    self.units[id as usize].type_deps.remove(&key);
+                    self.units[id as usize].value_deps.insert(key.clone());
+                    self.units[id as usize].body_deps.insert(key);
+                    if let Dep::File(f) = existing {
+                        self.mark_value_reached(f);
+                    }
+                    continue;
+                }
+                let Some(rel) = crate::api::libs::global_source_in(name, self.units[id as usize].worklet) else { continue };
+                if rel == "lib/global/dom_compat.ts" && !self.units[id as usize].program.source_type.is_javascript() {
+                    continue;
+                }
+                let path = crate::runtime_dir().join(rel);
+                if let Some(f) = self.add(&path, None) {
+                    self.mark_value_reached(f);
+                    self.add_demand(f, &Demand::All);
+                    self.units[id as usize].deps.push((key.clone(), Dep::File(f)));
+                    self.units[id as usize].value_deps.insert(key.clone());
+                    self.units[id as usize].body_deps.insert(key);
+                }
+            }
+            for (spec, span, pos) in def.specs {
+                self.dep_ranks[id as usize].entry(spec.clone()).or_insert(1 + pos);
+                let demand = def.spec_demands.get(&spec).cloned().unwrap_or(Demand::All);
+                let need_value = def.values.contains(&spec);
+                let need_body = def.body.contains(&spec);
+                self.attach_spec(
+                    id,
+                    AttachEdge { spec, span, need_value, need_body },
+                    &demand,
+                    compilation,
+                );
+            }
+            for (lit, span, relative) in def.direct {
+                self.entry_candidate(compilation, id, &lit, relative, span);
+            }
+        }
+        if self.has_reexports[id as usize] {
+            self.process_reexports(id, compilation);
+        }
+    }
+
     /// Grows the demanded export set of `target`, queuing already-scanned barrels
     /// whose deferred re-exports may now match and mirroring onto paired `.d.ts` files.
     fn add_demand(&mut self, target: FileId, demand: &Demand) {
@@ -1774,12 +1954,16 @@ impl<'a> Loader<'a> {
         // value import is what pulled `body-parser`'s JavaScript, and
         // `debug`'s under it, into a program that asked for two types.
         let type_only = self.units[id as usize].declaration
+            || !self.reached_as_value[id as usize]
             || !self.units[id as usize].value_deps.contains(&spec);
 
         if let Some(existing) = self.units[id as usize].dep(&spec) {
             let needs_upgrade = !type_only && self.units[id as usize].type_deps.remove(&spec);
             if !needs_upgrade {
                 if let Dep::File(f) = existing {
+                    if !type_only {
+                        self.mark_value_reached(f);
+                    }
                     self.add_demand(f, demand);
                 }
                 return;
@@ -1788,7 +1972,7 @@ impl<'a> Loader<'a> {
             let written = spec.strip_prefix(ENTRY_EDGE).unwrap_or(&spec);
             if let Some(new_dep) = self.dep(&file, written, id, span, DependencyUse::Value) {
                 if let Dep::File(f) = new_dep
-                    && !self.scanned[f as usize]
+                    && (!self.scanned[f as usize] || !self.reached_as_value[f as usize])
                 {
                     let worker = is_worker_key(&self.units[id as usize], &spec);
                     let unit = &self.units[id as usize];
@@ -1803,21 +1987,27 @@ impl<'a> Loader<'a> {
                     if self.units[id as usize].dep(&key).is_none()
                         && let Some(f) = self.add(&crate::runtime_dir().join(rel), Some((id, span)))
                     {
+                        self.mark_value_reached(f);
                         self.add_demand(f, &Demand::All);
                         let rank = self.dep_ranks[id as usize].get(&spec).copied().unwrap_or(usize::MAX - 1);
                         self.dep_ranks[id as usize].entry(key.clone()).or_insert(rank);
                         self.units[id as usize].deps.push((key.clone(), Dep::File(f)));
                         self.units[id as usize].value_deps.insert(key.clone());
                         self.units[id as usize].body_deps.insert(key);
-                    } else if self.units[id as usize].dep(&key).is_some() {
+                    } else if let Some(overlay_dep) = self.units[id as usize].dep(&key) {
+                        self.units[id as usize].type_deps.remove(&key);
                         self.units[id as usize].value_deps.insert(key.clone());
                         self.units[id as usize].body_deps.insert(key);
+                        if let Dep::File(f) = overlay_dep {
+                            self.mark_value_reached(f);
+                        }
                     }
                 }
                 if let Some(slot) = self.units[id as usize].deps.iter_mut().find(|(s, _)| *s == spec) {
                     slot.1 = new_dep;
                 }
                 if let Dep::File(f) = new_dep {
+                    self.mark_value_reached(f);
                     self.add_demand(f, demand);
                     if let Dep::File(old_f) = existing
                         && old_f != f
@@ -1856,7 +2046,7 @@ impl<'a> Loader<'a> {
         // The realm follows an import and starts at an `addModule`; a
         // file already scanned keeps the one it was scanned in.
         if let Some(Dep::File(f)) = dep
-            && !self.scanned[f as usize]
+            && (!self.scanned[f as usize] || !self.reached_as_value[f as usize])
         {
             let unit = &self.units[id as usize];
             let worklet = unit.worklet_specs.values().any(|k| *k == spec) || (unit.worklet && !worker);
@@ -1877,6 +2067,9 @@ impl<'a> Loader<'a> {
                 if self.units[id as usize].dep(&key).is_none()
                     && let Some(f) = self.add(&crate::runtime_dir().join(rel), Some((id, span)))
                 {
+                    if !type_only {
+                        self.mark_value_reached(f);
+                    }
                     self.add_demand(f, &Demand::All);
                     let rank = self.dep_ranks[id as usize].get(&spec).copied().unwrap_or(usize::MAX - 1);
                     self.dep_ranks[id as usize].entry(key.clone()).or_insert(rank);
@@ -1884,11 +2077,16 @@ impl<'a> Loader<'a> {
                     if !type_only {
                         self.units[id as usize].value_deps.insert(key.clone());
                         self.units[id as usize].body_deps.insert(key);
+                    } else {
+                        self.units[id as usize].type_deps.insert(key);
                     }
                 }
             }
             self.units[id as usize].deps.push((spec, d));
             if let Dep::File(f) = d {
+                if !type_only {
+                    self.mark_value_reached(f);
+                }
                 self.add_demand(f, demand);
             }
         }
@@ -1904,7 +2102,8 @@ impl<'a> Loader<'a> {
             return;
         }
         let current = self.demanded[id as usize].clone();
-        let unit_is_decl = self.units[id as usize].declaration;
+        let unit_is_decl = self.units[id as usize].declaration || self.units[id as usize].ambient.is_some();
+        let unit_is_value = self.reached_as_value[id as usize] && !unit_is_decl;
         for edge in &mut edges {
             let mut propagate: Option<Demand> = None;
             let mut need_value = false;
@@ -1921,10 +2120,14 @@ impl<'a> Loader<'a> {
                             propagate = Some(Demand::All);
                             need_value = !edge.type_only;
                         }
+                    } else if unit_is_value && !edge.value_attached && !edge.type_only {
+                        propagate = Some(Demand::default());
+                        need_value = true;
                     }
                 }
                 ReexportKind::Named(specs) => {
                     let mut locals = HashSet::default();
+                    let mut upgrade_value = false;
                     for (exported, local, is_type) in specs {
                         let demanded = match &current {
                             Demand::All => true,
@@ -1935,10 +2138,20 @@ impl<'a> Loader<'a> {
                             if !edge.type_only && !*is_type {
                                 need_value = true;
                             }
+                        } else if demanded
+                            && unit_is_value
+                            && !edge.value_attached
+                            && !edge.type_only
+                            && !*is_type
+                        {
+                            upgrade_value = true;
                         }
                     }
                     if !locals.is_empty() {
                         propagate = Some(Demand::Names(locals));
+                    } else if upgrade_value {
+                        propagate = Some(Demand::default());
+                        need_value = true;
                     }
                 }
                 ReexportKind::Star => {
@@ -1959,9 +2172,15 @@ impl<'a> Loader<'a> {
                                 if !fresh.is_empty() {
                                     propagate = Some(Demand::Names(fresh));
                                     need_value = !edge.type_only;
+                                } else if edge.activated && unit_is_value && !edge.value_attached && !edge.type_only {
+                                    propagate = Some(Demand::default());
+                                    need_value = true;
                                 }
                             }
                         }
+                    } else if unit_is_value && !edge.value_attached && !edge.type_only {
+                        propagate = Some(Demand::default());
+                        need_value = true;
                     }
                 }
             }
@@ -1971,25 +2190,45 @@ impl<'a> Loader<'a> {
                     edge.activated = true;
                     self.needs_dep_sort[id as usize] = true;
                 }
+                let attach_value = unit_is_value && need_value;
+                if attach_value {
+                    edge.value_attached = true;
+                }
                 self.dep_ranks[id as usize].entry(edge.spec.clone()).or_insert(1 + edge.written_pos);
                 self.attach_spec(
                     id,
                     AttachEdge {
                         spec: edge.spec.clone(),
                         span: edge.span,
-                        need_value,
-                        need_body: need_value,
+                        need_value: attach_value,
+                        need_body: attach_value,
                     },
                     &prop,
                     compilation,
                 );
             } else if !edge.activated
+                && ((unit_is_value && !edge.type_only) || self.units[id as usize].ambient.is_some())
                 && !self.reexport_is_side_effect_free(id, &edge.spec, edge.type_only || unit_is_decl)
             {
                 edge.activated = true;
                 self.needs_dep_sort[id as usize] = true;
                 self.dep_ranks[id as usize].entry(edge.spec.clone()).or_insert(1 + edge.written_pos);
-                let val = !edge.type_only;
+                let val = unit_is_value && !edge.type_only;
+                if val {
+                    edge.value_attached = true;
+                }
+                let prop = match &edge.kind {
+                    ReexportKind::Named(specs) => {
+                        let mut locals = HashSet::default();
+                        for (exported, local, _) in specs {
+                            if edge.forwarded.insert_name(exported.clone()) {
+                                locals.insert(local.clone());
+                            }
+                        }
+                        Demand::Names(locals)
+                    }
+                    _ => Demand::default(),
+                };
                 self.attach_spec(
                     id,
                     AttachEdge {
@@ -1998,9 +2237,33 @@ impl<'a> Loader<'a> {
                         need_value: val,
                         need_body: val,
                     },
-                    &Demand::default(),
+                    &prop,
                     compilation,
                 );
+            } else if !edge.activated
+                && self.units[id as usize].dep(&edge.spec).is_some()
+                && let ReexportKind::Named(specs) = &edge.kind
+            {
+                let mut locals = HashSet::default();
+                for (exported, local, _) in specs {
+                    if edge.forwarded.insert_name(exported.clone()) {
+                        locals.insert(local.clone());
+                    }
+                }
+                if !locals.is_empty() {
+                    edge.activated = true;
+                    self.attach_spec(
+                        id,
+                        AttachEdge {
+                            spec: edge.spec.clone(),
+                            span: edge.span,
+                            need_value: false,
+                            need_body: false,
+                        },
+                        &Demand::Names(locals),
+                        compilation,
+                    );
+                }
             }
         }
         self.reexports[id as usize] = edges;
@@ -2133,6 +2396,7 @@ impl<'a> Loader<'a> {
         }
         let Some(dep) = self.dep(&file, &spec, from, span, DependencyUse::Value) else { return };
         if let Dep::File(f) = dep {
+            self.mark_value_reached(f);
             self.add_demand(f, &Demand::All);
         }
         let edge = format!("{ENTRY_EDGE}{spec}");
@@ -2980,6 +3244,9 @@ impl<'a> Loader<'a> {
         self.reexports.push(Vec::new());
         self.dep_ranks.push(HashMap::default());
         self.needs_dep_sort.push(false);
+        self.reached_as_value.push(false);
+        self.value_upgrade_queued.push(false);
+        self.deferred_value.push(None);
         id
     }
 
@@ -3685,9 +3952,11 @@ fn references(program: &Program<'_>, source: &str) -> Vec<(String, Span)> {
 /// which a `new Worker(...)` named.
 struct Scan {
     globals: HashSet<&'static str>,
+    type_globals: HashSet<&'static str>,
     type_imports: Vec<(String, String)>,
     specs: Vec<(String, Span, usize)>,
     spec_demands: HashMap<String, Demand>,
+    type_spec_demands: HashMap<String, Demand>,
     reexports: Vec<ReexportEdge>,
     values: HashSet<String>,
     body: HashSet<String>,
@@ -3718,9 +3987,12 @@ fn specifiers<'a>(
     let ambient_declarations = unit.global_script;
     let mut v = Specs {
         globals: HashSet::default(),
+        type_globals: HashSet::default(),
         eval: crate::compilation::Eval { compilation, file: &unit.path, semantic: sem, bindings: &unit.bindings },
         out: Vec::new(),
         spec_demands: HashMap::default(),
+        explicit_type_demands: HashMap::default(),
+        import_bindings: Vec::new(),
         reexports: Vec::new(),
         pos: 0,
         type_imports: Vec::new(),
@@ -3729,6 +4001,9 @@ fn specifiers<'a>(
         eager: HashSet::default(),
         bound: Vec::new(),
         read: HashSet::default(),
+        type_refs: HashSet::default(),
+        local_type_deps: HashMap::default(),
+        local_type_specs: HashMap::default(),
         members: HashSet::default(),
         workers: HashMap::default(),
         worklets: HashMap::default(),
@@ -3738,12 +4013,35 @@ fn specifiers<'a>(
         by_value: false,
         depth: 0,
         types: 0,
+        type_pos: 0,
         ambient_declarations,
         sem,
         file,
         errors,
     };
     v.visit_program(program);
+    collect_top_level_type_deps(&program.body, &mut v);
+    let mut wl: Vec<String> = v.type_refs.iter().cloned().collect();
+    while let Some(name) = wl.pop() {
+        if let Some(specs) = v.local_type_specs.get(&name) {
+            for spec in specs {
+                v.explicit_type_demands.entry(spec.clone()).or_default().merge(&Demand::All);
+            }
+        }
+        if let Some(deps) = v.local_type_deps.get(&name) {
+            for dep in deps {
+                if v.type_refs.insert(dep.clone()) {
+                    wl.push(dep.clone());
+                }
+            }
+        }
+    }
+    let mut type_spec_demands = v.explicit_type_demands;
+    for (spec, local, demand) in &v.import_bindings {
+        if v.type_refs.contains(local) {
+            type_spec_demands.entry(spec.clone()).or_default().merge(demand);
+        }
+    }
     let mut body = v.eager;
     for (spec, locals) in &v.bound {
         if locals.iter().any(|n| v.read.contains(n)) {
@@ -3753,9 +4051,11 @@ fn specifiers<'a>(
     body.retain(|s| v.values.contains(s));
     Scan {
         globals: v.globals,
+        type_globals: v.type_globals,
         type_imports: v.type_imports,
         specs: v.out,
         spec_demands: v.spec_demands,
+        type_spec_demands,
         reexports: v.reexports,
         values: v.values,
         body,
@@ -3770,12 +4070,15 @@ fn specifiers<'a>(
 
 struct Specs<'a, 'e> {
     globals: HashSet<&'static str>,
+    type_globals: HashSet<&'static str>,
     eval: crate::compilation::Eval<'e, 'a>,
     type_imports: Vec<(String, String)>,
     declaration: bool,
     ambient_declarations: bool,
     out: Vec<(String, Span, usize)>,
     spec_demands: HashMap<String, Demand>,
+    explicit_type_demands: HashMap<String, Demand>,
+    import_bindings: Vec<(String, String, Demand)>,
     reexports: Vec<ReexportEdge>,
     pos: usize,
     /// The specifiers this file reaches for a *value*, which is what decides
@@ -3793,6 +4096,13 @@ struct Specs<'a, 'e> {
     bound: Vec<(String, Vec<String>)>,
     /// Every name read with no function between it and the module body.
     read: HashSet<String>,
+    /// Local identifier names referenced in type, heritage, enum, export, or
+    /// type-observable initializer positions.
+    type_refs: HashSet<String>,
+    /// Type-observable identifier references per unexported unannotated local declaration.
+    local_type_deps: HashMap<String, Vec<String>>,
+    /// Type-observable `require`/`import()` specifiers per unexported unannotated local declaration.
+    local_type_specs: HashMap<String, Vec<String>>,
     /// The globals whose library this file reaches by naming a *member* of
     /// theirs rather than the global itself. See `GLOBAL_LIBRARY_MEMBERS`.
     members: HashSet<&'static str>,
@@ -3820,6 +4130,9 @@ struct Specs<'a, 'e> {
     /// Type annotations between here and the top level. A name in one is not
     /// read at all.
     types: usize,
+    /// Type-level or heritage/signature contexts (separate from `types` so
+    /// `read` / `body_deps` evaluation ordering is unaffected).
+    type_pos: usize,
     sem: &'a Semantic<'a>,
     file: FileId,
     errors: &'e mut Vec<Error>,
@@ -3903,8 +4216,12 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             // In a module this is an augmentation, which names a module the
             // way a type-only import does: `tsc` resolves it whether or not
             // the file imports it, and the merge needs its types loaded.
-            self.push_spec(declaration.id.value.to_string(), declaration.id.span, Demand::All);
+            let spec = declaration.id.value.to_string();
+            self.explicit_type_demands.entry(spec.clone()).or_default().merge(&Demand::All);
+            self.push_spec(spec, declaration.id.span, Demand::All);
+            self.type_pos += 1;
             walk::walk_ts_external_module_declaration(self, declaration);
+            self.type_pos -= 1;
         }
     }
 
@@ -3957,6 +4274,32 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             }
         }
         let demand = demand_for_import(it);
+        if it.import_kind.is_type() {
+            self.explicit_type_demands.entry(spec.clone()).or_default().merge(&demand);
+        } else if let Some(specs) = &it.specifiers {
+            for s in specs {
+                match s {
+                    ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                        let mut names = HashSet::default();
+                        names.insert(named.imported.name().to_string());
+                        let d = Demand::Names(names);
+                        if named.import_kind.is_type() {
+                            self.explicit_type_demands.entry(spec.clone()).or_default().merge(&d);
+                        } else {
+                            self.import_bindings.push((spec.clone(), named.local.name.to_string(), d));
+                        }
+                    }
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                        let mut names = HashSet::default();
+                        names.insert("default".to_string());
+                        self.import_bindings.push((spec.clone(), def.local.name.to_string(), Demand::Names(names)));
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                        self.import_bindings.push((spec.clone(), ns.local.name.to_string(), Demand::All));
+                    }
+                }
+            }
+        }
         self.push_spec(spec, it.source.span, demand);
     }
 
@@ -4030,6 +4373,9 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             && let Some(name) = crate::api::libs::global_name(it.property.name.as_str())
         {
             self.globals.insert(name);
+            if self.type_pos > 0 {
+                self.type_globals.insert(name);
+            }
         }
         walk::walk_static_member_expression(self, it);
     }
@@ -4042,6 +4388,12 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             && let Some(name) = crate::api::libs::global_name(it.name.as_str())
         {
             self.globals.insert(name);
+            if self.type_pos > 0 {
+                self.type_globals.insert(name);
+            }
+        }
+        if self.type_pos > 0 {
+            self.type_refs.insert(it.name.to_string());
         }
         if self.depth == 0 && self.types == 0 {
             self.read.insert(it.name.to_string());
@@ -4063,8 +4415,73 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
 
     fn visit_ts_type(&mut self, it: &TSType<'a>) {
         self.types += 1;
+        self.type_pos += 1;
         walk::walk_ts_type(self, it);
+        self.type_pos -= 1;
         self.types -= 1;
+    }
+
+    fn visit_ts_interface_declaration(&mut self, it: &TSInterfaceDeclaration<'a>) {
+        self.type_pos += 1;
+        walk::walk_ts_interface_declaration(self, it);
+        self.type_pos -= 1;
+    }
+
+    fn visit_ts_type_alias_declaration(&mut self, it: &TSTypeAliasDeclaration<'a>) {
+        self.type_pos += 1;
+        walk::walk_ts_type_alias_declaration(self, it);
+        self.type_pos -= 1;
+    }
+
+    fn visit_ts_class_implements(&mut self, it: &TSClassImplements<'a>) {
+        self.type_pos += 1;
+        walk::walk_ts_class_implements(self, it);
+        self.type_pos -= 1;
+    }
+
+    fn visit_class_heritage(&mut self, it: &ClassHeritage<'a>) {
+        self.type_pos += 1;
+        walk::walk_class_heritage(self, it);
+        self.type_pos -= 1;
+    }
+
+    fn visit_ts_enum_declaration(&mut self, it: &TSEnumDeclaration<'a>) {
+        self.type_pos += 1;
+        walk::walk_ts_enum_declaration(self, it);
+        self.type_pos -= 1;
+    }
+
+    fn visit_ts_import_equals_declaration(&mut self, it: &TSImportEqualsDeclaration<'a>) {
+        self.type_pos += 1;
+        walk::walk_ts_import_equals_declaration(self, it);
+        self.type_pos -= 1;
+    }
+
+    fn visit_property_definition(&mut self, it: &PropertyDefinition<'a>) {
+        if it.computed {
+            let mut col = ExprRefCollector::default();
+            col.visit_property_key(&it.key);
+            self.record_type_collector(col);
+        }
+        walk::walk_property_definition(self, it);
+    }
+
+    fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
+        if it.computed {
+            let mut col = ExprRefCollector::default();
+            col.visit_property_key(&it.key);
+            self.record_type_collector(col);
+        }
+        walk::walk_method_definition(self, it);
+    }
+
+    fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
+        if it.computed {
+            let mut col = ExprRefCollector::default();
+            col.visit_property_key(&it.key);
+            self.record_type_collector(col);
+        }
+        walk::walk_accessor_property(self, it);
     }
 
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
@@ -4092,6 +4509,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             kind: ReexportKind::Named(specs),
             forwarded: Demand::default(),
             activated: false,
+            value_attached: false,
         });
     }
 
@@ -4101,6 +4519,9 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
     /// file. tsc-ts's checker re-exports `getTypeOfSymbol` from the module
     /// that imports it back, which is a cycle only a read would close.
     fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+        for sp in &it.specifiers {
+            self.type_refs.insert(sp.local.name().to_string());
+        }
         self.depth += 1;
         walk::walk_export_named_declaration(self, it);
         self.depth -= 1;
@@ -4122,6 +4543,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             kind,
             forwarded: Demand::default(),
             activated: false,
+            value_attached: false,
         });
     }
 
@@ -4148,6 +4570,7 @@ impl<'a> Visit<'a> for Specs<'a, '_> {
             }
             None => Demand::All,
         };
+        self.explicit_type_demands.entry(spec.clone()).or_default().merge(&demand);
         self.push_spec(spec, it.source.span, demand);
         walk::walk_ts_import_type(self, it);
     }
@@ -4241,6 +4664,13 @@ impl<'a> Specs<'a, '_> {
         self.spec_demands.entry(spec.clone()).or_default().merge(&demand);
         self.out.push((spec, span, pos));
     }
+
+    fn record_type_collector(&mut self, col: ExprRefCollector) {
+        self.type_refs.extend(col.refs);
+        for spec in col.specs {
+            self.explicit_type_demands.entry(spec).or_default().merge(&Demand::All);
+        }
+    }
     /// The file `new Worker(...)` names, in either of the two spellings node
     /// resolves.
     ///
@@ -4331,6 +4761,276 @@ fn demand_for_import(it: &ImportDeclaration<'_>) -> Demand {
         }
     }
     Demand::Names(names)
+}
+
+#[derive(Default)]
+struct ExprRefCollector {
+    refs: Vec<String>,
+    specs: Vec<String>,
+}
+
+impl<'a> Visit<'a> for ExprRefCollector {
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        self.refs.push(it.name.to_string());
+    }
+
+    fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+        if let Expression::StringLiteral(s) = &it.source {
+            self.specs.push(s.value.to_string());
+        }
+        walk::walk_import_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::Identifier(id) = &it.callee
+            && id.name == "require"
+            && it.arguments.len() == 1
+            && let Some(Argument::StringLiteral(s)) = it.arguments.first()
+        {
+            self.specs.push(s.value.to_string());
+        }
+        walk::walk_call_expression(self, it);
+    }
+}
+
+fn collect_binding_names(pattern: &BindingPattern<'_>, out: &mut Vec<String>) {
+    match pattern {
+        BindingPattern::BindingIdentifier(id) => out.push(id.name.to_string()),
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_binding_names(&prop.value, out);
+            }
+            if let Some(rest) = &obj.rest {
+                collect_binding_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for elem in arr.elements.iter().flatten() {
+                collect_binding_names(elem, out);
+            }
+            if let Some(rest) = &arr.rest {
+                collect_binding_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(assign) => {
+            collect_binding_names(&assign.left, out);
+        }
+    }
+}
+
+fn collect_param_default_refs<'a>(params: &FormalParameters<'a>, col: &mut ExprRefCollector) {
+    for p in &params.items {
+        if p.type_annotation.is_none()
+            && let Some(init) = &p.initializer
+        {
+            collect_expr_type_refs(init, col);
+        }
+    }
+}
+
+fn collect_fn_type_refs<'a>(f: &Function<'a>, col: &mut ExprRefCollector) {
+    collect_param_default_refs(&f.params, col);
+    if f.return_type.is_none()
+        && let Some(body) = &f.body
+    {
+        col.visit_function_body(body);
+    }
+}
+
+fn collect_class_type_refs<'a>(c: &Class<'a>, col: &mut ExprRefCollector) {
+    for el in &c.body.body {
+        match el {
+            ClassElement::PropertyDefinition(p) => {
+                if p.type_annotation.is_none()
+                    && let Some(v) = &p.value
+                {
+                    collect_expr_type_refs(v, col);
+                }
+            }
+            ClassElement::AccessorProperty(p) => {
+                if p.type_annotation.is_none()
+                    && let Some(v) = &p.value
+                {
+                    collect_expr_type_refs(v, col);
+                }
+            }
+            ClassElement::MethodDefinition(m) => {
+                collect_param_default_refs(&m.value.params, col);
+                if m.kind != MethodDefinitionKind::Constructor
+                    && m.kind != MethodDefinitionKind::Set
+                    && m.value.return_type.is_none()
+                    && let Some(body) = &m.value.body
+                {
+                    col.visit_function_body(body);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_const_type_ref(ty: &TSType<'_>) -> bool {
+    matches!(
+        ty,
+        TSType::TSTypeReference(r)
+            if matches!(&r.type_name, TSTypeName::IdentifierReference(id) if id.name == "const")
+                && r.type_arguments.is_none()
+    )
+}
+
+fn collect_expr_type_refs<'a>(expr: &Expression<'a>, col: &mut ExprRefCollector) {
+    match expr.without_parentheses() {
+        Expression::TSAsExpression(a) => {
+            if is_const_type_ref(&a.type_annotation) {
+                collect_expr_type_refs(&a.expression, col);
+            }
+        }
+        Expression::TSTypeAssertion(a) => {
+            if is_const_type_ref(&a.type_annotation) {
+                collect_expr_type_refs(&a.expression, col);
+            }
+        }
+        Expression::TSSatisfiesExpression(s) => collect_expr_type_refs(&s.expression, col),
+        Expression::TSNonNullExpression(n) => collect_expr_type_refs(&n.expression, col),
+        Expression::ArrowFunctionExpression(a) => {
+            collect_param_default_refs(&a.params, col);
+            if a.return_type.is_none() {
+                match &a.body {
+                    ArrowFunctionBody::FunctionBody(fb) => col.visit_function_body(fb),
+                    other => {
+                        if let Some(body_expr) = other.as_expression() {
+                            collect_expr_type_refs(body_expr, col);
+                        }
+                    }
+                }
+            }
+        }
+        Expression::FunctionExpression(f) => collect_fn_type_refs(f, col),
+        Expression::ClassExpression(c) => collect_class_type_refs(c, col),
+        other => col.visit_expression(other),
+    }
+}
+
+fn collect_namespace_type_deps<'a>(ns: &TSNamespaceDeclaration<'a>, v: &mut Specs<'a, '_>) {
+    match &ns.body {
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            collect_top_level_type_deps(&block.body, v);
+        }
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+            collect_namespace_type_deps(inner, v);
+        }
+    }
+}
+
+fn collect_top_level_type_deps<'a>(stmts: &[Statement<'a>], v: &mut Specs<'a, '_>) {
+    for stmt in stmts {
+        match stmt {
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        if d.type_annotation.is_none()
+                            && let Some(init) = &d.init
+                        {
+                            let mut col = ExprRefCollector::default();
+                            collect_expr_type_refs(init, &mut col);
+                            v.record_type_collector(col);
+                        }
+                    }
+                }
+                Declaration::FunctionDeclaration(f) => {
+                    let mut col = ExprRefCollector::default();
+                    collect_fn_type_refs(f, &mut col);
+                    v.record_type_collector(col);
+                }
+                Declaration::ClassDeclaration(c) => {
+                    let mut col = ExprRefCollector::default();
+                    collect_class_type_refs(c, &mut col);
+                    v.record_type_collector(col);
+                }
+                Declaration::TSNamespaceDeclaration(ns) => {
+                    collect_namespace_type_deps(ns, v);
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(e) => {
+                let mut col = ExprRefCollector::default();
+                match &e.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        collect_fn_type_refs(f, &mut col);
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                        collect_class_type_refs(c, &mut col);
+                    }
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => {}
+                    other => {
+                        if let Some(expr) = other.as_expression() {
+                            collect_expr_type_refs(expr, &mut col);
+                        }
+                    }
+                }
+                v.record_type_collector(col);
+            }
+            Statement::TSExportAssignment(e) => {
+                let mut col = ExprRefCollector::default();
+                collect_expr_type_refs(&e.expression, &mut col);
+                v.record_type_collector(col);
+            }
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    if d.type_annotation.is_none()
+                        && let Some(init) = &d.init
+                    {
+                        let mut names = Vec::new();
+                        collect_binding_names(&d.id, &mut names);
+                        if names.is_empty() {
+                            continue;
+                        }
+                        let mut col = ExprRefCollector::default();
+                        collect_expr_type_refs(init, &mut col);
+                        if col.refs.is_empty() && col.specs.is_empty() {
+                            continue;
+                        }
+                        for name in names {
+                            if !col.refs.is_empty() {
+                                v.local_type_deps.entry(name.clone()).or_default().extend(col.refs.iter().cloned());
+                            }
+                            if !col.specs.is_empty() {
+                                v.local_type_specs.entry(name).or_default().extend(col.specs.iter().cloned());
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    let mut col = ExprRefCollector::default();
+                    collect_fn_type_refs(f, &mut col);
+                    if !col.refs.is_empty() {
+                        v.local_type_deps.entry(id.name.to_string()).or_default().extend(col.refs);
+                    }
+                    if !col.specs.is_empty() {
+                        v.local_type_specs.entry(id.name.to_string()).or_default().extend(col.specs);
+                    }
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    let mut col = ExprRefCollector::default();
+                    collect_class_type_refs(c, &mut col);
+                    if !col.refs.is_empty() {
+                        v.local_type_deps.entry(id.name.to_string()).or_default().extend(col.refs);
+                    }
+                    if !col.specs.is_empty() {
+                        v.local_type_specs.entry(id.name.to_string()).or_default().extend(col.specs);
+                    }
+                }
+            }
+            Statement::TSNamespaceDeclaration(ns) => {
+                collect_namespace_type_deps(ns, v);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn import_type_root_name<'a>(q: &TSImportTypeQualifier<'a>) -> &'a str {

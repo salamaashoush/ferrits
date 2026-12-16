@@ -565,6 +565,7 @@ impl<'a> Builder<'a> {
         let input = Operand::Copy(Place::Local(input));
         let record = Ty::Dict(Arc::new(Ty::Unknown));
         let classes: Vec<Ty> = self.a.described.iter()
+            .chain(self.fresh_descs.iter().filter(|t| !self.a.described.contains(t)))
             .filter(|t| matches!(t, Ty::Class(c) if crate::infer::Infer::native_of(self.a, c).is_none()))
             .cloned()
             .collect();
@@ -919,7 +920,11 @@ impl<'a> Builder<'a> {
         } else {
             // The instances' record less the instances, rather than a
             // second copy of every layout's conversion.
-            let classes: Vec<Ty> = self.a.described.iter().filter(|t| matches!(t, Ty::Class(_))).cloned().collect();
+            let classes: Vec<Ty> = self.a.described.iter()
+                .chain(self.fresh_descs.iter().filter(|t| !self.a.described.contains(t)))
+                .filter(|t| matches!(t, Ty::Class(_)))
+                .cloned()
+                .collect();
             let classes: Vec<Ty> = crate::infer::with_descendants(self.a, classes)
                 .into_iter()
                 .filter(|t| self.desc_allowed(t))
@@ -1444,9 +1449,8 @@ impl<'a> Builder<'a> {
         self.start_entry(entry);
         let built = (|| -> R<()> {
             let has_any_iface = self
-                .described_ids_slice()
-                .iter()
-                .any(|t| self.desc_allowed(t) && matches!(t, Ty::Iface(_)));
+                .all_described_ids()
+                .any(|(_, t)| self.desc_allowed(t) && matches!(t, Ty::Iface(_)));
             if has_any_iface {
                 let cur_local = self.temp(Ty::Unknown, Repr::F64);
                 self.emit(StmtKind::Assign(
@@ -1485,11 +1489,68 @@ impl<'a> Builder<'a> {
         Ok(body)
     }
 
+    /// Whether a boxed `Ty::Shape(other)` can be read directly field-by-field
+    /// through `described_member_read` without losing getters, widened fields,
+    /// or rest entries.
+    fn can_direct_shape_read(&self, other: u32, target: u32) -> bool {
+        let Some(other_sh) = self.a.shapes.get(other as usize) else {
+            return false;
+        };
+        let Some(target_sh) = self.a.shapes.get(target as usize) else {
+            return false;
+        };
+        let ty = Ty::Shape(other);
+        // `ts.desc.rest_get` only visits open layouts present in
+        // `cached_described_ids` whose own descriptor carries a rest slot.
+        if self.may_hold_rest(other)
+            && (!self.cached_described_index.contains_key(&ty)
+                || crate::infer::shape_rest_slot(self.a, other).is_none())
+        {
+            return false;
+        }
+        let cached = self.described_ids_slice();
+        target_sh.fields.iter().all(|f| {
+            if other_sh.accessor(true, &f.name).is_some() {
+                return false;
+            }
+            if let Some(wider) = self.a.widened.get(&other)
+                && wider.iter().any(|&w| {
+                    self.a.shapes.get(w as usize).is_some_and(|wsh| {
+                        wsh.accessor(true, &f.name).is_some()
+                            || (wsh.field(&f.name).is_some() && other_sh.field(&f.name).is_none())
+                    })
+                })
+            {
+                return false;
+            }
+            !self.described_holds(&ty, &f.name)
+                || cached.iter().any(|t| self.described_holds(t, &f.name))
+        })
+    }
+
+    /// Whether a boxed `by_record` class can be read directly field-by-field
+    /// through `described_member_read`.
+    fn can_direct_class_read(&self, class: &str, target: u32) -> bool {
+        let Some(target_sh) = self.a.shapes.get(target as usize) else {
+            return false;
+        };
+        let ty = Ty::Class(class.to_string());
+        if crate::infer::class_rest_slot(self.a, class).is_some()
+            && !self.cached_described_index.contains_key(&ty)
+        {
+            return false;
+        }
+        let cached = self.described_ids_slice();
+        target_sh.fields.iter().all(|f| {
+            !self.described_holds(&ty, &f.name)
+                || cached.iter().any(|t| self.described_holds(t, &f.name))
+        })
+    }
+
     fn unknown_shape_read(&mut self, value: &Operand, shape: u32, want: &Ty) -> R<()> {
         let has_ifaces = self
-            .described_ids_slice()
-            .iter()
-            .any(|t| self.desc_allowed(t) && matches!(t, Ty::Iface(_)) && t != want);
+            .all_described_ids()
+            .any(|(_, t)| self.desc_allowed(t) && matches!(t, Ty::Iface(_)) && t != want);
         let cur = if has_ifaces {
             let helper = self.unwrap_ifaces_helper()?;
             if matches!(want.inner(), Ty::Iface(_)) {
@@ -1546,12 +1607,103 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Return(Some(held)));
             self.start(other);
         }
+        // When the target layout needs neither `rest` nor a key-order log,
+        // boxed shapes and `by_record` classes can be read straight off the
+        // described box via `described_member_read` in one shared block
+        // instead of allocating a throwaway `TsMap`.
+        let direct_desc_ok = crate::infer::shape_rest_slot(self.a, shape).is_none()
+            && crate::infer::shape_log(self.a, shape).is_none();
+        let functions = self
+            .all_described_ids()
+            .any(|(_, t)| self.desc_allowed(t) && matches!(t, Ty::Fn(_)))
+            && self.all_described_ids().all(|(_, t)| {
+                !self.desc_allowed(t)
+                    || crate::ty::type_of_name(t) != "function"
+                    || matches!(t, Ty::Fn(_))
+            });
+        let by_record = |b: &Self, t: &Ty| {
+            matches!(t, Ty::Class(c) if crate::infer::Infer::native_of(b.a, c).is_none() && b.reads_by_record(c, shape))
+        };
+        let mut from: Vec<Ty> = Vec::new();
+        for (_, t) in self.all_described_ids() {
+            if !self.desc_allowed(t) {
+                continue;
+            }
+            if !(matches!(t, Ty::Class(_)) || (matches!(t, Ty::Fn(_)) && !functions)) || by_record(self, t) {
+                continue;
+            }
+            if !self.reads_into(t, shape) {
+                continue;
+            }
+            if let Ty::Class(c) = t
+                && from.iter().any(|prev| {
+                    matches!(prev, Ty::Class(base) if base == c || self.a.descends(c, base))
+                })
+            {
+                continue;
+            }
+            from.push(t.clone());
+        }
+        let from_has_ancestor = |c: &str| {
+            from.iter()
+                .any(|f| matches!(f, Ty::Class(base) if base == c || self.a.descends(c, base)))
+        };
+        let mut from_desc_ids: Vec<i64> = Vec::new();
+        let mut fallback_shapes = false;
+        let mut fallback_records = false;
+        for (did, ty) in self.all_described_ids() {
+            if !self.desc_allowed(ty) {
+                continue;
+            }
+            match ty {
+                Ty::Shape(i) if *i != shape => {
+                    if direct_desc_ok && self.can_direct_shape_read(*i, shape) {
+                        from_desc_ids.push(did);
+                    } else {
+                        fallback_shapes = true;
+                    }
+                }
+                Ty::Class(c)
+                    if by_record(self, ty) && self.reads_into(ty, shape) && !from_has_ancestor(c) =>
+                {
+                    if direct_desc_ok && self.can_direct_class_read(c, shape) {
+                        from_desc_ids.push(did);
+                    } else {
+                        fallback_records = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let from_desc_bb = if !from_desc_ids.is_empty() {
+            let from_desc = self.fresh();
+            let tag = self.into_temp(RValue::SumTag(cur.clone()), Ty::Num, Repr::Int);
+            let boxed_tag = Operand::Const(Const::Int(i64::from(self.desc_tag(&Ty::Unknown))));
+            let is_desc = self.into_temp(RValue::Binary(BinOp::Eq, tag, boxed_tag), Ty::Bool, Repr::Int);
+            let present = self.into_temp(
+                RValue::Binary(BinOp::Ne, cur.clone(), Operand::Const(Const::Null)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let both = self.into_temp(RValue::Binary(BinOp::BitAnd, is_desc, present), Ty::Bool, Repr::Int);
+            let (read_desc, after_desc) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: both, then: read_desc, else_: after_desc });
+            self.start(read_desc);
+            let id = self.into_temp(RValue::DescId(cur.clone()), Ty::Num, Repr::Int);
+            let arms: Vec<(Const, BlockId)> =
+                from_desc_ids.into_iter().map(|did| (Const::Int(did), from_desc)).collect();
+            self.terminate(Term::Switch { scrutinee: id, arms, default: after_desc });
+            self.start(after_desc);
+            Some(from_desc)
+        } else {
+            None
+        };
         // An object of another type that has the fields, a class instance
         // or a wider layout, read into this one through the record of its
         // fields: the record reader above is this layout's one reader, where a
         // reader for each pair of types was thousands of functions in a
         // program that boxes a few hundred.
-        if self.a.described.iter().any(|t| self.desc_allowed(t) && matches!(t, Ty::Shape(i) if *i != shape)) {
+        if fallback_shapes {
             let fields = self.boxed_layout_fields(&cur);
             let given = self.into_temp(RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
             let (found, next) = (self.fresh(), self.fresh());
@@ -1566,8 +1718,6 @@ impl<'a> Builder<'a> {
         // properties the runtime reads by name, so the layout's names are read
         // off it into the record its reader takes, where a reader for each
         // boxed signature was sixty arms in each of upm's layout readers.
-        let functions = self.a.described.iter().any(|t| self.desc_allowed(t) && matches!(t, Ty::Fn(_)))
-            && self.a.described.iter().all(|t| !self.desc_allowed(t) || crate::ty::type_of_name(t) != "function" || matches!(t, Ty::Fn(_)));
         if functions {
             let tag = self.desc_tag(&Ty::Unknown);
             let is = self.into_temp(RValue::DescIs { value: cur.clone(), ask: crate::mir::DescAsk::Word("function"), tag }, Ty::Bool, Repr::Int);
@@ -1587,14 +1737,6 @@ impl<'a> Builder<'a> {
         // An instance whose layout here names one of its methods or getters,
         // each read by name. Views were unwrapped to their underlying receiver
         // by the `ts_iface_value` loop above.
-        let by_record = |b: &Self, t: &Ty| matches!(t, Ty::Class(c) if crate::infer::Infer::native_of(b.a, c).is_none() && b.reads_by_record(c, shape));
-        let from: Vec<Ty> = self.a.described.iter()
-            .filter(|t| self.desc_allowed(t))
-            .filter(|t| (matches!(t, Ty::Class(_)) || (matches!(t, Ty::Fn(_)) && !functions)) && !by_record(self, t))
-            .filter(|t| self.reads_into(t, shape))
-            .cloned()
-            .collect();
-        let records = self.a.described.iter().any(|t| self.desc_allowed(t) && by_record(self, t) && self.reads_into(t, shape));
         let tag = self.desc_tag(&Ty::Unknown);
         for candidate in from {
             let ask = match &candidate {
@@ -1613,7 +1755,7 @@ impl<'a> Builder<'a> {
         }
         // Every other instance, through the record of its fields. Asked after
         // the ones read by name, which `instance_props` would also open.
-        if records {
+        if fallback_records {
             let fields = self.boxed_instance_props(&cur);
             let given = self.into_temp(RValue::Binary(BinOp::Ne, fields.clone(), Operand::Const(Const::Undef)), Ty::Bool, Repr::Int);
             let (found, next) = (self.fresh(), self.fresh());
@@ -1627,8 +1769,23 @@ impl<'a> Builder<'a> {
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Unreachable);
-        // One record reader shared by all four paths above instead of
-        // emitting a full copy of `record_shape` on each arm.
+        if let Some(from_desc) = from_desc_bb {
+            self.start(from_desc);
+            let built = self.shape_from(shape, None, |b, field| {
+                let (rv, t, r) = b.described_member_read(
+                    &cur,
+                    &Ty::Described,
+                    &field.name,
+                    NodeId::from_usize(0),
+                    Span::default(),
+                    crate::build::member::DescribedMiss::Undefined,
+                )?;
+                Ok((b.materialise(rv, t, r), Ty::Unknown, Repr::F64))
+            })?;
+            self.terminate(Term::Return(Some(built)));
+        }
+        // One record reader shared by all paths that go through a record
+        // instead of emitting a full copy of `record_shape` on each arm.
         self.start(from_record);
         let built = self.record_shape(&Operand::Copy(Place::Local(record_in)), shape)?;
         self.terminate(Term::Return(Some(built)));
@@ -3779,7 +3936,10 @@ impl<'a> Builder<'a> {
                 // an `unknown` and is narrowed into the layout's, as a
                 // record's value is.
                 Some((rv, t, r))
-                    if b.compatible_as(&t, &field.ty) || b.view_into_layout(&t, &field.ty) || t.assignable_to(&field.ty) =>
+                    if b.compatible_as(&t, &field.ty)
+                        || b.view_into_layout(&t, &field.ty)
+                        || b.view_into_view(&t, &field.ty)
+                        || t.assignable_to(&field.ty) =>
                 {
                     Ok((b.materialise(rv, t.clone(), r), t, r))
                 }
@@ -3884,6 +4044,14 @@ impl<'a> Builder<'a> {
     fn view_into_layout(&self, got: &Ty, want: &Ty) -> bool {
         matches!(got.inner(), Ty::Iface(_))
             && matches!(want.inner(), Ty::Shape(i) if !self.a.shapes[*i as usize].iface)
+            && (!got.is_opt() || want.is_opt())
+    }
+
+    /// Whether `convert` re-witnesses a view directly into another view
+    /// without erasing through `unknown`.
+    fn view_into_view(&self, got: &Ty, want: &Ty) -> bool {
+        matches!(got.inner(), Ty::Iface(_))
+            && matches!(want.inner(), Ty::Iface(_))
             && (!got.is_opt() || want.is_opt())
     }
 

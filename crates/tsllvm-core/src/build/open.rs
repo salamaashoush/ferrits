@@ -1766,69 +1766,25 @@ impl<'a> Builder<'a> {
                         // arms onto one shared `ts_function_property_set` block instead of
                         // emitting hundreds of identical blocks.
                         let id = b.into_temp(RValue::DescId(whole.clone()), Ty::Num, Repr::Int);
-                        let matched: Vec<(usize, Ty)> = b
-                            .described_ids_slice()
-                            .iter()
-                            .enumerate()
+                        let matched: Vec<(i64, Ty)> = b
+                            .all_described_ids()
                             .filter(|(_, ty)| b.desc_allowed(ty) && admits(ty))
                             .map(|(i, ty)| (i, ty.clone()))
-                            .collect();
-                        let desc_len = b.cached_described_ids.len() as i64;
-                        let fresh_matched: Vec<Ty> = b
-                            .fresh_descs
-                            .iter()
-                            .filter(|ty| b.desc_allowed(ty) && admits(ty))
-                            .cloned()
                             .collect();
                         let mut arms: Vec<(Const, BlockId)> = Vec::new();
                         let mut plan: Vec<(BlockId, Ty)> = Vec::new();
                         let mut fn_block: Option<BlockId> = None;
-                        for (i, ty) in matched {
+                        for (id_val, ty) in matched {
                             if is_plain_fn(b.a, &ty) {
                                 let blk = *fn_block.get_or_insert_with(|| b.fresh());
-                                arms.push((Const::Int(i as i64), blk));
+                                arms.push((Const::Int(id_val), blk));
                             } else {
                                 let blk = b.fresh();
-                                arms.push((Const::Int(i as i64), blk));
+                                arms.push((Const::Int(id_val), blk));
                                 plan.push((blk, ty));
                             }
                         }
-                        let switch_default = if fresh_matched.is_empty() { join } else { b.fresh() };
-                        b.terminate(Term::Switch { scrutinee: id.clone(), arms, default: switch_default });
-                        if !fresh_matched.is_empty() {
-                            b.start(switch_default);
-                            let is_fresh = b.into_temp(
-                                RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(desc_len))),
-                                Ty::Bool,
-                                Repr::Int,
-                            );
-                            let fresh_bb = b.fresh();
-                            b.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: join });
-                            b.start(fresh_bb);
-                            let desc_tag = b.desc_tag(&Ty::Unknown);
-                            for ty in fresh_matched {
-                                let is = b.into_temp(
-                                    RValue::DescIs {
-                                        value: whole.clone(),
-                                        ask: crate::mir::DescAsk::Exact(ty.clone()),
-                                        tag: desc_tag,
-                                    },
-                                    Ty::Bool,
-                                    Repr::Int,
-                                );
-                                let next = b.fresh();
-                                if is_plain_fn(b.a, &ty) {
-                                    let fb = *fn_block.get_or_insert_with(|| b.fresh());
-                                    b.terminate(Term::If { cond: is, then: fb, else_: next });
-                                } else {
-                                    let hit = b.fresh();
-                                    b.terminate(Term::If { cond: is, then: hit, else_: next });
-                                    plan.push((hit, ty));
-                                }
-                                b.start(next);
-                            }
-                            b.terminate(Term::Goto(join));
-                        }
+                        b.terminate(Term::Switch { scrutinee: id, arms, default: join });
                         if let Some(fb) = fn_block {
                             b.start(fb);
                             let any_fn = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));

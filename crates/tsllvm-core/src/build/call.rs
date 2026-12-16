@@ -6251,9 +6251,14 @@ impl<'a> Builder<'a> {
         Ok(Some(self.convert(RValue::Use(res), Ty::Unknown, Repr::F64, ty, repr)))
     }
 
-    /// Dynamic computed method call `any[k](args)`: evaluates receiver, key,
-    /// and arguments once, and delegates to ONE outlined closed-world helper
-    /// `ts.any.call_method` (which in turn calls small per-class dispatchers).
+    /// Dynamic computed method call `any[k](args)`.
+    ///
+    /// Evaluates receiver, key, and arguments once, and delegates to ONE
+    /// outlined closed-world helper `ts.any.call_method` (which in turn calls
+    /// small per-class dispatchers). For 0- or 1-argument non-spread calls when
+    /// the program boxes generators or iterators, dispatches `"next"`,
+    /// `"return"`, and `"throw"` directly before packing a heap `TsArray` for
+    /// the general fallback.
     fn computed_any_call(
         &mut self,
         c: &'a CallExpression<'a>,
@@ -6267,6 +6272,148 @@ impl<'a> Builder<'a> {
         let (krv, kt, kr) = self.expr(&m.expression)?;
         let key_raw = self.materialise(krv, kt.clone(), kr);
         let key = self.to_string_op(key_raw, &kt, kr, m.expression.span())?;
+
+        let const_proto_op: Option<Option<i64>> = match m.expression.without_parentheses() {
+            Expression::StringLiteral(lit) => Some(match lit.value.as_str() {
+                "next" => Some(0),
+                "return" => Some(1),
+                "throw" => Some(2),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let has_gen_or_iter = self
+            .all_described_ids()
+            .any(|(_, t)| self.desc_allowed(t) && matches!(t, Ty::Gen(..) | Ty::Iter(_)));
+        let try_direct = has_gen_or_iter
+            && c.arguments.len() <= 1
+            && !c.arguments.iter().any(|a| matches!(a, Argument::SpreadElement(_)))
+            && !matches!(const_proto_op, Some(None));
+
+        if try_direct {
+            let arg0 = match c.arguments.first().and_then(|a| a.as_expression()) {
+                Some(e) => {
+                    if let Some((op, t, r)) = self.pre_eval_args.get(&e.node_id()).cloned() {
+                        let (arv, at, ar) = self.convert(RValue::Use(op), t, r, &Ty::Unknown, Repr::F64);
+                        Some(self.materialise(arv, at, ar))
+                    } else {
+                        let (arv, at, ar) = self.expr_as(e, &Ty::Unknown, Repr::F64)?;
+                        Some(self.materialise(arv, at, ar))
+                    }
+                }
+                None => None,
+            };
+            let out = self.temp(Ty::Unknown, Repr::F64);
+            let (dispatch_b, fb_b, join_b) = (self.fresh(), self.fresh(), self.fresh());
+            let op_l = self.temp(Ty::Num, Repr::Int);
+            if let Some(Some(op_val)) = const_proto_op {
+                self.emit(StmtKind::Assign(
+                    Place::Local(op_l),
+                    RValue::Use(Operand::Const(Const::Int(op_val))),
+                ));
+                self.terminate(Term::Goto(dispatch_b));
+            } else {
+                let next_lit = Operand::Const(Const::Str(self.intern("next")));
+                let is_next = self.rt_call("ts_str_eq", vec![key.clone(), next_lit], Ty::Bool, Repr::Int);
+                let is_next = self.into_temp(is_next, Ty::Bool, Repr::Int);
+                let (hit_next, chk_ret) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is_next, then: hit_next, else_: chk_ret });
+
+                self.start(hit_next);
+                self.emit(StmtKind::Assign(
+                    Place::Local(op_l),
+                    RValue::Use(Operand::Const(Const::Int(0))),
+                ));
+                self.terminate(Term::Goto(dispatch_b));
+
+                self.start(chk_ret);
+                let ret_lit = Operand::Const(Const::Str(self.intern("return")));
+                let is_ret = self.rt_call("ts_str_eq", vec![key.clone(), ret_lit], Ty::Bool, Repr::Int);
+                let is_ret = self.into_temp(is_ret, Ty::Bool, Repr::Int);
+                let (hit_ret, chk_throw) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is_ret, then: hit_ret, else_: chk_throw });
+
+                self.start(hit_ret);
+                self.emit(StmtKind::Assign(
+                    Place::Local(op_l),
+                    RValue::Use(Operand::Const(Const::Int(1))),
+                ));
+                self.terminate(Term::Goto(dispatch_b));
+
+                self.start(chk_throw);
+                let throw_lit = Operand::Const(Const::Str(self.intern("throw")));
+                let is_throw = self.rt_call("ts_str_eq", vec![key.clone(), throw_lit], Ty::Bool, Repr::Int);
+                let is_throw = self.into_temp(is_throw, Ty::Bool, Repr::Int);
+                let hit_throw = self.fresh();
+                self.terminate(Term::If { cond: is_throw, then: hit_throw, else_: fb_b });
+
+                self.start(hit_throw);
+                self.emit(StmtKind::Assign(
+                    Place::Local(op_l),
+                    RValue::Use(Operand::Const(Const::Int(2))),
+                ));
+                self.terminate(Term::Goto(dispatch_b));
+            }
+
+            self.start(dispatch_b);
+            let op_val = Operand::Copy(Place::Local(op_l));
+            self.desc_switch(
+                &recv,
+                Some(&Ty::Unknown),
+                fb_b,
+                |_, t| matches!(t, Ty::Gen(..) | Ty::Iter(_)),
+                |b, object, holder| match holder {
+                    Ty::Gen(elem, returned, sent) => {
+                        let caller = b.gen_direct_caller(elem, returned, sent, arg0.is_some())?;
+                        let call_args = match &arg0 {
+                            Some(a) => vec![object, op_val.clone(), a.clone()],
+                            None => vec![object, op_val.clone()],
+                        };
+                        let rv = b.user_call(caller, call_args, Ty::Unknown, Repr::F64);
+                        b.emit(StmtKind::Assign(Place::Local(out), rv));
+                        b.terminate(Term::Goto(join_b));
+                        Ok(())
+                    }
+                    Ty::Iter(elem) => {
+                        let is_next = b.into_temp(
+                            RValue::Binary(BinOp::Eq, op_val.clone(), Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let hit = b.fresh();
+                        b.terminate(Term::If { cond: is_next, then: hit, else_: fb_b });
+                        b.start(hit);
+                        let caller = b.iter_direct_caller(elem);
+                        let rv = b.user_call(caller, vec![object], Ty::Unknown, Repr::F64);
+                        b.emit(StmtKind::Assign(Place::Local(out), rv));
+                        b.terminate(Term::Goto(join_b));
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                },
+            )?;
+            self.terminate(Term::Goto(fb_b));
+
+            self.start(fb_b);
+            let items: Vec<Operand> = arg0.into_iter().collect();
+            let count = Operand::Const(Const::Int(items.len() as i64));
+            let packed_args = self.into_temp(
+                RValue::Array { elem: Ty::Unknown, elem_repr: Repr::F64, items, on_stack: false },
+                Ty::Array(Arc::new(Ty::Unknown)),
+                Repr::F64,
+            );
+            let message = Operand::Const(Const::Str(
+                self.intern(&format!("{} is not a function", call_site_text(&c.callee))),
+            ));
+            let caller = self.any_method_caller()?;
+            let rv = self.user_call(caller, vec![recv, key, packed_args, count, message], Ty::Unknown, Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join_b));
+
+            self.start(join_b);
+            let res = Operand::Copy(Place::Local(out));
+            return Ok(self.convert(RValue::Use(res), Ty::Unknown, Repr::F64, &ty, repr));
+        }
 
         // Evaluate arguments once in source order into `(args_array, argc)`.
         let (packed_args, count) = self.pack_unknown_args(c)?;
@@ -7069,6 +7216,114 @@ impl<'a> Builder<'a> {
         self.swap_in(saved);
         built?;
         Ok(body)
+    }
+
+    /// Outlined cached dispatcher `ts.gen.direct.<N>` for direct generator calls.
+    ///
+    /// Handles 0- or 1-argument `next` (`op == 0`), `return` (`op == 1`), and
+    /// `throw` (`op == 2`) on a boxed `Ty::Gen` without packing a heap `TsArray`.
+    fn gen_direct_caller(
+        &mut self,
+        elem: &Ty,
+        returned: &Ty,
+        sent: &Ty,
+        has_arg: bool,
+    ) -> R<String> {
+        let cache_key = format!("\0gen_direct:{has_arg}:{:?}", (elem, returned, sent));
+        if let Some(name) = self.class_method_callers.get(&cache_key) {
+            return Ok(name.clone());
+        }
+        let name = format!("ts.gen.direct.{}", self.class_method_callers.len());
+        self.class_method_callers.insert(cache_key.clone(), name.clone());
+        let gen_ty = Ty::Gen(Arc::new(elem.clone()), Arc::new(returned.clone()), Arc::new(sent.clone()));
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body.small = true;
+        let obj_l = self.body.new_local(gen_ty, Repr::F64, None);
+        let op_l = self.body.new_local(Ty::Num, Repr::Int, None);
+        self.body.params.extend([obj_l, op_l]);
+        let arg0_l = if has_arg {
+            let l = self.body.new_local(Ty::Unknown, Repr::F64, None);
+            self.body.params.push(l);
+            Some(l)
+        } else {
+            None
+        };
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let built = (|| -> R<()> {
+            let object = Operand::Copy(Place::Local(obj_l));
+            let op = Operand::Copy(Place::Local(op_l));
+            let is_next = self.into_temp(
+                RValue::Binary(BinOp::Eq, op.clone(), Operand::Const(Const::Int(0))),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (hit_next, not_next) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: is_next, then: hit_next, else_: not_next });
+
+            self.start(hit_next);
+            if let Some(arg_l) = arg0_l {
+                let arg0 = Operand::Copy(Place::Local(arg_l));
+                if matches!(sent.inner(), Ty::Never | Ty::Any | Ty::Unknown | Ty::Void) {
+                    self.send_to(object.clone(), arg0, &Ty::Unknown, Repr::F64);
+                } else {
+                    let (rv, t, r) = self.adapt_one(RValue::Use(arg0), Ty::Unknown, sent, Repr::F64);
+                    let val = self.materialise(rv, t.clone(), r);
+                    self.send_to(object.clone(), val, &t, r);
+                }
+            }
+            let call = self.rt_call("ts_gen_next", vec![object.clone()], Ty::Bool, Repr::Int);
+            let res = self.gen_step_unknown(object.clone(), call, elem, returned)?;
+            self.terminate(Term::Return(Some(res)));
+
+            self.start(not_next);
+            let (bits, ops) = if let Some(arg_l) = arg0_l {
+                let arg0 = Operand::Copy(Place::Local(arg_l));
+                self.emit(StmtKind::Dup(arg0.clone()));
+                let bits = self.into_temp(RValue::ToBits(arg0), Ty::Num, Repr::Int);
+                (bits, Operand::Const(Const::ValueOps(Ty::Unknown)))
+            } else {
+                (Operand::Const(Const::Int(0)), Operand::Const(Const::ValueOps(Ty::Undef)))
+            };
+            let call = self.rt_call("ts_gen_resume", vec![object.clone(), op, bits, ops], Ty::Bool, Repr::Int);
+            let res = self.gen_step_unknown(object, call, elem, returned)?;
+            self.terminate(Term::Return(Some(res)));
+            Ok(())
+        })();
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        if let Err(e) = built {
+            self.class_method_callers.remove(&cache_key);
+            return Err(e);
+        }
+        self.extra.push(body);
+        Ok(name)
+    }
+
+    /// Outlined cached dispatcher `ts.iter.direct.<N>` for direct `next()` calls.
+    fn iter_direct_caller(&mut self, elem: &Ty) -> String {
+        let cache_key = format!("\0iter_direct:{elem:?}");
+        if let Some(name) = self.class_method_callers.get(&cache_key) {
+            return name.clone();
+        }
+        let name = format!("ts.iter.direct.{}", self.class_method_callers.len());
+        self.class_method_callers.insert(cache_key, name.clone());
+        let iter_ty = Ty::Iter(Arc::new(elem.clone()));
+        let saved = self.swap_out();
+        self.body = Body::new(name.clone(), (Ty::Unknown, Repr::F64));
+        self.body.small = true;
+        let obj_l = self.body.new_local(iter_ty, Repr::F64, None);
+        self.body.params.push(obj_l);
+        let entry = self.fresh();
+        self.start_entry(entry);
+        let object = Operand::Copy(Place::Local(obj_l));
+        let res = self.iter_step_unknown(object, elem);
+        self.terminate(Term::Return(Some(res)));
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+        name
     }
 
     /// Outlined cached dispatcher `ts.gen.call.<N>` for dynamic `next` / `return` /

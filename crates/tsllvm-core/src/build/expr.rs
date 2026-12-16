@@ -3795,8 +3795,14 @@ impl<'a> Builder<'a> {
         let by_name = self.a.shapes[shape as usize].index_value.is_none();
         let mut non_desc_sources = Vec::new();
         let mut desc_sources = Vec::new();
+        if self.a.slot_of(of, &want).is_some() || self.a.slot_of(of, &Ty::Described).is_some() {
+            non_desc_sources.push(want.clone());
+        }
         for source in sources {
-            let described = self.a.slot_of(of, &source).is_none() && source != want;
+            if source == want {
+                continue;
+            }
+            let described = self.a.slot_of(of, &source).is_none();
             if described {
                 desc_sources.push(source);
             } else {
@@ -3804,7 +3810,19 @@ impl<'a> Builder<'a> {
             }
         }
         for source in non_desc_sources {
-            let is = self.narrow_test(&value, of, &source).unwrap_or(Operand::Const(Const::Bool(false)));
+            let is = if source == want && self.a.slot_of(of, &want).is_none() {
+                self.into_temp(
+                    RValue::DescIs {
+                        value: value.clone(),
+                        ask: crate::mir::DescAsk::Exact(want.clone()),
+                        tag: self.desc_tag(of),
+                    },
+                    Ty::Bool,
+                    Repr::Int,
+                )
+            } else {
+                self.narrow_test(&value, of, &source).unwrap_or(Operand::Const(Const::Bool(false)))
+            };
             let next = self.fresh();
             let adapt = self.fresh();
             self.terminate(Term::If { cond: is, then: adapt, else_: next });
@@ -3820,7 +3838,7 @@ impl<'a> Builder<'a> {
             self.start(next);
         }
         if desc_sources.len() >= 2 {
-            let desc_len = self.cached_described_ids.len();
+            let total_desc_len = (self.cached_described_ids.len() + self.fresh_descs.len()) as i64;
             let desc_tag = self.desc_tag(of);
             let after_desc = self.fresh();
             let held_tag = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
@@ -3845,7 +3863,6 @@ impl<'a> Builder<'a> {
             self.terminate(Term::If { cond: both, then: read_id, else_: after_desc });
             self.start(read_id);
             let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
-            let default_bb = self.fresh();
             let mut arms: Vec<(Const, BlockId)> = Vec::new();
             let mut source_blocks: Vec<Option<BlockId>> = vec![None; desc_sources.len()];
             let mut plan: Vec<(BlockId, Ty)> = Vec::new();
@@ -3861,11 +3878,9 @@ impl<'a> Builder<'a> {
                 )
             };
             let switch_matches: Vec<(i64, usize)> = self
-                .cached_described_ids
-                .iter()
-                .enumerate()
+                .all_described_ids()
                 .filter(|(_, dty)| self.desc_allowed(dty))
-                .filter_map(|(i, dty)| {
+                .filter_map(|(id_val, dty)| {
                     let sidx = desc_sources.iter().position(|source| match source {
                         Ty::Class(c) => matches!(
                             dty,
@@ -3873,7 +3888,7 @@ impl<'a> Builder<'a> {
                         ),
                         other => other == dty,
                     })?;
-                    Some((i as i64, sidx))
+                    Some((id_val, sidx))
                 })
                 .collect();
             for (id_val, sidx) in switch_matches {
@@ -3891,6 +3906,21 @@ impl<'a> Builder<'a> {
                     arms.push((Const::Int(id_val), arm_bb));
                 }
             }
+            let fallback_sources: Vec<Ty> = desc_sources
+                .into_iter()
+                .enumerate()
+                .filter_map(|(sidx, source)| {
+                    if source_blocks[sidx].is_some()
+                        || self.known_desc_id(&source).is_some()
+                        || matches!(source, Ty::Class(_))
+                    {
+                        None
+                    } else {
+                        Some(source)
+                    }
+                })
+                .collect();
+            let default_bb = if fallback_sources.is_empty() { after_desc } else { self.fresh() };
             self.terminate(Term::Switch { scrutinee: id.clone(), arms, default: default_bb });
             for (arm_bb, source) in plan {
                 self.start(arm_bb);
@@ -3899,49 +3929,37 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
             }
-            self.start(default_bb);
-            // Any builder-only (`fresh`) type gets `desc_id >= desc_len`;
-            // guard the fallback chain with a single compare so misses in
-            // `cached_described_ids` exit immediately.
-            let is_fresh = self.into_temp(
-                RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(desc_len as i64))),
-                Ty::Bool,
-                Repr::Int,
-            );
-            let fresh_bb = self.fresh();
-            self.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: after_desc });
-            self.start(fresh_bb);
-            for (sidx, source) in desc_sources.into_iter().enumerate() {
-                if source_blocks[sidx].is_some() && !matches!(source, Ty::Class(_)) {
-                    continue;
-                }
-                let ask = match &source {
-                    Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
-                    other => crate::mir::DescAsk::Exact(other.clone()),
-                };
-                let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: desc_tag }, Ty::Bool, Repr::Int);
-                let next = self.fresh();
-                if by_name && (matches!(source, Ty::Shape(_)) || is_plain_fn(&source)) {
-                    any_boxed = true;
-                    self.terminate(Term::If { cond: is, then: boxed, else_: next });
+            if !fallback_sources.is_empty() {
+                self.start(default_bb);
+                let is_fresh = self.into_temp(
+                    RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(total_desc_len))),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let fresh_bb = self.fresh();
+                self.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: after_desc });
+                self.start(fresh_bb);
+                for source in fallback_sources {
+                    let ask = crate::mir::DescAsk::Exact(source.clone());
+                    let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: desc_tag }, Ty::Bool, Repr::Int);
+                    let next = self.fresh();
+                    if by_name && (matches!(source, Ty::Shape(_)) || is_plain_fn(&source)) {
+                        any_boxed = true;
+                        self.terminate(Term::If { cond: is, then: boxed, else_: next });
+                        self.start(next);
+                        continue;
+                    }
+                    let adapt = self.fresh();
+                    self.terminate(Term::If { cond: is, then: adapt, else_: next });
+                    self.start(adapt);
+                    let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
+                    let (rv, _, _) = self.witness(RValue::Use(got), source, Repr::F64, shape, &want, repr);
+                    self.emit(StmtKind::Assign(Place::Local(out), rv));
+                    self.terminate(Term::Goto(join));
                     self.start(next);
-                    continue;
                 }
-                if let Some(existing) = source_blocks[sidx] {
-                    self.terminate(Term::If { cond: is, then: existing, else_: next });
-                    self.start(next);
-                    continue;
-                }
-                let adapt = self.fresh();
-                self.terminate(Term::If { cond: is, then: adapt, else_: next });
-                self.start(adapt);
-                let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
-                let (rv, _, _) = self.witness(RValue::Use(got), source, Repr::F64, shape, &want, repr);
-                self.emit(StmtKind::Assign(Place::Local(out), rv));
-                self.terminate(Term::Goto(join));
-                self.start(next);
+                self.terminate(Term::Goto(after_desc));
             }
-            self.terminate(Term::Goto(after_desc));
             self.start(after_desc);
         } else {
             for source in desc_sources {
@@ -4297,7 +4315,7 @@ impl<'a> Builder<'a> {
         Ok(body)
     }
 
-    fn can_widen_to_unknown(&self, ty: &Ty) -> bool {
+    pub(in crate::build) fn can_widen_to_unknown(&self, ty: &Ty) -> bool {
         self.can_widen_to_unknown_depth(ty, 0)
     }
 
@@ -4353,7 +4371,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn can_narrow_from_unknown(&self, ty: &Ty) -> bool {
+    pub(in crate::build) fn can_narrow_from_unknown(&self, ty: &Ty) -> bool {
         self.can_narrow_from_unknown_depth(ty, 0)
     }
 
@@ -4954,7 +4972,7 @@ impl<'a> Builder<'a> {
         let out = self.temp(want.clone(), repr);
         let join = self.fresh();
         let tag = self.desc_tag(of);
-        let desc_len = self.cached_described_ids.len() as i64;
+        let desc_len = (self.cached_described_ids.len() + self.fresh_descs.len()) as i64;
         let direct_hit = self.fresh();
         let mut switch_arms: Vec<(Const, BlockId)> = Vec::new();
         let mut adapt_plan: Vec<(BlockId, Ty, crate::ty::FnTy)> = Vec::new();
@@ -4962,8 +4980,13 @@ impl<'a> Builder<'a> {
         let mut fresh_erased: Vec<Ty> = Vec::new();
         let mut fresh_direct: Vec<Ty> = Vec::new();
         let mut seen_ids: HashSet<i64> = HashSet::default();
+        let erased_sig = crate::ty::FnTy::any_fn_with_this();
+        // Only route through `ts.fn.to_erased` when the target already has the
+        // erased ABI; otherwise emit a single direct `fn_adapter` per source so
+        // calls never pay for double-wrapping, rest-array boxing, and unboxing.
         let use_erased = !target.construct
             && sources.len() > 4
+            && crate::ty::fn_abi_same(&erased_sig, target, self.a.target)
             && self.can_target_from_erased(target);
         let mut adapt_erased: Option<BlockId> = None;
         for source in sources {
@@ -4971,7 +4994,7 @@ impl<'a> Builder<'a> {
             let erasable = use_erased
                 && self.can_erase_fn(signature)
                 && !self.shares_copied_container(signature, target);
-            if let Some(&id_val) = self.cached_described_index.get(&source) {
+            if let Some(id_val) = self.known_desc_id(&source) {
                 if seen_ids.insert(id_val) {
                     if erasable {
                         let b = *adapt_erased.get_or_insert_with(|| self.fresh());
@@ -4991,7 +5014,7 @@ impl<'a> Builder<'a> {
         }
         if has_foreign {
             for direct in std::iter::once(want.clone()).chain(abi_same) {
-                if let Some(&id_val) = self.cached_described_index.get(&direct) {
+                if let Some(id_val) = self.known_desc_id(&direct) {
                     if seen_ids.insert(id_val) {
                         switch_arms.push((Const::Int(id_val), direct_hit));
                     }
@@ -5130,7 +5153,6 @@ impl<'a> Builder<'a> {
         }
         if let Some(erased_bb) = adapt_erased {
             self.start(erased_bb);
-            let erased_sig = crate::ty::FnTy::any_fn_with_this();
             let erased_ty = Ty::Fn(Arc::new(erased_sig.clone()));
             let unk = if *of == Ty::Unknown {
                 value.clone()
@@ -5284,66 +5306,23 @@ impl<'a> Builder<'a> {
         let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
         let mut arms: Vec<(Const, BlockId)> = Vec::new();
         let mut plan: Vec<(BlockId, Ty)> = Vec::new();
-        let matched: Vec<(usize, Ty)> = self
-            .described_ids_slice()
-            .iter()
-            .enumerate()
+        let matched: Vec<(i64, Ty)> = self
+            .all_described_ids()
             .filter(|(_, ty)| self.desc_allowed(ty) && admits(self, ty))
             .map(|(i, ty)| (i, ty.clone()))
             .collect();
-        for (i, ty) in matched {
+        for (id_val, ty) in matched {
             let b = self.fresh();
-            arms.push((Const::Int(i as i64), b));
+            arms.push((Const::Int(id_val), b));
             plan.push((b, ty));
         }
-        let desc_len = self.cached_described_ids.len() as i64;
-        let fresh_matched: Vec<Ty> = self
-            .fresh_descs
-            .iter()
-            .filter(|ty| self.desc_allowed(ty) && admits(self, ty))
-            .cloned()
-            .collect();
-        let switch_default = if fresh_matched.is_empty() { default } else { self.fresh() };
-        self.terminate(Term::Switch { scrutinee: id.clone(), arms, default: switch_default });
+        self.terminate(Term::Switch { scrutinee: id, arms, default });
         for (b, ty) in plan {
             self.start(b);
             let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
             let raw = self.into_temp(raw, ty.clone(), Repr::F64);
             arm(self, raw, &ty)?;
             self.terminate(Term::Goto(join));
-        }
-        if !fresh_matched.is_empty() {
-            self.start(switch_default);
-            let is_fresh = self.into_temp(
-                RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(desc_len))),
-                Ty::Bool,
-                Repr::Int,
-            );
-            let fresh_bb = self.fresh();
-            self.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: default });
-            self.start(fresh_bb);
-            let desc_tag = of.map_or_else(|| self.desc_tag(&Ty::Unknown), |o| self.desc_tag(o));
-            for ty in fresh_matched {
-                let is = self.into_temp(
-                    RValue::DescIs {
-                        value: value.clone(),
-                        ask: crate::mir::DescAsk::Exact(ty.clone()),
-                        tag: desc_tag,
-                    },
-                    Ty::Bool,
-                    Repr::Int,
-                );
-                let hit = self.fresh();
-                let next = self.fresh();
-                self.terminate(Term::If { cond: is, then: hit, else_: next });
-                self.start(hit);
-                let raw = RValue::SumGet { value: value.clone(), ty: ty.clone(), slot: crate::ty::SumSlot::Desc };
-                let raw = self.into_temp(raw, ty.clone(), Repr::F64);
-                arm(self, raw, &ty)?;
-                self.terminate(Term::Goto(join));
-                self.start(next);
-            }
-            self.terminate(Term::Goto(default));
         }
         self.start(default);
         Ok(())
@@ -6180,7 +6159,7 @@ impl<'a> Builder<'a> {
                         {
                             continue;
                         }
-                        if let Some(&id_val) = self.cached_described_index.get(&cand) {
+                        if let Some(id_val) = self.known_desc_id(&cand) {
                             if seen_ids.insert(id_val) {
                                 arms.push((Const::Int(id_val), yes_bb));
                             }
@@ -6196,7 +6175,7 @@ impl<'a> Builder<'a> {
                     }
                     if !fresh.is_empty() {
                         self.start(default_bb);
-                        let desc_len = self.cached_described_ids.len() as i64;
+                        let desc_len = (self.cached_described_ids.len() + self.fresh_descs.len()) as i64;
                         let is_fresh = self.into_temp(
                             RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(desc_len))),
                             Ty::Bool,
