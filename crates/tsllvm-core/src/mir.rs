@@ -78,6 +78,12 @@ pub fn absent_witness(view: u32) -> String {
     format!("vt.{view}.undefined")
 }
 
+/// The table `ts.view.<view>` answers when unwrapping a witness over a
+/// `Record<string, unknown>` (`TsMap`).
+pub fn record_witness(view: u32) -> String {
+    format!("vt.{view}.Record_string__unknown_")
+}
+
 /// A function body. Methods, lambdas and the module's top level are all one of
 /// these; nothing about the CFG cares which it came from.
 #[derive(Clone, Debug)]
@@ -2882,6 +2888,14 @@ pub fn reachable_bodies(bodies: &[Body], input: &ReachInput<'_>) -> Reached {
             }
             if let Some(&view) = view_by_sym.get(name.as_str()) {
                 push_sym(absent_witness(view), &mut live, &mut queue);
+                let rec = record_witness(view);
+                if input.witnesses.contains_key(&rec) {
+                    push_sym(rec, &mut live, &mut queue);
+                }
+                let unk = format!("vt.{view}.unknown");
+                if input.witnesses.contains_key(&unk) {
+                    push_sym(unk, &mut live, &mut queue);
+                }
                 if let Some(arms) = input.views.get(&view) {
                     for arm in arms {
                         let table_sym = arm.table.trim_start_matches('@');

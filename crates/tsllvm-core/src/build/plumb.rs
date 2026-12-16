@@ -51,6 +51,7 @@ impl<'a> Builder<'a> {
             deferred_ctor_unboxers: Vec::new(),
             any_method_caller: None,
             any_call_fallback: None,
+            any_key_callers: HashMap::default(),
             class_method_callers: HashMap::default(),
             desc_rest_getters: HashMap::default(),
             desc_member_getters: HashMap::default(),

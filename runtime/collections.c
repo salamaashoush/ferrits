@@ -2074,54 +2074,111 @@ void tsi_map_persist(TsMap *m) {
   if (m->symbols) tsi_map_persist(m->symbols);
 }
 
+// Whether a `TS_OBJ_PLAIN` layout with `kind` can participate in a collectable
+// cycle. Once any non-constructor function has had a dynamic property attached
+// at runtime, fall back conservatively for numbered layouts.
+static inline int plain_may_cycle(uint32_t kind) {
+  if (kind & TS_TRACED) return 1;
+  if (__builtin_expect(__atomic_load_n(&tsi_dyn_fn_mutated, __ATOMIC_RELAXED) != 0, 0)
+      && (TS_KIND_TAG(kind) != 0 || (tsi_trace_count > 0 && tsi_trace_table[0].release != NULL)))
+    return 1;
+  return 0;
+}
+
 // Whether a value `val` stored under `ops` can participate in a collectable
 // cycle (now or after future mutation). Mutable containers (`TsMap`, traced
-// `TsArray`), witnesses/boxes (`TS_OBJ_IFACE`, `TS_OBJ_DESC`), and `TS_TRACED`
-// objects return 1; primitives, strings, immortal/persistent values, and
-// acyclic `TS_OBJ_PLAIN` layouts return 0.
-static inline int val_may_cycle(const TsElemOps *ops, void *val) {
-  if (!ops || ops->child == TS_CHILD_NONE || !val || val == tsi_null) return 0;
-  if (ops->any == TSI_ANY_UNKNOWN && tsi_unknown_ready()) {
+// `TsArray`) and `TS_TRACED` objects return 1; witnesses/boxes (`TS_OBJ_IFACE`,
+// `TS_OBJ_DESC`) unwrap up to `depth < 4` to inspect their wrapped value;
+// primitives, strings, immortal/persistent values, and acyclic `TS_OBJ_PLAIN`
+// layouts return 0.
+static inline int val_may_cycle_at(const TsElemOps *ops, void *val, int depth) {
+  for (; depth < 4; depth++) {
+    if (!ops || ops->child == TS_CHILD_NONE || !val || val == tsi_null) return 0;
+    if (ops->any == TSI_ANY_UNKNOWN && tsi_unknown_ready()) {
 #if TSI_NUM_INLINE
-    if ((uintptr_t)val & TSI_NUM_MARK) return 0;
+      if ((uintptr_t)val & TSI_NUM_MARK) return 0;
 #endif
-    const int slot = tsi_unknown_slot[(uintptr_t)val & 7];
-    if (slot == TSI_UNK_STR || slot == TSI_UNK_NUM || slot == TSI_UNK_BOOL || slot == TSI_UNK_NULL)
+      const int slot = tsi_unknown_slot[(uintptr_t)val & 7];
+      if (slot == TSI_UNK_STR || slot == TSI_UNK_NUM || slot == TSI_UNK_BOOL || slot == TSI_UNK_NULL)
+        return 0;
+      void *bare = (void *)((uintptr_t)val & ~(uintptr_t)7);
+      if (!bare) return 0;
+      if (slot == TSI_UNK_REC) {
+        return tsi_rc_read(&((TsCounted *)bare)->rc) > 0;
+      }
+      if (slot == TSI_UNK_ARR) {
+        const TsArray *a = (const TsArray *)bare;
+        return tsi_rc_read(&a->rc) > 0
+               && (((uint32_t)a->kind & (TS_TRACED | TS_ARRAY_VIEW)) != 0);
+      }
+      if (slot == TSI_UNK_DESC) {
+        TsHeader *h = ts_header(bare);
+        if (tsi_rc_read(&h->rc) <= 0) return 0;
+        const uint32_t kind = (uint32_t)h->kind;
+        const uint32_t tag = kind & TS_KIND_MASK;
+        if (tag == TS_OBJ_PLAIN) return plain_may_cycle(kind);
+        if (tag == TS_OBJ_DESC) {
+          int64_t id;
+          void *held;
+          memcpy(&id, bare, sizeof id);
+          memcpy(&held, (const char *)bare + 8, sizeof held);
+          ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+          val = held;
+          continue;
+        }
+        if (tag == TS_OBJ_IFACE) {
+          const TsIface *w = (const TsIface *)(const void *)bare;
+          ops = (const TsElemOps *)w->vt[0];
+          val = w->data;
+          continue;
+        }
+        TsCounted *inner = tsi_child_of(val, ops->child);
+        if (!inner || tsi_rc_read(&inner->rc) <= 0) return 0;
+        const uint32_t ik = (uint32_t)inner->kind;
+        const uint32_t itag = ik & TS_KIND_MASK;
+        if (ik & TS_TRACED) return 1;
+        if (itag == TS_OBJ_MAP) return 1;
+        if (itag == TS_OBJ_PLAIN) return plain_may_cycle(ik);
+        if (itag == TS_OBJ_IFACE) {
+          const TsIface *w = (const TsIface *)(const void *)((const char *)inner + TS_HDR);
+          ops = (const TsElemOps *)w->vt[0];
+          val = w->data;
+          continue;
+        }
+        return tsi_traceable(inner);
+      }
       return 0;
-    void *bare = (void *)((uintptr_t)val & ~(uintptr_t)7);
-    if (!bare) return 0;
-    if (slot == TSI_UNK_REC) {
-      return tsi_rc_read(&((TsCounted *)bare)->rc) > 0;
     }
-    if (slot == TSI_UNK_ARR) {
-      const TsArray *a = (const TsArray *)bare;
-      return tsi_rc_read(&a->rc) > 0
-             && (((uint32_t)a->kind & (TS_TRACED | TS_ARRAY_VIEW)) != 0);
+    TsCounted *c = tsi_child_of(val, ops->child);
+    if (!c || tsi_rc_read(&c->rc) <= 0) return 0;
+    const uint32_t kind = (uint32_t)c->kind;
+    const uint32_t tag = kind & TS_KIND_MASK;
+    if (kind & TS_TRACED) return 1;
+    if (tag == TS_OBJ_MAP) return 1;
+    if (tag == TS_OBJ_PLAIN) return plain_may_cycle(kind);
+    if (tag == TS_OBJ_IFACE) {
+      const TsIface *w = (const TsIface *)(const void *)((const char *)c + TS_HDR);
+      ops = (const TsElemOps *)w->vt[0];
+      val = w->data;
+      continue;
     }
-    if (slot == TSI_UNK_DESC) {
-      TsHeader *h = ts_header(bare);
-      if (tsi_rc_read(&h->rc) <= 0) return 0;
-      const uint32_t kind = (uint32_t)h->kind;
-      if ((kind & TS_KIND_MASK) == TS_OBJ_PLAIN) return (kind & TS_TRACED) != 0;
-      TsCounted *inner = tsi_child_of(val, ops->child);
-      if (!inner || tsi_rc_read(&inner->rc) <= 0) return 0;
-      const uint32_t ik = (uint32_t)inner->kind;
-      const uint32_t itag = ik & TS_KIND_MASK;
-      if (ik & TS_TRACED) return 1;
-      if (itag == TS_OBJ_MAP) return 1;
-      if (itag == TS_OBJ_PLAIN) return 0;
-      return tsi_traceable(inner);
+    if (tag == TS_OBJ_DESC) {
+      const char *box = (const char *)c + TS_HDR;
+      int64_t id;
+      void *held;
+      memcpy(&id, box, sizeof id);
+      memcpy(&held, box + 8, sizeof held);
+      ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+      val = held;
+      continue;
     }
-    return 0;
+    return tsi_traceable(c);
   }
-  TsCounted *c = tsi_child_of(val, ops->child);
-  if (!c || tsi_rc_read(&c->rc) <= 0) return 0;
-  const uint32_t kind = (uint32_t)c->kind;
-  const uint32_t tag = kind & TS_KIND_MASK;
-  if (kind & TS_TRACED) return 1;
-  if (tag == TS_OBJ_MAP) return 1;
-  if (tag == TS_OBJ_PLAIN) return 0;
-  return tsi_traceable(c);
+  return 1;
+}
+
+static inline int val_may_cycle(const TsElemOps *ops, void *val) {
+  return val_may_cycle_at(ops, val, 0);
 }
 
 static inline void map_mark_traced_val(TsMap *m, const TsElemOps *ops, void *val) {

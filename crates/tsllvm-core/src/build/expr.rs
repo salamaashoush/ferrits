@@ -3809,6 +3809,7 @@ impl<'a> Builder<'a> {
                 non_desc_sources.push(source);
             }
         }
+        let handled_non_desc: HashSet<Ty> = non_desc_sources.iter().cloned().collect();
         for source in non_desc_sources {
             let is = if source == want && self.a.slot_of(of, &want).is_none() {
                 self.into_temp(
@@ -3910,10 +3911,9 @@ impl<'a> Builder<'a> {
                 .into_iter()
                 .enumerate()
                 .filter_map(|(sidx, source)| {
-                    if source_blocks[sidx].is_some()
-                        || self.known_desc_id(&source).is_some()
-                        || matches!(source, Ty::Class(_))
-                    {
+                    if matches!(source, Ty::Class(_)) {
+                        Some(source)
+                    } else if source_blocks[sidx].is_some() || self.known_desc_id(&source).is_some() {
                         None
                     } else {
                         Some(source)
@@ -3940,7 +3940,10 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: after_desc });
                 self.start(fresh_bb);
                 for source in fallback_sources {
-                    let ask = crate::mir::DescAsk::Exact(source.clone());
+                    let ask = match &source {
+                        Ty::Class(c) => crate::mir::DescAsk::Class(c.clone()),
+                        other => crate::mir::DescAsk::Exact(other.clone()),
+                    };
                     let is = self.into_temp(RValue::DescIs { value: value.clone(), ask, tag: desc_tag }, Ty::Bool, Repr::Int);
                     let next = self.fresh();
                     if by_name && (matches!(source, Ty::Shape(_)) || is_plain_fn(&source)) {
@@ -4084,6 +4087,36 @@ impl<'a> Builder<'a> {
             any_boxed = true;
             self.terminate(Term::If { cond: is_sym, then: boxed, else_: not_sym });
             self.start(not_sym);
+        }
+        // A direct `Ty::Iface(other)` member of a `Ty::Sum` may wrap an
+        // underlying runtime value (such as a `Record<string, unknown>` or
+        // class) that satisfies `want` even when `other` does not statically
+        // satisfy `shape` (e.g. Effect's `Primitive | Effect | Yield` narrowed
+        // to `Primitive`). Unwrap it to `Ty::Unknown` and delegate to
+        // `unbox_interface(Ty::Unknown -> want)` so valid receivers succeed and
+        // invalid ones still trap with `ts_unknown_cast`.
+        if matches!(of, Ty::Sum(_))
+            && let Some(members) = self.a.tagged_members(of).map(|ms| ms.to_vec())
+        {
+            for member in members {
+                if !matches!(member, Ty::Iface(other) if other != shape)
+                    || handled_non_desc.contains(&member)
+                    || !self.can_widen_to_unknown(&member)
+                {
+                    continue;
+                }
+                let is = self.narrow_test(&value, of, &member).unwrap_or(Operand::Const(Const::Bool(false)));
+                let (adapt, next) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: is, then: adapt, else_: next });
+                self.start(adapt);
+                let got = self.tagged_member_read(of, &member, value.clone(), Repr::F64);
+                let (unk_rv, unk_ty, unk_r) = self.convert(RValue::Use(got), member, Repr::F64, &Ty::Unknown, Repr::F64);
+                let unk = self.materialise(unk_rv, unk_ty, unk_r);
+                let (rv, _, _) = self.unbox_interface(unk, &Ty::Unknown, shape, repr);
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(next);
+            }
         }
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
@@ -4981,12 +5014,8 @@ impl<'a> Builder<'a> {
         let mut fresh_direct: Vec<Ty> = Vec::new();
         let mut seen_ids: HashSet<i64> = HashSet::default();
         let erased_sig = crate::ty::FnTy::any_fn_with_this();
-        // Only route through `ts.fn.to_erased` when the target already has the
-        // erased ABI; otherwise emit a single direct `fn_adapter` per source so
-        // calls never pay for double-wrapping, rest-array boxing, and unboxing.
         let use_erased = !target.construct
             && sources.len() > 4
-            && crate::ty::fn_abi_same(&erased_sig, target, self.a.target)
             && self.can_target_from_erased(target);
         let mut adapt_erased: Option<BlockId> = None;
         for source in sources {

@@ -1293,6 +1293,9 @@ impl<'a> Builder<'a> {
             let fields = self.a.shapes[shape as usize].fields.clone();
             let owner = FieldOwner::Shape(shape);
             for (index, field) in fields.iter().enumerate() {
+                if field.name.starts_with("__get_") || field.name.starts_with("__set_") {
+                    continue;
+                }
                 let fname = Operand::Const(Const::Str(self.intern(&field.name)));
                 let same = self.rt_call("ts_str_eq", vec![key.clone(), fname], Ty::Bool, Repr::Int);
                 let same = self.into_temp(same, Ty::Bool, Repr::Int);
@@ -1305,6 +1308,13 @@ impl<'a> Builder<'a> {
                             Place::Field { base: object, index: index as u32, owner: owner.clone() },
                             RValue::Use(held_val),
                         ));
+                        let mark = self.rt_call(
+                            "ts_obj_mark_traced",
+                            vec![Operand::Copy(Place::Local(object)), value.clone()],
+                            Ty::Void,
+                            Repr::Int,
+                        );
+                        self.emit(StmtKind::Eval(mark));
                         self.terminate(Term::Return(None));
                     }
                     Err(_) => {

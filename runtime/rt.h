@@ -792,6 +792,9 @@ typedef struct TsTraceEntry {
   uint32_t field_count;
 } TsTraceEntry;
 
+extern const TsTraceEntry tsi_trace_table[];
+extern const int32_t tsi_trace_count;
+
 // The count of a child, or null where the walk cannot follow it.
 static inline TsCounted *tsi_child_of(void *p, int32_t child) {
   if (!p || child == TS_CHILD_NONE) return NULL;
@@ -1215,6 +1218,8 @@ void *tsi_unknown_desc(void *v, int64_t id);
 // Mapping from `TS_OBJ_PLAIN` layout id (bits 8..26 of `TsHeader.kind`) to
 // `desc_id` (`-1` when not inlineable). Non-native classes and unique shapes
 // travel directly under `TSI_UNK_DESC` with zero 16-byte wrapper allocation.
+extern const TsElemOps *const tsi_desc_ops[];
+extern const int32_t tsi_desc_count;
 extern const int64_t tsi_layout_to_desc[];
 extern const int32_t tsi_layout_to_desc_count;
 static inline void tsi_desc_unpack(void *bare, int64_t *id, void **held) {
@@ -1366,6 +1371,8 @@ int32_t ts_share_mark(void *p);
 int32_t ts_share_head(void *p);
 void ts_share_value(void *p, void (*f)(void *));
 int32_t ts_obj_release(void *p);
+extern int32_t tsi_dyn_fn_mutated;
+void ts_obj_mark_traced(void *obj, void *val);
 void *ts_closure_new(void *code, void *env);
 
 // A witness: a value and the table of its methods bound to it.
@@ -1397,6 +1404,7 @@ void *ts_iface_identity(void *w);
 void *ts_unknown_identity(void *p);
 void *ts_iface_value(void *w);
 int32_t ts_iface_is_wrapped(void *w);
+int32_t ts_iface_unwrap(void *w, void **out);
 void ts_iface_drop(void *p);
 extern const TsElemOps ts_elem_iface;
 void ts_closure_drop(void *p);

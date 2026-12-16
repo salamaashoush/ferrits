@@ -29,6 +29,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_closure_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_box_drop", "void", &["ptr"], Flag::NOUNWIND),
     rt("ts_obj_release", "i32", &["ptr"], Flag::NOUNWIND).own(Own::READS),
+    rt("ts_obj_mark_traced", "void", &["ptr", "ptr"], Flag::NOUNWIND).own(Own::READS),
     rt("ts_free", "void", &["ptr", "i64"], Flag::NOUNWIND),
     rt("ts_alloc", "ptr", &["i64"], Flag::NOUNWIND),
     rt("ts_region_new", "ptr", &[], Flag::NOUNWIND).own(Own::READS),
@@ -146,6 +147,7 @@ pub(super) static MEMBERS: &[Rt] = &[
     rt("ts_unknown_identity", "ptr", &["ptr"], Flag::NOUNWIND),
     rt("ts_iface_value", "ptr", &["ptr"], Flag::NONE),
     rt("ts_iface_is_wrapped", "i32", &["ptr"], Flag::NOUNWIND),
+    rt("ts_iface_unwrap", "i32", &["ptr", "ptr"], Flag::NOUNWIND),
     rt("ts_iface_drop", "void", &["ptr"], Flag::NOUNWIND),
     // A tagged value compared with one of its members, for the two members
     // whose equality is not their pointer's: a string compares by content and

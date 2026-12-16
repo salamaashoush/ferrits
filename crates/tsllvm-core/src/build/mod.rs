@@ -329,6 +329,8 @@ pub(in crate::build) enum DeferredHelper {
     UnknownFnCall { name: String, n_pos: usize },
     DescClassCall { name: String, prop: String },
     AnyMethodCaller { name: String },
+    AnyKeyCaller { name: String, prop: String, n_pos: usize },
+    AnyMethodPosCaller { name: String, n_pos: usize },
     DescHasField { name: String, prop: String, of: Ty },
     UnknownAsSum { name: String, sum: u32 },
     LayoutReader { name: String, shape: u32, document: bool },
@@ -376,6 +378,8 @@ impl DeferredHelper {
             | DeferredHelper::UnknownFnCall { name, .. }
             | DeferredHelper::DescClassCall { name, .. }
             | DeferredHelper::AnyMethodCaller { name, .. }
+            | DeferredHelper::AnyKeyCaller { name, .. }
+            | DeferredHelper::AnyMethodPosCaller { name, .. }
             | DeferredHelper::DescHasField { name, .. }
             | DeferredHelper::UnknownAsSum { name, .. }
             | DeferredHelper::LayoutReader { name, .. }
@@ -636,6 +640,9 @@ pub struct Builder<'a> {
     /// Outlined closed-world class-method dispatcher for `any[k](...)` calls.
     any_method_caller: Option<String>,
     any_call_fallback: Option<String>,
+    /// Outlined constant-key positional dispatchers `ts.any.call_key.<N>.<n_pos>.<js>`
+    /// keyed by `(prop, n_pos, js_nullable)`.
+    any_key_callers: HashMap<(String, usize, bool), String>,
     class_method_callers: HashMap<String, String>,
     /// Shared overflow-dict fallback helpers for described member reads,
     /// keyed by mode (`0` = already described, `1` = unknown -> undef, `2` = unknown -> runtime).

@@ -1709,6 +1709,54 @@ impl<'a> Builder<'a> {
                 }
             }
             let Some(decl) = self.method_decls.get(&symbol).cloned() else {
+                // Builtin class methods (such as `Error.prototype.toString`) have
+                // no user AST body; calling them detached with `undefined` as
+                // `this` throws a `TypeError` as Node does.
+                let owner = self.a.classes.iter().find_map(|(cname, ci)| {
+                    ci.methods
+                        .iter()
+                        .find(|(_, sig)| sig.ll_name == symbol)
+                        .map(|(_, sig)| (cname.clone(), sig.clone()))
+                });
+                if let Some((cname, mut sig)) = owner {
+                    sig.ll_name = format!("{symbol}.detached");
+                    let raw = sig.ll_name.trim_start_matches('@').to_string();
+                    self.body = Body::new(raw, (sig.ret.clone(), sig.ret_repr));
+                    self.body.self_class = Some(cname.clone());
+                    self.vars.clear();
+                    self.loops.clear();
+                    self.labels.clear();
+                    self.unwind.clear();
+                    self.unwind_entry.clear();
+                    let this = self.body.new_local(Ty::Class(cname), Repr::F64, Some("this".into()));
+                    self.body.params.push(this);
+                    for (i, t) in sig.params.iter().enumerate() {
+                        let repr = sig.param_repr.get(i).copied().unwrap_or(Repr::F64);
+                        let l = self.body.new_local(t.clone(), repr, Some(format!("p{i}")));
+                        self.body.params.push(l);
+                    }
+                    if sig.takes_argc() {
+                        let l = self.body.new_local(Ty::Num, Repr::Int, Some("argc".into()));
+                        self.body.params.push(l);
+                        self.body.argc = Some(l);
+                    }
+                    let entry = self.fresh();
+                    self.reachable.clear();
+                    self.start_entry(entry);
+                    let rv = self.rt_call(
+                        "ts_require_property_receiver",
+                        vec![Operand::Const(Const::Undef)],
+                        Ty::Void,
+                        Repr::Int,
+                    );
+                    self.emit(StmtKind::Eval(rv));
+                    self.terminate(Term::Unreachable);
+                    out.push(std::mem::replace(
+                        &mut self.body,
+                        Body::new(String::new(), (Ty::Void, Repr::Int)),
+                    ));
+                    continue;
+                }
                 return err(self.file, self.span, format!("`{symbol}` has no body to run without a receiver"));
             };
             let Some(fbody) = &decl.def.value.body else { continue };
@@ -3180,10 +3228,41 @@ impl<'a> Builder<'a> {
             && let Some(l) = this_local
         {
             let dt = self.body.locals[l as usize].ty.clone();
-            let can_box = self.a.tagged_member_of(&Ty::Unknown, dt.inner()).is_some()
-                || matches!(dt.inner(), Ty::Unknown | Ty::Any | Ty::Iface(_) | Ty::Sum(_))
-                || self.a.described.contains(dt.inner());
-            if dt != Ty::Undef && dt != Ty::Void && dt != Ty::Never && can_box {
+            if dt == Ty::Undef
+                && let Some(dst_this) = dst.this_param.as_deref()
+                && let Ty::Iface(view) = dst_this.inner()
+                && self.a.slot_of(&Ty::Unknown, &Ty::Described).is_some()
+            {
+                let raw = Operand::Copy(Place::Local(l));
+                let absent = self.into_temp(
+                    RValue::Binary(BinOp::Eq, raw.clone(), Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (skip, present) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: absent, then: skip, else_: present });
+                self.start(present);
+                self.ensure_views(*view);
+                let iface_ty = Ty::Iface(*view);
+                let viewed = self.into_temp(
+                    RValue::ViewOf { value: raw, view: *view },
+                    iface_ty.clone(),
+                    Repr::F64,
+                );
+                let (boxed_rv, _, _) =
+                    self.convert(RValue::Use(viewed), iface_ty, Repr::F64, &Ty::Unknown, Repr::F64);
+                let boxed_this = self.materialise(boxed_rv, Ty::Unknown, Repr::F64);
+                let set_t = self.rt_call(
+                    "ts_method_this_set",
+                    vec![callee.clone(), boxed_this],
+                    Ty::Void,
+                    Repr::Int,
+                );
+                self.emit(StmtKind::Eval(set_t));
+                self.terminate(Term::Goto(skip));
+                self.start(skip);
+                stashed_this = true;
+            } else if dt != Ty::Undef && dt != Ty::Void && dt != Ty::Never && self.can_widen_to_unknown(&dt) {
                 let raw = Operand::Copy(Place::Local(l));
                 if matches!(dt, Ty::Any)
                     || matches!(&dt, Ty::Opt(inner, _) if matches!(**inner, Ty::Any))

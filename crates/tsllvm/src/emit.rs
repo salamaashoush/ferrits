@@ -3392,12 +3392,21 @@ impl<'a> Emitter<'a> {
         self.rt_used("ts_alloc");
         self.rt_used("ts_obj_dup");
         self.rt_used("ts_view_missing");
-        self.rt_used("ts_iface_identity");
-        let mut out = format!("\ndefine internal ptr @ts.view.{view}(ptr %p) #0 {{\nentry:\n");
+        self.rt_used("ts_iface_unwrap");
+        let rec_sym = crate::mir::record_witness(view);
+        let has_rec = self.witnesses.contains_key(&rec_sym);
+        if has_rec {
+            self.rt_used("ts_map_dup");
+        }
+        let unk_sym = format!("vt.{view}.unknown");
+        let has_unk = self.witnesses.contains_key(&unk_sym);
+        let unk_dup = if has_unk { self.tagged_retain(&Ty::Unknown) } else { None };
+        let has_unk = has_unk && unk_dup.is_some();
+        let mut out = format!("\ndefine internal ptr @ts.view.{view}(ptr %p) #0 {{\nentry:\n  %slot = alloca ptr\n");
         // No object is the view of `undefined`, the way a method called off
         // its object reads `this`: a body that never reads through it runs,
         // and one that does is in that table's entry, which throws.
-        out.push_str("  %isnull = icmp eq ptr %p, null\n  br i1 %isnull, label %none, label %read\nnone:\n  br label %make\nread:\n");
+        out.push_str("  %isnull = icmp eq ptr %p, null\n  br i1 %isnull, label %none, label %chk_tag\nnone:\n  br label %make\nchk_tag:\n  %pi = ptrtoint ptr %p to i64\n  %ptag = and i64 %pi, 7\n  %is_tagged = icmp ne i64 %ptag, 0\n  br i1 %is_tagged, label %unwrap, label %read\nread:\n");
         out.push_str("  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  %k = load i32, ptr %kp\n");
         out.push_str("  %kind = and i32 %k, 255\n  %id0 = lshr i32 %k, 8\n  %id = and i32 %id0, 524287\n");
         let _ = write!(out, "  %isw = icmp eq i32 %kind, {TS_OBJ_IFACE}\n  br i1 %isw, label %wit, label %lay\n");
@@ -3422,11 +3431,28 @@ impl<'a> Emitter<'a> {
             "wit:\n  %same = icmp eq i32 %id, {view}\n  br i1 %same, label %self, label %witsw\nwitsw:\n  switch i32 %id, label %unwrap [{}]\n",
             wit_arms.join(" ")
         );
+        let miss_label = if has_unk { "%lay.miss" } else { "%missing" };
+        let non_plain_label = if has_rec { "%unwrap.chk_rec" } else { miss_label };
         let _ = write!(out,
-            "unwrap:\n  %inner = call ptr @ts_iface_identity(ptr %p)\n  %inull = icmp eq ptr %inner, null\n  br i1 %inull, label %missing, label %unwrap.read\nunwrap.read:\n  %ikp = getelementptr inbounds i8, ptr %inner, i64 -4\n  %ik = load i32, ptr %ikp\n  %ikind = and i32 %ik, 255\n  %iplain = icmp eq i32 %ikind, {TS_OBJ_PLAIN}\n  br i1 %iplain, label %unwrap.lay, label %missing\nunwrap.lay:\n  %iid0 = lshr i32 %ik, 8\n  %iid = and i32 %iid0, 524287\n  br label %lay\n"
+            "unwrap:\n  %ukind = call i32 @ts_iface_unwrap(ptr %p, ptr %slot)\n  %inner = load ptr, ptr %slot\n  %iplain = icmp eq i32 %ukind, 1\n  br i1 %iplain, label %unwrap.lay, label {non_plain_label}\nunwrap.lay:\n  %ikp = getelementptr inbounds i8, ptr %inner, i64 -4\n  %ik = load i32, ptr %ikp\n  %iid0 = lshr i32 %ik, 8\n  %iid = and i32 %iid0, 524287\n  br label %lay\n"
         );
+        if has_rec {
+            let _ = write!(out,
+                "unwrap.chk_rec:\n  %irec = icmp eq i32 %ukind, 2\n  br i1 %irec, label %unwrap.rec, label {miss_label}\nunwrap.rec:\n  call void @ts_map_dup(ptr %inner)\n  %rw = call ptr @ts_alloc(i64 {})\n  store ptr %inner, ptr %rw\n  %rtp = getelementptr inbounds %TsIface, ptr %rw, i32 0, i32 1\n  store ptr @{rec_sym}, ptr %rtp\n  %rwk = getelementptr inbounds i8, ptr %rw, i64 -4\n  store i32 {}, ptr %rwk\n  ret ptr %rw\n",
+                self.iface_size(),
+                TS_OBJ_IFACE | (view << 8)
+            );
+        }
+        if has_unk {
+            let dup = unk_dup.as_deref().unwrap();
+            let _ = write!(out,
+                "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %missing\nunwrap.unk:\n  call void @{dup}(ptr %p)\n  %uw = call ptr @ts_alloc(i64 {})\n  store ptr %p, ptr %uw\n  %utp = getelementptr inbounds %TsIface, ptr %uw, i32 0, i32 1\n  store ptr @{unk_sym}, ptr %utp\n  %uwk = getelementptr inbounds i8, ptr %uw, i64 -4\n  store i32 {}, ptr %uwk\n  ret ptr %uw\n",
+                self.iface_size(),
+                TS_OBJ_IFACE | (view << 8)
+            );
+        }
         let _ = write!(out,
-            "lay:\n  %lay.obj = phi ptr [ %p, %read ], [ %inner, %unwrap.lay ]\n  %lay.id = phi i32 [ %id, %read ], [ %iid, %unwrap.lay ]\n  switch i32 %lay.id, label %missing [{}]\n",
+            "lay:\n  %lay.obj = phi ptr [ %p, %read ], [ %inner, %unwrap.lay ]\n  %lay.id = phi i32 [ %id, %read ], [ %iid, %unwrap.lay ]\n  switch i32 %lay.id, label {miss_label} [{}]\n",
             lay_arms.join(" ")
         );
         out.push_str(&blocks);
@@ -6471,16 +6497,16 @@ impl<'a> Emitter<'a> {
             self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
             let kind = self.t();
             self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
-            let buffered = self.t();
-            self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
+            let watched = self.t();
+            self.line_fmt(format_args!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
+            let needs_cycle = self.t();
+            self.line_fmt(format_args!("{needs_cycle} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
             let rc = self.t();
             self.line_fmt(format_args!("{rc} = load i32, ptr {h}"));
             let counted = self.t();
             self.line_fmt(format_args!("{counted} = icmp sgt i32 {rc}, 0"));
-            let not_buffered = self.t();
-            self.line_fmt(format_args!("{not_buffered} = xor i1 {buffered}, true"));
             let offer = self.t();
-            self.line_fmt(format_args!("{offer} = and i1 {counted}, {not_buffered}"));
+            self.line_fmt(format_args!("{offer} = and i1 {counted}, {needs_cycle}"));
             self.line_fmt(format_args!("br i1 {offer}, label %offer, label %done"));
             self.body.push_str("offer:\n");
             self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {h})"));
@@ -7633,7 +7659,8 @@ impl<'a> Emitter<'a> {
         let id = traced.or_else(|| self.a.layout_id(owner)).unwrap_or(0);
         // Nineteen bits, `TS_ID_MASK`: the one above them is `TS_OLD`.
         debug_assert!(id < 1 << 19, "layout number {id} does not fit the kind word");
-        let flag = if traced.is_some() { TS_TRACED } else { 0 };
+        let lazy = matches!(owner, FieldOwner::Shape(i) if self.cyclic.is_lazy_shape(*i));
+        let flag = if traced.is_some() && !lazy { TS_TRACED } else { 0 };
         Some(TS_OBJ_PLAIN | (id << 8) | flag)
     }
 
@@ -8790,9 +8817,11 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {h}, i64 4"));
                 let kind = self.t();
                 self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
-                let buffered = self.t();
-                self.line_fmt(format_args!("{buffered} = icmp slt i32 {kind}, 0"));
-                self.line_fmt(format_args!("br i1 {buffered}, label %{done}, label %{offer}"));
+                let watched = self.t();
+                self.line_fmt(format_args!("{watched} = and i32 {kind}, {}", (TS_TRACED | TS_BUFFERED) as i32));
+                let needs_cycle = self.t();
+                self.line_fmt(format_args!("{needs_cycle} = icmp eq i32 {watched}, {}", TS_TRACED as i32));
+                self.line_fmt(format_args!("br i1 {needs_cycle}, label %{offer}, label %{done}"));
                 let _ = writeln!(self.body, "{offer}:");
                 self.rt_used("tsi_cycle_candidate");
                 self.line_fmt(format_args!("call void @tsi_cycle_candidate(ptr {h})"));

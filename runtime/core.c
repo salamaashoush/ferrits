@@ -2061,9 +2061,121 @@ static inline void function_property_dup_fast(void *v, const TsElemOps *ops) {
 #endif
 }
 
+int32_t tsi_dyn_fn_mutated = 0;
+
+static inline void mark_traced_plain_fields(int32_t *rc, int32_t *kind, int is_closure) {
+  if (tsi_rc_read(rc) <= 0) return;
+  uint32_t k = (uint32_t)*kind;
+  if ((k & TS_KIND_MASK) != TS_OBJ_PLAIN) return;
+  int32_t id = TS_KIND_TAG(k);
+  if (id < 0 || id >= tsi_trace_count) return;
+  if (is_closure) {
+    if (id != 0 && tsi_trace_table[id].trace != NULL) *kind = (int32_t)(k | TS_TRACED);
+  } else if (tsi_trace_table[id].release != NULL) {
+    *kind = (int32_t)(k | TS_TRACED);
+  }
+}
+
+static void mark_traced_unknown_at(void *val, int depth) {
+  if (depth >= 4 || !val || val == tsi_null || !tsi_unknown_ready()) return;
+#if TSI_NUM_INLINE
+  if ((uintptr_t)val & TSI_NUM_MARK) return;
+#endif
+  const int slot = tsi_unknown_slot[(uintptr_t)val & 7];
+  void *bare = (void *)((uintptr_t)val & ~(uintptr_t)7);
+  if (!bare) return;
+  if (slot == TSI_UNK_REC) {
+    TsCounted *m = (TsCounted *)bare;
+    if (tsi_rc_read(&m->rc) > 0) {
+      m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
+    }
+    return;
+  }
+  if (slot != TSI_UNK_DESC) return;
+  TsHeader *h = ts_header(bare);
+  uint32_t tag = (uint32_t)h->kind & TS_KIND_MASK;
+  if (tag == TS_OBJ_PLAIN) {
+    mark_traced_plain_fields(&h->rc, &h->kind, 0);
+    return;
+  }
+  const TsElemOps *ops = NULL;
+  void *held = NULL;
+  if (tag == TS_OBJ_DESC) {
+    int64_t id;
+    memcpy(&id, bare, sizeof id);
+    memcpy(&held, (const char *)bare + 8, sizeof held);
+    ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+  } else if (tag == TS_OBJ_IFACE) {
+    const TsIface *w = (const TsIface *)(const void *)bare;
+    ops = (const TsElemOps *)w->vt[0];
+    held = w->data;
+  }
+  for (; depth < 4 && ops && ops->child != TS_CHILD_NONE && held && held != tsi_null; depth++) {
+    if (ops->any == TSI_ANY_UNKNOWN) {
+      mark_traced_unknown_at(held, depth + 1);
+      return;
+    }
+    TsCounted *c = tsi_child_of(held, ops->child);
+    if (!c || tsi_rc_read(&c->rc) <= 0) return;
+    uint32_t ctag = (uint32_t)c->kind & TS_KIND_MASK;
+    if (ctag == TS_OBJ_MAP) {
+      c->kind = (int32_t)((uint32_t)c->kind | TS_TRACED);
+      return;
+    }
+    if (ctag == TS_OBJ_PLAIN) {
+      mark_traced_plain_fields(&c->rc, &c->kind, ops == &ts_elem_closure);
+      return;
+    }
+    if (ctag == TS_OBJ_IFACE) {
+      const TsIface *w = (const TsIface *)(const void *)((const char *)c + TS_HDR);
+      ops = (const TsElemOps *)w->vt[0];
+      held = w->data;
+      continue;
+    }
+    if (ctag == TS_OBJ_DESC) {
+      const char *box = (const char *)c + TS_HDR;
+      int64_t id;
+      memcpy(&id, box, sizeof id);
+      memcpy(&held, box + 8, sizeof held);
+      ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+      continue;
+    }
+    return;
+  }
+}
+
+void ts_obj_mark_traced(void *obj, void *val) {
+  if (obj && obj != tsi_null) {
+    TsHeader *h = ts_header(obj);
+    mark_traced_plain_fields(&h->rc, &h->kind, 0);
+  }
+  mark_traced_unknown_at(val, 0);
+}
+
+static void closure_note_mutated(TsClosureRef *closure, void *val, const TsElemOps *ops) {
+  if (!closure) return;
+  const int non_ctor = closure->prototype_desc == -1;
+  if (non_ctor) {
+    __atomic_store_n(&tsi_dyn_fn_mutated, 1, __ATOMIC_RELAXED);
+  }
+  TsHeader *h = ts_header(closure);
+  mark_traced_plain_fields(&h->rc, &h->kind, 1);
+  if (non_ctor && val && val != tsi_null) {
+    if (!ops || ops->any == TSI_ANY_UNKNOWN) {
+      mark_traced_unknown_at(val, 0);
+    } else if (ops->child != TS_CHILD_NONE) {
+      TsCounted *c = tsi_child_of(val, ops->child);
+      if (c && (c->kind & TS_KIND_MASK) == TS_OBJ_MAP && tsi_rc_read(&c->rc) > 0) {
+        c->kind = (int32_t)((uint32_t)c->kind | TS_TRACED);
+      }
+    }
+  }
+}
+
 void ts_function_property_set(void *value, TsString *name, void *property,
                               const TsElemOps *ops) {
   TsClosureRef *closure = function_property_receiver(value);
+  closure_note_mutated(closure, property, ops);
   ts_map_set_value(function_property_map(closure, ops), 0, name, (uint64_t)(uintptr_t)property);
   function_property_note(closure, name, property);
 }
@@ -2073,6 +2185,7 @@ void ts_fn_define_prop(void *value, TsString *name, void *property,
 void ts_fn_define_prop(void *value, TsString *name, void *property,
                        const TsElemOps *ops, int32_t enumerable) {
   TsClosureRef *closure = function_property_receiver(value);
+  closure_note_mutated(closure, property, ops);
   TsMap *own = function_property_map(closure, ops);
   ts_map_set_value(own, 0, name, (uint64_t)(uintptr_t)property);
   tsi_map_set_enumerable(own, name, enumerable);
@@ -2232,6 +2345,7 @@ void ts_function_property_set_prototype(void *value, void *parent,
       current = prototype && prototype->get == ts_function_property_get ? prototype->value : NULL;
     }
   }
+  closure_note_mutated(closure, parent, ops);
   function_property_map(closure, tsi_unknown_ops);
   if (parent && ops && ops->dup) ops->dup(parent);
   ObjectProperties *prototype = closure->properties;
@@ -2468,8 +2582,6 @@ void *ts_unknown_member(void *value, TsString *key) {
 
 TS_ELEM_OPS(ts_elem_region, void, ts_region_dup, ts_region_free);
 
-extern const TsElemOps *const tsi_desc_ops[];
-extern const int32_t tsi_desc_count;
 extern const TsElemOps ts_elem_symbol;
 int32_t ts_dict_has_sym(TsMap *m, void *sym);
 
@@ -2611,6 +2723,79 @@ int32_t ts_val_has_iterator(void *v) {
     default:
       return 0;
   }
+}
+
+// Unwrap a witness `p` (or a tagged `unknown` carrying one) across nested
+// `TsIface` and `vt.*.unknown` layers:
+//   returns 1 and stores `*out` if the underlying value is `TS_OBJ_PLAIN`
+//   returns 2 and stores `*out` if the underlying value is a `TsMap` (Record)
+//   returns 0 otherwise.
+int32_t ts_iface_unwrap(void *p, void **out) {
+  *out = NULL;
+  for (int depth = 0; depth < 16 && p && p != tsi_null; depth++) {
+    if (((uintptr_t)p & 7u) != 0) {
+      if (!tsi_unknown_ready()) return 0;
+#if TSI_NUM_INLINE
+      if ((uintptr_t)p & TSI_NUM_MARK) return 0;
+#endif
+      const int slot = tsi_unknown_slot[(uintptr_t)p & 7];
+      void *bare = (void *)((uintptr_t)p & ~(uintptr_t)7);
+      if (!bare) return 0;
+      if (slot == TSI_UNK_REC) {
+        *out = bare;
+        return 2;
+      }
+      if (slot == TSI_UNK_DESC) {
+        TsHeader *h = ts_header(bare);
+        if ((h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+          *out = bare;
+          return 1;
+        }
+        int64_t id = 0;
+        void *held = NULL;
+        tsi_desc_unpack(bare, &id, &held);
+        if (!held || held == tsi_null) return 0;
+        const TsElemOps *iops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+        if (iops == &ts_elem_iface) {
+          p = held;
+          continue;
+        }
+        if (iops && (iops == &ts_elem_rec || iops->dup == ts_elem_rec.dup)) {
+          *out = held;
+          return 2;
+        }
+        if (iops && iops->dup == ts_obj_dup && (ts_header(held)->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+          *out = held;
+          return 1;
+        }
+      }
+      return 0;
+    }
+    TsIface *w = (TsIface *)p;
+    const TsElemOps *ops = (const TsElemOps *)w->vt[0];
+    if (!ops || !w->data || w->data == tsi_null) return 0;
+    if (ops == &ts_elem_iface) {
+      p = w->data;
+      continue;
+    }
+    if (ops == &ts_elem_rec || ops->dup == ts_elem_rec.dup) {
+      *out = w->data;
+      return 2;
+    }
+    if (ops->dup == ts_obj_dup) {
+      if ((ts_header(w->data)->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+        *out = w->data;
+        return 1;
+      }
+      return 0;
+    }
+    if (ops->any == TSI_ANY_UNKNOWN && tsi_unknown_ready()) {
+      p = w->data;
+      continue;
+    }
+    return 0;
+  }
+  return 0;
 }
 
 void *ts_proxy_new(void *target, void *get_trap, void *has_trap, void *set_trap);

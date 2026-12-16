@@ -2820,6 +2820,13 @@ impl<'a> Builder<'a> {
             arms.push(crate::mir::ViewArm { is_view, id, table: symbol });
         }
         self.ensure_witness_table(&crate::mir::absent_witness(view), &Ty::Undef, view);
+        if self.a.shapes.get(view as usize).is_some_and(|s| s.index_value.is_none()) {
+            self.ensure_witness_table(
+                &crate::mir::record_witness(view),
+                &Ty::Dict(Arc::new(Ty::Unknown)),
+                view,
+            );
+        }
         self.views.insert(view, arms);
     }
 
@@ -2838,6 +2845,13 @@ impl<'a> Builder<'a> {
         if !self.witnesses.contains_key(&absent) {
             self.ensure_witness_table(&absent, &Ty::Undef, view);
             changed = true;
+        }
+        if self.a.shapes.get(view as usize).is_some_and(|s| s.index_value.is_none()) {
+            let rec = crate::mir::record_witness(view);
+            if !self.witnesses.contains_key(&rec) {
+                self.ensure_witness_table(&rec, &Ty::Dict(Arc::new(Ty::Unknown)), view);
+                changed = true;
+            }
         }
         let existing: HashSet<String> = self
             .views
@@ -3267,13 +3281,7 @@ impl<'a> Builder<'a> {
             if fast_unknown_call {
                 let (fn_rv, fn_ty, fn_r) = self.convert(value, ty, repr, &Ty::Unknown, Repr::F64);
                 let fn_val = self.materialise(fn_rv, fn_ty, fn_r);
-                let this_arg = if self.a.tagged_member_of(&Ty::Unknown, receiver.inner()).is_some()
-                    || matches!(
-                        receiver.inner(),
-                        Ty::Unknown | Ty::Any | Ty::Iface(_) | Ty::Sum(_) | Ty::Null | Ty::Undef
-                    )
-                    || self.a.described.contains(receiver.inner())
-                {
+                let this_arg = if self.can_widen_to_unknown(receiver) {
                     let (trv, _, _) =
                         self.convert(RValue::Use(recv), receiver.clone(), Repr::F64, &Ty::Unknown, Repr::F64);
                     self.materialise(trv, Ty::Unknown, Repr::F64)

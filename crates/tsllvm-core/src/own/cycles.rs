@@ -75,6 +75,12 @@ pub struct Cyclic {
     tagged: HashMap<Ty, Vec<(Ty, crate::ty::SumSlot, u8)>>,
     tuple_of: HashMap<Vec<Ty>, u32>,
     union_members: HashMap<u32, Vec<FieldOwner>>,
+    /// Shapes that only enter a cycle through synthetic dynamic writers
+    /// (`ts.shape.set.*` or dynamic non-constructor function properties). They
+    /// retain their trace-table entry and candidate drop path, are allocated
+    /// without `TS_TRACED`, and are promoted to `TS_TRACED` at runtime if
+    /// mutated dynamically.
+    pub lazy_shapes: HashSet<u32>,
     /// Interface views whose live receivers can reach a traced value.
     traced_ifaces: HashSet<u32>,
     /// Whether any live described type can reach a traced value.
@@ -88,6 +94,10 @@ impl Cyclic {
 
     pub fn is_candidate(&self, owner: &FieldOwner) -> bool {
         self.candidate.contains(owner)
+    }
+
+    pub fn is_lazy_shape(&self, shape: u32) -> bool {
+        self.lazy_shapes.contains(&shape)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -452,17 +462,24 @@ struct Funcs<'a> {
     env_rep: Vec<u32>,
     sum_loose: Vec<bool>,
     iface_loose: HashSet<u32>,
+    ignore_dyn_writers: bool,
+    /// Lambdas created as heap-allocated closures (excluding `ClosureKind::Static`).
+    heap_closures: HashSet<u32>,
+    /// Lambdas with a default `.prototype` (`Ordinary` / `Generator`, i.e. `prototype_desc != -1`).
+    has_proto_closures: HashSet<u32>,
 }
 
 impl<'a> Funcs<'a> {
     fn new(
-        a: &'a Analysis,
-        bodies: &'a [Body],
-        envs: &[Vec<EnvSlot>],
-        witnesses: &std::collections::BTreeMap<String, WitnessTable>,
-        receivers: &HashMap<u32, Vec<Ty>>,
+        ctx: &AnalyseCtx<'a>,
         live_class_ancestors: &HashSet<String>,
+        ignore_dyn_writers: bool,
     ) -> Funcs<'a> {
+        let a = ctx.a;
+        let bodies = ctx.bodies;
+        let envs = ctx.envs;
+        let witnesses = ctx.witnesses;
+        let receivers = ctx.receivers;
         let (sum_loose, iface_loose) = compute_loose(a, receivers);
         let by_name = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i as u32)).collect();
         let mut local_base = Vec::with_capacity(bodies.len());
@@ -500,6 +517,9 @@ impl<'a> Funcs<'a> {
             env_rep: env_representatives(envs),
             sum_loose,
             iface_loose,
+            ignore_dyn_writers,
+            heap_closures: HashSet::default(),
+            has_proto_closures: HashSet::default(),
         };
         let loose = f.fresh();
         debug_assert_eq!(loose, LOOSE);
@@ -1051,8 +1071,17 @@ impl<'a> Funcs<'a> {
                     self.flow(key, s);
                 }
             }
-            RValue::Closure { func, env, env_shape, kind, .. } => {
+            RValue::Closure { func, env, env_shape, kind, function_kind } => {
                 let f = self.func(func);
+                if *kind != ClosureKind::Static {
+                    self.heap_closures.insert(f);
+                }
+                if matches!(
+                    function_kind,
+                    crate::ty::FunctionKind::Ordinary | crate::ty::FunctionKind::Generator
+                ) {
+                    self.has_proto_closures.insert(f);
+                }
                 let rep = self.env_rep.get(*env_shape as usize).copied().unwrap_or(*env_shape);
                 if !env.is_empty() || matches!(kind, ClosureKind::Class | ClosureKind::Founder) {
                     self.env_of.insert(f, rep);
@@ -1070,8 +1099,15 @@ impl<'a> Funcs<'a> {
                     self.flow(key, s);
                 }
             }
-            RValue::Member { func, env_shape, .. } => {
+            RValue::Member { func, env_shape, function_kind, .. } => {
                 let f = self.func(func);
+                self.heap_closures.insert(f);
+                if matches!(
+                    function_kind,
+                    crate::ty::FunctionKind::Ordinary | crate::ty::FunctionKind::Generator
+                ) {
+                    self.has_proto_closures.insert(f);
+                }
                 let rep = self.env_rep.get(*env_shape as usize).copied().unwrap_or(*env_shape);
                 self.env_of.insert(f, rep);
                 self.make(dst, f);
@@ -1094,6 +1130,11 @@ impl<'a> Funcs<'a> {
         match func {
             Callee::Static(name) => match by_name(self, name) {
                 Some(t) => {
+                    if self.ignore_dyn_writers
+                        && self.bodies[t as usize].name.starts_with("ts.shape.set.")
+                    {
+                        return;
+                    }
                     if dest != NONE || nodes.iter().any(|&n| n != NONE) {
                         self.bind(&nodes, dest, t, 0);
                     }
@@ -1148,7 +1189,7 @@ impl<'a> Funcs<'a> {
                 }
             }
             Callee::Runtime(name) => {
-                if name.starts_with("ts_function_property_")
+                if (name.starts_with("ts_function_property_") || *name == "ts_fn_define_prop")
                     && let Some(f) = nodes.first()
                 {
                     self.propertied.push(*f);
@@ -1260,6 +1301,9 @@ impl<'a> Funcs<'a> {
 
     fn read(&mut self) {
         for (b, body) in self.bodies.iter().enumerate() {
+            if self.ignore_dyn_writers && body.name.starts_with("ts.shape.set.") {
+                continue;
+            }
             for block in &body.blocks {
                 for st in &block.stmts {
                     match &st.kind {
@@ -2319,31 +2363,42 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
     }
 }
 
-/// The functions followed, then the graph over what they found, then the
-/// components.
-pub fn analyse(
-    a: &Analysis,
-    bodies: &[Body],
-    envs: &[Vec<EnvSlot>],
-    described: &[Ty],
-    witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+struct AnalyseCtx<'a> {
+    a: &'a Analysis,
+    bodies: &'a [Body],
+    envs: &'a [Vec<EnvSlot>],
+    reps: &'a [u32],
+    described: &'a [Ty],
+    witnesses: &'a std::collections::BTreeMap<String, WitnessTable>,
+    receivers: &'a HashMap<u32, Vec<Ty>>,
     function_properties: bool,
-) -> Cyclic {
-    let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
-    for table in witnesses.values() {
-        if let Some(view) = table.view {
-            receivers.entry(view).or_default().push(table.receiver.clone());
-        }
-    }
-    for types in receivers.values_mut() {
-        types.sort();
-        types.dedup();
-    }
+}
 
-    let reps = crate::mir::env_representatives(envs);
-    let mut facts = collect_mir_facts(a, bodies, &reps);
+struct CandidatePass {
+    nodes: Vec<Node>,
+    env_of: HashMap<u32, u32>,
+    shape_group: Vec<u32>,
+    field_sets: Vec<Vec<FieldReach>>,
+    comp: Components,
+    cyclic: Vec<bool>,
+    candidate: HashSet<FieldOwner>,
+    traced_lambdas: HashSet<String>,
+}
 
-    let mut funcs = Funcs::new(a, bodies, envs, witnesses, &receivers, &facts.live_class_ancestors);
+fn compute_candidates(
+    ctx: &AnalyseCtx<'_>,
+    facts: &MirFacts,
+    ignore_dyn_writers: bool,
+) -> CandidatePass {
+    let a = ctx.a;
+    let bodies = ctx.bodies;
+    let envs = ctx.envs;
+    let reps = ctx.reps;
+    let described = ctx.described;
+    let witnesses = ctx.witnesses;
+    let receivers = ctx.receivers;
+
+    let mut funcs = Funcs::new(ctx, &facts.live_class_ancestors, ignore_dyn_writers);
     funcs.read();
     funcs.settle();
     let mut loose_fns = funcs.loose_fns();
@@ -2353,36 +2408,66 @@ pub fn analyse(
     // `unknown` that a dynamic store may give properties to, is one an
     // `unknown` may hold, and holds `unknown`s of its own.
     let mut propertied: HashSet<u32> = HashSet::default();
-    if function_properties {
-        for e in funcs.propertied.clone() {
-            propertied.extend(funcs.fns_of(e, &loose_fns));
+    if ctx.function_properties {
+        if ignore_dyn_writers {
+            for e in funcs.propertied.clone() {
+                if e == NONE {
+                    continue;
+                }
+                if e == LOOSE {
+                    propertied.extend(
+                        loose_fns
+                            .iter()
+                            .copied()
+                            .filter(|f| funcs.has_proto_closures.contains(f)),
+                    );
+                } else {
+                    let r = funcs.find(e);
+                    propertied.extend(funcs.fns[r as usize].iter().copied());
+                    if funcs.reads_loose[r as usize] {
+                        propertied.extend(
+                            loose_fns
+                                .iter()
+                                .copied()
+                                .filter(|f| funcs.has_proto_closures.contains(f)),
+                        );
+                    }
+                }
+            }
+        } else {
+            for e in funcs.propertied.clone() {
+                propertied.extend(funcs.fns_of(e, &loose_fns));
+            }
+            propertied.extend(loose_fns.iter().copied());
         }
-        propertied.extend(loose_fns.iter().copied());
         propertied.retain(|f| funcs.name_body[*f as usize].is_some());
         loose_fns.extend(propertied.iter().copied());
         loose_fns.sort_unstable();
         loose_fns.dedup();
     }
 
-    // A closure is a node where its lambda is a body this program has; a
-    // function's address alone is nothing the collector walks.
+    // A closure is a node where its lambda is a heap-allocated closure of a
+    // body this program has; `ClosureKind::Static`-only lambdas are immortal
+    // roots (`rc = 0, kind = 0`) and function addresses alone are not walked.
     let lambdas: HashSet<u32> = (0..funcs.names.len() as u32)
         .filter(|f| {
-            funcs.name_body[*f as usize]
-                .is_some_and(|b| propertied.contains(f) || bodies[b as usize].env_shape.is_some())
+            funcs.heap_closures.contains(f)
+                && funcs.name_body[*f as usize]
+                    .is_some_and(|b| propertied.contains(f) || bodies[b as usize].env_shape.is_some())
         })
         .collect();
     let env_of = funcs.env_of.clone();
+    let mut live_envs = facts.live_envs.clone();
     for &r in env_of.values() {
-        facts.live_envs.insert(r);
+        live_envs.insert(r);
     }
     let names = funcs.names.clone();
-    let mut live = LiveLayouts::new(a, described, &receivers, &facts.written_shape_rest);
+    let mut live = LiveLayouts::new(a, described, receivers, &facts.written_shape_rest);
     for body in bodies {
         live.visit_body(body);
     }
     for (i, slots) in envs.iter().enumerate() {
-        if reps.get(i).is_some_and(|r| facts.live_envs.contains(r)) {
+        if reps.get(i).is_some_and(|r| live_envs.contains(r)) {
             for slot in slots {
                 live.visit_ty(&slot.ty);
             }
@@ -2432,18 +2517,18 @@ pub fn analyse(
         nodes.push(Node::Layout(FieldOwner::Tuple(i)));
     }
     for (i, r) in reps.iter().enumerate() {
-        if *r == i as u32 && facts.live_envs.contains(r) {
+        if *r == i as u32 && live_envs.contains(r) {
             nodes.push(Node::Layout(FieldOwner::Env(i as u32)));
         }
     }
     let mut cells: Vec<Ty> = envs
         .iter()
         .enumerate()
-        .filter(|(i, _)| reps.get(*i).is_some_and(|r| facts.live_envs.contains(r)))
+        .filter(|(i, _)| reps.get(*i).is_some_and(|r| live_envs.contains(r)))
         .flat_map(|(_, slots)| slots.iter())
         .filter(|s| s.cell)
         .map(|s| s.ty.clone())
-        .chain(facts.live_cell_tys)
+        .chain(facts.live_cell_tys.iter().cloned())
         .collect();
     cells.sort();
     cells.dedup();
@@ -2466,7 +2551,7 @@ pub fn analyse(
         a,
         f: &mut funcs,
         described,
-        receivers: &receivers,
+        receivers,
         loose_fns: &loose_fns,
         lambda_ids: &lambda_ids,
         index: &index,
@@ -2606,36 +2691,106 @@ pub fn analyse(
             }
         }
     }
+    CandidatePass {
+        nodes,
+        env_of,
+        shape_group: funcs.shape_group,
+        field_sets,
+        comp,
+        cyclic,
+        candidate,
+        traced_lambdas,
+    }
+}
+
+/// The functions followed, then the graph over what they found, then the
+/// components.
+pub fn analyse(
+    a: &Analysis,
+    bodies: &[Body],
+    envs: &[Vec<EnvSlot>],
+    described: &[Ty],
+    witnesses: &std::collections::BTreeMap<String, WitnessTable>,
+    function_properties: bool,
+) -> Cyclic {
+    let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
+    for table in witnesses.values() {
+        if let Some(view) = table.view {
+            receivers.entry(view).or_default().push(table.receiver.clone());
+        }
+    }
+    for types in receivers.values_mut() {
+        types.sort();
+        types.dedup();
+    }
+
+    let reps = crate::mir::env_representatives(envs);
+    let facts = collect_mir_facts(a, bodies, &reps);
+    let ctx = AnalyseCtx {
+        a,
+        bodies,
+        envs,
+        reps: &reps,
+        described,
+        witnesses,
+        receivers: &receivers,
+        function_properties,
+    };
+
+    let full = compute_candidates(&ctx, &facts, false);
     let tagged = std::iter::once(Ty::Unknown)
         .chain((0..a.sums.len() as u32).map(Ty::Sum))
         .filter_map(|ty| a.tagged_slots(&ty).map(|slots| (ty, slots)))
         .collect();
-    if candidate.is_empty() {
+    if full.candidate.is_empty() {
         let mut out = Cyclic { tagged, ..Cyclic::default() };
         out.finalize_traced(described, &receivers);
         return out;
     }
 
+    let mut lazy_shapes: HashSet<u32> = HashSet::default();
+    let has_candidate_shape = full.candidate.iter().any(|o| matches!(o, FieldOwner::Shape(_)));
+    let has_dyn_writers = function_properties
+        || bodies.iter().any(|b| b.name.starts_with("ts.shape.set."));
+    if has_candidate_shape && has_dyn_writers {
+        let static_pass = compute_candidates(&ctx, &facts, true);
+        let mut static_groups: HashSet<u32> = HashSet::default();
+        for owner in &static_pass.candidate {
+            if let FieldOwner::Shape(s) = *owner {
+                static_groups.insert(full.shape_group.get(s as usize).copied().unwrap_or(s));
+            }
+        }
+        for owner in &full.candidate {
+            if let FieldOwner::Shape(s) = *owner
+                && !facts.written_shape_rest.contains(&s)
+                && !static_groups.contains(&full.shape_group.get(s as usize).copied().unwrap_or(s))
+            {
+                lazy_shapes.insert(s);
+            }
+        }
+    }
+
     // Which fields each traversal follows: those that may hold a node of the
     // layout's own component.
     let mut followed: HashSet<(FieldOwner, u32)> = HashSet::default();
-    let mut traced: HashSet<FieldOwner> = candidate.clone();
+    let mut traced: HashSet<FieldOwner> = full.candidate.clone();
+    let n_orig = full.nodes.len();
     for x in 0..n_orig {
-        if !cyclic[x] {
+        if !full.cyclic[x] {
             continue;
         }
-        let owner = match &nodes[x] {
+        let owner = match &full.nodes[x] {
             Node::Layout(o) => o.clone(),
             Node::Lambda(f) => {
                 // The closure's traversal always goes on to its environment.
-                if let Some(r) = env_of.get(f) {
+                if let Some(r) = full.env_of.get(f) {
                     traced.insert(FieldOwner::Env(*r));
                 }
                 continue;
             }
         };
-        for (i, ty, _, ids) in &field_sets[x] {
-            if !ids.iter().any(|&t| comp.of[t] == comp.of[x]) {
+        for (i, ty, _, ids) in &full.field_sets[x] {
+            if !ids.iter().any(|&t| full.comp.of[t] == full.comp.of[x]) {
                 continue;
             }
             followed.insert((owner.clone(), *i));
@@ -2694,13 +2849,14 @@ pub fn analyse(
         .collect();
     let mut out = Cyclic {
         id,
-        candidate,
+        candidate: full.candidate,
         table,
         followed,
-        lambdas: traced_lambdas,
+        lambdas: full.traced_lambdas,
         tagged,
         tuple_of: a.tuple_shape.clone(),
         union_members,
+        lazy_shapes,
         traced_ifaces: HashSet::default(),
         has_traced_described: false,
     };

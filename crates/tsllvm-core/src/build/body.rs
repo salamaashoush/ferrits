@@ -874,7 +874,8 @@ impl<'a> Builder<'a> {
                         DeferredHelper::JsonLayoutWriter { .. } => prev_lens.1 < filter_lens.1,
                         DeferredHelper::OwnSymbols { .. }
                         | DeferredHelper::DescHasField { .. }
-                        | DeferredHelper::ShapeSpreadById { .. } => {
+                        | DeferredHelper::ShapeSpreadById { .. }
+                        | DeferredHelper::AnyKeyCaller { .. } => {
                             prev_lens.0 < filter_lens.0 || prev_lens.1 < filter_lens.1
                         }
                         DeferredHelper::MapProtoGetter { .. } => {
@@ -904,6 +905,7 @@ impl<'a> Builder<'a> {
                         | DeferredHelper::CtorOfUnknown { .. }
                         | DeferredHelper::DescClassCall { .. }
                         | DeferredHelper::AnyMethodCaller { .. }
+                        | DeferredHelper::AnyMethodPosCaller { .. }
                         | DeferredHelper::UnwrapIfaces { .. } => prev_lens.0 < filter_lens.0,
                         DeferredHelper::ArrayViewGet { from, to, .. }
                         | DeferredHelper::ArrayViewSet { from, to, .. } => {
@@ -1036,6 +1038,12 @@ impl<'a> Builder<'a> {
             }
             DeferredHelper::AnyMethodCaller { name } => {
                 self.build_any_method_caller_body(name).into_helper_body()
+            }
+            DeferredHelper::AnyKeyCaller { name, prop, n_pos } => {
+                self.build_any_key_caller_body(name, prop, *n_pos).into_helper_body()
+            }
+            DeferredHelper::AnyMethodPosCaller { name, n_pos } => {
+                self.build_any_method_pos_body(name, *n_pos).into_helper_body()
             }
             DeferredHelper::DescHasField { name, prop, of } => {
                 self.build_desc_has_field_body(name, prop, of).into_helper_body()
