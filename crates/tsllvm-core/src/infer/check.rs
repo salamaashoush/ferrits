@@ -3343,6 +3343,25 @@ impl<'a> Infer<'a> {
     /// made one.
     pub(super) fn view_class_members(&self) {
         let relation = self.type_relation();
+        let mut instantiated_subclasses: HashMap<&str, Vec<&String>> = HashMap::default();
+        let max_hops = self.a.classes.len();
+        for class in &self.a.class_order {
+            if !self.a.instantiated.contains(class) {
+                continue;
+            }
+            let mut anc = self.a.classes.get(class).and_then(|ci| ci.base.as_deref());
+            let mut hops = 0usize;
+            while let Some(b) = anc {
+                if b == class.as_str() || hops > max_hops {
+                    break;
+                }
+                instantiated_subclasses.entry(b).or_default().push(class);
+                hops += 1;
+                anc = self.a.classes.get(b).and_then(|ci| ci.base.as_deref());
+            }
+        }
+        let mut seen_base_shape: HashSet<(&str, u32)> = HashSet::default();
+        let mut seen_class_shape: HashSet<(&str, u32)> = HashSet::default();
         for sum in &self.a.sums {
             let classes: Vec<&String> = sum.members.iter().filter_map(|m| match m {
                 Ty::Class(c) => Some(c),
@@ -3354,12 +3373,14 @@ impl<'a> Infer<'a> {
             for member in &sum.members {
                 let Ty::Shape(shape) = member else { continue };
                 for base in &classes {
-                    for class in &self.a.class_order {
-                        if class != *base
-                            && self.a.instantiated.contains(class)
-                            && Self::derives_from(&self.a, class, base)
-                        {
-                            relation.views(&Ty::Class(class.clone()), *shape, false);
+                    if !seen_base_shape.insert((base.as_str(), *shape)) {
+                        continue;
+                    }
+                    if let Some(subs) = instantiated_subclasses.get(base.as_str()) {
+                        for &class in subs {
+                            if seen_class_shape.insert((class.as_str(), *shape)) {
+                                relation.views(&Ty::Class(class.clone()), *shape, false);
+                            }
                         }
                     }
                 }
@@ -3542,7 +3563,7 @@ impl<'a> Infer<'a> {
         }
     }
 
-    pub(super) fn viewed_closed(&self, widened: &HashMap<u32, Arc<[u32]>>) -> HashSet<u32> {
+    pub(super) fn viewed_closed(&self, raw_widened: &[(u32, u32)]) -> HashSet<u32> {
         let mut viewed: HashSet<u32> = self.viewed.borrow().clone();
         if viewed.is_empty() {
             return viewed;
@@ -3557,32 +3578,37 @@ impl<'a> Infer<'a> {
             let shape = &self.a.shapes[i as usize];
             !shape.iface && !shape.name.as_deref().is_some_and(|name| name.starts_with("@rec "))
         };
-        let unique_groups: Vec<&Arc<[u32]>> = self
-            .a
-            .layout_twins
-            .iter()
-            .enumerate()
-            .filter_map(|(i, g)| (g.len() > 1 && g.first() == Some(&(i as u32))).then_some(g))
-            .collect();
-        loop {
-            let mut grew = false;
-            for (narrow, wides) in widened {
-                if !viewed.contains(narrow) && wides.iter().any(|w| viewed.contains(w)) {
-                    viewed.insert(*narrow);
-                    grew = true;
+        let rep = |of: u32| self.a.layout_twins[of as usize].first().copied().unwrap_or(of);
+        let mut rev_rep: HashMap<u32, Vec<u32>> = HashMap::default();
+        for &(wide, narrow) in raw_widened {
+            rev_rep.entry(rep(wide)).or_default().push(rep(narrow));
+        }
+        let mut seen_rep: HashSet<u32> = HashSet::default();
+        let mut widened_rep_done: HashSet<u32> = HashSet::default();
+        let mut queue: Vec<u32> = Vec::with_capacity(viewed.len());
+        for &v in &viewed {
+            let r = rep(v);
+            if seen_rep.insert(r) {
+                queue.push(r);
+            }
+        }
+        while let Some(r) = queue.pop() {
+            for &member in self.a.layout_twins[r as usize].iter() {
+                if is_eligible(member) {
+                    viewed.insert(member);
                 }
             }
-            for group in &unique_groups {
-                if group.iter().any(|v| viewed.contains(v)) {
-                    for &member in group.iter() {
-                        if is_eligible(member) && viewed.insert(member) {
-                            grew = true;
+            if let Some(narrows) = rev_rep.get(&r) {
+                for &n_rep in narrows {
+                    if widened_rep_done.insert(n_rep) {
+                        for &narrow in self.a.layout_twins[n_rep as usize].iter() {
+                            viewed.insert(narrow);
+                        }
+                        if seen_rep.insert(n_rep) {
+                            queue.push(n_rep);
                         }
                     }
                 }
-            }
-            if !grew {
-                break;
             }
         }
         viewed
@@ -4356,24 +4382,33 @@ impl<'a> Infer<'a> {
         // program: a read of one into a layout goes through the record of a
         // boxed layout's or instance's fields, and each field is then an
         // `unknown` read back at the layout's type.
+        let mut wider_by_narrow: HashMap<u32, Vec<u32>> = HashMap::default();
+        let mut wider_len = usize::MAX;
+        let sync_wider = |map: &mut HashMap<u32, Vec<u32>>, last_len: &mut usize| {
+            let w = self.widened.borrow();
+            if w.len() != *last_len {
+                map.clear();
+                for &(wide, narrow) in w.iter() {
+                    map.entry(narrow).or_default().push(wide);
+                }
+                *last_len = w.len();
+            }
+        };
         {
             let mut visited = std::collections::BTreeSet::new();
             loop {
                 let pending: Vec<_> = self.boxed.borrow().difference(&visited).cloned().collect();
                 if pending.is_empty() { break; }
+                sync_wider(&mut wider_by_narrow, &mut wider_len);
                 for ty in pending {
                     if let Ty::Shape(shape) = ty.inner() {
                         // The layout, and each wider one a slot of it may
                         // be holding, whose own properties are the ones a
                         // read by name finds there.
-                        let wider: Vec<u32> = self
-                            .widened
-                            .borrow()
-                            .iter()
-                            .filter(|(_, narrow)| narrow == shape)
-                            .map(|(wide, _)| *wide)
-                            .collect();
-                        for layout in std::iter::once(*shape).chain(wider) {
+                        sync_wider(&mut wider_by_narrow, &mut wider_len);
+                        for layout in std::iter::once(*shape)
+                            .chain(wider_by_narrow.get(shape).into_iter().flatten().copied())
+                        {
                             for field in &self.a.shapes[layout as usize].fields {
                                 self.compatible(&field.ty, &Ty::Unknown);
                             }
@@ -4440,16 +4475,21 @@ impl<'a> Infer<'a> {
         // behind it: every layout a value of was written into the view.
         // A wider layout held in a narrower one's slot is behind it the same
         // way, the prefix rule's pairs being (wider, narrower).
-        let sources: Vec<(u32, u32)> = self.a.view_sources.read().unwrap().iter().copied()
-            .chain(self.asserted_views.borrow().iter().copied())
-            .chain(self.widened.borrow().iter().copied())
-            .collect();
+        let mut sources_by_to: HashMap<u32, Vec<u32>> = HashMap::default();
+        for &(from, to) in self.a.view_sources.read().unwrap().iter() {
+            sources_by_to.entry(to).or_default().push(from);
+        }
+        for &(from, to) in self.asserted_views.borrow().iter() {
+            sources_by_to.entry(to).or_default().push(from);
+        }
+        for &(from, to) in self.widened.borrow().iter() {
+            sources_by_to.entry(to).or_default().push(from);
+        }
         // A view a boxed layout holds in a field is boxed with it: the
         // layout's copy for a message copies the value behind that view by
         // the walk the box of its type has. Views are laid over the types
         // after this, so one is a layout the relation made a view of.
-        let viewed: std::collections::BTreeSet<u32> = self.viewed.borrow().iter().copied().collect();
-        fn views_in(t: &Ty, viewed: &std::collections::BTreeSet<u32>, out: &mut Vec<u32>) {
+        fn views_in(t: &Ty, viewed: &HashSet<u32>, out: &mut Vec<u32>) {
             match t.inner() {
                 Ty::Iface(v) => out.push(*v),
                 Ty::Shape(v) if viewed.contains(v) => out.push(*v),
@@ -4458,59 +4498,78 @@ impl<'a> Infer<'a> {
                 _ => {}
             }
         }
-        loop {
-            let held: Vec<(u32, u32)> = {
-                let boxed = self.boxed.borrow();
-                sources.iter().copied()
-                    .filter(|(from, to)| {
-                        (boxed.contains(&Ty::Shape(*to)) || boxed.contains(&Ty::Iface(*to)))
-                            && !boxed.contains(&Ty::Shape(*from))
-                    })
-                    .collect()
-            };
-            let held_views: Vec<u32> = {
-                let boxed = self.boxed.borrow();
-                let mut found = Vec::new();
-                for t in boxed.iter() {
-                    if let Ty::Shape(i) | Ty::Iface(i) = t {
-                        for f in &self.a.shapes[*i as usize].fields {
-                            views_in(&f.ty, &viewed, &mut found);
-                        }
-                    }
-                }
-                // And every view a copied type reaches through its layouts.
+        fn layouts_in(t: &Ty, out: &mut Vec<u32>) {
+            match t.inner() {
+                Ty::Shape(i) | Ty::Iface(i) => out.push(*i),
+                Ty::Array(e) | Ty::Dict(e) => layouts_in(e, out),
+                Ty::Tuple(items) => items.iter().for_each(|i| layouts_in(i, out)),
+                _ => {}
+            }
+        }
+        {
+            let viewed = self.viewed.borrow();
+            let mut cloned_views: Vec<u32> = Vec::new();
+            {
                 let mut walked: HashSet<u32> = HashSet::default();
                 let mut queue: Vec<Ty> = self.cloned.borrow().clone();
+                let mut layouts = Vec::new();
                 while let Some(t) = queue.pop() {
-                    views_in(&t, &viewed, &mut found);
-                    let mut layouts = Vec::new();
-                    fn layouts_in(t: &Ty, out: &mut Vec<u32>) {
-                        match t.inner() {
-                            Ty::Shape(i) | Ty::Iface(i) => out.push(*i),
-                            Ty::Array(e) | Ty::Dict(e) => layouts_in(e, out),
-                            Ty::Tuple(items) => items.iter().for_each(|i| layouts_in(i, out)),
-                            _ => {}
-                        }
-                    }
+                    views_in(&t, &viewed, &mut cloned_views);
+                    layouts.clear();
                     layouts_in(&t, &mut layouts);
-                    for i in layouts {
-                        if !walked.insert(i) { continue; }
+                    for &i in &layouts {
+                        if !walked.insert(i) {
+                            continue;
+                        }
                         queue.extend(self.a.shapes[i as usize].fields.iter().map(|f| f.ty.clone()));
                     }
                 }
-                found.retain(|v| !boxed.contains(&Ty::Iface(*v)) && !boxed.contains(&Ty::Shape(*v)));
-                found
-            };
-            if held.is_empty() && held_views.is_empty() { break; }
-            for (from, _) in held {
-                self.boxed.borrow_mut().insert(Ty::Shape(from));
             }
-            // The view's own layout is behind it too, where a literal was
-            // written straight at the view's type.
-            for v in held_views {
-                self.boxed.borrow_mut().insert(Ty::Iface(v));
-                if !self.a.shapes[v as usize].iface {
-                    self.boxed.borrow_mut().insert(Ty::Shape(v));
+            let mut boxed = self.boxed.borrow_mut();
+            let mut processed: HashSet<u32> = HashSet::default();
+            let mut queue: Vec<u32> = Vec::new();
+            for t in boxed.iter() {
+                if let Ty::Shape(i) | Ty::Iface(i) = t
+                    && processed.insert(*i)
+                {
+                    queue.push(*i);
+                }
+            }
+            for v in cloned_views {
+                if !boxed.contains(&Ty::Iface(v)) && !boxed.contains(&Ty::Shape(v)) {
+                    boxed.insert(Ty::Iface(v));
+                    if !self.a.shapes[v as usize].iface {
+                        boxed.insert(Ty::Shape(v));
+                    }
+                    if processed.insert(v) {
+                        queue.push(v);
+                    }
+                }
+            }
+            let mut found_views: Vec<u32> = Vec::new();
+            while let Some(i) = queue.pop() {
+                found_views.clear();
+                for f in &self.a.shapes[i as usize].fields {
+                    views_in(&f.ty, &viewed, &mut found_views);
+                }
+                for &v in &found_views {
+                    if !boxed.contains(&Ty::Iface(v)) && !boxed.contains(&Ty::Shape(v)) {
+                        boxed.insert(Ty::Iface(v));
+                        if !self.a.shapes[v as usize].iface {
+                            boxed.insert(Ty::Shape(v));
+                        }
+                        if processed.insert(v) {
+                            queue.push(v);
+                        }
+                    }
+                }
+                if let Some(froms) = sources_by_to.get(&i) {
+                    for &from in froms {
+                        boxed.insert(Ty::Shape(from));
+                        if processed.insert(from) {
+                            queue.push(from);
+                        }
+                    }
                 }
             }
         }
@@ -4531,16 +4590,13 @@ impl<'a> Infer<'a> {
             loop {
                 let pending: Vec<_> = self.boxed.borrow().difference(&visited).cloned().collect();
                 if pending.is_empty() { break; }
+                sync_wider(&mut wider_by_narrow, &mut wider_len);
                 for ty in pending {
                     if let Ty::Shape(shape) = ty.inner() {
-                        let wider: Vec<u32> = self
-                            .widened
-                            .borrow()
-                            .iter()
-                            .filter(|(_, narrow)| narrow == shape)
-                            .map(|(wide, _)| *wide)
-                            .collect();
-                        for layout in std::iter::once(*shape).chain(wider) {
+                        sync_wider(&mut wider_by_narrow, &mut wider_len);
+                        for layout in std::iter::once(*shape)
+                            .chain(wider_by_narrow.get(shape).into_iter().flatten().copied())
+                        {
                             for field in &self.a.shapes[layout as usize].fields {
                                 self.compatible(&field.ty, &Ty::Unknown);
                             }

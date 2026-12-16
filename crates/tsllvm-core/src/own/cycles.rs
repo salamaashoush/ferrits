@@ -2128,11 +2128,6 @@ fn rvalue_reads_any(rv: &RValue, set: &HashSet<LocalId>) -> bool {
     found
 }
 
-fn stmt_mentions_any(st: &Stmt, set: &HashSet<LocalId>) -> bool {
-    let (reads, write) = statement_effects(&st.kind);
-    write.is_some_and(|l| set.contains(&l)) || reads.into_iter().any(|l| set.contains(&l))
-}
-
 fn super_ctor_call_target<'a>(
     a: &Analysis,
     sym: &'a str,
@@ -2181,7 +2176,8 @@ fn compute_non_escaping_ctors(
                         Place::Local(d),
                         RValue::Use(
                             Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
-                        ),
+                        )
+                        | RValue::Load(Place::Local(src)),
                     ) = &st.kind
                         && aliases.contains(src)
                         && defs.get(*d as usize).copied() == Some(1)
@@ -2225,7 +2221,11 @@ fn compute_non_escaping_ctors(
                             break 'scan;
                         }
                         match rv {
-                            RValue::Load(Place::Field { base, .. }) if aliases.contains(base) => {}
+                            RValue::Load(Place::Field { base, .. })
+                            | RValue::Use(
+                                Operand::Copy(Place::Field { base, .. })
+                                | Operand::Move(Place::Field { base, .. }),
+                            ) if aliases.contains(base) => {}
                             RValue::Call { func: Callee::Static(sym), args }
                                 if rvalue_reads_any(rv, &aliases) =>
                             {
@@ -2268,6 +2268,7 @@ fn compute_non_escaping_ctors(
                 Term::Call { func: Callee::Static(sym), args, dest, .. } => {
                     let dest_touches = dest.as_ref().is_some_and(|p| match p {
                         Place::Local(l) => aliases.contains(l),
+                        Place::Field { base, .. } if aliases.contains(base) => false,
                         other => place_reads_any(other, &aliases),
                     });
                     if dest_touches {
@@ -2288,6 +2289,7 @@ fn compute_non_escaping_ctors(
                         Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } => {
                             match p {
                                 Place::Local(l) => aliases.contains(l),
+                                Place::Field { base, .. } if aliases.contains(base) => false,
                                 other => place_reads_any(other, &aliases),
                             }
                         }
@@ -2342,212 +2344,420 @@ fn compute_non_escaping_ctors(
     (non_escaping, ctor_aliases)
 }
 
-/// Statement positions `(body_idx, block_id, stmt_idx)` that initialize a
-/// freshly allocated `RValue::New` instance along every pre-escape path
-/// (handling constructors that `inline::run` inlined into their caller,
-/// including branches and optional-parameter merges).
+#[derive(Default)]
+struct InitWrites {
+    stmts: HashSet<(usize, usize, usize)>,
+    terms: HashSet<(usize, usize)>,
+}
+
+/// Statement `(body_idx, block_id, stmt_idx)` and call-terminator `(body_idx,
+/// block_id)` positions that initialize a freshly allocated `RValue::New`
+/// instance along every pre-escape path (handling constructors that
+/// `inline::run` inlined into their caller, including copy/move chains, reused
+/// locals across loops or branches, optional-parameter merges, and `super()`
+/// calls to non-escaping base constructors).
+///
+/// Uses a sparse flow-sensitive forward dataflow analysis per body:
+/// a local `l` maps to `site_id` only while it provably holds the current
+/// unescaped object from `site_id` and no live `None`-tagged local, field,
+/// global, container, or external call can hold a reference to that object.
 fn collect_inlined_init_writes(
     a: &Analysis,
     bodies: &[Body],
     non_escaping_ctors: &HashSet<String>,
-) -> HashSet<(usize, usize, usize)> {
-    let mut init_writes: HashSet<(usize, usize, usize)> = HashSet::default();
-    for (bi, body) in bodies.iter().enumerate() {
-        let has_new = body.blocks.iter().any(|blk| {
-            blk.stmts
-                .iter()
-                .any(|st| matches!(st.kind, StmtKind::Assign(Place::Local(_), RValue::New { .. })))
+) -> InitWrites {
+    fn kill_site(state: &mut HashMap<LocalId, u32>, k: u32) {
+        state.retain(|_, v| *v != k);
+    }
+
+    fn kill_local_site(state: &mut HashMap<LocalId, u32>, l: LocalId) {
+        if let Some(&k) = state.get(&l) {
+            kill_site(state, k);
+        }
+    }
+
+    fn kill_rvalue_reads(state: &mut HashMap<LocalId, u32>, rv: &RValue) {
+        if state.is_empty() {
+            return;
+        }
+        rvalue_reads(rv, &mut |op| {
+            if let Some(l) = op.local() {
+                kill_local_site(state, l);
+            }
         });
-        if !has_new {
+    }
+
+    fn kill_place_reads(state: &mut HashMap<LocalId, u32>, p: &Place) {
+        if state.is_empty() {
+            return;
+        }
+        match p {
+            Place::Local(_) | Place::Global(_) => {}
+            Place::Field { base, .. } | Place::Cell(base) => kill_local_site(state, *base),
+            Place::Index { base, index } => {
+                kill_local_site(state, *base);
+                if let Some(l) = index.local() {
+                    kill_local_site(state, l);
+                }
+            }
+        }
+    }
+
+    let mut init_writes = InitWrites::default();
+    for (bi, body) in bodies.iter().enumerate() {
+        if body.blocks.is_empty() {
             continue;
         }
-        let defs = count_local_defs(body);
-        let n_blks = body.blocks.len();
+        let mut sites: Vec<&str> = Vec::new();
+        let mut site_at: HashMap<(usize, usize), u32> = HashMap::default();
         for (bb, blk) in body.blocks.iter().enumerate() {
             for (si, st) in blk.stmts.iter().enumerate() {
-                let StmtKind::Assign(Place::Local(obj), RValue::New { class: new_cls, .. }) =
-                    &st.kind
-                else {
-                    continue;
-                };
-                if defs.get(*obj as usize).copied() != Some(1)
-                    || body.locals.get(*obj as usize).is_none_or(|d| d.cell)
-                {
-                    continue;
+                if let StmtKind::Assign(Place::Local(_), RValue::New { class, .. }) = &st.kind {
+                    let id = sites.len() as u32;
+                    sites.push(class.as_str());
+                    site_at.insert((bb, si), id);
                 }
-                let mut aliases: HashSet<LocalId> = HashSet::default();
-                aliases.insert(*obj);
-                loop {
-                    let mut grew = false;
-                    for block in &body.blocks {
-                        for ast in &block.stmts {
-                            if let StmtKind::Assign(
-                                Place::Local(d),
-                                RValue::Use(
-                                    Operand::Copy(Place::Local(src))
-                                    | Operand::Move(Place::Local(src)),
-                                ),
-                            ) = &ast.kind
-                                && aliases.contains(src)
-                                && defs.get(*d as usize).copied() == Some(1)
-                                && body.locals.get(*d as usize).is_some_and(|ld| !ld.cell)
-                                && aliases.insert(*d)
-                            {
-                                grew = true;
-                            }
+            }
+        }
+        if sites.is_empty() {
+            continue;
+        }
+
+        // `live_in_sets` covers statement places and `terminator_reads`, but
+        // not `Term::Call`/`Term::Await` destination base/index locals; pin
+        // those as always-live so filtering at joins stays sound.
+        let live_in = crate::mir::live_in_sets(body);
+        let mut always_live: HashSet<LocalId> = HashSet::default();
+        for blk in &body.blocks {
+            if let Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } = &blk.term
+            {
+                match p {
+                    Place::Field { base, .. } | Place::Cell(base) => {
+                        always_live.insert(*base);
+                    }
+                    Place::Index { base, index } => {
+                        always_live.insert(*base);
+                        if let Some(l) = index.local() {
+                            always_live.insert(l);
                         }
                     }
-                    if !grew {
-                        break;
-                    }
+                    Place::Local(_) | Place::Global(_) => {}
                 }
+            }
+        }
 
-                let mut fresh_in = vec![false; n_blks];
-                let mut escaped_in = vec![false; n_blks];
-                let mut work: Vec<(usize, bool)> = Vec::new();
-                let mut blk_cands: Vec<(usize, usize)> = Vec::new();
-
-                let step_block = |cur_bb: usize,
-                                  start_si: usize,
-                                  record_to: &mut Vec<(usize, usize)>,
-                                  fresh_in: &mut [bool],
-                                  escaped_in: &mut [bool],
-                                  work: &mut Vec<(usize, bool)>| {
-                    let mut escaped = false;
-                    let cur_blk = &body.blocks[cur_bb];
-                    for (cur_si, cur_st) in cur_blk.stmts.iter().enumerate().skip(start_si) {
-                        if escaped {
-                            break;
-                        }
-                        match &cur_st.kind {
-                            StmtKind::Dup(_)
-                            | StmtKind::Drop(_)
-                            | StmtKind::StorageLive(_)
-                            | StmtKind::StorageDead(_) => {}
-                            StmtKind::Assign(Place::Local(d), _) if aliases.contains(d) => {}
-                            StmtKind::Assign(
-                                Place::Field { base, owner: FieldOwner::Class(owner_cls), .. },
-                                rv,
-                            ) if aliases.contains(base)
-                                && (*owner_cls == *new_cls
-                                    || crate::infer::Infer::derives_from(a, new_cls, owner_cls))
-                                && !rvalue_reads_any(rv, &aliases) =>
-                            {
-                                record_to.push((cur_bb, cur_si));
+        let step_block = |bb: usize,
+                          state: &mut HashMap<LocalId, u32>,
+                          mut record: Option<&mut InitWrites>|
+         -> (Vec<usize>, Vec<usize>, Option<u32>) {
+            let blk = &body.blocks[bb];
+            for (si, st) in blk.stmts.iter().enumerate() {
+                match &st.kind {
+                    StmtKind::Dup(_)
+                    | StmtKind::Drop(_)
+                    | StmtKind::StorageLive(_)
+                    | StmtKind::StorageDead(_) => {}
+                    StmtKind::Assign(Place::Local(d), RValue::New { class, args, ctor, .. }) => {
+                        if !state.is_empty() {
+                            for arg in args {
+                                if let Some(l) = arg.local() {
+                                    kill_local_site(state, l);
+                                }
                             }
-                            StmtKind::Assign(
-                                Place::Local(d),
-                                RValue::Load(Place::Field { base, .. }),
-                            ) if aliases.contains(base) && !aliases.contains(d) => {}
-                            StmtKind::Assign(
-                                Place::Local(d),
-                                RValue::Call { func: Callee::Static(sym), args },
-                            ) if !aliases.contains(d)
-                                && super_ctor_call_target(a, sym, args, &aliases)
-                                    .is_some_and(|base| non_escaping_ctors.contains(base)) => {}
-                            StmtKind::Eval(RValue::Call { func: Callee::Static(sym), args })
-                                if super_ctor_call_target(a, sym, args, &aliases)
-                                    .is_some_and(|base| non_escaping_ctors.contains(base)) => {}
+                        }
+                        let site_id = site_at[&(bb, si)];
+                        // Invalidate any previous iteration's object from this site.
+                        kill_site(state, site_id);
+                        let d_is_cell = body.locals.get(*d as usize).is_none_or(|ld| ld.cell);
+                        let ctor_safe = !crate::infer::Infer::runs_ctor(a, class, *ctor)
+                            || non_escaping_ctors.contains(class);
+                        if !d_is_cell && ctor_safe {
+                            state.insert(*d, site_id);
+                        } else {
+                            state.remove(d);
+                        }
+                    }
+                    StmtKind::Assign(Place::Local(d), rv) => {
+                        if state.is_empty() {
+                            continue;
+                        }
+                        let d_is_cell = body.locals.get(*d as usize).is_none_or(|ld| ld.cell);
+                        match rv {
+                            RValue::Use(
+                                Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
+                            )
+                            | RValue::Load(Place::Local(src)) => {
+                                if let Some(&k) = state.get(src) {
+                                    if d_is_cell {
+                                        kill_site(state, k);
+                                        state.remove(d);
+                                    } else {
+                                        state.insert(*d, k);
+                                    }
+                                } else {
+                                    state.remove(d);
+                                }
+                            }
+                            RValue::Load(Place::Field { .. })
+                            | RValue::Use(
+                                Operand::Copy(Place::Field { .. })
+                                | Operand::Move(Place::Field { .. }),
+                            ) => {
+                                state.remove(d);
+                            }
+                            RValue::Call { func: Callee::Static(sym), args }
+                                if ctor_class_name(a, sym)
+                                    .is_some_and(|base| non_escaping_ctors.contains(base))
+                                    && args
+                                        .first()
+                                        .and_then(|o| o.local())
+                                        .is_some_and(|l| state.contains_key(&l)) =>
+                            {
+                                for arg in &args[1..] {
+                                    if let Some(l) = arg.local() {
+                                        kill_local_site(state, l);
+                                    }
+                                }
+                                state.remove(d);
+                            }
                             _ => {
-                                if stmt_mentions_any(cur_st, &aliases) {
-                                    escaped = true;
-                                }
+                                kill_rvalue_reads(state, rv);
+                                state.remove(d);
                             }
                         }
                     }
-                    let mut push_edge = |succ: usize, esc: bool| {
-                        if succ == bb {
-                            return;
+                    StmtKind::Assign(
+                        Place::Field { base, owner: FieldOwner::Class(owner_cls), .. },
+                        rv,
+                    ) => {
+                        if state.is_empty() {
+                            continue;
                         }
-                        if esc {
-                            if !escaped_in[succ] {
-                                escaped_in[succ] = true;
-                                work.push((succ, true));
-                            }
-                        } else if !fresh_in[succ] {
-                            fresh_in[succ] = true;
-                            work.push((succ, false));
-                        }
-                    };
-                    if escaped {
-                        for succ in cur_blk.term.successors() {
-                            push_edge(succ as usize, true);
-                        }
-                    } else {
-                        match &cur_blk.term {
-                            Term::Call {
-                                func: Callee::Static(sym),
-                                args,
-                                dest: None,
-                                ret,
-                                unwind,
-                            } if super_ctor_call_target(a, sym, args, &aliases)
-                                .is_some_and(|base| non_escaping_ctors.contains(base)) =>
+                        // Any fresh object referenced in `rv` escapes into a heap field
+                        // (including self-stores like `this.self = this`).
+                        kill_rvalue_reads(state, rv);
+                        if let Some(&k) = state.get(base) {
+                            let new_cls = sites[k as usize];
+                            if owner_cls.as_str() == new_cls
+                                || crate::infer::Infer::derives_from(a, new_cls, owner_cls)
                             {
-                                push_edge(*ret as usize, false);
-                                if let Some(u) = unwind {
-                                    push_edge(*u as usize, true);
+                                if let Some(out) = record.as_deref_mut() {
+                                    out.stmts.insert((bi, bb, si));
                                 }
-                            }
-                            term => {
-                                let dest_touches = match term {
-                                    Term::Call { dest: Some(p), .. }
-                                    | Term::Await { dest: Some(p), .. } => match p {
-                                        Place::Local(l) => aliases.contains(l),
-                                        other => place_reads_any(other, &aliases),
-                                    },
-                                    _ => false,
-                                };
-                                let term_escaped = dest_touches
-                                    || terminator_reads(term)
-                                        .into_iter()
-                                        .any(|l| aliases.contains(&l));
-                                for succ in term.successors() {
-                                    push_edge(succ as usize, term_escaped);
-                                }
+                            } else {
+                                kill_site(state, k);
                             }
                         }
                     }
-                };
-
-                let mut start_writes: Vec<(usize, usize)> = Vec::new();
-                step_block(
-                    bb,
-                    si + 1,
-                    &mut start_writes,
-                    &mut fresh_in,
-                    &mut escaped_in,
-                    &mut work,
-                );
-                for (cur_bb, cur_si) in start_writes {
-                    init_writes.insert((bi, cur_bb, cur_si));
-                }
-                while let Some((cur_bb, is_esc)) = work.pop() {
-                    if is_esc {
-                        for succ in body.blocks[cur_bb].term.successors() {
-                            let s = succ as usize;
-                            if s != bb && !escaped_in[s] {
-                                escaped_in[s] = true;
-                                work.push((s, true));
-                            }
+                    StmtKind::Assign(place, rv) => {
+                        if state.is_empty() {
+                            continue;
                         }
-                    } else {
-                        step_block(
-                            cur_bb,
-                            0,
-                            &mut blk_cands,
-                            &mut fresh_in,
-                            &mut escaped_in,
-                            &mut work,
-                        );
+                        kill_rvalue_reads(state, rv);
+                        kill_place_reads(state, place);
                     }
-                }
-                for (cur_bb, cur_si) in blk_cands {
-                    if fresh_in[cur_bb] && !escaped_in[cur_bb] {
-                        init_writes.insert((bi, cur_bb, cur_si));
+                    StmtKind::Eval(rv) => {
+                        if state.is_empty() {
+                            continue;
+                        }
+                        match rv {
+                            RValue::Call { func: Callee::Static(sym), args }
+                                if ctor_class_name(a, sym)
+                                    .is_some_and(|base| non_escaping_ctors.contains(base))
+                                    && args
+                                        .first()
+                                        .and_then(|o| o.local())
+                                        .is_some_and(|l| state.contains_key(&l)) =>
+                            {
+                                for arg in &args[1..] {
+                                    if let Some(l) = arg.local() {
+                                        kill_local_site(state, l);
+                                    }
+                                }
+                            }
+                            _ => kill_rvalue_reads(state, rv),
+                        }
                     }
                 }
             }
+
+            let mut normal_edges: Vec<usize> = Vec::new();
+            let mut unwind_edges: Vec<usize> = Vec::new();
+            let mut unwind_kill: Option<u32> = None;
+            match &blk.term {
+                Term::Call {
+                    func: Callee::Static(sym),
+                    args,
+                    dest: None,
+                    ret,
+                    unwind,
+                } if !state.is_empty()
+                    && ctor_class_name(a, sym)
+                        .is_some_and(|base| non_escaping_ctors.contains(base))
+                    && args
+                        .first()
+                        .and_then(|o| o.local())
+                        .is_some_and(|l| state.contains_key(&l)) =>
+                {
+                    for arg in &args[1..] {
+                        if let Some(l) = arg.local() {
+                            kill_local_site(state, l);
+                        }
+                    }
+                    unwind_kill = args
+                        .first()
+                        .and_then(|o| o.local())
+                        .and_then(|l| state.get(&l).copied());
+                    normal_edges.push(*ret as usize);
+                    if let Some(u) = unwind {
+                        unwind_edges.push(*u as usize);
+                    }
+                }
+                Term::Call {
+                    dest: Some(Place::Field { base, owner: FieldOwner::Class(owner_cls), .. }),
+                    ret,
+                    unwind,
+                    ..
+                } => {
+                    if !state.is_empty() {
+                        for l in terminator_reads(&blk.term) {
+                            kill_local_site(state, l);
+                        }
+                        if let Some(&k) = state.get(base) {
+                            let new_cls = sites[k as usize];
+                            if owner_cls.as_str() == new_cls
+                                || crate::infer::Infer::derives_from(a, new_cls, owner_cls)
+                            {
+                                if let Some(out) = record.as_deref_mut() {
+                                    out.terms.insert((bi, bb));
+                                }
+                                unwind_kill = Some(k);
+                            } else {
+                                kill_site(state, k);
+                            }
+                        }
+                    }
+                    normal_edges.push(*ret as usize);
+                    if let Some(u) = unwind {
+                        unwind_edges.push(*u as usize);
+                    }
+                }
+                Term::Call { dest: Some(Place::Local(d)), ret, unwind, .. } => {
+                    if !state.is_empty() {
+                        for l in terminator_reads(&blk.term) {
+                            kill_local_site(state, l);
+                        }
+                        unwind_kill = state.get(d).copied();
+                        state.remove(d);
+                    }
+                    normal_edges.push(*ret as usize);
+                    if let Some(u) = unwind {
+                        unwind_edges.push(*u as usize);
+                    }
+                }
+                Term::Await { .. } | Term::Yield { .. } => {
+                    state.clear();
+                    for succ in blk.term.successors() {
+                        normal_edges.push(succ as usize);
+                    }
+                }
+                term => {
+                    if !state.is_empty() {
+                        for l in terminator_reads(term) {
+                            kill_local_site(state, l);
+                        }
+                        if let Term::Call { dest: Some(p), .. } = term {
+                            kill_place_reads(state, p);
+                        }
+                    }
+                    for succ in term.successors() {
+                        normal_edges.push(succ as usize);
+                    }
+                }
+            }
+            (normal_edges, unwind_edges, unwind_kill)
+        };
+
+        let n_blks = body.blocks.len();
+        let mut in_state: Vec<Option<HashMap<LocalId, u32>>> = vec![None; n_blks];
+        let mut in_work = vec![false; n_blks];
+        let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+        in_state[0] = Some(HashMap::default());
+        in_work[0] = true;
+        work.push_back(0);
+
+        let join_edge = |succ: usize,
+                         out: &HashMap<LocalId, u32>,
+                         in_state: &mut [Option<HashMap<LocalId, u32>>],
+                         work: &mut std::collections::VecDeque<usize>,
+                         in_work: &mut [bool]| {
+            let filtered: HashMap<LocalId, u32> = if out.is_empty() {
+                HashMap::default()
+            } else {
+                let live = live_in.get(&(succ as BlockId));
+                out.iter()
+                    .filter(|&(l, _)| {
+                        always_live.contains(l) || live.is_some_and(|s| s.contains(l))
+                    })
+                    .map(|(&l, &k)| (l, k))
+                    .collect()
+            };
+            let changed = match &mut in_state[succ] {
+                slot @ None => {
+                    *slot = Some(filtered);
+                    true
+                }
+                Some(cur) => {
+                    if cur.is_empty() {
+                        false
+                    } else {
+                        let mut killed: HashSet<u32> = HashSet::default();
+                        for (&l, &k) in cur.iter() {
+                            if filtered.get(&l) != Some(&k) {
+                                killed.insert(k);
+                            }
+                        }
+                        for (&l, &k) in &filtered {
+                            if cur.get(&l) != Some(&k) {
+                                killed.insert(k);
+                            }
+                        }
+                        if killed.is_empty() {
+                            false
+                        } else {
+                            let before = cur.len();
+                            cur.retain(|_, k| !killed.contains(k));
+                            cur.len() != before
+                        }
+                    }
+                }
+            };
+            if changed && !in_work[succ] {
+                in_work[succ] = true;
+                work.push_back(succ);
+            }
+        };
+
+        while let Some(bb) = work.pop_front() {
+            in_work[bb] = false;
+            let Some(mut state) = in_state[bb].clone() else { continue };
+            let (normal_edges, unwind_edges, unwind_kill) = step_block(bb, &mut state, None);
+            for succ in normal_edges {
+                join_edge(succ, &state, &mut in_state, &mut work, &mut in_work);
+            }
+            if !unwind_edges.is_empty() {
+                if let Some(k) = unwind_kill {
+                    kill_site(&mut state, k);
+                }
+                for succ in unwind_edges {
+                    join_edge(succ, &state, &mut in_state, &mut work, &mut in_work);
+                }
+            }
+        }
+
+        for (bb, slot) in in_state.into_iter().enumerate() {
+            let Some(mut state) = slot else { continue };
+            let _ = step_block(bb, &mut state, Some(&mut init_writes));
         }
     }
     init_writes
@@ -2739,7 +2949,7 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
                                             && body_ctor_aliases
                                                 .is_some_and(|al| al.contains(base))
                                     });
-                                    let is_inlined_init = init_writes.contains(&(bi, bb, si));
+                                    let is_inlined_init = init_writes.stmts.contains(&(bi, bb, si));
                                     if !is_ctor_self_write && !is_inlined_init {
                                         mutated_classes_outside_ctor.insert(c.clone());
                                     }
@@ -2841,7 +3051,8 @@ fn collect_mir_facts(a: &Analysis, bodies: &[Body], reps: &[u32]) -> MirFacts {
                                         && body_ctor_aliases
                                             .is_some_and(|al| al.contains(base))
                                 });
-                                if !is_ctor_self_write {
+                                let is_inlined_init = init_writes.terms.contains(&(bi, bb));
+                                if !is_ctor_self_write && !is_inlined_init {
                                     mutated_classes_outside_ctor.insert(c.clone());
                                 }
                             }

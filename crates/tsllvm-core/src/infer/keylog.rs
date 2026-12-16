@@ -20,6 +20,121 @@
 use super::*;
 use oxc_ast::AstKind;
 
+struct KeyLogWork {
+    recorded_by_view: HashMap<u32, Vec<u32>>,
+    asserted_by_view: HashMap<u32, Vec<u32>>,
+    shapes_by_member: Option<HashMap<String, Vec<u32>>>,
+    fitting_cache: HashMap<u32, Vec<u32>>,
+    checked_writes: HashSet<(u32, Option<String>)>,
+    checked_assign_targets: HashSet<u32>,
+    marks: Vec<u32>,
+    edges: Vec<(u32, u32)>,
+    opens: Vec<u32>,
+}
+
+impl KeyLogWork {
+    fn new(inf: &Infer<'_>, marks: Vec<u32>, edges: Vec<(u32, u32)>) -> Self {
+        let mut recorded_by_view: HashMap<u32, Vec<u32>> = HashMap::default();
+        let mut asserted_by_view: HashMap<u32, Vec<u32>> = HashMap::default();
+        for &(from, to) in inf.asserted_views.borrow().iter() {
+            recorded_by_view.entry(to).or_default().push(from);
+            asserted_by_view.entry(to).or_default().push(from);
+        }
+        for &(from, to) in inf.a.view_sources.read().unwrap().iter() {
+            recorded_by_view.entry(to).or_default().push(from);
+        }
+        Self {
+            recorded_by_view,
+            asserted_by_view,
+            shapes_by_member: None,
+            fitting_cache: HashMap::default(),
+            checked_writes: HashSet::default(),
+            checked_assign_targets: HashSet::default(),
+            marks,
+            edges,
+            opens: Vec::new(),
+        }
+    }
+
+    fn fitting(&mut self, a: &Analysis, view: u32) -> &[u32] {
+        if !self.fitting_cache.contains_key(&view) {
+            let shape = &a.shapes[view as usize];
+            let result = if shape.fields.is_empty() {
+                Vec::new()
+            } else {
+                let by_member = self.shapes_by_member.get_or_insert_with(|| {
+                    let mut map: HashMap<String, Vec<u32>> = HashMap::default();
+                    for (idx, sh) in a.shapes.iter().enumerate() {
+                        let id = idx as u32;
+                        for f in &sh.fields {
+                            let list = map.entry(f.name.clone()).or_default();
+                            if list.last() != Some(&id) {
+                                list.push(id);
+                            }
+                            if let Some((_, prop)) = accessor_half(&f.name) {
+                                let plist = map.entry(prop.to_string()).or_default();
+                                if plist.last() != Some(&id) {
+                                    plist.push(id);
+                                }
+                            }
+                        }
+                    }
+                    map
+                });
+                let mut lists: Vec<&[u32]> = Vec::with_capacity(shape.fields.len());
+                let mut missing = false;
+                for f in &shape.fields {
+                    if let Some(list) = by_member.get(&f.name) {
+                        lists.push(list.as_slice());
+                    } else {
+                        missing = true;
+                        break;
+                    }
+                }
+                if missing {
+                    Vec::new()
+                } else {
+                    lists.sort_unstable_by_key(|l| l.len());
+                    let mut candidates: Vec<u32> =
+                        lists[0].iter().copied().filter(|&x| x != view).collect();
+                    for &other in &lists[1..] {
+                        if candidates.is_empty() {
+                            break;
+                        }
+                        if candidates.len().saturating_mul(8) < other.len() {
+                            candidates.retain(|x| other.binary_search(x).is_ok());
+                        } else {
+                            let mut next = Vec::with_capacity(candidates.len().min(other.len()));
+                            let (mut i, mut j) = (0usize, 0usize);
+                            while i < candidates.len() && j < other.len() {
+                                match candidates[i].cmp(&other[j]) {
+                                    std::cmp::Ordering::Less => i += 1,
+                                    std::cmp::Ordering::Greater => j += 1,
+                                    std::cmp::Ordering::Equal => {
+                                        next.push(candidates[i]);
+                                        i += 1;
+                                        j += 1;
+                                    }
+                                }
+                            }
+                            candidates = next;
+                        }
+                    }
+                    candidates.retain(|&x| {
+                        let layout = &a.shapes[x as usize];
+                        shape.fields.iter().all(|f| {
+                            layout.field(&f.name).is_some() || layout.accessed(&f.name).is_some()
+                        })
+                    });
+                    candidates
+                }
+            };
+            self.fitting_cache.insert(view, result);
+        }
+        &self.fitting_cache[&view]
+    }
+}
+
 impl<'a> Infer<'a> {
     pub(super) fn settle_key_logs(&mut self) {
         let mut types: HashMap<NodeId, Vec<Ty>> = HashMap::default();
@@ -33,29 +148,28 @@ impl<'a> Infer<'a> {
         // The record a `String` object's properties live in is made empty
         // and written one property at a time, which is the order node keeps.
         marks.extend(self.a.string_props);
-        // The layouts a value may come into with more than its type
-        // declares, which are the ones that keep it: what a read builds,
-        // and what a value of no declared properties is spread into.
-        let mut opens: Vec<u32> = Vec::new();
-        let mut edges = std::mem::take(&mut self.order_edges);
+        let edges = std::mem::take(&mut self.order_edges);
+        let mut work = KeyLogWork::new(self, marks, edges);
         for f in self.code.clone() {
             self.file = f;
             for node in self.sem().nodes().iter() {
-                self.key_log_node(node.kind(), &types, &mut marks, &mut edges, &mut opens);
+                self.key_log_node(node.kind(), &types, &mut work);
             }
         }
+        let KeyLogWork { mut marks, edges, mut opens, .. } = work;
+        let mut read_seen: HashSet<u32> = HashSet::default();
         for t in std::mem::take(&mut *self.order_reads.borrow_mut()) {
-            self.read_layouts(&t, &mut opens, &mut Vec::new());
+            self.read_layouts(&t, &mut opens, &mut read_seen);
         }
         // Any function boxed into `unknown` (`self.a.described`) may be called
         // through `ts.fn.to_erased`, which reads each parameter out of `unknown`:
         // its parameter layouts must stay `open` so excess properties (e.g.
         // `Context.Reference = Service as any` passing `{ defaultValue }` through
         // `Service`'s `{ fiberCached?: boolean }`) are preserved rather than stripped.
-        for d in self.a.described.clone() {
+        for d in &self.a.described {
             if let Ty::Fn(sig) = d.inner() {
                 for p in &sig.params {
-                    self.read_layouts(p, &mut opens, &mut Vec::new());
+                    self.read_layouts(p, &mut opens, &mut read_seen);
                 }
             }
         }
@@ -72,27 +186,55 @@ impl<'a> Infer<'a> {
             marks.extend(self.a.widened.get(&i).iter().flat_map(|v| v.iter()).copied());
         }
         let tuples: HashSet<u32> = self.a.tuple_shape.values().copied().collect();
-        let eligible = |a: &Analysis, i: u32| !tuples.contains(&i) && a.shapes.get(i as usize).is_some_and(|s| !s.iface);
+        let n_shapes = self.a.shapes.len();
+        let eligible_v: Vec<bool> = (0..n_shapes)
+            .map(|i| !tuples.contains(&(i as u32)) && !self.a.shapes[i].iface)
+            .collect();
         // A layout the runtime builds is allocated in C at the size of its
         // fields, so neither it nor a layout that is the same bytes under
         // another index has anywhere to keep a record.
-        let fixed = |a: &Analysis, i: u32| {
-            let runtime = |t: u32| {
-                a.shapes.get(t as usize).is_some_and(|s| s.null_proto || s.name.as_deref().is_some_and(|n| n.starts_with("@rec ")))
-            };
-            runtime(i) || a.layout_twins.get(i as usize).is_some_and(|twins| twins.iter().any(|&t| runtime(t)))
-        };
-        let opens_to = |a: &Analysis, i: u32| eligible(a, i) && !fixed(a, i);
+        let runtime_v: Vec<bool> = self
+            .a
+            .shapes
+            .iter()
+            .map(|s| s.null_proto || s.name.as_deref().is_some_and(|n| n.starts_with("@rec ")))
+            .collect();
+        let fixed_v: Vec<bool> = (0..n_shapes)
+            .map(|i| {
+                runtime_v[i]
+                    || self.a.layout_twins.get(i).is_some_and(|twins| {
+                        twins
+                            .iter()
+                            .any(|&t| runtime_v.get(t as usize).copied().unwrap_or(false))
+                    })
+            })
+            .collect();
+        let eligible = |i: u32| eligible_v.get(i as usize).copied().unwrap_or(false);
+        let opens_to = |i: u32| eligible(i) && !fixed_v.get(i as usize).copied().unwrap_or(false);
         for i in marks {
-            if eligible(&self.a, i) {
+            if eligible(i) {
                 self.a.shapes[i as usize].ordered = true;
             }
         }
         for i in opens {
-            if opens_to(&self.a, i) {
+            if opens_to(i) {
                 self.a.shapes[i as usize].open = true;
             }
         }
+        let unique_twins: Vec<std::sync::Arc<[u32]>> = self
+            .a
+            .layout_twins
+            .iter()
+            .enumerate()
+            .filter(|(i, g)| g.len() > 1 && g.first() == Some(&(*i as u32)))
+            .map(|(_, g)| std::sync::Arc::clone(g))
+            .collect();
+        let widened_entries: Vec<(u32, std::sync::Arc<[u32]>)> = self
+            .a
+            .widened
+            .iter()
+            .map(|(&k, v)| (k, std::sync::Arc::clone(v)))
+            .collect();
         // A copy keeps a list where its source does, and a source whose
         // values were made in more than one order is given one where its copy
         // keeps a list, so a spread hands over a list or a single order and
@@ -100,7 +242,7 @@ impl<'a> Infer<'a> {
         loop {
             let mut changed = false;
             for &(source, copy) in &edges {
-                if !eligible(&self.a, source) || !eligible(&self.a, copy) {
+                if !eligible(source) || !eligible(copy) {
                     continue;
                 }
                 let (from, to) = (&self.a.shapes[source as usize], &self.a.shapes[copy as usize]);
@@ -113,7 +255,7 @@ impl<'a> Infer<'a> {
                 }
                 // A copy has every property its source has, the ones the
                 // source's type does not declare with the rest.
-                if self.a.shapes[source as usize].open && !self.a.shapes[copy as usize].open && opens_to(&self.a, copy) {
+                if self.a.shapes[source as usize].open && !self.a.shapes[copy as usize].open && opens_to(copy) {
                     let to = &mut self.a.shapes[copy as usize];
                     to.open = true;
                     to.ordered = true;
@@ -124,22 +266,9 @@ impl<'a> Infer<'a> {
             // the prefix rule, and a copy made through the slot is a copy of
             // that value, so the slot's own layout is where the copy's
             // target learns it may be handed more than was declared.
-            let unique_twins: Vec<std::sync::Arc<[u32]>> = self
-                .a
-                .layout_twins
-                .iter()
-                .enumerate()
-                .filter(|(i, g)| g.len() > 1 && g.first() == Some(&(*i as u32)))
-                .map(|(_, g)| std::sync::Arc::clone(g))
-                .collect();
-            let widened_entries: Vec<(u32, std::sync::Arc<[u32]>)> = self
-                .a
-                .widened
-                .iter()
-                .map(|(&k, v)| (k, std::sync::Arc::clone(v)))
-                .collect();
-            for (narrow, wides) in widened_entries {
-                if self.a.shapes[narrow as usize].open || !opens_to(&self.a, narrow) {
+            for (narrow, wides) in &widened_entries {
+                let narrow = *narrow;
+                if self.a.shapes[narrow as usize].open || !opens_to(narrow) {
                     continue;
                 }
                 if wides.iter().any(|&w| self.a.shapes[w as usize].open) {
@@ -152,17 +281,17 @@ impl<'a> Infer<'a> {
             // Twins are one layout in memory, a value of either moved into a
             // slot of the other with no conversion and released as the
             // slot's, so a list on one of them is a list on all of them.
-            for group in unique_twins {
-                if !group.iter().any(|&i| eligible(&self.a, i) && self.a.shapes[i as usize].ordered) {
+            for group in &unique_twins {
+                if !group.iter().any(|&i| eligible(i) && self.a.shapes[i as usize].ordered) {
                     continue;
                 }
                 let open = group.iter().any(|&i| self.a.shapes[i as usize].open);
                 for &i in group.iter() {
-                    if eligible(&self.a, i) && !self.a.shapes[i as usize].ordered {
+                    if eligible(i) && !self.a.shapes[i as usize].ordered {
                         self.a.shapes[i as usize].ordered = true;
                         changed = true;
                     }
-                    if open && opens_to(&self.a, i) && !self.a.shapes[i as usize].open {
+                    if open && opens_to(i) && !self.a.shapes[i as usize].open {
                         self.a.shapes[i as usize].open = true;
                         changed = true;
                     }
@@ -192,9 +321,7 @@ impl<'a> Infer<'a> {
         &self,
         kind: AstKind<'a>,
         types: &HashMap<NodeId, Vec<Ty>>,
-        marks: &mut Vec<u32>,
-        edges: &mut Vec<(u32, u32)>,
-        opens: &mut Vec<u32>,
+        work: &mut KeyLogWork,
     ) {
         let mut writes: Vec<(NodeId, Option<String>)> = Vec::new();
         match kind {
@@ -227,20 +354,23 @@ impl<'a> Infer<'a> {
                 }
                 _ => {}
             },
-            AstKind::CallExpression(c) => self.key_log_call(c, types, marks, edges, opens, &mut writes),
-            AstKind::ObjectExpression(o) => self.key_log_literal(o, types, marks, edges, opens),
+            AstKind::CallExpression(c) => self.key_log_call(c, types, work, &mut writes),
+            AstKind::ObjectExpression(o) => self.key_log_literal(o, types, work),
             _ => {}
         }
         for (object, name) in writes {
             for t in types.get(&object).into_iter().flatten() {
                 for s in self.layouts_of(t) {
+                    if !work.checked_writes.insert((s, name.clone())) {
+                        continue;
+                    }
                     let fields = &self.a.shapes[s as usize].fields;
                     let optional = match &name {
                         Some(name) => fields.iter().any(|f| &f.name == name && f.may_be_absent()),
                         None => fields.iter().any(Field::may_be_absent),
                     };
                     if optional {
-                        marks.push(s);
+                        work.marks.push(s);
                     }
                     // A write through a view lands on whichever value is
                     // behind it, and one made at a layout without the member
@@ -249,10 +379,26 @@ impl<'a> Infer<'a> {
                         Some(name) => vec![name.as_str()],
                         None => fields.iter().map(|f| f.name.as_str()).collect(),
                     };
-                    for from in self.behind(s) {
-                        let layout = &self.a.shapes[from as usize];
-                        if named.iter().any(|n| layout.field(n).is_none() && layout.accessed(n).is_none()) {
-                            opens.push(from);
+                    if let Some(recorded) = work.recorded_by_view.get(&s) {
+                        for &from in recorded {
+                            let layout = &self.a.shapes[from as usize];
+                            if named.iter().any(|n| layout.field(n).is_none() && layout.accessed(n).is_none()) {
+                                work.opens.push(from);
+                            }
+                        }
+                    }
+                    // Every layout in `fitting(s)` already has all fields of
+                    // `s`, so it can only miss `name` when `name` is an
+                    // undeclared property on `s`.
+                    if let Some(n) = name.as_deref()
+                        && self.a.shapes[s as usize].field(n).is_none()
+                    {
+                        let fitting = work.fitting(&self.a, s).to_vec();
+                        for from in fitting {
+                            let layout = &self.a.shapes[from as usize];
+                            if layout.field(n).is_none() && layout.accessed(n).is_none() {
+                                work.opens.push(from);
+                            }
                         }
                     }
                 }
@@ -267,9 +413,7 @@ impl<'a> Infer<'a> {
         &self,
         c: &CallExpression<'a>,
         types: &HashMap<NodeId, Vec<Ty>>,
-        marks: &mut Vec<u32>,
-        edges: &mut Vec<(u32, u32)>,
-        opens: &mut Vec<u32>,
+        work: &mut KeyLogWork,
         writes: &mut Vec<(NodeId, Option<String>)>,
     ) {
         let Expression::StaticMemberExpression(callee) = c.callee.without_parentheses() else { return };
@@ -295,7 +439,7 @@ impl<'a> Infer<'a> {
                     })
                 });
                 if view_source {
-                    opens.extend(results.iter().copied());
+                    work.opens.extend(results.iter().copied());
                 }
                 let mut earlier: Vec<u32> = Vec::new();
                 for (at, arg) in args.iter().enumerate() {
@@ -304,14 +448,14 @@ impl<'a> Infer<'a> {
                     for &s in &sources {
                         for &r in &results {
                             if r != s {
-                                edges.push((s, r));
+                                work.edges.push((s, r));
                             }
                         }
                         // A new object made from a value of a layout made in
                         // more than one order has the source's, which only
                         // the source knows.
                         if self.a.shapes[s as usize].key_orders.len() > 1 && !results.contains(&s) {
-                            marks.extend(results.iter().copied());
+                            work.marks.extend(results.iter().copied());
                         }
                         if at == 0 {
                             continue;
@@ -321,7 +465,7 @@ impl<'a> Infer<'a> {
                                 self.a.shapes[i as usize].fields.iter().any(|g| g.name == f.name && g.may_be_absent())
                             };
                             if results.iter().any(|&r| optional_in(r)) || earlier.iter().any(|&e| optional_in(e)) {
-                                marks.extend(results.iter().copied());
+                                work.marks.extend(results.iter().copied());
                             }
                         }
                     }
@@ -344,30 +488,20 @@ impl<'a> Infer<'a> {
                     });
                     if brought {
                         for &t in &targets {
-                            opens.push(t);
-                            opens.extend(self.behind(t));
+                            if work.checked_assign_targets.insert(t) {
+                                work.opens.push(t);
+                                if let Some(recorded) = work.recorded_by_view.get(&t) {
+                                    work.opens.extend(recorded.iter().copied());
+                                }
+                                let fitting = work.fitting(&self.a, t).to_vec();
+                                work.opens.extend(fitting);
+                            }
                         }
                     }
                 }
             }
             _ => {}
         }
-    }
-
-    /// The layouts a value read through `view` may have been made at: each
-    /// one the relation put behind it, and each that has every member it
-    /// names, which is what a value needs to be read through it at all.
-    fn behind(&self, view: u32) -> Vec<u32> {
-        let names: Vec<&str> = self.a.shapes[view as usize].fields.iter().map(|f| f.name.as_str()).collect();
-        let recorded = self.asserted_views.borrow().iter().copied().chain(self.a.view_sources.read().unwrap().iter().copied())
-            .filter(|(_, to)| *to == view)
-            .map(|(from, _)| from)
-            .collect::<Vec<_>>();
-        let fitting = (0..self.a.shapes.len() as u32).filter(|&x| {
-            let layout = &self.a.shapes[x as usize];
-            x != view && !names.is_empty() && names.iter().all(|name| layout.field(name).is_some() || layout.accessed(name).is_some())
-        });
-        recorded.into_iter().chain(fitting).collect()
     }
 
     /// A literal with a spread. The copy's order is the source's with the
@@ -378,9 +512,7 @@ impl<'a> Infer<'a> {
         &self,
         o: &ObjectExpression<'a>,
         types: &HashMap<NodeId, Vec<Ty>>,
-        marks: &mut Vec<u32>,
-        edges: &mut Vec<(u32, u32)>,
-        opens: &mut Vec<u32>,
+        work: &mut KeyLogWork,
     ) {
         if !o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_))) {
             return;
@@ -407,7 +539,7 @@ impl<'a> Infer<'a> {
                     }))
         });
         if dynamic {
-            opens.extend(targets.iter().copied());
+            work.opens.extend(targets.iter().copied());
         }
         // What each entry writes: its sources' layouts, and the names.
         let entries: Vec<(Vec<u32>, Vec<String>)> = o
@@ -421,8 +553,10 @@ impl<'a> Infer<'a> {
                         layouts.extend(self.layouts_of(t));
                         // A view an assertion made spreads the object it
                         // is a view of.
-                        if let Ty::Shape(view) | Ty::Iface(view) = t.inner() {
-                            layouts.extend(self.asserted_views.borrow().iter().filter(|(_, v)| v == view).map(|(asserted, _)| *asserted));
+                        if let Ty::Shape(view) | Ty::Iface(view) = t.inner()
+                            && let Some(asserted) = work.asserted_by_view.get(view)
+                        {
+                            layouts.extend(asserted.iter().copied());
                         }
                         if let Some(fields) = self.a.enumerable_fields(t.inner()) {
                             names.extend(fields.into_iter().map(|f| f.name));
@@ -437,7 +571,7 @@ impl<'a> Infer<'a> {
             for &s in sources {
                 for &t in &targets {
                     if s != t {
-                        edges.push((s, t));
+                        work.edges.push((s, t));
                     }
                 }
                 let fields = &self.a.shapes[s as usize].fields;
@@ -445,7 +579,7 @@ impl<'a> Infer<'a> {
                     fields.iter().any(|f| &f.name == n && f.may_be_absent())
                 });
                 if moves {
-                    marks.extend(targets.iter().copied());
+                    work.marks.extend(targets.iter().copied());
                 }
             }
         }
@@ -476,15 +610,14 @@ impl<'a> Infer<'a> {
     }
 
     /// Every layout a read of an `unknown` at this type builds.
-    fn read_layouts(&self, t: &Ty, marks: &mut Vec<u32>, seen: &mut Vec<u32>) {
+    fn read_layouts(&self, t: &Ty, marks: &mut Vec<u32>, seen: &mut HashSet<u32>) {
         match t.inner() {
             Ty::Shape(i) => {
-                if seen.contains(i) {
+                if !seen.insert(*i) {
                     return;
                 }
-                seen.push(*i);
                 marks.push(*i);
-                for f in self.a.shapes[*i as usize].fields.clone() {
+                for f in &self.a.shapes[*i as usize].fields {
                     self.read_layouts(&f.ty, marks, seen);
                 }
             }

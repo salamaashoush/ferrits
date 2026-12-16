@@ -4357,9 +4357,19 @@ static const TsIterSource iter_adapter_source = {
   sizeof(TsIterAdapter), 1, iter_adapter_next, iter_adapter_drop, iter_adapter_close
 };
 
+int64_t ts_array_unknown_next(void *value, int64_t position, uint64_t *out);
+
 TsIter *ts_iter_adapt(void *value, const TsElemOps *ops,
                       int64_t (*next)(void *, int64_t, uint64_t *),
                       void (*close)(void *), const TsElemOps *elements) {
+  if (next == ts_array_unknown_next && !close && value && value != tsi_null) {
+    TsArray *a = array_unwrap((TsArray *)value);
+    if (a && a->eops && a->eops->any == TSI_ANY_UNKNOWN
+        && (a->eops == elements || a->eops != &ts_elem_nothing)
+        && a->elem_size == TS_PTR) {
+      return ts_iter_new(a);
+    }
+  }
   TsIter *it = tsi_iter_source_new(&iter_adapter_source, elements);
   TsIterAdapter *adapter = tsi_iter_source_state(it);
   *adapter = (TsIterAdapter){ value, ops, next, close };

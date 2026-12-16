@@ -25,8 +25,8 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::mir::*;
 use crate::ty::{FunctionKind, Repr, SumSlot, Ty};
 
-const MAX_SPEC_CLONES: usize = 256;
-const MAX_PER_BASE: usize = 16;
+const MAX_SPEC_CLONES: usize = 384;
+const MAX_PER_BASE: usize = 64;
 const MAX_SPEC_COST: usize = 256;
 
 fn body_cost(body: &Body) -> usize {
@@ -54,6 +54,13 @@ fn is_internal_helper(name: &str) -> bool {
 }
 
 fn spec_eligible_fn(body: &Body, idx: usize, cyclic: &[bool]) -> bool {
+    let env_ok = match body.env_shape {
+        None => true,
+        Some(_) => {
+            body.params.first() == Some(&0)
+                && body.argc.is_none_or(|argc| argc != 0 && body.params.last() == Some(&argc))
+        }
+    };
     !cyclic.get(idx).copied().unwrap_or(true)
         && !body.is_entry
         && !body.is_worker
@@ -66,7 +73,7 @@ fn spec_eligible_fn(body: &Body, idx: usize, cyclic: &[bool]) -> bool {
         && !body.is_module_init
         && !body.lazy_init
         && !body.small
-        && body.env_shape.is_none()
+        && env_ok
         && !body.blocks.is_empty()
         && !body.blocks.iter().any(|b| b.catches)
         && !is_internal_helper(&body.name)
@@ -489,9 +496,14 @@ fn branch_controlling_params(body: &Body) -> Vec<bool> {
         }
     }
 
+    let is_lambda = body.env_shape.is_some();
     body.params
         .iter()
-        .map(|&p| {
+        .enumerate()
+        .map(|(pidx, &p)| {
+            if is_lambda && pidx == 0 {
+                return false;
+            }
             let d = &body.locals[p as usize];
             if written.contains(&p) || used_as_base.contains(&p) || d.boxed || d.cell {
                 return false;
@@ -520,9 +532,13 @@ fn branch_controlling_params(body: &Body) -> Vec<bool> {
                                 a.local().is_some_and(|l| tainted.contains(&l))
                                     || b.local().is_some_and(|l| tainted.contains(&l))
                             }
-                            RValue::Call { func: Callee::Runtime("ts_str_eq"), args } => {
-                                args.iter().any(|a| a.local().is_some_and(|l| tainted.contains(&l)))
-                            }
+                            RValue::Call {
+                                func:
+                                    Callee::Runtime(
+                                        "ts_str_eq" | "ts_sum_eq" | "ts_sum_eq_num" | "ts_sum_eq_str",
+                                    ),
+                                args,
+                            } => args.iter().any(|a| a.local().is_some_and(|l| tainted.contains(&l))),
                             _ => false,
                         };
                         if flows {
@@ -753,7 +769,13 @@ fn resolve_scalar_arg(
     }
 }
 
-fn resolve_static_closure_arg(
+#[derive(Clone)]
+enum KnownClosureArg {
+    Static(StaticClosureInfo),
+    Adapter { func: String },
+}
+
+fn resolve_static_closure_info(
     caller: &Body,
     caller_idx: usize,
     defs: &SimpleDefs,
@@ -793,6 +815,37 @@ fn resolve_static_closure_arg(
     }
 }
 
+fn resolve_closure_arg(
+    caller: &Body,
+    caller_idx: usize,
+    defs: &SimpleDefs,
+    idom: &[Option<BlockId>],
+    const_globals: &HashMap<String, StaticGlobalInfo>,
+    arg: &Operand,
+    call_at: (BlockId, usize),
+) -> Option<KnownClosureArg> {
+    if let Some(info) =
+        resolve_static_closure_info(caller, caller_idx, defs, idom, const_globals, arg, call_at)
+    {
+        return Some(KnownClosureArg::Static(info));
+    }
+    let resolved = defs.resolve_copy(caller, arg.clone());
+    let (Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) = resolved else {
+        return None;
+    };
+    if defs.def_count[l as usize] != 1 {
+        return None;
+    }
+    let (dbb, dsi) = defs.def_stmt[l as usize]?;
+    match &caller.blocks[dbb as usize].stmts[dsi].kind {
+        StmtKind::Assign(
+            Place::Local(_),
+            RValue::Closure { func, kind: ClosureKind::Adapter, .. },
+        ) => Some(KnownClosureArg::Adapter { func: func.clone() }),
+        _ => None,
+    }
+}
+
 struct FactoryReturn {
     clo_bb: BlockId,
     clo_si: usize,
@@ -828,7 +881,32 @@ fn inspect_closure_factory(body: &Body) -> Option<FactoryReturn> {
             _ => {}
         }
     }
-    let clo_l = returned_clo?;
+    let mut clo_l = returned_clo?;
+    // Peel an outer single-slot `ClosureKind::Adapter` wrapping the factory's
+    // `ClosureKind::Fresh` closure (e.g., `Function.dual` returning
+    // `ts.fnadapt.80[closure lambda.18705[body]]`).
+    for _ in 0..2 {
+        if defs.def_count[clo_l as usize] != 1 {
+            return None;
+        }
+        let (bb, si) = defs.def_stmt[clo_l as usize]?;
+        if let StmtKind::Assign(
+            Place::Local(_),
+            RValue::Closure { env, kind: ClosureKind::Adapter, .. },
+        ) = &body.blocks[bb as usize].stmts[si].kind
+            && env.len() == 1
+        {
+            let inner = defs.resolve_copy(body, env[0].clone());
+            let (Operand::Copy(Place::Local(inner_l)) | Operand::Move(Place::Local(inner_l))) =
+                inner
+            else {
+                return None;
+            };
+            clo_l = inner_l;
+        } else {
+            break;
+        }
+    }
     if defs.def_count[clo_l as usize] != 1 {
         return None;
     }
@@ -850,6 +928,7 @@ fn inspect_closure_factory(body: &Body) -> Option<FactoryReturn> {
         return None;
     }
 
+    let is_lambda = body.env_shape.is_some();
     let mut param_captures = Vec::new();
     for (k, op) in h_env_ops.iter().enumerate() {
         let r = defs.resolve_copy(body, op.clone());
@@ -857,6 +936,7 @@ fn inspect_closure_factory(body: &Body) -> Option<FactoryReturn> {
             && defs.def_count[pl as usize] == 1
             && defs.def_stmt[pl as usize].is_none()
             && let Some(pidx) = body.params.iter().position(|&p| p == pl)
+            && !(is_lambda && pidx == 0)
         {
             let pd = &body.locals[pl as usize];
             if !pd.boxed && !pd.cell {
@@ -876,6 +956,262 @@ fn inspect_closure_factory(body: &Body) -> Option<FactoryReturn> {
         h_fn_kind: *h_fn_kind,
         param_captures,
     })
+}
+
+fn lambda_expected_args(body: &Body) -> Option<usize> {
+    if body.env_shape.is_none() || body.params.first() != Some(&0) {
+        return None;
+    }
+    if let Some(argc) = body.argc {
+        if argc == 0 || body.params.last() != Some(&argc) {
+            return None;
+        }
+        body.params.len().checked_sub(1)
+    } else {
+        Some(body.params.len())
+    }
+}
+
+fn simple_op_ll(body: &Body, op: &Operand) -> Option<&'static str> {
+    match op {
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+            let d = body.locals.get(*l as usize)?;
+            Some(if d.boxed { "ptr" } else { d.ty.ll_repr(d.repr) })
+        }
+        Operand::Const(c) => Some(match c {
+            Const::Int(_) | Const::FrameSize(_) => "i64",
+            Const::F64(_) => "double",
+            Const::Bool(_) => "i1",
+            Const::Str(_)
+            | Const::Null
+            | Const::Undef
+            | Const::FnRef(_)
+            | Const::Global(_)
+            | Const::ElemOps(_)
+            | Const::ValueOps(_)
+            | Const::CloneOf(_)
+            | Const::ShareOf(_)
+            | Const::PublishOf(_)
+            | Const::AnyOps(_)
+            | Const::BigIntSlot(_)
+            | Const::IntlSlot(_) => "ptr",
+        }),
+        _ => None,
+    }
+}
+
+fn lambda_call_abi_matches(
+    caller: &Body,
+    args: &[Operand],
+    dest: Option<&Place>,
+    callee: &Body,
+) -> bool {
+    if callee.env_shape.is_none()
+        || callee.coroutine.is_some()
+        || callee.is_entry
+        || callee.is_worker
+        || callee.is_teardown
+        || callee.returns_bits
+    {
+        return false;
+    }
+    let Some(expected) = lambda_expected_args(callee) else {
+        return false;
+    };
+    if args.is_empty() || args.len() != expected {
+        return false;
+    }
+    let mut target_params: Vec<&'static str> = callee
+        .params
+        .iter()
+        .skip(1)
+        .map(|&p| {
+            let d = &callee.locals[p as usize];
+            if callee.argc == Some(p) {
+                "i64"
+            } else if d.ty.is_num() {
+                "double"
+            } else if d.boxed || d.cell || d.ty == Ty::Void {
+                "ptr"
+            } else {
+                d.ty.ll_repr(callee.repr_of(p))
+            }
+        })
+        .collect();
+    if callee.argc.is_none() {
+        target_params.push("i64");
+    }
+    if target_params.len() != args.len() {
+        return false;
+    }
+    let last = args.len() - 1;
+    for (i, (arg, &want)) in args.iter().zip(&target_params).enumerate() {
+        let Some(ll) = simple_op_ll(caller, arg) else {
+            return false;
+        };
+        let got = if i == last {
+            "i64"
+        } else if ll == "i64" {
+            "double"
+        } else if ll == "void" {
+            "ptr"
+        } else {
+            ll
+        };
+        if got != want {
+            return false;
+        }
+    }
+    let target_ret = if callee.ret.0.is_num() {
+        "double"
+    } else {
+        callee.ret.0.ll_ret_repr(callee.ret.1)
+    };
+    let call_ret = match dest {
+        None => "void",
+        Some(Place::Local(d)) => {
+            let Some(dd) = caller.locals.get(*d as usize) else {
+                return false;
+            };
+            if dd.ty.is_num() { "double" } else { dd.ty.ll_ret() }
+        }
+        Some(_) => return false,
+    };
+    call_ret == target_ret
+}
+
+fn single_def_env_slot_locals(h_body: &Body, env_shape: u32, slot: u32) -> HashSet<LocalId> {
+    let defs = SimpleDefs::compute(h_body);
+    let mut loaded: HashSet<LocalId> = HashSet::default();
+    for (li, &cnt) in defs.def_count.iter().enumerate() {
+        if cnt != 1 {
+            continue;
+        }
+        let Some((bb, si)) = defs.def_stmt[li] else { continue };
+        if let StmtKind::Assign(
+            Place::Local(dst),
+            RValue::Load(Place::Field { base: 0, index, owner: FieldOwner::Env(es) }),
+        ) = &h_body.blocks[bb as usize].stmts[si].kind
+            && *es == env_shape
+            && *index == slot
+        {
+            let dd = &h_body.locals[*dst as usize];
+            if !dd.boxed && !dd.cell && matches!(dd.ty.inner(), Ty::Fn(_)) {
+                loaded.insert(*dst);
+            }
+        }
+    }
+    if loaded.is_empty() {
+        return loaded;
+    }
+    for _ in 0..6 {
+        let mut grew = false;
+        for (li, &cnt) in defs.def_count.iter().enumerate() {
+            let l = li as LocalId;
+            if cnt != 1 || loaded.contains(&l) {
+                continue;
+            }
+            let Some((bb, si)) = defs.def_stmt[li] else { continue };
+            if let StmtKind::Assign(
+                Place::Local(_),
+                RValue::Use(Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)))
+                | RValue::Load(Place::Local(s)),
+            ) = &h_body.blocks[bb as usize].stmts[si].kind
+                && loaded.contains(s)
+            {
+                loaded.insert(l);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    loaded
+}
+
+fn adapter_target_compatible(h_body: &Body, env_shape: u32, slot: u32, target: &Body) -> bool {
+    let loaded = single_def_env_slot_locals(h_body, env_shape, slot);
+    if loaded.is_empty() {
+        return false;
+    }
+    let mut saw_call = false;
+    for blk in &h_body.blocks {
+        for st in &blk.stmts {
+            let call = match &st.kind {
+                StmtKind::Assign(dest, RValue::Call { func: Callee::Closure(op), args }) => {
+                    Some((op, args.as_slice(), Some(dest)))
+                }
+                StmtKind::Eval(RValue::Call { func: Callee::Closure(op), args }) => {
+                    Some((op, args.as_slice(), None))
+                }
+                _ => None,
+            };
+            if let Some((op, args, dest)) = call
+                && op.local().is_some_and(|l| loaded.contains(&l))
+            {
+                if !lambda_call_abi_matches(h_body, args, dest, target) {
+                    return false;
+                }
+                saw_call = true;
+            }
+        }
+        if let Term::Call { func: Callee::Closure(op), args, dest, .. } = &blk.term
+            && op.local().is_some_and(|l| loaded.contains(&l))
+        {
+            if !lambda_call_abi_matches(h_body, args, dest.as_ref(), target) {
+                return false;
+            }
+            saw_call = true;
+        }
+    }
+    saw_call
+}
+
+fn devirt_env_slot_calls(h_body: &mut Body, env_shape: u32, slot: u32, target_func: &str) {
+    let loaded = single_def_env_slot_locals(h_body, env_shape, slot);
+    if loaded.is_empty() {
+        return;
+    }
+    for blk in &mut h_body.blocks {
+        for st in &mut blk.stmts {
+            match &mut st.kind {
+                StmtKind::Assign(_, RValue::Call { func, .. })
+                | StmtKind::Eval(RValue::Call { func, .. }) => {
+                    if let Callee::Closure(op) = func
+                        && op.local().is_some_and(|l| loaded.contains(&l))
+                    {
+                        *func = Callee::Lambda {
+                            func: target_func.to_string(),
+                            closure: op.clone(),
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Term::Call { func, .. } = &mut blk.term
+            && let Callee::Closure(op) = func
+            && op.local().is_some_and(|l| loaded.contains(&l))
+        {
+            *func = Callee::Lambda { func: target_func.to_string(), closure: op.clone() };
+        }
+    }
+}
+
+fn rewrite_env_shape_in_body(body: &mut Body, old_shape: u32, new_shape: u32) {
+    for blk in &mut body.blocks {
+        for st in &mut blk.stmts {
+            if let StmtKind::Assign(
+                _,
+                RValue::Load(Place::Field { base: 0, owner: FieldOwner::Env(es), .. }),
+            ) = &mut st.kind
+                && *es == old_shape
+            {
+                *es = new_shape;
+            }
+        }
+    }
 }
 
 /// Returns true if `h_body` loads `FieldOwner::Env(env_shape)` slot `slot` into
@@ -948,6 +1284,167 @@ fn body_uses_env_param(body: &Body) -> bool {
     })
 }
 
+fn scalar_as_f64(v: &ScalarVal) -> Option<f64> {
+    match v {
+        ScalarVal::F64(bits) => Some(f64::from_bits(*bits)),
+        ScalarVal::Int(n) => Some(*n as f64),
+        _ => None,
+    }
+}
+
+fn eval_const_sum_eq(
+    a: &(u8, SumSlot, ScalarVal),
+    b: &(u8, SumSlot, ScalarVal),
+    sa: i64,
+    sb: i64,
+    mode: i64,
+    strings: &[String],
+) -> Option<bool> {
+    let ka = (sa >> (4 * a.0 as i64)) & 15;
+    let kb = (sb >> (4 * b.0 as i64)) & 15;
+    // Only fold primitive sum kinds (WORD=0, STR=1, NUM=2).
+    if ka > 2 || kb > 2 {
+        return None;
+    }
+    if ka != kb {
+        return Some(false);
+    }
+    match ka {
+        1 => {
+            let (ScalarVal::Str(sa_id), ScalarVal::Str(sb_id)) = (&a.2, &b.2) else {
+                return None;
+            };
+            Some(strings.get(*sa_id as usize)? == strings.get(*sb_id as usize)?)
+        }
+        2 => {
+            let (p, q) = (scalar_as_f64(&a.2)?, scalar_as_f64(&b.2)?);
+            Some(if mode == 2 {
+                p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan())
+            } else {
+                p == q || (mode != 0 && p.is_nan() && q.is_nan())
+            })
+        }
+        0 => match (&a.1, &b.1, &a.2, &b.2) {
+            (SumSlot::Bool, SumSlot::Bool, ScalarVal::Bool(pa), ScalarVal::Bool(pb)) => {
+                Some(*pa == *pb)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn fold_sum_eq_in_body(body: &mut Body, strings: &[String]) {
+    let defs = SimpleDefs::compute(body);
+    let mut sum_consts: HashMap<LocalId, (u8, SumSlot, ScalarVal)> = HashMap::default();
+    for (li, &cnt) in defs.def_count.iter().enumerate() {
+        if cnt != 1 {
+            continue;
+        }
+        let Some((bb, si)) = defs.def_stmt[li] else { continue };
+        if let StmtKind::Assign(
+            Place::Local(dst),
+            RValue::SumNew { tag, slot, value, desc: None, .. },
+        ) = &body.blocks[bb as usize].stmts[si].kind
+        {
+            let val = match defs.resolve_copy(body, value.clone()) {
+                Operand::Const(Const::Int(v)) => ScalarVal::Int(v),
+                Operand::Const(Const::F64(v)) => ScalarVal::F64(v),
+                Operand::Const(Const::Bool(v)) => ScalarVal::Bool(v),
+                Operand::Const(Const::Str(v)) => ScalarVal::Str(v),
+                _ => continue,
+            };
+            sum_consts.insert(*dst, (*tag, *slot, val));
+        }
+    }
+    if sum_consts.is_empty() {
+        return;
+    }
+    let resolve_sum = |op: &Operand| -> Option<(u8, SumSlot, ScalarVal)> {
+        let r = defs.resolve_copy(body, op.clone());
+        let (Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) = r else {
+            return None;
+        };
+        sum_consts.get(&l).cloned()
+    };
+    let resolve_int = |op: &Operand| -> Option<i64> {
+        match defs.resolve_copy(body, op.clone()) {
+            Operand::Const(Const::Int(v)) => Some(v),
+            _ => None,
+        }
+    };
+    let mut replacements: Vec<(usize, usize, bool)> = Vec::new();
+    for (bi, blk) in body.blocks.iter().enumerate() {
+        for (si, st) in blk.stmts.iter().enumerate() {
+            let StmtKind::Assign(Place::Local(_), RValue::Call { func: Callee::Runtime(name), args }) =
+                &st.kind
+            else {
+                continue;
+            };
+            let folded = match (*name, args.as_slice()) {
+                ("ts_sum_eq", [a, b, sa, sb, mode]) => {
+                    if let (Some(va), Some(vb), Some(sa), Some(sb), Some(mode)) = (
+                        resolve_sum(a),
+                        resolve_sum(b),
+                        resolve_int(sa),
+                        resolve_int(sb),
+                        resolve_int(mode),
+                    ) {
+                        eval_const_sum_eq(&va, &vb, sa, sb, mode, strings)
+                    } else {
+                        None
+                    }
+                }
+                ("ts_sum_eq_num", [u, d, tag]) => {
+                    if let (Some(vu), Some(tag)) = (resolve_sum(u), resolve_int(tag)) {
+                        let d_val = match defs.resolve_copy(body, d.clone()) {
+                            Operand::Const(Const::F64(bits)) => Some(f64::from_bits(bits)),
+                            Operand::Const(Const::Int(v)) => Some(v as f64),
+                            _ => None,
+                        };
+                        if vu.0 as i64 != tag {
+                            Some(false)
+                        } else if let (Some(p), Some(q)) = (scalar_as_f64(&vu.2), d_val) {
+                            Some(p == q)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                ("ts_sum_eq_str", [u, s, tag]) => {
+                    if let (Some(vu), Some(tag)) = (resolve_sum(u), resolve_int(tag))
+                        && let Operand::Const(Const::Str(s_id)) = defs.resolve_copy(body, s.clone())
+                    {
+                        if vu.0 as i64 != tag {
+                            Some(false)
+                        } else if let ScalarVal::Str(u_id) = vu.2 {
+                            strings
+                                .get(u_id as usize)
+                                .zip(strings.get(s_id as usize))
+                                .map(|(a, b)| a == b)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(res) = folded {
+                replacements.push((bi, si, res));
+            }
+        }
+    }
+    for (bi, si, res) in replacements {
+        if let StmtKind::Assign(_, rv) = &mut body.blocks[bi].stmts[si].kind {
+            *rv = RValue::Use(Operand::Const(Const::Bool(res)));
+        }
+    }
+}
+
 fn apply_scalar_specs(
     body: &mut Body,
     specs: &[(usize, ScalarSpec)],
@@ -985,6 +1482,7 @@ fn apply_scalar_specs(
             }
         }
     }
+    fold_sum_eq_in_body(body, strings);
     crate::fold::run(body, strings, ptr_bytes);
 }
 
@@ -1037,6 +1535,51 @@ enum CallSiteLoc {
     Term(BlockId),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SiteKind {
+    Static,
+    Lambda,
+    ClosureToLambda,
+}
+
+fn is_entry_init(body: &Body) -> bool {
+    body.is_entry || body.name == "ts.init.file.0" || body.name.starts_with("ts.init.file.0.")
+}
+
+fn prioritize_callers(bodies: &[Body]) -> Vec<usize> {
+    let mut entry_globals: HashSet<String> = HashSet::default();
+    for body in bodies {
+        if !is_entry_init(body) {
+            continue;
+        }
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                if let StmtKind::Assign(_, RValue::Load(Place::Global(g))) = &st.kind {
+                    entry_globals.insert(g.clone());
+                }
+            }
+        }
+    }
+    let mut priority = Vec::new();
+    let mut rest = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        let writes_entry_global = !entry_globals.is_empty()
+            && (body.is_module_init || body.lazy_init)
+            && body.blocks.iter().any(|blk| {
+                blk.stmts.iter().any(|st| {
+                    matches!(&st.kind, StmtKind::Assign(Place::Global(g), _) if entry_globals.contains(g))
+                })
+            });
+        if is_entry_init(body) || writes_entry_global {
+            priority.push(i);
+        } else {
+            rest.push(i);
+        }
+    }
+    priority.extend(rest);
+    priority
+}
+
 /// Runs bounded constant-argument HOF and closure-factory specialization across
 /// the program's MIR bodies. Returns the number of call sites specialized.
 pub fn run(
@@ -1046,8 +1589,7 @@ pub fn run(
     strings: &mut Vec<String>,
     ptr_bytes: u64,
 ) -> usize {
-    let orig_count = bodies.len();
-    if orig_count == 0 {
+    if bodies.is_empty() {
         return 0;
     }
 
@@ -1061,20 +1603,28 @@ pub fn run(
 
     // Precompute which parameters of each eligible function control a branch.
     let mut branch_params: HashMap<usize, Vec<bool>> = HashMap::default();
+    let mut has_eligible_lambda = false;
     for (idx, body) in bodies.iter().enumerate() {
         if spec_eligible_fn(body, idx, &cyclic) {
+            if body.env_shape.is_some() {
+                has_eligible_lambda = true;
+            }
             branch_params.insert(idx, branch_controlling_params(body));
         }
     }
 
+    let caller_order = prioritize_callers(bodies);
+
     let mut total_clones = 0usize;
     let mut per_base: HashMap<String, usize> = HashMap::default();
+    let mut per_base_case_b: HashMap<String, usize> = HashMap::default();
+    let mut per_base_case_a: HashMap<String, usize> = HashMap::default();
     let mut case_a_cache: HashMap<(String, Vec<(usize, ScalarKey)>), String> = HashMap::default();
     let mut specialized_sites = 0usize;
     let mut new_bodies: Vec<Body> = Vec::new();
     let mut new_by_name: HashMap<String, usize> = HashMap::default();
 
-    for caller_idx in 0..orig_count {
+    for caller_idx in caller_order {
         if total_clones >= MAX_SPEC_CLONES {
             break;
         }
@@ -1082,24 +1632,25 @@ pub fn run(
         if caller.small || caller.is_teardown || is_internal_helper(&caller.name) {
             continue;
         }
-        // Quick skip if caller has no static calls to eligible functions.
+        let callee_matches = |func: &Callee| -> bool {
+            match func {
+                Callee::Static(n) | Callee::Lambda { func: n, .. } => by_name
+                    .get(n.trim_start_matches('@'))
+                    .is_some_and(|i| branch_params.contains_key(i)),
+                Callee::Closure(_) => has_eligible_lambda,
+                _ => false,
+            }
+        };
+        // Quick skip if caller has no calls to eligible functions.
         let has_eligible_call = caller.blocks.iter().any(|blk| {
-            let term_hit = matches!(
-                &blk.term,
-                Term::Call { func: Callee::Static(n), .. }
-                    if by_name
-                        .get(n.trim_start_matches('@'))
-                        .is_some_and(|i| branch_params.contains_key(i))
-            );
+            let term_hit = matches!(&blk.term, Term::Call { func, .. } if callee_matches(func));
             term_hit
                 || blk.stmts.iter().any(|st| {
                     matches!(
                         &st.kind,
-                        StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. })
-                            | StmtKind::Eval(RValue::Call { func: Callee::Static(n), .. })
-                            if by_name
-                                .get(n.trim_start_matches('@'))
-                                .is_some_and(|i| branch_params.contains_key(i))
+                        StmtKind::Assign(_, RValue::Call { func, .. })
+                            | StmtKind::Eval(RValue::Call { func, .. })
+                            if callee_matches(func)
                     )
                 })
         });
@@ -1112,25 +1663,56 @@ pub fn run(
         let in_loop = crate::mir::blocks_on_a_cycle(caller);
         let caller_is_init = caller.is_entry || caller.is_module_init || caller.lazy_init;
 
-        let mut sites: Vec<(CallSiteLoc, BlockId, usize, String, Vec<Operand>)> = Vec::new();
+        let mut sites: Vec<(CallSiteLoc, BlockId, usize, SiteKind, String, Vec<Operand>)> =
+            Vec::new();
+        let mut push_site =
+            |loc: CallSiteLoc, bb: BlockId, si: usize, func: &Callee, args: &[Operand]| match func {
+                Callee::Static(n) => {
+                    sites.push((loc, bb, si, SiteKind::Static, n.clone(), args.to_vec()));
+                }
+                Callee::Lambda { func: n, .. } => {
+                    sites.push((loc, bb, si, SiteKind::Lambda, n.clone(), args.to_vec()));
+                }
+                Callee::Closure(op) if has_eligible_lambda => {
+                    if let Some(info) = resolve_static_closure_info(
+                        caller,
+                        caller_idx,
+                        &defs,
+                        &idom,
+                        &const_globals,
+                        op,
+                        (bb, si),
+                    ) {
+                        sites.push((
+                            loc,
+                            bb,
+                            si,
+                            SiteKind::ClosureToLambda,
+                            info.func,
+                            args.to_vec(),
+                        ));
+                    }
+                }
+                _ => {}
+            };
         for (bi, blk) in caller.blocks.iter().enumerate() {
             let bb = bi as BlockId;
             for (si, st) in blk.stmts.iter().enumerate() {
                 match &st.kind {
-                    StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), args })
-                    | StmtKind::Eval(RValue::Call { func: Callee::Static(n), args }) => {
-                        sites.push((CallSiteLoc::Stmt(bb, si), bb, si, n.clone(), args.clone()));
+                    StmtKind::Assign(_, RValue::Call { func, args })
+                    | StmtKind::Eval(RValue::Call { func, args }) => {
+                        push_site(CallSiteLoc::Stmt(bb, si), bb, si, func, args);
                     }
                     _ => {}
                 }
             }
-            if let Term::Call { func: Callee::Static(n), args, .. } = &blk.term {
-                sites.push((CallSiteLoc::Term(bb), bb, blk.stmts.len(), n.clone(), args.clone()));
+            if let Term::Call { func, args, .. } = &blk.term {
+                push_site(CallSiteLoc::Term(bb), bb, blk.stmts.len(), func, args);
             }
         }
 
-        let mut rewrites: Vec<(CallSiteLoc, String)> = Vec::new();
-        for (loc, call_bb, call_si, callee_name, args) in sites {
+        let mut rewrites: Vec<(CallSiteLoc, SiteKind, String)> = Vec::new();
+        for (loc, call_bb, call_si, site_kind, callee_name, args) in sites {
             if total_clones >= MAX_SPEC_CLONES {
                 break;
             }
@@ -1138,20 +1720,45 @@ pub fn run(
             let Some(&f_idx) = by_name.get(bare_f) else { continue };
             let Some(ctrl_params) = branch_params.get(&f_idx) else { continue };
             let f_body = &bodies[f_idx];
-            if args.len() != f_body.params.len() {
+            let is_lambda = f_body.env_shape.is_some();
+            if is_lambda != (site_kind != SiteKind::Static) {
                 continue;
             }
+            let (param_offset, user_args): (usize, &[Operand]) = if !is_lambda {
+                if args.len() != f_body.params.len() {
+                    continue;
+                }
+                (0, &args[..])
+            } else {
+                let Some(expected) = lambda_expected_args(f_body) else { continue };
+                if args.is_empty() || args.len() != expected {
+                    continue;
+                }
+                let ua = if f_body.argc.is_some() {
+                    &args[..]
+                } else {
+                    &args[..args.len() - 1]
+                };
+                if ua.len() + 1 != f_body.params.len() {
+                    continue;
+                }
+                (1, ua)
+            };
 
             // Collect Case A constant scalar arguments controlling branches.
             let mut scalar_specs: Vec<(usize, ScalarSpec)> = Vec::new();
             for (pidx, &controls) in ctrl_params.iter().enumerate() {
-                if !controls {
+                if !controls || pidx < param_offset {
                     continue;
                 }
                 let p_local = f_body.params[pidx];
                 let p_decl = &f_body.locals[p_local as usize];
-                if let Some(spec) = resolve_scalar_arg(&bodies[caller_idx], &defs, &args[pidx], p_decl)
-                {
+                if let Some(spec) = resolve_scalar_arg(
+                    &bodies[caller_idx],
+                    &defs,
+                    &user_args[pidx - param_offset],
+                    p_decl,
+                ) {
                     scalar_specs.push((pidx, spec));
                 }
             }
@@ -1182,44 +1789,70 @@ pub fn run(
                 if let Some(&h_idx) = by_name.get(bare_h)
                     && spec_eligible_closure(&bodies[h_idx], h_idx, &cyclic)
                     && bodies[h_idx].env_shape == Some(factory.h_env_shape)
-                    && let Some(env_slots) = envs.get(factory.h_env_shape as usize)
+                    && let Some(env_slots) = envs.get(factory.h_env_shape as usize).cloned()
                 {
-                    let mut spec_slots: Vec<(u32, StaticClosureInfo)> = Vec::new();
+                    let mut spec_slots: Vec<(u32, KnownClosureArg)> = Vec::new();
                     for &(slot, pidx) in &factory.param_captures {
+                        if pidx < param_offset {
+                            continue;
+                        }
                         if env_slots.get(slot as usize).is_none_or(|s| s.cell) {
                             continue;
                         }
                         if !closure_calls_env_slot(&bodies[h_idx], factory.h_env_shape, slot) {
                             continue;
                         }
-                        if let Some(g_info) = resolve_static_closure_arg(
+                        let Some(arg_kind) = resolve_closure_arg(
                             &bodies[caller_idx],
                             caller_idx,
                             &defs,
                             &idom,
                             &const_globals,
-                            &args[pidx],
+                            &user_args[pidx - param_offset],
                             (call_bb, call_si),
-                        ) {
-                            spec_slots.push((slot, g_info));
+                        ) else {
+                            continue;
+                        };
+                        match &arg_kind {
+                            KnownClosureArg::Static(_) => spec_slots.push((slot, arg_kind)),
+                            KnownClosureArg::Adapter { func } => {
+                                let bare_g = func.trim_start_matches('@');
+                                if let Some(&g_idx) = by_name.get(bare_g)
+                                    && adapter_target_compatible(
+                                        &bodies[h_idx],
+                                        factory.h_env_shape,
+                                        slot,
+                                        &bodies[g_idx],
+                                    )
+                                {
+                                    spec_slots.push((slot, arg_kind));
+                                }
+                            }
                         }
                     }
 
-                    let f_count = per_base.get(bare_f).copied().unwrap_or(0);
-                    let h_count = per_base.get(bare_h).copied().unwrap_or(0);
+                    let f_b_count = per_base_case_b.get(bare_f).copied().unwrap_or(0);
+                    let h_b_count = per_base_case_b.get(bare_h).copied().unwrap_or(0);
                     if !spec_slots.is_empty()
                         && total_clones + 2 <= MAX_SPEC_CLONES
-                        && f_count < MAX_PER_BASE
-                        && h_count < MAX_PER_BASE
+                        && f_b_count < MAX_PER_BASE
+                        && h_b_count < MAX_PER_BASE
                     {
-                        let h_spec_name = format!("{bare_h}.spec.{h_count}");
-                        let f_spec_name = format!("{bare_f}.spec.{f_count}");
+                        let h_id = *per_base.get(bare_h).unwrap_or(&0);
+                        let f_id = *per_base.get(bare_f).unwrap_or(&0);
+                        let h_spec_name = format!("{bare_h}.spec.{h_id}");
+                        let f_spec_name = format!("{bare_f}.spec.{f_id}");
                         *per_base.entry(bare_h.to_string()).or_default() += 1;
                         *per_base.entry(bare_f.to_string()).or_default() += 1;
+                        *per_base_case_b.entry(bare_h.to_string()).or_default() += 1;
+                        *per_base_case_b.entry(bare_f.to_string()).or_default() += 1;
                         total_clones += 2;
 
                         if let Some(meta) = fn_meta.get(bare_h).cloned() {
                             fn_meta.insert(h_spec_name.clone(), meta);
+                        }
+                        if let Some(meta) = fn_meta.get(bare_f).cloned() {
+                            fn_meta.insert(f_spec_name.clone(), meta);
                         }
 
                         let mut h_clone = bodies[h_idx].clone();
@@ -1235,7 +1868,7 @@ pub fn run(
                                     }),
                                 ) = &st.kind
                                     && *es == factory.h_env_shape
-                                    && let Some((_, g_info)) =
+                                    && let Some((_, KnownClosureArg::Static(g_info))) =
                                         spec_slots.iter().find(|(k, _)| k == index)
                                 {
                                     let dst_l = *dst;
@@ -1251,6 +1884,16 @@ pub fn run(
                                     );
                                     h_clone.locals[dst_l as usize].borrows = None;
                                 }
+                            }
+                        }
+                        for (slot, arg_kind) in &spec_slots {
+                            if let KnownClosureArg::Adapter { func } = arg_kind {
+                                devirt_env_slot_calls(
+                                    &mut h_clone,
+                                    factory.h_env_shape,
+                                    *slot,
+                                    func,
+                                );
                             }
                         }
                         crate::devirt::run_local(&mut h_clone);
@@ -1271,7 +1914,18 @@ pub fn run(
                             };
                             (Vec::new(), empty_shape, kind)
                         } else {
-                            (factory.h_env_ops.clone(), factory.h_env_shape, ClosureKind::Fresh)
+                            // Give the specialized closure its own env shape so
+                            // `devirt::run_whole_program` keeps its env slots
+                            // distinct from the unspecialized closure.
+                            let fresh_shape = envs.len() as u32;
+                            envs.push(env_slots);
+                            rewrite_env_shape_in_body(
+                                &mut h_clone,
+                                factory.h_env_shape,
+                                fresh_shape,
+                            );
+                            h_clone.env_shape = Some(fresh_shape);
+                            (factory.h_env_ops.clone(), fresh_shape, ClosureKind::Fresh)
                         };
 
                         let mut f_clone = base_candidate.clone();
@@ -1297,7 +1951,7 @@ pub fn run(
                         new_by_name.insert(f_spec_name.clone(), f_pos);
                         new_bodies.push(f_clone);
 
-                        rewrites.push((loc, f_spec_name));
+                        rewrites.push((loc, site_kind, f_spec_name));
                         specialized_sites += 1;
                         did_case_b = true;
                     }
@@ -1308,41 +1962,55 @@ pub fn run(
             if !did_case_b && let Some(mut f_clone) = folded_case_a {
                 let cache_key = (bare_f.to_string(), scalar_key);
                 if let Some(cached_name) = case_a_cache.get(&cache_key) {
-                    rewrites.push((loc, cached_name.clone()));
+                    rewrites.push((loc, site_kind, cached_name.clone()));
                     specialized_sites += 1;
                 } else {
-                    let f_count = per_base.get(bare_f).copied().unwrap_or(0);
-                    if total_clones < MAX_SPEC_CLONES && f_count < MAX_PER_BASE {
-                        let f_spec_name = format!("{bare_f}.spec.{f_count}");
+                    let f_a_count = per_base_case_a.get(bare_f).copied().unwrap_or(0);
+                    if total_clones < MAX_SPEC_CLONES && f_a_count < MAX_PER_BASE {
+                        let f_id = *per_base.get(bare_f).unwrap_or(&0);
+                        let f_spec_name = format!("{bare_f}.spec.{f_id}");
                         *per_base.entry(bare_f.to_string()).or_default() += 1;
+                        *per_base_case_a.entry(bare_f.to_string()).or_default() += 1;
                         total_clones += 1;
+                        if let Some(meta) = fn_meta.get(bare_f).cloned() {
+                            fn_meta.insert(f_spec_name.clone(), meta);
+                        }
                         f_clone.name = f_spec_name.clone();
                         let f_pos = new_bodies.len();
                         new_by_name.insert(f_spec_name.clone(), f_pos);
                         new_bodies.push(f_clone);
                         case_a_cache.insert(cache_key, f_spec_name.clone());
-                        rewrites.push((loc, f_spec_name));
+                        rewrites.push((loc, site_kind, f_spec_name));
                         specialized_sites += 1;
                     }
                 }
             }
         }
 
-        for (loc, target_name) in rewrites {
+        for (loc, site_kind, target_name) in rewrites {
+            let rewrite_callee = |func: &mut Callee| match (site_kind, func) {
+                (SiteKind::Static, f) => *f = Callee::Static(target_name.clone()),
+                (SiteKind::Lambda, Callee::Lambda { func: f, .. }) => *f = target_name.clone(),
+                (SiteKind::ClosureToLambda, f) => {
+                    if let Callee::Closure(op) = f {
+                        let closure = op.clone();
+                        *f = Callee::Lambda { func: target_name.clone(), closure };
+                    }
+                }
+                _ => {}
+            };
             match loc {
                 CallSiteLoc::Stmt(bb, si) => {
                     match &mut bodies[caller_idx].blocks[bb as usize].stmts[si].kind {
                         StmtKind::Assign(_, RValue::Call { func, .. })
-                        | StmtKind::Eval(RValue::Call { func, .. }) => {
-                            *func = Callee::Static(target_name);
-                        }
+                        | StmtKind::Eval(RValue::Call { func, .. }) => rewrite_callee(func),
                         _ => {}
                     }
                 }
                 CallSiteLoc::Term(bb) => {
                     if let Term::Call { func, .. } = &mut bodies[caller_idx].blocks[bb as usize].term
                     {
-                        *func = Callee::Static(target_name);
+                        rewrite_callee(func);
                     }
                 }
             }

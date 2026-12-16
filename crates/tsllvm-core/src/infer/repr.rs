@@ -181,60 +181,87 @@ impl<'a> Infer<'a> {
     /// reaches: `JSON.stringify` walks the whole document, so a record of
     /// numbers three fields down is a snapshot the runtime fills just as much
     /// as one passed in directly.
-    ///
-    /// `seen` is the layouts already walked, a field being allowed to hold the
-    /// layout it is declared in.
-    fn demote_for_written(&mut self, t: &Ty, seen: &mut Vec<u32>) {
-        self.demote_for_snapshot(t);
-        match t.inner() {
-            Ty::Array(e) | Ty::Promise(e) | Ty::Set(e) | Ty::Iter(e) => {
-                self.demote_for_written(&Arc::clone(e), seen)
-            }
-            Ty::Map(_, v) | Ty::Dict(v) => self.demote_for_written(&Arc::clone(v), seen),
-            Ty::Tuple(parts) => {
-                for p in parts.clone() {
-                    self.demote_for_written(&p, seen);
-                }
-            }
-            Ty::Shape(i) => {
-                if seen.contains(i) {
-                    return;
-                }
-                seen.push(*i);
-                for f in self.a.shapes[*i as usize].fields.clone() {
-                    self.demote_for_written(&f.ty, seen);
-                }
-            }
-            // A value whose type only the run knows, an `unknown` or what a
-            // view stands in front of, is written as whichever layout it
-            // turns out to be, so a snapshot any layout or class in the
-            // program reaches is one this write may take.
-            Ty::Unknown | Ty::Any | Ty::Iface(_) | Ty::Indexed { .. } | Ty::Described => self.demote_for_any_layout(),
-            Ty::Sum(_) if self.a.tagged_members(t.inner()).is_some_and(|members| members.contains(&Ty::Described)) => {
-                self.demote_for_any_layout()
-            }
-            _ => {}
-        }
-    }
-
-    fn demote_for_any_layout(&mut self) {
-        fn snapshots_numbers(t: &Ty) -> bool {
-            match t.inner() {
-                Ty::Set(e) | Ty::Iter(e) | Ty::AsyncGen(e) => e.is_num() || snapshots_numbers(e),
-                Ty::Map(k, v) => k.is_num() || v.is_num() || snapshots_numbers(v),
-                Ty::Dict(v) => v.is_num() || snapshots_numbers(v),
-                Ty::Array(e) | Ty::Promise(e) => snapshots_numbers(e),
-                Ty::Tuple(parts) => parts.iter().any(snapshots_numbers),
-                _ => false,
-            }
-        }
+    fn demote_for_written(&mut self, t: &Ty) {
         if self.a.num_elem == Repr::F64 {
             return;
         }
-        let held = self.a.shapes.iter().flat_map(|sh| sh.fields.iter())
-            .chain(self.a.classes.values().flat_map(|class| class.fields.iter()))
-            .any(|f| snapshots_numbers(&f.ty));
-        if held {
+        fn any_layout_snapshots_num(a: &Analysis, cache: &mut Option<bool>) -> bool {
+            if let Some(held) = *cache {
+                return held;
+            }
+            fn snapshots_numbers(t: &Ty) -> bool {
+                match t.inner() {
+                    Ty::Set(e) | Ty::Iter(e) | Ty::AsyncGen(e) => {
+                        e.is_num() || snapshots_numbers(e)
+                    }
+                    Ty::Map(k, v) => k.is_num() || v.is_num() || snapshots_numbers(v),
+                    Ty::Dict(v) => v.is_num() || snapshots_numbers(v),
+                    Ty::Array(e) | Ty::Promise(e) => snapshots_numbers(e),
+                    Ty::Tuple(parts) => parts.iter().any(snapshots_numbers),
+                    _ => false,
+                }
+            }
+            let held = a
+                .shapes
+                .iter()
+                .flat_map(|sh| sh.fields.iter())
+                .chain(a.classes.values().flat_map(|class| class.fields.iter()))
+                .any(|f| snapshots_numbers(&f.ty));
+            *cache = Some(held);
+            held
+        }
+        fn needs_demote(
+            a: &Analysis,
+            cache: &mut Option<bool>,
+            t: &Ty,
+            seen: &mut HashSet<u32>,
+        ) -> bool {
+            let holds_num = match t.inner() {
+                Ty::Set(e) | Ty::Iter(e) | Ty::AsyncGen(e) => e.is_num(),
+                Ty::Map(k, v) => k.is_num() || v.is_num(),
+                Ty::Dict(v) => v.is_num(),
+                _ => false,
+            };
+            if holds_num {
+                return true;
+            }
+            match t.inner() {
+                Ty::Array(e) | Ty::Promise(e) | Ty::Set(e) | Ty::Iter(e) => {
+                    needs_demote(a, cache, e, seen)
+                }
+                Ty::Map(_, v) | Ty::Dict(v) => needs_demote(a, cache, v, seen),
+                Ty::Tuple(parts) => parts.iter().any(|p| needs_demote(a, cache, p, seen)),
+                Ty::Shape(i) => {
+                    if !seen.insert(*i) {
+                        return false;
+                    }
+                    a.shapes[*i as usize]
+                        .fields
+                        .iter()
+                        .any(|f| needs_demote(a, cache, &f.ty, seen))
+                }
+                // A value whose type only the run knows, an `unknown` or what a
+                // view stands in front of, is written as whichever layout it
+                // turns out to be, so a snapshot any layout or class in the
+                // program reaches is one this write may take.
+                Ty::Unknown | Ty::Any | Ty::Iface(_) | Ty::Indexed { .. } | Ty::Described => {
+                    any_layout_snapshots_num(a, cache)
+                }
+                Ty::Sum(_)
+                    if a.tagged_members(t.inner())
+                        .is_some_and(|members| members.contains(&Ty::Described)) =>
+                {
+                    any_layout_snapshots_num(a, cache)
+                }
+                _ => false,
+            }
+        }
+        if needs_demote(
+            &self.a,
+            &mut self.any_layout_snapshots_num,
+            t,
+            &mut HashSet::default(),
+        ) {
             self.demote_elem();
         }
     }
@@ -242,25 +269,30 @@ impl<'a> Infer<'a> {
     /// What a document's numbers are wherever a type says one goes: doubles,
     /// `JSON.parse` having no other kind. Every number the type reaches is one
     /// the reader writes, so none of them may have settled on an integer.
-    fn demote_for_read(&mut self, t: &Ty, seen: &mut Vec<u32>) {
-        match t.inner() {
-            Ty::Array(e) | Ty::Dict(e) => {
-                if e.inner().is_num() {
-                    self.demote_elem();
+    ///
+    /// Structural shape fields are already pinned to `Repr::F64` before Pass B,
+    /// so only `num_elem` can change here.
+    fn demote_for_read(&mut self, t: &Ty) {
+        if self.a.num_elem == Repr::F64 {
+            return;
+        }
+        fn needs_f64_elem(a: &Analysis, t: &Ty, seen: &mut HashSet<u32>) -> bool {
+            match t.inner() {
+                Ty::Array(e) | Ty::Dict(e) => e.inner().is_num() || needs_f64_elem(a, e, seen),
+                Ty::Shape(i) => {
+                    if !seen.insert(*i) {
+                        return false;
+                    }
+                    a.shapes[*i as usize]
+                        .fields
+                        .iter()
+                        .any(|f| needs_f64_elem(a, &f.ty, seen))
                 }
-                self.demote_for_read(&Arc::clone(e), seen);
+                _ => false,
             }
-            Ty::Shape(i) => {
-                if seen.contains(i) {
-                    return;
-                }
-                seen.push(*i);
-                for f in self.a.shapes[*i as usize].fields.clone() {
-                    self.demote_shape_field(*i, &f.name, Repr::F64);
-                    self.demote_for_read(&f.ty, seen);
-                }
-            }
-            _ => {}
+        }
+        if needs_f64_elem(&self.a, t, &mut HashSet::default()) {
+            self.demote_elem();
         }
     }
 
@@ -457,6 +489,34 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Build Pass-B lookup tables once before the representation fixpoint runs.
+    pub(super) fn prepare_repr_pass(&mut self) {
+        self.scope0_instance.clear();
+        for inst in &self.a.instances {
+            if inst.scope == 0 {
+                self.scope0_instance.entry(inst.node).or_insert_with(|| inst.key.clone());
+            }
+        }
+        self.method_ast_by_node.clear();
+        let mut method_files: HashSet<FileId> = HashSet::default();
+        for inst in &self.a.method_instances {
+            if method_files.insert(inst.file) {
+                let body = &self.graph.unit(inst.file).program.body;
+                for t in crate::loader::top_level(body) {
+                    if let Some((c, _)) = t.as_class() {
+                        for el in &c.body.body {
+                            if let ClassElement::MethodDefinition(m) = el {
+                                self.method_ast_by_node
+                                    .entry((inst.file, m.node_id()))
+                                    .or_insert(&**m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn repr_pass(&mut self, program: &'a Program<'a>) {
         for top in crate::loader::top_level(&program.body) {
             match top {
@@ -474,13 +534,7 @@ impl<'a> Infer<'a> {
                         Some(n) => n,
                         None => {
                             let node = f.node_id();
-                            match self
-                                .a
-                                .instances
-                                .iter()
-                                .find(|i| i.node == node && i.scope == 0)
-                                .map(|i| i.key.clone())
-                            {
+                            match self.scope0_instance.get(&node).cloned() {
                                 Some(k) => k,
                                 None => continue,
                             }
@@ -510,13 +564,7 @@ impl<'a> Infer<'a> {
                 // signature up by, so the instance list is the only way in.
                 crate::loader::Top::Arrow(a, ..) => {
                     let node = a.node_id();
-                    let Some(key) = self
-                        .a
-                        .instances
-                        .iter()
-                        .find(|i| i.node == node && i.scope == 0)
-                        .map(|i| i.key.clone())
-                    else {
+                    let Some(key) = self.scope0_instance.get(&node).cloned() else {
                         continue;
                     };
                     self.rp_generic_body(GenericSyntax::Arrow(a), key);
@@ -776,18 +824,7 @@ impl<'a> Infer<'a> {
                 continue;
             };
             let sig = sig.clone();
-            let body = &self.graph.unit(inst.file).program.body;
-            let found = crate::loader::top_level(body)
-                .iter()
-                .filter_map(|t| t.as_class())
-                .flat_map(|(c, _)| c.body.body.iter())
-                .find_map(|el| match el {
-                    ClassElement::MethodDefinition(m) if m.node_id() == inst.node => {
-                        Some(&**m)
-                    }
-                    _ => None,
-                });
-            let Some(m) = found else { continue };
+            let Some(&m) = self.method_ast_by_node.get(&(inst.file, inst.node)) else { continue };
             let Some(b) = &m.value.body else { continue };
             let save_file = self.file;
             let save_scope = self.scope;
@@ -855,11 +892,14 @@ impl<'a> Infer<'a> {
             self.cur_class = Some(cname.clone());
             match m.kind {
                 MethodDefinitionKind::Constructor => {
-                    let ci = self.a.classes[&cname].clone();
+                    let (ctor, ctor_repr) = {
+                        let ci = &self.a.classes[&cname];
+                        (ci.ctor.clone(), ci.ctor_repr.clone())
+                    };
                     self.bind_param_reprs(
                         &f.params,
-                        ci.ctor.as_deref().unwrap_or(&[]),
-                        &ci.ctor_repr,
+                        ctor.as_deref().unwrap_or(&[]),
+                        &ctor_repr,
                     );
                     // `constructor(public v: number)` declares a field and
                     // stores the parameter into it, and that store is
@@ -873,7 +913,7 @@ impl<'a> Infer<'a> {
                         let BindingPattern::BindingIdentifier(id) = &prm.pattern else {
                             continue;
                         };
-                        let r = ci.ctor_repr.get(i).copied().unwrap_or(Repr::F64);
+                        let r = ctor_repr.get(i).copied().unwrap_or(Repr::F64);
                         self.demote_field(&cname, id.name.as_str(), r);
                     }
                     let prev = self.cur_fn.replace(FnKey::Ctor(cname.clone()));
@@ -1043,34 +1083,119 @@ impl<'a> Infer<'a> {
     /// members is called through that interface's table, which hands each
     /// number over as a double.
     pub(super) fn widen_viewed_methods(&mut self) {
-        // A layout with a method is read through a table whoever holds it,
-        // and one the relation viewed is too; the analysis's own set is only
-        // filled once the checks are done.
-        let views: Vec<u32> = (0..self.a.shapes.len() as u32)
-            .filter(|i| self.a.is_method_shape(*i) || self.a.viewed.contains(i) || self.viewed.borrow().contains(i))
-            .collect();
-        if views.is_empty() {
-            return;
-        }
-        let classes = self.a.class_order.clone();
         let mut reached: Vec<(String, String)> = Vec::new();
         {
+            let mut widenable_by_method: HashMap<&str, Vec<usize>> = HashMap::default();
+            for (cls_idx, class) in self.a.class_order.iter().enumerate() {
+                let Some(info) = self.a.classes.get(class) else { continue };
+                for (mname, sig) in &info.methods {
+                    if sig
+                        .params
+                        .iter()
+                        .zip(sig.param_repr.iter())
+                        .any(|(ty, repr)| ty.inner().is_num() && *repr != Repr::F64)
+                    {
+                        widenable_by_method
+                            .entry(mname.as_str())
+                            .or_default()
+                            .push(cls_idx);
+                    }
+                }
+            }
+            if widenable_by_method.is_empty() {
+                return;
+            }
+            // A layout with a method is read through a table whoever holds it,
+            // and one the relation viewed is too; the analysis's own set is only
+            // filled once the checks are done.
+            let viewed_ref = self.viewed.borrow();
+            let views: Vec<u32> = (0..self.a.shapes.len() as u32)
+                .filter(|i| {
+                    self.a.is_method_shape(*i)
+                        || self.a.viewed.contains(i)
+                        || viewed_ref.contains(i)
+                })
+                .collect();
+            drop(viewed_ref);
+            if views.is_empty() {
+                return;
+            }
+            let mut bound_by_class: HashMap<&str, HashSet<&str>> = HashMap::default();
+            for (cls, prop) in self.a.bound_methods.keys() {
+                bound_by_class
+                    .entry(cls.as_str())
+                    .or_default()
+                    .insert(prop.as_str());
+            }
             let relation = self.type_relation();
+            let js_erased = relation.js_erased;
             let scratch = std::cell::RefCell::default();
             let relation = crate::relation::TypeRelation { viewed: &scratch, ..relation };
+            let mut already_widened: HashSet<(usize, &str)> = HashSet::default();
+            let mut candidates: Vec<usize> = Vec::new();
+            let mut seen_cand: HashSet<usize> = HashSet::default();
             for view in views {
-                let methods: Vec<String> = self.a.shapes[view as usize]
+                let shape = &self.a.shapes[view as usize];
+                let methods: Vec<&str> = shape
                     .fields
                     .iter()
                     .filter(|field| matches!(field.ty.inner(), Ty::Fn(_)))
-                    .map(|field| field.name.clone())
+                    .map(|field| field.name.as_str())
                     .collect();
                 if methods.is_empty() {
                     continue;
                 }
-                for class in &classes {
+                candidates.clear();
+                seen_cand.clear();
+                for &m in &methods {
+                    if let Some(cls_list) = widenable_by_method.get(m) {
+                        for &cls_idx in cls_list {
+                            if !already_widened.contains(&(cls_idx, m))
+                                && seen_cand.insert(cls_idx)
+                            {
+                                candidates.push(cls_idx);
+                            }
+                        }
+                    }
+                }
+                if candidates.is_empty() {
+                    continue;
+                }
+                for &cls_idx in &candidates {
+                    let class = &self.a.class_order[cls_idx];
+                    if !js_erased
+                        && let Some(ci) = self.a.classes.get(class)
+                        && ci.instance_proto.is_none()
+                    {
+                        let bound = bound_by_class.get(class.as_str());
+                        let missing_required = shape.fields.iter().any(|f| {
+                            if f.optional || f.ty.is_opt() {
+                                return false;
+                            }
+                            if matches!(f.ty.inner(), Ty::Fn(_)) {
+                                !ci.methods.contains_key(&f.name)
+                                    && !bound.is_some_and(|b| b.contains(f.name.as_str()))
+                                    && ci.field(&f.name).is_none()
+                                    && !ci.getters.contains_key(&f.name)
+                                    && self.a.proto_slot(class, &f.name).is_none()
+                            } else {
+                                f.ty != Ty::Unknown
+                                    && f.ty != Ty::Any
+                                    && ci.field(&f.name).is_none()
+                                    && !ci.getters.contains_key(&f.name)
+                                    && self.a.proto_slot(class, &f.name).is_none()
+                            }
+                        });
+                        if missing_required {
+                            continue;
+                        }
+                    }
                     if relation.satisfies_view(&Ty::Class(class.clone()), view) {
-                        reached.extend(methods.iter().map(|method| (class.clone(), method.clone())));
+                        for &method in &methods {
+                            if already_widened.insert((cls_idx, method)) {
+                                reached.push((class.clone(), method.to_string()));
+                            }
+                        }
                     }
                 }
             }
@@ -1581,7 +1706,7 @@ impl<'a> Infer<'a> {
                     if self.ty_at_opt(init.node_id()).is_some_and(|t| *t.inner() == Ty::Unknown)
                         && let Some(declared) = self.binding_sym(id).and_then(|s| self.var_ty_of(s).cloned())
                     {
-                        self.demote_for_read(&declared, &mut Vec::new());
+                        self.demote_for_read(&declared);
                     }
                     if let Some(s) = self.binding_sym(id)
                         && self.var_ty_of(s).is_some_and(|t| t.is_num()) && r == Repr::F64
@@ -1958,7 +2083,7 @@ impl<'a> Infer<'a> {
                     && let Some(want) = self.ty_at_opt(e.node_id())
                 {
                     if *got.inner() == Ty::Unknown {
-                        self.demote_for_read(&want, &mut Vec::new());
+                        self.demote_for_read(&want);
                     } else {
                         self.demote_for_assertion(&got, &want);
                     }
@@ -2749,7 +2874,7 @@ impl<'a> Infer<'a> {
                             if let Some(e) = arg.as_expression() {
                                 self.rp_expr(e);
                                 if let Some(t) = self.ty_at_opt(e.node_id()) {
-                                    self.demote_for_written(&t, &mut Vec::new());
+                                    self.demote_for_written(&t);
                                 }
                             }
                         }
@@ -2765,7 +2890,7 @@ impl<'a> Infer<'a> {
                                 // runtime hands those back as doubles whatever
                                 // the fixpoint decided about the element.
                                 if let Some(t) = self.ty_at_opt(e.node_id()) {
-                                    self.demote_for_written(&t, &mut Vec::new());
+                                    self.demote_for_written(&t);
                                 }
                             }
                         }

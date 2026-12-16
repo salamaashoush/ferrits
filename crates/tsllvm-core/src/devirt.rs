@@ -535,6 +535,7 @@ struct PointsTo<'a> {
     sum_loose: Vec<bool>,
     iface_loose: HashSet<u32>,
     loose_by_abi: HashMap<ClosureAbi, Vec<(String, u8)>>,
+    unbox_fallbacks: HashSet<String>,
 }
 
 impl<'a> PointsTo<'a> {
@@ -580,6 +581,7 @@ impl<'a> PointsTo<'a> {
             sum_loose,
             iface_loose,
             loose_by_abi: HashMap::default(),
+            unbox_fallbacks: HashSet::default(),
         };
         let loose = pt.fresh();
         debug_assert_eq!(loose, LOOSE);
@@ -1977,10 +1979,11 @@ impl<'a> PointsTo<'a> {
     fn build_loose_by_abi(&mut self) {
         let bodies = self.bodies;
         let mut entry_constructed: HashSet<&str> = HashSet::default();
+        let mut unbox_constructed: HashSet<&str> = HashSet::default();
+        let mut non_unbox_constructed: HashSet<&str> = HashSet::default();
         for body in bodies {
-            if !is_entry_init_body(body) {
-                continue;
-            }
+            let is_entry = is_entry_init_body(body);
+            let is_unbox = body.name.trim_start_matches('@').starts_with("ts.unbox.fn.");
             for block in &body.blocks {
                 for st in &block.stmts {
                     let rv = match &st.kind {
@@ -1988,26 +1991,47 @@ impl<'a> PointsTo<'a> {
                         _ => continue,
                     };
                     if let RValue::Closure { func, .. } | RValue::Member { func, .. } = rv {
-                        entry_constructed.insert(func.trim_start_matches('@'));
+                        let bare = func.trim_start_matches('@');
+                        if is_entry {
+                            entry_constructed.insert(bare);
+                        }
+                        if is_unbox {
+                            unbox_constructed.insert(bare);
+                        } else {
+                            non_unbox_constructed.insert(bare);
+                        }
                     }
                 }
             }
         }
+        let unbox_fallbacks: HashSet<String> = unbox_constructed
+            .into_iter()
+            .filter(|bare| !non_unbox_constructed.contains(bare))
+            .map(str::to_string)
+            .collect();
         let loose_fids = self.loose_fns();
         let mut by_abi: HashMap<ClosureAbi, Vec<(String, u8)>> = HashMap::default();
         for fid in loose_fids {
             let bare = &self.names[fid as usize];
             let Some(abi) = self.target_abi(bare) else { continue };
-            let tier = if entry_constructed.contains(bare.as_str()) {
-                0
-            } else if self
+            let is_unbox_fb = unbox_fallbacks.contains(bare.as_str());
+            let small_body = self
                 .by_name
                 .get(bare.as_str())
-                .is_some_and(|&bid| self.bodies[bid as usize].blocks.len() <= 16)
+                .is_some_and(|&bid| self.bodies[bid as usize].blocks.len() <= 16);
+            let tier = if entry_constructed.contains(bare.as_str()) {
+                0
+            } else if !is_unbox_fb
+                && small_body
+                && !bare.starts_with("ts.fnadapt.")
+                && !bare.starts_with("ts.api.")
+                && !bare.ends_with(".bound")
             {
                 1
-            } else {
+            } else if !is_unbox_fb && small_body {
                 2
+            } else {
+                3
             };
             by_abi.entry(abi).or_default().push((bare.clone(), tier));
         }
@@ -2015,6 +2039,7 @@ impl<'a> PointsTo<'a> {
             list.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             list.dedup_by(|a, b| a.0 == b.0);
         }
+        self.unbox_fallbacks = unbox_fallbacks;
         self.loose_by_abi = by_abi;
     }
 
@@ -2076,98 +2101,193 @@ impl<'a> PointsTo<'a> {
             return None;
         }
         let call_abi = self.call_abi(b, args, dest)?;
-        if e != LOOSE {
-            let mut local_targets: Vec<String> = self.fns[r as usize]
+        let caller_name = self.bodies[b].name.trim_start_matches('@');
+        // Non-unbox-fallback local targets in this equivalence class. Fallback
+        // adapters constructed only inside `ts.unbox.fn.*` are slow paths for
+        // mismatched function descriptors and must not shadow entry-constructed
+        // user callbacks flowing through `LOOSE`.
+        let local_targets: Vec<String> = if e != LOOSE {
+            let mut v: Vec<String> = self.fns[r as usize]
                 .iter()
                 .filter_map(|&fid| {
                     let bare = &self.names[fid as usize];
-                    (self.target_abi(bare).as_ref() == Some(&call_abi)).then(|| bare.clone())
+                    (!self.unbox_fallbacks.contains(bare.as_str())
+                        && self.target_abi(bare).as_ref() == Some(&call_abi))
+                    .then(|| bare.clone())
                 })
                 .collect();
+            v.sort();
+            v.dedup();
+            v
+        } else {
+            Vec::new()
+        };
+        if let Some(candidates) = self.loose_by_abi.get(&call_abi) {
+            let tier0: Vec<String> = candidates
+                .iter()
+                .take_while(|(_, tier)| *tier == 0)
+                .filter(|(name, _)| name.as_str() != caller_name)
+                .map(|(name, _)| name.clone())
+                .collect();
+            let tier01: Vec<String> = candidates
+                .iter()
+                .take_while(|(_, tier)| *tier <= 1)
+                .filter(|(name, _)| name.as_str() != caller_name)
+                .map(|(name, _)| name.clone())
+                .collect();
+            if !tier0.is_empty() && tier0.len() <= MAX_TARGETS {
+                let mut picked = if !tier01.is_empty() && tier01.len() <= MAX_TARGETS {
+                    tier01
+                } else {
+                    tier0
+                };
+                for t in &local_targets {
+                    if !picked.contains(t) && picked.len() < MAX_TARGETS {
+                        picked.push(t.clone());
+                    }
+                }
+                return Some(CallPlan::Poly(picked));
+            }
             if !local_targets.is_empty() && local_targets.len() <= MAX_TARGETS {
-                local_targets.sort();
-                local_targets.dedup();
                 return Some(CallPlan::Poly(local_targets));
             }
-        }
-        let candidates = self.loose_by_abi.get(&call_abi)?;
-        if candidates.is_empty() {
+            if !candidates.is_empty() && candidates.len() <= MAX_TARGETS {
+                return Some(CallPlan::Poly(
+                    candidates.iter().map(|(name, _)| name.clone()).collect(),
+                ));
+            }
+            if !tier01.is_empty() && tier01.len() <= MAX_TARGETS {
+                return Some(CallPlan::Poly(tier01));
+            }
             return None;
         }
-        if candidates.len() <= MAX_TARGETS {
-            return Some(CallPlan::Poly(
-                candidates.iter().map(|(name, _)| name.clone()).collect(),
-            ));
-        }
-        let tier0: Vec<String> = candidates
-            .iter()
-            .take_while(|(_, tier)| *tier == 0)
-            .map(|(name, _)| name.clone())
-            .collect();
-        if !tier0.is_empty() && tier0.len() <= MAX_TARGETS {
-            return Some(CallPlan::Poly(tier0));
+        if !local_targets.is_empty() && local_targets.len() <= MAX_TARGETS {
+            return Some(CallPlan::Poly(local_targets));
         }
         None
     }
 
+    fn plan_body_edits(
+        &self,
+        bi: usize,
+        guard_poly: bool,
+        force_loose: bool,
+        hot_loop_callees: &mut HashSet<usize>,
+    ) -> BodyEdits {
+        let body = &self.bodies[bi];
+        let mut edits = BodyEdits::default();
+        if !has_closure_call(body) {
+            return edits;
+        }
+        let in_loop = if guard_poly && !body.small && !force_loose {
+            Some(loop_blocks(body))
+        } else {
+            None
+        };
+        let mut note_hot = |target: &str| {
+            if let Some(&tid) = self.by_name.get(target.trim_start_matches('@'))
+                && tid as usize != bi
+            {
+                let tb = &self.bodies[tid as usize];
+                if tb.env_shape.is_some()
+                    && !tb.small
+                    && tb.blocks.len() <= 8
+                    && has_closure_call(tb)
+                {
+                    hot_loop_callees.insert(tid as usize);
+                }
+            }
+        };
+        for (block_idx, block) in body.blocks.iter().enumerate() {
+            let block_in_loop = !force_loose && in_loop.as_ref().is_some_and(|v| v[block_idx]);
+            let poly = if guard_poly && !body.small && !block.unlikely {
+                if force_loose || block_in_loop {
+                    PolyMode::Loose
+                } else {
+                    PolyMode::Exact
+                }
+            } else {
+                PolyMode::Off
+            };
+            let bid = block_idx as BlockId;
+            for (si, st) in block.stmts.iter().enumerate() {
+                if block_in_loop
+                    && let StmtKind::Assign(
+                        _,
+                        RValue::Call { func: Callee::Lambda { func: name, .. }, .. },
+                    )
+                    | StmtKind::Eval(RValue::Call { func: Callee::Lambda { func: name, .. }, .. }) =
+                        &st.kind
+                {
+                    note_hot(name);
+                }
+                let call = match &st.kind {
+                    StmtKind::Assign(dest, RValue::Call { func: Callee::Closure(op), args }) => {
+                        Some((op, args.as_slice(), Some(dest)))
+                    }
+                    StmtKind::Eval(RValue::Call { func: Callee::Closure(op), args }) => {
+                        Some((op, args.as_slice(), None))
+                    }
+                    _ => None,
+                };
+                let Some((op, args, dest)) = call else { continue };
+                match self.plan_call(bi, op, args, dest, poly) {
+                    Some(CallPlan::Mono(target)) => {
+                        if block_in_loop {
+                            note_hot(&target);
+                        }
+                        edits.mono.push(MonoEdit { loc: CallLoc::Stmt(bid, si), target });
+                    }
+                    Some(CallPlan::Poly(targets)) => {
+                        if block_in_loop {
+                            for t in &targets {
+                                note_hot(t);
+                            }
+                        }
+                        edits.poly.push(PolyGuard { loc: CallLoc::Stmt(bid, si), targets });
+                    }
+                    None => {}
+                }
+            }
+            if block_in_loop
+                && let Term::Call { func: Callee::Lambda { func: name, .. }, .. } = &block.term
+            {
+                note_hot(name);
+            }
+            if let Term::Call { func: Callee::Closure(op), args, dest, .. } = &block.term {
+                match self.plan_call(bi, op, args, dest.as_ref(), poly) {
+                    Some(CallPlan::Mono(target)) => {
+                        if block_in_loop {
+                            note_hot(&target);
+                        }
+                        edits.mono.push(MonoEdit { loc: CallLoc::Term(bid), target });
+                    }
+                    Some(CallPlan::Poly(targets)) => {
+                        if block_in_loop {
+                            for t in &targets {
+                                note_hot(t);
+                            }
+                        }
+                        edits.poly.push(PolyGuard { loc: CallLoc::Term(bid), targets });
+                    }
+                    None => {}
+                }
+            }
+        }
+        edits
+    }
+
     fn plan_edits(&self, guard_poly: bool) -> Vec<BodyEdits> {
         let mut all = Vec::with_capacity(self.bodies.len());
-        for (bi, body) in self.bodies.iter().enumerate() {
-            let mut edits = BodyEdits::default();
-            if !has_closure_call(body) {
-                all.push(edits);
-                continue;
+        let mut hot_loop_callees: HashSet<usize> = HashSet::default();
+        for bi in 0..self.bodies.len() {
+            all.push(self.plan_body_edits(bi, guard_poly, false, &mut hot_loop_callees));
+        }
+        if guard_poly && !hot_loop_callees.is_empty() {
+            let mut ignored = HashSet::default();
+            for bi in hot_loop_callees {
+                all[bi] = self.plan_body_edits(bi, true, true, &mut ignored);
             }
-            let in_loop = if guard_poly && !body.small {
-                Some(loop_blocks(body))
-            } else {
-                None
-            };
-            for (block_idx, block) in body.blocks.iter().enumerate() {
-                let poly = if guard_poly && !body.small && !block.unlikely {
-                    if in_loop.as_ref().is_some_and(|v| v[block_idx]) {
-                        PolyMode::Loose
-                    } else {
-                        PolyMode::Exact
-                    }
-                } else {
-                    PolyMode::Off
-                };
-                let bid = block_idx as BlockId;
-                for (si, st) in block.stmts.iter().enumerate() {
-                    let call = match &st.kind {
-                        StmtKind::Assign(dest, RValue::Call { func: Callee::Closure(op), args }) => {
-                            Some((op, args.as_slice(), Some(dest)))
-                        }
-                        StmtKind::Eval(RValue::Call { func: Callee::Closure(op), args }) => {
-                            Some((op, args.as_slice(), None))
-                        }
-                        _ => None,
-                    };
-                    let Some((op, args, dest)) = call else { continue };
-                    match self.plan_call(bi, op, args, dest, poly) {
-                        Some(CallPlan::Mono(target)) => {
-                            edits.mono.push(MonoEdit { loc: CallLoc::Stmt(bid, si), target });
-                        }
-                        Some(CallPlan::Poly(targets)) => {
-                            edits.poly.push(PolyGuard { loc: CallLoc::Stmt(bid, si), targets });
-                        }
-                        None => {}
-                    }
-                }
-                if let Term::Call { func: Callee::Closure(op), args, dest, .. } = &block.term {
-                    match self.plan_call(bi, op, args, dest.as_ref(), poly) {
-                        Some(CallPlan::Mono(target)) => {
-                            edits.mono.push(MonoEdit { loc: CallLoc::Term(bid), target });
-                        }
-                        Some(CallPlan::Poly(targets)) => {
-                            edits.poly.push(PolyGuard { loc: CallLoc::Term(bid), targets });
-                        }
-                        None => {}
-                    }
-                }
-            }
-            all.push(edits);
         }
         all
     }

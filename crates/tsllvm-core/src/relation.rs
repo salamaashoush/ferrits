@@ -2237,10 +2237,43 @@ impl TypeRelation<'_> {
     /// collection. Bucket by field names and representations before comparing
     /// recursive slots; unrelated layouts need no pairwise type checks.
     pub(crate) fn layout_twins(&self) -> Vec<Arc<[u32]>> {
-        // `interchangeable` (`same_layout`) is an equivalence relation, so each
-        // shape only needs to be compared against the representative of each
-        // class in its bucket, and every member of a class shares one `Arc`.
-        let mut buckets: rustc_hash::FxHashMap<_, Vec<Vec<u32>>> = Default::default();
+        // `interchangeable` (`same_layout`) is an equivalence relation on
+        // shapes without `never`/`any` fields, so each shape only needs to be
+        // compared against the representative of each class in its bucket, and
+        // every member of a class shares one `Arc`.
+        #[derive(PartialEq, Eq, Hash)]
+        struct ShapeSig<'a> {
+            len: usize,
+            iface: bool,
+            first: Option<&'a str>,
+            last: Option<&'a str>,
+        }
+        type CountOps = Option<(&'static str, &'static str)>;
+        #[derive(PartialEq, Eq, Hash)]
+        enum SlotSig<'a> {
+            Shape(bool, Option<ShapeSig<'a>>),
+            Iface(bool, u32),
+            Union(Option<(&'a str, bool, usize)>),
+            Sum(Option<usize>),
+            Tuple(usize),
+            Unknown,
+            Class(&'a str),
+            Ops(CountOps),
+        }
+        fn root_class_family<'a>(a: &'a Analysis, mut name: &'a str) -> &'a str {
+            let max_hops = a.classes.len();
+            for _ in 0..max_hops {
+                match a.classes.get(name).and_then(|ci| ci.base.as_deref()) {
+                    Some(base) if base != name => name = base,
+                    _ => break,
+                }
+            }
+            a.class_origin
+                .get(name)
+                .map_or(name, |(generic, _)| generic.as_str())
+        }
+        let mut outer: rustc_hash::FxHashMap<Vec<(&str, crate::ty::Repr)>, Vec<u32>> =
+            Default::default();
         let n = self.a.shapes.len();
         let mut twins: Vec<Option<Arc<[u32]>>> = vec![None; n];
         for (i, shape) in self.a.shapes.iter().enumerate() {
@@ -2249,15 +2282,149 @@ impl TypeRelation<'_> {
                 continue;
             }
             let key: Vec<_> = shape.fields.iter().map(|f| (f.name.as_str(), f.repr)).collect();
-            let classes = buckets.entry(key).or_default();
-            if let Some(group) = classes.iter_mut().find(|g| self.interchangeable(i as u32, g[0])) {
-                group.push(i as u32);
-            } else {
-                classes.push(vec![i as u32]);
-            }
+            outer.entry(key).or_default().push(i as u32);
         }
-        for classes in buckets.into_values() {
-            for mut group in classes {
+        for members in outer.into_values() {
+            let mut groups: Vec<Vec<u32>> = Vec::new();
+            if members.len() <= 8 {
+                for i in members {
+                    if let Some(group) = groups.iter_mut().find(|g| self.interchangeable(i, g[0])) {
+                        group.push(i);
+                    } else {
+                        groups.push(vec![i]);
+                    }
+                }
+            } else {
+                let n_fields = self.a.shapes[members[0] as usize].fields.len();
+                // At field `k`, `Class` can only be split by root family when no
+                // non-`Class` field at `k` in this outer bucket shares the same
+                // `counting_ops` (since `same_slot_in` falls through to
+                // `counting_ops` for `(Class, non-Class)`).
+                let mut class_can_split = vec![true; n_fields];
+                for (k, can_split) in class_can_split.iter_mut().enumerate() {
+                    let mut class_ops: FxHashSet<CountOps> = Default::default();
+                    let mut other_ops: FxHashSet<CountOps> = Default::default();
+                    for &idx in &members {
+                        let g = self.a.shapes[idx as usize].fields[k].ty.inner();
+                        match g {
+                            Ty::Class(_) => {
+                                class_ops.insert(crate::own::table::counting_ops(&g.widen_lits()));
+                            }
+                            Ty::Never
+                            | Ty::Any
+                            | Ty::Shape(_)
+                            | Ty::Iface(_)
+                            | Ty::Union(_)
+                            | Ty::Sum(_)
+                            | Ty::Tuple(_)
+                            | Ty::Unknown => {}
+                            _ => {
+                                other_ops.insert(crate::own::table::counting_ops(&g.widen_lits()));
+                            }
+                        }
+                    }
+                    if class_ops.iter().any(|ops| other_ops.contains(ops)) {
+                        *can_split = false;
+                    }
+                }
+                let mut by_sig: rustc_hash::FxHashMap<Vec<SlotSig<'_>>, Vec<usize>> =
+                    Default::default();
+                let mut fallback_gids: Vec<usize> = Vec::new();
+                for i in members {
+                    let shape = &self.a.shapes[i as usize];
+                    let has_wildcard = shape
+                        .fields
+                        .iter()
+                        .any(|f| matches!(f.ty.inner(), Ty::Never | Ty::Any));
+                    if has_wildcard {
+                        if let Some(group) =
+                            groups.iter_mut().find(|g| self.interchangeable(i, g[0]))
+                        {
+                            group.push(i);
+                        } else {
+                            let gid = groups.len();
+                            groups.push(vec![i]);
+                            fallback_gids.push(gid);
+                        }
+                        continue;
+                    }
+                    let sig: Vec<SlotSig<'_>> = shape
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(k, f)| match f.ty.inner() {
+                            Ty::Shape(s) => SlotSig::Shape(
+                                f.ty.is_opt(),
+                                self.a.shapes.get(*s as usize).map(|sh| ShapeSig {
+                                    len: sh.fields.len(),
+                                    iface: sh.iface,
+                                    first: sh.fields.first().map(|ff| ff.name.as_str()),
+                                    last: sh.fields.last().map(|ff| ff.name.as_str()),
+                                }),
+                            ),
+                            Ty::Iface(s) => SlotSig::Iface(f.ty.is_opt(), *s),
+                            Ty::Union(u) => SlotSig::Union(
+                                self.a
+                                    .unions
+                                    .get(*u as usize)
+                                    .map(|u| (u.tag.as_str(), u.numeric, u.members.len())),
+                            ),
+                            Ty::Sum(u) => SlotSig::Sum(
+                                self.a.sums.get(*u as usize).map(|s| s.members.len()),
+                            ),
+                            Ty::Tuple(ts) => SlotSig::Tuple(ts.as_slice().len()),
+                            Ty::Unknown => SlotSig::Unknown,
+                            Ty::Class(c) if class_can_split[k] => {
+                                SlotSig::Class(root_class_family(self.a, c))
+                            }
+                            other => {
+                                SlotSig::Ops(crate::own::table::counting_ops(&other.widen_lits()))
+                            }
+                        })
+                        .collect();
+                    let matched_gid = if fallback_gids.is_empty() {
+                        by_sig.get(&sig).and_then(|gids| {
+                            gids.iter()
+                                .copied()
+                                .find(|&gid| self.interchangeable(i, groups[gid][0]))
+                        })
+                    } else {
+                        let sig_gids = by_sig.get(&sig).map(Vec::as_slice).unwrap_or(&[]);
+                        let (mut a, mut b) = (0usize, 0usize);
+                        let mut found = None;
+                        while a < sig_gids.len() || b < fallback_gids.len() {
+                            let gid = match (sig_gids.get(a), fallback_gids.get(b)) {
+                                (Some(&ga), Some(&gb)) if ga <= gb => {
+                                    a += 1;
+                                    ga
+                                }
+                                (_, Some(&gb)) => {
+                                    b += 1;
+                                    gb
+                                }
+                                (Some(&ga), None) => {
+                                    a += 1;
+                                    ga
+                                }
+                                (None, None) => break,
+                            };
+                            if self.interchangeable(i, groups[gid][0]) {
+                                found = Some(gid);
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    if let Some(gid) = matched_gid {
+                        groups[gid].push(i);
+                    } else {
+                        let gid = groups.len();
+                        groups.push(vec![i]);
+                        by_sig.entry(sig).or_default().push(gid);
+                    }
+                }
+            }
+            for mut group in groups {
                 group.sort_unstable();
                 let shared: Arc<[u32]> = Arc::from(group);
                 for &idx in shared.iter() {
@@ -3702,15 +3869,9 @@ impl TypeRelation<'_> {
         if sa.fields.len() != sb.fields.len() || sa.iface != sb.iface {
             return false;
         }
-        let pairs: Vec<(Field, Field)> = sa
-            .fields
-            .iter()
-            .cloned()
-            .zip(sb.fields.iter().cloned())
-            .collect();
         seen.layouts.push(pair);
         let numeric = |f: &Field| matches!(f.ty.inner(), Ty::Num | Ty::NumSet(_));
-        let same = pairs.iter().all(|(x, y)| {
+        let same = sa.fields.iter().zip(&sb.fields).all(|(x, y)| {
             x.name == y.name
                 && (x.repr == y.repr || !(numeric(x) || numeric(y)))
                 && self.held_alike_with_iface_alias(&x.ty, &y.ty, seen, aliases)
@@ -3822,12 +3983,6 @@ impl TypeRelation<'_> {
         if sa.fields.len() != sb.fields.len() || sa.iface != sb.iface {
             return false;
         }
-        let pairs: Vec<(Field, Field)> = sa
-            .fields
-            .iter()
-            .cloned()
-            .zip(sb.fields.iter().cloned())
-            .collect();
         seen.layouts.push(pair);
         // A representation is a number's: `Repr` picks between an integer and
         // a double and nothing else reads it, so two layouts whose string
@@ -3836,7 +3991,7 @@ impl TypeRelation<'_> {
         // optional for the same reason, and a record interned under its own
         // name pins every field to `Repr::F64` where a type literal does not.
         let numeric = |f: &Field| matches!(f.ty.inner(), Ty::Num | Ty::NumSet(_));
-        let same = pairs.iter().all(|(x, y)| {
+        let same = sa.fields.iter().zip(&sb.fields).all(|(x, y)| {
             x.name == y.name
                 && (x.repr == y.repr || !(numeric(x) || numeric(y)))
                 && match (x.ty.inner(), y.ty.inner()) {

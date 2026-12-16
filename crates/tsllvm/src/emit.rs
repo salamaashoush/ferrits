@@ -326,6 +326,8 @@ pub struct Emitter<'a> {
     used_arr_unk_next: bool,
     used_arr_view_get: bool,
     used_arr_view_set: bool,
+    /// Post-body `alwaysinline` array-iterator fast-path helper.
+    used_iter_next_slot: bool,
     /// Unions whose discriminant table has been emitted.
     union_tables: std::collections::BTreeSet<u32>,
     /// Constants a body asked for while it was being written, which cannot go
@@ -559,6 +561,7 @@ impl<'a> Emitter<'a> {
             used_arr_unk_next: false,
             used_arr_view_get: false,
             used_arr_view_set: false,
+            used_iter_next_slot: false,
             rc_check: false,
             retains: std::collections::BTreeMap::new(),
             fast_math: false,
@@ -1432,6 +1435,11 @@ impl<'a> Emitter<'a> {
                     num_inline,
                 ));
             }
+        }
+        if self.used_iter_next_slot {
+            self.unwind_attr_used = true;
+            self.rt_used("ts_iter_next_slot");
+            m.push_str(iter_next_slot_thunk());
         }
 
         // An array of objects walks its payload through a constant naming the
@@ -2421,6 +2429,7 @@ impl<'a> Emitter<'a> {
             used_arr_unk_next: false,
             used_arr_view_get: false,
             used_arr_view_set: false,
+            used_iter_next_slot: false,
             union_tables: std::collections::BTreeSet::new(),
             pending_globals: Vec::new(),
             deferred_globals: std::collections::BTreeMap::new(),
@@ -2510,6 +2519,7 @@ impl<'a> Emitter<'a> {
         self.used_arr_unk_next |= w.used_arr_unk_next;
         self.used_arr_view_get |= w.used_arr_view_get;
         self.used_arr_view_set |= w.used_arr_view_set;
+        self.used_iter_next_slot |= w.used_iter_next_slot;
         self.deferred_globals.extend(w.deferred_globals);
         self.missed_tbaa.extend(w.missed_tbaa);
     }
@@ -11705,15 +11715,6 @@ impl<'a> Emitter<'a> {
             Const::Null => NULL_VALUE.into(),
             Const::Undef => "null".into(),
             Const::FnRef(n) => {
-                if n == "ts_array_unknown_next"
-                    && !self.rc_check
-                    && self.a.tagged_slots(&Ty::Unknown).is_some()
-                {
-                    let _ = self.elem_ops_symbol(&Ty::Unknown);
-                    self.used_arr_unk_next = true;
-                    self.rt_used("ts_array_unknown_next");
-                    return "@ts.arr.unk.next".into();
-                }
                 if let Some(helper) = crate::rt::find(n) {
                     self.rt_used(helper.name);
                 }
@@ -12175,6 +12176,18 @@ impl<'a> Emitter<'a> {
                         &format!("double {callee}(ptr {s}, {arg})"),
                     );
                     return (t, "double".into());
+                }
+                if *name == "ts_iter_next_slot" && args.len() == 1 {
+                    let (it, it_ll) = self.operand(b, &args[0]);
+                    let it = self.coerce(&it, &it_ll, "ptr");
+                    self.used_iter_next_slot = true;
+                    self.rt_used("ts_iter_next_slot");
+                    let t = self.t();
+                    self.call_line(
+                        &format!("{t} = "),
+                        &format!("ptr @ts.iter.next.slot(ptr {it})"),
+                    );
+                    return (t, "ptr".into());
                 }
                 if !self.rc_check && self.a.tagged_slots(&Ty::Unknown).is_some() {
                     if matches!(*name, "ts_array_unknown_at" | "ts_array_view_get") && args.len() == 2 {
@@ -14393,6 +14406,45 @@ fn arr_unk_next_thunk(
          ret i64 %r\n\
          }}\n"
     )
+}
+
+/// Inline fast path for `ts_iter_next_slot` on array-backed iterators
+/// (`pos >= 0 && source == NULL && pos < items->len`).
+///
+/// Prefix layout of `struct TsIter` (`runtime/collections.c`):
+/// `{ i32 rc (0), i32 kind (4), ptr items (8), i64 pos (16), i64 drained_end (24), ptr source (32) }`.
+fn iter_next_slot_thunk() -> &'static str {
+    "\ndefine internal ptr @ts.iter.next.slot(ptr %it) alwaysinline #1 {\n\
+     entry:\n  \
+     %posp = getelementptr inbounds { i32, i32, ptr, i64, i64, ptr }, ptr %it, i32 0, i32 3\n  \
+     %pos = load i64, ptr %posp\n  \
+     %srcp = getelementptr inbounds { i32, i32, ptr, i64, i64, ptr }, ptr %it, i32 0, i32 5\n  \
+     %src = load ptr, ptr %srcp\n  \
+     %nonneg = icmp sge i64 %pos, 0\n  \
+     %nosrc = icmp eq ptr %src, null\n  \
+     %arr_ok = and i1 %nonneg, %nosrc\n  \
+     br i1 %arr_ok, label %chk_len, label %slow\n\
+     chk_len:\n  \
+     %itemsp = getelementptr inbounds { i32, i32, ptr, i64, i64, ptr }, ptr %it, i32 0, i32 2\n  \
+     %arr = load ptr, ptr %itemsp\n  \
+     %lenp = getelementptr inbounds %TsArray, ptr %arr, i32 0, i32 2\n  \
+     %len = load i64, ptr %lenp\n  \
+     %inb = icmp slt i64 %pos, %len\n  \
+     br i1 %inb, label %hit, label %slow\n\
+     hit:\n  \
+     %next = add nsw i64 %pos, 1\n  \
+     store i64 %next, ptr %posp\n  \
+     %datap = getelementptr inbounds %TsArray, ptr %arr, i32 0, i32 5\n  \
+     %data = load ptr, ptr %datap\n  \
+     %esp = getelementptr inbounds %TsArray, ptr %arr, i32 0, i32 4\n  \
+     %esz = load i64, ptr %esp\n  \
+     %off = mul i64 %pos, %esz\n  \
+     %slot = getelementptr inbounds i8, ptr %data, i64 %off\n  \
+     ret ptr %slot\n\
+     slow:\n  \
+     %r = tail call ptr @ts_iter_next_slot(ptr %it)\n  \
+     ret ptr %r\n\
+     }\n"
 }
 
 fn drop_is(ty: &Ty, helper: &str) -> bool {

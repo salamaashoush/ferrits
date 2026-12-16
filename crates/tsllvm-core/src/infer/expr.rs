@@ -7251,24 +7251,47 @@ impl<'a> Infer<'a> {
     /// more than the relation recorded, and a bit in a layout that never
     /// reaches the view costs a word and decides nothing.
     pub(super) fn admit_deletions(&mut self) {
+        if self.deleted_members.is_empty() {
+            return;
+        }
         let mut deleted: Vec<(u32, String)> = self.deleted_members.iter().cloned().collect();
         deleted.sort_unstable();
+        let tuples: HashSet<u32> = self.a.tuple_shape.values().copied().collect();
+        let deleted_names: HashSet<&str> = deleted.iter().map(|(_, n)| n.as_str()).collect();
+        let mut by_field: HashMap<String, Vec<u32>> = HashMap::default();
+        for (index, layout) in self.a.shapes.iter().enumerate() {
+            let idx = index as u32;
+            if tuples.contains(&idx) {
+                continue;
+            }
+            for f in &layout.fields {
+                if deleted_names.contains(f.name.as_str()) {
+                    let list = by_field.entry(f.name.clone()).or_default();
+                    if list.last() != Some(&idx) {
+                        list.push(idx);
+                    }
+                }
+            }
+        }
         for (through, name) in deleted {
             let Some(required) = self.a.shapes.get(through as usize).map(|sh| {
                 sh.fields.iter().filter(|f| !f.may_be_absent()).map(|f| f.name.clone()).collect::<Vec<_>>()
             }) else {
                 continue;
             };
-            let tuples: HashSet<u32> = self.a.tuple_shape.values().copied().collect();
-            for (index, layout) in self.a.shapes.iter_mut().enumerate() {
-                if tuples.contains(&(index as u32)) || !required.iter().all(|r| layout.field(r).is_some()) {
+            let Some(candidates) = by_field.get(&name) else {
+                continue;
+            };
+            for &index in candidates {
+                let layout = &mut self.a.shapes[index as usize];
+                if !required.iter().all(|r| layout.field(r).is_some()) {
                     continue;
                 }
                 if let Some(field) = layout.fields.iter_mut().find(|f| f.name == name)
                     && !field.may_be_absent()
                 {
                     field.optional = true;
-                    self.removable.push(index as u32);
+                    self.removable.push(index);
                 }
             }
         }

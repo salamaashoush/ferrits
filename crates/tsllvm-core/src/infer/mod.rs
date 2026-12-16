@@ -2411,395 +2411,513 @@ impl Analysis {
         if self.viewed.is_empty() && demoted.is_empty() {
             return;
         }
-        fn contains_rewritten(viewed: &HashSet<u32>, demoted: &HashMap<u32, u32>, t: &Ty) -> bool {
-            match t {
-                Ty::Shape(i) => viewed.contains(i),
-                Ty::Union(u) => demoted.contains_key(u),
-                Ty::Opt(inner, _)
-                | Ty::Array(inner)
-                | Ty::ArrayMin(inner, _)
-                | Ty::Dict(inner)
-                | Ty::Set(inner)
-                | Ty::Promise(inner)
-                | Ty::Iter(inner)
-                | Ty::AsyncGen(inner)
-                | Ty::ReadableStream(inner)
-                | Ty::WritableStream(inner)
-                | Ty::StreamReader(inner)
-                | Ty::StreamWriter(inner)
-                | Ty::StreamController(inner)
-                | Ty::TransformController(inner)
-                | Ty::Group(inner)
-                | Ty::Awaitable(inner)
-                | Ty::AsyncLocalStorage(inner)
-                | Ty::PortEvent(inner)
-                | Ty::RowIter(inner)
-                | Ty::PgStatement(inner)
-                | Ty::Statement(inner) => contains_rewritten(viewed, demoted, inner),
-                Ty::TransformStream(i, o)
-                | Ty::Worker(i, o)
-                | Ty::MessagePort(i, o)
-                | Ty::MessageChannel(i, o) => {
-                    contains_rewritten(viewed, demoted, i) || contains_rewritten(viewed, demoted, o)
-                }
-                Ty::Indexed { object, value } => {
-                    contains_rewritten(viewed, demoted, object) || contains_rewritten(viewed, demoted, value)
-                }
-                Ty::Gen(e, r, n) => {
-                    contains_rewritten(viewed, demoted, e)
-                        || contains_rewritten(viewed, demoted, r)
-                        || contains_rewritten(viewed, demoted, n)
-                }
-                Ty::Map(k, v) => {
-                    contains_rewritten(viewed, demoted, k) || contains_rewritten(viewed, demoted, v)
-                }
-                Ty::Tuple(items) => items.as_slice().iter().any(|e| contains_rewritten(viewed, demoted, e)),
-                Ty::OpenTuple(o) => {
-                    contains_rewritten(viewed, demoted, &o.array)
-                        || o.head.as_slice().iter().any(|e| contains_rewritten(viewed, demoted, e))
-                        || contains_rewritten(viewed, demoted, &o.rest)
-                }
-                Ty::Fn(f) => {
-                    f.params.iter().any(|p| contains_rewritten(viewed, demoted, p))
-                        || contains_rewritten(viewed, demoted, &f.ret)
-                        || f.this_param.as_ref().is_some_and(|tp| contains_rewritten(viewed, demoted, tp))
-                }
-                _ => false,
+        type CachedArc<T> = HashMap<usize, (Arc<T>, Option<Arc<T>>)>;
+        struct RewriteCache<'b> {
+            viewed: &'b HashSet<u32>,
+            demoted: &'b HashMap<u32, u32>,
+            /// Memoized `Arc<Ty>` rewrites keyed by `Arc::as_ptr as usize`.
+            /// Keeping a clone of the original `Arc` alive prevents pointer
+            /// reuse (ABA) for the duration of `apply_views_with`.
+            tys: CachedArc<Ty>,
+            fns: CachedArc<crate::ty::FnTy>,
+            open_tuples: CachedArc<crate::ty::OpenTupleTy>,
+        }
+        fn rewrite_arc(arc: &Arc<Ty>, cache: &mut RewriteCache<'_>) -> Option<Arc<Ty>> {
+            let key = Arc::as_ptr(arc) as usize;
+            if let Some((_, cached)) = cache.tys.get(&key) {
+                return cached.as_ref().map(Arc::clone);
+            }
+            let next = rewrite_ty(arc, cache).map(Arc::new);
+            cache
+                .tys
+                .insert(key, (Arc::clone(arc), next.as_ref().map(Arc::clone)));
+            next
+        }
+        fn rewrite_pair<F>(
+            a: &Arc<Ty>,
+            b: &Arc<Ty>,
+            cache: &mut RewriteCache<'_>,
+            make: F,
+        ) -> Option<Ty>
+        where
+            F: FnOnce(Arc<Ty>, Arc<Ty>) -> Ty,
+        {
+            let ra = rewrite_arc(a, cache);
+            let rb = rewrite_arc(b, cache);
+            if ra.is_some() || rb.is_some() {
+                Some(make(
+                    ra.unwrap_or_else(|| Arc::clone(a)),
+                    rb.unwrap_or_else(|| Arc::clone(b)),
+                ))
+            } else {
+                None
             }
         }
-        fn rewrite(viewed: &HashSet<u32>, demoted: &HashMap<u32, u32>, t: &mut Ty) {
-            if !contains_rewritten(viewed, demoted, t) {
-                return;
+        fn rewrite_tuple(
+            items: &crate::ty::TupleTy,
+            cache: &mut RewriteCache<'_>,
+        ) -> Option<crate::ty::TupleTy> {
+            let slice = items.as_slice();
+            let mut first_change = None;
+            for (idx, e) in slice.iter().enumerate() {
+                if let Some(ne) = rewrite_ty(e, cache) {
+                    first_change = Some((idx, ne));
+                    break;
+                }
             }
+            let (idx, first_new) = first_change?;
+            let required = items.required_count();
+            let mut out = crate::ty::TupleTy::default();
+            let mut first_new = Some(first_new);
+            for (i, e) in slice.iter().enumerate() {
+                let elem = if i < idx {
+                    e.clone()
+                } else if i == idx {
+                    first_new.take().expect("first changed element")
+                } else {
+                    rewrite_ty(e, cache).unwrap_or_else(|| e.clone())
+                };
+                out.push(elem, i >= required);
+            }
+            Some(out)
+        }
+        fn rewrite_ty(t: &Ty, cache: &mut RewriteCache<'_>) -> Option<Ty> {
             match t {
-                Ty::Shape(i) if viewed.contains(i) => *t = Ty::Iface(*i),
-                Ty::Union(u) => {
-                    if let Some(&sum_id) = demoted.get(u) {
-                        *t = Ty::Sum(sum_id);
-                    }
+                Ty::Shape(i) => cache.viewed.contains(i).then_some(Ty::Iface(*i)),
+                Ty::Union(u) => cache.demoted.get(u).map(|&sum_id| Ty::Sum(sum_id)),
+                Ty::Opt(inner, n) => rewrite_arc(inner, cache).map(|e| Ty::Opt(e, *n)),
+                Ty::Array(inner) => rewrite_arc(inner, cache).map(Ty::Array),
+                Ty::ArrayMin(inner, n) => rewrite_arc(inner, cache).map(|e| Ty::ArrayMin(e, *n)),
+                Ty::Dict(inner) => rewrite_arc(inner, cache).map(Ty::Dict),
+                Ty::Set(inner) => rewrite_arc(inner, cache).map(Ty::Set),
+                Ty::Promise(inner) => rewrite_arc(inner, cache).map(Ty::Promise),
+                Ty::Iter(inner) => rewrite_arc(inner, cache).map(Ty::Iter),
+                Ty::AsyncGen(inner) => rewrite_arc(inner, cache).map(Ty::AsyncGen),
+                Ty::ReadableStream(inner) => rewrite_arc(inner, cache).map(Ty::ReadableStream),
+                Ty::WritableStream(inner) => rewrite_arc(inner, cache).map(Ty::WritableStream),
+                Ty::StreamReader(inner) => rewrite_arc(inner, cache).map(Ty::StreamReader),
+                Ty::StreamWriter(inner) => rewrite_arc(inner, cache).map(Ty::StreamWriter),
+                Ty::StreamController(inner) => rewrite_arc(inner, cache).map(Ty::StreamController),
+                Ty::TransformController(inner) => {
+                    rewrite_arc(inner, cache).map(Ty::TransformController)
                 }
-                Ty::Opt(inner, _)
-                | Ty::Array(inner)
-                | Ty::ArrayMin(inner, _)
-                | Ty::Dict(inner)
-                | Ty::Set(inner)
-                | Ty::Promise(inner)
-                | Ty::Iter(inner)
-                | Ty::AsyncGen(inner)
-                | Ty::ReadableStream(inner)
-                | Ty::WritableStream(inner)
-                | Ty::StreamReader(inner)
-                | Ty::StreamWriter(inner)
-                | Ty::StreamController(inner)
-                | Ty::TransformController(inner)
-                | Ty::Group(inner)
-                | Ty::Awaitable(inner)
-                | Ty::AsyncLocalStorage(inner)
-                | Ty::PortEvent(inner)
-                | Ty::RowIter(inner)
-                | Ty::PgStatement(inner)
-                | Ty::Statement(inner) => rewrite(viewed, demoted, Arc::make_mut(inner)),
-                Ty::TransformStream(i, o)
-                | Ty::Worker(i, o)
-                | Ty::MessagePort(i, o)
-                | Ty::MessageChannel(i, o) => {
-                    rewrite(viewed, demoted, Arc::make_mut(i));
-                    rewrite(viewed, demoted, Arc::make_mut(o));
+                Ty::Group(inner) => rewrite_arc(inner, cache).map(Ty::Group),
+                Ty::Awaitable(inner) => rewrite_arc(inner, cache).map(Ty::Awaitable),
+                Ty::AsyncLocalStorage(inner) => {
+                    rewrite_arc(inner, cache).map(Ty::AsyncLocalStorage)
                 }
+                Ty::PortEvent(inner) => rewrite_arc(inner, cache).map(Ty::PortEvent),
+                Ty::RowIter(inner) => rewrite_arc(inner, cache).map(Ty::RowIter),
+                Ty::PgStatement(inner) => rewrite_arc(inner, cache).map(Ty::PgStatement),
+                Ty::Statement(inner) => rewrite_arc(inner, cache).map(Ty::Statement),
+                Ty::TransformStream(i, o) => rewrite_pair(i, o, cache, Ty::TransformStream),
+                Ty::Worker(i, o) => rewrite_pair(i, o, cache, Ty::Worker),
+                Ty::MessagePort(i, o) => rewrite_pair(i, o, cache, Ty::MessagePort),
+                Ty::MessageChannel(i, o) => rewrite_pair(i, o, cache, Ty::MessageChannel),
                 Ty::Indexed { object, value } => {
-                    rewrite(viewed, demoted, Arc::make_mut(object));
-                    rewrite(viewed, demoted, Arc::make_mut(value));
+                    rewrite_pair(object, value, cache, |object, value| Ty::Indexed {
+                        object,
+                        value,
+                    })
                 }
+                Ty::Map(k, v) => rewrite_pair(k, v, cache, Ty::Map),
                 Ty::Gen(e, r, n) => {
-                    rewrite(viewed, demoted, Arc::make_mut(e));
-                    rewrite(viewed, demoted, Arc::make_mut(r));
-                    rewrite(viewed, demoted, Arc::make_mut(n));
-                }
-                Ty::Map(k, v) => {
-                    rewrite(viewed, demoted, Arc::make_mut(k));
-                    rewrite(viewed, demoted, Arc::make_mut(v));
-                }
-                Ty::Tuple(items) => {
-                    let mut out = crate::ty::TupleTy::default();
-                    let required = items.required_count();
-                    for (i, e) in items.as_slice().iter().enumerate() {
-                        let mut elem = e.clone();
-                        rewrite(viewed, demoted, &mut elem);
-                        out.push(elem, i >= required);
+                    let re = rewrite_arc(e, cache);
+                    let rr = rewrite_arc(r, cache);
+                    let rn = rewrite_arc(n, cache);
+                    if re.is_some() || rr.is_some() || rn.is_some() {
+                        Some(Ty::Gen(
+                            re.unwrap_or_else(|| Arc::clone(e)),
+                            rr.unwrap_or_else(|| Arc::clone(r)),
+                            rn.unwrap_or_else(|| Arc::clone(n)),
+                        ))
+                    } else {
+                        None
                     }
-                    *items = out;
                 }
+                Ty::Tuple(items) => rewrite_tuple(items, cache).map(Ty::Tuple),
                 Ty::OpenTuple(o) => {
-                    let o = Arc::make_mut(o);
-                    rewrite(viewed, demoted, &mut o.array);
-                    o.head.iter_mut().for_each(|e| rewrite(viewed, demoted, e));
-                    rewrite(viewed, demoted, &mut o.rest);
+                    let key = Arc::as_ptr(o) as usize;
+                    if let Some((_, cached)) = cache.open_tuples.get(&key) {
+                        return cached.as_ref().map(|a| Ty::OpenTuple(Arc::clone(a)));
+                    }
+                    let r_arr = rewrite_ty(&o.array, cache);
+                    let r_head = rewrite_tuple(&o.head, cache);
+                    let r_rest = rewrite_ty(&o.rest, cache);
+                    let next = if r_arr.is_some() || r_head.is_some() || r_rest.is_some() {
+                        let mut updated = (**o).clone();
+                        if let Some(a) = r_arr {
+                            updated.array = a;
+                        }
+                        if let Some(h) = r_head {
+                            updated.head = h;
+                        }
+                        if let Some(r) = r_rest {
+                            updated.rest = r;
+                        }
+                        Some(Arc::new(updated))
+                    } else {
+                        None
+                    };
+                    cache
+                        .open_tuples
+                        .insert(key, (Arc::clone(o), next.as_ref().map(Arc::clone)));
+                    next.map(Ty::OpenTuple)
                 }
                 Ty::Fn(f) => {
-                    let g = Arc::make_mut(f);
-                    for p in &mut g.params {
-                        rewrite(viewed, demoted, p);
+                    let key = Arc::as_ptr(f) as usize;
+                    if let Some((_, cached)) = cache.fns.get(&key) {
+                        return cached.as_ref().map(|a| Ty::Fn(Arc::clone(a)));
                     }
-                    rewrite(viewed, demoted, &mut g.ret);
-                    if let Some(tp) = &mut g.this_param {
-                        rewrite(viewed, demoted, Arc::make_mut(tp));
+                    let mut first_param = None;
+                    for (idx, p) in f.params.iter().enumerate() {
+                        if let Some(np) = rewrite_ty(p, cache) {
+                            first_param = Some((idx, np));
+                            break;
+                        }
                     }
+                    let new_params = first_param.map(|(idx, first_new)| {
+                        let mut out = Vec::with_capacity(f.params.len());
+                        let mut first_new = Some(first_new);
+                        for (i, p) in f.params.iter().enumerate() {
+                            if i < idx {
+                                out.push(p.clone());
+                            } else if i == idx {
+                                out.push(first_new.take().expect("first changed param"));
+                            } else {
+                                out.push(rewrite_ty(p, cache).unwrap_or_else(|| p.clone()));
+                            }
+                        }
+                        out
+                    });
+                    let new_ret = rewrite_ty(&f.ret, cache);
+                    let new_this = f
+                        .this_param
+                        .as_ref()
+                        .and_then(|tp| rewrite_arc(tp, cache));
+                    let next =
+                        if new_params.is_some() || new_ret.is_some() || new_this.is_some() {
+                            let mut updated = (**f).clone();
+                            if let Some(ps) = new_params {
+                                updated.params = ps;
+                            }
+                            if let Some(r) = new_ret {
+                                updated.ret = r;
+                            }
+                            if let Some(tp) = new_this {
+                                updated.this_param = Some(tp);
+                            }
+                            Some(Arc::new(updated))
+                        } else {
+                            None
+                        };
+                    cache
+                        .fns
+                        .insert(key, (Arc::clone(f), next.as_ref().map(Arc::clone)));
+                    next.map(Ty::Fn)
                 }
-                _ => {}
+                _ => None,
             }
         }
-        fn rewrite_sig(viewed: &HashSet<u32>, demoted: &HashMap<u32, u32>, s: &mut FnSig) {
+        fn rewrite(cache: &mut RewriteCache<'_>, t: &mut Ty) {
+            if let Some(next) = rewrite_ty(t, cache) {
+                *t = next;
+            }
+        }
+        fn rewrite_sig(cache: &mut RewriteCache<'_>, s: &mut FnSig) {
             for p in &mut s.params {
-                rewrite(viewed, demoted, p);
+                rewrite(cache, p);
             }
-            rewrite(viewed, demoted, &mut s.ret);
-            rewrite(viewed, demoted, &mut s.yields);
-            rewrite(viewed, demoted, &mut s.sent);
+            rewrite(cache, &mut s.ret);
+            rewrite(cache, &mut s.yields);
+            rewrite(cache, &mut s.sent);
             if let Some(p) = &mut s.predicate {
-                rewrite(viewed, demoted, &mut p.ty);
+                rewrite(cache, &mut p.ty);
             }
             if let Some(r) = &mut s.receiver {
-                rewrite(viewed, demoted, r);
+                rewrite(cache, r);
             }
         }
         let viewed = std::mem::take(&mut self.viewed);
+        let mut cache = RewriteCache {
+            viewed: &viewed,
+            demoted,
+            tys: HashMap::default(),
+            fns: HashMap::default(),
+            open_tuples: HashMap::default(),
+        };
         for t in self.ty.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for t in self.scoped_ty.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for t in self.var_ty.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for t in self.scoped_var_ty.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for p in self.var_predicate.values_mut() {
-            rewrite(&viewed, demoted, &mut p.ty);
+            rewrite(&mut cache, &mut p.ty);
         }
         for t in self.narrow_call.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for t in self.method_this.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for t in self.implied_narrow.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for rests in self.rest_members.values_mut() {
             for (member, rest) in rests {
-                rewrite(&viewed, demoted, member);
-                rewrite(&viewed, demoted, rest);
+                rewrite(&mut cache, member);
+                rewrite(&mut cache, rest);
             }
         }
         for made in self.spread_members.values_mut() {
             for (member, layout, _) in made {
-                rewrite(&viewed, demoted, member);
-                rewrite(&viewed, demoted, layout);
+                rewrite(&mut cache, member);
+                rewrite(&mut cache, layout);
             }
         }
         for overrides in self.proto_method_overrides.values_mut() {
             for (_, _, t) in overrides {
-                rewrite(&viewed, demoted, t);
+                rewrite(&mut cache, t);
             }
         }
         for s in self.fns.values_mut() {
-            rewrite_sig(&viewed, demoted, s);
+            rewrite_sig(&mut cache, s);
         }
         for c in self.classes.values_mut() {
             for f in c.fields.iter_mut().chain(c.statics.iter_mut()) {
-                rewrite(&viewed, demoted, &mut f.ty);
+                rewrite(&mut cache, &mut f.ty);
             }
-            for s in c.methods.values_mut().chain(c.getters.values_mut()).chain(c.setters.values_mut()) {
-                rewrite_sig(&viewed, demoted, s);
+            for s in c
+                .methods
+                .values_mut()
+                .chain(c.getters.values_mut())
+                .chain(c.setters.values_mut())
+            {
+                rewrite_sig(&mut cache, s);
             }
             if let Some(ctor) = &mut c.ctor {
                 for p in ctor {
-                    rewrite(&viewed, demoted, p);
+                    rewrite(&mut cache, p);
                 }
             }
             if let Some(surface) = &mut c.constructor_surface {
                 for p in &mut surface.params {
-                    rewrite(&viewed, demoted, p);
+                    rewrite(&mut cache, p);
                 }
-                rewrite(&viewed, demoted, &mut surface.ret);
-                if let Some(tp) = &mut surface.this_param {
-                    rewrite(&viewed, demoted, Arc::make_mut(tp));
+                rewrite(&mut cache, &mut surface.ret);
+                if let Some(tp) = &mut surface.this_param
+                    && let Some(next) = rewrite_arc(tp, &mut cache)
+                {
+                    *tp = next;
                 }
             }
         }
         for sh in &mut self.shapes {
             if let Some(v) = &mut sh.index_value {
-                rewrite(&viewed, demoted, v);
+                rewrite(&mut cache, v);
             }
             for f in &mut sh.fields {
-                rewrite(&viewed, demoted, &mut f.ty);
+                rewrite(&mut cache, &mut f.ty);
             }
         }
         for set in &mut self.fn_sets {
             for o in set {
                 for p in &mut o.params {
-                    rewrite(&viewed, demoted, p);
+                    rewrite(&mut cache, p);
                 }
-                rewrite(&viewed, demoted, &mut o.ret);
+                rewrite(&mut cache, &mut o.ret);
                 if let Some(p) = &mut o.predicate {
-                    rewrite(&viewed, demoted, &mut p.ty);
+                    rewrite(&mut cache, &mut p.ty);
                 }
             }
         }
         for set in self.overloads.values_mut() {
             for o in set {
                 for p in &mut o.params {
-                    rewrite(&viewed, demoted, p);
+                    rewrite(&mut cache, p);
                 }
-                rewrite(&viewed, demoted, &mut o.ret);
+                rewrite(&mut cache, &mut o.ret);
                 if let Some(p) = &mut o.predicate {
-                    rewrite(&viewed, demoted, &mut p.ty);
+                    rewrite(&mut cache, &mut p.ty);
                 }
             }
         }
         for l in self.lambdas.values_mut() {
             for p in &mut l.params {
-                rewrite(&viewed, demoted, p);
+                rewrite(&mut cache, p);
             }
-            rewrite(&viewed, demoted, &mut l.ret);
-            rewrite(&viewed, demoted, &mut l.yields);
-            rewrite(&viewed, demoted, &mut l.sent);
+            rewrite(&mut cache, &mut l.ret);
+            rewrite(&mut cache, &mut l.yields);
+            rewrite(&mut cache, &mut l.sent);
             if let Some(t) = &mut l.captures_this {
-                rewrite(&viewed, demoted, t);
+                rewrite(&mut cache, t);
             }
             if let Some(t) = &mut l.this_param {
-                rewrite(&viewed, demoted, t);
+                rewrite(&mut cache, t);
             }
         }
         for site in self.factory_sites.values_mut() {
             for p in &mut site.params {
-                rewrite(&viewed, demoted, p);
+                rewrite(&mut cache, p);
             }
-            rewrite(&viewed, demoted, &mut site.ret_ty);
+            rewrite(&mut cache, &mut site.ret_ty);
             for pre in &mut site.pre_consts {
-                rewrite(&viewed, demoted, &mut pre.ty);
+                rewrite(&mut cache, &mut pre.ty);
             }
             for m in &mut site.members {
                 if let Some(t) = &mut m.ctx_ret {
-                    rewrite(&viewed, demoted, t);
+                    rewrite(&mut cache, t);
                 }
             }
         }
         for lc in self.local_calls.values_mut() {
             for p in &mut lc.sig.params {
-                rewrite(&viewed, demoted, p);
+                rewrite(&mut cache, p);
             }
-            rewrite(&viewed, demoted, &mut lc.sig.ret);
-            if let Some(tp) = &mut lc.sig.this_param {
-                rewrite(&viewed, demoted, Arc::make_mut(tp));
+            rewrite(&mut cache, &mut lc.sig.ret);
+            if let Some(tp) = &mut lc.sig.this_param
+                && let Some(next) = rewrite_arc(tp, &mut cache)
+            {
+                *tp = next;
             }
         }
-        let sum_members: Vec<Vec<Ty>> = self.sums.iter().map(|s| s.members.clone()).collect();
+        let sum_members: Vec<Vec<Ty>> = if demoted.is_empty() {
+            Vec::new()
+        } else {
+            self.sums.iter().map(|s| s.members.clone()).collect()
+        };
         let mut collapsed_described: Vec<Ty> = Vec::new();
         for s in &mut self.sums {
-            let has_demoted = s
-                .members
-                .iter()
-                .any(|m| matches!(m, Ty::Union(v) if demoted.contains_key(v)));
-            if has_demoted || crate::ty::sum_slots(&s.members).is_none() {
+            let has_demoted = !demoted.is_empty()
+                && s.members
+                    .iter()
+                    .any(|m| matches!(m, Ty::Union(v) if demoted.contains_key(v)));
+            if has_demoted || !fits_in_sum(&s.members) {
                 let (next, newly_desc, fits) = collapse_demoted_sum(
                     &s.members,
                     |v| demoted.get(&v).map(|&sum_id| sum_members[sum_id as usize].clone()),
-                    |m| rewrite(&viewed, demoted, m),
+                    |m| rewrite(&mut cache, m),
                 );
                 if has_demoted || fits {
                     collapsed_described.extend(newly_desc);
                     s.members = next;
                 } else {
                     for m in &mut s.members {
-                        rewrite(&viewed, demoted, m);
+                        rewrite(&mut cache, m);
                     }
                 }
             } else {
                 for m in &mut s.members {
-                    rewrite(&viewed, demoted, m);
+                    rewrite(&mut cache, m);
                 }
             }
         }
         if !collapsed_described.is_empty() {
-            let view_sources = self.view_sources.read().unwrap().clone();
-            let view_classes = self.view_classes.read().unwrap().clone();
+            let (sources_by_to, classes_by_to) = index_view_maps(
+                &self.view_sources.read().unwrap(),
+                &self.view_classes.read().unwrap(),
+            );
             for ty in collapsed_described {
-                push_described_collapsed(ty, &viewed, &view_sources, &view_classes, &mut self.described);
+                push_described_collapsed(
+                    ty,
+                    &viewed,
+                    &sources_by_to,
+                    &classes_by_to,
+                    &mut self.described,
+                );
             }
             self.described.sort();
             self.described.dedup();
         }
         for (erased, concrete) in self.checked_param_narrows.values_mut() {
-            rewrite(&viewed, demoted, erased);
-            rewrite(&viewed, demoted, concrete);
+            rewrite(&mut cache, erased);
+            rewrite(&mut cache, concrete);
         }
         for (p, q) in self.ports.values_mut() {
-            if let Some(t) = p { rewrite(&viewed, demoted, t); }
-            if let Some(t) = q { rewrite(&viewed, demoted, t); }
+            if let Some(t) = p {
+                rewrite(&mut cache, t);
+            }
+            if let Some(t) = q {
+                rewrite(&mut cache, t);
+            }
         }
         for t in self.worker_data.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for (p, q) in self.channels.values_mut() {
-            if let Some(t) = p { rewrite(&viewed, demoted, t); }
-            if let Some(t) = q { rewrite(&viewed, demoted, t); }
+            if let Some(t) = p {
+                rewrite(&mut cache, t);
+            }
+            if let Some(t) = q {
+                rewrite(&mut cache, t);
+            }
         }
         for (p, q) in self.worklet_ports.values_mut() {
-            if let Some(t) = p { rewrite(&viewed, demoted, t); }
-            if let Some(t) = q { rewrite(&viewed, demoted, t); }
+            if let Some(t) = p {
+                rewrite(&mut cache, t);
+            }
+            if let Some(t) = q {
+                rewrite(&mut cache, t);
+            }
         }
         for t in self.worklet_port_types.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for t in self.spread_elems.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for t in self.tuple_receivers.values_mut() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for g in self.ext_globals.values_mut() {
-            rewrite(&viewed, demoted, &mut g.ty);
+            rewrite(&mut cache, &mut g.ty);
         }
         for e in &mut self.ext_bodies {
-            rewrite(&viewed, demoted, &mut e.recv);
+            rewrite(&mut cache, &mut e.recv);
             for m in &mut e.margs {
-                rewrite(&viewed, demoted, m);
+                rewrite(&mut cache, m);
             }
         }
         for s in self.class_base_signatures.values_mut() {
             for p in &mut s.params {
-                rewrite(&viewed, demoted, p);
+                rewrite(&mut cache, p);
             }
-            rewrite(&viewed, demoted, &mut s.ret);
-            if let Some(tp) = &mut s.this_param {
-                rewrite(&viewed, demoted, Arc::make_mut(tp));
+            rewrite(&mut cache, &mut s.ret);
+            if let Some(tp) = &mut s.this_param
+                && let Some(next) = rewrite_arc(tp, &mut cache)
+            {
+                *tp = next;
             }
         }
         for arms in self.union_calls.values_mut() {
             for (member, ret) in arms {
-                rewrite(&viewed, demoted, member);
-                rewrite(&viewed, demoted, ret);
+                rewrite(&mut cache, member);
+                rewrite(&mut cache, ret);
             }
         }
         for (_, _, t) in self.keyed_calls.values_mut().flatten() {
-            rewrite(&viewed, demoted, t);
+            rewrite(&mut cache, t);
         }
         for (holder, ret) in self.described_calls.values_mut().flatten() {
             if !matches!(holder, Ty::Shape(_) | Ty::Union(_)) {
-                rewrite(&viewed, demoted, holder);
+                rewrite(&mut cache, holder);
             }
             if let Some(t) = ret {
-                rewrite(&viewed, demoted, t);
+                rewrite(&mut cache, t);
             }
         }
         self.sequence_elements = std::mem::take(&mut self.sequence_elements)
             .into_iter()
             .map(|((mut held, at), mut t)| {
-                rewrite(&viewed, demoted, &mut held);
-                rewrite(&viewed, demoted, &mut t);
+                rewrite(&mut cache, &mut held);
+                rewrite(&mut cache, &mut t);
                 ((held, at), t)
             })
             .collect();
@@ -2807,7 +2925,7 @@ impl Analysis {
             .into_iter()
             .map(|(mut k, v)| {
                 for t in &mut k {
-                    rewrite(&viewed, demoted, t);
+                    rewrite(&mut cache, t);
                 }
                 (k, v)
             })
@@ -2816,8 +2934,8 @@ impl Analysis {
         *value_views = std::mem::take(value_views)
             .into_iter()
             .map(|(producer, mut from, mut to)| {
-                rewrite(&viewed, demoted, &mut from);
-                rewrite(&viewed, demoted, &mut to);
+                rewrite(&mut cache, &mut from);
+                rewrite(&mut cache, &mut to);
                 (producer, from, to)
             })
             .collect();
@@ -2825,8 +2943,8 @@ impl Analysis {
         *generator_views = std::mem::take(generator_views)
             .into_iter()
             .map(|(mut from, mut to)| {
-                rewrite(&viewed, demoted, &mut from);
-                rewrite(&viewed, demoted, &mut to);
+                rewrite(&mut cache, &mut from);
+                rewrite(&mut cache, &mut to);
                 (from, to)
             })
             .collect();
@@ -2834,12 +2952,12 @@ impl Analysis {
         *published = std::mem::take(published)
             .into_iter()
             .map(|mut t| {
-                rewrite(&viewed, demoted, &mut t);
+                rewrite(&mut cache, &mut t);
                 t
             })
             .collect();
         for answer in self.module_methods.get_mut().unwrap().values_mut() {
-            rewrite(&viewed, demoted, answer);
+            rewrite(&mut cache, answer);
         }
         // Rewrite nested types inside `described` / `json_described` (e.g.
         // `Ty::Fn` parameter/return types, `Ty::Array` elements) to match the
@@ -2849,12 +2967,13 @@ impl Analysis {
         for list in [&mut self.described, &mut self.json_described] {
             for t in list.iter_mut() {
                 if !matches!(t, Ty::Shape(_) | Ty::Union(_)) {
-                    rewrite(&viewed, demoted, t);
+                    rewrite(&mut cache, t);
                 }
             }
             let mut seen = HashSet::default();
             list.retain(|t| seen.insert(t.clone()));
         }
+        drop(cache);
         self.viewed = viewed;
     }
 
@@ -6522,6 +6641,12 @@ pub struct Infer<'a> {
     /// name, kept because the body that registers a parameter in `fed` may be
     /// walked after the read that opens it.
     entry_widened: HashSet<String>,
+    /// Precomputed Pass-B lookup of scope-0 generic function/arrow instances by AST node.
+    scope0_instance: HashMap<NodeId, String>,
+    /// Precomputed Pass-B lookup of class method AST nodes by `(FileId, NodeId)`.
+    method_ast_by_node: HashMap<(FileId, NodeId), &'a MethodDefinition<'a>>,
+    /// Cached result of whether any shape or class field snapshots a `number` collection.
+    any_layout_snapshots_num: Option<bool>,
 }
 
 /// Precomputed per-round index of described classes/types and class methods
@@ -7211,6 +7336,9 @@ fn typed<'a>(
         fed: HashMap::default(),
         fed_of: HashMap::default(),
         entry_widened: HashSet::default(),
+        scope0_instance: HashMap::default(),
+        method_ast_by_node: HashMap::default(),
+        any_layout_snapshots_num: None,
         pending: Vec::new(),
         pending_index: HashMap::default(),
         unsettled: HashSet::default(),
@@ -7804,20 +7932,22 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     }
 
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
-    let t_b = std::time::Instant::now();
+    let mut t_step = std::time::Instant::now();
     // Pass B: representation fixpoint. Demotion only, so this converges.
+    inf.prepare_repr_pass();
     if strict_f64 {
         inf.force_f64 = true;
         inf.demote_everything();
     } else {
+        // Every implementation of a virtual slot is reached through one
+        // function pointer, so they must agree on how a `number` is
+        // passed and returned. Invariant across the demotion fixpoint, so run
+        // once up front.
+        inf.widen_viewed_methods();
         for _ in 0..64 {
             inf.changed = false;
             inf.begin_repr_round();
             inf.each_file(|inf, p| inf.repr_pass(p));
-            // Every implementation of a virtual slot is reached through one
-            // function pointer, so they must agree on how a `number` is
-            // passed and returned.
-            inf.widen_viewed_methods();
             inf.unify_virtual_reprs();
             inf.unify_body_reprs();
             inf.unify_class_field_reprs();
@@ -7845,7 +7975,10 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     inf.rp_ext_instances();
     inf.rp_class_instances();
     inf.rp_method_instances();
-    if phase { eprintln!("    finish_analyze: repr_pass {} ms", t_b.elapsed().as_millis()); }
+    if phase {
+        eprintln!("    finish_analyze: repr_pass {} ms", t_step.elapsed().as_millis());
+        t_step = std::time::Instant::now();
+    }
 
     // Literal string types have done their work: every check that needed to
     // know `"pending"` is not a `Status` has run. From here down they are a
@@ -7910,12 +8043,27 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     inf.a.number_union_classes();
 
     inf.a.layout_twins = inf.type_relation().layout_twins();
-    if phase { eprintln!("    finish_analyze: layout_twins {} ms (shapes={})", t_b.elapsed().as_millis(), inf.a.shapes.len()); }
+    if phase {
+        eprintln!(
+            "    finish_analyze: layout_twins {} ms (shapes={})",
+            t_step.elapsed().as_millis(),
+            inf.a.shapes.len()
+        );
+        t_step = std::time::Instant::now();
+    }
+    let raw_widened: Vec<(u32, u32)> = inf.widened.borrow().iter().copied().collect();
     inf.a.widened = inf.widened_closed();
     inf.admit_deletions();
     inf.view_class_members();
-    let viewed = inf.viewed_closed(&inf.a.widened);
-    if phase { eprintln!("    finish_analyze: viewed_closed {} ms (viewed={})", t_b.elapsed().as_millis(), viewed.len()); }
+    let viewed = inf.viewed_closed(&raw_widened);
+    if phase {
+        eprintln!(
+            "    finish_analyze: viewed_closed {} ms (viewed={})",
+            t_step.elapsed().as_millis(),
+            viewed.len()
+        );
+        t_step = std::time::Instant::now();
+    }
     // A member of a discriminated union is told apart by the layout number in
     // its header, which a witness has not got. Demote any discriminated union
     // containing a viewed shape to a tagged `Ty::Sum` carrying `Ty::Iface` for
@@ -7941,7 +8089,7 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
             .collect();
         members.sort();
         members.dedup();
-        if crate::ty::sum_slots(&members).is_none() {
+        if !fits_in_sum(&members) {
             let (collapsed, newly_desc, fits) = collapse_demoted_sum(&members, |_| None, |_| {});
             if fits {
                 demotion_described.extend(newly_desc);
@@ -7971,7 +8119,7 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
             if !s.members.iter().any(|m| matches!(m, Ty::Union(v) if demoted_members.contains_key(v))) {
                 continue;
             }
-            if crate::ty::sum_slots(&s.members).is_none() {
+            if !fits_in_sum(&s.members) {
                 continue;
             }
             let mut culprit: Option<u32> = None;
@@ -8024,7 +8172,7 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
         }
     }
     for s in &inf.a.sums {
-        if crate::ty::sum_slots(&s.members).is_none() {
+        if !fits_in_sum(&s.members) {
             let (_, newly_desc, fits) = collapse_demoted_sum(
                 &s.members,
                 |v| demoted_members.get(&v).cloned(),
@@ -8041,28 +8189,48 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
             }
         }
     }
+    type ViewMaps = (HashMap<u32, Vec<u32>>, HashMap<u32, Vec<String>>);
+    let mut view_maps: Option<ViewMaps> = None;
     if !demotion_described.is_empty() {
-        let view_sources = inf.a.view_sources.read().unwrap().clone();
-        let view_classes = inf.a.view_classes.read().unwrap().clone();
+        let (sources_by_to, classes_by_to) = view_maps.get_or_insert_with(|| {
+            index_view_maps(
+                &inf.a.view_sources.read().unwrap(),
+                &inf.a.view_classes.read().unwrap(),
+            )
+        });
         for ty in demotion_described {
-            push_described_collapsed(ty, &viewed, &view_sources, &view_classes, &mut inf.a.described);
+            push_described_collapsed(
+                ty,
+                &viewed,
+                sources_by_to,
+                classes_by_to,
+                &mut inf.a.described,
+            );
         }
         inf.a.described.sort();
         inf.a.described.dedup();
     }
     let mut demoted_unions: HashMap<u32, u32> = HashMap::default();
-    let mut demoted_keys: Vec<u32> = demoted_members.keys().copied().collect();
-    demoted_keys.sort_unstable();
-    for v in demoted_keys {
-        let members = demoted_members.remove(&v).unwrap();
-        let sum_id = if let Some(pos) = inf.a.sums.iter().position(|s| s.members == members) {
-            pos as u32
-        } else {
-            let id = inf.a.sums.len() as u32;
-            inf.a.sums.push(SumInfo { members });
-            id
-        };
-        demoted_unions.insert(v, sum_id);
+    if !demoted_members.is_empty() {
+        let mut sum_by_members: HashMap<Vec<Ty>, u32> = HashMap::default();
+        sum_by_members.reserve(inf.a.sums.len());
+        for (idx, s) in inf.a.sums.iter().enumerate() {
+            sum_by_members.entry(s.members.clone()).or_insert(idx as u32);
+        }
+        let mut demoted_keys: Vec<u32> = demoted_members.keys().copied().collect();
+        demoted_keys.sort_unstable();
+        for v in demoted_keys {
+            let members = demoted_members.remove(&v).unwrap();
+            let sum_id = if let Some(&pos) = sum_by_members.get(&members) {
+                pos
+            } else {
+                let id = inf.a.sums.len() as u32;
+                sum_by_members.insert(members.clone(), id);
+                inf.a.sums.push(SumInfo { members });
+                id
+            };
+            demoted_unions.insert(v, sum_id);
+        }
     }
     if !demoted_unions.is_empty()
         && inf
@@ -8071,8 +8239,12 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
             .iter()
             .any(|t| matches!(t, Ty::Union(v) if demoted_unions.contains_key(v)))
     {
-        let view_sources = inf.a.view_sources.read().unwrap().clone();
-        let view_classes = inf.a.view_classes.read().unwrap().clone();
+        let (sources_by_to, classes_by_to) = view_maps.get_or_insert_with(|| {
+            index_view_maps(
+                &inf.a.view_sources.read().unwrap(),
+                &inf.a.view_classes.read().unwrap(),
+            )
+        });
         let mut expanded = Vec::with_capacity(inf.a.described.len());
         for t in std::mem::take(&mut inf.a.described) {
             if let Ty::Union(v) = t
@@ -8082,13 +8254,13 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
                     match owner {
                         crate::mir::FieldOwner::Shape(i) => {
                             if viewed.contains(i) {
-                                for &(from, to) in &view_sources {
-                                    if to == *i {
+                                if let Some(froms) = sources_by_to.get(i) {
+                                    for &from in froms {
                                         expanded.push(Ty::Shape(from));
                                     }
                                 }
-                                for (cls, to) in &view_classes {
-                                    if *to == *i {
+                                if let Some(classes) = classes_by_to.get(i) {
+                                    for cls in classes {
                                         expanded.push(Ty::Class(cls.clone()));
                                     }
                                 }
@@ -8143,12 +8315,26 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
         inf.a.described.dedup();
     }
     inf.settle_key_logs();
+    if phase {
+        eprintln!(
+            "    finish_analyze: settle_key_logs {} ms",
+            t_step.elapsed().as_millis()
+        );
+        t_step = std::time::Instant::now();
+    }
     // A box of a class may hold one derived from it, and the writer switches
     // on the class the value has, so each descendant is asked on its own: a
     // writable `Duplex` says nothing about a `net.Socket` under it.
-    inf.a.json_described = with_descendants(&inf.a, inf.a.described.clone()).into_iter()
-        .filter(|t| inf.json_unwritable(t, &mut Vec::new()).is_none())
-        .collect();
+    inf.a.json_described =
+        inf.filter_json_writable(with_descendants(&inf.a, inf.a.described.clone()));
+    if phase {
+        eprintln!(
+            "    finish_analyze: json_described {} ms (json_described={})",
+            t_step.elapsed().as_millis(),
+            inf.a.json_described.len()
+        );
+        t_step = std::time::Instant::now();
+    }
     inf.check_wasm_imports();
     if !inf.errors.is_empty() {
         return Err(inf.errors);
@@ -8158,7 +8344,7 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     if phase {
         eprintln!(
             "    finish_analyze: apply_views {} ms (described={}, classes={}, class_insts={}, sums={})",
-            t_b.elapsed().as_millis(),
+            t_step.elapsed().as_millis(),
             inf.a.described.len(),
             inf.a.classes.len(),
             inf.a.class_instances.len(),
@@ -8181,6 +8367,28 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
     inf.a.described.retain(|t| !matches!(t, Ty::Class(c) if unbuilt.contains(c)));
     inf.a.unbuilt_classes = unbuilt;
     Ok(inf.a)
+}
+
+/// Zero-allocation equivalent of `crate::ty::sum_slots(members).is_some()`.
+fn fits_in_sum(members: &[Ty]) -> bool {
+    let mut non_null = 0usize;
+    for m in members {
+        if *m == Ty::Null {
+            continue;
+        }
+        non_null += 1;
+        if non_null > 7 {
+            return false;
+        }
+        if !matches!(
+            m,
+            Ty::Bool | Ty::BoolLit(_) | Ty::Num | Ty::NumSet(_) | Ty::Described
+        ) && !m.is_ptr()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Flatten any demoted `Ty::Union` members inside a `Sum` and collapse boxable
@@ -8216,7 +8424,7 @@ pub(super) fn collapse_demoted_sum(
     }
     flat.sort();
     flat.dedup();
-    if crate::ty::sum_slots(&flat).is_some() {
+    if fits_in_sum(&flat) {
         return (flat, collapsed_described, true);
     }
     let mut collapsed = Vec::with_capacity(flat.len());
@@ -8230,7 +8438,7 @@ pub(super) fn collapse_demoted_sum(
     }
     collapsed.sort();
     collapsed.dedup();
-    if crate::ty::sum_slots(&collapsed).is_some() {
+    if fits_in_sum(&collapsed) {
         return (collapsed, collapsed_described, true);
     }
     let mut fallback = Vec::with_capacity(collapsed.len());
@@ -8244,15 +8452,30 @@ pub(super) fn collapse_demoted_sum(
     }
     fallback.sort();
     fallback.dedup();
-    let fits = crate::ty::sum_slots(&fallback).is_some();
+    let fits = fits_in_sum(&fallback);
     (fallback, collapsed_described, fits)
+}
+
+fn index_view_maps(
+    view_sources: &std::collections::BTreeSet<(u32, u32)>,
+    view_classes: &std::collections::BTreeSet<(String, u32)>,
+) -> (HashMap<u32, Vec<u32>>, HashMap<u32, Vec<String>>) {
+    let mut sources_by_to: HashMap<u32, Vec<u32>> = HashMap::default();
+    for &(from, to) in view_sources {
+        sources_by_to.entry(to).or_default().push(from);
+    }
+    let mut classes_by_to: HashMap<u32, Vec<String>> = HashMap::default();
+    for (cls, to) in view_classes {
+        classes_by_to.entry(*to).or_default().push(cls.clone());
+    }
+    (sources_by_to, classes_by_to)
 }
 
 fn push_described_collapsed(
     ty: Ty,
     viewed: &HashSet<u32>,
-    view_sources: &std::collections::BTreeSet<(u32, u32)>,
-    view_classes: &std::collections::BTreeSet<(String, u32)>,
+    sources_by_to: &HashMap<u32, Vec<u32>>,
+    classes_by_to: &HashMap<u32, Vec<String>>,
     out: &mut Vec<Ty>,
 ) {
     let viewed_shape = match &ty {
@@ -8263,13 +8486,13 @@ fn push_described_collapsed(
     if let Some(i) = viewed_shape {
         out.push(Ty::Iface(i));
         out.push(Ty::Shape(i));
-        for &(from, to) in view_sources {
-            if to == i {
+        if let Some(froms) = sources_by_to.get(&i) {
+            for &from in froms {
                 out.push(Ty::Shape(from));
             }
         }
-        for (cls, to) in view_classes {
-            if *to == i {
+        if let Some(classes) = classes_by_to.get(&i) {
+            for cls in classes {
                 out.push(Ty::Class(cls.clone()));
             }
         }
@@ -8280,75 +8503,228 @@ fn push_described_collapsed(
 
 /// Replace every string literal type with `string`, everywhere the analysis
 /// records one. See the call site for why this exists.
-fn erase_ty(t: &mut Ty) {
-    match t {
-        Ty::StrLit(_) | Ty::StrSet(_) => *t = Ty::Str,
-        Ty::Array(e)
-        | Ty::Set(e)
-        | Ty::Promise(e)
-        | Ty::Iter(e)
-        | Ty::AsyncGen(e)
-        | Ty::Group(e) => erase_ty(Arc::make_mut(e)),
-        Ty::Gen(e, r, n) => {
-            erase_ty(Arc::make_mut(e));
-            erase_ty(Arc::make_mut(r));
-            erase_ty(Arc::make_mut(n));
-        }
-        Ty::Opt(e, _) => erase_ty(Arc::make_mut(e)),
-        Ty::Map(k, v) => {
-            erase_ty(Arc::make_mut(k));
-            erase_ty(Arc::make_mut(v));
-        }
-        Ty::Dict(v) => erase_ty(Arc::make_mut(v)),
-        Ty::Indexed { object, value } => { erase_ty(Arc::make_mut(object)); erase_ty(Arc::make_mut(value)); }
-        Ty::Tuple(ts) => ts.iter_mut().for_each(erase_ty),
-        Ty::OpenTuple(o) => {
-            let o = Arc::make_mut(o);
-            erase_ty(&mut o.array);
-            o.head.iter_mut().for_each(erase_ty);
-            erase_ty(&mut o.rest);
-        }
-        Ty::Fn(f) => {
-            Arc::make_mut(f).params.iter_mut().for_each(erase_ty);
-            erase_ty(&mut Arc::make_mut(f).ret);
-        }
-        _ => {}
+type CachedArc<T> = HashMap<usize, (Arc<T>, Option<Arc<T>>)>;
+
+#[derive(Default)]
+struct EraseCache {
+    tys: CachedArc<Ty>,
+    fns: CachedArc<crate::ty::FnTy>,
+    open_tuples: CachedArc<crate::ty::OpenTupleTy>,
+}
+
+fn erase_arc(arc: &Arc<Ty>, cache: &mut EraseCache) -> Option<Arc<Ty>> {
+    let key = Arc::as_ptr(arc) as usize;
+    if let Some((_, cached)) = cache.tys.get(&key) {
+        return cached.as_ref().map(Arc::clone);
+    }
+    let next = erase_ty_cow(arc, cache).map(Arc::new);
+    cache
+        .tys
+        .insert(key, (Arc::clone(arc), next.as_ref().map(Arc::clone)));
+    next
+}
+
+fn erase_pair<F>(a: &Arc<Ty>, b: &Arc<Ty>, cache: &mut EraseCache, make: F) -> Option<Ty>
+where
+    F: FnOnce(Arc<Ty>, Arc<Ty>) -> Ty,
+{
+    let ra = erase_arc(a, cache);
+    let rb = erase_arc(b, cache);
+    if ra.is_some() || rb.is_some() {
+        Some(make(
+            ra.unwrap_or_else(|| Arc::clone(a)),
+            rb.unwrap_or_else(|| Arc::clone(b)),
+        ))
+    } else {
+        None
     }
 }
 
-fn erase_sig(s: &mut FnSig) {
-    s.params.iter_mut().for_each(erase_ty);
-    erase_ty(&mut s.ret);
-    erase_ty(&mut s.yields);
+fn erase_tuple(
+    items: &crate::ty::TupleTy,
+    cache: &mut EraseCache,
+) -> Option<crate::ty::TupleTy> {
+    let slice = items.as_slice();
+    let mut first_change = None;
+    for (idx, e) in slice.iter().enumerate() {
+        if let Some(ne) = erase_ty_cow(e, cache) {
+            first_change = Some((idx, ne));
+            break;
+        }
+    }
+    let (idx, first_new) = first_change?;
+    let required = items.required_count();
+    let mut out = crate::ty::TupleTy::default();
+    let mut first_new = Some(first_new);
+    for (i, e) in slice.iter().enumerate() {
+        let elem = if i < idx {
+            e.clone()
+        } else if i == idx {
+            first_new.take().expect("first changed tuple element")
+        } else {
+            erase_ty_cow(e, cache).unwrap_or_else(|| e.clone())
+        };
+        out.push(elem, i >= required);
+    }
+    Some(out)
 }
 
-fn erase_fields(fs: &mut [Field]) {
+fn erase_ty_cow(t: &Ty, cache: &mut EraseCache) -> Option<Ty> {
+    match t {
+        Ty::StrLit(_) | Ty::StrSet(_) => Some(Ty::Str),
+        Ty::Array(e) => erase_arc(e, cache).map(Ty::Array),
+        Ty::Set(e) => erase_arc(e, cache).map(Ty::Set),
+        Ty::Promise(e) => erase_arc(e, cache).map(Ty::Promise),
+        Ty::Iter(e) => erase_arc(e, cache).map(Ty::Iter),
+        Ty::AsyncGen(e) => erase_arc(e, cache).map(Ty::AsyncGen),
+        Ty::Group(e) => erase_arc(e, cache).map(Ty::Group),
+        Ty::Dict(v) => erase_arc(v, cache).map(Ty::Dict),
+        Ty::Opt(e, n) => erase_arc(e, cache).map(|e| Ty::Opt(e, *n)),
+        Ty::Gen(e, r, n) => {
+            let re = erase_arc(e, cache);
+            let rr = erase_arc(r, cache);
+            let rn = erase_arc(n, cache);
+            if re.is_some() || rr.is_some() || rn.is_some() {
+                Some(Ty::Gen(
+                    re.unwrap_or_else(|| Arc::clone(e)),
+                    rr.unwrap_or_else(|| Arc::clone(r)),
+                    rn.unwrap_or_else(|| Arc::clone(n)),
+                ))
+            } else {
+                None
+            }
+        }
+        Ty::Map(k, v) => erase_pair(k, v, cache, Ty::Map),
+        Ty::Indexed { object, value } => {
+            erase_pair(object, value, cache, |object, value| Ty::Indexed { object, value })
+        }
+        Ty::Tuple(ts) => erase_tuple(ts, cache).map(Ty::Tuple),
+        Ty::OpenTuple(o) => {
+            let key = Arc::as_ptr(o) as usize;
+            if let Some((_, cached)) = cache.open_tuples.get(&key) {
+                return cached.as_ref().map(|a| Ty::OpenTuple(Arc::clone(a)));
+            }
+            let r_arr = erase_ty_cow(&o.array, cache);
+            let r_head = erase_tuple(&o.head, cache);
+            let r_rest = erase_ty_cow(&o.rest, cache);
+            let next = if r_arr.is_some() || r_head.is_some() || r_rest.is_some() {
+                let mut updated = (**o).clone();
+                if let Some(a) = r_arr {
+                    updated.array = a;
+                }
+                if let Some(h) = r_head {
+                    updated.head = h;
+                }
+                if let Some(r) = r_rest {
+                    updated.rest = r;
+                }
+                Some(Arc::new(updated))
+            } else {
+                None
+            };
+            cache
+                .open_tuples
+                .insert(key, (Arc::clone(o), next.as_ref().map(Arc::clone)));
+            next.map(Ty::OpenTuple)
+        }
+        Ty::Fn(f) => {
+            let key = Arc::as_ptr(f) as usize;
+            if let Some((_, cached)) = cache.fns.get(&key) {
+                return cached.as_ref().map(|a| Ty::Fn(Arc::clone(a)));
+            }
+            let mut first_param = None;
+            for (idx, p) in f.params.iter().enumerate() {
+                if let Some(np) = erase_ty_cow(p, cache) {
+                    first_param = Some((idx, np));
+                    break;
+                }
+            }
+            let new_params = first_param.map(|(idx, first_new)| {
+                let mut out = Vec::with_capacity(f.params.len());
+                let mut first_new = Some(first_new);
+                for (i, p) in f.params.iter().enumerate() {
+                    if i < idx {
+                        out.push(p.clone());
+                    } else if i == idx {
+                        out.push(first_new.take().expect("first changed param"));
+                    } else {
+                        out.push(erase_ty_cow(p, cache).unwrap_or_else(|| p.clone()));
+                    }
+                }
+                out
+            });
+            let new_ret = erase_ty_cow(&f.ret, cache);
+            let next = if new_params.is_some() || new_ret.is_some() {
+                let mut updated = (**f).clone();
+                if let Some(ps) = new_params {
+                    updated.params = ps;
+                }
+                if let Some(r) = new_ret {
+                    updated.ret = r;
+                }
+                Some(Arc::new(updated))
+            } else {
+                None
+            };
+            cache
+                .fns
+                .insert(key, (Arc::clone(f), next.as_ref().map(Arc::clone)));
+            next.map(Ty::Fn)
+        }
+        _ => None,
+    }
+}
+
+fn erase_ty(t: &mut Ty, cache: &mut EraseCache) {
+    if let Some(next) = erase_ty_cow(t, cache) {
+        *t = next;
+    }
+}
+
+fn erase_sig(s: &mut FnSig, cache: &mut EraseCache) {
+    for p in &mut s.params {
+        erase_ty(p, cache);
+    }
+    erase_ty(&mut s.ret, cache);
+    erase_ty(&mut s.yields, cache);
+}
+
+fn erase_fields(fs: &mut [Field], cache: &mut EraseCache) {
     for f in fs {
-        erase_ty(&mut f.ty);
+        erase_ty(&mut f.ty, cache);
     }
 }
 
 fn erase_literal_types(a: &mut Analysis) {
-    a.described.iter_mut().for_each(erase_ty);
+    let mut cache = EraseCache::default();
+    for t in &mut a.described {
+        erase_ty(t, &mut cache);
+    }
     a.described.sort();
     a.described.dedup();
     let value_views = a.value_views.get_mut().unwrap();
-    *value_views = std::mem::take(value_views).into_iter()
+    *value_views = std::mem::take(value_views)
+        .into_iter()
         .map(|(producer, mut from, mut to)| {
-            erase_ty(&mut from);
-            erase_ty(&mut to);
+            erase_ty(&mut from, &mut cache);
+            erase_ty(&mut to, &mut cache);
             (producer, from, to)
-        }).collect();
+        })
+        .collect();
     let generator_views = a.generator_views.get_mut().unwrap();
-    *generator_views = std::mem::take(generator_views).into_iter()
+    *generator_views = std::mem::take(generator_views)
+        .into_iter()
         .map(|(mut from, mut to)| {
-            erase_ty(&mut from);
-            erase_ty(&mut to);
+            erase_ty(&mut from, &mut cache);
+            erase_ty(&mut to, &mut cache);
             (from, to)
-        }).collect();
-    a.module_methods.get_mut().unwrap().values_mut().for_each(erase_ty);
+        })
+        .collect();
+    for t in a.module_methods.get_mut().unwrap().values_mut() {
+        erase_ty(t, &mut cache);
+    }
     for t in a.ty.values_mut() {
-        erase_ty(t);
+        erase_ty(t, &mut cache);
     }
     // The same types recorded under a scope, a closure's or an instance's,
     // which the builder reads first where it is in one.
@@ -8359,69 +8735,88 @@ fn erase_literal_types(a: &mut Analysis) {
         .chain(a.narrow_call.values_mut())
         .chain(a.method_this.values_mut())
     {
-        erase_ty(t);
+        erase_ty(t, &mut cache);
     }
     for t in a.var_ty.values_mut() {
-        erase_ty(t);
+        erase_ty(t, &mut cache);
     }
-    a.implied_narrow.values_mut().for_each(erase_ty);
+    for t in a.implied_narrow.values_mut() {
+        erase_ty(t, &mut cache);
+    }
     for (erased, concrete) in a.checked_param_narrows.values_mut() {
-        erase_ty(erased);
-        erase_ty(concrete);
+        erase_ty(erased, &mut cache);
+        erase_ty(concrete, &mut cache);
     }
     for (_, _, t) in a.keyed_calls.values_mut().flatten() {
-        erase_ty(t);
+        erase_ty(t, &mut cache);
     }
-    a.sequence_elements = std::mem::take(&mut a.sequence_elements).into_iter()
+    a.sequence_elements = std::mem::take(&mut a.sequence_elements)
+        .into_iter()
         .map(|((mut held, at), mut t)| {
-            erase_ty(&mut held);
-            erase_ty(&mut t);
+            erase_ty(&mut held, &mut cache);
+            erase_ty(&mut t, &mut cache);
             ((held, at), t)
         })
         .collect();
     for (holder, t) in a.described_calls.values_mut().flatten() {
-        erase_ty(holder);
-        t.iter_mut().for_each(erase_ty);
+        erase_ty(holder, &mut cache);
+        if let Some(t) = t {
+            erase_ty(t, &mut cache);
+        }
     }
     for s in a.fns.values_mut() {
-        erase_sig(s);
+        erase_sig(s, &mut cache);
     }
     for l in a.lambdas.values_mut() {
-        l.params.iter_mut().for_each(erase_ty);
-        erase_ty(&mut l.ret);
+        for p in &mut l.params {
+            erase_ty(p, &mut cache);
+        }
+        erase_ty(&mut l.ret, &mut cache);
     }
     for site in a.factory_sites.values_mut() {
-        site.params.iter_mut().for_each(erase_ty);
-        erase_ty(&mut site.ret_ty);
+        for p in &mut site.params {
+            erase_ty(p, &mut cache);
+        }
+        erase_ty(&mut site.ret_ty, &mut cache);
         for pre in &mut site.pre_consts {
-            erase_ty(&mut pre.ty);
+            erase_ty(&mut pre.ty, &mut cache);
         }
         for m in &mut site.members {
             if let Some(t) = &mut m.ctx_ret {
-                erase_ty(t);
+                erase_ty(t, &mut cache);
             }
         }
     }
     for sh in &mut a.shapes {
-        if let Some(value) = &mut sh.index_value { erase_ty(value); }
-        erase_fields(&mut sh.fields);
+        if let Some(value) = &mut sh.index_value {
+            erase_ty(value, &mut cache);
+        }
+        erase_fields(&mut sh.fields, &mut cache);
     }
     for c in a.classes.values_mut() {
-        erase_fields(&mut c.fields);
-        erase_fields(&mut c.statics);
-        for s in c.methods.values_mut().chain(c.getters.values_mut()).chain(c.setters.values_mut())
+        erase_fields(&mut c.fields, &mut cache);
+        erase_fields(&mut c.statics, &mut cache);
+        for s in c
+            .methods
+            .values_mut()
+            .chain(c.getters.values_mut())
+            .chain(c.setters.values_mut())
         {
-            erase_sig(s);
+            erase_sig(s, &mut cache);
         }
         if let Some(ps) = &mut c.ctor {
-            ps.iter_mut().for_each(erase_ty);
+            for p in ps {
+                erase_ty(p, &mut cache);
+            }
         }
     }
     // Keyed on the type list, so the keys move rather than the values.
     a.tuple_shape = std::mem::take(&mut a.tuple_shape)
         .into_iter()
         .map(|(mut k, v)| {
-            k.iter_mut().for_each(erase_ty);
+            for t in &mut k {
+                erase_ty(t, &mut cache);
+            }
             (k, v)
         })
         .collect();

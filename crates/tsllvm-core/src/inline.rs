@@ -1130,12 +1130,50 @@ fn static_calls(body: &Body) -> impl Iterator<Item = &str> {
     }).map(|name| name.trim_start_matches('@'))
 }
 
+fn flow_can_throw(flow: &Flow) -> bool {
+    flow.blocks.iter().any(|b| {
+        matches!(b.term, Term::Throw { .. })
+            || b.stmts.iter().any(|st| {
+                is_throwing_rt_stmt(&st.kind)
+                    || matches!(
+                        &st.kind,
+                        StmtKind::Eval(RValue::Call { func: Callee::Native(sig), .. })
+                            | StmtKind::Assign(_, RValue::Call { func: Callee::Native(sig), .. })
+                            if sig.unwinds()
+                    )
+            })
+            || matches!(
+                &b.term,
+                Term::Call { func: Callee::Runtime(name), .. }
+                    if !crate::rt::find(name).is_some_and(|r| r.flags.has(crate::rt::Flag::NOUNWIND))
+            )
+            || matches!(
+                &b.term,
+                Term::Call { func: Callee::Native(sig), .. } if sig.unwinds()
+            )
+            || matches!(
+                &b.term,
+                Term::Call {
+                    func: Callee::Static(_)
+                        | Callee::Virtual { .. }
+                        | Callee::Closure(_)
+                        | Callee::Bound { .. }
+                        | Callee::Lambda { .. },
+                    ..
+                }
+            )
+    })
+}
+
 fn sweep(body: &mut Body, templates: &HashMap<String, Template>, flows: &HashMap<String, Flow>, budget: &mut usize) -> bool {
     let mut changed = false;
+    let caller_has_catches = body.blocks.iter().any(|b| b.catches);
     for index in 0..body.blocks.len() {
         let stmts = std::mem::take(&mut body.blocks[index].stmts);
         let mut out = Vec::new();
-        for stmt in stmts {
+        let mut split_flow = false;
+        let mut iter = stmts.into_iter();
+        while let Some(stmt) = iter.next() {
             let call = match &stmt.kind {
                 StmtKind::Assign(dest, RValue::Call { func, args }) => Some((func, args, Some(dest.clone()))),
                 StmtKind::Eval(RValue::Call { func, args }) => Some((func, args, None)),
@@ -1143,9 +1181,11 @@ fn sweep(body: &mut Body, templates: &HashMap<String, Template>, flows: &HashMap
             };
             let mut inlined = false;
             if let Some((func, args, dest)) = call {
+                let dest_is_local = dest.as_ref().is_none_or(|p| matches!(p, Place::Local(_)));
                 match func {
                     Callee::Static(name) => {
-                        if let Some(template) = templates.get(name.trim_start_matches('@'))
+                        let bare = name.trim_start_matches('@');
+                        if let Some(template) = templates.get(bare)
                             && !template.is_lambda
                             && args.len() == template.params.len()
                             && spend(budget, template_cost(template, dest.is_some(), true))
@@ -1153,10 +1193,36 @@ fn sweep(body: &mut Body, templates: &HashMap<String, Template>, flows: &HashMap
                             out.extend(expand(body, template, None, args, dest, stmt.span));
                             changed = true;
                             inlined = true;
+                        } else if dest_is_local
+                            && let Some(flow) = flows.get(bare)
+                            && !flow.is_lambda
+                            && args.len() == flow.params.len()
+                            && (!caller_has_catches || !flow_can_throw(flow))
+                            && spend(budget, flow_cost(flow, dest.is_some()))
+                        {
+                            let cont = body.new_block();
+                            body.blocks[cont as usize].stmts = iter.collect();
+                            body.blocks[cont as usize].span = body.blocks[index].span;
+                            body.blocks[cont as usize].unlikely = body.blocks[index].unlikely;
+                            body.blocks[cont as usize].term = std::mem::replace(
+                                &mut body.blocks[index].term,
+                                Term::Call {
+                                    func: func.clone(),
+                                    args: args.clone(),
+                                    dest,
+                                    ret: cont,
+                                    unwind: None,
+                                },
+                            );
+                            expand_flow_with(body, index, flow, None, None, &mut out);
+                            changed = true;
+                            split_flow = true;
+                            break;
                         }
                     }
                     Callee::Lambda { func: name, closure } => {
-                        if let Some(template) = templates.get(name.trim_start_matches('@'))
+                        let bare = name.trim_start_matches('@');
+                        if let Some(template) = templates.get(bare)
                             && template.is_lambda
                             && let Some(clo) = lambda_call_compatible(
                                 body,
@@ -1176,6 +1242,56 @@ fn sweep(body: &mut Body, templates: &HashMap<String, Template>, flows: &HashMap
                             out.extend(expand(body, template, Some(clo), args, dest, stmt.span));
                             changed = true;
                             inlined = true;
+                        } else if dest_is_local
+                            && let Some(flow) = flows.get(bare)
+                            && flow.is_lambda
+                            && (!caller_has_catches || !flow_can_throw(flow))
+                            && let Some(clo) = lambda_call_compatible(
+                                body,
+                                closure,
+                                args,
+                                dest.as_ref(),
+                                LambdaSig {
+                                    locals: &flow.locals,
+                                    params: &flow.params,
+                                    ret: &flow.ret,
+                                    uses_env: flow.uses_env,
+                                    has_argc: flow.has_argc,
+                                },
+                            )
+                        {
+                            let pruned = if flow.has_argc
+                                && let Some(Operand::Const(Const::Int(k))) = args.last()
+                            {
+                                prune_const_argc_flow(flow, *k)
+                            } else {
+                                None
+                            };
+                            let needed = flow_blocks_cost(
+                                flow,
+                                pruned.as_deref().unwrap_or(&flow.blocks),
+                                dest.is_some(),
+                            );
+                            if spend(budget, needed) {
+                                let cont = body.new_block();
+                                body.blocks[cont as usize].stmts = iter.collect();
+                                body.blocks[cont as usize].span = body.blocks[index].span;
+                                body.blocks[cont as usize].unlikely = body.blocks[index].unlikely;
+                                body.blocks[cont as usize].term = std::mem::replace(
+                                    &mut body.blocks[index].term,
+                                    Term::Call {
+                                        func: func.clone(),
+                                        args: args.clone(),
+                                        dest,
+                                        ret: cont,
+                                        unwind: None,
+                                    },
+                                );
+                                expand_flow_with(body, index, flow, Some(clo), pruned.as_deref(), &mut out);
+                                changed = true;
+                                split_flow = true;
+                                break;
+                            }
                         }
                     }
                     _ => {}
@@ -1185,7 +1301,8 @@ fn sweep(body: &mut Body, templates: &HashMap<String, Template>, flows: &HashMap
                 out.push(stmt);
             }
         }
-        match &body.blocks[index].term {
+        if !split_flow {
+            match &body.blocks[index].term {
             Term::Call { func: Callee::Static(name), args, dest, ret, .. } => {
                 let bare = name.trim_start_matches('@');
                 if let Some(template) = templates.get(bare)
@@ -1264,6 +1381,7 @@ fn sweep(body: &mut Body, templates: &HashMap<String, Template>, flows: &HashMap
                 }
             }
             _ => {}
+        }
         }
         body.blocks[index].stmts = out;
     }
@@ -2897,6 +3015,152 @@ fn array_never_mutated_anywhere(
     true
 }
 
+/// Fold the lazy `arguments` initialisation diamond (`arr = null; if arr == null { arr = ts_array_own_rest(rest) }`)
+/// before constant-array forwarding and loop unrolling so `arr` becomes a single-def
+/// alias of `rest` (e.g., `Pipeable.pipe` calling `pipeArguments(this, arguments)`).
+fn simplify_lazy_arguments_init(body: &mut Body) -> bool {
+    if body.blocks.is_empty() || body.is_async || body.is_generator || body.coroutine.is_some() {
+        return false;
+    }
+    let preds = body.predecessors();
+    let mut use_count = vec![0u32; body.locals.len()];
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            for r in crate::mir::statement_effects(&st.kind).0 {
+                use_count[r as usize] = use_count[r as usize].saturating_add(1);
+            }
+        }
+        for r in crate::mir::terminator_reads(&blk.term) {
+            use_count[r as usize] = use_count[r as usize].saturating_add(1);
+        }
+    }
+    let mut changed = false;
+    for bi in 0..body.blocks.len() {
+        let bb = bi as BlockId;
+        let Term::If { cond, then: build_b, else_: done_b } = &body.blocks[bi].term else {
+            continue;
+        };
+        let (build_b, done_b) = (*build_b, *done_b);
+        if build_b == bb || build_b == done_b {
+            continue;
+        }
+        let (Operand::Copy(Place::Local(cond_l)) | Operand::Move(Place::Local(cond_l))) = cond else {
+            continue;
+        };
+        let cond_l = *cond_l;
+        if use_count[cond_l as usize] != 1 {
+            continue;
+        }
+        if preds.get(&build_b).is_none_or(|ps| ps.as_slice() != [bb]) {
+            continue;
+        }
+        if !matches!(body.blocks[build_b as usize].term, Term::Goto(t) if t == done_b) {
+            continue;
+        }
+        let stmts = &body.blocks[bi].stmts;
+        let Some((cond_si, arr)) = stmts.iter().enumerate().rev().find_map(|(si, st)| {
+            if let StmtKind::Assign(Place::Local(dst), RValue::Binary(BinOp::Eq, a, b)) = &st.kind
+                && *dst == cond_l
+            {
+                match (a, b) {
+                    (
+                        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)),
+                        Operand::Const(Const::Null),
+                    )
+                    | (
+                        Operand::Const(Const::Null),
+                        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)),
+                    ) => Some((si, *l)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }) else {
+            continue;
+        };
+        let ad = &body.locals[arr as usize];
+        if ad.boxed || ad.cell || body.params.contains(&arr) {
+            continue;
+        }
+        // `arr` must not be written after `cond_si` in `bb`.
+        if stmts[(cond_si + 1)..]
+            .iter()
+            .any(|st| crate::mir::statement_effects(&st.kind).1 == Some(arr))
+        {
+            continue;
+        }
+        // Find the last write to `arr` before `cond_si`; it must assign `Const::Null`
+        // (either directly or via a single-block temp assigned `Const::Null`).
+        let Some(null_si) = stmts[..cond_si]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(si, st)| (crate::mir::statement_effects(&st.kind).1 == Some(arr)).then_some(si))
+        else {
+            continue;
+        };
+        let assigns_null = match &stmts[null_si].kind {
+            StmtKind::Assign(Place::Local(l), RValue::Use(Operand::Const(Const::Null))) if *l == arr => {
+                true
+            }
+            StmtKind::Assign(
+                Place::Local(l),
+                RValue::Use(Operand::Copy(Place::Local(tmp)) | Operand::Move(Place::Local(tmp))),
+            ) if *l == arr => stmts[..null_si]
+                .iter()
+                .rev()
+                .find(|st| crate::mir::statement_effects(&st.kind).1 == Some(*tmp))
+                .is_some_and(|st| {
+                    matches!(
+                        &st.kind,
+                        StmtKind::Assign(Place::Local(t), RValue::Use(Operand::Const(Const::Null)))
+                            if t == tmp
+                    )
+                }),
+            _ => false,
+        };
+        if !assigns_null {
+            continue;
+        }
+        // `arr` must not be read between `null_si` and `cond_si`.
+        if stmts[(null_si + 1)..cond_si]
+            .iter()
+            .any(|st| crate::mir::statement_effects(&st.kind).0.contains(&arr))
+        {
+            continue;
+        }
+        // `build_b` must overwrite `arr` with `ts_array_own_rest(rest)` without reading `arr`.
+        let build_stmts = &body.blocks[build_b as usize].stmts;
+        let build_reads_arr = build_stmts
+            .iter()
+            .any(|st| crate::mir::statement_effects(&st.kind).0.contains(&arr));
+        if build_reads_arr {
+            continue;
+        }
+        let build_writes_own_rest = build_stmts.iter().any(|st| {
+            matches!(
+                &st.kind,
+                StmtKind::Assign(
+                    Place::Local(dst),
+                    RValue::Call { func: Callee::Runtime("ts_array_own_rest"), args },
+                ) if *dst == arr && args.len() == 1
+            )
+        });
+        if !build_writes_own_rest {
+            continue;
+        }
+        body.blocks[bi].stmts.remove(cond_si);
+        body.blocks[bi].stmts.remove(null_si);
+        body.blocks[bi].term = Term::Goto(build_b);
+        changed = true;
+    }
+    if changed {
+        crate::mir::clear_unreachable(body);
+    }
+    changed
+}
+
 fn forward_closure_envs_and_const_arrays(body: &mut Body) -> bool {
     if body.blocks.is_empty() || body.is_async || body.is_generator || body.coroutine.is_some() {
         return false;
@@ -4391,6 +4655,7 @@ fn expand_bodies_with(bodies: &mut [Body], analysis: Option<&Analysis>) {
                 debug_assert!(cost(body) <= initial + allowance - budget);
                 for _ in 0..6 {
                     let mut progress = false;
+                    progress |= simplify_lazy_arguments_init(body);
                     progress |= forward_closure_envs_and_const_arrays(body);
                     progress |= unroll_const_array_loops(body);
                     if let (Some(table), Some(a)) = (&class_calls, analysis) {

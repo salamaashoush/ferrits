@@ -5435,7 +5435,6 @@ impl<'a> Builder<'a> {
         let was_guarded = std::mem::replace(&mut self.guarded, guarded);
         let was_js_nullable = self.js_nullable_narrow.replace(js_nullable);
         self.body = Body::new(name.to_string(), (to.clone(), tr));
-        self.body.small = true;
         let input = self.body.new_local(from.clone(), fr, None);
         self.body.params.push(input);
         let entry = self.fresh();
@@ -5443,7 +5442,9 @@ impl<'a> Builder<'a> {
         let (rv, t, r) = self.convert_body(RValue::Use(Operand::Copy(Place::Local(input))), from, fr, &to, tr);
         let out = self.materialise(rv, t, r);
         self.terminate(Term::Return(Some(out)));
-        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        let mut body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        body.small = body.blocks.len() > 16
+            || body.blocks.iter().map(|b| b.stmts.len()).sum::<usize>() > 32;
         self.guarded = was_guarded;
         self.js_nullable_narrow = was_js_nullable;
         self.swap_in(saved);

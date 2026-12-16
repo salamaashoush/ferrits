@@ -1340,6 +1340,278 @@ impl<'a> Infer<'a> {
         }
     }
 
+    /// Cycle-safe memoized filter for `Analysis::json_described` in
+    /// `finish_analyze`: returns every type in `types` for which
+    /// `self.json_unwritable(t, &mut Vec::new()).is_none()`.
+    pub(super) fn filter_json_writable(&self, types: Vec<Ty>) -> Vec<Ty> {
+        let mut class_ids: HashMap<&str, usize> = HashMap::default();
+        class_ids.reserve(self.a.classes.len());
+        for (idx, name) in self.a.classes.keys().enumerate() {
+            class_ids.insert(name.as_str(), idx);
+        }
+        struct JsonMemo<'b> {
+            class_ids: HashMap<&'b str, usize>,
+            /// Cached `(writable, saw_described_sum)` when independent of active cycles.
+            shape_ok: Vec<Option<(bool, bool)>>,
+            class_ok: Vec<Option<(bool, bool)>>,
+            sum_ok: Vec<Option<(bool, bool)>>,
+            seen_shapes: HashSet<u32>,
+            seen_classes: HashSet<usize>,
+            active_sums: HashSet<u32>,
+            visited_sums: Vec<u32>,
+        }
+        impl JsonMemo<'_> {
+            /// Returns `(writable, used_cycle, saw_described_sum)`.
+            fn check(&mut self, a: &Analysis, t: &Ty) -> (bool, bool, bool) {
+                match t.inner() {
+                    Ty::Num
+                    | Ty::NumSet(_)
+                    | Ty::Bool
+                    | Ty::BoolLit(_)
+                    | Ty::Str
+                    | Ty::StrLit(_)
+                    | Ty::StrSet(_)
+                    | Ty::Null
+                    | Ty::Undef
+                    | Ty::TypedArray(_)
+                    | Ty::RawJson
+                    | Ty::BigInt
+                    | Ty::Fn(_)
+                    | Ty::Symbol
+                    | Ty::UniqueSym(_)
+                    | Ty::Void
+                    | Ty::MatchResult
+                    | Ty::TemplateStrings
+                    | Ty::Arguments
+                    | Ty::Iface(_)
+                    | Ty::Described
+                    | Ty::Date
+                    | Ty::Url
+                    | Ty::Error => (true, false, false),
+                    Ty::Array(e) | Ty::Dict(e) => self.check(a, e),
+                    Ty::Tuple(es) => {
+                        let mut any_cyc = false;
+                        let mut any_desc = false;
+                        for e in es.iter() {
+                            let (ok, cyc, desc) = self.check(a, e);
+                            any_cyc |= cyc;
+                            any_desc |= desc;
+                            if !ok {
+                                return (false, any_cyc, any_desc);
+                            }
+                        }
+                        (true, any_cyc, any_desc)
+                    }
+                    Ty::Shape(i) => {
+                        let idx = *i as usize;
+                        let Some(sh) = a.shapes.get(idx) else {
+                            return (true, false, false);
+                        };
+                        if let Some((ok, desc)) = self.shape_ok[idx] {
+                            return (ok, false, desc);
+                        }
+                        if !self.seen_shapes.insert(*i) {
+                            return (true, true, false);
+                        }
+                        let mut any_cyc = false;
+                        let mut any_desc = false;
+                        for f in &sh.fields {
+                            let (ok, cyc, desc) = self.check(a, &f.ty);
+                            any_cyc |= cyc;
+                            any_desc |= desc;
+                            if !ok {
+                                if !any_cyc {
+                                    self.shape_ok[idx] = Some((false, any_desc));
+                                }
+                                return (false, any_cyc, any_desc);
+                            }
+                        }
+                        if !any_cyc {
+                            self.shape_ok[idx] = Some((true, any_desc));
+                        }
+                        (true, any_cyc, any_desc)
+                    }
+                    Ty::Class(c) => {
+                        let Some(ci) = a.classes.get(c) else {
+                            return (true, false, false);
+                        };
+                        let Some(&cid) = self.class_ids.get(c.as_str()) else {
+                            return (true, false, false);
+                        };
+                        if let Some((ok, desc)) = self.class_ok[cid] {
+                            return (ok, false, desc);
+                        }
+                        if !self.seen_classes.insert(cid) {
+                            return (true, true, false);
+                        }
+                        if let Some(sig) =
+                            ci.methods.get("toJSON").filter(|s| crate::infer::json_to_json(s))
+                        {
+                            let (ok, cyc, desc) = self.check(a, &sig.ret);
+                            if !cyc {
+                                self.class_ok[cid] = Some((ok, desc));
+                            }
+                            return (ok, cyc, desc);
+                        }
+                        let mut any_cyc = false;
+                        let mut any_desc = false;
+                        for f in &ci.fields {
+                            if !ci.json_field(&f.name) {
+                                continue;
+                            }
+                            let (ok, cyc, desc) = self.check(a, &f.ty);
+                            any_cyc |= cyc;
+                            any_desc |= desc;
+                            if !ok {
+                                if !any_cyc {
+                                    self.class_ok[cid] = Some((false, any_desc));
+                                }
+                                return (false, any_cyc, any_desc);
+                            }
+                        }
+                        if !any_cyc {
+                            self.class_ok[cid] = Some((true, any_desc));
+                        }
+                        (true, any_cyc, any_desc)
+                    }
+                    Ty::Union(u) => {
+                        let Some(info) = a.unions.get(*u as usize) else {
+                            return (true, false, false);
+                        };
+                        let mut any_cyc = false;
+                        let mut any_desc = false;
+                        for (_, o) in &info.members {
+                            let m = a.member_ty(o);
+                            let (ok, cyc, desc) = self.check(a, &m);
+                            any_cyc |= cyc;
+                            any_desc |= desc;
+                            if !ok {
+                                return (false, any_cyc, any_desc);
+                            }
+                        }
+                        (true, any_cyc, any_desc)
+                    }
+                    Ty::Sum(_) | Ty::Unknown => {
+                        let inner = t.inner();
+                        let Some(members) = a.tagged_members(inner) else {
+                            return (true, false, false);
+                        };
+                        if *inner == Ty::Unknown
+                            || Some(inner) == a.cell_sum.map(Ty::Sum).as_ref()
+                        {
+                            return (true, false, false);
+                        }
+                        let Ty::Sum(id) = *inner else {
+                            return (true, false, false);
+                        };
+                        let idx = id as usize;
+                        if let Some((ok, desc)) = self.sum_ok.get(idx).copied().flatten() {
+                            return (ok, false, desc);
+                        }
+                        let has_desc = members.contains(&Ty::Described);
+                        if !self.active_sums.insert(id) {
+                            return (!has_desc, true, has_desc);
+                        }
+                        self.visited_sums.push(id);
+                        let mut any_cyc = false;
+                        let mut any_desc = has_desc;
+                        for m in &members {
+                            let (ok, cyc, desc) = self.check(a, m);
+                            any_cyc |= cyc;
+                            any_desc |= desc;
+                            if !ok {
+                                self.active_sums.remove(&id);
+                                if !any_cyc
+                                    && let Some(slot) = self.sum_ok.get_mut(idx)
+                                {
+                                    *slot = Some((false, any_desc));
+                                }
+                                return (false, any_cyc, any_desc);
+                            }
+                        }
+                        self.active_sums.remove(&id);
+                        if !any_cyc
+                            && let Some(slot) = self.sum_ok.get_mut(idx)
+                        {
+                            *slot = Some((true, any_desc));
+                        }
+                        (true, any_cyc, any_desc)
+                    }
+                    other
+                        if crate::ty::builtin(other).is_some()
+                            || matches!(
+                                other,
+                                Ty::Map(..)
+                                    | Ty::Set(_)
+                                    | Ty::Promise(_)
+                                    | Ty::Regex
+                                    | Ty::ReadableStream(_)
+                                    | Ty::StreamReader(_)
+                                    | Ty::StreamController(_)
+                                    | Ty::WritableStream(_)
+                                    | Ty::StreamWriter(_)
+                                    | Ty::TransformStream(..)
+                                    | Ty::TransformController(_)
+                                    | Ty::Iter(_)
+                                    | Ty::AsyncGen(_)
+                                    | Ty::Gen(..)
+                                    | Ty::AsyncLocalStorage(_)
+                                    | Ty::Worker(..)
+                                    | Ty::MessagePort(..)
+                                    | Ty::MessageChannel(..)
+                                    | Ty::PortEvent(_)
+                                    | Ty::Never
+                            ) =>
+                    {
+                        (true, false, false)
+                    }
+                    Ty::Module(crate::loader::Dep::Builtin(module))
+                        if *module != "globalThis"
+                            && !crate::api::all()
+                                .any(|m| m.surface == *module && m.is_property) =>
+                    {
+                        (true, false, false)
+                    }
+                    _ => (false, false, false),
+                }
+            }
+        }
+        let mut memo = JsonMemo {
+            class_ids,
+            shape_ok: vec![None; self.a.shapes.len()],
+            class_ok: vec![None; self.a.classes.len()],
+            sum_ok: vec![None; self.a.sums.len()],
+            seen_shapes: HashSet::default(),
+            seen_classes: HashSet::default(),
+            active_sums: HashSet::default(),
+            visited_sums: Vec::new(),
+        };
+        types
+            .into_iter()
+            .filter(|t| {
+                memo.seen_shapes.clear();
+                memo.seen_classes.clear();
+                memo.active_sums.clear();
+                memo.visited_sums.clear();
+                let (ok, _cyc, saw_desc) = memo.check(&self.a, t);
+                if ok && !saw_desc {
+                    for &s in &memo.seen_shapes {
+                        memo.shape_ok[s as usize] = Some((true, false));
+                    }
+                    for &c in &memo.seen_classes {
+                        memo.class_ok[c] = Some((true, false));
+                    }
+                    for &s in &memo.visited_sums {
+                        if let Some(slot) = memo.sum_ok.get_mut(s as usize) {
+                            *slot = Some((true, false));
+                        }
+                    }
+                }
+                ok
+            })
+            .collect()
+    }
+
     /// What an initialiser for this collection looks like, so an array
     /// literal at the call is typed against the entries it is going to become
     /// rather than against nothing.

@@ -2494,18 +2494,18 @@ fn finish_mir_and_emit(
     }
     crate::inline::run(&mut bodies, analysis);
     devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
-    for (d, h) in direct.iter_mut().zip(devirt::devirt_bound_bodies(&mut bodies, &witnesses)) {
-        *d += h;
-    }
-    for (d, body) in direct.iter_mut().zip(bodies.iter_mut()) {
-        *d += devirt::run_local(body);
-    }
     llvm_backend::elf_link::trim_heap();
     if phase {
         eprintln!("  inline: {} ms", ts.elapsed().as_millis());
     }
     let ts = std::time::Instant::now();
     fold_bodies_parallel(&mut bodies, &mut strings, analysis.target.ptr_bytes);
+    for (d, h) in direct.iter_mut().zip(devirt::devirt_bound_bodies(&mut bodies, &witnesses)) {
+        *d += h;
+    }
+    for (d, body) in direct.iter_mut().zip(bodies.iter_mut()) {
+        *d += devirt::run_local(body);
+    }
     crate::fold::globals(&mut bodies, &mut strings, analysis.target.ptr_bytes);
     crate::integer::run(&mut bodies, &strings);
     direct.resize(bodies.len(), 0);
