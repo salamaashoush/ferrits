@@ -3670,7 +3670,7 @@ impl<'a> Builder<'a> {
                 (!subs.is_empty()).then_some((member, subs))
             }).collect()
         };
-        let sources: Vec<Ty> = {
+        let (sources, direct_ok_shapes): (Vec<Ty>, HashSet<u32>) = {
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
@@ -3763,27 +3763,39 @@ impl<'a> Builder<'a> {
                 .filter(|t| t.view == Some(shape))
                 .map(|t| t.receiver.clone())
                 .collect();
+            let mut direct_ok_shapes: HashSet<u32> = HashSet::default();
             sources.retain(|source| {
-                *source != Ty::Described
-                    && source.is_ptr()
+                if *source == Ty::Described
+                    || !source.is_ptr()
                     // A class whose own discriminant names another arm is never
                     // this view, however its fields line up: `FailureImpl`
                     // (`_tag: "Failure"`) is not a `Success<undefined>` merely
                     // because the `success` it lacks reads `undefined`.
-                    && self.discriminants_agree(source, &view)
-                    && (existing_witness_receivers.contains(source)
-                        || relation.satisfies_view(source, shape)
-                        || (has_js
-                            && matches!(
-                                source,
-                                Ty::Class(c)
-                                    if crate::infer::class_rest_slot(self.a, c).is_some()
-                                        || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
-                            )
-                            && js_rel.satisfies_view(source, shape))
-                        || js_shape_for_view(source)
-                        || obj_has_required(source)
-                        || matches!(source, Ty::Dict(v) if **v == Ty::Unknown))
+                    || !self.discriminants_agree(source, &view)
+                {
+                    return false;
+                }
+                let existing = existing_witness_receivers.contains(source);
+                let satisfies = (!existing || matches!(source, Ty::Shape(_)))
+                    && relation.satisfies_view(source, shape);
+                if satisfies
+                    && let Ty::Shape(s) = source
+                {
+                    direct_ok_shapes.insert(*s);
+                }
+                existing
+                    || satisfies
+                    || (has_js
+                        && matches!(
+                            source,
+                            Ty::Class(c)
+                                if crate::infer::class_rest_slot(self.a, c).is_some()
+                                    || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some())
+                        )
+                        && js_rel.satisfies_view(source, shape))
+                    || js_shape_for_view(source)
+                    || obj_has_required(source)
+                    || matches!(source, Ty::Dict(v) if **v == Ty::Unknown)
             });
             sources.sort();
             sources.dedup();
@@ -3800,7 +3812,7 @@ impl<'a> Builder<'a> {
                 n
             };
             sources.sort_by_key(|t| std::cmp::Reverse(depth(t)));
-            sources
+            (sources, direct_ok_shapes)
         };
         let out = self.temp(want.clone(), repr);
         let join = self.fresh();
@@ -3830,13 +3842,13 @@ impl<'a> Builder<'a> {
             }
         }
         let handled_non_desc: HashSet<Ty> = non_desc_sources.iter().cloned().collect();
-        // Route described `Ty::Shape` candidates to the shared `Ty::Unknown`
-        // (`boxed`) witness only when the view has no required fields (like a
-        // 163-shape all-optional manifest) or more than 8 matching shape
-        // candidates, or when an open shape may hold an undeclared method in
-        // A shape matched by name against an interface view with many
-        // described shapes routes through the `Ty::Unknown` witness so large
-        // programs do not emit thousands of extra per-shape witness bodies.
+        // Emit direct per-shape witnesses for described `Ty::Shape` candidates
+        // when the view has at least one required field, at most 8 matching
+        // described shapes, the shape satisfied `relation.satisfies_view`, and
+        // an open shape does not omit a required/optional function member that
+        // could only live in its rest dictionary. Everything else (all-optional
+        // manifest views, > 8 matching shapes, `obj_has_required`-only matches,
+        // or plain functions) routes through the shared `Ty::Unknown` witness.
         let is_plain_fn = |source: &Ty| {
             matches!(
                 source,
@@ -3848,8 +3860,44 @@ impl<'a> Builder<'a> {
                         && crate::infer::class_constructed(sig).is_none()
             )
         };
+        let has_required = self.a.shapes[shape as usize]
+            .fields
+            .iter()
+            .any(|f| !f.optional && !f.ty.is_opt());
+        let desc_shape_count = desc_sources.iter().filter(|s| matches!(s, Ty::Shape(_))).count();
+        let open_lacks_fn_shapes: HashSet<u32> = if by_name && has_required && desc_shape_count <= 8 {
+            let sh = &self.a.shapes[shape as usize];
+            desc_sources
+                .iter()
+                .filter_map(|source| match source {
+                    Ty::Shape(s) if direct_ok_shapes.contains(s) => Some(*s),
+                    _ => None,
+                })
+                .filter(|&s| {
+                    self.may_hold_rest(s)
+                        && sh.fields.iter().any(|f| {
+                            matches!(f.ty.inner(), Ty::Fn(_))
+                                && self.a.data_member(&Ty::Shape(s), &f.name).is_none()
+                                && self.a.bound_method(&Ty::Shape(s), &f.name).is_none()
+                        })
+                })
+                .collect()
+        } else {
+            HashSet::default()
+        };
         let route_to_boxed = |source: &Ty| -> bool {
-            by_name && (matches!(source, Ty::Shape(_)) || is_plain_fn(source))
+            if !by_name {
+                return false;
+            }
+            match source {
+                Ty::Shape(s) => {
+                    !has_required
+                        || desc_shape_count > 8
+                        || !direct_ok_shapes.contains(s)
+                        || open_lacks_fn_shapes.contains(s)
+                }
+                _ => is_plain_fn(source),
+            }
         };
         for source in non_desc_sources {
             let is = if source == want && self.a.slot_of(of, &want).is_none() {
@@ -4328,10 +4376,10 @@ impl<'a> Builder<'a> {
 
     fn parse_erased_fixed_name(name: &str) -> Option<(usize, bool)> {
         if let Some(rest) = name.strip_prefix("ts.fn.to_erased.this.") {
-            return rest.parse::<usize>().ok().filter(|&k| k <= 3).map(|k| (k, true));
+            return rest.parse::<usize>().ok().filter(|&k| k <= 5).map(|k| (k, true));
         }
         if let Some(rest) = name.strip_prefix("ts.fn.to_erased.") {
-            return rest.parse::<usize>().ok().filter(|&k| k <= 3).map(|k| (k, false));
+            return rest.parse::<usize>().ok().filter(|&k| k <= 5).map(|k| (k, false));
         }
         None
     }
@@ -4416,14 +4464,7 @@ impl<'a> Builder<'a> {
                 if !b.can_erase_fn(sig) {
                     return false;
                 }
-                match fixed_spec {
-                    Some((k, has_this)) => {
-                        !sig.rest
-                            && sig.params.len() <= k
-                            && (sig.this_param.is_none() || has_this)
-                    }
-                    None => true,
-                }
+                fixed_spec.is_none() || !sig.rest
             },
             |b, got, ty| {
                 let Ty::Fn(sig) = ty else { return Ok(()) };
@@ -5189,7 +5230,7 @@ impl<'a> Builder<'a> {
             && self.can_target_from_erased(target);
         let fixed_erased_spec: Option<(usize, bool)> = if use_erased
             && !target.rest
-            && target.params.len() <= 3
+            && target.params.len() <= 5
         {
             Some((target.params.len(), target.this_param.is_some()))
         } else {
@@ -5204,12 +5245,7 @@ impl<'a> Builder<'a> {
             let erasable = use_erased
                 && self.can_erase_fn(signature)
                 && !self.shares_copied_container(signature, target);
-            let erasable_fixed = erasable
-                && fixed_erased_spec.is_some_and(|(k, has_this)| {
-                    !signature.rest
-                        && signature.params.len() <= k
-                        && (signature.this_param.is_none() || has_this)
-                });
+            let erasable_fixed = erasable && fixed_erased_spec.is_some() && !signature.rest;
             if let Some(id_val) = self.known_desc_id(&source) {
                 if seen_ids.insert(id_val) {
                     if erasable_fixed {

@@ -1121,9 +1121,56 @@ impl<'a> Builder<'a> {
                                     }))
                         }
                         DeferredHelper::OwnSymbols { .. }
-                        | DeferredHelper::ShapeSpreadById { .. }
-                        | DeferredHelper::AnyKeyCaller { .. } => {
+                        | DeferredHelper::ShapeSpreadById { .. } => {
                             prev_lens.0 < filter_lens.0 || prev_lens.1 < filter_lens.1
+                        }
+                        DeferredHelper::AnyKeyCaller { prop, .. } => {
+                            (prev_lens.3 == 0 && filter_lens.3 > 0)
+                                || (prev_lens.1 < filter_lens.1
+                                    && live_shape_order[prev_lens.1..].iter().any(|&s| {
+                                        matches!(self.a.shape_ty(s), Ty::Shape(_))
+                                            && crate::infer::shape_rest_slot(self.a, s).is_some()
+                                    }))
+                                || (prev_lens.0 < filter_lens.0
+                                    && live_desc_order[prev_lens.0..].iter().any(|&id| {
+                                        match desc_list.get(id as usize) {
+                                            Some(Ty::Class(cls)) => {
+                                                self.a.classes.get(cls).is_some_and(|ci| {
+                                                    ci.field(prop).is_some()
+                                                        || (!self.a.unbuilt_classes.contains(cls)
+                                                            && (ci.getters.contains_key(prop)
+                                                                || ci.methods.contains_key(prop)))
+                                                        || self.a.proto_slot(cls, prop).is_some()
+                                                        || crate::infer::class_rest_slot(self.a, cls)
+                                                            .is_some()
+                                                        || ci.instance_proto.is_some()
+                                                })
+                                            }
+                                            Some(Ty::Shape(s)) => {
+                                                self.a.shapes.get(*s as usize).is_some_and(|shape| {
+                                                    shape.field(prop).is_some()
+                                                        || shape.fields.iter().any(|f| {
+                                                            crate::infer::accessor_half(&f.name)
+                                                                == Some((true, prop.as_str()))
+                                                        })
+                                                        || self.may_hold_rest(*s)
+                                                })
+                                            }
+                                            Some(Ty::Iface(_)) => true,
+                                            Some(Ty::Fn(sig)) => {
+                                                crate::infer::class_constructed(sig).is_some()
+                                                    || sig.properties.is_some()
+                                            }
+                                            Some(Ty::Gen(..)) => {
+                                                matches!(prop.as_str(), "next" | "return" | "throw")
+                                            }
+                                            Some(Ty::Iter(..)) => prop == "next",
+                                            Some(Ty::Module(crate::loader::Dep::Builtin(
+                                                "globalThis",
+                                            ))) => true,
+                                            _ => false,
+                                        }
+                                    }))
                         }
                         DeferredHelper::MapProtoGetter { .. } => {
                             prev_lens.0 < filter_lens.0 || prev_lens.2 < filter_lens.2

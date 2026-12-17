@@ -66,6 +66,7 @@ extern const int32_t tsi_trace_count;
 // five of them and paid five calls, where one structure is one call a function.
 static const size_t roots_floor = 8192;
 static const size_t roots_idle_max = 65536;
+#define TS_ROOT_HINT_SIZE 4096u
 
 struct Collector {
   // The candidate roots, and how many may gather before a collection runs.
@@ -143,13 +144,13 @@ struct Collector {
   int finish_registered;
   // Direct-mapped hint table mapping `tsi_root_hash(h)` -> recent index in
   // `roots`, verified by `idx < roots_len && roots[idx] == h` for O(1) reclaim.
-  uint32_t root_hint[1024];
+  uint32_t root_hint[TS_ROOT_HINT_SIZE];
 };
 
 static inline uint32_t tsi_root_hash(const void *p) {
   uintptr_t x = (uintptr_t)p >> 4;
   x ^= x >> 16;
-  return (uint32_t)(x & 1023u);
+  return (uint32_t)(x & (TS_ROOT_HINT_SIZE - 1u));
 }
 
 TSI_PER_THREAD(struct Collector, cc_of, {.roots_limit = 8192, .idle_floor = 8192});
@@ -509,7 +510,7 @@ static void free_block(TsCounted *h) {
 // lets go of all of them as it ends. One found among the last few entries
 // comes back out and its block is freed now, rather than waiting for a
 // collection that had nothing to do but free a request's worth of them.
-#define TS_RECLAIM_WINDOW 32
+#define TS_RECLAIM_WINDOW 4
 // Compact buffered roots whose own release already reached zero without
 // running a cycle walk.
 static void sweep_dead_roots(struct Collector *k) {
@@ -563,7 +564,7 @@ void tsi_cycle_free(TsCounted *h) {
     return;
   }
   k->dead_roots++;
-  if (k->dead_roots >= 1024 && (k->dead_roots * 2 >= k->roots_len || k->dead_roots >= 4096)) {
+  if (k->dead_roots >= 1024 && k->dead_roots * 2 >= k->roots_len) {
     sweep_dead_roots(k);
   }
 }

@@ -9920,7 +9920,21 @@ impl<'a> Infer<'a> {
                 if let Some(predicate) = &inst.predicate {
                     self.call_predicates.insert((self.scope, c.node_id()), predicate.clone());
                 }
-                self.tc_call_args_rest(c, &inst.params, inst.min_args, inst.rest, "this function")
+                self.tc_arguments_with_abi(
+                    &c.arguments,
+                    c.span,
+                    ArgumentTypes {
+                        params: &inst.params,
+                        min_args: inst.min_args,
+                        rest: inst.rest,
+                    },
+                    Some(ArgumentTypes {
+                        params: &ft.params,
+                        min_args: ft.min_args,
+                        rest: ft.rest,
+                    }),
+                    "this function",
+                );
             }
             None => {
                 if ft.overloads.is_none() {
@@ -10234,6 +10248,7 @@ impl<'a> Infer<'a> {
                 if matches!(e, Expression::ObjectExpression(_) | Expression::ArrayExpression(_))
                     && let Some(slot) = entry.params.get(j)
                     && j < fixed
+                    && !matches!(slot.inner(), Ty::Unknown | Ty::Any)
                 {
                     params[j] = slot.clone();
                 }

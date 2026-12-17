@@ -323,6 +323,7 @@ pub struct Emitter<'a> {
     /// Post-body `alwaysinline` `Array<unknown>` / `ArrayView` fast-path helpers.
     used_arr_unk_at: bool,
     used_arr_unk_store: bool,
+    used_arr_unk_push: bool,
     used_arr_unk_next: bool,
     used_arr_view_get: bool,
     used_arr_view_set: bool,
@@ -345,6 +346,8 @@ pub struct Emitter<'a> {
     /// The renaming each spread of an `ordered` layout's value hands its
     /// list over through, by its bytes, each written once.
     order_maps: HashMap<Vec<u8>, String>,
+    /// Content-deduplicated `[M x i8]` byte-table globals for sparse integer switches.
+    switch_tables: HashSet<String>,
     /// The declared names of each `open` layout a store names a property
     /// of, as the table the runtime reads one out of by its field, and the
     /// table's length.
@@ -558,6 +561,7 @@ impl<'a> Emitter<'a> {
             used_promote_head: false,
             used_arr_unk_at: false,
             used_arr_unk_store: false,
+            used_arr_unk_push: false,
             used_arr_unk_next: false,
             used_arr_view_get: false,
             used_arr_view_set: false,
@@ -594,6 +598,7 @@ impl<'a> Emitter<'a> {
             parallel_worker: false,
             missed_tbaa: BTreeSet::new(),
             order_maps: HashMap::default(),
+            switch_tables: HashSet::default(),
             rest_names: HashMap::default(),
             tbaa: Arc::new(HashMap::default()),
             bigint_slots: std::collections::BTreeSet::new(),
@@ -1376,6 +1381,7 @@ impl<'a> Emitter<'a> {
         }
         if self.used_arr_unk_at
             || self.used_arr_unk_store
+            || self.used_arr_unk_push
             || self.used_arr_unk_next
             || self.used_arr_view_get
             || self.used_arr_view_set
@@ -1410,6 +1416,16 @@ impl<'a> Emitter<'a> {
                 m.push_str(&arr_unk_set_thunk(
                     "ts.arr.unk.store",
                     "ts_array_store_unknown",
+                    ptr_bytes,
+                    counted,
+                    num_inline,
+                ));
+            }
+            if self.used_arr_unk_push {
+                self.rt_used("ts_array_push_unknown");
+                m.push_str(&arr_unk_push_thunk(
+                    "ts.arr.unk.push",
+                    "ts_array_push_unknown",
                     ptr_bytes,
                     counted,
                     num_inline,
@@ -2438,6 +2454,7 @@ impl<'a> Emitter<'a> {
             used_promote_head: false,
             used_arr_unk_at: false,
             used_arr_unk_store: false,
+            used_arr_unk_push: false,
             used_arr_unk_next: false,
             used_arr_view_get: false,
             used_arr_view_set: false,
@@ -2448,6 +2465,7 @@ impl<'a> Emitter<'a> {
             parallel_worker: true,
             missed_tbaa: BTreeSet::new(),
             order_maps: HashMap::default(),
+            switch_tables: HashSet::default(),
             rest_names: HashMap::default(),
             tbaa: Arc::clone(&self.tbaa),
             bigint_slots: std::collections::BTreeSet::new(),
@@ -2511,6 +2529,7 @@ impl<'a> Emitter<'a> {
         self.retains.extend(w.retains);
         self.union_tables.extend(w.union_tables);
         self.order_maps.extend(w.order_maps);
+        self.switch_tables.extend(w.switch_tables);
         self.rest_names.extend(w.rest_names);
         self.bigint_slots.extend(w.bigint_slots);
         self.intl_slots.extend(w.intl_slots);
@@ -2528,6 +2547,7 @@ impl<'a> Emitter<'a> {
         self.used_promote_head |= w.used_promote_head;
         self.used_arr_unk_at |= w.used_arr_unk_at;
         self.used_arr_unk_store |= w.used_arr_unk_store;
+        self.used_arr_unk_push |= w.used_arr_unk_push;
         self.used_arr_unk_next |= w.used_arr_unk_next;
         self.used_arr_view_get |= w.used_arr_view_get;
         self.used_arr_view_set |= w.used_arr_view_set;
@@ -2930,7 +2950,8 @@ impl<'a> Emitter<'a> {
         // inline fast paths inside loops (`in_loop[i]`) and use compact calls
         // on straight-line branches.
         let bare_name = b.name.trim_start_matches('@');
-        let small_view_unbox = bare_name.starts_with("ts.unbox.view.") && b.blocks.len() <= 12;
+        let small_view_unbox = bare_name.starts_with("ts.unbox.view.")
+            && (b.blocks.len() <= 12 || bare_name.ends_with(".unwrap"));
         let large_body = b.blocks.len() >= 512;
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
@@ -5885,41 +5906,122 @@ impl<'a> Emitter<'a> {
             );
         }
         let hit_set: rustc_hash::FxHashSet<i64> = hit_ids.iter().copied().collect();
-        let boxed_arms: Vec<String> = hit_ids
+        let boxed_ids: Vec<i64> = hit_ids
             .iter()
-            .filter(|id| !self.inline_desc_ids.contains(*id))
-            .map(|i| format!("i64 {i}, label %yes"))
+            .copied()
+            .filter(|id| !self.inline_desc_ids.contains(id))
             .collect();
-        let plain_arms: Vec<String> = self
+        let plain_lids: Vec<u32> = self
             .layout_to_desc
             .iter()
             .enumerate()
             .filter(|(_, did)| **did >= 0 && hit_set.contains(*did))
-            .map(|(lid, _)| {
-                let kind_key = TS_OBJ_PLAIN | ((lid as u32) << 8);
-                format!("i32 {kind_key}, label %yes")
-            })
+            .map(|(lid, _)| lid as u32)
             .collect();
+        let (box_tbl_def, box_check, box_needs_yes) = if boxed_ids.len() >= 8
+            && let Some(max_id) = boxed_ids.iter().copied().max()
+            && (0..16384).contains(&max_id)
+        {
+            let m = (max_id + 1) as usize;
+            let mut tbl = vec![0u8; m];
+            for &id in &boxed_ids {
+                tbl[id as usize] = 1;
+            }
+            (
+                format!(
+                    "\n@{sym}.box.tbl = internal unnamed_addr constant [{m} x i8] c\"{}\"\n",
+                    escape(&tbl)
+                ),
+                format!(
+                    "  %id = load i64, ptr %at\n  %bin = icmp ult i64 %id, {m}\n  br i1 %bin, label %box_lut, label %no\nbox_lut:\n  %bp = getelementptr inbounds [{m} x i8], ptr @{sym}.box.tbl, i64 0, i64 %id\n  %bb = load i8, ptr %bp\n  %bres = trunc i8 %bb to i1\n  ret i1 %bres\n"
+                ),
+                false,
+            )
+        } else {
+            let boxed_arms: Vec<String> =
+                boxed_ids.iter().map(|i| format!("i64 {i}, label %yes")).collect();
+            (
+                String::new(),
+                format!(
+                    "  %id = load i64, ptr %at\n  switch i64 %id, label %no [ {} ]\n",
+                    boxed_arms.join(" ")
+                ),
+                !boxed_ids.is_empty(),
+            )
+        };
         if self.layout_to_desc.is_empty() {
+            let yes_blk = if box_needs_yes { "yes:\n  ret i1 true\n" } else { "" };
             return format!(
-                "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %at = inttoptr i64 %bare to ptr\n  %id = load i64, ptr %at\n  switch i64 %id, label %no [ {} ]\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}}\n",
-                boxed_arms.join(" ")
+                "{box_tbl_def}\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %at = inttoptr i64 %bare to ptr\n{box_check}{yes_blk}no:\n  ret i1 false\n}}\n"
             );
         }
-        match (plain_arms.is_empty(), boxed_arms.is_empty()) {
-            (false, true) => format!(
-                "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %nz = icmp ne i64 %bare, 0\n  br i1 %nz, label %hdr, label %no\nhdr:\n  %at = inttoptr i64 %bare to ptr\n  %kp = getelementptr inbounds i8, ptr %at, i64 -4\n  %kind = load i32, ptr %kp\n  %key = and i32 %kind, 134217727\n  switch i32 %key, label %no [ {} ]\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}}\n",
-                plain_arms.join(" ")
-            ),
-            (true, false) => format!(
-                "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %nz = icmp ne i64 %bare, 0\n  br i1 %nz, label %hdr, label %no\nhdr:\n  %at = inttoptr i64 %bare to ptr\n  %kp = getelementptr inbounds i8, ptr %at, i64 -4\n  %kind = load i32, ptr %kp\n  %ktag = and i32 %kind, 255\n  %plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %no, label %boxed\nboxed:\n  %id = load i64, ptr %at\n  switch i64 %id, label %no [ {} ]\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}}\n",
-                boxed_arms.join(" ")
-            ),
-            (false, false) => format!(
-                "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %nz = icmp ne i64 %bare, 0\n  br i1 %nz, label %hdr, label %no\nhdr:\n  %at = inttoptr i64 %bare to ptr\n  %kp = getelementptr inbounds i8, ptr %at, i64 -4\n  %kind = load i32, ptr %kp\n  %ktag = and i32 %kind, 255\n  %plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %check_plain, label %boxed\ncheck_plain:\n  %key = and i32 %kind, 134217727\n  switch i32 %key, label %no [ {} ]\nboxed:\n  %id = load i64, ptr %at\n  switch i64 %id, label %no [ {} ]\nyes:\n  ret i1 true\nno:\n  ret i1 false\n}}\n",
-                plain_arms.join(" "),
-                boxed_arms.join(" ")
-            ),
+        let (plain_tbl_def, plain_lut_check, plain_switch_check, plain_needs_yes) =
+            if plain_lids.len() >= 8
+                && let Some(max_lid) = plain_lids.iter().copied().max()
+                && max_lid < 16384
+            {
+                let m = (max_lid + 1) as usize;
+                let mut tbl = vec![0u8; m];
+                for &lid in &plain_lids {
+                    tbl[lid as usize] = 1;
+                }
+                (
+                    format!(
+                        "\n@{sym}.plain.tbl = internal unnamed_addr constant [{m} x i8] c\"{}\"\n",
+                        escape(&tbl)
+                    ),
+                    Some(format!(
+                        "  %sh = lshr i32 %kind, 8\n  %lid = and i32 %sh, 524287\n  %pin = icmp ult i32 %lid, {m}\n  br i1 %pin, label %plain_lut, label %no\nplain_lut:\n  %pidx = zext i32 %lid to i64\n  %pp = getelementptr inbounds [{m} x i8], ptr @{sym}.plain.tbl, i64 0, i64 %pidx\n  %pb = load i8, ptr %pp\n  %pres = trunc i8 %pb to i1\n  ret i1 %pres\n"
+                    )),
+                    String::new(),
+                    false,
+                )
+            } else {
+                let plain_arms: Vec<String> = plain_lids
+                    .iter()
+                    .map(|&lid| {
+                        let kind_key = TS_OBJ_PLAIN | (lid << 8);
+                        format!("i32 {kind_key}, label %yes")
+                    })
+                    .collect();
+                (
+                    String::new(),
+                    None,
+                    format!(
+                        "  %key = and i32 %kind, 134217727\n  switch i32 %key, label %no [ {} ]\n",
+                        plain_arms.join(" ")
+                    ),
+                    !plain_lids.is_empty(),
+                )
+            };
+        match (plain_lids.is_empty(), boxed_ids.is_empty()) {
+            (false, true) => {
+                let yes_blk = if plain_needs_yes { "yes:\n  ret i1 true\n" } else { "" };
+                let body = if let Some(plain_check) = plain_lut_check {
+                    format!(
+                        "  %ktag = and i32 %kind, 255\n  %plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %check_plain, label %no\ncheck_plain:\n{plain_check}"
+                    )
+                } else {
+                    plain_switch_check
+                };
+                format!(
+                    "{plain_tbl_def}\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %nz = icmp ne i64 %bare, 0\n  br i1 %nz, label %hdr, label %no\nhdr:\n  %at = inttoptr i64 %bare to ptr\n  %kp = getelementptr inbounds i8, ptr %at, i64 -4\n  %kind = load i32, ptr %kp\n{body}{yes_blk}no:\n  ret i1 false\n}}\n"
+                )
+            }
+            (true, false) => {
+                let yes_blk = if box_needs_yes { "yes:\n  ret i1 true\n" } else { "" };
+                format!(
+                    "{box_tbl_def}\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %nz = icmp ne i64 %bare, 0\n  br i1 %nz, label %hdr, label %no\nhdr:\n  %at = inttoptr i64 %bare to ptr\n  %kp = getelementptr inbounds i8, ptr %at, i64 -4\n  %kind = load i32, ptr %kp\n  %ktag = and i32 %kind, 255\n  %plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %no, label %boxed\nboxed:\n{box_check}{yes_blk}no:\n  ret i1 false\n}}\n"
+                )
+            }
+            (false, false) => {
+                let yes_blk =
+                    if plain_needs_yes || box_needs_yes { "yes:\n  ret i1 true\n" } else { "" };
+                let plain_check = plain_lut_check.unwrap_or(plain_switch_check);
+                format!(
+                    "{plain_tbl_def}{box_tbl_def}\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  %z = ptrtoint ptr %p to i64\n  %tag = and i64 %z, 7\n  %is = icmp eq i64 %tag, {tag}\n  br i1 %is, label %read, label %no\nread:\n  %bare = and i64 %z, -8\n  %nz = icmp ne i64 %bare, 0\n  br i1 %nz, label %hdr, label %no\nhdr:\n  %at = inttoptr i64 %bare to ptr\n  %kp = getelementptr inbounds i8, ptr %at, i64 -4\n  %kind = load i32, ptr %kp\n  %ktag = and i32 %kind, 255\n  %plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  br i1 %plain, label %check_plain, label %boxed\ncheck_plain:\n{plain_check}boxed:\n{box_check}{yes_blk}no:\n  ret i1 false\n}}\n"
+                )
+            }
             (true, true) => format!(
                 "\ndefine internal i1 @{sym}(ptr %p) #0 {{\nentry:\n  ret i1 false\n}}\n"
             ),
@@ -12057,9 +12159,86 @@ impl<'a> Emitter<'a> {
             (BinOp::Div, true) => format!("fdiv {ff}double {a}, {c}"),
             (BinOp::Rem, false) => format!("srem i64 {a}, {c}"),
             // `frem` is a call to `fmod` on every target, and the helper is
-            // the same call with the whole-number case answered first.
+            // the same call with the whole-number case answered first. For a
+            // compile-time finite non-zero integer divisor, inline the range
+            // and integrality check so LLVM lowers `srem` to bitmask/multiply.
             (BinOp::Rem, true) => {
                 self.rt_used("ts_num_rem");
+                let const_int_rhs = match y {
+                    Operand::Const(Const::Int(k))
+                        if *k != 0
+                            && k.unsigned_abs() < (1u64 << 62)
+                            && ((*k as f64) as i64) == *k =>
+                    {
+                        Some(*k)
+                    }
+                    Operand::Const(Const::F64(bits)) => {
+                        let d = f64::from_bits(*bits);
+                        if d.is_finite() && d != 0.0 && d.abs() < (1i64 << 62) as f64 {
+                            let k = d as i64;
+                            if (k as f64) == d && k != 0 { Some(k) } else { None }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(k) = const_int_rhs {
+                    self.intrinsics.insert("declare double @llvm.fabs.f64(double)".into());
+                    self.intrinsics
+                        .insert("declare double @llvm.copysign.f64(double, double)".into());
+                    let id = self.tmp;
+                    let chk_lbl = format!("rem.chk.{id}");
+                    let fast_lbl = format!("rem.fast.{id}");
+                    let slow_lbl = format!("rem.slow.{id}");
+                    let done_lbl = format!("rem.done.{id}");
+                    let abs = self.t();
+                    let in_range = self.t();
+                    self.line_fmt(format_args!("{abs} = call double @llvm.fabs.f64(double {a})"));
+                    self.line_fmt(format_args!(
+                        "{in_range} = fcmp olt double {abs}, 0x43E0000000000000"
+                    ));
+                    self.line_fmt(format_args!(
+                        "br i1 {in_range}, label %{chk_lbl}, label %{slow_lbl}, !prof !{MD_WARM}"
+                    ));
+                    let _ = writeln!(self.body, "{chk_lbl}:");
+                    let xi = self.t();
+                    let xf = self.t();
+                    let is_int = self.t();
+                    self.line_fmt(format_args!("{xi} = fptosi double {a} to i64"));
+                    self.line_fmt(format_args!("{xf} = sitofp i64 {xi} to double"));
+                    self.line_fmt(format_args!("{is_int} = fcmp oeq double {xf}, {a}"));
+                    self.line_fmt(format_args!(
+                        "br i1 {is_int}, label %{fast_lbl}, label %{slow_lbl}, !prof !{MD_WARM}"
+                    ));
+                    let _ = writeln!(self.body, "{fast_lbl}:");
+                    let ri = self.t();
+                    let rf = self.t();
+                    let is_z = self.t();
+                    let z = self.t();
+                    let fast_res = self.t();
+                    self.line_fmt(format_args!("{ri} = srem i64 {xi}, {k}"));
+                    self.line_fmt(format_args!("{rf} = sitofp i64 {ri} to double"));
+                    self.line_fmt(format_args!("{is_z} = icmp eq i64 {ri}, 0"));
+                    self.line_fmt(format_args!(
+                        "{z} = call double @llvm.copysign.f64(double 0.0, double {a})"
+                    ));
+                    self.line_fmt(format_args!(
+                        "{fast_res} = select i1 {is_z}, double {z}, double {rf}"
+                    ));
+                    self.line_fmt(format_args!("br label %{done_lbl}"));
+                    let _ = writeln!(self.body, "{slow_lbl}:");
+                    let slow_res = self.t();
+                    self.line_fmt(format_args!(
+                        "{slow_res} = call double @ts_num_rem(double {a}, double {c})"
+                    ));
+                    self.line_fmt(format_args!("br label %{done_lbl}"));
+                    let _ = writeln!(self.body, "{done_lbl}:");
+                    self.line_fmt(format_args!(
+                        "{t} = phi double [ {fast_res}, %{fast_lbl} ], [ {slow_res}, %{slow_lbl} ]"
+                    ));
+                    return (t, "double".into());
+                }
                 format!("call double @ts_num_rem(double {a}, double {c})")
             }
             (BinOp::BitAnd, _) if all == "i1" => format!("and i1 {a}, {c}"),
@@ -12388,6 +12567,17 @@ impl<'a> Emitter<'a> {
                             "@ts.arr.view.set"
                         };
                         self.call_line("", &format!("void {callee}(ptr {a}, i64 {i}, ptr {v})"));
+                        return (String::new(), "void".into());
+                    }
+                    if *name == "ts_array_push_unknown" && args.len() == 2 {
+                        let (a, a_ll) = self.operand(b, &args[0]);
+                        let a = self.coerce(&a, &a_ll, "ptr");
+                        let (v, v_ll) = self.operand(b, &args[1]);
+                        let v = self.coerce(&v, &v_ll, "ptr");
+                        let _ = self.elem_ops_symbol(&Ty::Unknown);
+                        self.used_arr_unk_push = true;
+                        self.rt_used("ts_array_push_unknown");
+                        self.call_line("", &format!("void @ts.arr.unk.push(ptr {a}, ptr {v})"));
                         return (String::new(), "void".into());
                     }
                     if *name == "ts_array_unknown_next" && args.len() == 3 {
@@ -13282,6 +13472,9 @@ impl<'a> Emitter<'a> {
             Term::Unreachable => self.line("unreachable"),
             Term::Switch { scrutinee, arms, default } => {
                 let (v, ll) = self.operand(b, scrutinee);
+                if ll == "i64" && self.try_emit_switch_lut(&v, arms, *default) {
+                    return;
+                }
                 let mut cases = String::new();
                 for (c, target) in arms {
                     let cv = self.constant(c);
@@ -13422,6 +13615,92 @@ impl<'a> Emitter<'a> {
             }
             other => panic!("internal: terminator `{other}` reached the emitter"),
         }
+    }
+
+    /// Lowers a sparse non-negative `i64` switch (`arms.len() >= 8`,
+    /// `0 <= v < 16384`, `1 <= K <= 255` unique targets, density < 50%) into an
+    /// O(1) rodata `[M x i8]` class lookup followed by a branch (when `K == 1`)
+    /// or dense `i8` switch. Safe to split the edge via `%sw.lut.<id>` because
+    /// MIR locals live in entry-block allocas with no cross-block SSA phis.
+    fn try_emit_switch_lut(&mut self, v: &str, arms: &[(Const, BlockId)], default: BlockId) -> bool {
+        if arms.len() < 8 {
+            return false;
+        }
+        let mut max_v: i64 = 0;
+        let mut unique_targets: Vec<BlockId> = Vec::new();
+        for (c, target) in arms {
+            let Const::Int(val) = c else {
+                return false;
+            };
+            if !(0..16384).contains(val) {
+                return false;
+            }
+            if *val > max_v {
+                max_v = *val;
+            }
+            if *target != default && !unique_targets.contains(target) {
+                unique_targets.push(*target);
+                if unique_targets.len() > 255 {
+                    return false;
+                }
+            }
+        }
+        if unique_targets.is_empty() {
+            return false;
+        }
+        let m = (max_v + 1) as usize;
+        if arms.len().saturating_mul(100) / m >= 50 {
+            return false;
+        }
+        let mut table = vec![0u8; m];
+        for (c, target) in arms {
+            let Const::Int(val) = c else { unreachable!() };
+            let cls = if *target == default {
+                0
+            } else {
+                (unique_targets.iter().position(|t| t == target).unwrap() + 1) as u8
+            };
+            let idx = *val as usize;
+            if table[idx] != 0 && table[idx] != cls {
+                return false;
+            }
+            table[idx] = cls;
+        }
+        let key = format!("@ts.sw.cls.{}", fnv128_hex(&table));
+        if self.switch_tables.insert(key.clone()) {
+            let def = format!(
+                "{key} = internal unnamed_addr constant [{m} x i8] c\"{}\"\n",
+                escape(&table)
+            );
+            self.emit_deferred_or_pending(key.clone(), def);
+        }
+        let in_bounds = self.t();
+        let lut_lbl = format!("sw.lut.{}", self.tmp);
+        let def_lbl = label(default);
+        self.line_fmt(format_args!("{in_bounds} = icmp ult i64 {v}, {m}"));
+        self.line_fmt(format_args!("br i1 {in_bounds}, label %{lut_lbl}, label %{def_lbl}"));
+        let _ = writeln!(self.body, "{lut_lbl}:");
+        let p = self.t();
+        let cls = self.t();
+        self.line_fmt(format_args!(
+            "{p} = getelementptr inbounds [{m} x i8], ptr {key}, i64 0, i64 {v}"
+        ));
+        self.line_fmt(format_args!("{cls} = load i8, ptr {p}"));
+        if unique_targets.len() == 1 {
+            let hit = self.t();
+            self.line_fmt(format_args!("{hit} = icmp ne i8 {cls}, 0"));
+            self.line_fmt(format_args!(
+                "br i1 {hit}, label %{}, label %{def_lbl}",
+                label(unique_targets[0])
+            ));
+        } else {
+            let mut cases = String::new();
+            for (idx, target) in unique_targets.iter().enumerate() {
+                let _ = write!(cases, " i8 {}, label %{}", idx + 1, label(*target));
+            }
+            self.line_fmt(format_args!("switch i8 {cls}, label %{def_lbl} [{cases} ]"));
+        }
+        true
     }
 }
 
@@ -14539,6 +14818,79 @@ fn arr_unk_set_thunk(
          {done_block}\
          cold:\n  \
          call void @{cold_name}(ptr %a, i64 %i, ptr %v)\n  \
+         ret void\n\
+         }}\n"
+    )
+}
+
+fn arr_unk_push_thunk(
+    fn_name: &str,
+    cold_name: &str,
+    ptr_bytes: u64,
+    counted: u8,
+    num_inline: bool,
+) -> String {
+    let cmp = if num_inline { "icmp sgt" } else { "icmp ne" };
+    let push_body = if counted < 8 {
+        format!(
+            "  %vi = ptrtoint ptr %v to i64\n  \
+             %vptr = {cmp} i64 %vi, 0\n  \
+             br i1 %vptr, label %vtag, label %store, !prof !{MD_COLD}\n\
+             vtag:\n  \
+             %tag = and i64 %vi, 7\n  \
+             %cnt = icmp uge i64 %tag, {counted}\n  \
+             br i1 %cnt, label %dup, label %store, !prof !{MD_WARM}\n\
+             dup:\n  \
+             call void @ts.dup.Unknown(ptr %v)\n  \
+             br label %store\n\
+             store:\n  \
+             %datap = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 5\n  \
+             %data = load ptr, ptr %datap\n  \
+             %ep = getelementptr inbounds ptr, ptr %data, i64 %len\n  \
+             store ptr %v, ptr %ep\n  \
+             %nlen = add i64 %len, 1\n  \
+             store i64 %nlen, ptr %lenp\n  \
+             ret void\n"
+        )
+    } else {
+        "  %datap = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 5\n  \
+         %data = load ptr, ptr %datap\n  \
+         %ep = getelementptr inbounds ptr, ptr %data, i64 %len\n  \
+         store ptr %v, ptr %ep\n  \
+         %nlen = add i64 %len, 1\n  \
+         store i64 %nlen, ptr %lenp\n  \
+         ret void\n"
+            .to_string()
+    };
+    format!(
+        "\ndefine internal void @{fn_name}(ptr %a, ptr %v) alwaysinline #1 {{\n\
+         entry:\n  \
+         %isnull = icmp eq ptr %a, null\n  \
+         br i1 %isnull, label %cold, label %chk, !prof !{MD_COLD}\n\
+         chk:\n  \
+         %kp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 1\n  \
+         %kind = load i32, ptr %kp\n  \
+         %vbit = and i32 %kind, 8192\n  \
+         %not_view = icmp eq i32 %vbit, 0\n  \
+         %eopsp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 6\n  \
+         %eops = load ptr, ptr %eopsp\n  \
+         %is_unk = icmp eq ptr %eops, @ts.eops.Unknown\n  \
+         %esp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 4\n  \
+         %es = load i64, ptr %esp\n  \
+         %is_ptr = icmp eq i64 %es, {ptr_bytes}\n  \
+         %lenp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 2\n  \
+         %len = load i64, ptr %lenp\n  \
+         %capp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 3\n  \
+         %cap = load i64, ptr %capp\n  \
+         %has_cap = icmp slt i64 %len, %cap\n  \
+         %g1 = and i1 %not_view, %is_unk\n  \
+         %g2 = and i1 %is_ptr, %has_cap\n  \
+         %fast = and i1 %g1, %g2\n  \
+         br i1 %fast, label %push, label %cold, !prof !{MD_WARM}\n\
+         push:\n\
+         {push_body}\
+         cold:\n  \
+         call void @{cold_name}(ptr %a, ptr %v)\n  \
          ret void\n\
          }}\n"
     )

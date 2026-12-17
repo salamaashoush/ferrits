@@ -6717,6 +6717,18 @@ impl<'a> Builder<'a> {
         object: Operand,
         pos_args: &[Operand],
     ) -> R<bool> {
+        self.emit_class_method_dispatch_pos_with(cls, mname, sig, object, pos_args, None)
+    }
+
+    fn emit_class_method_dispatch_pos_with(
+        &mut self,
+        cls: &str,
+        mname: &str,
+        sig: &FnSig,
+        object: Operand,
+        pos_args: &[Operand],
+        direct_sym: Option<&str>,
+    ) -> R<bool> {
         let fixed = sig.params.len() - usize::from(sig.rest);
         let mut call_args = vec![object.clone()];
         for i in 0..fixed {
@@ -6778,17 +6790,21 @@ impl<'a> Builder<'a> {
         }
         let ret_ty = sig.call_result();
         let ret_repr = if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr };
-        let member = VSlot::Method(mname.to_string());
-        let rv = match self.virtual_slot(cls, &member) {
-            Some(slot) => self.call_with(
-                Callee::Virtual { recv: object, class: cls.to_string(), slot },
-                call_args,
-                ret_ty.clone(),
-                ret_repr,
-            ),
-            None => {
-                let sym = self.exact_impl(cls, &member).unwrap_or_else(|| sig.ll_name.clone());
-                self.user_call(sym, call_args, ret_ty.clone(), ret_repr)
+        let rv = if let Some(sym) = direct_sym {
+            self.user_call(sym.to_string(), call_args, ret_ty.clone(), ret_repr)
+        } else {
+            let member = VSlot::Method(mname.to_string());
+            match self.virtual_slot(cls, &member) {
+                Some(slot) => self.call_with(
+                    Callee::Virtual { recv: object, class: cls.to_string(), slot },
+                    call_args,
+                    ret_ty.clone(),
+                    ret_repr,
+                ),
+                None => {
+                    let sym = self.exact_impl(cls, &member).unwrap_or_else(|| sig.ll_name.clone());
+                    self.user_call(sym, call_args, ret_ty.clone(), ret_repr)
+                }
             }
         };
         let (rv, _, _) = self.convert(rv, ret_ty, ret_repr, &Ty::Unknown, Repr::F64);
@@ -7633,17 +7649,67 @@ impl<'a> Builder<'a> {
         prop: &str,
         n_pos: usize,
     ) -> R<Body> {
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct MethodSigKey {
+            params: Vec<Ty>,
+            param_repr: Vec<Repr>,
+            rest: bool,
+            call_result: Ty,
+            ret_repr: Repr,
+            takes_argc: bool,
+        }
+
+        let method_sig_key = |sig: &FnSig| MethodSigKey {
+            params: sig.params.clone(),
+            param_repr: sig.param_repr.clone(),
+            rest: sig.rest,
+            call_result: sig.call_result(),
+            ret_repr: if sig.is_async || sig.is_generator { Repr::F64 } else { sig.ret_repr },
+            takes_argc: sig.takes_argc(),
+        };
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct ShapeFieldBucket {
+            idx: usize,
+            ty: Ty,
+            repr: Repr,
+            optional: bool,
+            widened_layout: bool,
+            has_widened: bool,
+        }
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum KeyArmKey {
+            UnknownCastTrap,
+            ClassMethodDirect(String, String, MethodSigKey, (bool, bool)),
+            ClassMethodVirtual(String, u32, MethodSigKey, (bool, bool)),
+            ClassField(String),
+            ClassProto(String, String),
+            ClassGetter(String),
+            ClassRestOpen(u32, (bool, bool)),
+            ClassRest(String),
+            ClassInstanceProto(String),
+            ShapeField(u32),
+            ShapeGetter(u32),
+            Iface(u32),
+            FnStatic(String),
+            Gen(Ty, Ty, Ty, i64),
+            Iter(Ty),
+            GlobalThis,
+        }
+
         enum KeyArm {
+            UnknownCastTrap,
             ClassGetter(String),
             ClassField(String),
             ClassProto(String, String, crate::infer::Field),
-            ClassMethod(String, FnSig),
+            ClassMethod(String, Box<FnSig>, Option<String>),
             ClassRest(String),
             ClassInstanceProto(String),
             ShapeGetter(u32),
             ShapeField(u32, usize, crate::infer::Field),
             Iface(u32),
-            FnStatic(Arc<crate::ty::FnTy>, String),
+            FnStatic(String),
             Gen(Ty, Ty, Ty, i64),
             Iter(Ty),
             GlobalThis,
@@ -7739,25 +7805,138 @@ impl<'a> Builder<'a> {
 
                 let mut arms: Vec<(Const, BlockId)> = Vec::new();
                 let mut plan: Vec<(BlockId, KeyArm)> = Vec::new();
+                let mut arm_blocks: HashMap<KeyArmKey, BlockId> = HashMap::default();
+                let mut shape_field_reps: HashMap<ShapeFieldBucket, Vec<u32>> = HashMap::default();
                 let mut open_desc_shapes: Vec<(i64, u32)> = Vec::new();
                 let mut open_layouts: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
                 let fn_prop_blk = has_boxed_fn.then(|| self.fresh());
+
+                let class_unbox_kind = |b: &Self, c: &str| -> (bool, bool) {
+                    let is_native = b.a.classes.get(c).is_some_and(|ci| ci.native.is_some())
+                        || crate::infer::Infer::native_of(b.a, c).is_some();
+                    let has_lid = b.a.layout_id(&FieldOwner::Class(c.to_string())).is_some();
+                    (is_native, has_lid)
+                };
+                let concrete_this_compatible = |b: &Self, val_ty: &Ty, cls: &str, rep: &str| -> bool {
+                    let Ty::Fn(sig) = val_ty.inner() else { return true };
+                    let Some(src_this) = sig.this_param.as_deref() else { return true };
+                    if matches!(src_this.inner(), Ty::Any | Ty::Unknown) {
+                        return true;
+                    }
+                    match src_this.inner() {
+                        Ty::Class(base) => {
+                            crate::infer::Infer::derives_from(b.a, cls, base)
+                                == crate::infer::Infer::derives_from(b.a, rep, base)
+                        }
+                        _ => true,
+                    }
+                };
+                let getter_has_own_def = |b: &Self, c: &str| -> bool {
+                    b.a.getter_own_defines.contains_key(&(c.to_string(), prop.to_string()))
+                        || b.a.getter_own_defines.iter().any(|((k, p), _)| {
+                            p == prop
+                                && (crate::infer::Infer::derives_from(b.a, c, k)
+                                    || crate::infer::Infer::derives_from(b.a, k, c))
+                        })
+                };
+                let mut arm_block = |b: &mut Self, key: KeyArmKey, arm: KeyArm| -> BlockId {
+                    *arm_blocks.entry(key).or_insert_with(|| {
+                        let fresh_bb = b.fresh();
+                        plan.push((fresh_bb, arm));
+                        fresh_bb
+                    })
+                };
 
                 for (id_val, holder) in live_descs {
                     match holder {
                         Ty::Class(cls) => {
                             let Some(ci) = self.a.classes.get(&cls) else { continue };
-                            let arm = if let Some((_, f)) = ci.field(prop) {
-                                Self::ty_may_be_callable(&f.ty).then_some(KeyArm::ClassField(cls))
+                            let unbox = class_unbox_kind(self, &cls);
+                            let poly_built = ci.polymorphic && !self.a.unbuilt_classes.contains(&cls);
+                            let entry = if let Some((idx, f)) = ci.field(prop) {
+                                if Self::ty_may_be_callable(&f.ty) {
+                                    let mut rep = cls.clone();
+                                    if poly_built {
+                                        let mut cur = ci.base.as_deref();
+                                        while let Some(bname) = cur {
+                                            let Some(bci) = self.a.classes.get(bname) else { break };
+                                            if bci.polymorphic
+                                                && !self.a.unbuilt_classes.contains(bname)
+                                                && class_unbox_kind(self, bname) == unbox
+                                                && bci.presence_words == ci.presence_words
+                                                && bci.open == ci.open
+                                                && let Some((bidx, bf)) = bci.field(prop)
+                                                && bidx == idx
+                                                && bf.ty == f.ty
+                                                && bf.repr == f.repr
+                                                && bf.optional == f.optional
+                                                && concrete_this_compatible(self, &f.ty, &cls, bname)
+                                            {
+                                                rep = bname.to_string();
+                                            }
+                                            cur = bci.base.as_deref();
+                                        }
+                                    }
+                                    Some((KeyArmKey::ClassField(rep.clone()), KeyArm::ClassField(rep)))
+                                } else {
+                                    None
+                                }
                             } else if ci.getters.contains_key(prop)
                                 && !self.a.unbuilt_classes.contains(&cls)
                             {
-                                Some(KeyArm::ClassGetter(cls))
+                                let mut rep = cls.clone();
+                                if poly_built && !getter_has_own_def(self, &cls) {
+                                    let g = &ci.getters[prop];
+                                    let slot = VSlot::Get(prop.to_string());
+                                    let vslot = self.virtual_slot(&cls, &slot);
+                                    let eimpl = self.exact_impl(&cls, &slot);
+                                    let mut cur = ci.base.as_deref();
+                                    while let Some(bname) = cur {
+                                        let Some(bci) = self.a.classes.get(bname) else { break };
+                                        if bci.polymorphic
+                                            && !self.a.unbuilt_classes.contains(bname)
+                                            && class_unbox_kind(self, bname) == unbox
+                                            && !getter_has_own_def(self, bname)
+                                            && let Some(bg) = bci.getters.get(prop)
+                                            && bg.ll_name == g.ll_name
+                                            && bg.ret == g.ret
+                                            && bg.ret_repr == g.ret_repr
+                                            && self.virtual_slot(bname, &slot) == vslot
+                                            && self.exact_impl(bname, &slot) == eimpl
+                                            && concrete_this_compatible(self, &g.ret, &cls, bname)
+                                        {
+                                            rep = bname.to_string();
+                                        }
+                                        cur = bci.base.as_deref();
+                                    }
+                                }
+                                Some((KeyArmKey::ClassGetter(rep.clone()), KeyArm::ClassGetter(rep)))
                             } else if let Some((owner, f)) = self.a.proto_slot(&cls, prop)
                                 && (owner == cls || !ci.methods.contains_key(prop))
                             {
-                                Self::ty_may_be_callable(&f.ty)
-                                    .then_some(KeyArm::ClassProto(cls, owner, f))
+                                if Self::ty_may_be_callable(&f.ty) {
+                                    let mut rep = cls.clone();
+                                    if poly_built {
+                                        let mut cur = ci.base.as_deref();
+                                        while let Some(bname) = cur {
+                                            let Some(bci) = self.a.classes.get(bname) else { break };
+                                            if bci.polymorphic
+                                                && !self.a.unbuilt_classes.contains(bname)
+                                                && class_unbox_kind(self, bname) == unbox
+                                                && concrete_this_compatible(self, &f.ty, &cls, bname)
+                                            {
+                                                rep = bname.to_string();
+                                            }
+                                            cur = bci.base.as_deref();
+                                        }
+                                    }
+                                    Some((
+                                        KeyArmKey::ClassProto(rep.clone(), owner.clone()),
+                                        KeyArm::ClassProto(rep, owner, f),
+                                    ))
+                                } else {
+                                    None
+                                }
                             } else if !self.a.unbuilt_classes.contains(&cls)
                                 && !is_internal_prop
                                 && crate::infer::Infer::member_receiver(
@@ -7771,39 +7950,201 @@ impl<'a> Builder<'a> {
                                     .any(|s| matches!(s, VSlot::Method(n) if n == prop))
                                 && let Some(sig) = ci.methods.get(prop).cloned()
                             {
-                                Some(KeyArm::ClassMethod(cls, sig))
+                                if !self.can_widen_to_unknown(&sig.call_result()) {
+                                    Some((KeyArmKey::UnknownCastTrap, KeyArm::UnknownCastTrap))
+                                } else {
+                                    let member = VSlot::Method(prop.to_string());
+                                    let sk = method_sig_key(&sig);
+                                    if let Some(slot) = self.virtual_slot(&cls, &member) {
+                                        let mut rep = cls.clone();
+                                        if poly_built {
+                                            let mut cur = ci.base.as_deref();
+                                            while let Some(bname) = cur {
+                                                let Some(bci) = self.a.classes.get(bname) else { break };
+                                                if bci.polymorphic
+                                                    && !self.a.unbuilt_classes.contains(bname)
+                                                    && class_unbox_kind(self, bname) == unbox
+                                                    && self.virtual_slot(bname, &member) == Some(slot)
+                                                    && bci
+                                                        .methods
+                                                        .get(prop)
+                                                        .is_some_and(|bsig| method_sig_key(bsig) == sk)
+                                                {
+                                                    rep = bname.to_string();
+                                                }
+                                                cur = bci.base.as_deref();
+                                            }
+                                        }
+                                        Some((
+                                            KeyArmKey::ClassMethodVirtual(rep.clone(), slot, sk, unbox),
+                                            KeyArm::ClassMethod(rep, Box::new(sig), None),
+                                        ))
+                                    } else {
+                                        let sym = self
+                                            .exact_impl(&cls, &member)
+                                            .unwrap_or_else(|| sig.ll_name.clone());
+                                        let mut family_root = cls.clone();
+                                        let mut rep = cls.clone();
+                                        if poly_built {
+                                            let mut cur = ci.base.as_deref();
+                                            while let Some(bname) = cur {
+                                                let Some(bci) = self.a.classes.get(bname) else { break };
+                                                if bci.methods.contains_key(prop) {
+                                                    family_root = bname.to_string();
+                                                    if bci.polymorphic
+                                                        && !self.a.unbuilt_classes.contains(bname)
+                                                        && class_unbox_kind(self, bname) == unbox
+                                                        && bci
+                                                            .methods
+                                                            .get(prop)
+                                                            .is_some_and(|bsig| bsig.ll_name == sym)
+                                                    {
+                                                        rep = bname.to_string();
+                                                    }
+                                                }
+                                                cur = bci.base.as_deref();
+                                            }
+                                        }
+                                        Some((
+                                            KeyArmKey::ClassMethodDirect(family_root, sym.clone(), sk, unbox),
+                                            KeyArm::ClassMethod(rep, Box::new(sig), Some(sym)),
+                                        ))
+                                    }
+                                }
                             } else if let Some((owner, f)) = self.a.proto_slot(&cls, prop) {
-                                Self::ty_may_be_callable(&f.ty)
-                                    .then_some(KeyArm::ClassProto(cls, owner, f))
+                                if Self::ty_may_be_callable(&f.ty) {
+                                    let mut rep = cls.clone();
+                                    if poly_built {
+                                        let mut cur = ci.base.as_deref();
+                                        while let Some(bname) = cur {
+                                            let Some(bci) = self.a.classes.get(bname) else { break };
+                                            if bci.polymorphic
+                                                && !self.a.unbuilt_classes.contains(bname)
+                                                && class_unbox_kind(self, bname) == unbox
+                                                && concrete_this_compatible(self, &f.ty, &cls, bname)
+                                            {
+                                                rep = bname.to_string();
+                                            }
+                                            cur = bci.base.as_deref();
+                                        }
+                                    }
+                                    Some((
+                                        KeyArmKey::ClassProto(rep.clone(), owner.clone()),
+                                        KeyArm::ClassProto(rep, owner, f),
+                                    ))
+                                } else {
+                                    None
+                                }
                             } else if crate::infer::class_rest_slot(self.a, &cls).is_some() {
-                                Some(KeyArm::ClassRest(cls))
-                            } else if ci.instance_proto.is_some() {
-                                Some(KeyArm::ClassInstanceProto(cls))
+                                if poly_built && ci.instance_proto.is_none() {
+                                    Some((
+                                        KeyArmKey::ClassRestOpen(ci.presence_words, unbox),
+                                        KeyArm::ClassRest(cls),
+                                    ))
+                                } else {
+                                    let mut rep = cls.clone();
+                                    if poly_built && let Some((pidx, _)) = &ci.instance_proto {
+                                        let can_widen = self.can_widen_to_unknown(&Ty::Class(cls.clone()));
+                                        let mut cur = ci.base.as_deref();
+                                        while let Some(bname) = cur {
+                                            let Some(bci) = self.a.classes.get(bname) else { break };
+                                            if bci.polymorphic
+                                                && !self.a.unbuilt_classes.contains(bname)
+                                                && class_unbox_kind(self, bname) == unbox
+                                                && bci.presence_words == ci.presence_words
+                                                && bci.open == ci.open
+                                                && bci.instance_proto.as_ref().map(|(i, _)| *i) == Some(*pidx)
+                                                && self.can_widen_to_unknown(&Ty::Class(bname.to_string()))
+                                                    == can_widen
+                                            {
+                                                rep = bname.to_string();
+                                            }
+                                            cur = bci.base.as_deref();
+                                        }
+                                    }
+                                    Some((KeyArmKey::ClassRest(rep.clone()), KeyArm::ClassRest(rep)))
+                                }
+                            } else if let Some((pidx, _)) = &ci.instance_proto {
+                                let mut rep = cls.clone();
+                                if poly_built {
+                                    let can_widen = self.can_widen_to_unknown(&Ty::Class(cls.clone()));
+                                    let mut cur = ci.base.as_deref();
+                                    while let Some(bname) = cur {
+                                        let Some(bci) = self.a.classes.get(bname) else { break };
+                                        if bci.polymorphic
+                                            && !self.a.unbuilt_classes.contains(bname)
+                                            && class_unbox_kind(self, bname) == unbox
+                                            && bci.presence_words == ci.presence_words
+                                            && bci.open == ci.open
+                                            && bci.instance_proto.as_ref().map(|(i, _)| *i) == Some(*pidx)
+                                            && self.can_widen_to_unknown(&Ty::Class(bname.to_string())) == can_widen
+                                        {
+                                            rep = bname.to_string();
+                                        }
+                                        cur = bci.base.as_deref();
+                                    }
+                                }
+                                Some((
+                                    KeyArmKey::ClassInstanceProto(rep.clone()),
+                                    KeyArm::ClassInstanceProto(rep),
+                                ))
                             } else {
                                 None
                             };
-                            if let Some(arm) = arm {
-                                let bb = self.fresh();
+                            if let Some((key, arm)) = entry {
+                                let bb = arm_block(self, key, arm);
                                 arms.push((Const::Int(id_val), bb));
-                                plan.push((bb, arm));
                             }
                         }
                         Ty::Shape(s) => {
                             let Some(shape) = self.a.shapes.get(s as usize) else { continue };
                             if let Some((idx, f)) = shape.field(prop) {
                                 if Self::ty_may_be_callable(&f.ty) {
-                                    let bb = self.fresh();
+                                    let shape_this = matches!(
+                                        f.ty.inner(),
+                                        Ty::Fn(sig)
+                                            if sig
+                                                .this_param
+                                                .as_deref()
+                                                .is_some_and(|tp| matches!(tp.inner(), Ty::Shape(_)))
+                                    );
+                                    let rep = if shape_this {
+                                        s
+                                    } else {
+                                        let bucket = shape_field_reps
+                                            .entry(ShapeFieldBucket {
+                                                idx,
+                                                ty: f.ty.clone(),
+                                                repr: f.repr,
+                                                optional: f.optional,
+                                                widened_layout: self.a.widened_layout(s),
+                                                has_widened: self.a.widened.contains_key(&s),
+                                            })
+                                            .or_default();
+                                        if let Some(&existing) =
+                                            bucket.iter().find(|&&r| self.a.same_shape_layout(s, r))
+                                        {
+                                            existing
+                                        } else {
+                                            bucket.push(s);
+                                            s
+                                        }
+                                    };
+                                    let f_cloned = f.clone();
+                                    let bb = arm_block(
+                                        self,
+                                        KeyArmKey::ShapeField(rep),
+                                        KeyArm::ShapeField(rep, idx, f_cloned),
+                                    );
                                     arms.push((Const::Int(id_val), bb));
-                                    plan.push((bb, KeyArm::ShapeField(s, idx, f.clone())));
                                 }
                             } else if shape
                                 .fields
                                 .iter()
                                 .any(|f| crate::infer::accessor_half(&f.name) == Some((true, prop)))
                             {
-                                let bb = self.fresh();
+                                let bb = arm_block(self, KeyArmKey::ShapeGetter(s), KeyArm::ShapeGetter(s));
                                 arms.push((Const::Int(id_val), bb));
-                                plan.push((bb, KeyArm::ShapeGetter(s)));
                             } else if self.may_hold_rest(s) {
                                 open_desc_shapes.push((id_val, s));
                                 if crate::infer::shape_rest_slot(self.a, s).is_some() {
@@ -7825,17 +8166,19 @@ impl<'a> Builder<'a> {
                             }
                         }
                         Ty::Iface(view) => {
-                            let bb = self.fresh();
+                            let bb = arm_block(self, KeyArmKey::Iface(view), KeyArm::Iface(view));
                             arms.push((Const::Int(id_val), bb));
-                            plan.push((bb, KeyArm::Iface(view)));
                         }
                         Ty::Fn(sig) => {
                             if let Some(class) = crate::infer::class_constructed(&sig)
                                 && self.a.static_member(&class, prop).is_some()
                             {
-                                let bb = self.fresh();
+                                let bb = arm_block(
+                                    self,
+                                    KeyArmKey::FnStatic(class.clone()),
+                                    KeyArm::FnStatic(class),
+                                );
                                 arms.push((Const::Int(id_val), bb));
-                                plan.push((bb, KeyArm::FnStatic(sig, class)));
                             } else if let Some(fpb) = fn_prop_blk
                                 && (sig.properties.is_some()
                                     || crate::infer::class_constructed(&sig).is_some())
@@ -7845,30 +8188,27 @@ impl<'a> Builder<'a> {
                         }
                         Ty::Gen(elem, returned, sent) => {
                             if let Some(op) = proto_op {
-                                let bb = self.fresh();
+                                let e = Arc::unwrap_or_clone(elem);
+                                let r = Arc::unwrap_or_clone(returned);
+                                let s = Arc::unwrap_or_clone(sent);
+                                let bb = arm_block(
+                                    self,
+                                    KeyArmKey::Gen(e.clone(), r.clone(), s.clone(), op),
+                                    KeyArm::Gen(e, r, s, op),
+                                );
                                 arms.push((Const::Int(id_val), bb));
-                                plan.push((
-                                    bb,
-                                    KeyArm::Gen(
-                                        Arc::unwrap_or_clone(elem),
-                                        Arc::unwrap_or_clone(returned),
-                                        Arc::unwrap_or_clone(sent),
-                                        op,
-                                    ),
-                                ));
                             }
                         }
                         Ty::Iter(elem) => {
                             if proto_op == Some(0) {
-                                let bb = self.fresh();
+                                let e = Arc::unwrap_or_clone(elem);
+                                let bb = arm_block(self, KeyArmKey::Iter(e.clone()), KeyArm::Iter(e));
                                 arms.push((Const::Int(id_val), bb));
-                                plan.push((bb, KeyArm::Iter(Arc::unwrap_or_clone(elem))));
                             }
                         }
                         Ty::Module(crate::loader::Dep::Builtin("globalThis")) => {
-                            let bb = self.fresh();
+                            let bb = arm_block(self, KeyArmKey::GlobalThis, KeyArm::GlobalThis);
                             arms.push((Const::Int(id_val), bb));
-                            plan.push((bb, KeyArm::GlobalThis));
                         }
                         _ => {}
                     }
@@ -7899,7 +8239,12 @@ impl<'a> Builder<'a> {
                 for (bb, arm) in plan {
                     self.start(bb);
                     match arm {
-                        KeyArm::ClassMethod(cls, sig) => {
+                        KeyArm::UnknownCastTrap => {
+                            let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+                            self.emit(StmtKind::Eval(invalid));
+                            self.terminate(Term::Unreachable);
+                        }
+                        KeyArm::ClassMethod(cls, sig, direct_sym) => {
                             let cty = Ty::Class(cls.clone());
                             let object = self.into_temp(
                                 RValue::SumGet {
@@ -7910,13 +8255,14 @@ impl<'a> Builder<'a> {
                                 cty,
                                 Repr::F64,
                             );
-                            if !self.can_widen_to_unknown(&sig.call_result()) {
-                                let invalid = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-                                self.emit(StmtKind::Eval(invalid));
-                                self.terminate(Term::Unreachable);
-                            } else {
-                                let _ = self.emit_class_method_dispatch_pos(&cls, prop, &sig, object, &pos_args)?;
-                            }
+                            let _ = self.emit_class_method_dispatch_pos_with(
+                                &cls,
+                                prop,
+                                &sig,
+                                object,
+                                &pos_args,
+                                direct_sym.as_deref(),
+                            )?;
                         }
                         KeyArm::ClassField(cls) => {
                             let cty = Ty::Class(cls);
@@ -8110,8 +8456,8 @@ impl<'a> Builder<'a> {
                             self.emit(StmtKind::Assign(Place::Local(fn_out), RValue::Use(got)));
                             self.terminate(Term::Goto(call_fn_blk));
                         }
-                        KeyArm::FnStatic(sig, class) => {
-                            let fty = Ty::Fn(sig);
+                        KeyArm::FnStatic(class) => {
+                            let fty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
                             let object = self.into_temp(
                                 RValue::SumGet {
                                     value: recv.clone(),
