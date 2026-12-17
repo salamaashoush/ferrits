@@ -2691,8 +2691,14 @@ impl Analysis {
             rewrite_sig(&mut cache, s);
         }
         for c in self.classes.values_mut() {
-            for f in c.fields.iter_mut().chain(c.statics.iter_mut()) {
+            for f in c.fields.iter_mut().chain(c.statics.iter_mut()).chain(c.proto.iter_mut()) {
                 rewrite(&mut cache, &mut f.ty);
+            }
+            if let Some(iv) = &mut c.index_value {
+                rewrite(&mut cache, iv);
+            }
+            if let Some((_, proto_ty)) = &mut c.instance_proto {
+                rewrite(&mut cache, proto_ty);
             }
             for s in c
                 .methods
