@@ -5553,16 +5553,22 @@ impl RValue {
 /// releases.
 pub fn ask_widened_arrays(body: &mut Body) {
     let mut owned = Vec::new();
+    let mut rewritten: Vec<(BlockId, usize, LocalId, Operand, LocalId)> = Vec::new();
     for b in 0..body.blocks.len() {
-        for stmt in &mut body.blocks[b].stmts {
+        for (si, stmt) in body.blocks[b].stmts.iter_mut().enumerate() {
             let StmtKind::Assign(to, RValue::Load(Place::Index { base, index })) = &stmt.kind else { continue };
             if !matches!(body.locals[*base as usize].ty.inner(), Ty::Array(e) if **e == Ty::Unknown) {
                 continue;
             }
-            if let Place::Local(l) = to { owned.push(*l); }
+            let base_l = *base;
+            let idx_op = (**index).clone();
+            if let Place::Local(l) = to {
+                owned.push(*l);
+                rewritten.push((b as BlockId, si, base_l, idx_op.clone(), *l));
+            }
             let call = RValue::Call {
                 func: Callee::Runtime("ts_array_unknown_at"),
-                args: vec![Operand::Copy(Place::Local(*base)), (**index).clone()],
+                args: vec![Operand::Copy(Place::Local(base_l)), idx_op],
             };
             let StmtKind::Assign(_, rv) = &mut stmt.kind else { unreachable!("matched above") };
             *rv = call;
@@ -5572,6 +5578,564 @@ pub fn ask_widened_arrays(body: &mut Body) {
         let local = &mut body.locals[l as usize];
         local.borrowed = false;
         local.borrows = None;
+    }
+    if !rewritten.is_empty() {
+        elide_redundant_unknown_bounds(body, &rewritten);
+    }
+}
+
+fn operand_local_id(op: &Operand) -> Option<LocalId> {
+    match op {
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => Some(*l),
+        _ => None,
+    }
+}
+
+fn same_index_operand(a: &Operand, b: &Operand) -> bool {
+    match (a, b) {
+        (
+            Operand::Copy(Place::Local(x)) | Operand::Move(Place::Local(x)),
+            Operand::Copy(Place::Local(y)) | Operand::Move(Place::Local(y)),
+        ) => x == y,
+        (Operand::Const(Const::Int(x)), Operand::Const(Const::Int(y))) => x == y,
+        _ => false,
+    }
+}
+
+fn is_provably_non_negative(body: &Body, op: &Operand) -> bool {
+    let mut visiting = HashSet::default();
+    is_provably_non_negative_inner(body, op, &mut visiting, 0)
+}
+
+fn is_provably_non_negative_inner(
+    body: &Body,
+    op: &Operand,
+    visiting: &mut HashSet<LocalId>,
+    depth: u32,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match op {
+        Operand::Const(Const::Int(k)) => *k >= 0,
+        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+            if !visiting.insert(*l) {
+                return false;
+            }
+            let ok = (|| {
+                let Some(decl) = body.locals.get(*l as usize) else {
+                    return false;
+                };
+                if !decl.ty.is_num()
+                    || decl.repr != Repr::Int
+                    || decl.boxed
+                    || decl.cell
+                    || body.params.contains(l)
+                {
+                    return false;
+                }
+                let mut saw_def = false;
+                let mut has_base = false;
+                for blk in &body.blocks {
+                    if terminator_writes(&blk.term) == Some(*l) {
+                        return false;
+                    }
+                    for st in &blk.stmts {
+                        let StmtKind::Assign(Place::Local(dst), rv) = &st.kind else {
+                            continue;
+                        };
+                        if dst != l {
+                            continue;
+                        }
+                        saw_def = true;
+                        match rv {
+                            RValue::Use(Operand::Const(Const::Int(k))) if *k >= 0 => {
+                                has_base = true;
+                            }
+                            RValue::Use(
+                                inner @ (Operand::Copy(Place::Local(src))
+                                | Operand::Move(Place::Local(src))),
+                            ) if src != l
+                                && is_provably_non_negative_inner(body, inner, visiting, depth + 1) =>
+                            {
+                                has_base = true;
+                            }
+                            RValue::Load(Place::Local(src))
+                                if src != l
+                                    && is_provably_non_negative_inner(
+                                        body,
+                                        &Operand::Copy(Place::Local(*src)),
+                                        visiting,
+                                        depth + 1,
+                                    ) =>
+                            {
+                                has_base = true;
+                            }
+                            RValue::Len(_)
+                            | RValue::Call { func: Callee::Runtime("ts_array_view_len"), .. } => {
+                                has_base = true;
+                            }
+                            RValue::Binary(BinOp::Add, a, b)
+                                if (operand_local_id(a) == Some(*l)
+                                    && matches!(b, Operand::Const(Const::Int(k)) if *k >= 0))
+                                    || (operand_local_id(b) == Some(*l)
+                                        && matches!(a, Operand::Const(Const::Int(k)) if *k >= 0)) =>
+                            {
+                                // Inductive non-negative step (`i = i + k`, `k >= 0`).
+                            }
+                            RValue::Binary(BinOp::BitAnd, a, b)
+                                if matches!(a, Operand::Const(Const::Int(m)) if (0..=i64::from(i32::MAX)).contains(m))
+                                    || matches!(b, Operand::Const(Const::Int(m)) if (0..=i64::from(i32::MAX)).contains(m)) =>
+                            {
+                                has_base = true;
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                saw_def && has_base
+            })();
+            visiting.remove(l);
+            ok
+        }
+        _ => false,
+    }
+}
+
+fn stmt_is_pure_for_bounds(kind: &StmtKind, base: LocalId, idx_local: Option<LocalId>) -> bool {
+    match kind {
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => true,
+        StmtKind::Assign(Place::Local(dst), rv) => {
+            if *dst == base || idx_local == Some(*dst) {
+                return false;
+            }
+            match rv {
+                RValue::Call { func: Callee::Intrinsic(..), .. } => true,
+                RValue::Call { .. }
+                | RValue::New { ctor: true, .. }
+                | RValue::NapiFrom(_)
+                | RValue::NapiInto(_)
+                | RValue::NapiCall(_)
+                | RValue::NapiNew(_)
+                | RValue::NapiExports(_) => false,
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_local_read_in_body(body: &Body, target: LocalId) -> bool {
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if statement_effects(&st.kind).0.contains(&target) {
+                return true;
+            }
+        }
+        if terminator_reads(&blk.term).contains(&target) {
+            return true;
+        }
+        if let Term::Call { dest: Some(p), .. } | Term::Await { dest: Some(p), .. } = &blk.term {
+            let reads_target = match p {
+                Place::Field { base, .. } | Place::Cell(base) => *base == target,
+                Place::Index { base, index } => *base == target || index.local() == Some(target),
+                Place::Local(_) | Place::Global(_) => false,
+            };
+            if reads_target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Elides redundant `index < len(base)` (and, when `index` is provably
+/// non-negative, the entire `0 <= index && index < len(base)`) outer bounds
+/// checks immediately dominating a `ts_array_unknown_at` read whose OOB arm
+/// simply yields `Const::Undef` and joins immediately after.
+///
+/// `ts_array_unknown_at` already checks `index < len(base)` and returns
+/// `undefined` (`Const::Undef`) when out of bounds, while `ts_array_unknown_next`
+/// only guards `position >= len`, so negative indices MUST remain guarded unless
+/// `index >= 0` is statically proven.
+fn elide_redundant_unknown_bounds(
+    body: &mut Body,
+    rewritten: &[(BlockId, usize, LocalId, Operand, LocalId)],
+) {
+    let preds = body.predecessors();
+    // Single-definition compiler-generated temporary locals holding `RValue::Len(arr)`
+    // (such as lengths hoisted to a loop preheader by `unswitch::hoist_invariant_lens`).
+    let mut single_temp_len: HashMap<LocalId, Option<LocalId>> = HashMap::default();
+    for blk in &body.blocks {
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Local(l), rv) = &st.kind {
+                let arr = match rv {
+                    RValue::Len(op) => operand_local_id(op),
+                    _ => None,
+                };
+                single_temp_len.entry(*l).and_modify(|e| *e = None).or_insert(arr);
+            }
+        }
+        if let Some(w) = terminator_writes(&blk.term) {
+            single_temp_len.insert(w, None);
+        }
+    }
+    single_temp_len.retain(|&l, arr| {
+        arr.is_some()
+            && !body.params.contains(&l)
+            && body.locals.get(l as usize).is_some_and(|d| d.is_temp && !d.boxed && !d.cell)
+    });
+    let mut folded_any = false;
+
+    for &(have_bb, stmt_idx, base, ref index, out_l) in rewritten {
+        if have_bb == ENTRY || body.blocks[have_bb as usize].catches {
+            continue;
+        }
+        let Some(out_decl) = body.locals.get(out_l as usize) else {
+            continue;
+        };
+        if !matches!(out_decl.ty, Ty::Unknown | Ty::Any) || out_decl.boxed || out_decl.cell {
+            continue;
+        }
+        let Some(have_preds) = preds.get(&have_bb) else {
+            continue;
+        };
+        if have_preds.len() != 1 {
+            continue;
+        }
+        let pred_bb = have_preds[0];
+        let Term::Goto(join_bb) = body.blocks[have_bb as usize].term else {
+            continue;
+        };
+        let have_only_read = body.blocks[have_bb as usize]
+            .stmts
+            .iter()
+            .enumerate()
+            .all(|(i, st)| i == stmt_idx || matches!(st.kind, StmtKind::StorageLive(_) | StmtKind::StorageDead(_)));
+        if !have_only_read {
+            continue;
+        }
+        let Term::If { cond, then, else_ } = &body.blocks[pred_bb as usize].term else {
+            continue;
+        };
+        if *then != have_bb {
+            continue;
+        }
+        let missing_bb = *else_;
+        let Some(cond_l) = operand_local_id(cond) else {
+            continue;
+        };
+        if missing_bb == ENTRY
+            || missing_bb == have_bb
+            || body.blocks[missing_bb as usize].catches
+            || preds.get(&missing_bb).is_none_or(|ps| ps.as_slice() != [pred_bb])
+            || !matches!(body.blocks[missing_bb as usize].term, Term::Goto(j) if j == join_bb)
+        {
+            continue;
+        }
+        let mut undef_assigns = 0usize;
+        let mut missing_ok = true;
+        for st in &body.blocks[missing_bb as usize].stmts {
+            match &st.kind {
+                StmtKind::Assign(Place::Local(ml), RValue::Use(Operand::Const(Const::Undef)))
+                    if *ml == out_l =>
+                {
+                    undef_assigns += 1;
+                }
+                StmtKind::StorageLive(ml) | StmtKind::StorageDead(ml) if *ml == out_l => {}
+                _ => {
+                    missing_ok = false;
+                    break;
+                }
+            }
+        }
+        if !missing_ok || undef_assigns != 1 {
+            continue;
+        }
+
+        // Map single-assignment locals inside `pred_bb` to their statement index.
+        let mut local_def: HashMap<LocalId, Option<usize>> = HashMap::default();
+        for (si, st) in body.blocks[pred_bb as usize].stmts.iter().enumerate() {
+            if let StmtKind::Assign(Place::Local(l), _) = &st.kind {
+                local_def.entry(*l).and_modify(|v| *v = None).or_insert(Some(si));
+            }
+        }
+        let def_idx = |l: LocalId| -> Option<usize> { local_def.get(&l).copied().flatten() };
+        let pred_stmts = &body.blocks[pred_bb as usize].stmts;
+
+        let is_below = |l: LocalId| -> Option<usize> {
+            let si = def_idx(l)?;
+            let StmtKind::Assign(Place::Local(_), rv) = &pred_stmts[si].kind else {
+                return None;
+            };
+            let ok = match rv {
+                RValue::Binary(BinOp::Ge, lhs, Operand::Const(Const::Int(0))) => {
+                    same_index_operand(lhs, index)
+                }
+                RValue::Binary(BinOp::Le, Operand::Const(Const::Int(0)), rhs) => {
+                    same_index_operand(rhs, index)
+                }
+                _ => false,
+            };
+            ok.then_some(si)
+        };
+        let is_above = |l: LocalId| -> Option<(usize, Option<(LocalId, usize)>)> {
+            let si = def_idx(l)?;
+            let StmtKind::Assign(Place::Local(_), rv) = &pred_stmts[si].kind else {
+                return None;
+            };
+            let len_l = match rv {
+                RValue::Binary(BinOp::Lt, lhs, rhs) if same_index_operand(lhs, index) => {
+                    operand_local_id(rhs)?
+                }
+                RValue::Binary(BinOp::Gt, lhs, rhs) if same_index_operand(rhs, index) => {
+                    operand_local_id(lhs)?
+                }
+                _ => return None,
+            };
+            if let Some(len_si) = def_idx(len_l) {
+                if len_si >= si {
+                    return None;
+                }
+                let ok = match &pred_stmts[len_si].kind {
+                    StmtKind::Assign(Place::Local(_), RValue::Len(arr_op)) => {
+                        operand_local_id(arr_op) == Some(base)
+                    }
+                    StmtKind::Assign(Place::Local(_), RValue::Use(op)) => {
+                        operand_local_id(op)
+                            .is_some_and(|h| single_temp_len.get(&h).copied().flatten() == Some(base))
+                    }
+                    _ => false,
+                };
+                ok.then_some((si, Some((len_l, len_si))))
+            } else if single_temp_len.get(&len_l).copied().flatten() == Some(base) {
+                Some((si, None))
+            } else {
+                None
+            }
+        };
+        type BoundsPair = (usize, LocalId, usize, LocalId, usize, Option<(LocalId, usize)>);
+        let match_pair = |l: LocalId| -> Option<BoundsPair> {
+            let pair_si = def_idx(l)?;
+            let StmtKind::Assign(Place::Local(_), RValue::Binary(BinOp::BitAnd, a, b)) =
+                &pred_stmts[pair_si].kind
+            else {
+                return None;
+            };
+            let (al, bl) = (operand_local_id(a)?, operand_local_id(b)?);
+            for (cand_below, cand_above) in [(al, bl), (bl, al)] {
+                if let (Some(below_si), Some((above_si, len_def))) =
+                    (is_below(cand_below), is_above(cand_above))
+                    && below_si < pair_si
+                    && above_si < pair_si
+                {
+                    return Some((pair_si, cand_below, below_si, cand_above, above_si, len_def));
+                }
+            }
+            None
+        };
+
+        enum BoundsMatch {
+            Pair {
+                cond_si: usize,
+                below_l: LocalId,
+                below_si: usize,
+                above_l: LocalId,
+                above_si: usize,
+                len_def: Option<(LocalId, usize)>,
+            },
+            PairAndExtra {
+                cond_si: usize,
+                inner_l: LocalId,
+                inner_si: usize,
+                below_l: LocalId,
+                below_si: usize,
+                above_l: LocalId,
+                above_si: usize,
+                len_def: Option<(LocalId, usize)>,
+                extra_op: Operand,
+            },
+            AboveOnly {
+                above_si: usize,
+                len_def: Option<(LocalId, usize)>,
+            },
+        }
+
+        let matched = if let Some((cond_si, below_l, below_si, above_l, above_si, len_def)) =
+            match_pair(cond_l)
+        {
+            Some(BoundsMatch::Pair { cond_si, below_l, below_si, above_l, above_si, len_def })
+        } else if let Some(cond_si) = def_idx(cond_l)
+            && let StmtKind::Assign(Place::Local(_), RValue::Binary(BinOp::BitAnd, a, b)) =
+                &pred_stmts[cond_si].kind
+        {
+            let mut found = None;
+            for (side, extra) in [(a, b), (b, a)] {
+                if let Some(inner_l) = operand_local_id(side)
+                    && let Some((inner_si, below_l, below_si, above_l, above_si, len_def)) =
+                        match_pair(inner_l)
+                    && inner_si < cond_si
+                {
+                    found = Some(BoundsMatch::PairAndExtra {
+                        cond_si,
+                        inner_l,
+                        inner_si,
+                        below_l,
+                        below_si,
+                        above_l,
+                        above_si,
+                        len_def,
+                        extra_op: extra.clone(),
+                    });
+                    break;
+                }
+            }
+            found
+        } else if let Some((above_si, len_def)) = is_above(cond_l) {
+            Some(BoundsMatch::AboveOnly { above_si, len_def })
+        } else {
+            None
+        };
+        let Some(matched) = matched else {
+            continue;
+        };
+
+        let earliest_si = match &matched {
+            BoundsMatch::Pair { below_si, above_si, len_def, .. }
+            | BoundsMatch::PairAndExtra { below_si, above_si, len_def, .. } => {
+                let mut e = (*below_si).min(*above_si);
+                if let Some((_, lsi)) = len_def {
+                    e = e.min(*lsi);
+                }
+                e
+            }
+            BoundsMatch::AboveOnly { above_si, len_def } => {
+                len_def.map_or(*above_si, |(_, lsi)| (*above_si).min(lsi))
+            }
+        };
+        let idx_local = operand_local_id(index);
+        if !pred_stmts[earliest_si..]
+            .iter()
+            .all(|st| stmt_is_pure_for_bounds(&st.kind, base, idx_local))
+        {
+            continue;
+        }
+
+        let non_neg = is_provably_non_negative(body, index);
+        let mut dead_candidates: Vec<(LocalId, usize)> = Vec::new();
+        match matched {
+            BoundsMatch::Pair { cond_si, below_l, below_si, above_l, above_si, len_def } => {
+                if non_neg {
+                    body.blocks[pred_bb as usize].term = Term::Goto(have_bb);
+                    folded_any = true;
+                    dead_candidates.extend([
+                        (cond_l, cond_si),
+                        (above_l, above_si),
+                        (below_l, below_si),
+                    ]);
+                } else {
+                    body.blocks[pred_bb as usize].term = Term::If {
+                        cond: Operand::Copy(Place::Local(below_l)),
+                        then: have_bb,
+                        else_: missing_bb,
+                    };
+                    dead_candidates.extend([(cond_l, cond_si), (above_l, above_si)]);
+                }
+                if let Some(ld) = len_def {
+                    dead_candidates.push(ld);
+                }
+            }
+            BoundsMatch::PairAndExtra {
+                cond_si,
+                inner_l,
+                inner_si,
+                below_l,
+                below_si,
+                above_l,
+                above_si,
+                len_def,
+                extra_op,
+            } => {
+                if non_neg {
+                    body.blocks[pred_bb as usize].term = Term::If {
+                        cond: extra_op,
+                        then: have_bb,
+                        else_: missing_bb,
+                    };
+                    dead_candidates.extend([
+                        (cond_l, cond_si),
+                        (inner_l, inner_si),
+                        (above_l, above_si),
+                        (below_l, below_si),
+                    ]);
+                } else {
+                    // Only rewrite `cond_l` in place if it is solely consumed by `pred_bb.term`.
+                    let mut other_reads = 0usize;
+                    for (bi, blk) in body.blocks.iter().enumerate() {
+                        for st in &blk.stmts {
+                            other_reads += statement_effects(&st.kind)
+                                .0
+                                .into_iter()
+                                .filter(|&r| r == cond_l)
+                                .count();
+                        }
+                        if bi as BlockId != pred_bb {
+                            other_reads += terminator_reads(&blk.term)
+                                .into_iter()
+                                .filter(|&r| r == cond_l)
+                                .count();
+                        }
+                    }
+                    if other_reads != 0 {
+                        continue;
+                    }
+                    if let StmtKind::Assign(_, rv) = &mut body.blocks[pred_bb as usize].stmts[cond_si].kind {
+                        *rv = RValue::Binary(
+                            BinOp::BitAnd,
+                            Operand::Copy(Place::Local(below_l)),
+                            extra_op,
+                        );
+                    }
+                    dead_candidates.extend([(inner_l, inner_si), (above_l, above_si)]);
+                }
+                if let Some(ld) = len_def {
+                    dead_candidates.push(ld);
+                }
+            }
+            BoundsMatch::AboveOnly { above_si, len_def } => {
+                if !non_neg {
+                    continue;
+                }
+                body.blocks[pred_bb as usize].term = Term::Goto(have_bb);
+                folded_any = true;
+                dead_candidates.push((cond_l, above_si));
+                if let Some(ld) = len_def {
+                    dead_candidates.push(ld);
+                }
+            }
+        }
+
+        // Remove dead temporaries in strictly descending statement order so earlier indices stay valid.
+        dead_candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+        dead_candidates.dedup_by_key(|x| x.1);
+        for (cand_l, cand_si) in dead_candidates {
+            if body.params.contains(&cand_l) {
+                continue;
+            }
+            let Some(d) = body.locals.get(cand_l as usize) else {
+                continue;
+            };
+            if d.boxed || d.cell {
+                continue;
+            }
+            if !is_local_read_in_body(body, cand_l) {
+                body.blocks[pred_bb as usize].stmts.remove(cand_si);
+            }
+        }
+    }
+
+    if folded_any {
+        clear_unreachable(body);
     }
 }
 
@@ -6444,7 +7008,7 @@ pub(crate) fn natural_loops(body: &Body) -> Vec<(BlockId, HashSet<BlockId>)> {
     loops
 }
 
-fn redirect_normal(t: &mut Term, from: BlockId, to: BlockId) {
+pub(crate) fn redirect_normal(t: &mut Term, from: BlockId, to: BlockId) {
     let swap = |b: &mut BlockId| {
         if *b == from {
             *b = to;
@@ -6881,4 +7445,128 @@ where
     }
     bodies.extend(slots.into_iter().map(|b| b.expect("every body restored")));
     outs.into_iter().map(|r| r.expect("every result produced")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local(id: LocalId) -> Operand {
+        Operand::Copy(Place::Local(id))
+    }
+
+    fn assign(body: &mut Body, bb: BlockId, to: LocalId, rv: RValue) {
+        body.blocks[bb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(to), rv),
+            Span::default(),
+        ));
+    }
+
+    #[test]
+    fn ask_widened_arrays_elides_full_bounds_check_for_non_negative_loop_index() {
+        let mut body = Body::new("widened_loop".into(), (Ty::Unknown, Repr::F64));
+        let arr = body.new_local(Ty::Array(Arc::new(Ty::Unknown)), Repr::F64, None);
+        let n = body.new_local(Ty::Num, Repr::Int, None);
+        let i = body.new_local(Ty::Num, Repr::Int, None);
+        let more = body.new_temp(Ty::Bool, Repr::Int);
+        let len = body.new_temp(Ty::Num, Repr::Int);
+        let below = body.new_temp(Ty::Bool, Repr::Int);
+        let above = body.new_temp(Ty::Bool, Repr::Int);
+        let in_range = body.new_temp(Ty::Bool, Repr::Int);
+        let out = body.new_temp(Ty::Unknown, Repr::F64);
+        body.params.extend([arr, n]);
+        for _ in 0..7 {
+            body.new_block();
+        }
+        assign(&mut body, 0, i, RValue::Use(Operand::Const(Const::Int(0))));
+        assign(&mut body, 0, out, RValue::Use(Operand::Const(Const::Undef)));
+        body.blocks[0].term = Term::Goto(1);
+
+        assign(&mut body, 1, more, RValue::Binary(BinOp::Lt, local(i), local(n)));
+        body.blocks[1].term = Term::If { cond: local(more), then: 2, else_: 6 };
+
+        assign(&mut body, 2, len, RValue::Len(local(arr)));
+        assign(&mut body, 2, below, RValue::Binary(BinOp::Ge, local(i), Operand::Const(Const::Int(0))));
+        assign(&mut body, 2, above, RValue::Binary(BinOp::Lt, local(i), local(len)));
+        assign(&mut body, 2, in_range, RValue::Binary(BinOp::BitAnd, local(below), local(above)));
+        body.blocks[2].term = Term::If { cond: local(in_range), then: 3, else_: 4 };
+
+        assign(
+            &mut body,
+            3,
+            out,
+            RValue::Load(Place::Index { base: arr, index: Box::new(local(i)) }),
+        );
+        body.blocks[3].term = Term::Goto(5);
+
+        assign(&mut body, 4, out, RValue::Use(Operand::Const(Const::Undef)));
+        body.blocks[4].term = Term::Goto(5);
+
+        assign(&mut body, 5, i, RValue::Binary(BinOp::Add, local(i), Operand::Const(Const::Int(1))));
+        body.blocks[5].term = Term::Goto(1);
+
+        body.blocks[6].term = Term::Return(Some(local(out)));
+
+        assert!(crate::verify::verify(&body).is_ok());
+        ask_widened_arrays(&mut body);
+        assert!(crate::verify::verify(&body).is_ok());
+        assert!(matches!(body.blocks[2].term, Term::Goto(3)));
+        assert!(body.blocks[2].stmts.is_empty(), "redundant Len and bounds checks must be removed");
+        assert!(body.blocks[4].stmts.is_empty(), "unreachable missing arm must be cleared");
+        assert!(matches!(
+            &body.blocks[3].stmts[0].kind,
+            StmtKind::Assign(
+                Place::Local(l),
+                RValue::Call { func: Callee::Runtime("ts_array_unknown_at"), .. }
+            ) if *l == out
+        ));
+    }
+
+    #[test]
+    fn ask_widened_arrays_keeps_negative_guard_for_unknown_index_but_drops_len() {
+        let mut body = Body::new("widened_param_idx".into(), (Ty::Unknown, Repr::F64));
+        let arr = body.new_local(Ty::Array(Arc::new(Ty::Unknown)), Repr::F64, None);
+        let idx = body.new_local(Ty::Num, Repr::Int, None);
+        let len = body.new_temp(Ty::Num, Repr::Int);
+        let below = body.new_temp(Ty::Bool, Repr::Int);
+        let above = body.new_temp(Ty::Bool, Repr::Int);
+        let in_range = body.new_temp(Ty::Bool, Repr::Int);
+        let out = body.new_temp(Ty::Unknown, Repr::F64);
+        body.params.extend([arr, idx]);
+        for _ in 0..4 {
+            body.new_block();
+        }
+        assign(&mut body, 0, len, RValue::Len(local(arr)));
+        assign(&mut body, 0, below, RValue::Binary(BinOp::Ge, local(idx), Operand::Const(Const::Int(0))));
+        assign(&mut body, 0, above, RValue::Binary(BinOp::Lt, local(idx), local(len)));
+        assign(&mut body, 0, in_range, RValue::Binary(BinOp::BitAnd, local(below), local(above)));
+        body.blocks[0].term = Term::If { cond: local(in_range), then: 1, else_: 2 };
+
+        assign(
+            &mut body,
+            1,
+            out,
+            RValue::Load(Place::Index { base: arr, index: Box::new(local(idx)) }),
+        );
+        body.blocks[1].term = Term::Goto(3);
+
+        assign(&mut body, 2, out, RValue::Use(Operand::Const(Const::Undef)));
+        body.blocks[2].term = Term::Goto(3);
+
+        body.blocks[3].term = Term::Return(Some(local(out)));
+
+        assert!(crate::verify::verify(&body).is_ok());
+        ask_widened_arrays(&mut body);
+        assert!(crate::verify::verify(&body).is_ok());
+        // Must still guard `idx >= 0`, but `Len` and `above` must be gone.
+        assert!(matches!(
+            &body.blocks[0].term,
+            Term::If { cond: Operand::Copy(Place::Local(c)), then: 1, else_: 2 } if *c == below
+        ));
+        assert_eq!(body.blocks[0].stmts.len(), 1);
+        assert!(matches!(
+            &body.blocks[0].stmts[0].kind,
+            StmtKind::Assign(Place::Local(l), RValue::Binary(BinOp::Ge, ..)) if *l == below
+        ));
+    }
 }

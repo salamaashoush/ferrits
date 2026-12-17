@@ -1725,14 +1725,14 @@ enum { TS_MAP_KEY_NUM = 0, TS_MAP_KEY_STR = 1, TS_MAP_KEY_OBJ = 2 };
 // that is always empty, so every probe misses through the same loop with no
 // test in front of it.
 //
-// The inline room holds two entries and two inline symbol slots (200 bytes
-// total for `TsMap`, fitting cleanly in the bump size classes): every 1-2 key
+// The inline room holds six entries and two inline symbol slots (328 bytes
+// total for `TsMap`, fitting cleanly in the bump size classes): every 1-6 key
 // object or dictionary stays in zero-hash linear mode (`index == map_no_index`)
 // with zero `map_block` or side-table allocations and zero separate frees,
-// while past two the entries start at eight and the index at eight and both
+// while past six the entries start at eight and the index at eight and both
 // double from there. The probe is the same loop either way, so a table of a
 // thousand keys pays nothing for the small ones.
-#define TS_MAP_INLINE 2
+#define TS_MAP_INLINE 6
 #define TS_MAP_FIRST 8
 #define TS_MAP_INLINE_SYMS 2
 static uint32_t map_no_index[1];

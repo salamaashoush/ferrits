@@ -2947,9 +2947,28 @@ impl<'a> Builder<'a> {
                 // Phase 7b: interface view candidates.
                 resolve_view(dty).map(DescTarget::View)
             };
-            self.live_described_ids()
+            let mut out: Vec<(i64, Option<DescTarget>)> = self
+                .live_described_ids()
                 .map(|(id, dty)| (id, resolve_desc(dty)))
-                .collect()
+                .collect();
+            if fn_props_view.is_some() && self.live_descs_filter.is_some() {
+                let seen: HashSet<i64> = out.iter().map(|(id, _)| *id).collect();
+                for (i, dty) in self
+                    .described_ids_slice()
+                    .iter()
+                    .chain(self.fresh_descs.iter())
+                    .enumerate()
+                {
+                    let id = i as i64;
+                    if !seen.contains(&id)
+                        && matches!(dty, Ty::Fn(_))
+                        && let Some(target @ DescTarget::FnPropsView(_, None)) = resolve_desc(dty)
+                    {
+                        out.push((id, Some(target)));
+                    }
+                }
+            }
+            out
         } else {
             Vec::new()
         };
@@ -3457,15 +3476,15 @@ impl<'a> Builder<'a> {
                     }
                     DescTarget::FnPropsView(view, fallback) => {
                         let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
-                        let raw_fn = self.into_temp(
-                            RValue::SumGet {
-                                value: value.clone(),
-                                ty: fn_ty.clone(),
-                                slot: crate::ty::SumSlot::Desc,
-                            },
-                            fn_ty,
-                            Repr::F64,
-                        );
+                        let raw_rv = RValue::SumGet {
+                            value: value.clone(),
+                            ty: fn_ty.clone(),
+                            slot: crate::ty::SumSlot::Desc,
+                        };
+                        let raw_fn = match value.local() {
+                            Some(vl) => self.borrow_temp(raw_rv, fn_ty, Repr::F64, vl),
+                            None => self.into_temp(raw_rv, fn_ty, Repr::F64),
+                        };
                         let has_props = self.rt_call("ts_fn_has_properties", vec![raw_fn], Ty::Bool, Repr::Int);
                         let has_props = self.into_temp(has_props, Ty::Bool, Repr::Int);
                         let yes_bb = fn_props_yes.get_or_insert_with(|| (self.fresh(), view)).0;
@@ -3645,8 +3664,24 @@ impl<'a> Builder<'a> {
             }
             if let Some((yes_bb, view)) = fn_props_yes {
                 self.start(yes_bb);
-                let (rv, iface_ty, iface_r) = self.unbox_interface(value.clone(), &Ty::Unknown, view, Repr::F64);
-                let (rv, _, _) = self.convert(rv, iface_ty, iface_r, want, wr);
+                let iface = Ty::Iface(view);
+                let (rv, _, _) =
+                    self.witness(RValue::Use(value.clone()), Ty::Unknown, Repr::F64, view, &iface, Repr::F64);
+                let rv = if !want.is_opt()
+                    && let Some((iface_slot, iface_tag)) = self.a.slot_of(want, &iface)
+                    && !matches!(iface_slot, crate::ty::SumSlot::Desc)
+                {
+                    let iface_op = self.materialise(rv, iface, Repr::F64);
+                    RValue::SumNew {
+                        value: iface_op,
+                        slot: iface_slot,
+                        tag: iface_tag,
+                        desc: None,
+                        on_stack: false,
+                    }
+                } else {
+                    self.convert(rv, iface, Repr::F64, want, wr).0
+                };
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
             }

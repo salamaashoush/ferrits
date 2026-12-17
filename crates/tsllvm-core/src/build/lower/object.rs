@@ -3148,6 +3148,35 @@ impl<'a> Builder<'a> {
                 }
             }
             Ty::Dict(_) => self.rt_call("ts_record_keys", vec![o.clone()], names.clone(), Repr::F64),
+            Ty::Module(crate::loader::Dep::Builtin("globalThis")) => {
+                let rec = self.global_record(&Ty::Unknown)?;
+                self.rt_call("ts_record_keys", vec![rec], names.clone(), Repr::F64)
+            }
+            Ty::Module(crate::loader::Dep::Builtin(module)) => {
+                let mut seen: HashSet<&str> = HashSet::default();
+                let mut items: Vec<Operand> = Vec::new();
+                for m in crate::api::all().filter(|m| m.surface == *module && !m.is_setter) {
+                    if !m.name.starts_with("@@") && seen.insert(m.name) {
+                        items.push(Operand::Const(Const::Str(self.intern(m.name))));
+                    }
+                }
+                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false }
+            }
+            Ty::Module(crate::loader::Dep::File(f))
+            | Ty::Module(crate::loader::Dep::Napi(_, f)) => {
+                let mut keys: Vec<String> = self
+                    .a
+                    .exports
+                    .get(*f as usize)
+                    .map(|e| e.keys().filter(|k| !k.starts_with("@@")).cloned().collect())
+                    .unwrap_or_default();
+                keys.sort();
+                let items: Vec<Operand> = keys
+                    .into_iter()
+                    .map(|k| Operand::Const(Const::Str(self.intern(&k))))
+                    .collect();
+                RValue::Array { elem: Ty::Str, elem_repr: Repr::F64, items, on_stack: false }
+            }
             // An array's own properties are its indices, as strings, and so
             // are a typed array's, a tuple's and a string's.
             Ty::Array(_) | Ty::TypedArray(_) | Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => {

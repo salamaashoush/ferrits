@@ -2821,19 +2821,124 @@ fn rc_alias_source(locals: &[LocalDecl], to: LocalId, rv: &RValue) -> Option<Loc
     Some(from)
 }
 
+/// Compute which `drop_flag` boolean locals are provably `true` at entry to
+/// each basic block (`known_true_in[bb][flag_idx]`).
+///
+/// Only runs when at least one local in `body` carries a `drop_flag`.
+fn drop_flag_must_true_in(body: &Body) -> (HashMap<LocalId, usize>, Vec<Vec<bool>>) {
+    let mut flag_index: HashMap<LocalId, usize> = HashMap::default();
+    for d in &body.locals {
+        if let Some(f) = d.drop_flag {
+            let next = flag_index.len();
+            flag_index.entry(f).or_insert(next);
+        }
+    }
+    let nflags = flag_index.len();
+    if nflags == 0 {
+        return (flag_index, Vec::new());
+    }
+    let nblocks = body.blocks.len();
+    let rpo = body.rpo();
+    let mut reachable = vec![false; nblocks];
+    for &bb in &rpo {
+        if let Some(slot) = reachable.get_mut(bb as usize) {
+            *slot = true;
+        }
+    }
+    let preds = body.predecessors();
+    let mut in_true = vec![vec![true; nflags]; nblocks];
+    let mut out_true = vec![vec![true; nflags]; nblocks];
+    for b in 0..nblocks {
+        if b == ENTRY as usize || !reachable[b] {
+            in_true[b].fill(false);
+        }
+        if !reachable[b] {
+            out_true[b].fill(false);
+        }
+    }
+    let transfer = |blk: &Block, mut state: Vec<bool>| -> Vec<bool> {
+        for st in &blk.stmts {
+            match &st.kind {
+                StmtKind::Assign(Place::Local(l), rv) => {
+                    if let Some(&fi) = flag_index.get(l) {
+                        state[fi] = matches!(rv, RValue::Use(Operand::Const(Const::Bool(true))));
+                    }
+                }
+                StmtKind::StorageDead(l) => {
+                    if let Some(&fi) = flag_index.get(l) {
+                        state[fi] = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(l) = terminator_writes(&blk.term)
+            && let Some(&fi) = flag_index.get(&l)
+        {
+            state[fi] = false;
+        }
+        state
+    };
+    loop {
+        let mut changed = false;
+        for &bb in &rpo {
+            let b = bb as usize;
+            let new_in = if bb == ENTRY {
+                vec![false; nflags]
+            } else {
+                let mut acc = vec![true; nflags];
+                let mut any_pred = false;
+                if let Some(ps) = preds.get(&bb) {
+                    for &p in ps {
+                        if reachable.get(p as usize).copied().unwrap_or(false) {
+                            any_pred = true;
+                            for k in 0..nflags {
+                                acc[k] &= out_true[p as usize][k];
+                            }
+                        }
+                    }
+                }
+                if !any_pred {
+                    acc.fill(false);
+                }
+                acc
+            };
+            let new_out = transfer(&body.blocks[b], new_in.clone());
+            if new_in != in_true[b] || new_out != out_true[b] {
+                in_true[b] = new_in;
+                out_true[b] = new_out;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (flag_index, in_true)
+}
+
 /// An increment the same block gives back before anything could look at the
 /// count: a constructor inlined into its `new` takes `this` for its body and
 /// releases it at the end, or a `yield` / witness construction hands an owned
 /// local's reference over instead of bumping and immediately dropping it.
+///
+/// For a `drop_flag`-guarded local `x`, `emit` retains unconditionally on
+/// `Dup(x)` and releases conditionally on `Drop(x)` (`if (flag) drop(x)`)
+/// without modifying `flag`; when `flag` is provably `true` from `Dup(x)`
+/// through `Drop(x)`, the pair cancels cleanly as well.
 fn coalesce(body: &mut Body, report: &mut Report) {
+    let (flag_index, known_true_in) = drop_flag_must_true_in(body);
+    let has_drop_flag = !flag_index.is_empty();
     let locals = &body.locals;
-    for block in &mut body.blocks {
+    for (bb_idx, block) in body.blocks.iter_mut().enumerate() {
         let len = block.stmts.len();
         if len < 2 {
             continue;
         }
         let mut dead = vec![false; len];
         let mut any_dead = false;
+        let mut flag_true =
+            if has_drop_flag { known_true_in[bb_idx].clone() } else { Vec::new() };
         // Per-block equivalence groups of locals currently holding the same
         // underlying RC allocation (via `Use`, non-`bigint` `SumNew(Ptr)`, or
         // `SumRetag`). Invalidated whenever any member is overwritten.
@@ -2851,6 +2956,9 @@ fn coalesce(body: &mut Body, report: &mut Report) {
             match &block.stmts[i].kind {
                 StmtKind::Assign(Place::Local(to), rv) => {
                     let to = *to;
+                    if let Some(&fi) = flag_index.get(&to) {
+                        flag_true[fi] = matches!(rv, RValue::Use(Operand::Const(Const::Bool(true))));
+                    }
                     unbind(to, &mut group_of, &mut groups);
                     if let Some(from) = rc_alias_source(locals, to, rv) {
                         if let Some(&g) = group_of.get(&from) {
@@ -2866,21 +2974,34 @@ fn coalesce(body: &mut Body, report: &mut Report) {
                     continue;
                 }
                 StmtKind::StorageDead(l) => {
+                    if let Some(&fi) = flag_index.get(l) {
+                        flag_true[fi] = false;
+                    }
                     unbind(*l, &mut group_of, &mut groups);
                     continue;
                 }
                 StmtKind::Dup(Operand::Copy(Place::Local(first)) | Operand::Move(Place::Local(first))) => {
                     let first = *first;
-                    if locals
-                        .get(first as usize)
-                        .is_none_or(|d| d.on_stack || d.drop_flag.is_some())
+                    let Some(first_decl) = locals.get(first as usize) else {
+                        continue;
+                    };
+                    if first_decl.on_stack {
+                        continue;
+                    }
+                    let drop_flag = first_decl.drop_flag;
+                    if let Some(flag) = drop_flag
+                        && !flag_index.get(&flag).is_some_and(|&fi| flag_true[fi])
                     {
                         continue;
                     }
-                    let is_region = matches!(locals[first as usize].ty, Ty::Region);
-                    let mut aliases = match group_of.get(&first) {
-                        Some(&g) => groups[g].clone(),
-                        None => vec![first],
+                    let is_region = matches!(first_decl.ty, Ty::Region);
+                    let mut aliases = if drop_flag.is_some() {
+                        vec![first]
+                    } else {
+                        match group_of.get(&first) {
+                            Some(&g) => groups[g].clone(),
+                            None => vec![first],
+                        }
                     };
                     let mut seen_other_drop = false;
                     let mut end = None;
@@ -2904,9 +3025,12 @@ fn coalesce(body: &mut Body, report: &mut Report) {
                             {
                                 seen_other_drop = true;
                             }
+                            StmtKind::StorageDead(l) if drop_flag == Some(*l) => break,
                             StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                            StmtKind::Assign(Place::Local(d), _) if drop_flag == Some(*d) => break,
                             StmtKind::Assign(Place::Local(to), rv)
-                                if !seen_other_drop
+                                if drop_flag.is_none()
+                                    && !seen_other_drop
                                     && rc_alias_source(locals, *to, rv)
                                         .is_some_and(|from| aliases.contains(&from)) =>
                             {
@@ -3511,5 +3635,93 @@ mod tests {
         assert!(has_load_old, "must load overwritten payload before cell store");
         assert!(has_drop_old, "must drop overwritten payload after cell store");
         assert!(report.drops >= 1);
+    }
+
+    #[test]
+    fn coalesce_cancels_drop_flag_pair_when_flag_provably_true() {
+        // Cross-block + same-block: `bb0` sets `flag = true` and jumps to `bb1`,
+        // which does `Dup(x); bits = ToBits(x); Drop(x)`. `flag` is provably true
+        // across the pair, so `Dup(x)` + `Drop(x)` cancels cleanly.
+        let mut body = Body::new("yield_drop_flag_true".into(), (Ty::Void, Repr::Int));
+        let x = body.new_local(Ty::Iface(1), Repr::F64, None);
+        let flag = body.new_local(Ty::Bool, Repr::Int, None);
+        let bits = body.new_local(Ty::Num, Repr::Int, None);
+        body.locals[x as usize].drop_flag = Some(flag);
+
+        let bb0 = body.new_block();
+        let bb1 = body.new_block();
+        body.blocks[bb0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(flag), RValue::Use(Operand::Const(Const::Bool(true)))),
+            Span::default(),
+        ));
+        body.blocks[bb0 as usize].term = Term::Goto(bb1);
+        body.blocks[bb1 as usize].stmts.extend([
+            Stmt::new(StmtKind::Dup(Operand::Copy(Place::Local(x))), Span::default()),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(bits), RValue::ToBits(Operand::Copy(Place::Local(x)))),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(x))), Span::default()),
+        ]);
+        body.blocks[bb1 as usize].term = Term::Return(None);
+
+        let mut report = Report { dups: 1, drops: 1, cancelled: 0, broke_trust: false };
+        coalesce(&mut body, &mut report);
+
+        assert_eq!(report.dups, 0);
+        assert_eq!(report.drops, 0);
+        assert_eq!(report.cancelled, 1);
+        assert_eq!(body.blocks[bb1 as usize].stmts.len(), 1);
+        assert!(matches!(
+            body.blocks[bb1 as usize].stmts[0].kind,
+            StmtKind::Assign(Place::Local(l), RValue::ToBits(_)) if l == bits
+        ));
+    }
+
+    #[test]
+    fn coalesce_keeps_drop_flag_pair_when_flag_may_be_false() {
+        // When `flag` is only true on one branch reaching `bb_join`, `Drop(x)`
+        // may be a no-op at runtime while `Dup(x)` is unconditional — must NOT cancel.
+        let mut body = Body::new("yield_drop_flag_maybe_false".into(), (Ty::Void, Repr::Int));
+        let cond = body.new_local(Ty::Bool, Repr::Int, None);
+        let x = body.new_local(Ty::Iface(1), Repr::F64, None);
+        let flag = body.new_local(Ty::Bool, Repr::Int, None);
+        let bits = body.new_local(Ty::Num, Repr::Int, None);
+        body.params.push(cond);
+        body.locals[x as usize].drop_flag = Some(flag);
+
+        let bb0 = body.new_block();
+        let bb_t = body.new_block();
+        let bb_f = body.new_block();
+        let bb_join = body.new_block();
+        body.blocks[bb0 as usize].term =
+            Term::If { cond: Operand::Copy(Place::Local(cond)), then: bb_t, else_: bb_f };
+        body.blocks[bb_t as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(flag), RValue::Use(Operand::Const(Const::Bool(true)))),
+            Span::default(),
+        ));
+        body.blocks[bb_t as usize].term = Term::Goto(bb_join);
+        body.blocks[bb_f as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(flag), RValue::Use(Operand::Const(Const::Bool(false)))),
+            Span::default(),
+        ));
+        body.blocks[bb_f as usize].term = Term::Goto(bb_join);
+        body.blocks[bb_join as usize].stmts.extend([
+            Stmt::new(StmtKind::Dup(Operand::Copy(Place::Local(x))), Span::default()),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(bits), RValue::ToBits(Operand::Copy(Place::Local(x)))),
+                Span::default(),
+            ),
+            Stmt::new(StmtKind::Drop(Operand::Copy(Place::Local(x))), Span::default()),
+        ]);
+        body.blocks[bb_join as usize].term = Term::Return(None);
+
+        let mut report = Report { dups: 1, drops: 1, cancelled: 0, broke_trust: false };
+        coalesce(&mut body, &mut report);
+
+        assert_eq!(report.dups, 1);
+        assert_eq!(report.drops, 1);
+        assert_eq!(report.cancelled, 0);
+        assert_eq!(body.blocks[bb_join as usize].stmts.len(), 3);
     }
 }

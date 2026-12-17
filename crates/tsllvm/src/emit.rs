@@ -230,6 +230,10 @@ pub struct Emitter<'a> {
     /// Emit compact single-call releases instead of multi-block inline RC fast
     /// paths while inside cold/small bodies, drop helpers, and unwind pads.
     compact_rc: bool,
+    /// True while emitting outlined `ts.desc.get.*` property getters, so
+    /// `@ts.dup.Unknown` retains still keep the 2-instruction inline-number /
+    /// null fast-skip even though `b.small` sets `compact_rc`.
+    in_desc_get: bool,
     /// Polymorphic class virtual drop helpers (`@ts.vdrop.C.<class>`).
     vdrops: BTreeSet<String>,
     /// The types a described `unknown` box holds anywhere in this program, in
@@ -551,6 +555,7 @@ impl<'a> Emitter<'a> {
             live_builtins: None,
             live_descs: None,
             compact_rc: false,
+            in_desc_get: false,
             vdrops: BTreeSet::new(),
             desc_types: Arc::from([]),
             layout_to_desc: Arc::from([]),
@@ -2437,6 +2442,7 @@ impl<'a> Emitter<'a> {
             live_builtins: self.live_builtins.clone(),
             live_descs: self.live_descs.clone(),
             compact_rc: self.compact_rc,
+            in_desc_get: self.in_desc_get,
             vdrops: BTreeSet::new(),
             desc_types: Arc::clone(&self.desc_types),
             layout_to_desc: Arc::clone(&self.layout_to_desc),
@@ -2590,7 +2596,7 @@ impl<'a> Emitter<'a> {
         self.body.clear();
         self.frame_allocas.clear();
         self.frozen_payloads.clear();
-        self.plain_unk_arrays = compute_plain_unk_arrays(b);
+        self.plain_unk_arrays = compute_plain_unk_arrays(b, self.a.target.ptr_bytes);
         self.tmp = 0;
 
         let params: Vec<String> = if b.is_entry {
@@ -2975,6 +2981,8 @@ impl<'a> Emitter<'a> {
                 || bare_name.ends_with(".unwrap")
                 || bare_name.contains(".slot."));
         let large_body = b.blocks.len() >= 512;
+        let prev_desc_get = self.in_desc_get;
+        self.in_desc_get = bare_name.starts_with("ts.desc.get.");
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
             if !reachable.contains(&id)
@@ -3010,6 +3018,7 @@ impl<'a> Emitter<'a> {
             self.compact_rc = prev_compact;
             let _ = fast;
         }
+        self.in_desc_get = prev_desc_get;
         for a in std::mem::take(&mut self.frame_allocas) {
             let _ = writeln!(entry, "  {a}");
         }
@@ -3684,9 +3693,13 @@ impl<'a> Emitter<'a> {
         out.push_str("  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  %k = load i32, ptr %kp\n");
         out.push_str("  %kind = and i32 %k, 255\n  %id0 = lshr i32 %k, 8\n  %id = and i32 %id0, 524287\n");
         let _ = write!(out, "  %isw = icmp eq i32 %kind, {TS_OBJ_IFACE}\n  br i1 %isw, label %wit, label %lay\n");
+        let base_kind = TS_OBJ_IFACE | (view << 8);
+        let traced_view = self.cyclic.is_traced_iface(view);
+        let iface_kind = base_kind | if traced_view { TS_TRACED } else { 0 };
         let mut blocks = String::new();
         let mut phis: Vec<String> = vec![format!("[@{}, %none]", crate::mir::absent_witness(view))];
         let mut obj_phis: Vec<String> = vec!["[null, %none]".to_string()];
+        let mut kind_phis: Vec<String> = vec![format!("[{base_kind}, %none]")];
         let mut wit_arms: Vec<String> = Vec::new();
         let mut lay_arms: Vec<String> = Vec::new();
         for (n, arm) in arms.iter().enumerate() {
@@ -3698,7 +3711,36 @@ impl<'a> Emitter<'a> {
                 lay_arms.push(format!("i32 {}, label %{label}", arm.id));
                 obj_phis.push(format!("[%lay.obj, %{label}]"));
             }
-            let _ = write!(blocks, "{label}:\n  br label %make\n");
+            if traced_view {
+                let table = self.witnesses.get(&arm.table);
+                if table.is_some_and(|t| self.cyclic.traced_child(&t.receiver).is_none()) {
+                    let _ = write!(blocks, "{label}:\n  br label %make\n");
+                    kind_phis.push(format!("[{base_kind}, %{label}]"));
+                } else if arm.is_view {
+                    // An existing heap `TsIface` only has `TS_TRACED == 0` when its
+                    // payload is provably permanently acyclic; guard against stack
+                    // witnesses (`rc == 0`) whose header omits `TS_TRACED`.
+                    let _ = write!(
+                        blocks,
+                        "{label}:\n  %{label}.rcp = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}\n  %{label}.rc = load i32, ptr %{label}.rcp\n  %{label}.stk = icmp eq i32 %{label}.rc, 0\n  %{label}.tr0 = and i32 %k, {TS_TRACED}\n  %{label}.tr = select i1 %{label}.stk, i32 {TS_TRACED}, i32 %{label}.tr0\n  %{label}.kind = or i32 {base_kind}, %{label}.tr\n  br label %make\n"
+                    );
+                    kind_phis.push(format!("[%{label}.kind, %{label}]"));
+                } else if table.is_some_and(|t| self.is_immutable_iface_receiver(&t.receiver)) {
+                    // Immutable plain layouts never mutate after construction, so
+                    // copying their `TS_TRACED` bit (with the stack guard) is sound.
+                    let _ = write!(
+                        blocks,
+                        "{label}:\n  %{label}.rcp = getelementptr inbounds i8, ptr %lay.obj, i64 -{TS_HDR}\n  %{label}.rc = load i32, ptr %{label}.rcp\n  %{label}.stk = icmp eq i32 %{label}.rc, 0\n  %{label}.tr0 = and i32 %lay.k, {TS_TRACED}\n  %{label}.tr = select i1 %{label}.stk, i32 {TS_TRACED}, i32 %{label}.tr0\n  %{label}.kind = or i32 {base_kind}, %{label}.tr\n  br label %make\n"
+                    );
+                    kind_phis.push(format!("[%{label}.kind, %{label}]"));
+                } else {
+                    // Mutable lazy plain objects MUST keep `TS_TRACED` on the witness.
+                    let _ = write!(blocks, "{label}:\n  br label %make\n");
+                    kind_phis.push(format!("[{iface_kind}, %{label}]"));
+                }
+            } else {
+                let _ = write!(blocks, "{label}:\n  br label %make\n");
+            }
             phis.push(format!("[@{}, %{label}]", arm.table));
         }
         let _ = write!(out,
@@ -3710,9 +3752,6 @@ impl<'a> Emitter<'a> {
         let _ = write!(out,
             "unwrap:\n  %ukind = call i32 @ts_iface_unwrap(ptr %p, ptr %slot)\n  %inner = load ptr, ptr %slot\n  %iplain = icmp eq i32 %ukind, 1\n  br i1 %iplain, label %unwrap.lay, label {non_plain_label}\nunwrap.lay:\n  %ikp = getelementptr inbounds i8, ptr %inner, i64 -4\n  %ik = load i32, ptr %ikp\n  %iid0 = lshr i32 %ik, 8\n  %iid = and i32 %iid0, 524287\n  br label %lay\n"
         );
-        let iface_kind = TS_OBJ_IFACE
-            | (view << 8)
-            | if self.cyclic.is_traced_iface(view) { TS_TRACED } else { 0 };
         if has_rec {
             let _ = write!(out,
                 "unwrap.chk_rec:\n  %irec = icmp eq i32 %ukind, 2\n  br i1 %irec, label %unwrap.rec, label {miss_label}\nunwrap.rec:\n  call void @ts_map_dup(ptr %inner)\n  %rw = call ptr @ts_alloc_raw(i64 {}, i32 {})\n  store ptr %inner, ptr %rw\n  %rtp = getelementptr inbounds %TsIface, ptr %rw, i32 0, i32 1\n  store ptr @{rec_sym}, ptr %rtp\n  ret ptr %rw\n",
@@ -3725,10 +3764,17 @@ impl<'a> Emitter<'a> {
             let counted = self.unknown_counted_tag();
             if !self.rc_check && counted < 8 {
                 let cmp = if self.num_inline() { "icmp sgt" } else { "icmp ne" };
+                let (unk_kind_sel, unk_kind_arg) = if traced_view {
+                    (
+                        format!("  %ukind_alloc = select i1 %uneed, i32 {iface_kind}, i32 {base_kind}\n"),
+                        "%ukind_alloc".to_string(),
+                    )
+                } else {
+                    (String::new(), base_kind.to_string())
+                };
                 let _ = write!(out,
-                    "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %missing\nunwrap.unk:\n  %ucnt = icmp uge i64 %ptag, {counted}\n  %uptr = {cmp} i64 %pi, 0\n  %uneed = and i1 %uptr, %ucnt\n  br i1 %uneed, label %unwrap.unk.dup, label %unwrap.unk.alloc\nunwrap.unk.dup:\n  call void @{dup}(ptr %p)\n  br label %unwrap.unk.alloc\nunwrap.unk.alloc:\n  %uw = call ptr @ts_alloc_raw(i64 {}, i32 {})\n  store ptr %p, ptr %uw\n  %utp = getelementptr inbounds %TsIface, ptr %uw, i32 0, i32 1\n  store ptr @{unk_sym}, ptr %utp\n  ret ptr %uw\n",
+                    "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %missing\nunwrap.unk:\n  %ucnt = icmp uge i64 %ptag, {counted}\n  %uptr = {cmp} i64 %pi, 0\n  %uneed = and i1 %uptr, %ucnt\n  br i1 %uneed, label %unwrap.unk.dup, label %unwrap.unk.alloc\nunwrap.unk.dup:\n  call void @{dup}(ptr %p)\n  br label %unwrap.unk.alloc\nunwrap.unk.alloc:\n{unk_kind_sel}  %uw = call ptr @ts_alloc_raw(i64 {}, i32 {unk_kind_arg})\n  store ptr %p, ptr %uw\n  %utp = getelementptr inbounds %TsIface, ptr %uw, i32 0, i32 1\n  store ptr @{unk_sym}, ptr %utp\n  ret ptr %uw\n",
                     self.iface_size(),
-                    iface_kind
                 );
             } else {
                 let _ = write!(out,
@@ -3738,20 +3784,53 @@ impl<'a> Emitter<'a> {
                 );
             }
         }
+        let lay_k_phi = if traced_view {
+            "  %lay.k = phi i32 [ %k, %read ], [ %ik, %unwrap.lay ]\n"
+        } else {
+            ""
+        };
         let _ = write!(out,
-            "lay:\n  %lay.obj = phi ptr [ %p, %read ], [ %inner, %unwrap.lay ]\n  %lay.id = phi i32 [ %id, %read ], [ %iid, %unwrap.lay ]\n  switch i32 %lay.id, label {miss_label} [{}]\n",
+            "lay:\n  %lay.obj = phi ptr [ %p, %read ], [ %inner, %unwrap.lay ]\n  %lay.id = phi i32 [ %id, %read ], [ %iid, %unwrap.lay ]\n{lay_k_phi}  switch i32 %lay.id, label {miss_label} [{}]\n",
             lay_arms.join(" ")
         );
         out.push_str(&blocks);
         {
             let _ = write!(out, "make:\n  %table = phi ptr {}\n", phis.join(", "));
             let _ = writeln!(out, "  %target = phi ptr {}", obj_phis.join(", "));
-            let _ = write!(out, "  call void @ts_obj_dup(ptr %target)\n  %w = call ptr @ts_alloc_raw(i64 {}, i32 {})\n  store ptr %target, ptr %w\n", self.iface_size(), iface_kind);
+            if traced_view {
+                let _ = writeln!(out, "  %mk.kind = phi i32 {}", kind_phis.join(", "));
+                let _ = write!(out, "  call void @ts_obj_dup(ptr %target)\n  %w = call ptr @ts_alloc_raw(i64 {}, i32 %mk.kind)\n  store ptr %target, ptr %w\n", self.iface_size());
+            } else {
+                let _ = write!(out, "  call void @ts_obj_dup(ptr %target)\n  %w = call ptr @ts_alloc_raw(i64 {}, i32 {base_kind})\n  store ptr %target, ptr %w\n", self.iface_size());
+            }
             out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  store ptr %table, ptr %tp\n  ret ptr %w\n");
         }
         out.push_str("self:\n  call void @ts_obj_dup(ptr %p)\n  ret ptr %p\n");
         out.push_str("missing:\n  call void @ts_view_missing(ptr %p)\n  unreachable\n}\n");
         out
+    }
+
+    /// Whether `ty` is an immutable plain layout (class whose subclasses are
+    /// all immutable, or immutable shape) whose `TS_TRACED` header bit is fixed
+    /// at construction and may be copied dynamically onto a wrapping `TsIface`.
+    fn is_immutable_iface_receiver(&self, ty: &Ty) -> bool {
+        match ty.inner() {
+            Ty::Class(c) => {
+                self.cyclic
+                    .of(&FieldOwner::Class(c.clone()))
+                    .is_some_and(|id| self.cyclic.is_immutable_id(id as usize))
+                    && self.a.class_values(c).iter().all(|sub| {
+                        self.cyclic
+                            .of(&FieldOwner::Class(sub.clone()))
+                            .is_none_or(|id| self.cyclic.is_immutable_id(id as usize))
+                    })
+            }
+            Ty::Shape(s) => self
+                .cyclic
+                .of(&FieldOwner::Shape(*s))
+                .is_some_and(|id| self.cyclic.is_immutable_id(id as usize)),
+            _ => false,
+        }
     }
 
     /// A witness of `from` read as `to`. Its table says which value it is
@@ -3764,28 +3843,45 @@ impl<'a> Emitter<'a> {
     fn recast_function(&mut self, from: u32, to: u32, arms: &[(String, String)], fallback: &str) -> String {
         self.rt_used("ts_alloc_raw");
         let size = self.iface_size();
-        let kind = TS_OBJ_IFACE
-            | (to << 8)
-            | if self.cyclic.is_traced_iface(to) { TS_TRACED } else { 0 };
+        let base_kind = TS_OBJ_IFACE | (to << 8);
+        let traced_to = self.cyclic.is_traced_iface(to);
         let mut out = format!("\ndefine internal ptr @ts.recast.{from}.{to}(ptr %w) #0 {{\nentry:\n");
         out.push_str("  %isnull = icmp eq ptr %w, null\n  br i1 %isnull, label %none, label %read\nnone:\n  ret ptr null\nread:\n");
-        out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  %t = load ptr, ptr %tp\n  br label %test0\n");
-        let make = |out: &mut String, label: &str, value: &str, table: &str| {
+        out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  %t = load ptr, ptr %tp\n");
+        if traced_to {
+            // An existing heap `TsIface` has `TS_TRACED == 0` only when its
+            // payload is provably permanently acyclic; keep `TS_TRACED` for
+            // stack witnesses (`rc == 0`) whose header omits it.
             let _ = write!(
                 out,
-                "{label}.make:\n  %{label}.ops = load ptr, ptr @{table}\n  %{label}.dup = load ptr, ptr %{label}.ops\n  call void %{label}.dup(ptr {value})\n  %{label}.n = call ptr @ts_alloc_raw(i64 {size}, i32 {kind})\n  store ptr {value}, ptr %{label}.n\n  %{label}.tp = getelementptr inbounds %TsIface, ptr %{label}.n, i32 0, i32 1\n  store ptr @{table}, ptr %{label}.tp\n  ret ptr %{label}.n\n"
+                "  %wrcp = getelementptr inbounds i8, ptr %w, i64 -{TS_HDR}\n  %wrc = load i32, ptr %wrcp\n  %wstk = icmp eq i32 %wrc, 0\n  %wkp = getelementptr inbounds i8, ptr %w, i64 -4\n  %wk = load i32, ptr %wkp\n  %wtr0 = and i32 %wk, {TS_TRACED}\n  %wtr = select i1 %wstk, i32 {TS_TRACED}, i32 %wtr0\n  %dyn_kind = or i32 {base_kind}, %wtr\n"
+            );
+        }
+        out.push_str("  br label %test0\n");
+        let make = |out: &mut String, label: &str, value: &str, table: &str, kind_val: &str| {
+            let _ = write!(
+                out,
+                "{label}.make:\n  %{label}.ops = load ptr, ptr @{table}\n  %{label}.dup = load ptr, ptr %{label}.ops\n  call void %{label}.dup(ptr {value})\n  %{label}.n = call ptr @ts_alloc_raw(i64 {size}, i32 {kind_val})\n  store ptr {value}, ptr %{label}.n\n  %{label}.tp = getelementptr inbounds %TsIface, ptr %{label}.n, i32 0, i32 1\n  store ptr @{table}, ptr %{label}.tp\n  ret ptr %{label}.n\n"
             );
         };
+        let base_str = base_kind.to_string();
         for (n, (source, target)) in arms.iter().enumerate() {
             let _ = write!(
                 out,
                 "test{n}:\n  %is{n} = icmp eq ptr %t, @{source}\n  br i1 %is{n}, label %arm{n}, label %test{}\narm{n}:\n  %inner{n} = load ptr, ptr %w\n  br label %arm{n}.make\n",
                 n + 1
             );
-            make(&mut out, &format!("arm{n}"), &format!("%inner{n}"), target);
+            let arm_traced = traced_to
+                && self
+                    .witnesses
+                    .get(target)
+                    .is_none_or(|t| self.cyclic.traced_child(&t.receiver).is_some());
+            let kind_val = if arm_traced { "%dyn_kind" } else { base_str.as_str() };
+            make(&mut out, &format!("arm{n}"), &format!("%inner{n}"), target, kind_val);
         }
         let _ = write!(out, "test{}:\n  br label %other.make\n", arms.len());
-        make(&mut out, "other", "%w", fallback);
+        let other_kind = if traced_to { "%dyn_kind" } else { base_str.as_str() };
+        make(&mut out, "other", "%w", fallback, other_kind);
         out.push_str("}\n");
         out
     }
@@ -9009,10 +9105,13 @@ impl<'a> Emitter<'a> {
     /// Guard a direct `@ts.dup.Unknown` / `@ts.drop.Unknown` call with an
     /// inline non-heap fast-skip for `undefined` (`0`), `null` (tag 0),
     /// `boolean` (tag 1), and 64-bit inline numbers (`ptrtoint < 0`).
-    /// For `@ts.drop.Unknown`, also inlines the `rc >= 2` non-traced
-    /// `TS_OBJ_PLAIN` fast decrement under the `Desc` tag.
+    /// For `@ts.dup.Unknown` (outside `compact_rc`), inlines the thread-local
+    /// `rc > 0` increment and `rc == 0` persistent skip across all counted tags.
+    /// For `@ts.drop.Unknown`, inlines the `rc >= 2` non-traced `TS_OBJ_PLAIN`
+    /// fast decrement under the `Desc` tag.
     fn emit_unknown_rc_call(&mut self, sym: &str, v: &str, prefix: &str) {
-        let counted = self.unknown_counted_tag();
+        let slots = self.a.tagged_slots(&Ty::Unknown).unwrap_or_default();
+        let (counted, before) = crate::ty::sum_thresholds(&slots);
         if counted == 8 {
             return;
         }
@@ -9027,6 +9126,16 @@ impl<'a> Emitter<'a> {
         let ptr_like = self.t();
         let cmp = if self.num_inline() { "icmp sgt" } else { "icmp ne" };
         self.line_fmt(format_args!("{ptr_like} = {cmp} i64 {z}, 0"));
+        if self.compact_rc {
+            self.line_fmt(format_args!(
+                "br i1 {ptr_like}, label %{call}, label %{done}, !prof !{MD_COLD}"
+            ));
+            let _ = writeln!(self.body, "{call}:");
+            self.line_fmt(format_args!("call void @{sym}(ptr {v})"));
+            self.line_fmt(format_args!("br label %{done}"));
+            let _ = writeln!(self.body, "{done}:");
+            return;
+        }
         self.line_fmt(format_args!(
             "br i1 {ptr_like}, label %{tagchk}, label %{done}, !prof !{MD_COLD}"
         ));
@@ -9039,7 +9148,58 @@ impl<'a> Emitter<'a> {
             "br i1 {is_counted}, label %{call}, label %{done}, !prof !{MD_WARM}"
         ));
         let _ = writeln!(self.body, "{call}:");
-        if sym == "ts.drop.Unknown"
+        if sym == "ts.dup.Unknown" && !self.rc_check {
+            let (rcl, fast, slowchk, slow) = (
+                format!("{prefix}r{n}"),
+                format!("{prefix}f{n}"),
+                format!("{prefix}p{n}"),
+                format!("{prefix}s{n}"),
+            );
+            let bare_i = self.t();
+            self.line_fmt(format_args!("{bare_i} = and i64 {z}, -8"));
+            let bare_nz = self.t();
+            self.line_fmt(format_args!("{bare_nz} = icmp ne i64 {bare_i}, 0"));
+            self.line_fmt(format_args!(
+                "br i1 {bare_nz}, label %{rcl}, label %{done}, !prof !{MD_WARM}"
+            ));
+            let _ = writeln!(self.body, "{rcl}:");
+            let at = if before == 8 {
+                bare_i
+            } else if before == counted {
+                let at = self.t();
+                self.line_fmt(format_args!("{at} = add i64 {bare_i}, -{TS_HDR}"));
+                at
+            } else {
+                let ish = self.t();
+                self.line_fmt(format_args!("{ish} = icmp uge i64 {tag}, {before}"));
+                let off = self.t();
+                self.line_fmt(format_args!("{off} = select i1 {ish}, i64 -{TS_HDR}, i64 0"));
+                let at = self.t();
+                self.line_fmt(format_args!("{at} = add i64 {bare_i}, {off}"));
+                at
+            };
+            let rcp = self.t();
+            self.line_fmt(format_args!("{rcp} = inttoptr i64 {at} to ptr"));
+            let rc = self.t();
+            self.line_fmt(format_args!("{rc} = load i32, ptr {rcp}"));
+            let own = self.t();
+            self.line_fmt(format_args!("{own} = icmp sgt i32 {rc}, 0"));
+            self.line_fmt(format_args!(
+                "br i1 {own}, label %{fast}, label %{slowchk}, !prof !{MD_WARM}"
+            ));
+            let _ = writeln!(self.body, "{fast}:");
+            let next = self.t();
+            self.line_fmt(format_args!("{next} = add i32 {rc}, 1"));
+            self.line_fmt(format_args!("store i32 {next}, ptr {rcp}"));
+            self.line_fmt(format_args!("br label %{done}"));
+            let _ = writeln!(self.body, "{slowchk}:");
+            let shared = self.t();
+            self.line_fmt(format_args!("{shared} = icmp slt i32 {rc}, 0"));
+            self.line_fmt(format_args!(
+                "br i1 {shared}, label %{slow}, label %{done}, !prof !{MD_COLD}"
+            ));
+            let _ = writeln!(self.body, "{slow}:");
+        } else if sym == "ts.drop.Unknown"
             && !self.rc_check
             && !self.inline_desc_ids.is_empty()
             && let Some(desc_tag) = self.unknown_slot_tag(crate::ty::SumSlot::Desc)
@@ -9210,7 +9370,10 @@ impl<'a> Emitter<'a> {
             return;
         }
         if let Some(sym) = self.tagged_retain(ty) {
-            if matches!(ty.inner(), Ty::Unknown) && !self.rc_check && !self.compact_rc {
+            if matches!(ty.inner(), Ty::Unknown)
+                && !self.rc_check
+                && (!self.compact_rc || self.in_desc_get)
+            {
                 self.emit_unknown_rc_call(&sym, v, "ur");
                 return;
             }
@@ -11145,24 +11308,8 @@ impl<'a> Emitter<'a> {
                     let view = table.view.unwrap_or(0);
                     let base_kind = TS_OBJ_IFACE | (view << 8);
                     let dynamic_traced = traced
-                        && match table.receiver.inner() {
-                            Ty::Class(c) => {
-                                self.cyclic
-                                    .of(&FieldOwner::Class(c.clone()))
-                                    .is_some_and(|id| self.cyclic.is_immutable_id(id as usize))
-                                    && self.a.class_values(c).iter().all(|sub| {
-                                        self.cyclic
-                                            .of(&FieldOwner::Class(sub.clone()))
-                                            .is_none_or(|id| self.cyclic.is_immutable_id(id as usize))
-                                    })
-                            }
-                            Ty::Shape(s) => self
-                                .cyclic
-                                .of(&FieldOwner::Shape(*s))
-                                .is_some_and(|id| self.cyclic.is_immutable_id(id as usize)),
-                            Ty::Iface(_) => true,
-                            _ => false,
-                        };
+                        && (matches!(table.receiver.inner(), Ty::Iface(_))
+                            || self.is_immutable_iface_receiver(&table.receiver));
                     (base_kind, traced, dynamic_traced)
                 } else {
                     (TS_OBJ_IFACE, false, false)
@@ -12233,7 +12380,6 @@ impl<'a> Emitter<'a> {
             // compile-time finite non-zero integer divisor, inline the range
             // and integrality check so LLVM lowers `srem` to bitmask/multiply.
             (BinOp::Rem, true) => {
-                self.rt_used("ts_num_rem");
                 let const_int_rhs = match y {
                     Operand::Const(Const::Int(k))
                         if *k != 0
@@ -12254,6 +12400,37 @@ impl<'a> Emitter<'a> {
                     _ => None,
                 };
                 if let Some(k) = const_int_rhs {
+                    let abs_k_u = k.unsigned_abs();
+                    if abs_k_u.is_power_of_two() && abs_k_u <= (1u64 << 52) {
+                        self.intrinsics.insert("declare double @llvm.trunc.f64(double)".into());
+                        self.intrinsics
+                            .insert("declare double @llvm.copysign.f64(double, double)".into());
+                        let abs_k = abs_k_u as f64;
+                        let inv_k = 1.0f64 / abs_k;
+                        let inv_lit = format!("0x{:016X}", inv_k.to_bits());
+                        let abs_lit = format!("0x{:016X}", abs_k.to_bits());
+                        let q_raw = self.t();
+                        let q = self.t();
+                        let prod = self.t();
+                        let r = self.t();
+                        let is_zero = self.t();
+                        let signed_zero = self.t();
+                        self.line_fmt(format_args!("{q_raw} = fmul double {a}, {inv_lit}"));
+                        self.line_fmt(format_args!(
+                            "{q} = call double @llvm.trunc.f64(double {q_raw})"
+                        ));
+                        self.line_fmt(format_args!("{prod} = fmul double {q}, {abs_lit}"));
+                        self.line_fmt(format_args!("{r} = fsub double {a}, {prod}"));
+                        self.line_fmt(format_args!("{is_zero} = fcmp oeq double {r}, 0.0"));
+                        self.line_fmt(format_args!(
+                            "{signed_zero} = call double @llvm.copysign.f64(double 0.0, double {a})"
+                        ));
+                        self.line_fmt(format_args!(
+                            "{t} = select i1 {is_zero}, double {signed_zero}, double {r}"
+                        ));
+                        return (t, "double".into());
+                    }
+                    self.rt_used("ts_num_rem");
                     self.intrinsics.insert("declare double @llvm.fabs.f64(double)".into());
                     self.intrinsics
                         .insert("declare double @llvm.copysign.f64(double, double)".into());
@@ -12309,6 +12486,7 @@ impl<'a> Emitter<'a> {
                     ));
                     return (t, "double".into());
                 }
+                self.rt_used("ts_num_rem");
                 format!("call double @ts_num_rem(double {a}, double {c})")
             }
             (BinOp::BitAnd, _) if all == "i1" => format!("and i1 {a}, {c}"),
@@ -12583,6 +12761,62 @@ impl<'a> Emitter<'a> {
                         &format!("double {callee}(ptr {s}, {arg})"),
                     );
                     return (t, "double".into());
+                }
+                if *name == "ts_fn_has_properties" && args.len() == 1 && self.invoke.is_none() {
+                    let (fn_ptr, fn_ll) = self.operand(b, &args[0]);
+                    let fn_ptr = self.coerce(&fn_ptr, &fn_ll, "ptr");
+                    let id = self.label_id();
+                    let (ent_lbl, chk_lbl, done_lbl) = (
+                        format!("fhp{id}.ent"),
+                        format!("fhp{id}.chk"),
+                        format!("fhp{id}.dn"),
+                    );
+                    self.line_fmt(format_args!("br label %{ent_lbl}"));
+                    let _ = writeln!(self.body, "{ent_lbl}:");
+                    let is_null = self.t();
+                    let is_js_null = self.t();
+                    let is_bad = self.t();
+                    self.line_fmt(format_args!("{is_null} = icmp eq ptr {fn_ptr}, null"));
+                    self.line_fmt(format_args!(
+                        "{is_js_null} = icmp eq ptr {fn_ptr}, {NULL_VALUE}"
+                    ));
+                    self.line_fmt(format_args!("{is_bad} = or i1 {is_null}, {is_js_null}"));
+                    self.line_fmt(format_args!(
+                        "br i1 {is_bad}, label %{done_lbl}, label %{chk_lbl}, !prof !{MD_COLD}"
+                    ));
+                    let _ = writeln!(self.body, "{chk_lbl}:");
+                    let idp = self.t();
+                    let ident = self.t();
+                    let has_id = self.t();
+                    let target = self.t();
+                    let prp = self.t();
+                    let props = self.t();
+                    let has_props = self.t();
+                    self.line_fmt(format_args!(
+                        "{idp} = getelementptr inbounds %TsClosure, ptr {fn_ptr}, i32 0, i32 3"
+                    ));
+                    self.line_fmt(format_args!("{ident} = load ptr, ptr {idp}"));
+                    self.line_fmt(format_args!("{has_id} = icmp ne ptr {ident}, null"));
+                    self.line_fmt(format_args!(
+                        "{target} = select i1 {has_id}, ptr {ident}, ptr {fn_ptr}"
+                    ));
+                    self.line_fmt(format_args!(
+                        "{prp} = getelementptr inbounds %TsClosure, ptr {target}, i32 0, i32 4"
+                    ));
+                    self.line_fmt(format_args!("{props} = load ptr, ptr {prp}"));
+                    self.line_fmt(format_args!("{has_props} = icmp ne ptr {props}, null"));
+                    self.line_fmt(format_args!("br label %{done_lbl}"));
+                    let _ = writeln!(self.body, "{done_lbl}:");
+                    let res = self.t();
+                    self.line_fmt(format_args!(
+                        "{res} = phi i1 [ false, %{ent_lbl} ], [ {has_props}, %{chk_lbl} ]"
+                    ));
+                    if want.as_ref().is_some_and(|(t, _)| *t == Ty::Bool) {
+                        return (res, "i1".into());
+                    }
+                    let zext = self.t();
+                    self.line_fmt(format_args!("{zext} = zext i1 {res} to i32"));
+                    return (zext, "i32".into());
                 }
                 if *name == "ts_iter_next_slot" && args.len() == 1 {
                     let (it, it_ll) = self.operand(b, &args[0]);
@@ -14910,7 +15144,7 @@ fn arr_unk_set_thunk(
     )
 }
 
-fn compute_plain_unk_arrays(b: &Body) -> HashSet<LocalId> {
+fn compute_plain_unk_arrays(b: &Body, ptr_bytes: u64) -> HashSet<LocalId> {
     let has_unk_push = b.blocks.iter().any(|blk| {
         blk.stmts.iter().any(|s| {
             matches!(
@@ -14931,6 +15165,20 @@ fn compute_plain_unk_arrays(b: &Body) -> HashSet<LocalId> {
     if !has_unk_push {
         return HashSet::default();
     }
+    let is_plain_unk_array_new = |id: LocalId, func: &Callee, args: &[Operand]| -> bool {
+        matches!(func, Callee::Runtime("ts_array_new"))
+            && b.locals
+                .get(id as usize)
+                .is_some_and(|l| matches!(&l.ty, Ty::Array(e) if matches!(e.as_ref(), Ty::Unknown)))
+            && matches!(
+                args,
+                [
+                    Operand::Const(Const::Int(es)),
+                    _,
+                    Operand::Const(Const::ElemOps(Ty::Unknown) | Const::AnyOps(Ty::Unknown)),
+                ] if *es == ptr_bytes as i64
+            )
+    };
     #[derive(Clone, Copy, Default)]
     struct Info {
         assigns: u32,
@@ -14951,14 +15199,24 @@ fn compute_plain_unk_arrays(b: &Body) -> HashSet<LocalId> {
             info.disqualified = true;
         }
     }
-    for blk in &b.blocks {
+    for (bi, blk) in b.blocks.iter().enumerate() {
         for stmt in &blk.stmts {
             match &stmt.kind {
                 StmtKind::Assign(Place::Local(id), rv) => {
+                    if bi == ENTRY as usize
+                        && matches!(rv, RValue::Use(Operand::Const(Const::Undef)))
+                    {
+                        continue;
+                    }
                     if let Some(info) = infos.get_mut(*id as usize) {
                         info.assigns = info.assigns.saturating_add(1);
                         match rv {
                             RValue::Array { elem: Ty::Unknown, on_stack: false, .. } => {
+                                info.direct_arr = true;
+                            }
+                            RValue::Call { func, args, .. }
+                                if is_plain_unk_array_new(*id, func, args) =>
+                            {
                                 info.direct_arr = true;
                             }
                             RValue::Use(
@@ -14980,8 +15238,15 @@ fn compute_plain_unk_arrays(b: &Body) -> HashSet<LocalId> {
             }
         }
         match &blk.term {
-            Term::Call { dest: Some(Place::Local(id)), .. }
-            | Term::Await { dest: Some(Place::Local(id)), .. } => {
+            Term::Call { dest: Some(Place::Local(id)), func, args, .. } => {
+                if let Some(info) = infos.get_mut(*id as usize) {
+                    info.assigns = info.assigns.saturating_add(1);
+                    if is_plain_unk_array_new(*id, func, args) {
+                        info.direct_arr = true;
+                    }
+                }
+            }
+            Term::Await { dest: Some(Place::Local(id)), .. } => {
                 if let Some(info) = infos.get_mut(*id as usize) {
                     info.assigns = info.assigns.saturating_add(1);
                 }

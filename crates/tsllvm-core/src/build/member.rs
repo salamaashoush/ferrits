@@ -108,29 +108,21 @@ impl<'a> Builder<'a> {
                 return Ok(());
             }
             let out = self.temp(Ty::Unknown, Repr::F64);
-            let (rv_u, _, _) = self.convert(
-                RValue::Use(Operand::Const(Const::Undef)),
-                Ty::Undef,
-                Repr::F64,
-                &Ty::Unknown,
-                Repr::F64,
-            );
-            self.emit(StmtKind::Assign(Place::Local(out), rv_u));
+            let miss_bb = self.fresh();
             let join = self.fresh();
-            // Collect all described open shapes and their deduplicated live
-            // wider open layouts, then dispatch all open-shape `DescId`s to a
-            // single shared `UnionIndex` switch instead of emitting O(S × W)
-            // nested `each_widened` switches inside one body.
+            // Collect all live described open shapes (with deduplicated live
+            // wider open layouts), open classes, and boxed function `DescId`s
+            // into a single O(1) `DescId` switch, borrowing the receiver and
+            // overflow `rest` pointer from `subject_l` so `rest == null` returns
+            // `undefined` with zero RC traffic or runtime calls.
             let mut open_desc_shapes: Vec<(i64, u32)> = Vec::new();
             let mut open_layouts: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-            let mut open_classes: Vec<(i64, String)> = Vec::new();
-            for (id, holder) in self.described_ids_slice().iter().enumerate() {
-                if !self.desc_allowed(holder) {
-                    continue;
-                }
+            let mut rest_only_classes: Vec<(i64, String)> = Vec::new();
+            let mut ip_classes: Vec<(i64, String, bool)> = Vec::new();
+            for (id, holder) in self.live_described_ids() {
                 match holder {
                     Ty::Shape(s) if crate::infer::shape_rest_slot(self.a, *s).is_some() => {
-                        open_desc_shapes.push((id as i64, *s));
+                        open_desc_shapes.push((id, *s));
                         open_layouts.insert(*s);
                         if let Some(wider) = self.a.widened.get(s) {
                             for &w in wider.iter() {
@@ -143,91 +135,113 @@ impl<'a> Builder<'a> {
                             }
                         }
                     }
-                    Ty::Class(c)
-                        if crate::infer::class_rest_slot(self.a, c).is_some()
-                            || self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some()) =>
-                    {
-                        open_classes.push((id as i64, c.clone()));
+                    Ty::Class(c) => {
+                        let has_rest = crate::infer::class_rest_slot(self.a, c).is_some();
+                        let has_ip = self.a.classes.get(c).is_some_and(|ci| ci.instance_proto.is_some());
+                        if has_ip {
+                            ip_classes.push((id, c.clone(), has_rest));
+                        } else if has_rest {
+                            rest_only_classes.push((id, c.clone()));
+                        }
                     }
                     _ => {}
                 }
             }
-            let any_fn = self
+            let cached_len = self.described_ids_slice().len();
+            let total_desc_len = (cached_len + self.fresh_descs.len()) as i64;
+            let fn_ids: Vec<i64> = self
                 .described_ids_slice()
                 .iter()
                 .chain(self.fresh_descs.iter())
-                .any(|t| matches!(t, Ty::Fn(_)));
-            if !open_desc_shapes.is_empty() || !open_classes.is_empty() || any_fn {
-                let fn_bb = if any_fn { self.fresh() } else { join };
-                if !open_desc_shapes.is_empty() || !open_classes.is_empty() {
-                    let id_val = self.into_temp(RValue::DescId(subject.clone()), Ty::Num, Repr::Int);
-                    let mut arms: Vec<(Const, BlockId)> = Vec::new();
-                    let shape_bb = if !open_desc_shapes.is_empty() {
-                        let bb = self.fresh();
-                        for (did, _) in &open_desc_shapes {
-                            arms.push((Const::Int(*did), bb));
-                        }
-                        Some((bb, open_desc_shapes[0].1))
-                    } else {
-                        None
-                    };
-                    let mut class_arms: Vec<(BlockId, String)> = Vec::new();
-                    for (did, c) in open_classes {
-                        let bb = self.fresh();
+                .enumerate()
+                .filter_map(|(i, t)| matches!(t, Ty::Fn(_)).then_some(i as i64))
+                .collect();
+            let any_fn = !fn_ids.is_empty();
+            let any_shared_rest = !open_desc_shapes.is_empty() || !rest_only_classes.is_empty();
+            if any_shared_rest || !ip_classes.is_empty() || any_fn {
+                let id_val = self.into_temp(RValue::DescId(subject.clone()), Ty::Num, Repr::Int);
+                let mut arms: Vec<(Const, BlockId)> = Vec::new();
+                let shape_bb = if !open_desc_shapes.is_empty() {
+                    let bb = self.fresh();
+                    for (did, _) in &open_desc_shapes {
+                        arms.push((Const::Int(*did), bb));
+                    }
+                    Some((bb, open_desc_shapes[0].1))
+                } else {
+                    None
+                };
+                let mut rest_class_arms: Vec<(BlockId, String)> = Vec::new();
+                for (did, c) in rest_only_classes {
+                    let bb = self.fresh();
+                    arms.push((Const::Int(did), bb));
+                    rest_class_arms.push((bb, c));
+                }
+                let mut ip_class_arms: Vec<(BlockId, String, bool)> = Vec::new();
+                for (did, c, has_rest) in ip_classes {
+                    let bb = self.fresh();
+                    arms.push((Const::Int(did), bb));
+                    ip_class_arms.push((bb, c, has_rest));
+                }
+                let read_fn = if any_fn {
+                    let bb = self.fresh();
+                    for did in fn_ids {
                         arms.push((Const::Int(did), bb));
-                        class_arms.push((bb, c));
                     }
-                    self.terminate(Term::Switch { scrutinee: id_val, arms, default: fn_bb });
-                    if let Some((bb, first_shape)) = shape_bb {
-                        self.start(bb);
-                        let raw_ty = Ty::Shape(first_shape);
-                        let raw_op = self.into_temp(
-                            RValue::SumGet {
-                                value: subject.clone(),
-                                ty: Ty::Described,
-                                slot: crate::ty::SumSlot::Desc,
-                            },
-                            raw_ty,
-                            Repr::F64,
-                        );
-                        let raw_local = raw_op.local().expect("materialised shape");
-                        let held = crate::infer::rest_ty();
-                        let rest_out = self.temp(held.clone(), Repr::F64);
-                        let which = self.into_temp(RValue::UnionIndex(raw_op.clone()), Ty::Num, Repr::Int);
-                        let read_bb = self.fresh();
-                        let layout_arms: Vec<(u32, BlockId)> =
-                            open_layouts.into_iter().map(|w| (w, self.fresh())).collect();
-                        let switch_arms: Vec<(Const, BlockId)> =
-                            layout_arms.iter().map(|(w, b)| (Const::Int(i64::from(*w)), *b)).collect();
-                        self.terminate(Term::Switch { scrutinee: which, arms: switch_arms, default: join });
-                        for (w, lbb) in layout_arms {
-                            self.start(lbb);
-                            let index = crate::infer::shape_rest_slot(self.a, w).expect("open layout");
-                            let at = self.borrow_temp(RValue::Use(raw_op.clone()), Ty::Shape(w), Repr::F64, raw_local);
-                            let at_local = at.local().expect("borrowed shape");
-                            let rv = RValue::Load(Place::Field { base: at_local, index, owner: FieldOwner::Shape(w) });
-                            self.emit(StmtKind::Assign(Place::Local(rest_out), rv));
-                            self.terminate(Term::Goto(read_bb));
-                        }
-                        self.start(read_bb);
-                        let rest = Operand::Copy(Place::Local(rest_out));
-                        let has = self.into_temp(
-                            RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)),
-                            Ty::Bool,
-                            Repr::Int,
-                        );
-                        let look = self.fresh();
-                        self.terminate(Term::If { cond: has, then: look, else_: join });
-                        self.start(look);
-                        let record_ty = held.inner().clone();
-                        let (record, _, _) = self.convert(RValue::Use(rest), held, Repr::F64, &record_ty, Repr::F64);
-                        let record = self.into_temp(record, record_ty, Repr::F64);
-                        self.rest_dict_read_into(record, key.clone(), out, join);
+                    Some(bb)
+                } else {
+                    None
+                };
+                let default_bb = if any_fn { self.fresh() } else { miss_bb };
+                self.terminate(Term::Switch { scrutinee: id_val.clone(), arms, default: default_bb });
+
+                let shared_rest = if any_shared_rest {
+                    let held = crate::infer::rest_ty();
+                    let rest_out = self.temp(held.clone(), Repr::F64);
+                    self.body.locals[rest_out as usize].borrowed = true;
+                    self.body.locals[rest_out as usize].borrows = Some(subject_l);
+                    let read_bb = self.fresh();
+                    Some((held, rest_out, read_bb))
+                } else {
+                    None
+                };
+                if let (Some((bb, first_shape)), Some((_, rest_out, read_bb))) = (shape_bb, shared_rest.as_ref()) {
+                    let rest_out = *rest_out;
+                    let read_bb = *read_bb;
+                    self.start(bb);
+                    let raw_ty = Ty::Shape(first_shape);
+                    let raw_op = self.borrow_temp(
+                        RValue::SumGet {
+                            value: subject.clone(),
+                            ty: Ty::Described,
+                            slot: crate::ty::SumSlot::Desc,
+                        },
+                        raw_ty,
+                        Repr::F64,
+                        subject_l,
+                    );
+                    let which = self.into_temp(RValue::UnionIndex(raw_op.clone()), Ty::Num, Repr::Int);
+                    let layout_arms: Vec<(u32, BlockId)> =
+                        open_layouts.into_iter().map(|w| (w, self.fresh())).collect();
+                    let switch_arms: Vec<(Const, BlockId)> =
+                        layout_arms.iter().map(|(w, b)| (Const::Int(i64::from(*w)), *b)).collect();
+                    self.terminate(Term::Switch { scrutinee: which, arms: switch_arms, default: miss_bb });
+                    for (w, lbb) in layout_arms {
+                        self.start(lbb);
+                        let index = crate::infer::shape_rest_slot(self.a, w).expect("open layout");
+                        let at = self.borrow_temp(RValue::Use(raw_op.clone()), Ty::Shape(w), Repr::F64, subject_l);
+                        let at_local = at.local().expect("borrowed shape");
+                        let rv = RValue::Load(Place::Field { base: at_local, index, owner: FieldOwner::Shape(w) });
+                        self.emit(StmtKind::Assign(Place::Local(rest_out), rv));
+                        self.terminate(Term::Goto(read_bb));
                     }
-                    for (bb, class) in class_arms {
+                }
+                if let Some((_, rest_out, read_bb)) = shared_rest.as_ref() {
+                    let rest_out = *rest_out;
+                    let read_bb = *read_bb;
+                    for (bb, class) in rest_class_arms {
                         self.start(bb);
                         let cty = Ty::Class(class.clone());
-                        let object = self.into_temp(
+                        let object = self.borrow_temp(
                             RValue::SumGet {
                                 value: subject.clone(),
                                 ty: cty.clone(),
@@ -235,37 +249,104 @@ impl<'a> Builder<'a> {
                             },
                             cty,
                             Repr::F64,
+                            subject_l,
                         );
-                        let has_rest = crate::infer::class_rest_slot(self.a, &class).is_some();
-                        let has_ip = self.a.classes.get(&class).is_some_and(|ci| ci.instance_proto.is_some());
-                        let held = if has_rest && has_ip {
-                            let in_rest = self.class_rest_has(&object, &class, key.clone())?;
-                            let (rest_bb, proto_bb, done_bb) = (self.fresh(), self.fresh(), self.fresh());
-                            let res = self.temp(Ty::Unknown, Repr::F64);
-                            self.terminate(Term::If { cond: in_rest, then: rest_bb, else_: proto_bb });
-                            self.start(rest_bb);
-                            let rv = self.class_rest_get(&object, &class, key.clone())?;
-                            self.emit(StmtKind::Assign(Place::Local(res), RValue::Use(rv)));
-                            self.terminate(Term::Goto(done_bb));
-                            self.start(proto_bb);
-                            let pv = self.class_instance_proto_get(&object, &class, key.clone())?;
-                            self.emit(StmtKind::Assign(Place::Local(res), RValue::Use(pv)));
-                            self.terminate(Term::Goto(done_bb));
-                            self.start(done_bb);
-                            Operand::Copy(Place::Local(res))
-                        } else if has_rest {
-                            self.class_rest_get(&object, &class, key.clone())?
-                        } else {
-                            self.class_instance_proto_get(&object, &class, key.clone())?
-                        };
-                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(held)));
+                        let base = object.local().expect("borrowed class");
+                        let slot = crate::infer::class_rest_slot(self.a, &class).expect("open class");
+                        let rv = RValue::Load(Place::Field {
+                            base,
+                            index: slot,
+                            owner: FieldOwner::Class(class),
+                        });
+                        self.emit(StmtKind::Assign(Place::Local(rest_out), rv));
+                        self.terminate(Term::Goto(read_bb));
+                    }
+                }
+                if let Some((held, rest_out, read_bb)) = shared_rest {
+                    self.start(read_bb);
+                    let rest = Operand::Copy(Place::Local(rest_out));
+                    let has = self.into_temp(
+                        RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let look = self.fresh();
+                    self.terminate(Term::If { cond: has, then: look, else_: miss_bb });
+                    self.start(look);
+                    let record_ty = held.inner().clone();
+                    let (record, _, _) = self.convert(RValue::Use(rest), held, Repr::F64, &record_ty, Repr::F64);
+                    let record = self.borrow_temp(record, record_ty, Repr::F64, subject_l);
+                    self.rest_dict_read_into(record, key.clone(), out, join);
+                }
+                for (bb, class, has_rest) in ip_class_arms {
+                    self.start(bb);
+                    let cty = Ty::Class(class.clone());
+                    let object = self.borrow_temp(
+                        RValue::SumGet {
+                            value: subject.clone(),
+                            ty: cty.clone(),
+                            slot: crate::ty::SumSlot::Desc,
+                        },
+                        cty,
+                        Repr::F64,
+                        subject_l,
+                    );
+                    if has_rest {
+                        let base = object.local().expect("borrowed class");
+                        let slot = crate::infer::class_rest_slot(self.a, &class).expect("open class");
+                        let held_ty = crate::infer::rest_ty();
+                        let rest = self.borrow_temp(
+                            RValue::Load(Place::Field {
+                                base,
+                                index: slot,
+                                owner: FieldOwner::Class(class.clone()),
+                            }),
+                            held_ty.clone(),
+                            Repr::F64,
+                            subject_l,
+                        );
+                        let has = self.into_temp(
+                            RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let (check_rest, read_rest, proto_bb) = (self.fresh(), self.fresh(), self.fresh());
+                        self.terminate(Term::If { cond: has, then: check_rest, else_: proto_bb });
+                        self.start(check_rest);
+                        let record_ty = held_ty.inner().clone();
+                        let (record, _, _) =
+                            self.convert(RValue::Use(rest), held_ty, Repr::F64, &record_ty, Repr::F64);
+                        let record = self.borrow_temp(record, record_ty, Repr::F64, subject_l);
+                        let in_rest = self.rt_call(
+                            "ts_map_has_str",
+                            vec![record.clone(), key.clone()],
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let in_rest = self.into_temp(in_rest, Ty::Bool, Repr::Int);
+                        self.terminate(Term::If { cond: in_rest, then: read_rest, else_: proto_bb });
+                        self.start(read_rest);
+                        self.rest_dict_read_into(record, key.clone(), out, join);
+                        self.start(proto_bb);
+                        let pv = self.class_instance_proto_get(&object, &class, key.clone())?;
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(pv)));
+                        self.terminate(Term::Goto(join));
+                    } else {
+                        let pv = self.class_instance_proto_get(&object, &class, key.clone())?;
+                        self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(pv)));
                         self.terminate(Term::Goto(join));
                     }
-                } else {
-                    self.terminate(Term::Goto(fn_bb));
                 }
-                if any_fn {
-                    self.start(fn_bb);
+                if let Some(read_fn_bb) = read_fn {
+                    self.start(default_bb);
+                    let is_fresh = self.into_temp(
+                        RValue::Binary(BinOp::Ge, id_val, Operand::Const(Const::Int(total_desc_len))),
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let check_fresh_fn = self.fresh();
+                    self.terminate(Term::If { cond: is_fresh, then: check_fresh_fn, else_: miss_bb });
+                    self.start(check_fresh_fn);
                     let tag = self.desc_tag(&Ty::Unknown);
                     let is_fn = self.into_temp(
                         RValue::DescIs {
@@ -276,11 +357,10 @@ impl<'a> Builder<'a> {
                         Ty::Bool,
                         Repr::Int,
                     );
-                    let read_fn = self.fresh();
-                    self.terminate(Term::If { cond: is_fn, then: read_fn, else_: join });
-                    self.start(read_fn);
+                    self.terminate(Term::If { cond: is_fn, then: read_fn_bb, else_: miss_bb });
+                    self.start(read_fn_bb);
                     let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
-                    let raw = self.into_temp(
+                    let raw = self.borrow_temp(
                         RValue::SumGet {
                             value: subject,
                             ty: fn_ty.clone(),
@@ -288,6 +368,7 @@ impl<'a> Builder<'a> {
                         },
                         fn_ty,
                         Repr::F64,
+                        subject_l,
                     );
                     let fp = self.rt_call(
                         "ts_function_property_get",
@@ -299,8 +380,18 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Goto(join));
                 }
             } else {
-                self.terminate(Term::Goto(join));
+                self.terminate(Term::Goto(miss_bb));
             }
+            self.start(miss_bb);
+            let (rv_u, _, _) = self.convert(
+                RValue::Use(Operand::Const(Const::Undef)),
+                Ty::Undef,
+                Repr::F64,
+                &Ty::Unknown,
+                Repr::F64,
+            );
+            self.emit(StmtKind::Assign(Place::Local(out), rv_u));
+            self.terminate(Term::Goto(join));
             self.start(join);
             self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
             Ok(())
@@ -601,6 +692,9 @@ impl<'a> Builder<'a> {
             Ty::Shape(_) => self.a.member_has_field(t, prop),
             Ty::Class(c) => {
                 self.a.member_has_field(t, prop)
+                    || self.a.proto_slot(c, prop).is_some_and(|(owner, _)| {
+                        self.static_globals.contains_key(&Analysis::proto_global(&owner, prop))
+                    })
                     || self.a.classes.get(c).is_some_and(|ci| {
                         ci.getters.contains_key(prop)
                             || (ci.methods.contains_key(prop)
@@ -1376,7 +1470,7 @@ impl<'a> Builder<'a> {
         if let Some(g) = self.ext_global_slot(&m.object, prop) {
             return Ok((RValue::Load(Place::Global(g.slot)), g.ty, g.repr));
         }
-        if let Some(read) = self.global_object_member(&m.object, prop, node) {
+        if let Some(read) = self.global_object_member(&m.object, prop, node, m.span)? {
             return Ok(read);
         }
         // `super.v` is the base's accessor called on this instance. It never

@@ -5695,6 +5695,14 @@ impl<'a> Infer<'a> {
         if let Some(surface) = crate::api::surface_name(prop) {
             return Some(Ty::Module(Dep::Builtin(surface)));
         }
+        if let Some(member) = ["", "globalThis"]
+            .iter()
+            .filter_map(|surface| crate::api::find(surface, prop))
+            .find(|m| m.has_value())
+            && let Some(sig) = crate::api::typed::value(&self.a, member)
+        {
+            return Some(Ty::Fn(Arc::new(sig)));
+        }
         let want = self.resolve(&cast.type_annotation);
         let ty = match want.inner() {
             Ty::Shape(i) | Ty::Iface(i) => self.a.shapes[*i as usize].field(prop).map(|(_, f)| f.ty.clone())?,

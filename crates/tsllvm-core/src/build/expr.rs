@@ -3948,7 +3948,26 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(next);
         }
-        if desc_sources.len() >= 2 {
+        let allow_fn_props = by_name
+            && self.a.slot_of(of, &Ty::Described).is_some()
+            && self
+                .a
+                .described
+                .iter()
+                .chain(self.fresh_descs.iter())
+                .any(|t| matches!(t, Ty::Fn(_)));
+        let allow_desc_sym = by_name
+            && self.a.slot_of(of, &Ty::Described).is_some()
+            && self
+                .a
+                .described
+                .iter()
+                .chain(self.fresh_descs.iter())
+                .any(|t| matches!(t, Ty::Symbol | Ty::UniqueSym(_)));
+        let fail_bb = self.fresh();
+        let used_desc_switch = self.a.slot_of(of, &Ty::Described).is_some()
+            && (desc_sources.len() >= 2 || allow_fn_props || allow_desc_sym);
+        if used_desc_switch {
             let total_desc_len = (self.cached_described_ids.len() + self.fresh_descs.len()) as i64;
             let desc_tag = self.desc_tag(of);
             let after_desc = self.fresh();
@@ -3975,6 +3994,7 @@ impl<'a> Builder<'a> {
             self.start(read_id);
             let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
             let mut arms: Vec<(Const, BlockId)> = Vec::new();
+            let mut seen_ids: HashSet<i64> = HashSet::default();
             let mut source_blocks: Vec<Option<BlockId>> = vec![None; desc_sources.len()];
             let mut plan: Vec<(BlockId, Ty)> = Vec::new();
             let switch_matches: Vec<(i64, usize)> = self
@@ -3991,6 +4011,7 @@ impl<'a> Builder<'a> {
                 })
                 .collect();
             for (id_val, sidx) in switch_matches {
+                seen_ids.insert(id_val);
                 let source = &desc_sources[sidx];
                 if route_to_boxed(source) {
                     any_boxed = true;
@@ -4003,6 +4024,49 @@ impl<'a> Builder<'a> {
                         b
                     });
                     arms.push((Const::Int(id_val), arm_bb));
+                }
+            }
+            // A function carrying dynamic properties or a custom prototype (e.g.
+            // `Object.setPrototypeOf(KeyClass, ServiceProto)` in Effect's
+            // `Context.Service` / `Context.Reference`) stands behind any by-name
+            // view through the shared `boxed` (`vt.<shape>.unknown`) table, while
+            // plain functions with no property bag continue to trap below.
+            // Dispatch all known `Ty::Fn` descriptors directly in the O(1)
+            // `DescId` switch to one shared `fn_props_bb`.
+            let fn_props_bb = if allow_fn_props {
+                let bb = self.fresh();
+                any_boxed = true;
+                for (i, dty) in self
+                    .described_ids_slice()
+                    .iter()
+                    .chain(self.fresh_descs.iter())
+                    .enumerate()
+                {
+                    let id_val = i as i64;
+                    if matches!(dty, Ty::Fn(_)) && seen_ids.insert(id_val) {
+                        arms.push((Const::Int(id_val), bb));
+                    }
+                }
+                Some(bb)
+            } else {
+                None
+            };
+            // A sentinel `symbol` (such as Effect's `Yield`) crossing an `as any`
+            // return typed as a by-name view rides through `vt.<shape>.unknown` so
+            // it can be unwrapped back to `Ty::Sym` when widened to `View | symbol`,
+            // while any actual member access on it still fails dynamically like Node.
+            if allow_desc_sym {
+                any_boxed = true;
+                for (i, dty) in self
+                    .described_ids_slice()
+                    .iter()
+                    .chain(self.fresh_descs.iter())
+                    .enumerate()
+                {
+                    let id_val = i as i64;
+                    if matches!(dty, Ty::Symbol | Ty::UniqueSym(_)) && seen_ids.insert(id_val) {
+                        arms.push((Const::Int(id_val), boxed));
+                    }
                 }
             }
             let fallback_sources: Vec<Ty> = desc_sources
@@ -4018,8 +4082,13 @@ impl<'a> Builder<'a> {
                     }
                 })
                 .collect();
-            let default_bb = if fallback_sources.is_empty() { after_desc } else { self.fresh() };
-            self.terminate(Term::Switch { scrutinee: id.clone(), arms, default: default_bb });
+            let needs_fresh = !fallback_sources.is_empty() || fn_props_bb.is_some() || allow_desc_sym;
+            let default_bb = if needs_fresh { self.fresh() } else { fail_bb };
+            if arms.is_empty() {
+                self.terminate(Term::Goto(default_bb));
+            } else {
+                self.terminate(Term::Switch { scrutinee: id.clone(), arms, default: default_bb });
+            }
             for (arm_bb, source) in plan {
                 self.start(arm_bb);
                 let got = self.tagged_member_read(of, &source, value.clone(), Repr::F64);
@@ -4027,7 +4096,23 @@ impl<'a> Builder<'a> {
                 self.emit(StmtKind::Assign(Place::Local(out), rv));
                 self.terminate(Term::Goto(join));
             }
-            if !fallback_sources.is_empty() {
+            if let Some(fp_bb) = fn_props_bb {
+                self.start(fp_bb);
+                let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
+                let raw_rv = RValue::SumGet {
+                    value: value.clone(),
+                    ty: fn_ty.clone(),
+                    slot: crate::ty::SumSlot::Desc,
+                };
+                let raw_fn = match value.local() {
+                    Some(vl) => self.borrow_temp(raw_rv, fn_ty, Repr::F64, vl),
+                    None => self.into_temp(raw_rv, fn_ty, Repr::F64),
+                };
+                let has_props = self.rt_call("ts_fn_has_properties", vec![raw_fn], Ty::Bool, Repr::Int);
+                let has_props = self.into_temp(has_props, Ty::Bool, Repr::Int);
+                self.terminate(Term::If { cond: has_props, then: boxed, else_: fail_bb });
+            }
+            if needs_fresh {
                 self.start(default_bb);
                 let is_fresh = self.into_temp(
                     RValue::Binary(BinOp::Ge, id, Operand::Const(Const::Int(total_desc_len))),
@@ -4035,7 +4120,7 @@ impl<'a> Builder<'a> {
                     Repr::Int,
                 );
                 let fresh_bb = self.fresh();
-                self.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: after_desc });
+                self.terminate(Term::If { cond: is_fresh, then: fresh_bb, else_: fail_bb });
                 self.start(fresh_bb);
                 for source in fallback_sources {
                     let ask = match &source {
@@ -4059,7 +4144,35 @@ impl<'a> Builder<'a> {
                     self.terminate(Term::Goto(join));
                     self.start(next);
                 }
-                self.terminate(Term::Goto(after_desc));
+                if let Some(fp_bb) = fn_props_bb {
+                    let is_fn = self.into_temp(
+                        RValue::DescIs {
+                            value: value.clone(),
+                            ask: crate::mir::DescAsk::Word("function"),
+                            tag: desc_tag,
+                        },
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let next = self.fresh();
+                    self.terminate(Term::If { cond: is_fn, then: fp_bb, else_: next });
+                    self.start(next);
+                }
+                if allow_desc_sym {
+                    let is_sym = self.into_temp(
+                        RValue::DescIs {
+                            value: value.clone(),
+                            ask: crate::mir::DescAsk::Word("symbol"),
+                            tag: desc_tag,
+                        },
+                        Ty::Bool,
+                        Repr::Int,
+                    );
+                    let next = self.fresh();
+                    self.terminate(Term::If { cond: is_sym, then: boxed, else_: next });
+                    self.start(next);
+                }
+                self.terminate(Term::Goto(fail_bb));
             }
             self.start(after_desc);
         } else {
@@ -4107,76 +4220,6 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(next));
             self.start(next);
         }
-        // A function carrying dynamic properties or a custom prototype (e.g.
-        // `Object.setPrototypeOf(KeyClass, ServiceProto)` in Effect's
-        // `Context.Service` / `Context.Reference`) stands behind any by-name
-        // view through the shared `boxed` (`vt.<shape>.unknown`) table, while
-        // plain functions with no property bag continue to trap below.
-        if by_name
-            && self.a.slot_of(of, &Ty::Described).is_some()
-            && self
-                .a
-                .described
-                .iter()
-                .chain(self.fresh_descs.iter())
-                .any(|t| matches!(t, Ty::Fn(_)))
-        {
-            let is_fn = self.into_temp(
-                RValue::DescIs {
-                    value: value.clone(),
-                    ask: crate::mir::DescAsk::Word("function"),
-                    tag: self.desc_tag(of),
-                },
-                Ty::Bool,
-                Repr::Int,
-            );
-            let check_props = self.fresh();
-            let not_prop_fn = self.fresh();
-            self.terminate(Term::If { cond: is_fn, then: check_props, else_: not_prop_fn });
-            self.start(check_props);
-            let fn_ty = Ty::Fn(Arc::new(crate::ty::FnTy::any_fn()));
-            let raw_fn = self.into_temp(
-                RValue::SumGet {
-                    value: value.clone(),
-                    ty: fn_ty.clone(),
-                    slot: crate::ty::SumSlot::Desc,
-                },
-                fn_ty,
-                Repr::F64,
-            );
-            let has_props = self.rt_call("ts_fn_has_properties", vec![raw_fn], Ty::Bool, Repr::Int);
-            let has_props = self.into_temp(has_props, Ty::Bool, Repr::Int);
-            any_boxed = true;
-            self.terminate(Term::If { cond: has_props, then: boxed, else_: not_prop_fn });
-            self.start(not_prop_fn);
-        }
-        // A sentinel `symbol` (such as Effect's `Yield`) crossing an `as any`
-        // return typed as a by-name view rides through `vt.<shape>.unknown` so
-        // it can be unwrapped back to `Ty::Sym` when widened to `View | symbol`,
-        // while any actual member access on it still fails dynamically like Node.
-        if by_name
-            && self.a.slot_of(of, &Ty::Described).is_some()
-            && self
-                .a
-                .described
-                .iter()
-                .chain(self.fresh_descs.iter())
-                .any(|t| matches!(t, Ty::Symbol | Ty::UniqueSym(_)))
-        {
-            let is_sym = self.into_temp(
-                RValue::DescIs {
-                    value: value.clone(),
-                    ask: crate::mir::DescAsk::Word("symbol"),
-                    tag: self.desc_tag(of),
-                },
-                Ty::Bool,
-                Repr::Int,
-            );
-            let not_sym = self.fresh();
-            any_boxed = true;
-            self.terminate(Term::If { cond: is_sym, then: boxed, else_: not_sym });
-            self.start(not_sym);
-        }
         if by_name
             && matches!(of, Ty::Sum(_))
             && let Some(members) = self.a.tagged_members(of).map(|ms| ms.to_vec())
@@ -4222,6 +4265,8 @@ impl<'a> Builder<'a> {
                 self.start(next);
             }
         }
+        self.terminate(Term::Goto(fail_bb));
+        self.start(fail_bb);
         let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
         self.emit(StmtKind::Eval(refuse));
         self.terminate(Term::Unreachable);
@@ -5479,7 +5524,22 @@ impl<'a> Builder<'a> {
                         .extend(erased_routed);
                     let call = self.user_call(helper, vec![unk], erased_ty.clone(), Repr::F64);
                     let erased_op = self.materialise(call, erased_ty, Repr::F64);
-                    let rv = if crate::ty::fn_abi_same(&erased_sig, target, self.a.target) {
+                    let erased_abi_same = crate::ty::fn_abi_same(&erased_sig, target, self.a.target)
+                        || (!target.construct
+                            && !target.abstract_construct
+                            && target.rest
+                            && target.params.len() == 1
+                            && !target.params[0].is_opt()
+                            && target
+                                .this_param
+                                .as_deref()
+                                .is_some_and(|tp| matches!(tp.inner(), Ty::Unknown | Ty::Any))
+                            && matches!(
+                                target.params[0].inner(),
+                                Ty::Array(e) if matches!(e.inner(), Ty::Unknown | Ty::Any)
+                            )
+                            && matches!(target.ret.inner(), Ty::Unknown | Ty::Any));
+                    let rv = if erased_abi_same {
                         RValue::Use(erased_op)
                     } else {
                         self.fn_adapter(RValue::Use(erased_op), erased_sig, target.clone(), &want, repr).0
@@ -5511,7 +5571,19 @@ impl<'a> Builder<'a> {
                         .extend(erased_fixed_routed);
                     let call = self.user_call(helper, vec![unk], fixed_ty.clone(), Repr::F64);
                     let erased_op = self.materialise(call, fixed_ty, Repr::F64);
-                    let rv = if crate::ty::fn_abi_same(&fixed_sig, target, self.a.target) {
+                    let fixed_abi_same = crate::ty::fn_abi_same(&fixed_sig, target, self.a.target)
+                        || (!target.construct
+                            && !target.abstract_construct
+                            && !target.rest
+                            && target.params.len() == k
+                            && target.this_param.is_some() == has_this
+                            && target
+                                .this_param
+                                .as_deref()
+                                .is_none_or(|tp| matches!(tp.inner(), Ty::Unknown | Ty::Any))
+                            && target.params.iter().all(|p| matches!(p.inner(), Ty::Unknown | Ty::Any))
+                            && matches!(target.ret.inner(), Ty::Unknown | Ty::Any));
+                    let rv = if fixed_abi_same {
                         RValue::Use(erased_op)
                     } else {
                         self.fn_adapter(RValue::Use(erased_op), fixed_sig, target.clone(), &want, repr).0

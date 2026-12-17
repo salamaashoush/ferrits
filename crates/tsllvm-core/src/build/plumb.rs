@@ -591,32 +591,50 @@ impl<'a> Builder<'a> {
         obj: &'a Expression<'a>,
         prop: &str,
         node: NodeId,
-    ) -> Option<(RValue, Ty, Repr)> {
-        let (root, cast) = crate::loader::global_object(obj)?;
+        span: Span,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let Some((root, cast)) = crate::loader::global_object(obj) else {
+            return Ok(None);
+        };
         if self.sym_of_ref(root).is_some() {
-            return None;
+            return Ok(None);
         }
         if let Some(sym) = self.global_value(prop)
             && let Some((name, ty, repr)) = self.globals.get(&sym).cloned()
         {
-            return Some((RValue::Load(Place::Global(name)), ty, repr));
+            return Ok(Some((RValue::Load(Place::Global(name)), ty, repr)));
         }
         if matches!(self.node_ty(node).inner(), Ty::Fn(_))
             && crate::api::find("globalThis", prop).is_some_and(|m| m.has_value())
         {
-            return None;
+            return Ok(None);
         }
         // `globalThis.Array` is the value the bare `Array` is, cast or not.
         if crate::infer::global_module(prop).is_none() {
             if let Some(s) = crate::api::surface_name(prop) {
-                return Some(self.module_word(crate::loader::Dep::Builtin(s)));
+                return Ok(Some(self.module_word(crate::loader::Dep::Builtin(s))));
             }
             if let Some(ctor) = crate::ty::builtin_ctor_name(prop) {
-                return Some(self.module_word(crate::loader::Dep::Builtin(ctor)));
+                return Ok(Some(self.module_word(crate::loader::Dep::Builtin(ctor))));
             }
         }
-        cast?;
-        crate::infer::global_module(prop).map(|m| self.module_word(crate::loader::Dep::Builtin(m)))
+        if cast.is_none() {
+            return Ok(None);
+        }
+        if let Some(m) = crate::infer::global_module(prop) {
+            return Ok(Some(self.module_word(crate::loader::Dep::Builtin(m))));
+        }
+        if let Some(member) = ["", "globalThis"]
+            .iter()
+            .filter_map(|surface| crate::api::find(surface, prop))
+            .find(|m| m.has_value() && crate::api::typed::value(self.a, m).is_some())
+        {
+            let (rv, ty, repr) = self.api_as_value(member, span)?;
+            let want = self.node_ty(node);
+            let wr = self.node_repr(node);
+            return Ok(Some(self.convert(rv, ty, repr, &want, wr)));
+        }
+        Ok(None)
     }
 
     /// The builder's half of the same question, from the store that survives
