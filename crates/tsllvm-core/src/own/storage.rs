@@ -14721,6 +14721,360 @@ fn elide_tag_only_unknown_sum(bodies: &mut Vec<Body>) {
     }
 }
 
+/// Unfold trivial `ts.convert.*` forwarding trampolines across all bodies so
+/// downstream passes (`elide_iface_value`, `guard_cross_view_unbox_calls`,
+/// `fuse_unbox_fn_calls`) see direct `ts.unbox.view.*` / `ts.unbox.fn.*`
+/// targets even when the converter wrapper is marked `body.small = true`.
+fn unfold_trivial_convert_trampolines(bodies: &mut [Body]) {
+    let name_to_idx: HashMap<&str, usize> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.name.trim_start_matches('@'), i))
+        .collect();
+
+    let pad_is_pure_resume = |body: &Body, pad: BlockId| -> bool {
+        let Some(blk) = body.blocks.get(pad as usize) else {
+            return false;
+        };
+        !blk.catches
+            && matches!(blk.term, Term::Resume)
+            && blk
+                .stmts
+                .iter()
+                .all(|st| matches!(st.kind, StmtKind::StorageLive(_) | StmtKind::StorageDead(_)))
+    };
+
+    let mut direct: HashMap<String, String> = HashMap::default();
+
+    for body in bodies.iter() {
+        let bare = body.name.trim_start_matches('@');
+        if !bare.starts_with("ts.convert.")
+            || body.is_async
+            || body.is_generator
+            || body.coroutine.is_some()
+            || body.is_entry
+            || body.is_worker
+            || body.is_teardown
+            || body.returns_bits
+            || body.env_shape.is_some()
+            || body.argc.is_some()
+            || body.blocks.is_empty()
+        {
+            continue;
+        }
+        if body.params.iter().any(|&p| {
+            body.locals
+                .get(p as usize)
+                .is_none_or(|d| d.cell || d.boxed)
+        }) {
+            continue;
+        }
+
+        let Some(entry_blk) = body.blocks.get(ENTRY as usize) else {
+            continue;
+        };
+        if entry_blk.catches {
+            continue;
+        }
+
+        let mut copies: HashMap<LocalId, LocalId> = HashMap::default();
+        let mut call_info: Option<(String, Option<LocalId>)> = None;
+        let mut valid = true;
+
+        let args_match_params = |args: &[Operand], copies: &HashMap<LocalId, LocalId>| -> bool {
+            if args.len() != body.params.len() {
+                return false;
+            }
+            args.iter().zip(&body.params).all(|(arg, &param)| {
+                matches!(
+                    arg,
+                    Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))
+                        if copies.get(l).copied().unwrap_or(*l) == param
+                )
+            })
+        };
+
+        for st in &entry_blk.stmts {
+            match &st.kind {
+                StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                StmtKind::Assign(
+                    Place::Local(dst),
+                    RValue::Use(
+                        Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
+                    )
+                    | RValue::Load(Place::Local(src)),
+                ) => {
+                    let (Some(dd), Some(sd)) = (
+                        body.locals.get(*dst as usize),
+                        body.locals.get(*src as usize),
+                    ) else {
+                        valid = false;
+                        break;
+                    };
+                    if dd.cell
+                        || dd.boxed
+                        || sd.cell
+                        || sd.boxed
+                        || dd.ty != sd.ty
+                        || dd.repr != sd.repr
+                        || body.params.contains(dst)
+                        || call_info.as_ref().is_some_and(|(_, cd)| *cd == Some(*dst))
+                    {
+                        valid = false;
+                        break;
+                    }
+                    let root = copies.get(src).copied().unwrap_or(*src);
+                    copies.insert(*dst, root);
+                }
+                StmtKind::Assign(
+                    Place::Local(dst),
+                    RValue::Call { func: Callee::Static(target), args },
+                ) if call_info.is_none() => {
+                    let Some(dd) = body.locals.get(*dst as usize) else {
+                        valid = false;
+                        break;
+                    };
+                    if dd.cell
+                        || dd.boxed
+                        || dd.ty != body.ret.0
+                        || dd.repr != body.ret.1
+                        || body.params.contains(dst)
+                        || !args_match_params(args, &copies)
+                    {
+                        valid = false;
+                        break;
+                    }
+                    copies.remove(dst);
+                    copies.retain(|_, v| *v != *dst);
+                    call_info = Some((target.trim_start_matches('@').to_string(), Some(*dst)));
+                }
+                StmtKind::Eval(RValue::Call { func: Callee::Static(target), args })
+                    if call_info.is_none() && body.ret.0 == crate::ty::Ty::Void =>
+                {
+                    if !args_match_params(args, &copies) {
+                        valid = false;
+                        break;
+                    }
+                    call_info = Some((target.trim_start_matches('@').to_string(), None));
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+
+        let check_return_op =
+            |ret_op: &Option<Operand>,
+             call_dest: Option<LocalId>,
+             copies: &HashMap<LocalId, LocalId>|
+             -> bool {
+                match (call_dest, ret_op) {
+                    (
+                        Some(cd),
+                        Some(Operand::Copy(Place::Local(rl)) | Operand::Move(Place::Local(rl))),
+                    ) => copies.get(rl).copied().unwrap_or(*rl) == cd,
+                    (None, None) => body.ret.0 == crate::ty::Ty::Void,
+                    _ => false,
+                }
+            };
+
+        let check_ret_block =
+            |ret_bb: BlockId,
+             call_dest: Option<LocalId>,
+             mut copies: HashMap<LocalId, LocalId>|
+             -> bool {
+                if ret_bb == ENTRY {
+                    return false;
+                }
+                let Some(blk) = body.blocks.get(ret_bb as usize) else {
+                    return false;
+                };
+                if blk.catches {
+                    return false;
+                }
+                for st in &blk.stmts {
+                    match &st.kind {
+                        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => {}
+                        StmtKind::Assign(
+                            Place::Local(dst),
+                            RValue::Use(
+                                Operand::Copy(Place::Local(src))
+                                | Operand::Move(Place::Local(src)),
+                            )
+                            | RValue::Load(Place::Local(src)),
+                        ) => {
+                            let (Some(dd), Some(sd)) = (
+                                body.locals.get(*dst as usize),
+                                body.locals.get(*src as usize),
+                            ) else {
+                                return false;
+                            };
+                            if dd.cell
+                                || dd.boxed
+                                || sd.cell
+                                || sd.boxed
+                                || dd.ty != sd.ty
+                                || dd.repr != sd.repr
+                                || call_dest == Some(*dst)
+                            {
+                                return false;
+                            }
+                            let root = copies.get(src).copied().unwrap_or(*src);
+                            copies.insert(*dst, root);
+                        }
+                        _ => return false,
+                    }
+                }
+                matches!(&blk.term, Term::Return(ret_op) if check_return_op(ret_op, call_dest, &copies))
+            };
+
+        let target_bare: Option<String> = match (&entry_blk.term, call_info) {
+            (Term::Return(ret_op), Some((target, call_dest)))
+                if check_return_op(ret_op, call_dest, &copies) =>
+            {
+                Some(target)
+            }
+            (Term::Goto(ret_bb), Some((target, call_dest)))
+                if check_ret_block(*ret_bb, call_dest, copies.clone()) =>
+            {
+                Some(target)
+            }
+            (Term::Call { func: Callee::Static(target), args, dest, ret, unwind }, None) => {
+                let unwind_ok = unwind.is_none_or(|pad| {
+                    pad != ENTRY && pad != *ret && pad_is_pure_resume(body, pad)
+                });
+                let dest_local = match dest {
+                    Some(Place::Local(cd))
+                        if body.locals.get(*cd as usize).is_some_and(|d| {
+                            !d.cell && !d.boxed && d.ty == body.ret.0 && d.repr == body.ret.1
+                        }) && !body.params.contains(cd) =>
+                    {
+                        Some(Some(*cd))
+                    }
+                    None if body.ret.0 == crate::ty::Ty::Void => Some(None),
+                    _ => None,
+                };
+                if unwind_ok
+                    && let Some(cd) = dest_local
+                    && args_match_params(args, &copies)
+                {
+                    if let Some(d) = cd {
+                        copies.remove(&d);
+                        copies.retain(|_, v| *v != d);
+                    }
+                    check_ret_block(*ret, cd, copies)
+                        .then(|| target.trim_start_matches('@').to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let Some(target_bare) = target_bare else {
+            continue;
+        };
+        if target_bare == bare {
+            continue;
+        }
+        let Some(&target_idx) = name_to_idx.get(target_bare.as_str()) else {
+            continue;
+        };
+        let tb = &bodies[target_idx];
+        if tb.is_async
+            || tb.is_generator
+            || tb.coroutine.is_some()
+            || tb.is_entry
+            || tb.is_worker
+            || tb.is_teardown
+            || tb.returns_bits != body.returns_bits
+            || tb.env_shape.is_some()
+            || tb.argc.is_some()
+            || tb.ret != body.ret
+            || tb.params.len() != body.params.len()
+        {
+            continue;
+        }
+        let params_match = body.params.iter().zip(&tb.params).all(|(&bp, &tp)| {
+            let (Some(bd), Some(td)) =
+                (body.locals.get(bp as usize), tb.locals.get(tp as usize))
+            else {
+                return false;
+            };
+            !td.cell && !td.boxed && bd.ty == td.ty && bd.repr == td.repr
+        });
+        if !params_match {
+            continue;
+        }
+        direct.insert(bare.to_string(), target_bare);
+    }
+
+    if direct.is_empty() {
+        return;
+    }
+
+    // Resolve transitively up to depth 4, avoiding cycles.
+    let mut resolved: HashMap<String, String> = HashMap::default();
+    for (src, first) in &direct {
+        let mut cur = src.as_str();
+        let mut visited: Vec<&str> = Vec::with_capacity(5);
+        visited.push(cur);
+        let mut next_target = first.as_str();
+        let mut cycle = false;
+        for _ in 0..4 {
+            if visited.contains(&next_target) {
+                cycle = true;
+                break;
+            }
+            visited.push(next_target);
+            cur = next_target;
+            match direct.get(cur) {
+                Some(next) => next_target = next.as_str(),
+                None => break,
+            }
+        }
+        if !cycle && cur != src.as_str() {
+            resolved.insert(src.clone(), cur.to_string());
+        }
+    }
+
+    if resolved.is_empty() {
+        return;
+    }
+
+    let rewrite_callee = |func: &mut Callee| {
+        if let Callee::Static(sym) = func {
+            let bare = sym.trim_start_matches('@');
+            if let Some(target) = resolved.get(bare) {
+                if sym.starts_with('@') {
+                    *sym = format!("@{target}");
+                } else {
+                    *sym = target.clone();
+                }
+            }
+        }
+    };
+
+    for body in bodies.iter_mut() {
+        for blk in &mut body.blocks {
+            for st in &mut blk.stmts {
+                match &mut st.kind {
+                    StmtKind::Assign(_, RValue::Call { func, .. })
+                    | StmtKind::Eval(RValue::Call { func, .. }) => rewrite_callee(func),
+                    _ => {}
+                }
+            }
+            if let Term::Call { func, .. } = &mut blk.term {
+                rewrite_callee(func);
+            }
+        }
+    }
+}
+
 /// Storage and escape analysis over lowered MIR bodies.
 ///
 /// The answers a callee can build in storage its caller hands it, the rest
@@ -14734,6 +15088,7 @@ pub fn run(
 ) {
     let phase = std::env::var_os("TSLLVM_PHASES").is_some();
     let t0 = std::time::Instant::now();
+    unfold_trivial_convert_trampolines(bodies);
     elide_iface_value(bodies, a, witnesses);
     elide_unbox_fn_calls(bodies, a, witnesses);
     fuse_unbox_fn_calls(bodies);
@@ -21318,5 +21673,169 @@ mod tests {
                 StmtKind::Assign(_, RValue::Load(Place::Field { owner: FieldOwner::Env(_), .. }))
             ))));
         }
+    }
+
+    #[test]
+    fn unfold_trivial_convert_trampoline_enables_cross_view_unbox_guard() {
+        use crate::ty::SumSlot;
+
+        let shape_ty = Ty::Shape(20);
+        let mut witnesses = BTreeMap::new();
+        witnesses.insert(
+            "vt.1.ok".into(),
+            WitnessTable {
+                receiver: shape_ty.clone(),
+                value: Some("vt.value.s".into()),
+                entries: vec![Some("vt.m.0".into())],
+                properties: Vec::new(),
+                view: Some(1),
+                unwrapped: true,
+            },
+        );
+        witnesses.insert(
+            "vt.1.other".into(),
+            WitnessTable {
+                receiver: Ty::Shape(23),
+                value: Some("vt.value.s".into()),
+                entries: vec![Some("vt.m.0".into())],
+                properties: Vec::new(),
+                view: Some(1),
+                unwrapped: true,
+            },
+        );
+        witnesses.insert(
+            "vt.2.ok".into(),
+            WitnessTable {
+                receiver: shape_ty.clone(),
+                value: Some("vt.value.s".into()),
+                entries: vec![Some("vt.m.0".into())],
+                properties: Vec::new(),
+                view: Some(2),
+                unwrapped: true,
+            },
+        );
+
+        // `ts.unbox.view.10(u: unknown) -> Iface(2)` with one unwrapped concrete arm `Shape(20)`.
+        let mut unbox = Body::new("ts.unbox.view.10".into(), (Ty::Iface(2), Repr::F64));
+        let up0 = unbox.new_local(Ty::Unknown, Repr::F64, None);
+        let l_ok = unbox.new_local(shape_ty.clone(), Repr::F64, None);
+        let u_out = unbox.new_local(Ty::Iface(2), Repr::F64, None);
+        unbox.params.push(up0);
+        let ub0 = unbox.new_block();
+        unbox.blocks[ub0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(l_ok),
+                    RValue::SumGet {
+                        value: Operand::Copy(Place::Local(up0)),
+                        ty: shape_ty,
+                        slot: SumSlot::Desc,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u_out),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(l_ok)),
+                        vtable: "vt.2.ok".into(),
+                        on_stack: false,
+                        unwrapped: true,
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        unbox.blocks[ub0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(u_out))));
+
+        // Trivial `body.small = true` trampoline `ts.convert.270(u) -> ts.unbox.view.10(u)` via `Term::Call` + `Resume` pad.
+        let mut conv = Body::new("ts.convert.270".into(), (Ty::Iface(2), Repr::F64));
+        conv.small = true;
+        let cp0 = conv.new_local(Ty::Unknown, Repr::F64, None);
+        let c_tmp = conv.new_local(Ty::Iface(2), Repr::F64, None);
+        conv.params.push(cp0);
+        let cb0 = conv.new_block();
+        let cb1 = conv.new_block();
+        let cpad = conv.new_block();
+        conv.blocks[cb0 as usize].term = Term::Call {
+            func: Callee::Static("ts.unbox.view.10".into()),
+            args: vec![Operand::Copy(Place::Local(cp0))],
+            dest: Some(Place::Local(c_tmp)),
+            ret: cb1,
+            unwind: Some(cpad),
+        };
+        conv.blocks[cb1 as usize].term = Term::Return(Some(Operand::Move(Place::Local(c_tmp))));
+        conv.blocks[cpad as usize].term = Term::Resume;
+
+        // Caller doing `u = ts_iface_value(p0); out = ts.convert.270(u); return out`.
+        let mut caller = Body::new("flatmap_caller".into(), (Ty::Iface(2), Repr::F64));
+        let p0 = caller.new_local(Ty::Iface(1), Repr::F64, None);
+        let erased = caller.new_local(Ty::Unknown, Repr::F64, None);
+        let out = caller.new_local(Ty::Iface(2), Repr::F64, None);
+        caller.params.push(p0);
+        let mb0 = caller.new_block();
+        caller.blocks[mb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(erased),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_iface_value"),
+                        args: vec![Operand::Copy(Place::Local(p0))],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Call {
+                        func: Callee::Static("ts.convert.270".into()),
+                        args: vec![Operand::Copy(Place::Local(erased))],
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        caller.blocks[mb0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(out))));
+
+        let analysis = Analysis::default();
+        let mut bodies = vec![unbox, conv, caller];
+        unfold_trivial_convert_trampolines(&mut bodies);
+        elide_iface_value(&mut bodies, &analysis, &mut witnesses);
+
+        for b in &bodies {
+            assert!(crate::verify::verify(b).is_ok(), "verify failed on {}", b.name);
+        }
+
+        let res = &bodies[2];
+        // `ts.convert.270` was unfolded completely out of `caller`.
+        let calls_convert = res.blocks.iter().any(|blk| {
+            blk.stmts.iter().any(|s| matches!(
+                &s.kind,
+                StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. })
+                | StmtKind::Eval(RValue::Call { func: Callee::Static(n), .. })
+                    if n == "ts.convert.270"
+            )) || matches!(
+                &blk.term,
+                Term::Call { func: Callee::Static(n), .. } if n == "ts.convert.270"
+            )
+        });
+        assert!(!calls_convert, "caller must no longer call ts.convert.270");
+
+        // `guard_cross_view_unbox_calls` immediately guarded `Shape(20)` inline.
+        let mut guarded_shapes: Vec<u32> = Vec::new();
+        for blk in &res.blocks {
+            for st in &blk.stmts {
+                if let StmtKind::Assign(
+                    _,
+                    RValue::DescIs { ask: DescAsk::Exact(Ty::Shape(s)), tag: 0, .. },
+                ) = &st.kind
+                {
+                    guarded_shapes.push(*s);
+                }
+            }
+        }
+        assert_eq!(guarded_shapes, vec![20]);
     }
 }

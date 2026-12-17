@@ -760,6 +760,24 @@ fn link_impl(
     asm_flags.extend(cflags_user.iter().cloned());
     // Precompute everything derived from `sym_ir` before sharding so `owned_ir`
     // can be dropped immediately after `shard::split_opts` and before LLVM runs.
+    let uses_async = if !module.rt_symbols.is_empty() {
+        module.rt_symbols.iter().any(|s| {
+            s == "ts_run_loop"
+                || s.starts_with("ts_promise_")
+                || s.starts_with("ts_task_")
+                || s.starts_with("ts_gen_")
+                || s.starts_with("ts_timer_")
+                || s.starts_with("ts_set_timeout")
+                || s.starts_with("ts_set_interval")
+                || s.starts_with("ts_set_immediate")
+                || s.starts_with("ts_queue_microtask")
+        })
+    } else {
+        sym_ir.contains("@ts_run_loop")
+            || sym_ir.contains("@ts_promise_")
+            || sym_ir.contains("@ts_task_")
+            || sym_ir.contains("@ts_gen_")
+    };
     let icu_obj = icu_data_object(&dir, sym_ir, &module.icu, &opts.icu, opt, tc);
     let extra_inputs: Vec<String> =
         published(tc, module.napi.iter().cloned().chain(canvas_link(sym_ir)));
@@ -802,6 +820,7 @@ fn link_impl(
         }
         objs
     };
+    let program_shards = objects.len();
     // The locale data this program reaches, sliced to it and compiled beside
     // its own object rather than shared. `NEXT-ICU.md` has the two axes; this
     // is the one worth 31.6 MB.
@@ -833,6 +852,19 @@ fn link_impl(
         );
         drop_scratch(&dir);
         return;
+    }
+
+    // Place hot runtime C objects (`core`, `cycle`, `collections`, `async`,
+    // `text`) immediately before Tier 0 program shards so hot runtime + Tier 0
+    // share one contiguous `.text` prefix rather than sitting megabytes apart
+    // behind Tier 1/2. Requires `--gc-sections` (`!sanitize`) on ELF targets;
+    // static archives remain after all objects for standard ELF resolution.
+    if !sanitize && program_shards >= 2 && (tc.cross() || !cfg!(target_os = "macos")) {
+        let mut hot_rt = extract_hot_runtime_objects(&runtime, &dir.join("hot_rt"), uses_async);
+        if !hot_rt.is_empty() {
+            hot_rt.extend(objects);
+            objects = hot_rt;
+        }
     }
 
     let pie = opts.pie || build.pie.unwrap_or(!opts.release);
@@ -3518,10 +3550,177 @@ fn napi_link(graph: &loader::Graph<'_>) -> Vec<String> {
 
 
 
+/// Extracts hot runtime C object members from `libtsllvm_core.a` into `out_dir`
+/// in deterministic priority order so the linker places them immediately before
+/// Tier 0 program shards.
+fn extract_hot_runtime_objects(
+    runtime: &[PathBuf],
+    out_dir: &Path,
+    include_async: bool,
+) -> Vec<PathBuf> {
+    const MAGIC: &[u8] = b"!<arch>\n";
+    let wanted: &[&str] = if include_async {
+        &["core.c.o", "cycle.c.o", "collections.c.o", "async.c.o", "text.c.o"]
+    } else {
+        &["core.c.o", "cycle.c.o", "collections.c.o", "text.c.o"]
+    };
+    let Some(core_archive) = runtime
+        .iter()
+        .rev()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("libtsllvm_core.a"))
+    else {
+        return Vec::new();
+    };
+    let Ok(bytes) = std::fs::read(core_archive) else {
+        return Vec::new();
+    };
+    if !bytes.starts_with(MAGIC) {
+        return Vec::new();
+    }
+    let mut found: Vec<Option<PathBuf>> = vec![None; wanted.len()];
+    let mut strtab: Option<&[u8]> = None;
+    let mut pos = MAGIC.len();
+    let mut created_dir = false;
+    while pos + 60 <= bytes.len() {
+        if bytes[pos + 58] != b'`' || bytes[pos + 59] != b'\n' {
+            break;
+        }
+        let name_field = &bytes[pos..pos + 16];
+        let size_field = &bytes[pos + 48..pos + 58];
+        let Ok(size_str) = std::str::from_utf8(size_field) else {
+            break;
+        };
+        let Ok(size) = size_str.trim().parse::<usize>() else {
+            break;
+        };
+        let data_start = pos + 60;
+        let Some(data_end) = data_start.checked_add(size) else {
+            break;
+        };
+        if data_end > bytes.len() {
+            break;
+        }
+        let raw_data = &bytes[data_start..data_end];
+        pos = data_end + (size & 1);
+
+        let raw_name = std::str::from_utf8(name_field).unwrap_or("").trim_end();
+        if raw_name == "/" || raw_name == "/SYM64/" {
+            continue;
+        }
+        if raw_name == "//" {
+            strtab = Some(raw_data);
+            continue;
+        }
+        let (member_name, obj_data): (String, &[u8]) =
+            if let Some(rest) = raw_name.strip_prefix("#1/") {
+                let Ok(nlen) = rest.trim().parse::<usize>() else {
+                    continue;
+                };
+                if nlen > raw_data.len() {
+                    continue;
+                }
+                let name_bytes = &raw_data[..nlen];
+                let end = name_bytes.iter().position(|&b| b == 0).unwrap_or(nlen);
+                let Ok(s) = std::str::from_utf8(&name_bytes[..end]) else {
+                    continue;
+                };
+                (s.to_string(), &raw_data[nlen..])
+            } else if let Some(off_str) = raw_name.strip_prefix('/') {
+                let Some(tab) = strtab else { continue };
+                let Ok(off) = off_str.trim().parse::<usize>() else {
+                    continue;
+                };
+                if off >= tab.len() {
+                    continue;
+                }
+                let slice = &tab[off..];
+                let end = slice
+                    .iter()
+                    .position(|&b| b == b'/' || b == b'\n')
+                    .unwrap_or(slice.len());
+                let Ok(s) = std::str::from_utf8(&slice[..end]) else {
+                    continue;
+                };
+                (s.to_string(), raw_data)
+            } else {
+                (raw_name.trim_end_matches('/').to_string(), raw_data)
+            };
+
+        if let Some(slot) = wanted.iter().position(|&w| w == member_name)
+            && found[slot].is_none()
+        {
+            if !created_dir {
+                if std::fs::create_dir_all(out_dir).is_err() {
+                    return Vec::new();
+                }
+                created_dir = true;
+            }
+            let out_path = out_dir.join(wanted[slot]);
+            if std::fs::write(&out_path, obj_data).is_ok() {
+                found[slot] = Some(out_path);
+            }
+        }
+    }
+    found.into_iter().flatten().collect()
+}
+
 #[cfg(test)]
 mod host_tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn extract_hot_runtime_objects_orders_members_and_respects_async_flag() {
+        fn push_ar_member(buf: &mut Vec<u8>, name: &str, data: &[u8]) {
+            let len = data.len();
+            let hdr = format!("{name:<16}0           0     0     100644  {len:<10}`\n");
+            assert_eq!(hdr.len(), 60);
+            buf.extend_from_slice(hdr.as_bytes());
+            buf.extend_from_slice(data);
+            if len & 1 == 1 {
+                buf.push(b'\n');
+            }
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("tsllvm-hotrt-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+
+        let mut ar = b"!<arch>\n".to_vec();
+        push_ar_member(&mut ar, "/", b"\0\0\0\0");
+        push_ar_member(&mut ar, "//", b"collections.c.o/\n");
+        push_ar_member(&mut ar, "other.c.o/", b"other");
+        push_ar_member(&mut ar, "text.c.o/", b"TXT");
+        push_ar_member(&mut ar, "async.c.o/", b"ASYN");
+        push_ar_member(&mut ar, "/0", b"COLL!");
+        push_ar_member(&mut ar, "cycle.c.o/", b"CYC");
+        push_ar_member(&mut ar, "core.c.o/", b"CORE");
+
+        let archive = dir.join("libtsllvm_core.a");
+        std::fs::write(&archive, &ar).unwrap();
+
+        let sync_objs =
+            extract_hot_runtime_objects(std::slice::from_ref(&archive), &dir.join("sync"), false);
+        let sync_names: Vec<&str> =
+            sync_objs.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(sync_names, vec!["core.c.o", "cycle.c.o", "collections.c.o", "text.c.o"]);
+        assert_eq!(std::fs::read(&sync_objs[0]).unwrap(), b"CORE");
+        assert_eq!(std::fs::read(&sync_objs[2]).unwrap(), b"COLL!");
+
+        let async_objs = extract_hot_runtime_objects(&[archive], &dir.join("async"), true);
+        let async_names: Vec<&str> =
+            async_objs.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(
+            async_names,
+            vec!["core.c.o", "cycle.c.o", "collections.c.o", "async.c.o", "text.c.o"]
+        );
+        assert_eq!(std::fs::read(&async_objs[3]).unwrap(), b"ASYN");
+
+        drop_scratch(&dir);
+    }
 
     #[test]
     fn host_readers_keep_a_complete_module_during_replacement() {

@@ -284,6 +284,18 @@ fn eval_pure_operand(op: &Operand, env: &HashMap<LocalId, PureSymVal>) -> PureSy
     }
 }
 
+/// Precomputed layout/descriptor LUT plan for a `Term::Switch` over `RValue::DescId`.
+struct DescSwitchLutPlan {
+    did_len: usize,
+    did_cls: Vec<u16>,
+    plain_cls: Vec<u16>,
+    unique_targets: Vec<BlockId>,
+    needs_clo_fallback: bool,
+    wide: bool,
+    clo_fallback: u16,
+    ity: &'static str,
+}
+
 /// Strategy for mapping a union member's layout ID to its discriminant string literal.
 enum UnionTagLookup {
     Empty,
@@ -462,9 +474,11 @@ pub struct Emitter<'a> {
     /// Allow `emit_iface_release` inline fast path even when `compact_rc` is
     /// set on small (`<= 12` blocks) non-cold `b.small` bodies (e.g. witness thunks).
     inline_iface_rc: bool,
-    /// Per-block tracking of `(local, bare_ptr)` from `Assign(Local, RValue::DescId)`
-    /// so a following `Term::Switch` can fuse into a direct `lid`-indexed LUT.
-    desc_id_local: Option<(LocalId, String)>,
+    /// Per-block tracking of `(local, bare_ptr, materialize_on_default)` from
+    /// `Assign(Local, RValue::DescId)` so a following `Term::Switch` can fuse
+    /// into a direct `lid`-indexed LUT (and defer `@ts.desc.id` to the cold
+    /// `default` edge when `local` is never read on any non-default arm).
+    desc_id_local: Option<(LocalId, String, bool)>,
     /// Ephemeral bare `ptr` SSA value computed by the most recent `RValue::DescId`.
     last_desc_id_bare: Option<String>,
     /// Polymorphic class virtual drop helpers (`@ts.vdrop.C.<class>`).
@@ -3491,7 +3505,18 @@ impl<'a> Emitter<'a> {
                 && (!b.small || in_loop[i]);
             self.desc_id_local = None;
             self.last_desc_id_bare = None;
-            for s in &blk.stmts {
+            let deferred_desc = self.plan_deferred_desc_switch(b, id, blk);
+            for (si, s) in blk.stmts.iter().enumerate() {
+                if let Some((desc_idx, dst, materialize_on_default)) = deferred_desc
+                    && si == desc_idx
+                    && let StmtKind::Assign(Place::Local(_), RValue::DescId(value)) = &s.kind
+                {
+                    self.last_desc_id_bare = None;
+                    let (v, _) = self.operand(b, value);
+                    let bare = self.untag(&v);
+                    self.desc_id_local = Some((dst, bare, materialize_on_default));
+                    continue;
+                }
                 self.stmt(b, &s.kind);
             }
             self.terminator(b, &blk.term);
@@ -3953,7 +3978,8 @@ impl<'a> Emitter<'a> {
                     if let (Place::Local(l), RValue::DescId(_)) = (place, rv)
                         && want == "i64"
                     {
-                        self.desc_id_local = self.last_desc_id_bare.take().map(|bare| (*l, bare));
+                        self.desc_id_local =
+                            self.last_desc_id_bare.take().map(|bare| (*l, bare, false));
                     }
                     if let (Place::Local(l), RValue::Load(Place::Global(g))) = (place, rv)
                         && b.locals[*l as usize].frozen_of.as_deref() == Some(g.as_str())
@@ -17136,9 +17162,15 @@ impl<'a> Emitter<'a> {
             Term::Unreachable => self.line("unreachable"),
             Term::Switch { scrutinee, arms, default } => {
                 if let Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) = scrutinee
-                    && let Some((dst, bare)) = self.desc_id_local.take()
+                    && let Some((dst, bare, materialize_on_default)) = self.desc_id_local.take()
                     && dst == *l
-                    && self.try_emit_desc_switch_lut(&bare, arms, *default)
+                    && self.try_emit_desc_switch_lut(
+                        b,
+                        &bare,
+                        materialize_on_default.then_some(dst),
+                        arms,
+                        *default,
+                    )
                 {
                     return;
                 }
@@ -17288,24 +17320,65 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Direct `lid`-indexed switch LUT for `Term::Switch` over `RValue::DescId`:
-    /// collapses `@ts.desc.id(bare)` (`tsi_layout_to_desc[lid]`) + `ts.sw.cls[did]`
-    /// into a single L1d-hot byte/u16 load `plain_cls[lid]` on the `TS_OBJ_PLAIN`
-    /// fast path, falling back to `did_cls[did]` only on boxed `TS_OBJ_DESC` values
-    /// (and on `%TsClosure.sig_desc` only when live `Ty::Fn` descriptors split
-    /// across multiple switch targets).
-    fn try_emit_desc_switch_lut(
-        &mut self,
-        bare: &str,
+    /// Checks whether `blk`'s final `Assign(Local(l), RValue::DescId(_))` feeds
+    /// a `Term::Switch` that will lower through `try_emit_desc_switch_lut` and
+    /// whose `l` is never read along any non-default switch arm. When true,
+    /// returns `Some((stmt_idx, l, materialize_on_default))` so `@ts.desc.id`
+    /// is skipped before the switch and emitted only on the cold `default` edge
+    /// (when `materialize_on_default` is true).
+    fn plan_deferred_desc_switch(
+        &self,
+        b: &Body,
+        blk_id: BlockId,
+        blk: &Block,
+    ) -> Option<(usize, LocalId, bool)> {
+        let Term::Switch {
+            scrutinee: Operand::Copy(Place::Local(sw_l)) | Operand::Move(Place::Local(sw_l)),
+            arms,
+            default,
+        } = &blk.term
+        else {
+            return None;
+        };
+        let desc_idx = blk
+            .stmts
+            .iter()
+            .rposition(|s| !matches!(s.kind, StmtKind::StorageLive(_) | StmtKind::StorageDead(_)))?;
+        let StmtKind::Assign(Place::Local(dst), RValue::DescId(_)) = &blk.stmts[desc_idx].kind
+        else {
+            return None;
+        };
+        if *dst != *sw_l {
+            return None;
+        }
+        let d = b.locals.get(*sw_l as usize)?;
+        if d.boxed
+            || d.cell
+            || d.cached_view
+            || d.region.is_some()
+            || self.place_ll(b, &Place::Local(*sw_l)) != "i64"
+        {
+            return None;
+        }
+        self.plan_desc_switch_lut(arms, *default)?;
+        let materialize_on_default =
+            desc_switch_defer_mode(b, blk_id, desc_idx, *sw_l, arms, *default)?;
+        Some((desc_idx, *sw_l, materialize_on_default))
+    }
+
+    /// Validates and precomputes the `did_cls` and `plain_cls` LUT tables for a
+    /// `Term::Switch` over `RValue::DescId`.
+    fn plan_desc_switch_lut(
+        &self,
         arms: &[(Const, BlockId)],
         default: BlockId,
-    ) -> bool {
+    ) -> Option<DescSwitchLutPlan> {
         if self.layout_to_desc.is_empty()
             || self.layout_to_desc.len() > 8192
             || self.desc_types.len() > 8192
             || arms.len() < 4
         {
-            return false;
+            return None;
         }
         let mut max_v: i64 = 0;
         let mut non_default_count: usize = 0;
@@ -17313,10 +17386,10 @@ impl<'a> Emitter<'a> {
         let mut target_idx: HashMap<BlockId, usize> = HashMap::default();
         for (c, target) in arms {
             let Const::Int(val) = c else {
-                return false;
+                return None;
             };
             if !(0..8192).contains(val) {
-                return false;
+                return None;
             }
             if *target != default {
                 non_default_count += 1;
@@ -17325,7 +17398,7 @@ impl<'a> Emitter<'a> {
                 }
                 if let std::collections::hash_map::Entry::Vacant(entry) = target_idx.entry(*target) {
                     if unique_targets.len() >= 65534 {
-                        return false;
+                        return None;
                     }
                     unique_targets.push(*target);
                     entry.insert(unique_targets.len());
@@ -17333,7 +17406,7 @@ impl<'a> Emitter<'a> {
             }
         }
         if non_default_count < 4 || unique_targets.is_empty() {
-            return false;
+            return None;
         }
         let did_len = (max_v + 1) as usize;
         let mut did_cls = vec![0u16; did_len];
@@ -17343,7 +17416,7 @@ impl<'a> Emitter<'a> {
                 let cls = target_idx[target] as u16;
                 let idx = *val as usize;
                 if did_cls[idx] != 0 && did_cls[idx] != cls {
-                    return false;
+                    return None;
                 }
                 did_cls[idx] = cls;
             }
@@ -17351,7 +17424,7 @@ impl<'a> Emitter<'a> {
         for (c, target) in arms {
             let Const::Int(val) = c else { unreachable!() };
             if *target == default && *val <= max_v && did_cls[*val as usize] != 0 {
-                return false;
+                return None;
             }
         }
 
@@ -17401,6 +17474,47 @@ impl<'a> Emitter<'a> {
         while plain_cls.last() == Some(&0) {
             plain_cls.pop();
         }
+        Some(DescSwitchLutPlan {
+            did_len,
+            did_cls,
+            plain_cls,
+            unique_targets,
+            needs_clo_fallback,
+            wide,
+            clo_fallback,
+            ity,
+        })
+    }
+
+    /// Direct `lid`-indexed switch LUT for `Term::Switch` over `RValue::DescId`:
+    /// collapses `@ts.desc.id(bare)` (`tsi_layout_to_desc[lid]`) + `ts.sw.cls[did]`
+    /// into a single L1d-hot byte/u16 load `plain_cls[lid]` on the `TS_OBJ_PLAIN`
+    /// fast path, falling back to `did_cls[did]` only on boxed `TS_OBJ_DESC` values
+    /// (and on `%TsClosure.sig_desc` only when live `Ty::Fn` descriptors split
+    /// across multiple switch targets). When `materialize_local` is `Some(dst)`,
+    /// `@ts.desc.id(bare)` is computed and stored to `dst` only on the cold
+    /// `default` trampoline edge.
+    fn try_emit_desc_switch_lut(
+        &mut self,
+        b: &Body,
+        bare: &str,
+        materialize_local: Option<LocalId>,
+        arms: &[(Const, BlockId)],
+        default: BlockId,
+    ) -> bool {
+        let Some(plan) = self.plan_desc_switch_lut(arms, default) else {
+            return false;
+        };
+        let DescSwitchLutPlan {
+            did_len,
+            did_cls,
+            plain_cls,
+            unique_targets,
+            needs_clo_fallback,
+            wide,
+            clo_fallback,
+            ity,
+        } = plan;
         let plain_len = plain_cls.len();
 
         let did_key = if wide {
@@ -17467,8 +17581,13 @@ impl<'a> Emitter<'a> {
             key
         };
 
-        let def_lbl = label(default);
+        let real_def_lbl = label(default);
         let id = self.label_id();
+        let def_lbl = if materialize_local.is_some() {
+            format!("dsw{id}.def")
+        } else {
+            real_def_lbl.clone()
+        };
         let nn_lbl = format!("dsw{id}.nn");
         let pl_lbl = format!("dsw{id}.pl");
         let plu_lbl = format!("dsw{id}.plu");
@@ -17508,94 +17627,103 @@ impl<'a> Emitter<'a> {
             ));
             self.line_fmt(format_args!("{bcls} = load {ity}, ptr {bp}"));
             self.emit_cls_dispatch(&bcls, ity, &unique_targets, &def_lbl);
-            return true;
-        }
-
-        self.line_fmt(format_args!(
-            "br i1 {is_plain}, label %{pl_lbl}, label %{bx_lbl}, !prof !{MD_WARM}"
-        ));
-
-        let _ = writeln!(self.body, "{pl_lbl}:");
-        let sh = self.t();
-        let lid = self.t();
-        let pok = self.t();
-        self.line_fmt(format_args!("{sh} = lshr i32 {kind}, 8"));
-        self.line_fmt(format_args!("{lid} = and i32 {sh}, 524287"));
-        self.line_fmt(format_args!("{pok} = icmp ult i32 {lid}, {plain_len}"));
-        self.line_fmt(format_args!(
-            "br i1 {pok}, label %{plu_lbl}, label %{def_lbl}, !prof !{MD_WARM}"
-        ));
-
-        let _ = writeln!(self.body, "{plu_lbl}:");
-        let lidx = self.t();
-        let pp = self.t();
-        let pcls = self.t();
-        self.line_fmt(format_args!("{lidx} = zext i32 {lid} to i64"));
-        self.line_fmt(format_args!(
-            "{pp} = getelementptr inbounds [{plain_len} x {ity}], ptr {plain_key}, i64 0, i64 {lidx}"
-        ));
-        self.line_fmt(format_args!("{pcls} = load {ity}, ptr {pp}"));
-
-        let ccls = if needs_clo_fallback {
-            let is_clo = self.t();
-            self.line_fmt(format_args!("{is_clo} = icmp eq {ity} {pcls}, {clo_fallback}"));
-            self.line_fmt(format_args!(
-                "br i1 {is_clo}, label %{clo_lbl}, label %{sw_lbl}, !prof !{MD_COLD}"
-            ));
-            let _ = writeln!(self.body, "{clo_lbl}:");
-            let sp = self.t();
-            let sd = self.t();
-            let sd64 = self.t();
-            let cok = self.t();
-            self.line_fmt(format_args!(
-                "{sp} = getelementptr inbounds %TsClosure, ptr {bare}, i32 0, i32 6"
-            ));
-            self.line_fmt(format_args!("{sd} = load i32, ptr {sp}"));
-            self.line_fmt(format_args!("{sd64} = sext i32 {sd} to i64"));
-            self.line_fmt(format_args!("{cok} = icmp ult i64 {sd64}, {did_len}"));
-            self.line_fmt(format_args!("br i1 {cok}, label %{clol_lbl}, label %{def_lbl}"));
-            let _ = writeln!(self.body, "{clol_lbl}:");
-            let cp = self.t();
-            let ccls = self.t();
-            self.line_fmt(format_args!(
-                "{cp} = getelementptr inbounds [{did_len} x {ity}], ptr {did_key}, i64 0, i64 {sd64}"
-            ));
-            self.line_fmt(format_args!("{ccls} = load {ity}, ptr {cp}"));
-            self.line_fmt(format_args!("br label %{sw_lbl}"));
-            Some(ccls)
-        } else {
-            self.line_fmt(format_args!("br label %{sw_lbl}"));
-            None
-        };
-
-        let _ = writeln!(self.body, "{bx_lbl}:");
-        let bid = self.t();
-        let bok = self.t();
-        self.line_fmt(format_args!("{bid} = load i64, ptr {bare}"));
-        self.line_fmt(format_args!("{bok} = icmp ult i64 {bid}, {did_len}"));
-        self.line_fmt(format_args!("br i1 {bok}, label %{bxl_lbl}, label %{def_lbl}"));
-
-        let _ = writeln!(self.body, "{bxl_lbl}:");
-        let bp = self.t();
-        let bcls = self.t();
-        self.line_fmt(format_args!(
-            "{bp} = getelementptr inbounds [{did_len} x {ity}], ptr {did_key}, i64 0, i64 {bid}"
-        ));
-        self.line_fmt(format_args!("{bcls} = load {ity}, ptr {bp}"));
-        self.line_fmt(format_args!("br label %{sw_lbl}"));
-
-        let _ = writeln!(self.body, "{sw_lbl}:");
-        let cls = self.t();
-        if let Some(ccls) = ccls {
-            self.line_fmt(format_args!(
-                "{cls} = phi {ity} [ {pcls}, %{plu_lbl} ], [ {ccls}, %{clol_lbl} ], [ {bcls}, %{bxl_lbl} ]"
-            ));
         } else {
             self.line_fmt(format_args!(
-                "{cls} = phi {ity} [ {pcls}, %{plu_lbl} ], [ {bcls}, %{bxl_lbl} ]"
+                "br i1 {is_plain}, label %{pl_lbl}, label %{bx_lbl}, !prof !{MD_WARM}"
             ));
+
+            let _ = writeln!(self.body, "{pl_lbl}:");
+            let sh = self.t();
+            let lid = self.t();
+            let pok = self.t();
+            self.line_fmt(format_args!("{sh} = lshr i32 {kind}, 8"));
+            self.line_fmt(format_args!("{lid} = and i32 {sh}, 524287"));
+            self.line_fmt(format_args!("{pok} = icmp ult i32 {lid}, {plain_len}"));
+            self.line_fmt(format_args!(
+                "br i1 {pok}, label %{plu_lbl}, label %{def_lbl}, !prof !{MD_WARM}"
+            ));
+
+            let _ = writeln!(self.body, "{plu_lbl}:");
+            let lidx = self.t();
+            let pp = self.t();
+            let pcls = self.t();
+            self.line_fmt(format_args!("{lidx} = zext i32 {lid} to i64"));
+            self.line_fmt(format_args!(
+                "{pp} = getelementptr inbounds [{plain_len} x {ity}], ptr {plain_key}, i64 0, i64 {lidx}"
+            ));
+            self.line_fmt(format_args!("{pcls} = load {ity}, ptr {pp}"));
+
+            let ccls = if needs_clo_fallback {
+                let is_clo = self.t();
+                self.line_fmt(format_args!("{is_clo} = icmp eq {ity} {pcls}, {clo_fallback}"));
+                // Keep branch weights neutral: closures can be a hot input on
+                // view unboxers (e.g. `ts.unbox.view.4` in Effect fibers).
+                self.line_fmt(format_args!(
+                    "br i1 {is_clo}, label %{clo_lbl}, label %{sw_lbl}"
+                ));
+                let _ = writeln!(self.body, "{clo_lbl}:");
+                let sp = self.t();
+                let sd = self.t();
+                let sd64 = self.t();
+                let cok = self.t();
+                self.line_fmt(format_args!(
+                    "{sp} = getelementptr inbounds %TsClosure, ptr {bare}, i32 0, i32 6"
+                ));
+                self.line_fmt(format_args!("{sd} = load i32, ptr {sp}"));
+                self.line_fmt(format_args!("{sd64} = sext i32 {sd} to i64"));
+                self.line_fmt(format_args!("{cok} = icmp ult i64 {sd64}, {did_len}"));
+                self.line_fmt(format_args!("br i1 {cok}, label %{clol_lbl}, label %{def_lbl}"));
+                let _ = writeln!(self.body, "{clol_lbl}:");
+                let cp = self.t();
+                let ccls = self.t();
+                self.line_fmt(format_args!(
+                    "{cp} = getelementptr inbounds [{did_len} x {ity}], ptr {did_key}, i64 0, i64 {sd64}"
+                ));
+                self.line_fmt(format_args!("{ccls} = load {ity}, ptr {cp}"));
+                self.line_fmt(format_args!("br label %{sw_lbl}"));
+                Some(ccls)
+            } else {
+                self.line_fmt(format_args!("br label %{sw_lbl}"));
+                None
+            };
+
+            let _ = writeln!(self.body, "{bx_lbl}:");
+            let bid = self.t();
+            let bok = self.t();
+            self.line_fmt(format_args!("{bid} = load i64, ptr {bare}"));
+            self.line_fmt(format_args!("{bok} = icmp ult i64 {bid}, {did_len}"));
+            self.line_fmt(format_args!("br i1 {bok}, label %{bxl_lbl}, label %{def_lbl}"));
+
+            let _ = writeln!(self.body, "{bxl_lbl}:");
+            let bp = self.t();
+            let bcls = self.t();
+            self.line_fmt(format_args!(
+                "{bp} = getelementptr inbounds [{did_len} x {ity}], ptr {did_key}, i64 0, i64 {bid}"
+            ));
+            self.line_fmt(format_args!("{bcls} = load {ity}, ptr {bp}"));
+            self.line_fmt(format_args!("br label %{sw_lbl}"));
+
+            let _ = writeln!(self.body, "{sw_lbl}:");
+            let cls = self.t();
+            if let Some(ccls) = ccls {
+                self.line_fmt(format_args!(
+                    "{cls} = phi {ity} [ {pcls}, %{plu_lbl} ], [ {ccls}, %{clol_lbl} ], [ {bcls}, %{bxl_lbl} ]"
+                ));
+            } else {
+                self.line_fmt(format_args!(
+                    "{cls} = phi {ity} [ {pcls}, %{plu_lbl} ], [ {bcls}, %{bxl_lbl} ]"
+                ));
+            }
+            self.emit_cls_dispatch(&cls, ity, &unique_targets, &def_lbl);
         }
-        self.emit_cls_dispatch(&cls, ity, &unique_targets, &def_lbl);
+
+        if let Some(dst) = materialize_local {
+            let _ = writeln!(self.body, "{def_lbl}:");
+            let did = self.t();
+            self.line_fmt(format_args!("{did} = call i64 @ts.desc.id(ptr {bare})"));
+            self.store(b, &Place::Local(dst), &did, "i64");
+            self.line_fmt(format_args!("br label %{real_def_lbl}"));
+        }
         true
     }
 
@@ -17677,7 +17805,7 @@ impl<'a> Emitter<'a> {
         }
         let p0 = b.params[0];
         let d0 = b.locals.get(p0 as usize)?;
-        if d0.boxed || d0.cell || d0.ty != Ty::Unknown {
+        if d0.boxed || d0.cell || !matches!(d0.ty, Ty::Unknown | Ty::Any) {
             return None;
         }
         let ret_ll = b.ret.0.ll_ret_repr(b.ret.1);
@@ -17727,7 +17855,9 @@ impl<'a> Emitter<'a> {
                     has_const = true;
                     PureLidAction::ConstBits(bits)
                 }
-                PureArmEval::FieldUnknownDup { owner, index } if ret_ll == "ptr" && b.ret.0 == Ty::Unknown => {
+                PureArmEval::FieldUnknownDup { owner, index }
+                    if ret_ll == "ptr" && matches!(b.ret.0, Ty::Unknown | Ty::Any) =>
+                {
                     if let Some(off) = self.verify_pure_field_offset(did, &owner, index) {
                         has_field = true;
                         field_unknown_dup = true;
@@ -17875,6 +18005,22 @@ impl<'a> Emitter<'a> {
         next_field_id: &mut u32,
     ) -> PureSymVal {
         match rv {
+            RValue::Load(Place::Field { base, index, owner })
+            | RValue::Use(
+                Operand::Copy(Place::Field { base, index, owner })
+                | Operand::Move(Place::Field { base, index, owner }),
+            ) => {
+                if matches!(env.get(base), Some(PureSymVal::BareParam0))
+                    && matches!(owner, FieldOwner::Class(_) | FieldOwner::Shape(_))
+                    && !self.narrow_field(owner, *index)
+                {
+                    let fid = *next_field_id;
+                    *next_field_id += 1;
+                    PureSymVal::FieldLoad { owner: owner.clone(), index: *index, id: fid }
+                } else {
+                    PureSymVal::Unknown
+                }
+            }
             RValue::Use(op) => eval_pure_operand(op, env),
             RValue::SumTag(op) => match eval_pure_operand(op, env) {
                 PureSymVal::Param0 => PureSymVal::Const(Const::Int(i64::from(desc_tag))),
@@ -18000,18 +18146,6 @@ impl<'a> Emitter<'a> {
                     _ => PureSymVal::Unknown,
                 }
             }
-            RValue::Load(Place::Field { base, index, owner }) => {
-                if matches!(env.get(base), Some(PureSymVal::BareParam0))
-                    && matches!(owner, FieldOwner::Class(_) | FieldOwner::Shape(_))
-                    && !self.narrow_field(owner, *index)
-                {
-                    let fid = *next_field_id;
-                    *next_field_id += 1;
-                    PureSymVal::FieldLoad { owner: owner.clone(), index: *index, id: fid }
-                } else {
-                    PureSymVal::Unknown
-                }
-            }
             _ => PureSymVal::Unknown,
         }
     }
@@ -18043,9 +18177,9 @@ impl<'a> Emitter<'a> {
             }
             ("ptr", PureSymVal::ConstPtr(c)) => Some(PureArmEval::ConstPtr(c)),
             ("ptr", PureSymVal::FieldLoad { owner, index, id })
-                if b.ret.0 == Ty::Unknown
+                if matches!(b.ret.0, Ty::Unknown | Ty::Any)
                     && duped_field == Some(id)
-                    && self.field_ty(&owner, index) == Some(Ty::Unknown)
+                    && matches!(self.field_ty(&owner, index), Some(Ty::Unknown | Ty::Any))
                     && self.field_ll(&owner, index) == "ptr" =>
             {
                 Some(PureArmEval::FieldUnknownDup { owner, index })
@@ -18283,7 +18417,10 @@ impl<'a> Emitter<'a> {
                     return None;
                 }
                 let fty = self.field_ty(&owner, index)?;
-                if fty != callee.ret.0 {
+                if fty != callee.ret.0
+                    && !(matches!(fty, Ty::Unknown | Ty::Any)
+                        && matches!(callee.ret.0, Ty::Unknown | Ty::Any))
+                {
                     return None;
                 }
                 let new_id = *next_field_id;
@@ -19663,6 +19800,237 @@ pub(crate) fn drains_loop(bodies: &[Body]) -> bool {
 /// to be known before the first one is written. That is what makes the
 /// dispatch a switch the optimiser can see through rather than a table the
 /// runtime walks.
+fn place_reads_local(p: &Place, target: LocalId) -> bool {
+    match p {
+        Place::Local(l) | Place::Cell(l) | Place::Field { base: l, .. } => *l == target,
+        Place::Index { base, index } => *base == target || operand_reads_local(index, target),
+        Place::Global(_) => false,
+    }
+}
+
+fn place_write_reads_local(p: &Place, target: LocalId) -> bool {
+    match p {
+        Place::Local(_) | Place::Global(_) => false,
+        Place::Cell(l) | Place::Field { base: l, .. } => *l == target,
+        Place::Index { base, index } => *base == target || operand_reads_local(index, target),
+    }
+}
+
+fn operand_reads_local(op: &Operand, target: LocalId) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => place_reads_local(p, target),
+        Operand::Const(_) => false,
+    }
+}
+
+fn callee_reads_local(c: &Callee, target: LocalId) -> bool {
+    match c {
+        Callee::Static(_) | Callee::Runtime(_) | Callee::Native(_) | Callee::Intrinsic(_, _) => {
+            false
+        }
+        Callee::Virtual { recv, .. }
+        | Callee::Closure(recv)
+        | Callee::Bound { witness: recv, .. }
+        | Callee::Lambda { closure: recv, .. }
+        | Callee::Foreign { ptr: recv, .. } => operand_reads_local(recv, target),
+    }
+}
+
+fn rvalue_reads_local(rv: &RValue, target: LocalId) -> bool {
+    match rv {
+        RValue::Use(o)
+        | RValue::Unary(_, o)
+        | RValue::Cast { val: o, .. }
+        | RValue::Len(o)
+        | RValue::Member { of: o, .. }
+        | RValue::NewCell(o)
+        | RValue::Box(o, _)
+        | RValue::Unbox(o, _)
+        | RValue::ToBits(o)
+        | RValue::FromBits(o, _)
+        | RValue::IsInstance { value: o, .. }
+        | RValue::IsExactClass { value: o, .. }
+        | RValue::UnionTag { value: o, .. }
+        | RValue::UnionIndex(o)
+        | RValue::SumNew { value: o, .. }
+        | RValue::SumTag(o)
+        | RValue::DescIs { value: o, .. }
+        | RValue::DescWord(o)
+        | RValue::DescId(o)
+        | RValue::IfaceNew { value: o, .. }
+        | RValue::ViewOf { value: o, .. }
+        | RValue::Recast { value: o, .. }
+        | RValue::IfaceIdentity(o)
+        | RValue::SumGet { value: o, .. }
+        | RValue::SumRetag { value: o, .. } => operand_reads_local(o, target),
+        RValue::Binary(_, a, b) => operand_reads_local(a, target) || operand_reads_local(b, target),
+        RValue::Integer { args, .. }
+        | RValue::New { args, .. }
+        | RValue::Array { items: args, .. }
+        | RValue::Closure { env: args, .. }
+        | RValue::ConcatN(args)
+        | RValue::AppendN(args) => args.iter().any(|o| operand_reads_local(o, target)),
+        RValue::Object { fields, spread, .. } => {
+            fields.iter().any(|o| operand_reads_local(o, target))
+                || spread.iter().any(|(o, _)| operand_reads_local(o, target))
+        }
+        RValue::Tuple { items, length, .. } => {
+            operand_reads_local(length, target)
+                || items.iter().any(|o| operand_reads_local(o, target))
+        }
+        RValue::Load(p) => place_reads_local(p, target),
+        RValue::Call { func, args } => {
+            callee_reads_local(func, target) || args.iter().any(|o| operand_reads_local(o, target))
+        }
+        RValue::NapiFrom(b) => {
+            operand_reads_local(&b.0, target) || operand_reads_local(&b.3, target)
+        }
+        RValue::NapiInto(b) => operand_reads_local(&b.0, target),
+        RValue::NapiCall(b) => {
+            operand_reads_local(&b.0, target)
+                || operand_reads_local(&b.1, target)
+                || operand_reads_local(&b.3, target)
+                || b.2.iter().any(|o| operand_reads_local(o, target))
+        }
+        RValue::NapiNew(b) => {
+            operand_reads_local(&b.0, target)
+                || operand_reads_local(&b.2, target)
+                || b.1.iter().any(|o| operand_reads_local(o, target))
+        }
+        RValue::NativeNew { .. } | RValue::FfiPool(_) | RValue::NapiExports(_) => false,
+    }
+}
+
+fn stmt_reads_local(k: &StmtKind, target: LocalId) -> bool {
+    match k {
+        StmtKind::Assign(p, rv) => {
+            place_write_reads_local(p, target) || rvalue_reads_local(rv, target)
+        }
+        StmtKind::Dup(o) | StmtKind::Drop(o) => operand_reads_local(o, target),
+        StmtKind::Eval(rv) => rvalue_reads_local(rv, target),
+        StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => false,
+    }
+}
+
+fn term_reads_local(t: &Term, target: LocalId) -> bool {
+    match t {
+        Term::Goto(_) | Term::Park | Term::Resume | Term::Unreachable => false,
+        Term::If { cond, .. }
+        | Term::Switch { scrutinee: cond, .. }
+        | Term::Yield { value: cond, .. }
+        | Term::Throw { value: cond, .. } => operand_reads_local(cond, target),
+        Term::Return(o) => o.as_ref().is_some_and(|op| operand_reads_local(op, target)),
+        Term::Call { func, args, dest, .. } => {
+            callee_reads_local(func, target)
+                || args.iter().any(|o| operand_reads_local(o, target))
+                || dest.as_ref().is_some_and(|p| place_write_reads_local(p, target))
+        }
+        Term::Await { promise, dest, .. } => {
+            operand_reads_local(promise, target)
+                || dest.as_ref().is_some_and(|p| place_write_reads_local(p, target))
+        }
+    }
+}
+
+fn local_read_before_overwrite(
+    b: &Body,
+    blk_id: BlockId,
+    desc_idx: usize,
+    local: LocalId,
+    seeds: impl IntoIterator<Item = BlockId>,
+) -> bool {
+    let n = b.blocks.len();
+    let mut visited = vec![false; n];
+    let mut stack: Vec<BlockId> = Vec::new();
+    for seed in seeds {
+        let s = seed as usize;
+        if s < n && !visited[s] {
+            visited[s] = true;
+            stack.push(seed);
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        let cblk = &b.blocks[cur as usize];
+        if cur == blk_id {
+            for st in &cblk.stmts[..=desc_idx] {
+                if stmt_reads_local(&st.kind, local) {
+                    return true;
+                }
+                if matches!(&st.kind, StmtKind::Assign(Place::Local(l), _) if *l == local) {
+                    break;
+                }
+            }
+            continue;
+        }
+        let mut overwritten = false;
+        for st in &cblk.stmts {
+            if stmt_reads_local(&st.kind, local) {
+                return true;
+            }
+            if matches!(&st.kind, StmtKind::Assign(Place::Local(l), _) if *l == local) {
+                overwritten = true;
+                break;
+            }
+        }
+        if overwritten {
+            continue;
+        }
+        if term_reads_local(&cblk.term, local) {
+            return true;
+        }
+        match &cblk.term {
+            Term::Call { dest: Some(Place::Local(l)), unwind, .. }
+            | Term::Await { dest: Some(Place::Local(l)), unwind, .. }
+                if *l == local =>
+            {
+                if let Some(u) = unwind {
+                    let ui = *u as usize;
+                    if ui < n && !visited[ui] {
+                        visited[ui] = true;
+                        stack.push(*u);
+                    }
+                }
+            }
+            _ => {
+                for succ in cblk.term.successors() {
+                    let si = succ as usize;
+                    if si < n && !visited[si] {
+                        visited[si] = true;
+                        stack.push(succ);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `Some(materialize_on_default)` when `local` (defined by
+/// `RValue::DescId` at `(blk_id, desc_idx)`) is never read along any path from
+/// a non-default arm of `Term::Switch` before being overwritten. `true` means
+/// some path from `default` reads `local`, so `@ts.desc.id` must be computed
+/// and stored on the cold `default` trampoline edge; `false` means `local` is
+/// dead outside the switch itself.
+fn desc_switch_defer_mode(
+    b: &Body,
+    blk_id: BlockId,
+    desc_idx: usize,
+    local: LocalId,
+    arms: &[(Const, BlockId)],
+    default: BlockId,
+) -> Option<bool> {
+    if local_read_before_overwrite(
+        b,
+        blk_id,
+        desc_idx,
+        local,
+        arms.iter().filter_map(|&(_, t)| (t != default).then_some(t)),
+    ) {
+        return None;
+    }
+    Some(local_read_before_overwrite(b, blk_id, desc_idx, local, [default]))
+}
+
 /// Which blocks in `b` can reach a normal exit (`Return`, `Park`, `Yield`)
 /// rather than only terminating in `Throw`, `Resume`, or `Unreachable`.
 fn can_reach_normal_exit(b: &Body) -> Vec<bool> {

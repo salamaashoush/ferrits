@@ -875,10 +875,14 @@ impl<'a> Builder<'a> {
             return Ok((rv, Ty::Unknown, Repr::F64));
         }
         let getter = self.desc_member_getter(prop, mode, any_rest)?;
-        // Inline fast-path for `.done` / `.value` on `iter_step_shape`
+        // Inline fast-path for `.done` on `iter_step_shape`
         // (`{ done: boolean, value: unknown }`) so hot generator/iterator
-        // loops bypass the outlined `ts.desc.get` switch on hit.
-        let iter_step_fast = if matches!(prop, "done" | "value")
+        // loops bypass the outlined `ts.desc.get` switch on hit. `.value`
+        // stays a direct `ts.desc.get.*` call so CSE and the emitter's
+        // monomorphic TLS `FieldUnknownDup` IC cover both `IteratorResult.value`
+        // and non-iterator `.value` reads (e.g. `Exit.value`) without a
+        // mispredicted `IteratorResult` check.
+        let iter_step_fast = if prop == "done"
             && matches!(of.inner(), Ty::Unknown | Ty::Any)
             && let Some(sid) = self.a.iter_step_shape
             && !self.a.widened_layout(sid)

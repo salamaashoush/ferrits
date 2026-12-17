@@ -104,7 +104,7 @@ pub fn split_opts(module: &str, n: usize, import_bodies: bool) -> Vec<String> {
         let mut tier_bytes = [0usize; 3];
         let mut tier_counts = [0usize; 3];
         for &idx in heavy.iter().chain(light_funcs.iter()) {
-            let tier = func_tier(items[idx].name);
+            let tier = func_tier(items[idx].name, items[idx].text.len());
             tier_bytes[tier] += items[idx].text.len();
             tier_counts[tier] += 1;
         }
@@ -118,7 +118,7 @@ pub fn split_opts(module: &str, n: usize, import_bodies: bool) -> Vec<String> {
                     .then_with(|| items[a].name.cmp(items[b].name))
             });
             for idx in heavy {
-                let tier = func_tier(items[idx].name);
+                let tier = func_tier(items[idx].name, items[idx].text.len());
                 let range = &tier_ranges[tier];
                 let target = (range.start..range.end)
                     .min_by_key(|&c| chunk_bytes[c])
@@ -133,7 +133,7 @@ pub fn split_opts(module: &str, n: usize, import_bodies: bool) -> Vec<String> {
             tier_bytes[2].div_ceil(tier_ranges[2].len().max(1)),
         ];
         for idx in light_funcs {
-            let tier = func_tier(items[idx].name);
+            let tier = func_tier(items[idx].name, items[idx].text.len());
             let range = &tier_ranges[tier];
             let width = range.len().max(1);
             let pref = range.start + ((fnv(items[idx].name) as usize) % width);
@@ -620,11 +620,11 @@ fn type_of(s: &str) -> &str {
 }
 
 /// Classifies a function symbol into a locality tier (0 = hot, 1 = warm, 2 = cold).
-fn func_tier(name: &str) -> usize {
+fn func_tier(name: &str, text_len: usize) -> usize {
     if (name.starts_with("ts.init.")
         && name != "ts.init.file.0"
         && !name.starts_with("ts.init.file.0."))
-        || (name.starts_with("ts.fnadapt.") && !name.contains(".spec."))
+        || (name.starts_with("ts.fnadapt.") && !name.contains(".spec.") && text_len > 2048)
         || name.starts_with("ts.crel.")
         || name.starts_with("ts.trace.")
         || name.starts_with("ts.clone.")
@@ -636,7 +636,8 @@ fn func_tier(name: &str) -> usize {
             && !name.starts_with("ts.drop.C."))
     {
         2
-    } else if name.starts_with("ts.unknown.layout.")
+    } else if (name.starts_with("ts.fnadapt.") && !name.contains(".spec."))
+        || name.starts_with("ts.unknown.layout.")
         || name.starts_with("ts.property.")
         || name.starts_with("ts.any.")
         || name.starts_with("ts.fn.to_erased.")
@@ -844,18 +845,22 @@ mod tests {
     fn hot_warm_cold_tiers_separate_into_disjoint_shard_ranges() {
         use std::fmt::Write;
 
-        assert_eq!(func_tier("lambda.loop$0"), 0);
-        assert_eq!(func_tier("vt.m.12"), 0);
-        assert_eq!(func_tier("ts.drop.Unknown"), 0);
-        assert_eq!(func_tier("ts.drop.C.ExitPrimitive$0"), 0);
-        assert_eq!(func_tier("ts.view.foo.fast"), 0);
-        assert_eq!(func_tier("ts.property.get"), 1);
-        assert_eq!(func_tier("ts.unknown.layout.0"), 1);
-        assert_eq!(func_tier("ts.init.main"), 2);
-        assert_eq!(func_tier("ts.fnadapt.3"), 2);
-        assert_eq!(func_tier("ts.trace.Obj$0"), 2);
-        assert_eq!(func_tier("ts.view.foo.slow"), 2);
-        assert_eq!(func_tier("ts.drop.Obj$0"), 2);
+        assert_eq!(func_tier("lambda.loop$0", 512), 0);
+        assert_eq!(func_tier("vt.m.12", 512), 0);
+        assert_eq!(func_tier("ts.drop.Unknown", 512), 0);
+        assert_eq!(func_tier("ts.drop.C.ExitPrimitive$0", 512), 0);
+        assert_eq!(func_tier("ts.view.foo.fast", 512), 0);
+        assert_eq!(func_tier("ts.fnadapt.3.spec.0", 512), 0);
+        assert_eq!(func_tier("ts.fnadapt.3.spec.0", 4096), 0);
+        assert_eq!(func_tier("ts.fnadapt.3", 512), 1);
+        assert_eq!(func_tier("ts.fnadapt.3", 2048), 1);
+        assert_eq!(func_tier("ts.property.get", 512), 1);
+        assert_eq!(func_tier("ts.unknown.layout.0", 512), 1);
+        assert_eq!(func_tier("ts.init.main", 512), 2);
+        assert_eq!(func_tier("ts.fnadapt.3", 2049), 2);
+        assert_eq!(func_tier("ts.trace.Obj$0", 512), 2);
+        assert_eq!(func_tier("ts.view.foo.slow", 512), 2);
+        assert_eq!(func_tier("ts.drop.Obj$0", 512), 2);
 
         let mut text = String::new();
         let mut hot_names: Vec<String> = Vec::new();
@@ -878,7 +883,13 @@ mod tests {
             text.push_str(&function(&n, "", &pad));
             hot_names.push(n);
         }
-        for extra in ["ts.drop.Unknown", "ts.drop.C.ExitPrimitive$0", "ts.Foo.bar", "main"] {
+        for extra in [
+            "ts.drop.Unknown",
+            "ts.drop.C.ExitPrimitive$0",
+            "ts.fnadapt.99.spec.0",
+            "ts.Foo.bar",
+            "main",
+        ] {
             let body = if extra == "main" {
                 "  %slot = load ptr, ptr @tbl_alias\n"
             } else {
@@ -921,7 +932,7 @@ mod tests {
         for i in 0..6 {
             let n = format!("ts.fnadapt.{i}");
             text.push_str(&function(&n, "", &pad));
-            cold_names.push(n);
+            warm_names.push(n);
         }
         for i in 0..4 {
             let n = format!("ts.trace.{i}");
@@ -992,7 +1003,7 @@ mod tests {
         for i in 0..24 {
             balanced.push_str(&function(&format!("lambda.b_{i}"), "", &pad));
             balanced.push_str(&function(&format!("ts.property.b_{i}"), "", &pad));
-            balanced.push_str(&function(&format!("ts.fnadapt.b_{i}"), "", &pad));
+            balanced.push_str(&function(&format!("ts.init.b_{i}"), "", &pad));
         }
         let bpieces = split(&balanced, 6);
         assert_eq!(bpieces.len(), 6);

@@ -433,13 +433,41 @@ impl<'a> Builder<'a> {
                 Repr::Int,
             );
             let ok = self.materialise(ok, Ty::Bool, Repr::Int);
-            let out = self.temp(wanted, Repr::F64);
+            let out = self.temp(wanted.clone(), Repr::F64);
             let (same, copy, join) = (self.fresh(), self.fresh(), self.fresh());
             self.terminate(Term::If { cond: ok, then: same, else_: copy });
             self.start(same);
             self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(source.clone())));
             self.terminate(Term::Goto(join));
             self.start(copy);
+            if *elem == Ty::Num {
+                let fast_ty = wanted.clone().opt();
+                let fast = self.rt_call(
+                    "ts_array_unbox_f64",
+                    vec![source.clone(), elem_ops_operand(elem)],
+                    fast_ty.clone(),
+                    Repr::F64,
+                );
+                let fast = self.into_temp(fast, fast_ty.clone(), Repr::F64);
+                let has_fast = self.into_temp(
+                    RValue::Binary(BinOp::Ne, fast.clone(), Operand::Const(Const::Undef)),
+                    Ty::Bool,
+                    Repr::Int,
+                );
+                let (fast_hit, slow_copy) = (self.fresh(), self.fresh());
+                self.terminate(Term::If { cond: has_fast, then: fast_hit, else_: slow_copy });
+                self.start(fast_hit);
+                let (rv, _, _) = self.convert_unguarded(
+                    RValue::Use(fast),
+                    fast_ty,
+                    Repr::F64,
+                    &wanted,
+                    Repr::F64,
+                );
+                self.emit(StmtKind::Assign(Place::Local(out), rv));
+                self.terminate(Term::Goto(join));
+                self.start(slow_copy);
+            }
             let read = self.array_read(source, elem, |b, index| {
                 b.rt_call("ts_array_unknown_at", vec![source.clone(), index], Ty::Unknown, Repr::F64)
             })?;
@@ -3633,30 +3661,95 @@ impl<'a> Builder<'a> {
                     let dict_ty = Ty::Dict(Arc::new(Ty::Unknown));
                     let raw = self.sum_get(&Ty::Unknown, &dict_ty, value.clone());
                     let dict = self.into_temp(raw, dict_ty.clone(), Repr::F64);
-                    let mut closed_dict = false;
+                    let is_obj_proto = |name: &str| -> bool {
+                        name == "constructor"
+                            || crate::api::all()
+                                .any(|m| m.surface == "Object.prototype" && m.name == name)
+                    };
+                    type DictViewPlan = (u32, Vec<(String, Option<Ty>)>, usize);
+                    let mut view_plans: Vec<DictViewPlan> =
+                        Vec::with_capacity(sorted_views.len());
                     for &view in &sorted_views {
-                        let mut req_fields: Vec<(String, Option<Ty>)> = self.a.shapes[view as usize]
-                            .fields
-                            .iter()
-                            .filter(|f| !f.optional && !f.ty.is_opt())
-                            .filter_map(|f| {
-                                let name = match crate::infer::accessor_half(&f.name) {
-                                    Some((_, prop)) => prop,
-                                    None => f.name.as_str(),
-                                };
-                                if name.starts_with("@@") {
-                                    return None;
+                        let mut req_fields: Vec<(String, Option<Ty>)> = Vec::new();
+                        for f in &self.a.shapes[view as usize].fields {
+                            if f.optional || f.ty.is_opt() {
+                                continue;
+                            }
+                            let name = match crate::infer::accessor_half(&f.name) {
+                                Some((_, prop)) => prop,
+                                None => f.name.as_str(),
+                            };
+                            if name.starts_with("@@") {
+                                continue;
+                            }
+                            let lit = match f.ty.inner() {
+                                Ty::StrLit(_) | Ty::BoolLit(_) => Some(f.ty.inner().clone()),
+                                _ => None,
+                            };
+                            if let Some((_, existing_lit)) =
+                                req_fields.iter_mut().find(|(n, _)| n == name)
+                            {
+                                if existing_lit.is_none() {
+                                    *existing_lit = lit;
                                 }
-                                let lit = match f.ty.inner() {
-                                    Ty::StrLit(_) | Ty::BoolLit(_) => Some(f.ty.inner().clone()),
-                                    _ => None,
-                                };
-                                Some((name.to_string(), lit))
-                            })
-                            .collect();
+                            } else {
+                                req_fields.push((name.to_string(), lit));
+                            }
+                        }
+                        let min_own_keys =
+                            req_fields.iter().filter(|(n, _)| !is_obj_proto(n)).count();
                         // Check literal discriminant fields (e.g. `_tag: "Success"` / `"Failure"`)
-                        // first so mismatches short-circuit in one probe.
-                        req_fields.sort_by_key(|(_, lit)| lit.is_none());
+                        // first, then rare brand/internal keys (`~`, `_`, `$`, `/`), then longer
+                        // non-prototype keys, and `Object.prototype` keys last.
+                        req_fields.sort_by_key(|(name, lit)| {
+                            let tier = if lit.is_some() {
+                                0u8
+                            } else if is_obj_proto(name) {
+                                3u8
+                            } else if name.starts_with('~')
+                                || name.starts_with('_')
+                                || name.starts_with('$')
+                                || name.contains('/')
+                            {
+                                1u8
+                            } else {
+                                2u8
+                            };
+                            (tier, std::cmp::Reverse(name.len()))
+                        });
+                        view_plans.push((view, req_fields, min_own_keys));
+                    }
+                    let global_min_keys =
+                        view_plans.iter().map(|(_, _, k)| *k).min().unwrap_or(0);
+                    let proven_min = if global_min_keys >= 2 {
+                        let can_any = self.rt_call(
+                            "ts_map_can_match_keys",
+                            vec![
+                                dict.clone(),
+                                Operand::Const(Const::Int(global_min_keys as i64)),
+                            ],
+                            Ty::Num,
+                            Repr::Int,
+                        );
+                        let can_any = self.into_temp(can_any, Ty::Num, Repr::Int);
+                        let can_any_bool = self.into_temp(
+                            RValue::Binary(BinOp::Ne, can_any, Operand::Const(Const::Int(0))),
+                            Ty::Bool,
+                            Repr::Int,
+                        );
+                        let check_views = self.fresh();
+                        self.terminate(Term::If {
+                            cond: can_any_bool,
+                            then: check_views,
+                            else_: after_dispatch,
+                        });
+                        self.start(check_views);
+                        global_min_keys
+                    } else {
+                        0
+                    };
+                    let mut closed_dict = false;
+                    for (view, req_fields, min_own_keys) in view_plans {
                         let iface = Ty::Iface(view);
                         if req_fields.is_empty() {
                             let (rv, _, _) =
@@ -3668,6 +3761,30 @@ impl<'a> Builder<'a> {
                             break;
                         }
                         let miss = self.fresh();
+                        if min_own_keys >= 2 && min_own_keys > proven_min {
+                            let can = self.rt_call(
+                                "ts_map_can_match_keys",
+                                vec![
+                                    dict.clone(),
+                                    Operand::Const(Const::Int(min_own_keys as i64)),
+                                ],
+                                Ty::Num,
+                                Repr::Int,
+                            );
+                            let can = self.into_temp(can, Ty::Num, Repr::Int);
+                            let can_bool = self.into_temp(
+                                RValue::Binary(BinOp::Ne, can, Operand::Const(Const::Int(0))),
+                                Ty::Bool,
+                                Repr::Int,
+                            );
+                            let next_check = self.fresh();
+                            self.terminate(Term::If {
+                                cond: can_bool,
+                                then: next_check,
+                                else_: miss,
+                            });
+                            self.start(next_check);
+                        }
                         for (name, lit) in &req_fields {
                             let key = Operand::Const(Const::Str(self.intern(name)));
                             let has_rv = self.object_has_property(dict.clone(), &dict_ty, key.clone(), true)?;

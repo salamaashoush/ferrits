@@ -323,6 +323,17 @@ pub fn translate_driver_flag(flag: &str, out: &mut Vec<String>) -> bool {
     false
 }
 
+fn hot_runtime_object_rank(path: &Path) -> Option<usize> {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some("core.o" | "core.c.o") => Some(0),
+        Some("cycle.o" | "cycle.c.o") => Some(1),
+        Some("collections.o" | "collections.c.o") => Some(2),
+        Some("async.o" | "async.c.o") => Some(3),
+        Some("text.o" | "text.c.o") => Some(4),
+        _ => None,
+    }
+}
+
 /// Links a native or cross-target Linux ELF executable directly in-process via LLD (`ld.lld`).
 pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
     let cross_env;
@@ -417,6 +428,28 @@ pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
         }
     }
 
+    // Hot loose runtime C objects (when `--gc-sections` is active) go right
+    // before Tier 0 program objects so hot runtime + Tier 0 share one
+    // contiguous `.text` prefix; static archives (`.a`) always remain after
+    // all objects for standard ELF symbol resolution.
+    let mut deferred_runtime: Vec<&PathBuf> = Vec::with_capacity(spec.runtime.len());
+    if spec.gc_sections {
+        let mut hot_runtime: Vec<(usize, usize, &PathBuf)> = Vec::new();
+        for (idx, r) in spec.runtime.iter().enumerate() {
+            if let Some(rank) = hot_runtime_object_rank(r) {
+                hot_runtime.push((rank, idx, r));
+            } else {
+                deferred_runtime.push(r);
+            }
+        }
+        hot_runtime.sort_unstable_by_key(|&(rank, idx, _)| (rank, idx));
+        for (_, _, r) in hot_runtime {
+            args.push(r.to_string_lossy().into_owned());
+        }
+    } else {
+        deferred_runtime.extend(spec.runtime.iter());
+    }
+
     // Program objects, addons/canvas, and runtime archive(s).
     for o in spec.objects {
         args.push(o.to_string_lossy().into_owned());
@@ -426,7 +459,7 @@ pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
             return Err(format!("unsupported direct-LLD link input flag: {extra}"));
         }
     }
-    for r in spec.runtime {
+    for r in deferred_runtime {
         args.push(r.to_string_lossy().into_owned());
     }
 

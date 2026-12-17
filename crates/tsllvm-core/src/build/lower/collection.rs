@@ -816,8 +816,17 @@ impl<'a> Builder<'a> {
         ty: Ty,
         repr: Repr,
     ) -> RValue {
-        let call = self.map_slot_call(recv.clone(), key, Ty::Num, Repr::Int);
-        self.map_read_slot(recv, call, vty, ty, repr, None)
+        match key {
+            MapKey::Str(k)
+                if matches!(vty, Ty::Unknown | Ty::Any) && matches!(ty, Ty::Unknown | Ty::Any) =>
+            {
+                self.rt_call("ts_map_get_str_unknown_own", vec![recv, k], ty, Repr::F64)
+            }
+            key => {
+                let call = self.map_slot_call(recv.clone(), key, Ty::Num, Repr::Int);
+                self.map_read_slot(recv, call, vty, ty, repr, None)
+            }
+        }
     }
 
     /// A record's read, whose miss asks whether the name was poisoned: a

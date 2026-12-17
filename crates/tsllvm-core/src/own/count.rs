@@ -3380,6 +3380,180 @@ fn read_before_handing_over(body: &mut Body) {
     }
 }
 
+/// Delete `StmtKind::Drop(Local(l))` statements where forward dataflow proves
+/// `l` holds only `Const::Null` or `Const::Undef` (or was never assigned) on
+/// every path reaching the drop.
+///
+/// Typical source: a large switch dispatcher (`ts.unknown.fn_call.*`) whose
+/// per-arm typed locals are seeded to `Const::Undef` in `ENTRY` and dropped on
+/// sibling arms by `edge_drops` when another arm conditionally initializes and
+/// reads them.
+fn eliminate_empty_drops(body: &mut Body, report: &mut Report) {
+    let nb = body.blocks.len();
+    let nl = body.locals.len();
+    if nb == 0 || nl == 0 {
+        return;
+    }
+
+    let has_local_drop = body.blocks.iter().any(|blk| {
+        blk.stmts.iter().any(|st| {
+            matches!(
+                st.kind,
+                StmtKind::Drop(Operand::Copy(Place::Local(_)) | Operand::Move(Place::Local(_)))
+            )
+        })
+    });
+    if !has_local_drop {
+        return;
+    }
+
+    // Compact tracked locals to non-cell, non-boxed, rc-managed locals.
+    // Anything outside this set is treated conservatively as `MaybeLive`.
+    let mut local_to_compact = vec![u32::MAX; nl];
+    let mut active = 0u32;
+    for (li, d) in body.locals.iter().enumerate() {
+        if !d.cell && !d.boxed && rc_managed(&d.ty) {
+            local_to_compact[li] = active;
+            active += 1;
+        }
+    }
+    if active == 0 {
+        return;
+    }
+
+    let words = (active as usize).div_ceil(64);
+    const MAX_EMPTY_DROP_WORDS: usize = 1_048_576; // 8 MiB
+    if nb.saturating_mul(words) > MAX_EMPTY_DROP_WORDS {
+        return;
+    }
+
+    let order = body.rpo();
+    if order.is_empty() {
+        return;
+    }
+    let mut rank = vec![usize::MAX; nb];
+    for (at, &b) in order.iter().enumerate() {
+        rank[b as usize] = at;
+    }
+
+    #[inline]
+    fn bit_get(bits: &[u64], ci: u32) -> bool {
+        (bits[ci as usize / 64] >> (ci % 64)) & 1 != 0
+    }
+    #[inline]
+    fn bit_set(bits: &mut [u64], ci: u32) {
+        bits[ci as usize / 64] |= 1u64 << (ci % 64);
+    }
+    #[inline]
+    fn bit_clear(bits: &mut [u64], ci: u32) {
+        bits[ci as usize / 64] &= !(1u64 << (ci % 64));
+    }
+
+    let transfer_assign = |cur: &mut [u64], dst: LocalId, rv: &RValue| {
+        let ci = local_to_compact.get(dst as usize).copied().unwrap_or(u32::MAX);
+        if ci == u32::MAX {
+            return;
+        }
+        let is_empty = match rv {
+            RValue::Use(Operand::Const(Const::Null | Const::Undef)) => true,
+            RValue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)))
+            | RValue::Load(Place::Local(src)) => {
+                let sci = local_to_compact.get(*src as usize).copied().unwrap_or(u32::MAX);
+                sci != u32::MAX && !bit_get(cur, sci)
+            }
+            _ => false,
+        };
+        if is_empty {
+            bit_clear(cur, ci);
+        } else {
+            bit_set(cur, ci);
+        }
+    };
+
+    // Bit = 0 means `DefinitelyEmpty` (provably Null/Undef/unassigned);
+    // Bit = 1 means `MaybeLive`. Join is bitwise OR.
+    let mut in_live = vec![0u64; nb * words];
+    let entry_base = ENTRY as usize * words;
+    for &p in &body.params {
+        let ci = local_to_compact.get(p as usize).copied().unwrap_or(u32::MAX);
+        if ci != u32::MAX {
+            bit_set(&mut in_live[entry_base..entry_base + words], ci);
+        }
+    }
+
+    let mut reached = vec![false; nb];
+    reached[ENTRY as usize] = true;
+    let mut work: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    work.insert(rank[ENTRY as usize]);
+    let mut cur = vec![0u64; words];
+    let mut edge = vec![0u64; words];
+
+    while let Some(first) = work.pop_first() {
+        let at = order[first];
+        let blk = &body.blocks[at as usize];
+        let base = at as usize * words;
+        cur.copy_from_slice(&in_live[base..base + words]);
+        for st in &blk.stmts {
+            if let StmtKind::Assign(Place::Local(dst), rv) = &st.kind {
+                transfer_assign(&mut cur, *dst, rv);
+            }
+        }
+        for next in blk.term.successors() {
+            edge.copy_from_slice(&cur);
+            if let Term::Call { ret, .. } | Term::Await { ret, .. } = &blk.term
+                && *ret == next
+                && let Some(l) = terminator_writes(&blk.term)
+            {
+                let ci = local_to_compact.get(l as usize).copied().unwrap_or(u32::MAX);
+                if ci != u32::MAX {
+                    bit_set(&mut edge, ci);
+                }
+            }
+            let nbase = next as usize * words;
+            let mut changed = !reached[next as usize];
+            for w in 0..words {
+                let old = in_live[nbase + w];
+                let new = old | edge[w];
+                if new != old {
+                    in_live[nbase + w] = new;
+                    changed = true;
+                }
+            }
+            if changed {
+                reached[next as usize] = true;
+                let r = rank[next as usize];
+                if r != usize::MAX {
+                    work.insert(r);
+                }
+            }
+        }
+    }
+
+    for &b in &order {
+        if !reached[b as usize] {
+            continue;
+        }
+        let base = b as usize * words;
+        cur.copy_from_slice(&in_live[base..base + words]);
+        body.blocks[b as usize].stmts.retain(|st| match &st.kind {
+            StmtKind::Drop(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) => {
+                let ci = local_to_compact.get(*l as usize).copied().unwrap_or(u32::MAX);
+                if ci != u32::MAX && !bit_get(&cur, ci) {
+                    report.drops = report.drops.saturating_sub(1);
+                    false
+                } else {
+                    true
+                }
+            }
+            StmtKind::Assign(Place::Local(dst), rv) => {
+                transfer_assign(&mut cur, *dst, rv);
+                true
+            }
+            _ => true,
+        });
+    }
+}
+
 pub fn count(body: &mut Body, program: &Program) -> Report {
     let broke_trust = program.prepare_body(body);
     let mut report = count_prepared(body, program);
@@ -3426,6 +3600,7 @@ pub fn count_prepared(body: &mut Body, program: &Program) -> Report {
     regions_last(body);
     coalesce(body, &mut report);
     hand_over(body, &mut report);
+    eliminate_empty_drops(body, &mut report);
     report
 }
 
@@ -3736,5 +3911,83 @@ mod tests {
         assert_eq!(report.drops, 1);
         assert_eq!(report.cancelled, 0);
         assert_eq!(body.blocks[bb_join as usize].stmts.len(), 3);
+    }
+
+    #[test]
+    fn eliminate_empty_drops_removes_untaken_switch_arm_drops_and_keeps_live_drops() {
+        // Models `ts.unknown.fn_call.*`: `x` is seeded to `Undef` in `bb0`,
+        // conditionally initialized & read in `arm1` (making `x` live_in to `arm1`
+        // and live_out of `bb0`), and never touched in `arm2`. `edge_drops` inserts
+        // `Drop(x)` at `arm2`, which `eliminate_empty_drops` must remove while
+        // preserving `Drop(x)` on the live path in `arm1_use`.
+        let mut body = Body::new("switch_empty_drop".into(), (Ty::Num, Repr::F64));
+        let tag = body.new_local(Ty::Num, Repr::Int, None);
+        let has_arg = body.new_local(Ty::Bool, Repr::Int, None);
+        let x = body.new_local(Ty::Shape(1), Repr::F64, None);
+        let res = body.new_local(Ty::Num, Repr::F64, None);
+        body.params.extend([tag, has_arg]);
+
+        let bb0 = body.new_block();
+        let arm1 = body.new_block();
+        let arm1_set = body.new_block();
+        let arm1_use = body.new_block();
+        let arm2 = body.new_block();
+
+        body.blocks[bb0 as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(Place::Local(x), RValue::Use(Operand::Const(Const::Undef))),
+            Span::default(),
+        ));
+        body.blocks[bb0 as usize].term = Term::Switch {
+            scrutinee: Operand::Copy(Place::Local(tag)),
+            arms: vec![(Const::Int(1), arm1)],
+            default: arm2,
+        };
+        body.blocks[arm1 as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(has_arg)),
+            then: arm1_set,
+            else_: arm1_use,
+        };
+        body.blocks[arm1_set as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(x),
+                RValue::Object {
+                    shape: 1,
+                    fields: Vec::new(),
+                    on_stack: false,
+                    present: Presence::all(),
+                    spread: Vec::new(),
+                },
+            ),
+            Span::default(),
+        ));
+        body.blocks[arm1_set as usize].term = Term::Goto(arm1_use);
+        body.blocks[arm1_use as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(res),
+                RValue::Load(Place::Field { base: x, index: 0, owner: FieldOwner::Shape(1) }),
+            ),
+            Span::default(),
+        ));
+        body.blocks[arm1_use as usize].term = Term::Return(Some(Operand::Copy(Place::Local(res))));
+        body.blocks[arm2 as usize].term =
+            Term::Return(Some(Operand::Const(Const::F64(0.0_f64.to_bits()))));
+
+        let analysis = Analysis::default();
+        let program =
+            Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), HashSet::default());
+        let _report = count(&mut body, &program);
+
+        assert!(crate::verify::verify(&body).is_ok());
+        let drops_x = |bb: BlockId| {
+            body.blocks[bb as usize].stmts.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    StmtKind::Drop(Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)))
+                        if l == x
+                )
+            })
+        };
+        assert!(!drops_x(arm2), "untaken switch arm must not drop provably-Undef local");
+        assert!(drops_x(arm1_use), "live path must still drop x");
     }
 }

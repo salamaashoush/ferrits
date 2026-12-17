@@ -1564,6 +1564,8 @@ static inline void fn_proto_bump_epoch(void) {
   __atomic_fetch_add(&tsi_dyn_fn_prop_epoch, 1, __ATOMIC_RELAXED);
 }
 
+void tsi_fn_proto_bump_epoch(void) { fn_proto_bump_epoch(); }
+
 __attribute__((noinline, cold)) static void function_properties_drop(TsClosureRef *closure, int cyclic) {
   ObjectProperties *prototype = closure->properties;
   if (!prototype) return;
@@ -2757,6 +2759,14 @@ TsArray *ts_function_property_values(void *value) {
 // Whether a prototype object is a compiler-laid-out `TS_OBJ_PLAIN` whose trace
 // entry carries `TS_TRACE_IMMUTABLE` (fields and rest-map provably never
 // mutated after construction).
+static inline int plain_is_plain(void *obj, const TsElemOps *ops) {
+  if (!obj || obj == tsi_null || !ops || ops->child != TS_CHILD_OBJECT
+      || ops == &ts_elem_closure)
+    return 0;
+  const TsHeader *h = ts_header(obj);
+  return ((uint32_t)h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN;
+}
+
 static inline int plain_is_immutable(void *obj, const TsElemOps *ops) {
   if (!obj || obj == tsi_null || !ops || ops->child != TS_CHILD_OBJECT
       || ops == &ts_elem_closure)
@@ -2809,7 +2819,7 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
                        && root_props->get != NULL
                        && root_props->get != ts_function_property_get
                        && root_props->get != ts_map_property_get
-                       && !plain_is_immutable(root_props->value, root_props->ops), 0)) {
+                       && !plain_is_plain(root_props->value, root_props->ops), 0)) {
     return root_props->get(root_props->value, name, 1);
   }
   if (root_props != NULL && name != NULL) {
@@ -2901,7 +2911,10 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
       continue;
     }
     if (!props || !props->get) return NULL;
+    tsi_last_prop_rest_map = NULL;
     void *result = props->get(props->value, name, 1);
+    void *rest_map = tsi_last_prop_rest_map;
+    tsi_last_prop_rest_map = NULL;
     if (single_thread && root_props && name
         && !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED)) {
       uint64_t cur_epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
@@ -2940,7 +2953,15 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
             fn_prop_ic_store(root_props, name, result, tsi_unknown_ops, NULL, NULL, -3, epoch);
             cached = 1;
           }
-        } else if (all_empty_no_ctor && props->get != ts_map_property_get) {
+        } else if (props->get != ts_map_property_get
+                   && rest_map != NULL && rest_map != (void *)(uintptr_t)1
+                   && plain_is_plain(props->value, props->ops)
+                   && result != NULL && fn_prop_result_borrowable(result)) {
+          tsi_map_mark_proto_cached(rest_map);
+          fn_prop_ic_store(root_props, name, result, tsi_unknown_ops, NULL, NULL, -3, epoch);
+          cached = 1;
+        } else if (all_empty_no_ctor && props->get != ts_map_property_get
+                   && !plain_is_plain(props->value, props->ops)) {
           root_props->leaf_target = props->value;
           root_props->leaf_get = props->get;
           root_props->leaf_has = props->has;
@@ -3088,7 +3109,7 @@ int32_t ts_function_property_query(void *value, TsString *name) {
     if (__builtin_expect(not_builtin_fn_prop && !root_props->own_non_empty
                          && root_props->get != NULL
                          && root_props->get != ts_function_property_get
-                         && !plain_is_immutable(root_props->value, root_props->ops), 0)) {
+                         && !plain_is_plain(root_props->value, root_props->ops), 0)) {
       return root_props->has && root_props->has(root_props->value, name, 1) != 0;
     }
     if (__builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {

@@ -843,9 +843,15 @@ typedef struct TsMapViewOps {
   int32_t (*has_sym)(void *src, void *sym);         // 1 if sym in src, else 0
   void (*materialize)(struct TsMap *dst, void *src); // spreads src's own fields into dst
 } TsMapViewOps;
+#define TS_MAP_VF_PROTO_CACHED 4u
+void tsi_fn_proto_bump_epoch(void);
+void tsi_map_mark_proto_cached(void *m);
+extern _Thread_local void *tsi_last_prop_rest_map;
 struct TsMap *ts_map_new_proto(void *proto, void *get_cb, void *has_cb);
 struct TsMap *ts_map_new_view(void *src, const void *ops);
 void *ts_map_get_str_unknown(struct TsMap *m, TsString *key);
+void *ts_map_get_str_unknown_own(struct TsMap *m, TsString *key);
+int64_t ts_map_can_match_keys(struct TsMap *m, int64_t min_keys);
 void *ts_map_view_source(struct TsMap *m);
 int32_t ts_record_match_inline(struct TsMap *m, const void *keys, int64_t nkeys, void *slots_out);
 void *ts_map_inline_get(struct TsMap *m, int64_t slot);
@@ -1033,6 +1039,8 @@ typedef struct TsArray {
   // and to every other view of it.
   TsView *owner;
 } TsArray;
+
+TsArray *ts_array_unbox_f64(TsArray *src, const TsElemOps *num_ops);
 
 typedef struct TsArrayView {
   TsArray base;

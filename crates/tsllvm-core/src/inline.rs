@@ -393,6 +393,10 @@ fn eligible(body: &Body, env_cells: &[bool]) -> bool {
         && (body.env_shape.is_none() || check_lambda_env(body).is_some())
         && body.coroutine.is_none()
         && !is_helper(&body.name)
+        // Keep multi-arm `ts.desc.get.*` dispatchers outlined so callers keep
+        // `Callee::Static` calls eligible for CSE and the emitter's 1-slot TLS
+        // Field/Const IC without bloating hot loops.
+        && !(body.name.trim_start_matches('@').starts_with("ts.desc.get.") && body.blocks.len() >= 6)
         && body.locals.len() <= max_locals
         && !body.params.iter().any(|&p| body.locals[p as usize].boxed)
         && !body.locals.iter().enumerate().any(|(idx, l)| {

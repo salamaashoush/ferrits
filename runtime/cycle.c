@@ -74,7 +74,7 @@ struct Collector {
   // once should collect once rather than many times, and because a root
   // dropped for lack of room is a leak.
   TsCounted **roots;
-  size_t roots_len, roots_cap;
+  size_t roots_head, roots_len, roots_cap;
   // Buffered roots whose own release already reached zero (`TS_BLACK && rc == 0`)
   // and missed `TS_RECLAIM_WINDOW`; compacted once enough accumulate so RSS
   // stays flat without running a full cycle walk.
@@ -415,11 +415,21 @@ static inline TsCounted *trace_pop(TsTrace *t) { return t->data[--t->len]; }
 // ------------------------------------------------------------ the buffer
 
 __attribute__((noinline, cold)) static int roots_grow(struct Collector *k) {
+  if (k->roots_head > 0) {
+    size_t kept = 0;
+    TsCounted **const roots = k->roots;
+    for (size_t i = k->roots_head, n = k->roots_len; i < n; i++) {
+      if (roots[i]) roots[kept++] = roots[i];
+    }
+    k->roots_head = 0;
+    k->roots_len = kept;
+    if (kept * 4 < k->roots_cap * 3) return 1;
+  }
   size_t want = k->roots_cap ? k->roots_cap * 2 : 1024;
   TsCounted **grown = realloc(k->roots, want * sizeof *grown);
   // No room for one more root is a cycle that stays. It is not a reason to
   // stop the program.
-  if (!grown) return 0;
+  if (!grown) return k->roots_len < k->roots_cap;
   k->roots = grown;
   k->roots_cap = want;
   return 1;
@@ -435,8 +445,8 @@ static inline void roots_push(struct Collector *k, TsCounted *h) {
 __attribute__((noinline, cold)) static void sweep_dead_roots(struct Collector *k);
 
 __attribute__((noinline, cold)) static void cycle_check_limit(struct Collector *k) {
-  if (k->dead_roots > 0 && !k->collecting) sweep_dead_roots(k);
-  if (k->roots_len >= k->roots_limit) tsi_collect_cycles();
+  if ((k->dead_roots > 0 || k->roots_head > 0) && !k->collecting) sweep_dead_roots(k);
+  if (k->roots_len - k->roots_head >= k->roots_limit) tsi_collect_cycles();
 }
 
 // A release that did not reach zero, on a value whose layout can reach itself.
@@ -468,7 +478,7 @@ __attribute__((noinline)) void tsi_cycle_candidate(TsCounted *h) {
   h->kind = (int32_t)((uint32_t)h->kind | TS_PURPLE | TS_BUFFERED);
   roots_push(k, h);
   tsi_stat_cycle(TS_CYS_BUFFERED, 1);
-  if (__builtin_expect(k->roots_len >= k->roots_limit, 0)) {
+  if (__builtin_expect(k->roots_len - k->roots_head >= k->roots_limit, 0)) {
     cycle_check_limit(k);
   }
 }
@@ -522,16 +532,18 @@ static void free_block(TsCounted *h) {
 // lets go of all of them as it ends. One found among the last few entries
 // comes back out and its block is freed now, rather than waiting for a
 // collection that had nothing to do but free a request's worth of them.
-#define TS_RECLAIM_WINDOW 16
+#define TS_RECLAIM_WINDOW 8
+#define TS_FIFO_WINDOW 8
 // Compact buffered roots whose own release already reached zero without
 // running a cycle walk.
 __attribute__((noinline, cold)) static void sweep_dead_roots(struct Collector *k) {
   size_t kept = 0;
   const size_t n = k->roots_len;
   TsCounted **const roots = k->roots;
-  for (size_t i = 0; i < n; i++) {
-    if (i + 8 < n) __builtin_prefetch(roots[i + 8], 1, 3);
+  for (size_t i = k->roots_head; i < n; i++) {
+    if (i + 8 < n && roots[i + 8]) __builtin_prefetch(roots[i + 8], 1, 3);
     TsCounted *h = roots[i];
+    if (!h) continue;
     const uint32_t kind = (uint32_t)h->kind;
     if ((kind & TS_COLOUR_MASK) == TS_BLACK && h->rc == 0) {
       const uint32_t cleared = kind & ~TS_BUFFERED;
@@ -541,14 +553,25 @@ __attribute__((noinline, cold)) static void sweep_dead_roots(struct Collector *k
       roots[kept++] = h;
     }
   }
+  k->roots_head = 0;
   k->roots_len = kept;
   k->dead_roots = 0;
 }
 
 static inline void reclaim_root_at(struct Collector *k, TsCounted *h, size_t idx, uint32_t kind) {
-  TsCounted *tail = k->roots[--k->roots_len];
-  if (idx < k->roots_len) {
-    k->roots[idx] = tail;
+  TsCounted **const roots = k->roots;
+  size_t len = k->roots_len;
+  const size_t head = k->roots_head;
+  TsCounted *tail = roots[--len];
+  if (idx < len) {
+    roots[idx] = tail;
+  }
+  while (len > head && roots[len - 1] == NULL) len--;
+  if (len == head) {
+    k->roots_head = 0;
+    k->roots_len = 0;
+  } else {
+    k->roots_len = len;
   }
   const uint32_t cleared = kind & ~TS_BUFFERED;
   h->kind = (int32_t)cleared;
@@ -566,17 +589,48 @@ void tsi_cycle_free(TsCounted *h) {
   }
   struct Collector *const k = &cc;
   if (k->collecting) return;
+  TsCounted **const roots = k->roots;
   const size_t n = k->roots_len;
-  const size_t low = n > TS_RECLAIM_WINDOW ? n - TS_RECLAIM_WINDOW : 0;
+  size_t head = k->roots_head;
+  // 1. LIFO tail window: last TS_RECLAIM_WINDOW entries down to roots_head.
+  const size_t low = n - head > TS_RECLAIM_WINDOW ? n - TS_RECLAIM_WINDOW : head;
   for (size_t i = n; i-- > low;) {
-    if (k->roots[i] == h) {
+    if (roots[i] == h) {
       reclaim_root_at(k, h, i, kind);
       return;
     }
   }
+  // 2. FIFO head window: advance past leading NULLs, then scan up to TS_FIFO_WINDOW.
+  while (head < n && roots[head] == NULL) head++;
+  if (head == n) {
+    k->roots_head = 0;
+    k->roots_len = 0;
+  } else {
+    k->roots_head = head;
+    if (head < low) {
+      const size_t hi = low - head > TS_FIFO_WINDOW ? head + TS_FIFO_WINDOW : low;
+      for (size_t j = head; j < hi; j++) {
+        if (roots[j] == h) {
+          roots[j] = NULL;
+          while (head < n && roots[head] == NULL) head++;
+          if (head == n) {
+            k->roots_head = 0;
+            k->roots_len = 0;
+          } else {
+            k->roots_head = head;
+          }
+          const uint32_t cleared = kind & ~TS_BUFFERED;
+          h->kind = (int32_t)cleared;
+          free_block_kind(h, cleared);
+          return;
+        }
+      }
+    }
+  }
   k->dead_roots++;
-  if (__builtin_expect((n <= 2048 && k->dead_roots >= 128 && k->dead_roots * 2 >= n)
-                       || (k->dead_roots >= 1024 && k->dead_roots * 2 >= n), 0)) {
+  const size_t active = k->roots_len - k->roots_head;
+  if (__builtin_expect((active <= 2048 && k->dead_roots >= 128 && k->dead_roots * 2 >= active)
+                       || (k->dead_roots >= 1024 && k->dead_roots * 2 >= active), 0)) {
     sweep_dead_roots(k);
   }
 }
@@ -793,8 +847,9 @@ static void free_white(TsCounted *h) {
 
 static void collect(int full) {
   struct Collector *const k = &cc;
-  if (k->collecting || k->roots_len == 0) return;
-  const size_t roots_before = k->roots_len;
+  if (k->collecting || k->roots_len == k->roots_head) return;
+  const size_t active_roots = k->roots_len - k->roots_head;
+  const size_t roots_before = active_roots;
   k->collecting = 1;
   k->traced = 0;
   k->doomed_len = 0;
@@ -806,17 +861,18 @@ static void collect(int full) {
   // in; the colour is what tells one from the other. An old root waits for a
   // full collection, still buffered, at the front of the list.
   size_t kept = 0, old_kept = 0;
-  if (k->young && k->old_roots_cap < k->roots_len) {
-    TsCounted **grown = realloc(k->old_roots, k->roots_len * sizeof *grown);
+  if (k->young && k->old_roots_cap < active_roots) {
+    TsCounted **grown = realloc(k->old_roots, active_roots * sizeof *grown);
     if (grown) {
       k->old_roots = grown;
-      k->old_roots_cap = k->roots_len;
+      k->old_roots_cap = active_roots;
     } else {
       k->young = 0;
     }
   }
-  for (size_t i = 0; i < k->roots_len; i++) {
+  for (size_t i = k->roots_head; i < k->roots_len; i++) {
     TsCounted *h = k->roots[i];
+    if (!h) continue;
     // Buffered and then handed to every thread: `publish` makes a value
     // persistent and white whatever it was, and a count below zero is one
     // threads share. Either is read by other threads from then on, so this one
@@ -840,6 +896,7 @@ static void collect(int full) {
       if (colour_of(h) == TS_BLACK && h->rc == 0) free_block(h);
     }
   }
+  k->roots_head = 0;
   k->roots_len = kept;
   k->dead_roots = 0;
 
@@ -868,6 +925,7 @@ static void collect(int full) {
   if (old_kept) {
     memcpy(k->roots, k->old_roots, old_kept * sizeof *k->roots);
   }
+  k->roots_head = 0;
   k->roots_len = old_kept;
   const size_t found = k->doomed_len;
   tsi_stat_cycle(TS_CYS_COLLECTIONS, 1);
@@ -949,11 +1007,11 @@ void tsi_cycle_finish(void) {
   // At the end of the program that is this one, for as long as each finds
   // something.
   do collect(1);
-  while (cc.roots_len);
+  while (cc.roots_len > cc.roots_head);
 #endif
   free(cc.roots);
   cc.roots = NULL;
-  cc.roots_len = cc.roots_cap = 0;
+  cc.roots_head = cc.roots_len = cc.roots_cap = 0;
   cc.dead_roots = 0;
   free(cc.doomed);
   cc.doomed = NULL;

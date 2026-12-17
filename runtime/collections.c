@@ -800,6 +800,36 @@ TsArray *ts_array_lend(TsArray *a) {
   return a;
 }
 
+// Fast-path narrowing `Array<unknown>` -> `Array<number>`: validates that every
+// element carries `TSI_UNK_NUM` before allocating, then unboxes all doubles
+// into a fresh `TsArray` with zero `dup` / `drop` calls. Returns NULL if any
+// element is not a number (or `src` is not a plain `unknown[]`) so the caller
+// falls back to its error-reporting loop.
+TsArray *ts_array_unbox_f64(TsArray *src, const TsElemOps *num_ops) {
+  if (__builtin_expect(!src || src->elem_size != TS_PTR
+                       || ((uint32_t)src->kind & TS_ARRAY_VIEW) != 0
+                       || src->eops != tsi_unknown_ops
+                       || !tsi_unknown_ready(), 0)) {
+    return NULL;
+  }
+  const int64_t len = src->len;
+  if (len == 0) return ts_array_new(8, 0, num_ops);
+  const uintptr_t num_tag = tsi_unknown_tag[TSI_UNK_NUM];
+  if (__builtin_expect(num_tag == 0, 0)) return NULL;
+  const char *const sdata = src->data;
+  for (int64_t i = 0; i < len; i++) {
+    const uintptr_t w = (uintptr_t)ts_load_ptr(sdata + i * TS_PTR);
+    if (__builtin_expect((w & 7u) != num_tag || w == num_tag, 0)) return NULL;
+  }
+  TsArray *dst = tsi_array_uninit(8, len, num_ops);
+  char *const ddata = dst->data;
+  for (int64_t i = 0; i < len; i++) {
+    const double d = tsi_num_get(ts_load_ptr(sdata + i * TS_PTR));
+    memcpy(ddata + i * 8, &d, sizeof d);
+  }
+  return dst;
+}
+
 /// Every element a new array copied out of an existing one is a second
 /// reference to the same value, so it needs a count of its own. The
 /// destination's own `eops` decides, not the source's: an array that will not
@@ -1850,6 +1880,22 @@ static inline int map_entries_inline(const TsMap *m) {
   return !(m->view_flags & TS_MAP_VF_NO_INLINE) && m->entries == m->inline_entries;
 }
 
+_Thread_local void *tsi_last_prop_rest_map = NULL;
+
+void tsi_map_mark_proto_cached(void *p) {
+  if (!p) return;
+  TsMap *m = (TsMap *)p;
+  if (!(m->view_flags & TS_MAP_VF_PROTO_CACHED)) {
+    m->view_flags |= (uint16_t)TS_MAP_VF_PROTO_CACHED;
+  }
+}
+
+static inline void map_note_proto_mutated(const TsMap *m) {
+  if (__builtin_expect((m->view_flags & TS_MAP_VF_PROTO_CACHED) != 0, 0)) {
+    tsi_fn_proto_bump_epoch();
+  }
+}
+
 static __attribute__((noinline, cold)) void map_materialize_view(TsMap *m) {
   void *src = m->proto;
   const TsMapViewOps *ops = m->view_ops;
@@ -2350,6 +2396,7 @@ static inline __attribute__((always_inline)) void map_mark_traced_word(TsMap *m,
 void tsi_map_null_proto(TsMap *m) { __atomic_fetch_or(&m->flags, 1u, __ATOMIC_RELAXED); }
 void ts_map_set_null_proto(TsMap *m) {
   if (!m) return;
+  map_note_proto_mutated(m);
   map_ensure_materialized(m);
   if (m->proto) {
     if (tsi_unknown_ops && tsi_unknown_ops->drop) elem_drop_unknown_fast(m->proto, tsi_unknown_ops->drop);
@@ -2717,6 +2764,7 @@ static uint64_t *global_record_resolve(TsMap *m, TsString *key) {
 // The cell is borrowed, as a store's value is; a key already there gives up
 // its value for it.
 void ts_map_poison_str(TsMap *m, TsString *key, void *cell) {
+  map_note_proto_mutated(m);
   map_ensure_materialized(m);
   tsi_unknown_ops->dup(cell);
   map_mark_traced_val(m, tsi_unknown_ops, cell);
@@ -3049,6 +3097,7 @@ uint64_t ts_map_slot_unknown(TsMap *m, const uint64_t *slot) {
 // The entry keeps its original key, and the caller is about to overwrite the
 // value through this slot, so the one already there is let go here.
 static uint64_t *map_replace(TsMap *m, MapEntry *e) {
+  map_note_proto_mutated(m);
   const TsElemOps *vops = m->vops;
   if (vops && vops->drop) {
     void *v = ts_load_ptr((const char *)&e->val);
@@ -3112,6 +3161,7 @@ __attribute__((noinline, cold)) static void map_grow(TsMap *m) {
 
 // A new entry under a hash already computed, taking the key's reference.
 static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
+  map_note_proto_mutated(m);
   // Half full at most. Linear probing past that is long on a miss, a miss
   // walking to the next empty slot: at three quarters that is eight and a half
   // probes on average, and a cache in front of a computation is looked up
@@ -3150,6 +3200,7 @@ static uint64_t *map_append(TsMap *m, uint32_t h, double kn, TsString *ks) {
 // A store under a key the table has poisoned takes the entry back where it
 // stands, as an assignment to a property node already has keeps its place.
 __attribute__((noinline, cold)) static uint64_t *map_revive(TsMap *m, MapEntry *e) {
+  map_note_proto_mutated(m);
   tsi_unknown_ops->drop(ts_load_ptr((const char *)&e->val));
   e->val = 0;
   e->live = MAP_LIVE;
@@ -3196,6 +3247,7 @@ static inline uint64_t *map_insert_raw(TsMap *m, double kn, TsString *ks) {
 }
 
 uint64_t *ts_map_insert(TsMap *m, double kn, TsString *ks) {
+  map_note_proto_mutated(m);
   map_ensure_materialized(m);
   uint64_t *slot = map_insert_raw(m, kn, ks);
   if (m->vops && m->vops->child && m->rc > 0) {
@@ -3309,6 +3361,7 @@ static inline __attribute__((always_inline)) void map_str_dup_nonnull(TsString *
 }
 
 void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits) {
+  map_note_proto_mutated(m);
   map_ensure_materialized(m);
   map_value_dup(m, bits);
   map_mark_traced_word(m, m->vops, bits);
@@ -3317,6 +3370,7 @@ void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits) {
 }
 
 void ts_map_set_int(TsMap *m, int64_t key, uint64_t bits) {
+  map_note_proto_mutated(m);
   map_want_kind(m, TS_MAP_KEY_NUM);
   map_value_dup(m, bits);
   map_mark_traced_word(m, m->vops, bits);
@@ -3328,6 +3382,7 @@ void ts_map_set_int(TsMap *m, int64_t key, uint64_t bits) {
 }
 
 void ts_map_set_f64(TsMap *m, double key, uint64_t bits) {
+  map_note_proto_mutated(m);
   map_want_kind(m, TS_MAP_KEY_NUM);
   map_value_dup(m, bits);
   map_mark_traced_word(m, m->vops, bits);
@@ -3347,6 +3402,7 @@ __attribute__((noinline)) static void map_set_str_replace(TsMap *m, MapEntry *fo
 }
 
 __attribute__((noinline)) static void map_set_str_slow(TsMap *m, TsString *key, uint64_t bits) {
+  map_note_proto_mutated(m);
   if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) map_materialize_view(m);
   if (m->index == map_no_index) {
     MapEntry *found = m->used ? map_find_str_linear(m, key) : NULL;
@@ -3446,6 +3502,7 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
   if (m->key_kind == TS_MAP_KEY_STR && m->index == map_no_index) {
     MapEntry *e = ks ? map_find_str_linear(m, ks) : NULL;
     if (e) {
+      map_note_proto_mutated(m);
       map_bury(m, e);
       e->live = 0;
       m->len--;
@@ -3457,6 +3514,7 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
     while (m->index[slot]) {
       MapEntry *e = &m->entries[m->index[slot] - 1];
       if (e->live && e->hash == h && map_eq(m, e, kn, ks)) {
+        map_note_proto_mutated(m);
         map_bury(m, e);
         e->live = 0;
         m->len--;
@@ -3468,6 +3526,7 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
   }
   MapEntry *e = m->poisoned ? map_find_poisoned(m, kn, ks) : NULL;
   if (!e) return 0;
+  map_note_proto_mutated(m);
   map_bury(m, e);
   e->live = MAP_DEAD;
   m->poisoned--;
@@ -3476,6 +3535,7 @@ int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
 }
 
 void ts_map_clear(TsMap *m) {
+  map_note_proto_mutated(m);
   if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) {
     void *src = m->proto;
     m->view_flags &= (uint16_t)~TS_MAP_VF_VIEW;
@@ -3519,6 +3579,40 @@ void ts_map_dup(TsMap *m) {
 }
 
 __attribute__((noinline)) static void map_free(TsMap *m) {
+  if (__builtin_expect(m->view_flags == 0 && m->key_kind == TS_MAP_KEY_STR
+                       && m->poisoned == 0 && m->index == map_no_index
+                       && m->entries == m->inline_entries
+                       && m->inline_sym_len == 0 && m->symbols == NULL && m->proto == NULL
+                       && !((uint32_t)m->kind & TS_BUFFERED)
+                       && m->vops != NULL && m->vops->any == TSI_ANY_UNKNOWN
+                       && m->vops->drop != NULL, 1)) {
+    const int64_t used = m->used;
+    void (*const vdrop)(void *) = m->vops->drop;
+    MapEntry *const entries = m->inline_entries;
+    if (__builtin_expect(m->len == used, 1)) {
+      for (int64_t i = 0; i < used; i++) {
+        MapEntry *const e = &entries[i];
+        map_str_drop_fast(e->ks);
+        elem_drop_unknown_fast(ts_load_ptr((const char *)&e->val), vdrop);
+      }
+    } else {
+      for (int64_t i = 0; i < used; i++) {
+        MapEntry *const e = &entries[i];
+        if (e->live) {
+          map_str_drop_fast(e->ks);
+          elem_drop_unknown_fast(ts_load_ptr((const char *)&e->val), vdrop);
+        } else {
+          map_drop_kept(e);
+        }
+      }
+    }
+#ifdef TS_RC_CHECK
+    memset(m, TS_POISON, sizeof(TsMap));
+#endif
+    tsi_bump_free(m, sizeof(TsMap));
+    return;
+  }
+  map_note_proto_mutated(m);
   if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) {
     void *src = m->proto;
     m->proto = NULL;
@@ -3699,6 +3793,7 @@ static void map_release_untraced(void *p, const TsElemOps *ops) {
 }
 
 void tsi_map_release(TsMap *m) {
+  map_note_proto_mutated(m);
   if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) {
     if (m->proto) {
       map_release_untraced(m->proto, tsi_unknown_ops);
@@ -3750,6 +3845,7 @@ const TsElemOps *tsi_map_vops(const TsMap *m) { return m->vops; }
 // that type's, which reads its slots as what they are not.
 void ts_map_set_property_get(TsMap *m, TsPropertyGet get) {
   if (!m) return;
+  map_note_proto_mutated(m);
   map_ensure_materialized(m);
   if (!m->property_get) m->property_get = get;
 }
@@ -3874,6 +3970,7 @@ void ts_map_set_proto(TsMap *m, void *proto, void *get_cb, void *has_cb) {
     __atomic_store_n(&map_proto_has_cb, (TsPropertyHas)has_cb, __ATOMIC_RELAXED);
   if (!m) return;
   if (!ts_is_js_object(proto)) return;
+  map_note_proto_mutated(m);
   map_ensure_materialized(m);
   // A freshly constructed empty object with `rc == 1` cannot be referenced by
   // any prototype chain link (`pm->proto` owns a reference), so only a direct
@@ -3991,12 +4088,23 @@ void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
   (void)argc;
   TsMap *m = value;
   if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) {
+    tsi_last_prop_rest_map = (void *)(uintptr_t)1;
     const TsMapViewOps *ops = m->view_ops;
     return (ops && ops->get_str) ? ops->get_str(m->proto, name) : NULL;
   }
-  if (m->property_get) return m->property_get(m, name, 1);
-  uint64_t *slot = ts_map_slot(m, 0, name);
-  if (slot) return map_read_property_slot(m, slot);
+  if (m->property_get) {
+    tsi_last_prop_rest_map = (void *)(uintptr_t)1;
+    return m->property_get(m, name, 1);
+  }
+  uint64_t *slot = __builtin_expect(m->key_kind == TS_MAP_KEY_STR, 1)
+                       ? ts_map_slot_str(m, name)
+                       : ts_map_slot(m, 0, name);
+  if (slot) {
+    if (tsi_last_prop_rest_map == NULL) tsi_last_prop_rest_map = m;
+    else tsi_last_prop_rest_map = (void *)(uintptr_t)1;
+    return map_slot_to_unknown_fast(m, slot);
+  }
+  tsi_last_prop_rest_map = (void *)(uintptr_t)1;
   if (__builtin_expect(m->proto != NULL, 0)) {
     void *cur = m->proto;
     for (;;) {
@@ -4006,8 +4114,10 @@ void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
         const TsMapViewOps *ops = pm->view_ops;
         return (ops && ops->get_str) ? ops->get_str(pm->proto, name) : NULL;
       }
-      uint64_t *pslot = ts_map_slot(pm, 0, name);
-      if (pslot) return map_read_property_slot(pm, pslot);
+      uint64_t *pslot = __builtin_expect(pm->key_kind == TS_MAP_KEY_STR, 1)
+                            ? ts_map_slot_str(pm, name)
+                            : ts_map_slot(pm, 0, name);
+      if (pslot) return map_slot_to_unknown_fast(pm, pslot);
       cur = pm->proto;
     }
     if (cur) {
@@ -4016,11 +4126,105 @@ void *ts_map_property_get(void *value, TsString *name, int64_t argc) {
         // `tsi_unknown` only tags the pointer without allocating or altering RC,
         // and `cb` borrows `recv` under the standard calling convention.
         void *recv = tsi_unknown(m, TSI_UNK_REC);
-        return cb(cur, name, recv);
+        void *res = cb(cur, name, recv);
+        tsi_last_prop_rest_map = (void *)(uintptr_t)1;
+        return res;
       }
     }
   }
   return NULL;
+}
+
+void *ts_map_get_str_unknown_own(TsMap *m, TsString *key) {
+  if (__builtin_expect(!m || !key, 0)) return NULL;
+  if (__builtin_expect(m->index == map_no_index && (m->view_flags & TS_MAP_VF_VIEW) == 0
+                       && m->key_kind == TS_MAP_KEY_STR && m->poisoned == 0
+                       && m->vops != NULL && m->vops->any == TSI_ANY_UNKNOWN, 1)) {
+    const int32_t used = m->used;
+    if (used == 0) return NULL;
+    MapEntry *const entries = m->entries;
+    if (__builtin_expect(used == 1 && m->len == 1, 1)) {
+      MapEntry *const e = &entries[0];
+      if (e->ks == key || (e->ks->len == key->len && str_key_eq(e->ks, key))) {
+        void *v = tsi_word_ptr(e->val);
+        if (m->vops->dup) elem_dup_unknown_fast(v, m->vops->dup);
+        return v;
+      }
+      return NULL;
+    }
+    const uint32_t khash = (uint32_t)__atomic_load_n(&key->hash, __ATOMIC_RELAXED);
+    if (__builtin_expect(m->len == used, 1)) {
+      for (int32_t i = 0; i < used; i++) {
+        MapEntry *const e = &entries[i];
+        if (e->ks == key) {
+          void *v = tsi_word_ptr(e->val);
+          if (m->vops->dup) elem_dup_unknown_fast(v, m->vops->dup);
+          return v;
+        }
+        if (khash && e->hash && e->hash != khash) continue;
+        if (e->ks->len == key->len && str_key_eq(e->ks, key)) {
+          void *v = tsi_word_ptr(e->val);
+          if (m->vops->dup) elem_dup_unknown_fast(v, m->vops->dup);
+          return v;
+        }
+      }
+      return NULL;
+    }
+    for (int32_t i = 0; i < used; i++) {
+      MapEntry *const e = &entries[i];
+      if (e->live != MAP_LIVE) continue;
+      if (e->ks == key || ((!khash || !e->hash || e->hash == khash)
+                           && e->ks->len == key->len && str_key_eq(e->ks, key))) {
+        void *v = tsi_word_ptr(e->val);
+        if (m->vops->dup) elem_dup_unknown_fast(v, m->vops->dup);
+        return v;
+      }
+    }
+    return NULL;
+  }
+  if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) {
+    const TsMapViewOps *ops = m->view_ops;
+    if (!ops || !ops->get_str) return NULL;
+    if (ops->has_own_str) {
+      return ops->has_own_str(m->proto, key) ? ops->get_str(m->proto, key) : NULL;
+    }
+    map_materialize_view(m);
+  }
+  if (m->len == 0) {
+    if (__builtin_expect(m->poisoned != 0, 0)) {
+      MapEntry *pe = map_find_poisoned(m, 0, key);
+      if (pe) {
+        void *cell = ts_load_ptr((const char *)&pe->val);
+        if (tsi_unknown_ops && tsi_unknown_ops->dup) elem_dup_unknown_fast(cell, tsi_unknown_ops->dup);
+        return cell;
+      }
+    }
+    return NULL;
+  }
+  MapEntry *entry = m->key_kind == TS_MAP_KEY_STR
+                        ? (m->index == map_no_index ? map_find_str_linear(m, key)
+                                                    : map_find_str(m, str_hash(key), key))
+                        : map_find_entry(m, 0, key);
+  if (entry) return map_slot_to_unknown_fast(m, &entry->val);
+  if (__builtin_expect(m->poisoned != 0, 0)) {
+    MapEntry *pe = map_find_poisoned(m, 0, key);
+    if (pe) {
+      void *cell = ts_load_ptr((const char *)&pe->val);
+      if (tsi_unknown_ops && tsi_unknown_ops->dup) elem_dup_unknown_fast(cell, tsi_unknown_ops->dup);
+      return cell;
+    }
+  }
+  return NULL;
+}
+
+int64_t ts_map_can_match_keys(TsMap *m, int64_t min_keys) {
+  if (__builtin_expect(!m, 0)) return 0;
+  if (__builtin_expect(m->proto == NULL && m->property_get == NULL
+                       && (m->view_flags & TS_MAP_VF_VIEW) == 0
+                       && (int64_t)m->len < min_keys, 0)) {
+    return 0;
+  }
+  return 1;
 }
 
 void *ts_map_get_str_unknown(TsMap *m, TsString *key) {
@@ -4062,7 +4266,7 @@ void *ts_map_get_str_unknown(TsMap *m, TsString *key) {
 }
 
 int32_t ts_record_match_inline(TsMap *m, const void *keys_raw, int64_t nkeys, void *slots_raw) {
-  if (!m || m->view_flags != 0) return 0;
+  if (!m || (m->view_flags & (TS_MAP_VF_VIEW | TS_MAP_VF_NO_INLINE)) != 0) return 0;
   if (m->key_kind != TS_MAP_KEY_STR || m->poisoned != 0 || m->entries != m->inline_entries
       || m->inline_sym_len != 0 || m->symbols != NULL || m->proto != NULL
       || m->property_get != NULL || m->vops != tsi_unknown_ops)
@@ -4269,6 +4473,7 @@ TsMap *ts_dict_from_map(TsMap *m) {
 // there. The slot's hash and its place in the index are the source's and stay
 // as they are, the two keys being equal by value.
 void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val) {
+  map_note_proto_mutated(m);
   MapEntry *e = &m->entries[i];
   e->ks = ks;
   e->val = tsi_ptr_word(val);
@@ -4281,6 +4486,7 @@ void tsi_map_put_entry(TsMap *m, int64_t i, void *ks, void *val) {
 // The key alone, for a copy whose value is not a pointer and was carried
 // over as the word it is.
 void tsi_map_put_key(TsMap *m, int64_t i, void *ks) {
+  map_note_proto_mutated(m);
   map_forget_order(m);
   m->entries[i].ks = ks;
   if (m->key_kind == TS_MAP_KEY_OBJ && m->kops && m->kops->child) {
@@ -5704,6 +5910,7 @@ static void map_extend_symbols(TsMap *into, TsMap *from) {
 
 void ts_map_extend(TsMap *into, TsMap *from) {
   if (!into || !from) return;
+  map_note_proto_mutated(into);
   map_ensure_materialized(into);
   if (__builtin_expect(from->view_flags & TS_MAP_VF_VIEW, 0)) {
     if (into != from && into->used == 0 && into->inline_sym_len == 0 && !into->symbols
@@ -5970,6 +6177,7 @@ int32_t ts_map_narrow_values(TsMap *m, const TsElemOps *to) {
     const int slot = value && value != tsi_null ? tsi_unknown_slot[bits & 7] : TSI_UNK_NULL;
     if (slot != want) return 0;
   }
+  map_note_proto_mutated(m);
   for (int64_t i = 0; i < m->used; i++) {
     MapEntry *e = &m->entries[i];
     if (!e->live) continue;
