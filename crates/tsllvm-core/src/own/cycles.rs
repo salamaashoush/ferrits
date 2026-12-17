@@ -6383,6 +6383,7 @@ pub fn analyse(
     described: &[Ty],
     witnesses: &std::collections::BTreeMap<String, WitnessTable>,
     function_properties: bool,
+    layouts: Option<&crate::compact::LayoutMap>,
 ) -> Cyclic {
     let mut receivers: HashMap<u32, Vec<Ty>> = HashMap::default();
     for table in witnesses.values() {
@@ -6638,10 +6639,10 @@ pub fn analyse(
     // `FieldOwner::Closure` never collides with unnumbered `id == 0` in
     // `mark_traced_plain_fields`).
     let mut id: HashMap<FieldOwner, u32> = HashMap::default();
-    let mut next = a.layout_ids().max(1);
+    let mut next = layouts.map_or_else(|| a.layout_ids(), |m| m.layout_ids()).max(1);
     let mut rest: Vec<FieldOwner> = Vec::new();
     for o in &traced {
-        match a.layout_id(o) {
+        match layouts.map_or_else(|| a.layout_id(o), |m| m.layout_id(o)) {
             Some(i) => {
                 id.insert(o.clone(), i);
             }
@@ -6655,7 +6656,8 @@ pub fn analyse(
         id.insert(o, next);
         next += 1;
     }
-    let mut table: Vec<Option<FieldOwner>> = vec![None; next as usize];
+    let max_id = id.values().copied().max().map_or(0, |m| m + 1);
+    let mut table: Vec<Option<FieldOwner>> = vec![None; next.max(max_id) as usize];
     // A shape and a tuple over one index have the same fields and the same
     // size, so they are one entry; the shape is the one it is written under.
     let mut owners: Vec<(&FieldOwner, u32)> = id.iter().map(|(o, i)| (o, *i)).collect();
@@ -7542,7 +7544,7 @@ mod tests {
         );
         let described = vec![exit_ty];
         let bodies = vec![rest, vt_set, unbox, main];
-        let cyclic = analyse(&a, &bodies, &[], &described, &witnesses, false);
+        let cyclic = analyse(&a, &bodies, &[], &described, &witnesses, false, None);
         let owner = FieldOwner::Class("ExitOpen".into());
 
         assert!(cyclic.is_candidate(&owner));
@@ -7673,7 +7675,7 @@ mod tests {
 
         let witnesses = std::collections::BTreeMap::new();
         let bodies = vec![lam0, lam1, lam2, main];
-        let cyclic = analyse(&a, &bodies, &envs, &[], &witnesses, false);
+        let cyclic = analyse(&a, &bodies, &envs, &[], &witnesses, false, None);
 
         assert!(cyclic.is_guarded_env(0));
         assert!(!cyclic.is_guarded_env(1));
@@ -7790,7 +7792,7 @@ mod tests {
 
         let witnesses = std::collections::BTreeMap::new();
         let bodies = vec![factory, succeed];
-        let cyclic = analyse(&a, &bodies, &[], &[exit_ty], &witnesses, false);
+        let cyclic = analyse(&a, &bodies, &[], &[exit_ty], &witnesses, false, None);
         let owner = FieldOwner::Class("ExitPrim".into());
         assert!(cyclic.is_lazy_class("ExitPrim"));
         let lid = cyclic.of(&owner).expect("ExitPrim layout id") as usize;

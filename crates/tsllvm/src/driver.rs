@@ -2686,7 +2686,7 @@ fn finish_mir_and_emit(
     // The roots are the whole of the correctness argument: they are the
     // symbols the module names from outside a body, and the module is what the
     // linker resolves. Everything else is found from them by the walk.
-    let (live, live_descs) = {
+    let (live, mut live_descs) = {
         let mut tables = PruneTables {
             fn_thunks: &mut fn_thunks,
             views: &mut views,
@@ -2700,6 +2700,29 @@ fn finish_mir_and_emit(
     };
     drop(global_types);
 
+    let t_cmp = std::time::Instant::now();
+    let (layout_map, desc_map) = tsllvm_core::compact::compact_post_dce(
+        &mut bodies,
+        analysis,
+        &witnesses,
+        &mut views,
+        &envs,
+        &frames,
+        &live.classes,
+        &live.shapes,
+        &mut live_descs,
+        &fresh_descs,
+    );
+    if phase {
+        eprintln!(
+            "  compact: {} ms (layouts={} -> {}, descs={})",
+            t_cmp.elapsed().as_millis(),
+            analysis.layout_ids(),
+            layout_map.layout_ids(),
+            desc_map.desc_types.len(),
+        );
+    }
+
     let (active_native_groups, active_abi_probes, browser_hosts) = filter_active_native(
         &bodies,
         &native_groups,
@@ -2711,6 +2734,11 @@ fn finish_mir_and_emit(
     let te = std::time::Instant::now();
     let mut e = emit::Emitter::new(analysis, &strings);
     e.target_attributes = target_attributes;
+    e.is_elf = !analysis.target.wasm
+        && crate::target::Description::resolve(opts.target.as_deref())
+            .is_ok_and(|d| d.os == "linux");
+    e.layouts = Some(std::sync::Arc::new(layout_map));
+    e.compact_descs = Some(std::sync::Arc::new(desc_map.desc_types));
 
     e.envs = std::sync::Arc::new(envs);
     e.frames = std::sync::Arc::new(frames);

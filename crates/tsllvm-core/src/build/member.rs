@@ -368,9 +368,10 @@ impl<'a> Builder<'a> {
                         std::collections::BTreeMap::new();
                     let mut switch_arms: Vec<(Const, BlockId)> = Vec::new();
                     for w in open_layouts {
+                        let Some(lid) = self.a.layout_id(&FieldOwner::Shape(w)) else { continue };
                         let off = shape_rest_byte_offset(self.a, w).expect("open layout");
                         let lbb = layout_groups.entry(off).or_insert_with(|| (self.fresh(), w)).0;
-                        switch_arms.push((Const::Int(i64::from(w)), lbb));
+                        switch_arms.push((Const::Int(i64::from(lid)), lbb));
                     }
                     self.terminate(Term::Switch { scrutinee: which, arms: switch_arms, default: miss_bb });
                     for (lbb, rep_w) in layout_groups.into_values() {
@@ -811,11 +812,11 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(join);
             self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
-            // Allow small live getters (`<= 16` distinct target blocks and
+            // Allow small live getters (`<= 24` distinct target blocks and
             // compact block count) to emit normal inlineable IR without
             // `optsize minsize` / `compact_rc`, while keeping high-cardinality
             // dispatchers compact.
-            self.body.small = !(distinct_arms <= 16 && self.body.blocks.len() <= 64);
+            self.body.small = !(distinct_arms <= 24 && self.body.blocks.len() <= 64);
             Ok(())
         })();
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));

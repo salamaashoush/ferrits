@@ -1266,7 +1266,7 @@ impl<'a> Builder<'a> {
         shape: u32,
         mut visit: impl FnMut(&mut Self, Operand, u32) -> R<()>,
     ) -> R<()> {
-        let wider: Vec<u32> = self
+        let wider: Vec<(u32, u32)> = self
             .a
             .widened
             .get(&shape)
@@ -1278,15 +1278,16 @@ impl<'a> Builder<'a> {
                     && matches!(self.a.shape_ty(*w), Ty::Shape(_))
                     && self.live_shapes_filter.as_ref().is_none_or(|live| live.contains(w))
             })
+            .filter_map(|w| self.a.layout_id(&FieldOwner::Shape(w)).map(|lid| (w, lid)))
             .collect();
         let Some(base) = v.local().filter(|_| !wider.is_empty()) else {
             return visit(self, v.clone(), shape);
         };
         let which = self.into_temp(RValue::UnionIndex(v.clone()), Ty::Num, Repr::Int);
         let (join, default) = (self.fresh(), self.fresh());
-        let arms: Vec<(Const, BlockId)> = wider.iter().map(|w| (Const::Int(i64::from(*w)), self.fresh())).collect();
+        let arms: Vec<(Const, BlockId)> = wider.iter().map(|(_, lid)| (Const::Int(i64::from(*lid)), self.fresh())).collect();
         self.terminate(Term::Switch { scrutinee: which, arms: arms.clone(), default });
-        for (w, (_, block)) in wider.iter().zip(&arms) {
+        for ((w, _), (_, block)) in wider.iter().zip(&arms) {
             self.start(*block);
             let at = self.borrow_temp(RValue::Use(v.clone()), Ty::Shape(*w), Repr::F64, base);
             visit(self, at, *w)?;

@@ -1558,10 +1558,17 @@ typedef struct {
   TsPropertyHas leaf_has;
 } ObjectProperties;
 
-static void function_properties_drop(TsClosureRef *closure, int cyclic) {
+uint64_t tsi_dyn_fn_prop_epoch = 1;
+
+static inline void fn_proto_bump_epoch(void) {
+  __atomic_fetch_add(&tsi_dyn_fn_prop_epoch, 1, __ATOMIC_RELAXED);
+}
+
+__attribute__((noinline, cold)) static void function_properties_drop(TsClosureRef *closure, int cyclic) {
   ObjectProperties *prototype = closure->properties;
   if (!prototype) return;
   closure->properties = NULL;
+  fn_proto_bump_epoch();
   for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
     if (prototype->ic[i].key) ts_str_drop(prototype->ic[i].key);
   }
@@ -1595,7 +1602,7 @@ void ts_function_property_release_white(void *value) {
   // still alive, or old during a young collection, is still owed the
   // reference.
   if (c->env && c->edrop && !tsi_doomed(tsi_child_of(c->env, TS_CHILD_OBJECT))) c->edrop(c->env);
-  function_properties_drop(value, 1);
+  if (__builtin_expect(c->properties != NULL, 0)) function_properties_drop(value, 1);
 }
 
 // A family: the functions declared in one body that name one another, over
@@ -1613,16 +1620,20 @@ void ts_family_env_drop(void *env) {
   release(env);
 }
 
-// A member that is going, taken out of its slot: the slot is not a reference,
-// so nothing else says the closure it names has gone.
-static void family_forget(TsClosureRef *c) {
-  if (c->edrop != ts_family_env_drop || !c->env) return;
+__attribute__((noinline, cold)) static void family_forget_slow(TsClosureRef *c) {
   for (void **slot = (void **)c->env + 1; *slot != (void *)ts_family_env_drop; slot++) {
     if (*slot == c) {
       *slot = NULL;
       return;
     }
   }
+}
+
+// A member that is going, taken out of its slot: the slot is not a reference,
+// so nothing else says the closure it names has gone.
+static inline void family_forget(TsClosureRef *c) {
+  if (__builtin_expect(c->edrop == ts_family_env_drop && c->env != NULL, 0))
+    family_forget_slow(c);
 }
 
 // One of a family's functions as a value, counted: the closure its slot
@@ -1674,9 +1685,12 @@ void ts_closure_drop(void *p) {
     return;
   }
   TsClosureRef *c = p;
-  family_forget(c);
-  if (c->edrop) c->edrop(c->env);
-  function_properties_drop(c, 0);
+  void (*edrop)(void *) = c->edrop;
+  if (edrop) {
+    if (__builtin_expect(edrop == ts_family_env_drop && c->env != NULL, 0)) family_forget_slow(c);
+    edrop(c->env);
+  }
+  if (__builtin_expect(c->properties != NULL, 0)) function_properties_drop(c, 0);
   if ((uint32_t)ts_header(p)->kind & TS_BUFFERED) tsi_cycle_free(tsi_child_of(p, TS_CHILD_OBJECT));
   else ts_free(p, (int64_t)sizeof(TsClosureRef));
 }
@@ -2632,12 +2646,6 @@ static void closure_note_mutated(TsClosureRef *closure, void *val, const TsElemO
 
 void *ts_map_property_get(void *value, TsString *name, int64_t argc);
 
-static uint64_t tsi_fn_proto_epoch = 1;
-
-static inline void fn_proto_bump_epoch(void) {
-  __atomic_fetch_add(&tsi_fn_proto_epoch, 1, __ATOMIC_RELAXED);
-}
-
 static inline int fn_prop_ic_find(const ObjectProperties *props, TsString *name, uint64_t epoch) {
   for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
     if (props->ic[i].epoch == epoch && props->ic[i].key == name) return i;
@@ -2896,7 +2904,7 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
     void *result = props->get(props->value, name, 1);
     if (single_thread && root_props && name
         && !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED)) {
-      uint64_t cur_epoch = __atomic_load_n(&tsi_fn_proto_epoch, __ATOMIC_RELAXED);
+      uint64_t cur_epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
       if (cur_epoch == epoch) {
         int cached = 0;
         if (props->get == ts_map_property_get && props->value != NULL) {
@@ -2981,7 +2989,7 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
   ObjectProperties *root_props = root->properties;
   if (__builtin_expect(root_props != NULL && name != NULL
                        && !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {
-    const uint64_t epoch = __atomic_load_n(&tsi_fn_proto_epoch, __ATOMIC_RELAXED);
+    const uint64_t epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
     FnPropIcEntry *e = NULL;
     for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
       FnPropIcEntry *cand = &root_props->ic[i];
@@ -3065,7 +3073,7 @@ int32_t ts_function_property_has(void *value, TsString *name) {
   ObjectProperties *props = closure->properties;
   if (!props || !props->own_non_empty) return 0;
   if (__builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {
-    const uint64_t epoch = __atomic_load_n(&tsi_fn_proto_epoch, __ATOMIC_RELAXED);
+    const uint64_t epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
     const int hit = fn_prop_ic_find(props, name, epoch);
     if (hit >= 0) return props->ic[hit].slot == -1 ? 1 : 0;
   }
@@ -3084,7 +3092,7 @@ int32_t ts_function_property_query(void *value, TsString *name) {
       return root_props->has && root_props->has(root_props->value, name, 1) != 0;
     }
     if (__builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {
-      const uint64_t epoch = __atomic_load_n(&tsi_fn_proto_epoch, __ATOMIC_RELAXED);
+      const uint64_t epoch = __atomic_load_n(&tsi_dyn_fn_prop_epoch, __ATOMIC_RELAXED);
       if (__builtin_expect(not_builtin_fn_prop && root_props->leaf_epoch == epoch
                            && root_props->leaf_get != NULL, 0)) {
         return root_props->leaf_has && root_props->leaf_has(root_props->leaf_target, name, 1) != 0;

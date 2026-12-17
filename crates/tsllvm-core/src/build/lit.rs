@@ -1349,12 +1349,17 @@ impl<'a> Builder<'a> {
                 let raw_local = raw_op.local().expect("materialised shape");
                 let which = self.into_temp(RValue::UnionIndex(raw_op.clone()), Ty::Num, Repr::Int);
                 let join = self.fresh();
-                let layout_arms: Vec<(u32, BlockId)> =
-                    all_layouts.into_iter().map(|w| (w, self.fresh())).collect();
+                let layout_arms: Vec<(u32, u32, BlockId)> = all_layouts
+                    .into_iter()
+                    .filter_map(|w| {
+                        let lid = self.a.layout_id(&FieldOwner::Shape(w))?;
+                        Some((w, lid, self.fresh()))
+                    })
+                    .collect();
                 let switch_arms: Vec<(Const, BlockId)> =
-                    layout_arms.iter().map(|(w, b)| (Const::Int(i64::from(*w)), *b)).collect();
+                    layout_arms.iter().map(|(_, lid, b)| (Const::Int(i64::from(*lid)), *b)).collect();
                 self.terminate(Term::Switch { scrutinee: which, arms: switch_arms, default: join });
-                for (w, lbb) in layout_arms {
+                for (w, _, lbb) in layout_arms {
                     self.start(lbb);
                     let at = self.borrow_temp(RValue::Use(raw_op.clone()), Ty::Shape(w), Repr::F64, raw_local);
                     let helper = self.spread_own_layout_helper(w)?;

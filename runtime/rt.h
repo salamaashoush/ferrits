@@ -1408,6 +1408,7 @@ int32_t ts_share_head(void *p);
 void ts_share_value(void *p, void (*f)(void *));
 int32_t ts_obj_release(void *p);
 extern int32_t tsi_dyn_fn_mutated;
+extern uint64_t tsi_dyn_fn_prop_epoch;
 void ts_obj_mark_traced(void *obj, void *val);
 void ts_obj_promote_if_cyclic(void *obj, void *val, int32_t child);
 

@@ -59,10 +59,12 @@ pub fn split_opts(module: &str, n: usize, import_bodies: bool) -> Vec<String> {
 
     // Mega-functions (>= 768 KB) get dedicated solo shards (up to `n / 2`) so
     // instruction selection and register allocation on a single huge function
-    // never share a shard with megabytes of other functions. Heavyweight
-    // functions (> 32 KB) are then placed via LPT into the remaining shards,
-    // and light items keep their FNV-hash home unless that shard is already
-    // above the non-solo target average size.
+    // never share a shard with megabytes of other functions. When at least
+    // three shared shards remain, functions are partitioned into three
+    // contiguous locality tiers (hot user/dispatch code, warm dynamic helpers,
+    // cold compiler glue) proportional to their IR byte weight so linked
+    // objects cluster hot `.text` together while preserving parallel codegen
+    // balance.
     const SOLO_MIN_BYTES: usize = 768 * 1024;
     let mut solo: Vec<usize> = Vec::new();
     let mut heavy: Vec<usize> = Vec::new();
@@ -89,33 +91,110 @@ pub fn split_opts(module: &str, n: usize, import_bodies: bool) -> Vec<String> {
     }
     // Any overflow mega-functions beyond `max_solo` join `heavy`.
     heavy.extend(solo.into_iter().skip(max_solo));
-    let balance_light = max_solo > 0 || !heavy.is_empty();
-    if !heavy.is_empty() {
-        heavy.sort_unstable_by(|&a, &b| {
-            items[b].text.len().cmp(&items[a].text.len()).then_with(|| items[a].name.cmp(items[b].name))
-        });
-        for idx in heavy {
-            let target = (shared_start..n)
-                .min_by_key(|&c| chunk_bytes[c])
-                .unwrap_or(shared_start);
+    if shared_n >= 3 {
+        let mut light_funcs: Vec<usize> = Vec::new();
+        let mut light_globals: Vec<usize> = Vec::new();
+        for idx in light {
+            if items[idx].func {
+                light_funcs.push(idx);
+            } else {
+                light_globals.push(idx);
+            }
+        }
+        let mut tier_bytes = [0usize; 3];
+        let mut tier_counts = [0usize; 3];
+        for &idx in heavy.iter().chain(light_funcs.iter()) {
+            let tier = func_tier(items[idx].name);
+            tier_bytes[tier] += items[idx].text.len();
+            tier_counts[tier] += 1;
+        }
+        let tier_ranges = partition_tier_shards(shared_start, shared_n, tier_bytes, tier_counts);
+        if !heavy.is_empty() {
+            heavy.sort_unstable_by(|&a, &b| {
+                items[b]
+                    .text
+                    .len()
+                    .cmp(&items[a].text.len())
+                    .then_with(|| items[a].name.cmp(items[b].name))
+            });
+            for idx in heavy {
+                let tier = func_tier(items[idx].name);
+                let range = &tier_ranges[tier];
+                let target = (range.start..range.end)
+                    .min_by_key(|&c| chunk_bytes[c])
+                    .unwrap_or(shared_start);
+                items[idx].chunk = target;
+                chunk_bytes[target] += items[idx].text.len();
+            }
+        }
+        let tier_avg = [
+            tier_bytes[0].div_ceil(tier_ranges[0].len().max(1)),
+            tier_bytes[1].div_ceil(tier_ranges[1].len().max(1)),
+            tier_bytes[2].div_ceil(tier_ranges[2].len().max(1)),
+        ];
+        for idx in light_funcs {
+            let tier = func_tier(items[idx].name);
+            let range = &tier_ranges[tier];
+            let width = range.len().max(1);
+            let pref = range.start + ((fnv(items[idx].name) as usize) % width);
+            let target = if chunk_bytes[pref] < tier_avg[tier] {
+                pref
+            } else {
+                (range.start..range.end)
+                    .min_by_key(|&c| chunk_bytes[c])
+                    .unwrap_or(pref)
+            };
             items[idx].chunk = target;
             chunk_bytes[target] += items[idx].text.len();
         }
-    }
-    let shared_total: usize = light.iter().map(|&i| items[i].text.len()).sum::<usize>()
-        + chunk_bytes[shared_start..].iter().sum::<usize>();
-    let avg_bytes = shared_total.div_ceil(shared_n.max(1));
-    for idx in light {
-        let pref = shared_start + ((fnv(items[idx].name) as usize) % shared_n.max(1));
-        let target = if !balance_light || chunk_bytes[pref] < avg_bytes {
-            pref
-        } else {
-            (shared_start..n)
-                .min_by_key(|&c| chunk_bytes[c])
-                .unwrap_or(pref)
-        };
-        items[idx].chunk = target;
-        chunk_bytes[target] += items[idx].text.len();
+        let shared_total: usize = light_globals.iter().map(|&i| items[i].text.len()).sum::<usize>()
+            + chunk_bytes[shared_start..].iter().sum::<usize>();
+        let avg_bytes = shared_total.div_ceil(shared_n.max(1));
+        for idx in light_globals {
+            let pref = shared_start + ((fnv(items[idx].name) as usize) % shared_n.max(1));
+            let target = if chunk_bytes[pref] < avg_bytes {
+                pref
+            } else {
+                (shared_start..n)
+                    .min_by_key(|&c| chunk_bytes[c])
+                    .unwrap_or(pref)
+            };
+            items[idx].chunk = target;
+            chunk_bytes[target] += items[idx].text.len();
+        }
+    } else {
+        let balance_light = max_solo > 0 || !heavy.is_empty();
+        if !heavy.is_empty() {
+            heavy.sort_unstable_by(|&a, &b| {
+                items[b]
+                    .text
+                    .len()
+                    .cmp(&items[a].text.len())
+                    .then_with(|| items[a].name.cmp(items[b].name))
+            });
+            for idx in heavy {
+                let target = (shared_start..n)
+                    .min_by_key(|&c| chunk_bytes[c])
+                    .unwrap_or(shared_start);
+                items[idx].chunk = target;
+                chunk_bytes[target] += items[idx].text.len();
+            }
+        }
+        let shared_total: usize = light.iter().map(|&i| items[i].text.len()).sum::<usize>()
+            + chunk_bytes[shared_start..].iter().sum::<usize>();
+        let avg_bytes = shared_total.div_ceil(shared_n.max(1));
+        for idx in light {
+            let pref = shared_start + ((fnv(items[idx].name) as usize) % shared_n.max(1));
+            let target = if !balance_light || chunk_bytes[pref] < avg_bytes {
+                pref
+            } else {
+                (shared_start..n)
+                    .min_by_key(|&c| chunk_bytes[c])
+                    .unwrap_or(pref)
+            };
+            items[idx].chunk = target;
+            chunk_bytes[target] += items[idx].text.len();
+        }
     }
     // An alias must name a definition in its own module, never a declaration.
     let homes: HashMap<_, _> = items.iter().map(|item| (item.name, item.chunk)).collect();
@@ -540,6 +619,87 @@ fn type_of(s: &str) -> &str {
     s
 }
 
+/// Classifies a function symbol into a locality tier (0 = hot, 1 = warm, 2 = cold).
+fn func_tier(name: &str) -> usize {
+    if (name.starts_with("ts.init.")
+        && name != "ts.init.file.0"
+        && !name.starts_with("ts.init.file.0."))
+        || (name.starts_with("ts.fnadapt.") && !name.contains(".spec."))
+        || name.starts_with("ts.crel.")
+        || name.starts_with("ts.trace.")
+        || name.starts_with("ts.clone.")
+        || name.starts_with("ts.iface.desc.")
+        || (name.starts_with("ts.view.") && name.ends_with(".slow"))
+        || (name.starts_with("ts.drop.")
+            && name != "ts.drop.Unknown"
+            && !name.starts_with("ts.drop.Unknown.")
+            && !name.starts_with("ts.drop.C."))
+    {
+        2
+    } else if name.starts_with("ts.unknown.layout.")
+        || name.starts_with("ts.property.")
+        || name.starts_with("ts.any.")
+        || name.starts_with("ts.fn.to_erased.")
+        || name.starts_with("ts.dynamic.")
+        || name.starts_with("ts.described.")
+        || name.starts_with("ts.unbox.fn.")
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Partitions `shared_n` shards starting at `shared_start` into three contiguous
+/// ranges for Tier 0, Tier 1, and Tier 2 proportional to each tier's byte weight.
+fn partition_tier_shards(
+    shared_start: usize,
+    shared_n: usize,
+    tier_bytes: [usize; 3],
+    tier_counts: [usize; 3],
+) -> [std::ops::Range<usize>; 3] {
+    let mut k = [0usize; 3];
+    let mut rem = shared_n;
+    for (kt, &count) in k.iter_mut().zip(&tier_counts) {
+        if count > 0 && rem > 0 {
+            *kt = 1;
+            rem -= 1;
+        }
+    }
+    while rem > 0 {
+        // Assign each extra shard to the active tier with the highest average
+        // bytes per shard that still has more functions than shards.
+        let mut best: Option<usize> = None;
+        for (t, &kt) in k.iter().enumerate() {
+            if kt == 0 || kt >= tier_counts[t] {
+                continue;
+            }
+            best = match best {
+                None => Some(t),
+                Some(b) => {
+                    let lhs = (tier_bytes[t] as u128) * (k[b] as u128);
+                    let rhs = (tier_bytes[b] as u128) * (kt as u128);
+                    if lhs > rhs { Some(t) } else { Some(b) }
+                }
+            };
+        }
+        if let Some(t) = best {
+            k[t] += 1;
+            rem -= 1;
+        } else {
+            let fallback = k.iter().rposition(|&kt| kt > 0).unwrap_or(0);
+            k[fallback] += rem;
+            rem = 0;
+        }
+    }
+    let s0 = shared_start;
+    let s1 = s0 + k[0];
+    let s2 = s1 + k[1];
+    let s3 = s2 + k[2];
+    debug_assert_eq!(s3, shared_start + shared_n);
+    [s0..s1, s1..s2, s2..s3]
+}
+
 /// FNV-1a, which needs a name and not a guarantee: what it decides is which
 /// piece a body lands in, and every piece is compiled the same way.
 fn fnv(s: &str) -> u64 {
@@ -678,5 +838,169 @@ mod tests {
         let item = Item { name: "Salama", text: &text, chunk: 0, func: true };
         let empty = parse_attr_groups("");
         assert_eq!(import_cost(&item, &empty).unwrap().instructions, 2);
+    }
+
+    #[test]
+    fn hot_warm_cold_tiers_separate_into_disjoint_shard_ranges() {
+        use std::fmt::Write;
+
+        assert_eq!(func_tier("lambda.loop$0"), 0);
+        assert_eq!(func_tier("vt.m.12"), 0);
+        assert_eq!(func_tier("ts.drop.Unknown"), 0);
+        assert_eq!(func_tier("ts.drop.C.ExitPrimitive$0"), 0);
+        assert_eq!(func_tier("ts.view.foo.fast"), 0);
+        assert_eq!(func_tier("ts.property.get"), 1);
+        assert_eq!(func_tier("ts.unknown.layout.0"), 1);
+        assert_eq!(func_tier("ts.init.main"), 2);
+        assert_eq!(func_tier("ts.fnadapt.3"), 2);
+        assert_eq!(func_tier("ts.trace.Obj$0"), 2);
+        assert_eq!(func_tier("ts.view.foo.slow"), 2);
+        assert_eq!(func_tier("ts.drop.Obj$0"), 2);
+
+        let mut text = String::new();
+        let mut hot_names: Vec<String> = Vec::new();
+        let mut warm_names: Vec<String> = Vec::new();
+        let mut cold_names: Vec<String> = Vec::new();
+
+        text.push_str(
+            "@tbl = internal unnamed_addr constant { ptr, [1 x ptr] } zeroinitializer, align 8\n\
+             @tbl_alias = internal unnamed_addr alias [1 x ptr], getelementptr inbounds ({ ptr, [1 x ptr] }, ptr @tbl, i32 0, i32 1)\n",
+        );
+
+        let pad = "  %p = add i64 1, 2\n".repeat(10);
+        for i in 0..8 {
+            let n = format!("lambda.hot_{i}");
+            text.push_str(&function(&n, "", &pad));
+            hot_names.push(n);
+        }
+        for i in 0..4 {
+            let n = format!("vt.m.{i}");
+            text.push_str(&function(&n, "", &pad));
+            hot_names.push(n);
+        }
+        for extra in ["ts.drop.Unknown", "ts.drop.C.ExitPrimitive$0", "ts.Foo.bar", "main"] {
+            let body = if extra == "main" {
+                "  %slot = load ptr, ptr @tbl_alias\n"
+            } else {
+                &pad
+            };
+            text.push_str(&function(extra, "", body));
+            hot_names.push(extra.to_string());
+        }
+
+        let mut heavy_body = String::new();
+        for i in 0..1600 {
+            writeln!(heavy_body, "  %h{i} = add i64 1, 2").unwrap();
+        }
+        assert!(heavy_body.len() > 32 * 1024);
+        text.push_str(&function("lambda.heavy_hot", "", &heavy_body));
+        hot_names.push("lambda.heavy_hot".to_string());
+
+        for i in 0..4 {
+            let n = format!("ts.unknown.layout.{i}");
+            text.push_str(&function(&n, "", &pad));
+            warm_names.push(n);
+        }
+        for extra in [
+            "ts.property.get",
+            "ts.any.call",
+            "ts.fn.to_erased.0",
+            "ts.dynamic.get",
+            "ts.described.get",
+            "ts.unbox.fn.0",
+        ] {
+            text.push_str(&function(extra, "", &pad));
+            warm_names.push(extra.to_string());
+        }
+
+        for i in 0..6 {
+            let n = format!("ts.init.{i}");
+            text.push_str(&function(&n, "", &pad));
+            cold_names.push(n);
+        }
+        for i in 0..6 {
+            let n = format!("ts.fnadapt.{i}");
+            text.push_str(&function(&n, "", &pad));
+            cold_names.push(n);
+        }
+        for i in 0..4 {
+            let n = format!("ts.trace.{i}");
+            text.push_str(&function(&n, "", &pad));
+            cold_names.push(n);
+        }
+        for extra in [
+            "ts.crel.0",
+            "ts.clone.0",
+            "ts.iface.desc.0",
+            "ts.view.foo.slow",
+            "ts.drop.Obj$0",
+        ] {
+            text.push_str(&function(extra, "", &pad));
+            cold_names.push(extra.to_string());
+        }
+        text.push_str(&function("ts.fnadapt.heavy_cold", "", &heavy_body));
+        cold_names.push("ts.fnadapt.heavy_cold".to_string());
+
+        let pieces = split(&text, 6);
+        assert_eq!(pieces.len(), 6);
+        assert_eq!(pieces, split(&text, 6));
+
+        let owner_of = |sym: &str| -> usize {
+            let needle = format!("@{sym}(");
+            let owners: Vec<usize> = pieces
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    p.lines()
+                        .any(|line| {
+                            line.starts_with("define ")
+                                && !line.starts_with("define available_externally ")
+                                && line.contains(&needle)
+                        })
+                        .then_some(i)
+                })
+                .collect();
+            assert_eq!(owners.len(), 1, "symbol {sym} should be defined in exactly one shard");
+            owners[0]
+        };
+
+        let hot_chunks: Vec<usize> = hot_names.iter().map(|n| owner_of(n)).collect();
+        let warm_chunks: Vec<usize> = warm_names.iter().map(|n| owner_of(n)).collect();
+        let cold_chunks: Vec<usize> = cold_names.iter().map(|n| owner_of(n)).collect();
+
+        let hot_max = *hot_chunks.iter().max().unwrap();
+        let warm_min = *warm_chunks.iter().min().unwrap();
+        let warm_max = *warm_chunks.iter().max().unwrap();
+        let cold_min = *cold_chunks.iter().min().unwrap();
+
+        assert!(
+            hot_max < warm_min && warm_max < cold_min,
+            "tiers must occupy disjoint ascending shard ranges: hot_max={hot_max}, warm={warm_min}..={warm_max}, cold_min={cold_min}"
+        );
+
+        let tbl_owner = pieces
+            .iter()
+            .position(|p| p.contains("@tbl = ") && !p.contains("@tbl = external"))
+            .unwrap();
+        let alias_owner = pieces
+            .iter()
+            .position(|p| p.contains("@tbl_alias = ") && p.contains(" alias "))
+            .unwrap();
+        assert_eq!(tbl_owner, alias_owner);
+
+        let mut balanced = String::new();
+        for i in 0..24 {
+            balanced.push_str(&function(&format!("lambda.b_{i}"), "", &pad));
+            balanced.push_str(&function(&format!("ts.property.b_{i}"), "", &pad));
+            balanced.push_str(&function(&format!("ts.fnadapt.b_{i}"), "", &pad));
+        }
+        let bpieces = split(&balanced, 6);
+        assert_eq!(bpieces.len(), 6);
+        let min_len = bpieces.iter().map(String::len).min().unwrap();
+        let max_len = bpieces.iter().map(String::len).max().unwrap();
+        assert!(
+            max_len <= min_len * 2,
+            "balanced workload shards should stay within 2x size: min={min_len}, max={max_len}"
+        );
     }
 }

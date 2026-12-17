@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod build;
+pub mod compact;
 pub mod compilation;
 pub mod coro;
 pub mod devirt;

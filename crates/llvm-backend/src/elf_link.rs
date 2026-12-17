@@ -450,6 +450,8 @@ pub fn link_elf_executable(spec: &ElfLinkSpec<'_>) -> Result<(), String> {
         args.push("--as-needed".into());
         args.push("-z".into());
         args.push("noseparate-code".into());
+        args.push("-z".into());
+        args.push("keep-text-section-prefix".into());
     }
     if spec.icf_safe {
         args.push("--icf=safe".into());

@@ -530,7 +530,7 @@ __attribute__((noinline, cold)) static void sweep_dead_roots(struct Collector *k
   const size_t n = k->roots_len;
   TsCounted **const roots = k->roots;
   for (size_t i = 0; i < n; i++) {
-    if (i + 8 < n) __builtin_prefetch(roots[i + 8], 0, 0);
+    if (i + 8 < n) __builtin_prefetch(roots[i + 8], 1, 3);
     TsCounted *h = roots[i];
     const uint32_t kind = (uint32_t)h->kind;
     if ((kind & TS_COLOUR_MASK) == TS_BLACK && h->rc == 0) {

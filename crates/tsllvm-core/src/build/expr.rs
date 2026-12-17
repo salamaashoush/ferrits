@@ -4720,52 +4720,137 @@ impl<'a> Builder<'a> {
         let value = Operand::Copy(Place::Local(input));
         let out = self.temp(erased_ty.clone(), Repr::F64);
         let join = self.fresh();
+        let default = self.fresh();
         let use_all = !self.defer_witnesses
             || self.live_descs_filter.is_none()
             || self.erased_fn_all.contains(name);
-        let built = self.desc_switch(
-            &value,
-            Some(&Ty::Unknown),
-            join,
-            |b, ty| {
+
+        let tag = self.into_temp(RValue::SumTag(value.clone()), Ty::Num, Repr::Int);
+        let boxed = Operand::Const(Const::Int(i64::from(self.desc_tag(&Ty::Unknown))));
+        let is = self.into_temp(RValue::Binary(BinOp::Eq, tag, boxed), Ty::Bool, Repr::Int);
+        let present = self.into_temp(
+            RValue::Binary(BinOp::Ne, value.clone(), Operand::Const(Const::Null)),
+            Ty::Bool,
+            Repr::Int,
+        );
+        let both = self.into_temp(RValue::Binary(BinOp::BitAnd, is, present), Ty::Bool, Repr::Int);
+        let read = self.fresh();
+        self.terminate(Term::If { cond: both, then: read, else_: default });
+        self.start(read);
+
+        let id = self.into_temp(RValue::DescId(value.clone()), Ty::Num, Repr::Int);
+        let matched: Vec<(i64, Ty)> = self
+            .live_described_ids()
+            .filter(|(_, ty)| {
                 let Ty::Fn(sig) = ty else { return false };
-                if !use_all && !b.erased_fn_sources.get(name).is_some_and(|s| s.contains(ty)) {
+                if !use_all && !self.erased_fn_sources.get(name).is_some_and(|s| s.contains(ty)) {
                     return false;
                 }
-                if !b.can_erase_fn(sig) {
+                if !self.can_erase_fn(sig) {
                     return false;
                 }
                 fixed_spec.is_none() || !sig.rest
-            },
-            |b, got, ty| {
-                let Ty::Fn(sig) = ty else { return Ok(()) };
-                let rv = if crate::ty::fn_abi_same(sig, &erased_sig, b.a.target) {
-                    RValue::Use(got)
-                } else {
-                    b.fn_adapter(
-                        RValue::Use(got),
-                        (**sig).clone(),
-                        erased_sig.clone(),
-                        &erased_ty,
-                        Repr::F64,
-                    )
-                    .0
-                };
-                b.emit(StmtKind::Assign(Place::Local(out), rv));
-                Ok(())
-            },
+            })
+            .map(|(i, ty)| (i, ty.clone()))
+            .collect();
+
+        // Share one identity block across all ABI-compatible / elided function
+        // descriptors, and one block per distinct canonical adapter key, so
+        // `ts.fn.to_erased.*` does not duplicate `SumGet` + `RValue::Closure`
+        // for every source signature that resolves to the same adapter.
+        type AdapterKey = (
+            crate::ty::FnTy,
+            crate::ty::FnTy,
+            usize,
+            usize,
+            Option<Ty>,
+            Option<Ty>,
         );
-        if built.is_ok() {
-            let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
-            self.emit(StmtKind::Eval(refuse));
-            self.terminate(Term::Unreachable);
-            self.start(join);
-            self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
+        let mut arms: Vec<(Const, BlockId)> = Vec::with_capacity(matched.len());
+        let mut identity_bb: Option<BlockId> = None;
+        let mut adapter_blocks: HashMap<AdapterKey, BlockId> = HashMap::default();
+        let mut adapter_plan: Vec<(BlockId, Ty)> = Vec::new();
+        for (id_val, ty) in matched {
+            let is_identity = match &ty {
+                Ty::Fn(sig) => {
+                    crate::ty::fn_abi_same(sig, &erased_sig, self.a.target)
+                        || self.try_elide_fn_adapter(sig, &erased_sig)
+                }
+                _ => continue,
+            };
+            if is_identity {
+                let bb = *identity_bb.get_or_insert_with(|| self.fresh());
+                arms.push((Const::Int(id_val), bb));
+            } else {
+                let key: AdapterKey = {
+                    let Ty::Fn(sig) = &ty else { unreachable!("matched fn desc") };
+                    let (src_key, dst_key) = if sig.construct || erased_sig.construct {
+                        ((**sig).clone(), erased_sig.clone())
+                    } else {
+                        (Self::canonical_fn_key(sig, true), Self::canonical_fn_key(&erased_sig, true))
+                    };
+                    let min_src = src_key.min_args;
+                    let min_dst = dst_key.min_args;
+                    let this_src = src_key.this_param.as_deref().cloned();
+                    let this_dst = dst_key.this_param.as_deref().cloned();
+                    (src_key, dst_key, min_src, min_dst, this_src, this_dst)
+                };
+                let bb = match adapter_blocks.get(&key) {
+                    Some(&bb) => bb,
+                    None => {
+                        let bb = self.fresh();
+                        adapter_blocks.insert(key, bb);
+                        adapter_plan.push((bb, ty));
+                        bb
+                    }
+                };
+                arms.push((Const::Int(id_val), bb));
+            }
         }
+        self.terminate(Term::Switch { scrutinee: id, arms, default });
+
+        if let Some(bb) = identity_bb {
+            self.start(bb);
+            let raw = RValue::SumGet {
+                value: value.clone(),
+                ty: erased_ty.clone(),
+                slot: crate::ty::SumSlot::Desc,
+            };
+            let raw = self.into_temp(raw, erased_ty.clone(), Repr::F64);
+            self.emit(StmtKind::Assign(Place::Local(out), RValue::Use(raw)));
+            self.terminate(Term::Goto(join));
+        }
+        for (bb, ty) in adapter_plan {
+            self.start(bb);
+            let raw = RValue::SumGet {
+                value: value.clone(),
+                ty: ty.clone(),
+                slot: crate::ty::SumSlot::Desc,
+            };
+            let raw = self.into_temp(raw, ty.clone(), Repr::F64);
+            let Ty::Fn(sig) = &ty else { unreachable!("matched fn desc") };
+            let rv = self
+                .fn_adapter(
+                    RValue::Use(raw),
+                    (**sig).clone(),
+                    erased_sig.clone(),
+                    &erased_ty,
+                    Repr::F64,
+                )
+                .0;
+            self.emit(StmtKind::Assign(Place::Local(out), rv));
+            self.terminate(Term::Goto(join));
+        }
+
+        self.start(default);
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        self.start(join);
+        self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
         self.unwind_entry = saved_unwind_entry;
         self.swap_in(saved);
-        built?;
         Ok(body)
     }
 
