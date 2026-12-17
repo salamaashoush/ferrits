@@ -139,6 +139,11 @@ impl<'a> Builder<'a> {
         let held = self.a.data_member(&receiver, &field.name)
             .or_else(|| matches!(receiver.inner(), Ty::Fn(_) | Ty::Unknown).then_some(Ty::Unknown))
             .or_else(|| {
+                (matches!(receiver.inner(), Ty::Iface(_))
+                    && self.a.bound_method(&receiver, &field.name).is_none())
+                .then_some(Ty::Unknown)
+            })
+            .or_else(|| {
                 (operation == 0
                     && (matches!(receiver.inner(), Ty::Dict(_))
                         || matches!(
@@ -1099,6 +1104,7 @@ impl<'a> Builder<'a> {
         if held.is_none()
             && access == PropertyAccess::Write
             && self.rest_receiver(&receiver).is_none()
+            && !matches!(receiver.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some())
             && !matches!(receiver.inner(), Ty::Dict(_))
         {
             return;
@@ -1133,6 +1139,11 @@ impl<'a> Builder<'a> {
                 let kind = match (held.as_ref(), self.rest_receiver(&receiver)) {
                     (Some(_), _) => 0u8,
                     (None, Some(_)) => 1u8,
+                    (None, None)
+                        if matches!(receiver.inner(), Ty::Class(c) if crate::infer::class_rest_slot(self.a, c).is_some()) =>
+                    {
+                        2u8
+                    }
                     (None, None) if matches!(receiver.inner(), Ty::Dict(_)) => 3u8,
                     (None, None) => return,
                 };
@@ -1150,6 +1161,10 @@ impl<'a> Builder<'a> {
                     1 => {
                         let shape = self.rest_receiver(&receiver).expect("rest shape");
                         self.witness_rest_setter(&shared, &receiver, shape, &member, &Ty::Unknown)
+                    }
+                    2 => {
+                        let Ty::Class(c) = receiver.inner().clone() else { unreachable!() };
+                        self.witness_class_rest_setter(&shared, &receiver, &c, &member, &Ty::Unknown)
                     }
                     3 => self.witness_record_setter(&shared, &receiver, &member, &Ty::Unknown),
                     _ => unreachable!(),

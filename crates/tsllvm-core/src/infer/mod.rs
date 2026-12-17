@@ -8099,16 +8099,35 @@ fn finish_analyze<'a>(mut inf: Infer<'a>, strict_f64: bool) -> Result<Analysis, 
             loop {
                 let before_s = view_sources.len();
                 let before_c = view_classes.len();
+                let mut rev_sources: HashMap<u32, Vec<u32>> = HashMap::default();
+                for &(from, to) in view_sources.iter() {
+                    rev_sources.entry(to).or_default().push(from);
+                }
+                for &(from, to) in &raw_widened {
+                    rev_sources.entry(to).or_default().push(from);
+                }
                 let mut add_sources: Vec<(u32, u32)> = Vec::new();
                 let mut add_classes: Vec<(String, u32)> = Vec::new();
                 for &(ti, merged) in &active_merges {
+                    let mut ancestors: HashSet<u32> = HashSet::default();
+                    let mut stack = vec![ti];
+                    ancestors.insert(ti);
+                    while let Some(cur) = stack.pop() {
+                        if let Some(prevs) = rev_sources.get(&cur) {
+                            for &p in prevs {
+                                if ancestors.insert(p) {
+                                    stack.push(p);
+                                }
+                            }
+                        }
+                    }
                     for &(from, to) in view_sources.iter() {
                         if to == ti {
                             add_sources.push((from, merged));
                         }
                     }
                     for (cls, to) in view_classes.iter() {
-                        if *to == ti {
+                        if ancestors.contains(to) {
                             add_classes.push((cls.clone(), merged));
                             opened_classes.insert((cls.clone(), ti, merged));
                         }
@@ -8567,7 +8586,11 @@ fn push_described_collapsed(
         out.push(Ty::Shape(i));
         if let Some(froms) = sources_by_to.get(&i) {
             for &from in froms {
-                out.push(Ty::Shape(from));
+                if viewed.contains(&from) {
+                    out.push(Ty::Iface(from));
+                } else {
+                    out.push(Ty::Shape(from));
+                }
             }
         }
         if let Some(classes) = classes_by_to.get(&i) {

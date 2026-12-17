@@ -617,6 +617,25 @@ impl<'a> Builder<'a> {
             let key = Operand::Const(Const::Str(self.intern(&field)));
             self.dict_set(d.clone(), key, cell);
         }
+        if crate::infer::class_rest_slot(self.a, class).is_some()
+            && let Ok(rest) = self.class_rest_of(&object, class)
+        {
+            let has = self.into_temp(
+                RValue::Binary(BinOp::Ne, rest.clone(), Operand::Const(Const::Undef)),
+                Ty::Bool,
+                Repr::Int,
+            );
+            let (copy, skip) = (self.fresh(), self.fresh());
+            self.terminate(Term::If { cond: has, then: copy, else_: skip });
+            self.start(copy);
+            let (rv, _, _) =
+                self.convert(RValue::Use(rest), crate::infer::rest_ty(), Repr::F64, record, Repr::F64);
+            let rest_dict = self.into_temp(rv, record.clone(), Repr::F64);
+            let ext = self.rt_call("ts_map_extend", vec![d.clone(), rest_dict], Ty::Void, Repr::Int);
+            self.emit(StmtKind::Eval(ext));
+            self.terminate(Term::Goto(skip));
+            self.start(skip);
+        }
         let (rv, _, _) = self.convert(RValue::Use(d), record.clone(), Repr::F64, held, Repr::F64);
         let out = self.into_temp(rv, held.clone(), Repr::F64);
         self.terminate(Term::Return(Some(out)));

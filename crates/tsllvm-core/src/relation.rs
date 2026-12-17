@@ -1293,14 +1293,26 @@ impl TypeRelation<'_> {
             // made from something, and `View | undefined` into a `View` was
             // accepted and then called through the null pointer.
             (g, Ty::Iface(i)) if !matches!(g, Ty::Undef | Ty::Null | Ty::Never | Ty::Described) && g.nullish().is_none() => {
-                self.same_iface(g, *i)
+                let ok = self.same_iface(g, *i)
                     || self.satisfies(g, *i)
                     || (self.js_erased
                         && match g.inner() {
                             Ty::Shape(a) | Ty::Iface(a) => self.js_iface_downcast(*a, *i),
                             Ty::Class(c) => self.js_class_to_iface_downcast(c, *i),
                             _ => false,
-                        })
+                        });
+                if ok && !self.type_level {
+                    match g.inner() {
+                        Ty::Shape(a) | Ty::Iface(a) if *a != *i => {
+                            self.a.view_sources.write().unwrap().insert((*a, *i));
+                        }
+                        Ty::Class(c) => {
+                            self.a.view_classes.write().unwrap().insert((c.clone(), *i));
+                        }
+                        _ => {}
+                    }
+                }
+                ok
             }
             // A layout that begins with another layout is one of them, the
             // way a subclass is its base: the fields it shares are at the
@@ -1961,7 +1973,7 @@ impl TypeRelation<'_> {
         }
         self.viewed.borrow_mut().insert(b);
         match got.inner() {
-            Ty::Shape(from) if !self.type_level => {
+            Ty::Shape(from) | Ty::Iface(from) if !self.type_level && *from != b => {
                 self.a.view_sources.write().unwrap().insert((*from, b));
             }
             Ty::Class(class) if !self.type_level => {
