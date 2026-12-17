@@ -4836,7 +4836,7 @@ impl<'a> Builder<'a> {
         self.class_fits_js_view_seen(cls, view, &mut seen)
     }
 
-    fn class_directly_fits_js_view(&self, cls: &Ty, view: u32) -> bool {
+    pub(in crate::build) fn class_directly_fits_js_view(&self, cls: &Ty, view: u32) -> bool {
         let mut seen = HashSet::default();
         self.class_directly_fits_js_view_seen(cls, view, &mut seen)
     }
@@ -6778,28 +6778,31 @@ impl<'a> Builder<'a> {
         wr: Repr,
     ) -> (RValue, Ty, Repr) {
         let value = self.materialise(rv, ty.clone(), repr);
+        // In Phase 2 every `Ty::Iface` value is view-independent (`TS_OBJ_PLAIN`
+        // or `TS_OBJ_DESC`), so any `Iface(from) -> Iface(shape)` flows directly
+        // via 0-instruction `RValue::Recast` (or `ViewOf` for aliased views)
+        // and `view_flows` propagates every live concrete receiver from `from`
+        // into `shape` without ever registering a nested `vt.<shape>.iface_<from>`.
+        if let Ty::Iface(from) = ty.inner() {
+            let from = *from;
+            if from == shape {
+                return (RValue::Use(value), want.clone(), wr);
+            }
+            self.view_flows.insert((from, shape));
+            self.recast_pairs.insert((from, shape), String::new());
+            if self.a.aliased_views.read().unwrap().contains(&from) {
+                self.always_active_flows.insert((from, shape));
+                self.ensure_views(shape);
+                return (RValue::ViewOf { value, view: shape }, want.clone(), wr);
+            }
+            return (RValue::Recast { value, from, to: shape }, want.clone(), wr);
+        }
         let vtable = format!(
             "vt.{}.{}",
             shape,
             crate::ty::sanitise_ty(&format!("{}", ty.inner()))
         );
         self.ensure_witness_table(&vtable, ty.inner(), shape);
-        // A view read as another is the object behind it read as that one:
-        // through the first view's table it would see only what that view
-        // names, and `(o as Wider).extra` read `undefined` where the object
-        // had it.
-        if let Ty::Iface(from) = &ty
-            && *from != shape
-        {
-            if self.a.aliased_views.read().unwrap().contains(from) {
-                self.ensure_views(shape);
-                return (RValue::ViewOf { value, view: shape }, want.clone(), wr);
-            }
-            if self.view_adds(*from, shape) {
-                self.recast_pairs.insert((*from, shape), vtable);
-                return (RValue::Recast { value, from: *from, to: shape }, want.clone(), wr);
-            }
-        }
         let unwrapped = crate::mir::is_unwrapped_iface_receiver(self.a, &ty);
         (RValue::IfaceNew { value, vtable, on_stack: false, unwrapped }, want.clone(), wr)
     }

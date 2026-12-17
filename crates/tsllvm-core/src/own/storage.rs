@@ -737,9 +737,11 @@ impl<'x, 'a> Walk<'x, 'a> {
                 vec![at]
             }
             // An unwrapped witness returns `o` directly (no `TsIface` wrapper
-            // allocation), so it aliases `o` rather than creating a new site
-            // and leaves `o` on the heap just like a wrapped witness.
-            RValue::IfaceNew { value: o, unwrapped: true, .. } => {
+            // An unwrapped `IfaceNew` or Phase-2 zero-instruction `Recast` is a
+            // direct pointer alias (no heap allocation), so it aliases `o` rather
+            // than creating a new site and leaves `o` on the heap.
+            RValue::IfaceNew { value: o, unwrapped: true, .. }
+            | RValue::Recast { value: o, .. } => {
                 let v = self.of(o);
                 self.leave(&v);
                 v
@@ -751,13 +753,11 @@ impl<'x, 'a> Walk<'x, 'a> {
                 self.leave(&v);
                 Vec::new()
             }
-            // A view or recast wraps `o` (or returns `o` on same-view hit): if
-            // the witness `at` escapes, `o` escapes via `hold(&v, &[at])`; if
-            // `o` is a same-frame local `IfaceNew`, `at` sits in `by_held[o]`
-            // so `alone(o)` stays false; if `o` is a callee `Param(i)` and `at`
-            // does not escape, the caller's `on_stack: true` persistent header
-            // (`rc == 0`) makes transient dup/drop inside the callee no-ops.
-            RValue::ViewOf { value: o, .. } | RValue::Recast { value: o, .. } => {
+            // A view wraps `o` (or returns `o` on same-view hit): if the witness
+            // `at` escapes, `o` escapes via `hold(&v, &[at])`; if `o` is a
+            // same-frame local `IfaceNew`, `at` sits in `by_held[o]` so `alone(o)`
+            // stays false.
+            RValue::ViewOf { value: o, .. } => {
                 let mut v = self.of(o);
                 self.hold(&v, &[at]);
                 v.push(at);
@@ -2540,8 +2540,7 @@ fn place(body: &Body, sums: &Summaries, outs: &HashMap<String, Out>, a: &LayoutV
                 | RValue::Tuple { on_stack: false, .. }
                 | RValue::New { on_stack: false, .. }
                 | RValue::Object { on_stack: false, .. }
-                | RValue::SumNew { slot: crate::ty::SumSlot::Desc, on_stack: false, .. }
-                | RValue::IfaceNew { on_stack: false, unwrapped: false, .. },
+                | RValue::SumNew { slot: crate::ty::SumSlot::Desc, on_stack: false, .. },
             ) => true,
             StmtKind::Assign(Place::Local(_), RValue::Call { func: Callee::Static(n), .. }) => {
                 outs.contains_key(n.trim_start_matches('@'))
@@ -2629,8 +2628,7 @@ fn place(body: &Body, sums: &Summaries, outs: &HashMap<String, Out>, a: &LayoutV
             }
             if let StmtKind::Assign(
                 Place::Local(_),
-                RValue::SumNew { slot: crate::ty::SumSlot::Desc, on_stack: false, .. }
-                | RValue::IfaceNew { on_stack: false, unwrapped: false, .. },
+                RValue::SumNew { slot: crate::ty::SumSlot::Desc, on_stack: false, .. },
             ) = &st.kind
                 && alone(Node::Site(b as BlockId, i))
             {
@@ -2702,8 +2700,7 @@ fn frame(k: &mut StmtKind) {
         | RValue::Object { on_stack, .. }
         | RValue::Array { on_stack, .. }
         | RValue::Tuple { on_stack, .. }
-        | RValue::SumNew { on_stack, .. }
-        | RValue::IfaceNew { on_stack, unwrapped: false, .. },
+        | RValue::SumNew { on_stack, .. },
     ) = k
     {
         *on_stack = true;
@@ -13250,12 +13247,13 @@ mod tests {
         let mut bodies = vec![lam, caller];
         run(&mut bodies, &analysis, &mut witnesses);
 
-        // `w` must be promoted to `on_stack: true`!
+        // In Phase 2, `IfaceNew { unwrapped: false }` is a 16-byte `TS_OBJ_DESC`
+        // fallback and is never promoted to `on_stack: true`.
         assert!(matches!(
             &bodies[1].blocks[0].stmts[0].kind,
             StmtKind::Assign(
                 Place::Local(dst),
-                RValue::IfaceNew { on_stack: true, .. }
+                RValue::IfaceNew { on_stack: false, .. }
             ) if *dst == w
         ));
     }

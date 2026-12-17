@@ -707,6 +707,8 @@ pub struct Builder<'a> {
     shared_vt_layouts: HashMap<(Ty, u32), String>,
     shared_vt_absent_entries: HashMap<(String, u8, Ty), String>,
     shared_vt_absent_props: HashMap<(String, u8, u32), String>,
+    shared_vt_refusals: HashMap<crate::ty::FnTy, String>,
+    shared_vt_prop_refusals: HashMap<(u8, u32), String>,
     /// Outlined `ts.unknown.add` and `ts.to_num.N` helpers so dynamic arithmetic
     /// never inlines a switch over every described type at each operator.
     unknown_adder: Option<String>,
@@ -873,6 +875,17 @@ pub struct Builder<'a> {
     /// Each view read as another, with the table that reads through the
     /// first view, which is the answer for an object that is not a layout.
     recast_pairs: std::collections::BTreeMap<(u32, u32), String>,
+    /// Directed view-to-view value flow edges `(from, to)` created by
+    /// `RValue::Recast`, elided `fn_adapter`s, and `ViewOf`.
+    pub view_flows: std::collections::BTreeSet<(u32, u32)>,
+    /// Subset of `view_flows` with no explicit `RValue::Recast` instruction in
+    /// MIR (e.g. elided `fn_adapter`s and `ViewOf`s), kept active whenever view
+    /// `from` has any live witness table.
+    always_active_flows: std::collections::BTreeSet<(u32, u32)>,
+    /// Witness table symbols created solely by transitive `view_flows`
+    /// propagation when `!recast_receiver_fits`; missing or incompatible slots
+    /// emit runtime refusal stubs instead of compile refusals.
+    forgiving_witnesses: HashSet<String>,
     /// What `ts.recast.<from>.<to>` chooses between, settled once every body
     /// is built: each of `from`'s tables over a layout, beside that layout's
     /// table for `to`, and the table for anything else.

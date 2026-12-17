@@ -125,33 +125,56 @@ type CrelDedupKey = Vec<(u64, Option<u32>, String)>;
 type LidRange = (u32, u32);
 type BoundLidGroup = (Option<String>, Vec<LidRange>);
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct BoundDescKey {
+    view: u32,
+    slot: u32,
+    ret_ll: String,
+    param_lls: Vec<String>,
+    default_val: String,
+}
+
+fn bound_desc_sym(key: &BoundDescKey) -> String {
+    let mut sig = String::new();
+    sig.push_str(&key.ret_ll);
+    sig.push('|');
+    for p in &key.param_lls {
+        sig.push_str(p);
+        sig.push(',');
+    }
+    sig.push('|');
+    sig.push_str(&key.default_val);
+    let h = fnv128_hex(sig.as_bytes());
+    format!("ts.iface.desc.{}.{}.{}", key.view, key.slot, &h[..8])
+}
+
 #[derive(Clone, Debug)]
 enum BoundDispatchPlan {
     /// Every surviving table for `(view, slot)` has `None` (or no tables exist).
     AlwaysNull,
-    /// Only wrapped `TS_OBJ_IFACE` receivers exist for `view`.
-    WrappedOnly { nullable: bool },
-    /// Tier 1: single static target across all unwrapped plain receivers, no wrapped receivers.
+    /// Only described `TS_OBJ_DESC` receivers exist for `view`.
+    DescOnly { desc_entries: Vec<(i64, String)> },
+    /// Tier 1: single static target across all unwrapped plain receivers, no described receivers.
     Monomorphic(String),
     /// Tier 2: oligomorphic inline chain of up to 4 target groups (with coalesced `[lo, hi]` `lid` ranges).
     Oligomorphic {
         groups: Vec<BoundLidGroup>,
-        has_wrapped: bool,
-        wrapped_nullable: bool,
+        has_desc: bool,
+        desc_entries: Vec<(i64, String)>,
     },
     /// Tier 3: dense flat rodata table (`max_lid - min_lid <= 256`).
     DenseTable {
         min_lid: u32,
         entries: Vec<Option<String>>,
         has_null: bool,
-        has_wrapped: bool,
-        wrapped_nullable: bool,
+        has_desc: bool,
+        desc_entries: Vec<(i64, String)>,
     },
     /// Tier 4: sparse (`max_lid - min_lid > 256`), dispatched via outlined `@ts.bound.lookup.{view}.{slot}`.
     SparseSwitch {
         entries: Vec<(u32, String)>,
-        has_wrapped: bool,
-        wrapped_nullable: bool,
+        has_desc: bool,
+        desc_entries: Vec<(i64, String)>,
     },
 }
 
@@ -171,6 +194,20 @@ fn coalesce_lid_ranges(sorted_lids: &[u32]) -> Vec<(u32, u32)> {
         ranges.push((lid, lid));
     }
     ranges
+}
+
+/// If `op` is a local carrying `Ty::Iface(view)` (possibly optional), returns
+/// `(view, is_opt, has_js_null)`.
+fn operand_iface_ty(b: &Body, op: &Operand) -> Option<(u32, bool, bool)> {
+    let local = op.local()?;
+    let ty = &b.locals[local as usize].ty;
+    if let Ty::Iface(view) = ty.inner() {
+        let is_opt = ty.is_opt();
+        let has_null = ty.nullish().is_some_and(|n| n.null);
+        Some((*view, is_opt, has_null))
+    } else {
+        None
+    }
 }
 
 /// Deterministic 128-bit FNV-1a digest as 32 lowercase hex digits, used for
@@ -252,10 +289,16 @@ pub struct Emitter<'a> {
     pub witnesses: Arc<std::collections::BTreeMap<String, crate::mir::WitnessTable>>,
     /// Precomputed 4-tier dispatch plan per `(view, slot)` for `Callee::Bound`.
     bound_plans: Arc<HashMap<(u32, u32), BoundDispatchPlan>>,
+    /// Views proven to carry exclusively unwrapped `TS_OBJ_PLAIN` receivers (no `TS_OBJ_DESC`).
+    view_plain_only: Arc<HashSet<u32>>,
     /// Tier 3 dense rodata dispatch tables `@vt.disp.{view}.{slot}.tbl` referenced by emitted bodies.
     bound_disp_tables: BTreeSet<(u32, u32)>,
     /// Tier 4 outlined sparse switch lookup functions `@ts.bound.lookup.{view}.{slot}` referenced by emitted bodies.
     bound_lookup_fns: BTreeSet<(u32, u32)>,
+    /// Cold outlined `TS_OBJ_DESC` dispatch helpers `@ts.iface.desc.{view}.{slot}.{h}` referenced by emitted bodies.
+    bound_desc_fns: BTreeSet<BoundDescKey>,
+    /// Persistent `rc == 0` rodata `TS_OBJ_DESC` singletons `@ts.iface.const.{did}` for `Ty::Undef` and `Ty::Module`.
+    iface_const_singletons: BTreeSet<i64>,
     /// Per view, the tables a value may be read through it with, by the
     /// number in its header: a layout's, or a view's for a witness over a
     /// witness. `ts.view.<shape>` switches over them. See `Builder::ensure_views`.
@@ -604,8 +647,11 @@ impl<'a> Emitter<'a> {
             cyclic: Arc::new(crate::own::cycles::Cyclic::default()),
             witnesses: Arc::new(std::collections::BTreeMap::new()),
             bound_plans: Arc::new(HashMap::default()),
+            view_plain_only: Arc::new(HashSet::default()),
             bound_disp_tables: BTreeSet::new(),
             bound_lookup_fns: BTreeSet::new(),
+            bound_desc_fns: BTreeSet::new(),
+            iface_const_singletons: BTreeSet::new(),
             views: Arc::new(std::collections::BTreeMap::new()),
             recasts: Arc::new(std::collections::BTreeMap::new()),
             live_classes: Arc::new(rustc_hash::FxHashSet::default()),
@@ -1013,7 +1059,6 @@ impl<'a> Emitter<'a> {
             None => shared_bodies,
         };
         self.precompute_descendants();
-        self.precompute_bound_slots();
         self.used_str_char_code_at = reaches_helper(bodies, |name| name == "ts_str_char_code_at");
         self.integer_returns = Arc::new(crate::integer::storage::returns(bodies));
         let mut narrow = HashMap::default();
@@ -1036,6 +1081,7 @@ impl<'a> Emitter<'a> {
         });
         self.starts_worker_by_value = reaches_helper(bodies, |n| n == "ts_worker_new_at");
         self.init_inline_desc_tables();
+        self.precompute_bound_slots();
         let desc_types = Arc::clone(&self.desc_types);
         let desc_ops: Vec<_> = desc_types.iter()
             .map(|ty| {
@@ -1252,17 +1298,9 @@ impl<'a> Emitter<'a> {
             m.push_str(&str_char_code_at_thunk());
         }
 
-        let witnesses = Arc::clone(&self.witnesses);
-        for (sym, table) in witnesses.as_ref() {
-            m.push_str(&self.witness_table(sym, table));
-        }
         let views = Arc::clone(&self.views);
         for (&view, arms) in views.as_ref() {
             m.push_str(&self.view_function(view, arms));
-        }
-        let recasts = Arc::clone(&self.recasts);
-        for (&(from, to), (arms, fallback)) in recasts.as_ref() {
-            m.push_str(&self.recast_function(from, to, arms, fallback));
         }
 
         // After the witness tables, because writing a traversal
@@ -1711,6 +1749,8 @@ impl<'a> Emitter<'a> {
             }
             let text = self.desc_drop_body();
             m.push_str(&text);
+            let hooks = self.iface_desc_hooks_body();
+            m.push_str(&hooks);
         }
 
         // The retains a tagged type needs, which is a switch on the tag: a
@@ -1757,13 +1797,22 @@ impl<'a> Emitter<'a> {
             m.push_str(&self.plain_clone_body());
         }
 
-        // Tier 3 dense rodata tables and Tier 4 outlined sparse switch lookups
-        // referenced by zero-wrapper `Callee::Bound` dispatch sites.
+        // Tier 3 dense rodata tables, Tier 4 outlined sparse switch lookups,
+        // cold `TS_OBJ_DESC` dispatch helpers, and rodata iface singletons.
         for (view, slot) in self.bound_disp_tables.clone() {
             m.push_str(&self.emit_bound_disp_table(view, slot));
         }
         for (view, slot) in self.bound_lookup_fns.clone() {
             m.push_str(&self.emit_bound_lookup_fn(view, slot));
+        }
+        for key in self.bound_desc_fns.clone() {
+            m.push_str(&self.emit_bound_desc_fn(&key));
+        }
+        for did in self.iface_const_singletons.clone() {
+            let _ = writeln!(
+                m,
+                "@ts.iface.const.{did} = private unnamed_addr constant {{ i32, i32, i64, ptr }} {{ i32 0, i32 {TS_OBJ_DESC}, i64 {did}, ptr null }}, align 16"
+            );
         }
 
         // Which layouts need no memo entry, settled here because every root is
@@ -2038,6 +2087,7 @@ impl<'a> Emitter<'a> {
         self.used_strings.clear();
         self.static_strings.clear();
         self.witnesses = Arc::new(Default::default());
+        self.view_plain_only = Arc::new(Default::default());
         self.views = Arc::new(Default::default());
         self.recasts = Arc::new(Default::default());
         self.live_bodies = Arc::new(Default::default());
@@ -2568,8 +2618,11 @@ impl<'a> Emitter<'a> {
             cyclic: Arc::clone(&self.cyclic),
             witnesses: Arc::clone(&self.witnesses),
             bound_plans: Arc::clone(&self.bound_plans),
+            view_plain_only: Arc::clone(&self.view_plain_only),
             bound_disp_tables: BTreeSet::new(),
             bound_lookup_fns: BTreeSet::new(),
+            bound_desc_fns: BTreeSet::new(),
+            iface_const_singletons: BTreeSet::new(),
             views: Arc::clone(&self.views),
             recasts: Arc::clone(&self.recasts),
             live_classes: Arc::clone(&self.live_classes),
@@ -2690,6 +2743,8 @@ impl<'a> Emitter<'a> {
         self.union_tables.extend(w.union_tables);
         self.bound_disp_tables.extend(w.bound_disp_tables);
         self.bound_lookup_fns.extend(w.bound_lookup_fns);
+        self.bound_desc_fns.extend(w.bound_desc_fns);
+        self.iface_const_singletons.extend(w.iface_const_singletons);
         self.order_maps.extend(w.order_maps);
         self.switch_tables.extend(w.switch_tables);
         self.rest_names.extend(w.rest_names);
@@ -3691,7 +3746,8 @@ impl<'a> Emitter<'a> {
             }
             // A witness in the frame: release what it carries without freeing
             // the witness itself.
-            if matches!(ty.inner(), Ty::Iface(_)) {
+            if let Ty::Iface(view) = ty.inner() {
+                let view = *view;
                 let (v, _) = self.operand(b, o);
                 let n = self.tmp;
                 let is_null = self.t();
@@ -3716,30 +3772,10 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("{fplain} = icmp eq i32 {ftag}, {TS_OBJ_PLAIN}"));
                 self.line_fmt(format_args!("br i1 {fplain}, label %fip{n}, label %fiw{n}"));
                 let _ = writeln!(self.body, "fip{n}:");
-                self.emit_iface_release(&v);
+                self.emit_iface_release(&v, Some(view));
                 self.line_fmt(format_args!("br label %fid{n}"));
                 let _ = writeln!(self.body, "fiw{n}:");
-                let data = self.t();
-                self.line_fmt(format_args!("{data} = load ptr, ptr {v}"));
-                let tp = self.t();
-                self.line_fmt(format_args!("{tp} = getelementptr inbounds %TsIface, ptr {v}, i32 0, i32 1"));
-                let vt = self.t();
-                self.line_fmt(format_args!("{vt} = load ptr, ptr {tp}"));
-                let ops = self.t();
-                self.line_fmt(format_args!("{ops} = load ptr, ptr {vt}"));
-                let no_ops = self.t();
-                self.line_fmt(format_args!("{no_ops} = icmp eq ptr {ops}, null"));
-                self.line_fmt(format_args!("br i1 {no_ops}, label %fid{n}, label %fio{n}"));
-                let _ = writeln!(self.body, "fio{n}:");
-                let dp = self.t();
-                self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsElemOps, ptr {ops}, i32 0, i32 1"));
-                let drop_fn = self.t();
-                self.line_fmt(format_args!("{drop_fn} = load ptr, ptr {dp}"));
-                let no_drop = self.t();
-                self.line_fmt(format_args!("{no_drop} = icmp eq ptr {drop_fn}, null"));
-                self.line_fmt(format_args!("br i1 {no_drop}, label %fid{n}, label %fic{n}"));
-                let _ = writeln!(self.body, "fic{n}:");
-                self.line_fmt(format_args!("call void {drop_fn}(ptr {data})"));
+                self.line_fmt(format_args!("call void @ts.desc.let_go(ptr {v})"));
                 self.line_fmt(format_args!("br label %fid{n}"));
                 let _ = writeln!(self.body, "fid{n}:");
                 return;
@@ -3795,21 +3831,60 @@ impl<'a> Emitter<'a> {
     /// arm names the table for reading that as this view. A witness of
     /// the view itself is answered as it is. Nothing found stops the
     /// program by name, `undefined` included.
+    /// Canonical descriptor type for a non-plain `Ty::Iface` receiver boxed in `TS_OBJ_DESC`.
+    fn iface_desc_ty(ty: &Ty) -> Ty {
+        match ty.inner() {
+            Ty::Any => Ty::Unknown,
+            other => other.clone(),
+        }
+    }
+
+    /// Whether every concrete value flowing into `Ty::Iface(view)` is guaranteed
+    /// to be an unwrapped `TS_OBJ_PLAIN` pointer (never a `TS_OBJ_DESC`).
+    fn view_is_plain_only(&self, view: u32) -> bool {
+        self.view_plain_only.contains(&view)
+    }
+
+    /// Persistent `rc == 0` rodata `TS_OBJ_DESC` singleton pointer for `Ty::Undef` / `Ty::Module`.
+    fn iface_const_singleton(&mut self, did: i64) -> String {
+        if did < 0 {
+            return "null".to_string();
+        }
+        self.iface_const_singletons.insert(did);
+        format!("getelementptr inbounds ({{ i32, i32, i64, ptr }}, ptr @ts.iface.const.{did}, i32 0, i32 2)")
+    }
+
+    /// The switch a method reads its `this` through: unwrapped `TS_OBJ_PLAIN`
+    /// layouts and compatible `TS_OBJ_DESC` boxes pass through with zero
+    /// allocation, `undefined` returns the rodata absent singleton, and tagged
+    /// `unknown` / `Record` values unwrap or box into a 16-byte `TS_OBJ_DESC`.
     fn view_function(&mut self, view: u32, arms: &[crate::mir::ViewArm]) -> String {
         self.rt_used("ts_alloc_raw");
         self.rt_used("ts_obj_dup");
         self.rt_used("ts_view_missing");
         self.rt_used("ts_iface_unwrap");
         let rec_sym = crate::mir::record_witness(view);
-        let has_rec = self.witnesses.contains_key(&rec_sym);
+        let rec_info = self
+            .witnesses
+            .get(&rec_sym)
+            .map(|t| {
+                let recv = Self::iface_desc_ty(&t.receiver);
+                (self.desc_id(&recv), recv)
+            })
+            .filter(|(id, _)| *id >= 0);
+        let has_rec = rec_info.is_some();
         if has_rec {
             self.rt_used("ts_map_dup");
         }
         let unk_sym = format!("vt.{view}.unknown");
-        let has_unk = self.witnesses.contains_key(&unk_sym);
-        let unk_dup = if has_unk { self.tagged_retain(&Ty::Unknown) } else { None };
-        let has_unk = has_unk && unk_dup.is_some();
-        let want_key = TS_OBJ_IFACE | ((view & 524287) << 8);
+        let has_unk_table = self.witnesses.contains_key(&unk_sym);
+        let unk_dup = if has_unk_table { self.tagged_retain(&Ty::Unknown) } else { None };
+        let unk_did = if has_unk_table { self.desc_id(&Ty::Unknown) } else { -1 };
+        let has_unk = has_unk_table && unk_dup.is_some() && unk_did >= 0;
+
+        let undef_did = self.desc_id(&Ty::Undef);
+        let absent_const = self.iface_const_singleton(undef_did);
+
         let mut unwrapped_lids: Vec<u32> = arms
             .iter()
             .filter(|arm| {
@@ -3820,36 +3895,82 @@ impl<'a> Emitter<'a> {
         unwrapped_lids.sort_unstable();
         unwrapped_lids.dedup();
         let plain_ranges = coalesce_lid_ranges(&unwrapped_lids);
-        let chk_body = if !plain_ranges.is_empty()
+
+        // Non-plain `TS_OBJ_DESC` ids accepted directly by `view` (excluding `Ty::Unknown`,
+        // which unwraps first so `TS_OBJ_DESC(Unknown(Foo))` recovers `Foo` if `view` has it).
+        let mut direct_desc_ids: Vec<i64> = Vec::new();
+        if undef_did >= 0 {
+            direct_desc_ids.push(undef_did);
+        }
+        for table in self.witnesses.values() {
+            if table.view == Some(view) && !table.unwrapped {
+                let recv = Self::iface_desc_ty(&table.receiver);
+                if matches!(recv, Ty::Iface(_) | Ty::Unknown) {
+                    continue;
+                }
+                let did = self.desc_id(&recv);
+                if did >= 0 {
+                    direct_desc_ids.push(did);
+                }
+            }
+        }
+        direct_desc_ids.sort_unstable();
+        direct_desc_ids.dedup();
+
+        let fast_wrapper = if !plain_ranges.is_empty()
             && plain_ranges.len() <= 3
             && plain_ranges.iter().all(|(lo, hi)| lo == hi)
         {
-            let mut s = format!(
-                "  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
+            let mut s = "  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
                  %k = load i32, ptr %kp\n  \
-                 %key = and i32 %k, 134217727\n  \
-                 %same0 = icmp eq i32 %key, {want_key}\n"
-            );
-            let mut acc = "%same0".to_string();
+                 %key = and i32 %k, 134217727\n"
+                .to_string();
+            let mut acc = String::new();
             for (i, &(lid, _)) in plain_ranges.iter().enumerate() {
                 let pkey = TS_OBJ_PLAIN | ((lid & 524287) << 8);
-                let idx = i + 1;
-                let _ = writeln!(s, "  %psame{idx} = icmp eq i32 %key, {pkey}");
-                let _ = writeln!(s, "  %any{idx} = or i1 {acc}, %psame{idx}");
-                acc = format!("%any{idx}");
+                let _ = writeln!(s, "  %psame{i} = icmp eq i32 %key, {pkey}");
+                if i == 0 {
+                    acc = "%psame0".to_string();
+                } else {
+                    let _ = writeln!(s, "  %any{i} = or i1 {acc}, %psame{i}");
+                    acc = format!("%any{i}");
+                }
             }
             let _ = writeln!(s, "  br i1 {acc}, label %hit, label %slow");
-            s
+            format!(
+                "\ndefine internal ptr @ts.view.{view}(ptr %p) alwaysinline #0 {{\n\
+                 entry:\n  \
+                 %pi = ptrtoint ptr %p to i64\n  \
+                 %nz = icmp ne i64 %pi, 0\n  \
+                 %ptag = and i64 %pi, 7\n  \
+                 %aligned = icmp eq i64 %ptag, 0\n  \
+                 %ok = and i1 %nz, %aligned\n  \
+                 br i1 %ok, label %chk, label %slow\n\
+                 chk:\n\
+                 {s}\
+                 hit:\n  \
+                 call void @ts_obj_dup(ptr %p)\n  \
+                 ret ptr %p\n\
+                 slow:\n  \
+                 %r = call ptr @ts.view.{view}.slow(ptr %p)\n  \
+                 ret ptr %r\n\
+                 }}\n"
+            )
         } else if plain_ranges.len() == 1 {
             let (lo, hi) = plain_ranges[0];
             let span = hi - lo;
             format!(
-                "  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
+                "\ndefine internal ptr @ts.view.{view}(ptr %p) alwaysinline #0 {{\n\
+                 entry:\n  \
+                 %pi = ptrtoint ptr %p to i64\n  \
+                 %nz = icmp ne i64 %pi, 0\n  \
+                 %ptag = and i64 %pi, 7\n  \
+                 %aligned = icmp eq i64 %ptag, 0\n  \
+                 %ok = and i1 %nz, %aligned\n  \
+                 br i1 %ok, label %chk, label %slow\n\
+                 chk:\n  \
+                 %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
                  %k = load i32, ptr %kp\n  \
-                 %key = and i32 %k, 134217727\n  \
-                 %same = icmp eq i32 %key, {want_key}\n  \
-                 br i1 %same, label %hit, label %chk_plain\n\
-                 chk_plain:\n  \
                  %ktag = and i32 %k, 255\n  \
                  %is_plain = icmp eq i32 %ktag, {TS_OBJ_PLAIN}\n  \
                  %lid0 = lshr i32 %k, 8\n  \
@@ -3857,162 +3978,198 @@ impl<'a> Emitter<'a> {
                  %off = sub i32 %lid, {lo}\n  \
                  %in_rng = icmp ule i32 %off, {span}\n  \
                  %plain_hit = and i1 %is_plain, %in_rng\n  \
-                 br i1 %plain_hit, label %hit, label %slow\n"
+                 br i1 %plain_hit, label %hit, label %slow\n\
+                 hit:\n  \
+                 call void @ts_obj_dup(ptr %p)\n  \
+                 ret ptr %p\n\
+                 slow:\n  \
+                 %r = call ptr @ts.view.{view}.slow(ptr %p)\n  \
+                 ret ptr %r\n\
+                 }}\n"
             )
         } else {
             format!(
-                "  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
-                 %k = load i32, ptr %kp\n  \
-                 %key = and i32 %k, 134217727\n  \
-                 %same = icmp eq i32 %key, {want_key}\n  \
-                 br i1 %same, label %hit, label %slow\n"
+                "\ndefine internal ptr @ts.view.{view}(ptr %p) alwaysinline #0 {{\n\
+                 entry:\n  \
+                 %r = call ptr @ts.view.{view}.slow(ptr %p)\n  \
+                 ret ptr %r\n\
+                 }}\n"
             )
         };
-        let mut out = format!(
-            "\ndefine internal ptr @ts.view.{view}(ptr %p) alwaysinline #0 {{\n\
-             entry:\n  \
-             %pi = ptrtoint ptr %p to i64\n  \
-             %nz = icmp ne i64 %pi, 0\n  \
-             %ptag = and i64 %pi, 7\n  \
-             %aligned = icmp eq i64 %ptag, 0\n  \
-             %ok = and i1 %nz, %aligned\n  \
-             br i1 %ok, label %chk, label %slow\n\
-             chk:\n\
-             {chk_body}\
-             hit:\n  \
-             call void @ts_obj_dup(ptr %p)\n  \
-             ret ptr %p\n\
-             slow:\n  \
-             %r = call ptr @ts.view.{view}.slow(ptr %p)\n  \
-             ret ptr %r\n\
-             }}\n\
-             \ndefine internal ptr @ts.view.{view}.slow(ptr %p) cold noinline #0 {{\nentry:\n  %slot = alloca ptr\n"
-        );
-        // No object is the view of `undefined`, the way a method called off
-        // its object reads `this`: a body that never reads through it runs,
-        // and one that does is in that table's entry, which throws.
-        out.push_str("  %isnull = icmp eq ptr %p, null\n  br i1 %isnull, label %none, label %chk_tag\nnone:\n  br label %make\nchk_tag:\n  %pi = ptrtoint ptr %p to i64\n  %ptag = and i64 %pi, 7\n  %is_tagged = icmp ne i64 %ptag, 0\n  br i1 %is_tagged, label %unwrap, label %read\nread:\n");
-        out.push_str("  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  %k = load i32, ptr %kp\n");
-        out.push_str("  %kind = and i32 %k, 255\n  %id0 = lshr i32 %k, 8\n  %id = and i32 %id0, 524287\n");
-        let _ = write!(out, "  %isw = icmp eq i32 %kind, {TS_OBJ_IFACE}\n  br i1 %isw, label %wit, label %lay\n");
-        let base_kind = TS_OBJ_IFACE | (view << 8);
+
         let traced_view = self.cyclic.is_traced_iface(view);
-        let iface_kind = base_kind | if traced_view { TS_TRACED } else { 0 };
-        let mut blocks = String::new();
-        let mut phis: Vec<String> = vec![format!("[@{}, %none]", crate::mir::absent_witness(view))];
-        let mut obj_phis: Vec<String> = vec!["[null, %none]".to_string()];
-        let mut kind_phis: Vec<String> = vec![format!("[{base_kind}, %none]")];
-        let mut wit_arms: Vec<String> = Vec::new();
+        let mut out = format!(
+            "{fast_wrapper}\ndefine internal ptr @ts.view.{view}.slow(ptr %p) cold noinline #0 {{\nentry:\n  %slot = alloca ptr\n"
+        );
+        let _ = write!(
+            out,
+            "  %isnull = icmp eq ptr %p, null\n  \
+             br i1 %isnull, label %none, label %chk_tag\n\
+             none:\n  \
+             ret ptr {absent_const}\n\
+             chk_tag:\n  \
+             %pi = ptrtoint ptr %p to i64\n  \
+             %ptag = and i64 %pi, 7\n  \
+             %is_tagged = icmp ne i64 %ptag, 0\n  \
+             br i1 %is_tagged, label %unwrap, label %read\n\
+             read:\n  \
+             %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
+             %k = load i32, ptr %kp\n  \
+             %kind = and i32 %k, 255\n  \
+             %is_desc = icmp eq i32 %kind, {TS_OBJ_DESC}\n  \
+             br i1 %is_desc, label %desc, label %chk_plain\n\
+             chk_plain:\n  \
+             %is_plain = icmp eq i32 %kind, {TS_OBJ_PLAIN}\n  \
+             br i1 %is_plain, label %read.plain, label %missing\n\
+             read.plain:\n  \
+             %id0 = lshr i32 %k, 8\n  \
+             %id = and i32 %id0, 524287\n  \
+             br label %lay\n"
+        );
+
+        let desc_cases: Vec<String> = direct_desc_ids
+            .iter()
+            .map(|did| format!("i64 {did}, label %self"))
+            .collect();
+        let _ = write!(
+            out,
+            "desc:\n  %did = load i64, ptr %p\n  switch i64 %did, label %unwrap [{}]\n",
+            desc_cases.join(" ")
+        );
+
         let mut lay_arms: Vec<String> = Vec::new();
+        let mut boxed_lay_blocks = String::new();
         let mut has_unwrapped_lay = false;
         for (n, arm) in arms.iter().enumerate() {
-            if !arm.is_view && self.witnesses.get(&arm.table).is_some_and(|t| t.unwrapped) {
-                lay_arms.push(format!("i32 {}, label %lay.unwrapped", arm.id));
-                has_unwrapped_lay = true;
+            if arm.is_view {
                 continue;
             }
-            let label = format!("arm{n}");
-            if arm.is_view {
-                wit_arms.push(format!("i32 {}, label %{label}", arm.id));
-                obj_phis.push(format!("[%p, %{label}]"));
-            } else {
-                lay_arms.push(format!("i32 {}, label %{label}", arm.id));
-                obj_phis.push(format!("[%lay.obj, %{label}]"));
-            }
-            if traced_view {
-                let table = self.witnesses.get(&arm.table);
-                if table.is_some_and(|t| self.cyclic.traced_child(&t.receiver).is_none()) {
-                    let _ = write!(blocks, "{label}:\n  br label %make\n");
-                    kind_phis.push(format!("[{base_kind}, %{label}]"));
-                } else if arm.is_view {
-                    // An existing heap `TsIface` only has `TS_TRACED == 0` when its
-                    // payload is provably permanently acyclic; guard against stack
-                    // witnesses (`rc == 0`) whose header omits `TS_TRACED`.
-                    let _ = write!(
-                        blocks,
-                        "{label}:\n  %{label}.rcp = getelementptr inbounds i8, ptr %p, i64 -{TS_HDR}\n  %{label}.rc = load i32, ptr %{label}.rcp\n  %{label}.stk = icmp eq i32 %{label}.rc, 0\n  %{label}.tr0 = and i32 %k, {TS_TRACED}\n  %{label}.tr = select i1 %{label}.stk, i32 {TS_TRACED}, i32 %{label}.tr0\n  %{label}.kind = or i32 {base_kind}, %{label}.tr\n  br label %make\n"
-                    );
-                    kind_phis.push(format!("[%{label}.kind, %{label}]"));
-                } else if table.is_some_and(|t| self.is_immutable_iface_receiver(&t.receiver)) {
-                    // Immutable plain layouts never mutate after construction, so
-                    // copying their `TS_TRACED` bit (with the stack guard) is sound.
-                    let _ = write!(
-                        blocks,
-                        "{label}:\n  %{label}.rcp = getelementptr inbounds i8, ptr %lay.obj, i64 -{TS_HDR}\n  %{label}.rc = load i32, ptr %{label}.rcp\n  %{label}.stk = icmp eq i32 %{label}.rc, 0\n  %{label}.tr0 = and i32 %lay.k, {TS_TRACED}\n  %{label}.tr = select i1 %{label}.stk, i32 {TS_TRACED}, i32 %{label}.tr0\n  %{label}.kind = or i32 {base_kind}, %{label}.tr\n  br label %make\n"
-                    );
-                    kind_phis.push(format!("[%{label}.kind, %{label}]"));
+            if let Some(table) = self.witnesses.get(&arm.table) {
+                if table.unwrapped {
+                    lay_arms.push(format!("i32 {}, label %lay.unwrapped", arm.id));
+                    has_unwrapped_lay = true;
                 } else {
-                    // Mutable lazy plain objects MUST keep `TS_TRACED` on the witness.
-                    let _ = write!(blocks, "{label}:\n  br label %make\n");
-                    kind_phis.push(format!("[{iface_kind}, %{label}]"));
+                    let recv = Self::iface_desc_ty(&table.receiver);
+                    let did = self.desc_id(&recv);
+                    if did >= 0 {
+                        let btraced = traced_view && self.cyclic.traced_child(&table.receiver).is_some();
+                        let bkind = TS_OBJ_DESC | if btraced { TS_TRACED } else { 0 };
+                        lay_arms.push(format!("i32 {}, label %barm{n}", arm.id));
+                        let _ = write!(
+                            boxed_lay_blocks,
+                            "barm{n}:\n  call void @ts_obj_dup(ptr %lay.obj)\n  \
+                             %bw{n} = call ptr @ts_alloc_raw(i64 16, i32 {bkind})\n  \
+                             store i64 {did}, ptr %bw{n}\n  \
+                             %bvp{n} = getelementptr inbounds i8, ptr %bw{n}, i64 8\n  \
+                             store ptr %lay.obj, ptr %bvp{n}\n  \
+                             ret ptr %bw{n}\n"
+                        );
+                    }
                 }
-            } else {
-                let _ = write!(blocks, "{label}:\n  br label %make\n");
             }
-            phis.push(format!("[@{}, %{label}]", arm.table));
         }
-        let _ = write!(out,
-            "wit:\n  %same = icmp eq i32 %id, {view}\n  br i1 %same, label %self, label %witsw\nwitsw:\n  switch i32 %id, label %unwrap [{}]\n",
-            wit_arms.join(" ")
-        );
+
         let miss_label = if has_unk { "%lay.miss" } else { "%missing" };
         let non_plain_label = if has_rec { "%unwrap.chk_rec" } else { miss_label };
-        let _ = write!(out,
-            "unwrap:\n  %ukind = call i32 @ts_iface_unwrap(ptr %p, ptr %slot)\n  %inner = load ptr, ptr %slot\n  %iplain = icmp eq i32 %ukind, 1\n  br i1 %iplain, label %unwrap.lay, label {non_plain_label}\nunwrap.lay:\n  %ikp = getelementptr inbounds i8, ptr %inner, i64 -4\n  %ik = load i32, ptr %ikp\n  %iid0 = lshr i32 %ik, 8\n  %iid = and i32 %iid0, 524287\n  br label %lay\n"
+        let _ = write!(
+            out,
+            "unwrap:\n  %ukind = call i32 @ts_iface_unwrap(ptr %p, ptr %slot)\n  \
+             %inner = load ptr, ptr %slot\n  \
+             %iplain = icmp eq i32 %ukind, 1\n  \
+             br i1 %iplain, label %unwrap.lay, label {non_plain_label}\n\
+             unwrap.lay:\n  \
+             %ikp = getelementptr inbounds i8, ptr %inner, i64 -4\n  \
+             %ik = load i32, ptr %ikp\n  \
+             %iid0 = lshr i32 %ik, 8\n  \
+             %iid = and i32 %iid0, 524287\n  \
+             br label %lay\n"
         );
-        if has_rec {
-            let _ = write!(out,
-                "unwrap.chk_rec:\n  %irec = icmp eq i32 %ukind, 2\n  br i1 %irec, label %unwrap.rec, label {miss_label}\nunwrap.rec:\n  call void @ts_map_dup(ptr %inner)\n  %rw = call ptr @ts_alloc_raw(i64 {}, i32 {})\n  store ptr %inner, ptr %rw\n  %rtp = getelementptr inbounds %TsIface, ptr %rw, i32 0, i32 1\n  store ptr @{rec_sym}, ptr %rtp\n  ret ptr %rw\n",
-                self.iface_size(),
-                iface_kind
+        if let Some((rec_did, rec_recv)) = rec_info {
+            let rec_traced = traced_view && self.cyclic.traced_child(&rec_recv).is_some();
+            let rec_kind = TS_OBJ_DESC | if rec_traced { TS_TRACED } else { 0 };
+            let _ = write!(
+                out,
+                "unwrap.chk_rec:\n  %irec = icmp eq i32 %ukind, 2\n  \
+                 br i1 %irec, label %unwrap.rec, label {miss_label}\n\
+                 unwrap.rec:\n  \
+                 call void @ts_map_dup(ptr %inner)\n  \
+                 %rw = call ptr @ts_alloc_raw(i64 16, i32 {rec_kind})\n  \
+                 store i64 {rec_did}, ptr %rw\n  \
+                 %rvp = getelementptr inbounds i8, ptr %rw, i64 8\n  \
+                 store ptr %inner, ptr %rvp\n  \
+                 ret ptr %rw\n"
             );
         }
         if has_unk {
             let dup = unk_dup.as_deref().unwrap();
             let counted = self.unknown_counted_tag();
+            let unk_traced = traced_view && self.cyclic.traced_child(&Ty::Unknown).is_some();
+            let unk_traced_kind = TS_OBJ_DESC | TS_TRACED;
+            let _ = write!(
+                out,
+                "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %lay.miss.not_tag\n\
+                 lay.miss.not_tag:\n  \
+                 %lm_kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
+                 %lm_k = load i32, ptr %lm_kp\n  \
+                 %lm_tag = and i32 %lm_k, 255\n  \
+                 %lm_isd = icmp eq i32 %lm_tag, {TS_OBJ_DESC}\n  \
+                 br i1 %lm_isd, label %lay.miss.chk_did, label %missing\n\
+                 lay.miss.chk_did:\n  \
+                 %lm_did = load i64, ptr %p\n  \
+                 %lm_unk = icmp eq i64 %lm_did, {unk_did}\n  \
+                 br i1 %lm_unk, label %self, label %missing\n"
+            );
             if !self.rc_check && counted < 8 {
                 let cmp = if self.num_inline() { "icmp sgt" } else { "icmp ne" };
-                let (unk_kind_sel, unk_kind_arg) = if traced_view {
+                let (unk_kind_sel, unk_kind_arg) = if unk_traced {
                     (
-                        format!("  %ukind_alloc = select i1 %uneed, i32 {iface_kind}, i32 {base_kind}\n"),
+                        format!(
+                            "  %ukind_alloc = select i1 %uneed, i32 {unk_traced_kind}, i32 {TS_OBJ_DESC}\n"
+                        ),
                         "%ukind_alloc".to_string(),
                     )
                 } else {
-                    (String::new(), base_kind.to_string())
+                    (String::new(), TS_OBJ_DESC.to_string())
                 };
-                let _ = write!(out,
-                    "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %missing\nunwrap.unk:\n  %ucnt = icmp uge i64 %ptag, {counted}\n  %uptr = {cmp} i64 %pi, 0\n  %uneed = and i1 %uptr, %ucnt\n  br i1 %uneed, label %unwrap.unk.dup, label %unwrap.unk.alloc\nunwrap.unk.dup:\n  call void @{dup}(ptr %p)\n  br label %unwrap.unk.alloc\nunwrap.unk.alloc:\n{unk_kind_sel}  %uw = call ptr @ts_alloc_raw(i64 {}, i32 {unk_kind_arg})\n  store ptr %p, ptr %uw\n  %utp = getelementptr inbounds %TsIface, ptr %uw, i32 0, i32 1\n  store ptr @{unk_sym}, ptr %utp\n  ret ptr %uw\n",
-                    self.iface_size(),
+                let _ = write!(
+                    out,
+                    "unwrap.unk:\n  \
+                     %ucnt = icmp uge i64 %ptag, {counted}\n  \
+                     %uptr = {cmp} i64 %pi, 0\n  \
+                     %uneed = and i1 %uptr, %ucnt\n  \
+                     br i1 %uneed, label %unwrap.unk.dup, label %unwrap.unk.alloc\n\
+                     unwrap.unk.dup:\n  \
+                     call void @{dup}(ptr %p)\n  \
+                     br label %unwrap.unk.alloc\n\
+                     unwrap.unk.alloc:\n\
+                     {unk_kind_sel}  %uw = call ptr @ts_alloc_raw(i64 16, i32 {unk_kind_arg})\n  \
+                     store i64 {unk_did}, ptr %uw\n  \
+                     %uvp = getelementptr inbounds i8, ptr %uw, i64 8\n  \
+                     store ptr %p, ptr %uvp\n  \
+                     ret ptr %uw\n"
                 );
             } else {
-                let _ = write!(out,
-                    "lay.miss:\n  br i1 %is_tagged, label %unwrap.unk, label %missing\nunwrap.unk:\n  call void @{dup}(ptr %p)\n  %uw = call ptr @ts_alloc_raw(i64 {}, i32 {})\n  store ptr %p, ptr %uw\n  %utp = getelementptr inbounds %TsIface, ptr %uw, i32 0, i32 1\n  store ptr @{unk_sym}, ptr %utp\n  ret ptr %uw\n",
-                    self.iface_size(),
-                    iface_kind
+                let uk = if unk_traced { unk_traced_kind } else { TS_OBJ_DESC };
+                let _ = write!(
+                    out,
+                    "unwrap.unk:\n  \
+                     call void @{dup}(ptr %p)\n  \
+                     %uw = call ptr @ts_alloc_raw(i64 16, i32 {uk})\n  \
+                     store i64 {unk_did}, ptr %uw\n  \
+                     %uvp = getelementptr inbounds i8, ptr %uw, i64 8\n  \
+                     store ptr %p, ptr %uvp\n  \
+                     ret ptr %uw\n"
                 );
             }
         }
-        let lay_k_phi = if traced_view {
-            "  %lay.k = phi i32 [ %k, %read ], [ %ik, %unwrap.lay ]\n"
-        } else {
-            ""
-        };
-        let _ = write!(out,
-            "lay:\n  %lay.obj = phi ptr [ %p, %read ], [ %inner, %unwrap.lay ]\n  %lay.id = phi i32 [ %id, %read ], [ %iid, %unwrap.lay ]\n{lay_k_phi}  switch i32 %lay.id, label {miss_label} [{}]\n",
+        let _ = write!(
+            out,
+            "lay:\n  %lay.obj = phi ptr [ %p, %read.plain ], [ %inner, %unwrap.lay ]\n  \
+             %lay.id = phi i32 [ %id, %read.plain ], [ %iid, %unwrap.lay ]\n  \
+             switch i32 %lay.id, label {miss_label} [{}]\n",
             lay_arms.join(" ")
         );
-        out.push_str(&blocks);
-        {
-            let _ = write!(out, "make:\n  %table = phi ptr {}\n", phis.join(", "));
-            let _ = writeln!(out, "  %target = phi ptr {}", obj_phis.join(", "));
-            if traced_view {
-                let _ = writeln!(out, "  %mk.kind = phi i32 {}", kind_phis.join(", "));
-                let _ = write!(out, "  call void @ts_obj_dup(ptr %target)\n  %w = call ptr @ts_alloc_raw(i64 {}, i32 %mk.kind)\n  store ptr %target, ptr %w\n", self.iface_size());
-            } else {
-                let _ = write!(out, "  call void @ts_obj_dup(ptr %target)\n  %w = call ptr @ts_alloc_raw(i64 {}, i32 {base_kind})\n  store ptr %target, ptr %w\n", self.iface_size());
-            }
-            out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  store ptr %table, ptr %tp\n  ret ptr %w\n");
-        }
+        out.push_str(&boxed_lay_blocks);
         if has_unwrapped_lay {
             out.push_str("lay.unwrapped:\n  call void @ts_obj_dup(ptr %lay.obj)\n  ret ptr %lay.obj\n");
         }
@@ -4023,7 +4180,7 @@ impl<'a> Emitter<'a> {
 
     /// Whether `ty` is an immutable plain layout (class whose subclasses are
     /// all immutable, or immutable shape) whose `TS_TRACED` header bit is fixed
-    /// at construction and may be copied dynamically onto a wrapping `TsIface`.
+    /// at construction.
     fn is_immutable_iface_receiver(&self, ty: &Ty) -> bool {
         match ty.inner() {
             Ty::Class(c) => {
@@ -4042,197 +4199,6 @@ impl<'a> Emitter<'a> {
                 .is_some_and(|id| self.cyclic.is_immutable_id(id as usize)),
             _ => false,
         }
-    }
-
-    /// A witness of `from` read as `to`. Its table says which value it is
-    /// over: one of `from`'s tables over a layout or a record is that value,
-    /// and the object it stands over is answered under the value's own table
-    /// for `to`. Anything else is the witness itself under the table reading
-    /// through it, which is what a view of a builtin or a function is. What
-    /// the new witness holds is counted by its own table's first slot, the
-    /// pair every witness releases its value through.
-    fn recast_function(&mut self, from: u32, to: u32, arms: &[(String, String)], fallback: &str) -> String {
-        self.rt_used("ts_alloc_raw");
-        self.rt_used("ts_obj_dup");
-        let size = self.iface_size();
-        let base_kind = TS_OBJ_IFACE | (to << 8);
-        let traced_to = self.cyclic.is_traced_iface(to);
-        let mut out = format!("\ndefine internal ptr @ts.recast.{from}.{to}(ptr %w) #0 {{\nentry:\n");
-        out.push_str("  %isnull = icmp eq ptr %w, null\n  br i1 %isnull, label %none, label %read\nnone:\n  ret ptr null\nread:\n");
-        // Collect all `TS_OBJ_PLAIN` layout ids accepted directly by `to` via
-        // unwrapped recast arms, and check whether every unwrapped plain layout
-        // of `from` is covered. When every plain layout of `from` fits `to`
-        // directly (the common case), `plain:` returns `%w` unconditionally;
-        // otherwise `plain:` checks `lid` and falls back to `other.make`
-        // (wrapping `%w` with `fallback`) for layouts `recast_receiver_fits`
-        // declined (e.g. `PropertyAccess::Layout` targets or dead `as` casts).
-        let mut to_plain_lids: BTreeSet<u32> = BTreeSet::new();
-        for (_, target) in arms {
-            if let Some(t) = self.witnesses.get(target)
-                && t.unwrapped
-            {
-                match t.receiver.inner() {
-                    Ty::Class(c) => {
-                        if self.live(c)
-                            && self.is_non_native_class(c)
-                            && let Some(lid) = self.a.layout_id(&FieldOwner::Class(c.clone()))
-                        {
-                            to_plain_lids.insert(lid);
-                        }
-                        for sub in self.descendants(c) {
-                            if self.is_non_native_class(&sub)
-                                && let Some(lid) = self.a.layout_id(&FieldOwner::Class(sub))
-                            {
-                                to_plain_lids.insert(lid);
-                            }
-                        }
-                    }
-                    Ty::Shape(s) => {
-                        for w in self.transitive_widened(*s) {
-                            if let Some(lid) = self.a.layout_id(&FieldOwner::Shape(w)) {
-                                to_plain_lids.insert(lid);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut from_all_fit = true;
-        for table in self.witnesses.values() {
-            if table.view == Some(from) && table.unwrapped {
-                match table.receiver.inner() {
-                    Ty::Class(c) => {
-                        if self.live(c)
-                            && self.is_non_native_class(c)
-                            && self
-                                .a
-                                .layout_id(&FieldOwner::Class(c.clone()))
-                                .is_some_and(|lid| !to_plain_lids.contains(&lid))
-                        {
-                            from_all_fit = false;
-                            break;
-                        }
-                        for sub in self.descendants(c) {
-                            if self.is_non_native_class(&sub)
-                                && self
-                                    .a
-                                    .layout_id(&FieldOwner::Class(sub))
-                                    .is_some_and(|lid| !to_plain_lids.contains(&lid))
-                            {
-                                from_all_fit = false;
-                                break;
-                            }
-                        }
-                    }
-                    Ty::Shape(s) => {
-                        for w in self.transitive_widened(*s) {
-                            if self
-                                .a
-                                .layout_id(&FieldOwner::Shape(w))
-                                .is_some_and(|lid| !to_plain_lids.contains(&lid))
-                            {
-                                from_all_fit = false;
-                                break;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                if !from_all_fit {
-                    break;
-                }
-            }
-        }
-        let _ = write!(
-            out,
-            "  %wkp = getelementptr inbounds i8, ptr %w, i64 -4\n  %wk = load i32, ptr %wkp\n  %wtag = and i32 %wk, 255\n"
-        );
-        if traced_to {
-            // Compute dynamic `TS_TRACED` kind word ahead of the `plain` /
-            // `wrapped` split so `other.make` is reachable from both paths.
-            let _ = write!(
-                out,
-                "  %wrcp = getelementptr inbounds i8, ptr %w, i64 -{TS_HDR}\n  %wrc = load i32, ptr %wrcp\n  %wstk = icmp eq i32 %wrc, 0\n  %wtr0 = and i32 %wk, {TS_TRACED}\n  %wtr = select i1 %wstk, i32 {TS_TRACED}, i32 %wtr0\n  %dyn_kind = or i32 {base_kind}, %wtr\n"
-            );
-        }
-        let _ = write!(
-            out,
-            "  %wplain = icmp eq i32 %wtag, {TS_OBJ_PLAIN}\n  br i1 %wplain, label %plain, label %wrapped\nplain:\n"
-        );
-        if from_all_fit {
-            out.push_str("  call void @ts_obj_dup(ptr %w)\n  ret ptr %w\n");
-        } else if to_plain_lids.is_empty() {
-            out.push_str("  br label %other.make\n");
-        } else {
-            out.push_str(
-                "  %wlid0 = lshr i32 %wk, 8\n  %wlid = and i32 %wlid0, 524287\n  switch i32 %wlid, label %other.make [\n",
-            );
-            for lid in &to_plain_lids {
-                let _ = writeln!(out, "    i32 {lid}, label %plain.ok");
-            }
-            out.push_str("  ]\nplain.ok:\n  call void @ts_obj_dup(ptr %w)\n  ret ptr %w\n");
-        }
-        out.push_str("wrapped:\n");
-        out.push_str("  %tp = getelementptr inbounds %TsIface, ptr %w, i32 0, i32 1\n  %t = load ptr, ptr %tp\n");
-        out.push_str("  br label %test0\n");
-        let make = |out: &mut String, label: &str, value: &str, table: &str, kind_val: &str| {
-            let _ = write!(
-                out,
-                "{label}.make:\n  %{label}.ops = load ptr, ptr @{table}\n  %{label}.dup = load ptr, ptr %{label}.ops\n  call void %{label}.dup(ptr {value})\n  %{label}.n = call ptr @ts_alloc_raw(i64 {size}, i32 {kind_val})\n  store ptr {value}, ptr %{label}.n\n  %{label}.tp = getelementptr inbounds %TsIface, ptr %{label}.n, i32 0, i32 1\n  store ptr @{table}, ptr %{label}.tp\n  ret ptr %{label}.n\n"
-            );
-        };
-        let base_str = base_kind.to_string();
-        for (n, (source, target)) in arms.iter().enumerate() {
-            let target_unwrapped = self.witnesses.get(target).is_some_and(|t| t.unwrapped);
-            if target_unwrapped {
-                let _ = write!(
-                    out,
-                    "test{n}:\n  %is{n} = icmp eq ptr %t, @{source}\n  br i1 %is{n}, label %arm{n}, label %test{}\narm{n}:\n  %inner{n} = load ptr, ptr %w\n  call void @ts_obj_dup(ptr %inner{n})\n  ret ptr %inner{n}\n",
-                    n + 1
-                );
-            } else {
-                let _ = write!(
-                    out,
-                    "test{n}:\n  %is{n} = icmp eq ptr %t, @{source}\n  br i1 %is{n}, label %arm{n}, label %test{}\narm{n}:\n  %inner{n} = load ptr, ptr %w\n  br label %arm{n}.make\n",
-                    n + 1
-                );
-                let arm_traced = traced_to
-                    && self
-                        .witnesses
-                        .get(target)
-                        .is_none_or(|t| self.cyclic.traced_child(&t.receiver).is_some());
-                let kind_val = if arm_traced { "%dyn_kind" } else { base_str.as_str() };
-                make(&mut out, &format!("arm{n}"), &format!("%inner{n}"), target, kind_val);
-            }
-        }
-        let _ = write!(out, "test{}:\n  br label %other.make\n", arms.len());
-        let other_kind = if traced_to { "%dyn_kind" } else { base_str.as_str() };
-        make(&mut out, "other", "%w", fallback, other_kind);
-        out.push_str("}\n");
-        out
-    }
-
-    fn witness_table(&mut self, sym: &str, table: &crate::mir::WitnessTable) -> String {
-        let mut slots = Vec::new();
-        slots.push(format!("ptr {}", self.elem_ops_symbol(&table.receiver)));
-        let identity = match table.receiver.inner() {
-            Ty::Fn(_) => Some("ts_closure_identity"),
-            Ty::Iface(_) => Some("ts_iface_identity"),
-            Ty::Unknown | Ty::Any => Some("ts_unknown_identity"),
-            _ => None,
-        };
-        slots.push(match identity {
-            Some(helper) => { self.rt_used(helper); format!("ptr @{helper}") }
-            None => "ptr null".to_string(),
-        });
-        slots.push(table.value.as_ref().map_or_else(|| "ptr null".into(), |name| format!("ptr @{name}")));
-        slots.extend(table.entries.iter().chain(&table.properties).map(|entry| match entry {
-            Some(name) => format!("ptr @{name}"),
-            None => "ptr null".to_string(),
-        }));
-        format!("\n@{sym} = internal constant [{} x ptr] [{}]\n",
-            slots.len(), slots.join(", "))
     }
 
     fn fn_thunk(&mut self, name: &str) -> String {
@@ -4364,6 +4330,7 @@ impl<'a> Emitter<'a> {
 
     fn precompute_bound_slots(&mut self) {
         if self.witnesses.is_empty() {
+            self.view_plain_only = Arc::new(HashSet::default());
             return;
         }
         let mut by_view: HashMap<u32, Vec<&crate::mir::WitnessTable>> = HashMap::default();
@@ -4372,14 +4339,12 @@ impl<'a> Emitter<'a> {
                 by_view.entry(view).or_default().push(table);
             }
         }
-        let mut view_plain_lids: HashMap<u32, HashSet<u32>> = HashMap::default();
-        let mut view_has_wrapped: HashMap<u32, bool> = HashMap::default();
+        let mut view_has_desc: HashMap<u32, bool> = HashMap::default();
         for (&view, tables) in &by_view {
-            let mut has_wrapped = self.views.contains_key(&view);
-            let lids = view_plain_lids.entry(view).or_default();
+            let mut has_desc = self.views.contains_key(&view);
             for table in tables {
                 if !table.unwrapped {
-                    has_wrapped = true;
+                    has_desc = true;
                     continue;
                 }
                 match table.receiver.inner() {
@@ -4389,42 +4354,36 @@ impl<'a> Emitter<'a> {
                             subs.push(base.clone());
                         }
                         for sub in subs {
-                            if !self.is_non_native_class(&sub) {
-                                has_wrapped = true;
-                            } else if let Some(lid) = self.a.layout_id(&FieldOwner::Class(sub)) {
-                                lids.insert(lid);
-                            } else {
-                                has_wrapped = true;
+                            if !self.is_non_native_class(&sub)
+                                || self.a.layout_id(&FieldOwner::Class(sub)).is_none()
+                            {
+                                has_desc = true;
                             }
                         }
                     }
                     Ty::Shape(s) => {
                         for w in self.transitive_widened(*s) {
-                            if let Some(lid) = self.a.layout_id(&FieldOwner::Shape(w)) {
-                                lids.insert(lid);
-                            } else {
-                                has_wrapped = true;
+                            if self.a.layout_id(&FieldOwner::Shape(w)).is_none() {
+                                has_desc = true;
                             }
                         }
                     }
                     _ => {
-                        has_wrapped = true;
+                        has_desc = true;
                     }
                 }
             }
-            view_has_wrapped.insert(view, has_wrapped);
+            view_has_desc.insert(view, has_desc);
         }
-        // Propagate `has_wrapped` across recast edges to a fixed point.
+        for &view in self.views.keys() {
+            view_has_desc.insert(view, true);
+        }
+        // Belt-and-suspenders propagation of `has_desc` across recast edges.
         loop {
             let mut changed = false;
             for &(from, to) in self.recasts.keys() {
-                let from_wrapped = view_has_wrapped.get(&from).copied().unwrap_or(false);
-                let missing_plain = view_plain_lids.get(&from).is_some_and(|from_lids| {
-                    let to_lids = view_plain_lids.get(&to);
-                    from_lids.iter().any(|l| !to_lids.is_some_and(|s| s.contains(l)))
-                });
-                if from_wrapped || missing_plain {
-                    let entry = view_has_wrapped.entry(to).or_insert(false);
+                if view_has_desc.get(&from).copied().unwrap_or(false) {
+                    let entry = view_has_desc.entry(to).or_insert(false);
                     if !*entry {
                         *entry = true;
                         changed = true;
@@ -4435,10 +4394,16 @@ impl<'a> Emitter<'a> {
                 break;
             }
         }
+        let plain_only: HashSet<u32> = by_view
+            .keys()
+            .copied()
+            .filter(|v| !view_has_desc.get(v).copied().unwrap_or(true))
+            .collect();
+        self.view_plain_only = Arc::new(plain_only);
 
         let mut plans: HashMap<(u32, u32), BoundDispatchPlan> = HashMap::default();
         for (view, tables) in by_view {
-            let has_wrapped = view_has_wrapped.get(&view).copied().unwrap_or(true);
+            let has_desc = view_has_desc.get(&view).copied().unwrap_or(true);
             let max_slots = tables
                 .iter()
                 .map(|t| t.entries.len() + t.properties.len())
@@ -4463,9 +4428,8 @@ impl<'a> Emitter<'a> {
                 let mut explicit_class: HashMap<&str, Option<String>> = HashMap::default();
                 let mut explicit_shape: std::collections::BTreeMap<u32, Option<String>> =
                     std::collections::BTreeMap::new();
-                let mut wrapped_any_some = false;
-                let mut wrapped_any_none = false;
-                let mut wrapped_table_count = 0usize;
+                let mut desc_map: std::collections::BTreeMap<i64, String> =
+                    std::collections::BTreeMap::new();
                 for table in &tables {
                     let entry = if slot < table.entries.len() {
                         table.entries[slot].clone()
@@ -4473,11 +4437,14 @@ impl<'a> Emitter<'a> {
                         table.properties.get(slot - table.entries.len()).and_then(|e| e.clone())
                     };
                     if !table.unwrapped {
-                        wrapped_table_count += 1;
-                        if entry.is_some() {
-                            wrapped_any_some = true;
-                        } else {
-                            wrapped_any_none = true;
+                        let recv = Self::iface_desc_ty(&table.receiver);
+                        if !matches!(recv, Ty::Iface(_)) {
+                            let did = self.desc_id(&recv);
+                            if did >= 0
+                                && let Some(sym) = entry
+                            {
+                                desc_map.insert(did, sym);
+                            }
                         }
                         continue;
                     }
@@ -4489,11 +4456,14 @@ impl<'a> Emitter<'a> {
                             explicit_shape.insert(*s, entry);
                         }
                         _ => {
-                            wrapped_table_count += 1;
-                            if entry.is_some() {
-                                wrapped_any_some = true;
-                            } else {
-                                wrapped_any_none = true;
+                            let recv = Self::iface_desc_ty(&table.receiver);
+                            if !matches!(recv, Ty::Iface(_)) {
+                                let did = self.desc_id(&recv);
+                                if did >= 0
+                                    && let Some(sym) = entry
+                                {
+                                    desc_map.insert(did, sym);
+                                }
                             }
                         }
                     }
@@ -4526,15 +4496,12 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
-                let wrapped_nullable =
-                    wrapped_any_none || (has_wrapped && wrapped_table_count == 0);
+                let desc_entries: Vec<(i64, String)> = desc_map.into_iter().collect();
                 let plain_any_some = plain_entries.values().any(|e| e.is_some());
-                let plan = if !plain_any_some
-                    && (!has_wrapped || (wrapped_table_count > 0 && !wrapped_any_some))
-                {
+                let plan = if !plain_any_some && desc_entries.is_empty() {
                     BoundDispatchPlan::AlwaysNull
                 } else if plain_entries.is_empty() {
-                    BoundDispatchPlan::WrappedOnly { nullable: wrapped_nullable }
+                    BoundDispatchPlan::DescOnly { desc_entries }
                 } else {
                     let mut by_fn: std::collections::BTreeMap<Option<String>, Vec<u32>> =
                         std::collections::BTreeMap::new();
@@ -4558,7 +4525,7 @@ impl<'a> Emitter<'a> {
                     let groups: Vec<BoundLidGroup> =
                         groups.into_iter().map(|(s, r, _)| (s, r)).collect();
                     let total_ranges: usize = groups.iter().map(|(_, rs)| rs.len()).sum();
-                    if !has_wrapped
+                    if !has_desc
                         && groups.len() == 1
                         && let Some(sym) = &groups[0].0
                     {
@@ -4566,8 +4533,8 @@ impl<'a> Emitter<'a> {
                     } else if groups.len() <= 4 && total_ranges <= 8 {
                         BoundDispatchPlan::Oligomorphic {
                             groups,
-                            has_wrapped,
-                            wrapped_nullable,
+                            has_desc,
+                            desc_entries,
                         }
                     } else {
                         let min_lid = *plain_entries.keys().next().unwrap();
@@ -4583,8 +4550,8 @@ impl<'a> Emitter<'a> {
                                 min_lid,
                                 entries,
                                 has_null,
-                                has_wrapped,
-                                wrapped_nullable,
+                                has_desc,
+                                desc_entries,
                             }
                         } else {
                             let entries: Vec<(u32, String)> = plain_entries
@@ -4593,8 +4560,8 @@ impl<'a> Emitter<'a> {
                                 .collect();
                             BoundDispatchPlan::SparseSwitch {
                                 entries,
-                                has_wrapped,
-                                wrapped_nullable,
+                                has_desc,
+                                desc_entries,
                             }
                         }
                     }
@@ -4603,6 +4570,86 @@ impl<'a> Emitter<'a> {
             }
         }
         self.bound_plans = Arc::new(plans);
+    }
+
+    fn emit_bound_desc_fn(&mut self, key: &BoundDescKey) -> String {
+        let desc_entries = match self.bound_plans.get(&(key.view, key.slot)) {
+            Some(
+                BoundDispatchPlan::DescOnly { desc_entries }
+                | BoundDispatchPlan::Oligomorphic { desc_entries, .. }
+                | BoundDispatchPlan::DenseTable { desc_entries, .. }
+                | BoundDispatchPlan::SparseSwitch { desc_entries, .. },
+            ) => desc_entries.clone(),
+            _ => Vec::new(),
+        };
+        let sym = bound_desc_sym(key);
+        let may_unwind = desc_entries
+            .iter()
+            .any(|(_, f)| self.unwinding.contains(f.trim_start_matches('@')));
+        let attrs = if may_unwind {
+            self.unwind_attr_used = true;
+            "#1"
+        } else {
+            "#0"
+        };
+        let mut param_decls = vec!["ptr %w".to_string()];
+        let mut call_args = vec!["ptr %data".to_string()];
+        for (i, ll) in key.param_lls.iter().enumerate() {
+            param_decls.push(format!("{ll} %a{i}"));
+            call_args.push(format!("{ll} %a{i}"));
+        }
+        let params_str = param_decls.join(", ");
+        let args_str = call_args.join(", ");
+        let void = key.ret_ll == "void";
+        let absent_ret = if void {
+            "  ret void\n".to_string()
+        } else {
+            format!("  ret {} {}\n", key.ret_ll, key.default_val)
+        };
+        if desc_entries.is_empty() {
+            return format!(
+                "\ndefine internal {} @{sym}({params_str}) cold noinline {attrs} {{\nentry:\n{absent_ret}}}\n",
+                key.ret_ll
+            );
+        }
+        let mut by_fn: std::collections::BTreeMap<&str, Vec<i64>> =
+            std::collections::BTreeMap::new();
+        for (did, f) in &desc_entries {
+            by_fn.entry(f.trim_start_matches('@')).or_default().push(*did);
+        }
+        let mut cases = Vec::new();
+        let mut blocks = String::new();
+        for (idx, (f, dids)) in by_fn.into_iter().enumerate() {
+            for did in dids {
+                cases.push(format!("i64 {did}, label %d{idx}"));
+            }
+            if void {
+                let _ = write!(
+                    blocks,
+                    "d{idx}:\n  call void @{f}({args_str})\n  ret void\n"
+                );
+            } else {
+                let _ = write!(
+                    blocks,
+                    "d{idx}:\n  %r{idx} = call {} @{f}({args_str})\n  ret {} %r{idx}\n",
+                    key.ret_ll, key.ret_ll
+                );
+            }
+        }
+        format!(
+            "\ndefine internal {} @{sym}({params_str}) cold noinline {attrs} {{\n\
+             entry:\n  \
+             %did = load i64, ptr %w\n  \
+             %dp = getelementptr inbounds i8, ptr %w, i64 8\n  \
+             %data = load ptr, ptr %dp\n  \
+             switch i64 %did, label %absent [ {} ]\n\
+             {blocks}\
+             absent:\n\
+             {absent_ret}\
+             }}\n",
+            key.ret_ll,
+            cases.join(" ")
+        )
     }
 
     fn emit_bound_disp_table(&self, view: u32, slot: u32) -> String {
@@ -6360,6 +6407,7 @@ impl<'a> Emitter<'a> {
             let helper = match ty {
                 Ty::Fn(_) => "ts_closure_identity",
                 Ty::Iface(_) => "ts_iface_identity",
+                Ty::Unknown | Ty::Any => "ts_unknown_identity",
                 _ => continue,
             };
             self.rt_used(helper);
@@ -6431,16 +6479,25 @@ impl<'a> Emitter<'a> {
     /// A switch rather than a word stored beside the value: which types the
     /// program can box is known here, so the arms are constants and a program
     /// that boxes one type folds to that one.
-    /// Register every live unwrapped `Iface` implementor (non-native classes +
-    /// their concrete live subclasses, and shapes + their live widened shapes)
-    /// into `desc_types` and `live_descs` so `tsi_layout_to_desc[lid]` is
-    /// always `>= 0` when `ts_iface_value` wraps an unwrapped `TS_OBJ_PLAIN`
-    /// pointer directly under `TSI_UNK_DESC`.
-    fn ensure_unwrapped_iface_descs(&mut self) -> HashSet<u32> {
+    /// Register every live `Iface` implementor into `desc_types` and `live_descs`:
+    /// - unwrapped `TS_OBJ_PLAIN` receivers (non-native classes + concrete live
+    ///   subclasses, shapes + live widened shapes) so `tsi_layout_to_desc[lid]` is
+    ///   always `>= 0` when `ts_iface_value` tags a `TS_OBJ_PLAIN` under `TSI_UNK_DESC`;
+    /// - non-plain `TS_OBJ_DESC` receivers (`!table.unwrapped`, excluding `Ty::Iface`)
+    ///   so every `IfaceNew` / `ViewOf` box carries a live `desc_id` for drop,
+    ///   cycle tracing, identity, clone, unwrap, and `@ts.iface.desc.*` dispatch.
+    fn ensure_iface_descs(&mut self) -> HashSet<u32> {
         let mut needed: BTreeSet<Ty> = BTreeSet::new();
         let mut unwrapped_shapes: HashSet<u32> = HashSet::default();
+        if !self.views.is_empty() {
+            needed.insert(Ty::Undef);
+        }
         for table in self.witnesses.values() {
             if !table.unwrapped {
+                let recv = Self::iface_desc_ty(&table.receiver);
+                if !matches!(recv, Ty::Iface(_)) {
+                    needed.insert(recv);
+                }
                 continue;
             }
             match table.receiver.inner() {
@@ -6492,7 +6549,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn init_inline_desc_tables(&mut self) {
-        let unwrapped_shapes = self.ensure_unwrapped_iface_descs();
+        let unwrapped_shapes = self.ensure_iface_descs();
         let mut shape_lid_counts: HashMap<u32, usize> = HashMap::default();
         for ty in self.desc_types.iter() {
             if !self.desc_live(ty) { continue; }
@@ -6976,12 +7033,13 @@ impl<'a> Emitter<'a> {
             })
             .map(|(i, _)| i)
             .collect();
+        let has_plain = self.has_inline_desc() || self.has_unwrapped_witnesses();
         self.rt_used("ts_free");
         let null = self.t();
         self.line_fmt(format_args!("{null} = icmp eq ptr %p, null"));
         self.line_fmt(format_args!("br i1 {null}, label %done, label %nonnull"));
         self.body.push_str("nonnull:\n");
-        if self.has_inline_desc() {
+        if has_plain {
             let kpp = self.t();
             self.line_fmt(format_args!("{kpp} = getelementptr inbounds i8, ptr %p, i64 -4"));
             let kind0 = self.t();
@@ -7038,7 +7096,7 @@ impl<'a> Emitter<'a> {
             self.line("br label %done");
             self.body.push_str("boxed:\n");
         }
-        let boxed_drop = if self.has_inline_desc() && !self.rc_check {
+        let boxed_drop = if has_plain && !self.rc_check {
             self.line("call void @ts.desc.boxed_drop(ptr %p)");
             self.line("br label %done");
             self.body.push_str("done:\n");
@@ -7166,13 +7224,377 @@ impl<'a> Emitter<'a> {
         };
         let body = std::mem::replace(&mut self.body, saved);
         self.tmp = saved_tmp;
-        let drop = format!("\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n");
-        let plain_drop = if !self.has_inline_desc() && !self.has_unwrapped_witnesses() {
+        let drop = format!(
+            "\ndefine internal void @ts.desc.drop(ptr %p) #0 {{\nentry:\n{body}}}\n\
+             \ndefine hidden void @tsi_desc_drop(ptr %p) #0 {{\nentry:\n  tail call void @ts.desc.drop(ptr %p)\n  ret void\n}}\n"
+        );
+        let plain_drop = if !has_plain {
             String::new()
         } else {
             self.plain_drop_body()
         };
         drop + &boxed_drop + &plain_drop + &self.desc_let_go_body()
+    }
+
+    /// Hidden non-weak runtime hooks for `TS_OBJ_DESC` interface values
+    /// (overriding the weak stubs in `runtime/fallback.c`):
+    /// - `@tsi_iface_desc_to_unknown(ptr %p) -> ptr`
+    /// - `@tsi_iface_desc_is_wrapped(ptr %p) -> i32`
+    /// - `@tsi_iface_desc_unwrap(ptr %p, ptr %out) -> i32`
+    fn iface_desc_hooks_body(&mut self) -> String {
+        let mut out = String::new();
+        out.push_str(&self.iface_desc_to_unknown_body());
+        out.push_str(&self.iface_desc_is_wrapped_body());
+        out.push_str(&self.iface_desc_unwrap_body());
+        out
+    }
+
+    fn iface_desc_to_unknown_body(&mut self) -> String {
+        let Some(slots) = self.a.tagged_slots(&Ty::Unknown) else {
+            return "\ndefine hidden ptr @tsi_iface_desc_to_unknown(ptr %p) #0 {\nentry:\n  ret ptr null\n}\n"
+                .to_string();
+        };
+        let str_tag = slots
+            .iter()
+            .find_map(|(m, s, tag)| (*s == crate::ty::SumSlot::Ptr && *m == Ty::Str).then_some(*tag));
+        let arr_tag = slots.iter().find_map(|(m, s, tag)| {
+            (*s == crate::ty::SumSlot::Ptr && matches!(m, Ty::Array(_))).then_some(*tag)
+        });
+        let rec_tag = slots.iter().find_map(|(m, s, tag)| {
+            (*s == crate::ty::SumSlot::Ptr && matches!(m, Ty::Dict(_))).then_some(*tag)
+        });
+        let num_tag = slots
+            .iter()
+            .find_map(|(_, s, tag)| (*s == crate::ty::SumSlot::Box).then_some(*tag));
+        let bool_tag = slots
+            .iter()
+            .find_map(|(_, s, tag)| (*s == crate::ty::SumSlot::Bool).then_some(*tag));
+        let desc_tag = slots
+            .iter()
+            .find_map(|(_, s, tag)| (*s == crate::ty::SumSlot::Desc).then_some(*tag));
+
+        // Collect live `table.value` adapters for non-plain receivers whose
+        // conversion to `unknown` may wrap/flatten (e.g. `Sum`, `Union`,
+        // `Array<T != unknown>`, `Dict<T != unknown>`, `Module`).
+        let mut value_fn_by_did: HashMap<i64, String> = HashMap::default();
+        for table in self.witnesses.values() {
+            if !table.unwrapped
+                && let Some(v) = &table.value
+            {
+                let recv = Self::iface_desc_ty(&table.receiver);
+                if !matches!(recv, Ty::Iface(_)) {
+                    let did = self.desc_id(&recv);
+                    if did >= 0 {
+                        value_fn_by_did
+                            .entry(did)
+                            .or_insert_with(|| v.trim_start_matches('@').to_string());
+                    }
+                }
+            }
+        }
+
+        let desc_types = Arc::clone(&self.desc_types);
+        let inline_desc_ids = Arc::clone(&self.inline_desc_ids);
+
+        let mut cases: Vec<String> = Vec::new();
+        let mut used_unk = false;
+        let mut used_undef = false;
+        let mut used_jsnull = false;
+        let mut used_str = false;
+        let mut used_arr = false;
+        let mut used_rec = false;
+        let mut used_num = false;
+        let mut used_bool = false;
+        let mut vfn_arms: Vec<(i64, String)> = Vec::new();
+        let mut may_unwind = false;
+
+        for (idx, ty) in desc_types.iter().enumerate() {
+            let did = idx as i64;
+            if !self.desc_live(ty) || inline_desc_ids.contains(&did) {
+                continue;
+            }
+            match ty {
+                Ty::Unknown | Ty::Any => {
+                    used_unk = true;
+                    cases.push(format!("i64 {did}, label %ret_unk"));
+                }
+                Ty::Undef => {
+                    used_undef = true;
+                    cases.push(format!("i64 {did}, label %ret_undef"));
+                }
+                Ty::Null => {
+                    used_jsnull = true;
+                    cases.push(format!("i64 {did}, label %ret_jsnull"));
+                }
+                Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) if str_tag.is_some() => {
+                    used_str = true;
+                    cases.push(format!("i64 {did}, label %ret_str"));
+                }
+                Ty::Array(e) if **e == Ty::Unknown && arr_tag.is_some() => {
+                    used_arr = true;
+                    cases.push(format!("i64 {did}, label %ret_arr"));
+                }
+                Ty::Dict(v) if **v == Ty::Unknown && rec_tag.is_some() => {
+                    used_rec = true;
+                    cases.push(format!("i64 {did}, label %ret_rec"));
+                }
+                Ty::Array(_) | Ty::Dict(_) | Ty::Sum(_) | Ty::Union(_) | Ty::Module(_) => {
+                    if let Some(vfn) = value_fn_by_did.get(&did) {
+                        if self.unwinding.contains(vfn.as_str()) {
+                            may_unwind = true;
+                        }
+                        cases.push(format!("i64 {did}, label %vfn_{did}"));
+                        vfn_arms.push((did, vfn.clone()));
+                    } else if matches!(ty, Ty::Array(_)) && arr_tag.is_some() {
+                        used_arr = true;
+                        cases.push(format!("i64 {did}, label %ret_arr"));
+                    } else if matches!(ty, Ty::Dict(_)) && rec_tag.is_some() {
+                        used_rec = true;
+                        cases.push(format!("i64 {did}, label %ret_rec"));
+                    }
+                }
+                Ty::Num | Ty::NumSet(_) if num_tag.is_some() => {
+                    used_num = true;
+                    cases.push(format!("i64 {did}, label %ret_num"));
+                }
+                Ty::Bool | Ty::BoolLit(_) if bool_tag.is_some() => {
+                    used_bool = true;
+                    cases.push(format!("i64 {did}, label %ret_bool"));
+                }
+                _ => {}
+            }
+        }
+
+        let attrs = if may_unwind {
+            self.unwind_attr_used = true;
+            "#1"
+        } else {
+            "#0"
+        };
+
+        let saved = std::mem::take(&mut self.body);
+        let saved_tmp = std::mem::replace(&mut self.tmp, 0);
+
+        if cases.is_empty() {
+            self.line("br label %other");
+        } else {
+            self.line("%did = load i64, ptr %p");
+            self.line("%vp = getelementptr inbounds i8, ptr %p, i64 8");
+            self.line_fmt(format_args!(
+                "switch i64 %did, label %other [ {} ]",
+                cases.join(" ")
+            ));
+        }
+
+        if used_unk {
+            let unk_dup = self.tagged_retain(&Ty::Unknown);
+            self.body.push_str("ret_unk:\n");
+            self.line("%u = load ptr, ptr %vp");
+            if let Some(dup) = unk_dup {
+                self.line_fmt(format_args!("call void @{dup}(ptr %u)"));
+            }
+            self.line("ret ptr %u");
+        }
+        if used_undef {
+            self.body.push_str("ret_undef:\n");
+            self.line("ret ptr null");
+        }
+        if used_jsnull {
+            self.body.push_str("ret_jsnull:\n");
+            self.line_fmt(format_args!("ret ptr {NULL_VALUE}"));
+        }
+        if used_str {
+            let tag = str_tag.unwrap();
+            self.rt_used("ts_str_dup");
+            self.body.push_str("ret_str:\n");
+            self.line("%s = load ptr, ptr %vp");
+            self.line("%snull = icmp eq ptr %s, null");
+            self.line("br i1 %snull, label %ret_null, label %ret_str_ok");
+            self.body.push_str("ret_str_ok:\n");
+            self.line("call void @ts_str_dup(ptr %s)");
+            self.line("%si = ptrtoint ptr %s to i64");
+            self.line_fmt(format_args!("%st = or i64 %si, {tag}"));
+            self.line("%sr = inttoptr i64 %st to ptr");
+            self.line("ret ptr %sr");
+        }
+        if used_arr {
+            let tag = arr_tag.unwrap();
+            self.rt_used("ts_array_dup");
+            self.body.push_str("ret_arr:\n");
+            self.line("%a = load ptr, ptr %vp");
+            self.line("%anull = icmp eq ptr %a, null");
+            self.line("br i1 %anull, label %ret_null, label %ret_arr_ok");
+            self.body.push_str("ret_arr_ok:\n");
+            self.line("call void @ts_array_dup(ptr %a)");
+            self.line("%ai = ptrtoint ptr %a to i64");
+            self.line_fmt(format_args!("%at = or i64 %ai, {tag}"));
+            self.line("%ar = inttoptr i64 %at to ptr");
+            self.line("ret ptr %ar");
+        }
+        if used_rec {
+            let tag = rec_tag.unwrap();
+            self.rt_used("ts_map_dup");
+            self.body.push_str("ret_rec:\n");
+            self.line("%m = load ptr, ptr %vp");
+            self.line("%mnull = icmp eq ptr %m, null");
+            self.line("br i1 %mnull, label %ret_null, label %ret_rec_ok");
+            self.body.push_str("ret_rec_ok:\n");
+            self.line("call void @ts_map_dup(ptr %m)");
+            self.line("%mi = ptrtoint ptr %m to i64");
+            self.line_fmt(format_args!("%mt = or i64 %mi, {tag}"));
+            self.line("%mr = inttoptr i64 %mt to ptr");
+            self.line("ret ptr %mr");
+        }
+        for (did, vfn) in vfn_arms {
+            let _ = writeln!(self.body, "vfn_{did}:");
+            self.line_fmt(format_args!("%vv_{did} = load ptr, ptr %vp"));
+            self.line_fmt(format_args!("%vr_{did} = call ptr @{vfn}(ptr %vv_{did}, i64 0)"));
+            self.line_fmt(format_args!("ret ptr %vr_{did}"));
+        }
+        if used_num {
+            let tag = num_tag.unwrap();
+            self.body.push_str("ret_num:\n");
+            self.line("%d = load double, ptr %vp");
+            let w = self.num_word("%d");
+            let nt = self.t();
+            let nr = self.t();
+            self.line_fmt(format_args!("{nt} = or i64 {w}, {tag}"));
+            self.line_fmt(format_args!("{nr} = inttoptr i64 {nt} to ptr"));
+            self.line_fmt(format_args!("ret ptr {nr}"));
+        }
+        if used_bool {
+            let tag = bool_tag.unwrap();
+            self.body.push_str("ret_bool:\n");
+            self.line("%bv = load i64, ptr %vp");
+            self.line("%bt = icmp ne i64 %bv, 0");
+            self.line_fmt(format_args!("%bp = select i1 %bt, ptr {TRUE_VALUE}, ptr {FALSE_VALUE}"));
+            self.line("%bi = ptrtoint ptr %bp to i64");
+            self.line_fmt(format_args!("%bo = or i64 %bi, {tag}"));
+            self.line("%br = inttoptr i64 %bo to ptr");
+            self.line("ret ptr %br");
+        }
+        if used_str || used_arr || used_rec {
+            self.body.push_str("ret_null:\n");
+            self.line("ret ptr null");
+        }
+        self.body.push_str("other:\n");
+        if let Some(dt) = desc_tag {
+            self.rt_used("ts_obj_dup");
+            self.line("call void @ts_obj_dup(ptr %p)");
+            self.line("%pi = ptrtoint ptr %p to i64");
+            self.line_fmt(format_args!("%pt = or i64 %pi, {dt}"));
+            self.line("%pr = inttoptr i64 %pt to ptr");
+            self.line("ret ptr %pr");
+        } else {
+            self.line("ret ptr null");
+        }
+
+        let body = std::mem::replace(&mut self.body, saved);
+        self.tmp = saved_tmp;
+        format!("\ndefine hidden ptr @tsi_iface_desc_to_unknown(ptr %p) {attrs} {{\nentry:\n{body}}}\n")
+    }
+
+    fn iface_desc_is_wrapped_body(&self) -> String {
+        let cases: Vec<String> = self
+            .desc_types
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| {
+                self.desc_live(ty)
+                    && matches!(ty, Ty::Unknown | Ty::Any | Ty::Symbol | Ty::UniqueSym(_))
+            })
+            .map(|(id, _)| format!("i64 {id}, label %yes"))
+            .collect();
+        if cases.is_empty() {
+            return "\ndefine hidden i32 @tsi_iface_desc_is_wrapped(ptr %p) #0 {\nentry:\n  ret i32 0\n}\n"
+                .to_string();
+        }
+        format!(
+            "\ndefine hidden i32 @tsi_iface_desc_is_wrapped(ptr %p) #0 {{\n\
+             entry:\n  \
+             %did = load i64, ptr %p\n  \
+             switch i64 %did, label %no [ {} ]\n\
+             yes:\n  \
+             ret i32 1\n\
+             no:\n  \
+             ret i32 0\n\
+             }}\n",
+            cases.join(" ")
+        )
+    }
+
+    fn iface_desc_unwrap_body(&mut self) -> String {
+        let mut cases: Vec<String> = Vec::new();
+        let mut has_unk = false;
+        let mut has_rec = false;
+        let mut has_plain = false;
+        for (id, ty) in self.desc_types.iter().enumerate() {
+            if !self.desc_live(ty) || self.inline_desc_ids.contains(&(id as i64)) {
+                continue;
+            }
+            match ty {
+                Ty::Unknown | Ty::Any | Ty::Iface(_) => {
+                    has_unk = true;
+                    cases.push(format!("i64 {id}, label %unk"));
+                }
+                Ty::Dict(_) => {
+                    has_rec = true;
+                    cases.push(format!("i64 {id}, label %rec"));
+                }
+                Ty::Class(c) if self.is_non_native_class(c) => {
+                    has_plain = true;
+                    cases.push(format!("i64 {id}, label %plain_chk"));
+                }
+                Ty::Shape(_) | Ty::Union(_) => {
+                    has_plain = true;
+                    cases.push(format!("i64 {id}, label %plain_chk"));
+                }
+                _ => {}
+            }
+        }
+        if cases.is_empty() {
+            return "\ndefine hidden i32 @tsi_iface_desc_unwrap(ptr %p, ptr %out) #0 {\nentry:\n  ret i32 0\n}\n"
+                .to_string();
+        }
+        let mut arms = String::new();
+        if has_unk {
+            self.rt_used("ts_iface_unwrap");
+            arms.push_str(
+                "unk:\n  %r = tail call i32 @ts_iface_unwrap(ptr %val, ptr %out)\n  ret i32 %r\n",
+            );
+        }
+        if has_rec {
+            arms.push_str("rec:\n  store ptr %val, ptr %out\n  ret i32 2\n");
+        }
+        if has_plain {
+            let _ = write!(
+                arms,
+                "plain_chk:\n  %kp = getelementptr inbounds i8, ptr %val, i64 -4\n  \
+                 %k = load i32, ptr %kp\n  \
+                 %tag = and i32 %k, 255\n  \
+                 %isp = icmp eq i32 %tag, {TS_OBJ_PLAIN}\n  \
+                 br i1 %isp, label %plain_ok, label %no\n\
+                 plain_ok:\n  store ptr %val, ptr %out\n  ret i32 1\n"
+            );
+        }
+        format!(
+            "\ndefine hidden i32 @tsi_iface_desc_unwrap(ptr %p, ptr %out) #0 {{\n\
+             entry:\n  \
+             %vp = getelementptr inbounds i8, ptr %p, i64 8\n  \
+             %val = load ptr, ptr %vp\n  \
+             %z = icmp eq ptr %val, null\n  \
+             %jn = icmp eq ptr %val, {NULL_VALUE}\n  \
+             %bad = or i1 %z, %jn\n  \
+             br i1 %bad, label %no, label %chk\n\
+             chk:\n  \
+             %did = load i64, ptr %p\n  \
+             switch i64 %did, label %no [ {} ]\n\
+             {arms}\
+             no:\n  \
+             ret i32 0\n\
+             }}\n",
+            cases.join(" ")
+        )
     }
 
     /// Single `void (ptr)` release function symbol for `ty` (matching
@@ -7407,7 +7829,7 @@ impl<'a> Emitter<'a> {
         while entries.last().is_some_and(|e| e == "ptr null") {
             entries.pop();
         }
-        let plain_branch = if self.has_inline_desc() {
+        let plain_branch = if self.has_inline_desc() || self.has_unwrapped_witnesses() {
             format!(
                 "  %kp = getelementptr inbounds i8, ptr %p, i64 -4\n  \
                  %kind = load i32, ptr %kp\n  \
@@ -10442,7 +10864,11 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("call void @ts_iface_drop(ptr {v})"));
                 return;
             }
-            return self.emit_iface_release(v);
+            let view = match ty.inner() {
+                Ty::Iface(v) => Some(*v),
+                _ => None,
+            };
+            return self.emit_iface_release(v, view);
         }
         if (drop_is(ty, "ts_array_drop") || drop_is(ty, "ts_map_drop")) && !self.rc_check {
             let drop = if drop_is(ty, "ts_array_drop") { "ts_array_drop" } else { "ts_map_drop" };
@@ -10795,8 +11221,11 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(self.body, "{done}:");
     }
 
-    fn emit_iface_release(&mut self, v: &str) {
-        self.rt_used("ts_iface_drop");
+    fn emit_iface_release(&mut self, v: &str, view: Option<u32>) {
+        let plain_only = !self.rc_check && view.is_some_and(|vw| self.view_is_plain_only(vw));
+        if !plain_only {
+            self.rt_used("ts_iface_drop");
+        }
         let n = self.tmp;
         let (check, counted, many_blk, fast, slow, done) = (
             format!("ic{n}"),
@@ -10837,7 +11266,11 @@ impl<'a> Emitter<'a> {
         self.line_fmt(format_args!("store i32 {less}, ptr {h}"));
         self.line_fmt(format_args!("br label %{done}"));
         let _ = writeln!(self.body, "{slow}:");
-        self.line_fmt(format_args!("call void @ts_iface_drop(ptr {v})"));
+        if plain_only {
+            self.line_fmt(format_args!("call void @tsi_plain_drop(ptr {v})"));
+        } else {
+            self.line_fmt(format_args!("call void @ts_iface_drop(ptr {v})"));
+        }
         self.line_fmt(format_args!("br label %{done}"));
         let _ = writeln!(self.body, "{done}:");
     }
@@ -12334,86 +12767,63 @@ impl<'a> Emitter<'a> {
                 ));
                 (clo, "ptr".into())
             }
-            // The witness: the value and the table of its methods bound to
-            // it, behind a pointer so a slot of an interface type is the eight
-            // bytes every other slot is.
+            // Zero-wrapper `Ty::Iface`: `TS_OBJ_PLAIN` passes through with 0
+            // instructions; `Ty::Undef` / `Ty::Module` use a persistent `rc == 0`
+            // rodata `TS_OBJ_DESC` singleton; every other non-plain receiver is
+            // boxed in a standard 16-byte `TS_OBJ_DESC { i64 desc_id, payload }`.
             RValue::IfaceNew { value, vtable, on_stack, unwrapped } => {
-                let (v, _) = self.operand(b, value);
                 if *unwrapped {
+                    let (v, _) = self.operand(b, value);
                     return (v, "ptr".into());
                 }
+                let table = self.witnesses.get(vtable).cloned();
+                let recv = table
+                    .as_ref()
+                    .map(|t| Self::iface_desc_ty(&t.receiver))
+                    .unwrap_or(Ty::Undef);
+                let did = self.desc_id(&recv);
+                if matches!(recv, Ty::Undef | Ty::Module(_)) {
+                    let sym = self.iface_const_singleton(did);
+                    return (sym, "ptr".into());
+                }
+                let (v, ll) = self.operand(b, value);
+                if matches!(recv, Ty::Iface(_)) {
+                    return (v, "ptr".into());
+                }
+                let traced = !*on_stack
+                    && table.as_ref().is_some_and(|t| {
+                        t.view.is_none_or(|vw| self.cyclic.is_traced_iface(vw))
+                            && self.cyclic.traced_child(&t.receiver).is_some()
+                    });
+                let init_kind = TS_OBJ_DESC | if traced { TS_TRACED } else { 0 };
                 let w = self.t();
-                let (base_kind, traced, dynamic_traced) = if !*on_stack
-                    && let Some(table) = self.witnesses.get(vtable)
-                {
-                    let traced = table.view.is_none_or(|v| self.cyclic.is_traced_iface(v))
-                        && self.cyclic.traced_child(&table.receiver).is_some();
-                    let view = table.view.unwrap_or(0);
-                    let base_kind = TS_OBJ_IFACE | (view << 8);
-                    let dynamic_traced = traced
-                        && (matches!(table.receiver.inner(), Ty::Iface(_))
-                            || self.is_immutable_iface_receiver(&table.receiver));
-                    (base_kind, traced, dynamic_traced)
-                } else {
-                    (TS_OBJ_IFACE, false, false)
-                };
                 if *on_stack {
-                    // The frame's, header written once in the entry block: a
-                    // count of zero reads as persistent, and its owner lets go
-                    // of what it carries.
-                    let total = TS_HDR as u64 + self.iface_size();
-                    let kind = self
-                        .witnesses
-                        .get(vtable)
-                        .and_then(|t| t.view)
-                        .map_or(TS_OBJ_IFACE, |view| TS_OBJ_IFACE | (view << 8));
                     let raw = self.t();
-                    self.frame_allocas.push(format!("{raw} = alloca [{total} x i8], align 16"));
+                    self.frame_allocas.push(format!("{raw} = alloca [24 x i8], align 16"));
                     self.frame_allocas.push(format!("store i32 0, ptr {raw}"));
                     let kp = self.t();
                     self.frame_allocas.push(format!("{kp} = getelementptr inbounds i8, ptr {raw}, i64 4"));
-                    self.frame_allocas.push(format!("store i32 {kind}, ptr {kp}"));
+                    self.frame_allocas.push(format!("store i32 {TS_OBJ_DESC}, ptr {kp}"));
                     self.line_fmt(format_args!("{w} = getelementptr inbounds i8, ptr {raw}, i64 {TS_HDR}"));
                 } else {
-                    // Both words of `%TsIface` are stored immediately below, so
-                    // `ts_alloc_raw` avoids zeroing and sets `kind` in one step.
-                    let init_kind = if traced && !dynamic_traced {
-                        base_kind | TS_TRACED
-                    } else {
-                        base_kind
-                    };
                     self.rt_used("ts_alloc_raw");
-                    let iface_size = self.iface_size();
                     self.line_fmt(format_args!(
-                        "{w} = call ptr @ts_alloc_raw(i64 {iface_size}, i32 {init_kind})"
+                        "{w} = call ptr @ts_alloc_raw(i64 16, i32 {init_kind})"
                     ));
                 }
-                self.line_fmt(format_args!("store ptr {v}, ptr {w}"));
-                let tp = self.t();
-                self.line_fmt(format_args!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
-                self.line_fmt(format_args!("store ptr @{vtable}, ptr {tp}"));
-                // When the receiver is an immutable lazy class/shape or a nested
-                // witness, copy its `TS_TRACED` bit onto the witness header.
-                if dynamic_traced {
-                    let kp = self.t();
-                    self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
-                    let id = self.label_id();
-                    let (rd, dn) = (format!("itr{id}.rd"), format!("itr{id}.dn"));
-                    let nz = self.t();
-                    self.line_fmt(format_args!("{nz} = icmp ne ptr {v}, null"));
-                    self.line_fmt(format_args!("br i1 {nz}, label %{rd}, label %{dn}"));
-                    let _ = writeln!(self.body, "{rd}:");
-                    let vkp = self.t();
-                    let vk = self.t();
-                    let vtr = self.t();
-                    let fk = self.t();
-                    self.line_fmt(format_args!("{vkp} = getelementptr inbounds i8, ptr {v}, i64 -4"));
-                    self.line_fmt(format_args!("{vk} = load i32, ptr {vkp}"));
-                    self.line_fmt(format_args!("{vtr} = and i32 {vk}, {TS_TRACED}"));
-                    self.line_fmt(format_args!("{fk} = or i32 {base_kind}, {vtr}"));
-                    self.line_fmt(format_args!("store i32 {fk}, ptr {kp}"));
-                    self.line_fmt(format_args!("br label %{dn}"));
-                    let _ = writeln!(self.body, "{dn}:");
+                self.line_fmt(format_args!("store i64 {did}, ptr {w}"));
+                let slot = self.t();
+                self.line_fmt(format_args!("{slot} = getelementptr inbounds i8, ptr {w}, i64 8"));
+                match ll.as_str() {
+                    "ptr" => self.line_fmt(format_args!("store ptr {v}, ptr {slot}")),
+                    "double" => self.line_fmt(format_args!("store double {v}, ptr {slot}")),
+                    "i64" => self.line_fmt(format_args!("store i64 {v}, ptr {slot}")),
+                    "i1" | "i8" | "i32" => {
+                        let ext = self.t();
+                        self.line_fmt(format_args!("{ext} = zext {ll} {v} to i64"));
+                        self.line_fmt(format_args!("store i64 {ext}, ptr {slot}"));
+                    }
+                    _ => self.line_fmt(format_args!("store {ll} {v}, ptr {slot}")),
                 }
                 (w, "ptr".into())
             }
@@ -12423,17 +12833,22 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("{w} = call ptr @ts.view.{view}(ptr {v})"));
                 (w, "ptr".into())
             }
-            RValue::Recast { value, from, to } => {
+            // View-independent `TS_OBJ_PLAIN` / `TS_OBJ_DESC` representation:
+            // recasting between interface views is a zero-instruction identity.
+            RValue::Recast { value, .. } => {
                 let (v, _) = self.operand(b, value);
-                let w = self.t();
-                self.line_fmt(format_args!("{w} = call ptr @ts.recast.{from}.{to}(ptr {v})"));
-                (w, "ptr".into())
+                (v, "ptr".into())
             }
             // A witness that is not there carries nothing, so the read is a
-            // helper rather than a load: `undefined` is the null pointer and
-            // the field of one faults.
+            // helper rather than a load; plain-only views are already their own
+            // canonical identity (0 instructions).
             RValue::IfaceIdentity(o) => {
                 let (v, _) = self.operand(b, o);
+                if let Some((view, _, _)) = operand_iface_ty(b, o)
+                    && self.view_is_plain_only(view)
+                {
+                    return (v, "ptr".into());
+                }
                 self.rt_used("ts_iface_identity");
                 let t = self.t();
                 self.line_fmt(format_args!("{t} = call ptr @ts_iface_identity(ptr {v})"));
@@ -13890,90 +14305,49 @@ impl<'a> Emitter<'a> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn emit_bound_wrapped_block(
+    fn emit_bound_desc_block(
         &mut self,
         bid: u32,
-        w: &str,
+        view: u32,
         slot: u32,
-        tail_args: &[String],
+        plain_args: &str,
+        param_lls: &[String],
         ret_ll: &str,
         default_val: &str,
-        wrapped_nullable: bool,
+        has_desc_entries: bool,
         inv: &Option<(String, String)>,
-        wrapped_lbl: &str,
+        desc_lbl: &str,
         join_lbl: &str,
         phi_in: &mut Vec<(String, String)>,
     ) {
         let void = ret_ll == "void";
-        let _ = writeln!(self.body, "{wrapped_lbl}:");
-        let dp = self.t();
-        self.line_fmt(format_args!("{dp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 0"));
-        let data = self.t();
-        self.line_fmt(format_args!("{data} = load ptr, ptr {dp}"));
-        let tp = self.t();
-        self.line_fmt(format_args!("{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"));
-        let vt = self.t();
-        self.line_fmt(format_args!("{vt} = load ptr, ptr {tp}"));
-        let ep = self.t();
-        self.line_fmt(format_args!(
-            "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
-            slot + WitnessTable::HEADER_SLOTS
-        ));
-        let wf = self.t();
-        self.line_fmt(format_args!("{wf} = load ptr, ptr {ep}"));
-        let arg_str = if tail_args.is_empty() {
-            format!("ptr {data}")
-        } else {
-            format!("ptr {data}, {}", tail_args.join(", "))
-        };
-        let wok_lbl = format!("bd{bid}_wok");
-        if !wrapped_nullable {
-            self.emit_bound_invoke_arm(
-                &wf,
-                &arg_str,
-                ret_ll,
-                inv,
-                wrapped_lbl,
-                wok_lbl,
-                join_lbl,
-                phi_in,
-            );
+        let _ = writeln!(self.body, "{desc_lbl}:");
+        if !has_desc_entries {
+            self.line_fmt(format_args!("br label %{join_lbl}"));
+            if !void {
+                phi_in.push((default_val.to_string(), desc_lbl.to_string()));
+            }
             return;
         }
-        let wcall_lbl = format!("bd{bid}_wcall");
-        let wnull_lbl = format!("bd{bid}_wnull");
-        let wnn = self.t();
-        self.line_fmt(format_args!("{wnn} = icmp ne ptr {wf}, null"));
-        if void {
-            self.line_fmt(format_args!("br i1 {wnn}, label %{wcall_lbl}, label %{join_lbl}"));
-            let _ = writeln!(self.body, "{wcall_lbl}:");
-            self.emit_bound_invoke_arm(
-                &wf,
-                &arg_str,
-                ret_ll,
-                inv,
-                &wcall_lbl,
-                wok_lbl,
-                join_lbl,
-                phi_in,
-            );
-        } else {
-            self.line_fmt(format_args!("br i1 {wnn}, label %{wcall_lbl}, label %{wnull_lbl}"));
-            let _ = writeln!(self.body, "{wcall_lbl}:");
-            self.emit_bound_invoke_arm(
-                &wf,
-                &arg_str,
-                ret_ll,
-                inv,
-                &wcall_lbl,
-                wok_lbl,
-                join_lbl,
-                phi_in,
-            );
-            let _ = writeln!(self.body, "{wnull_lbl}:");
-            self.line_fmt(format_args!("br label %{join_lbl}"));
-            phi_in.push((default_val.to_string(), wnull_lbl));
-        }
+        let key = BoundDescKey {
+            view,
+            slot,
+            ret_ll: ret_ll.to_string(),
+            param_lls: param_lls.to_vec(),
+            default_val: default_val.to_string(),
+        };
+        let callee = format!("@{}", bound_desc_sym(&key));
+        self.bound_desc_fns.insert(key);
+        self.emit_bound_invoke_arm(
+            &callee,
+            plain_args,
+            ret_ll,
+            inv,
+            desc_lbl,
+            format!("bd{bid}_dok"),
+            join_lbl,
+            phi_in,
+        );
     }
 
     fn emit_bound_call(
@@ -14027,6 +14401,7 @@ impl<'a> Emitter<'a> {
 
         let (w, _) = self.operand(b, witness);
         let mut tail_args: Vec<String> = Vec::with_capacity(args.len());
+        let mut param_lls: Vec<String> = Vec::with_capacity(args.len());
         let last = args.len().saturating_sub(1);
         for (i, a) in args.iter().enumerate() {
             let (v, ll) = self.operand(b, a);
@@ -14041,6 +14416,7 @@ impl<'a> Emitter<'a> {
                 &ll
             };
             let v = self.coerce(&v, &ll, want_ll);
+            param_lls.push(want_ll.to_string());
             tail_args.push(format!("{want_ll} {v}"));
         }
         let plain_args = if tail_args.is_empty() {
@@ -14061,102 +14437,42 @@ impl<'a> Emitter<'a> {
                 self.call_line(&format!("{r} = "), &format!("{ret_ll} @{sym}({plain_args})"));
                 (r, ret_ll.into())
             }
-            BoundDispatchPlan::WrappedOnly { nullable } => {
-                let dp = self.t();
-                self.line_fmt(format_args!(
-                    "{dp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 0"
-                ));
-                let data = self.t();
-                self.line_fmt(format_args!("{data} = load ptr, ptr {dp}"));
-                let tp = self.t();
-                self.line_fmt(format_args!(
-                    "{tp} = getelementptr inbounds %TsIface, ptr {w}, i32 0, i32 1"
-                ));
-                let vt = self.t();
-                self.line_fmt(format_args!("{vt} = load ptr, ptr {tp}"));
-                let ep = self.t();
-                self.line_fmt(format_args!(
-                    "{ep} = getelementptr inbounds ptr, ptr {vt}, i64 {}",
-                    slot + WitnessTable::HEADER_SLOTS
-                ));
-                let f = self.t();
-                self.line_fmt(format_args!("{f} = load ptr, ptr {ep}"));
-                let arg_str = if tail_args.is_empty() {
-                    format!("ptr {data}")
-                } else {
-                    format!("ptr {data}, {}", tail_args.join(", "))
-                };
-                if !nullable {
+            BoundDispatchPlan::DescOnly { desc_entries } => {
+                if desc_entries.is_empty() {
+                    let _ = self.invoke.take();
                     if void {
-                        self.call_line("", &format!("void {f}({arg_str})"));
                         return (String::new(), "void".into());
                     }
-                    let t = self.t();
-                    self.call_line(&format!("{t} = "), &format!("{ret_ll} {f}({arg_str})"));
-                    return (t, ret_ll.into());
+                    return (default_val, ret_ll.into());
                 }
-                let inv = self.invoke.take();
-                self.tmp += 1;
-                let n = self.tmp;
-                let call_lbl = format!("bc_call_{n}");
-                let null_lbl = format!("bc_null_{n}");
-                let join_lbl = format!("bc_join_{n}");
-                let nonnull = self.t();
-                self.line_fmt(format_args!("{nonnull} = icmp ne ptr {f}, null"));
+                let key = BoundDescKey {
+                    view,
+                    slot,
+                    ret_ll: ret_ll.to_string(),
+                    param_lls,
+                    default_val,
+                };
+                let sym = bound_desc_sym(&key);
+                self.bound_desc_fns.insert(key);
                 if void {
-                    self.line_fmt(format_args!(
-                        "br i1 {nonnull}, label %{call_lbl}, label %{join_lbl}"
-                    ));
-                    let _ = writeln!(self.body, "{call_lbl}:");
-                    match &inv {
-                        None => {
-                            self.line_fmt(format_args!("call void {f}({arg_str})"));
-                            self.line_fmt(format_args!("br label %{join_lbl}"));
-                        }
-                        Some((_, pad)) => {
-                            self.line_fmt(format_args!(
-                                "invoke void {f}({arg_str}) to label %{join_lbl} unwind label %{pad}"
-                            ));
-                        }
-                    }
-                    let _ = writeln!(self.body, "{join_lbl}:");
+                    self.call_line("", &format!("void @{sym}({plain_args})"));
                     return (String::new(), "void".into());
                 }
-                self.line_fmt(format_args!(
-                    "br i1 {nonnull}, label %{call_lbl}, label %{null_lbl}"
-                ));
-                let _ = writeln!(self.body, "{call_lbl}:");
-                let r = self.t();
-                match &inv {
-                    None => {
-                        self.line_fmt(format_args!("{r} = call {ret_ll} {f}({arg_str})"));
-                        self.line_fmt(format_args!("br label %{join_lbl}"));
-                    }
-                    Some((_, pad)) => {
-                        self.line_fmt(format_args!(
-                            "{r} = invoke {ret_ll} {f}({arg_str}) to label %{join_lbl} unwind label %{pad}"
-                        ));
-                    }
-                }
-                let _ = writeln!(self.body, "{null_lbl}:");
-                self.line_fmt(format_args!("br label %{join_lbl}"));
-                let _ = writeln!(self.body, "{join_lbl}:");
-                let res = self.t();
-                self.line_fmt(format_args!(
-                    "{res} = phi {ret_ll} [ {default_val}, %{null_lbl} ], [ {r}, %{call_lbl} ]"
-                ));
-                (res, ret_ll.into())
+                let t = self.t();
+                self.call_line(&format!("{t} = "), &format!("{ret_ll} @{sym}({plain_args})"));
+                (t, ret_ll.into())
             }
             BoundDispatchPlan::Oligomorphic {
                 groups,
-                has_wrapped,
-                wrapped_nullable,
+                has_desc,
+                desc_entries,
             } => {
+                let has_desc_entries = !desc_entries.is_empty();
                 let inv = self.invoke.take();
                 self.tmp += 1;
                 let bid = self.tmp;
                 let join_lbl = format!("bd{bid}_join");
-                let wrapped_lbl = format!("bd{bid}_wrap");
+                let desc_lbl = format!("bd{bid}_desc");
                 let mut phi_in: Vec<(String, String)> = Vec::new();
 
                 let kp = self.t();
@@ -14171,7 +14487,7 @@ impl<'a> Emitter<'a> {
                     self.line_fmt(format_args!("{key} = and i32 {k}, 134217727"));
                     for (i, (target, ranges)) in groups.iter().enumerate() {
                         let is_last = i + 1 == groups.len();
-                        if !has_wrapped && is_last {
+                        if !has_desc && is_last {
                             let cur_lbl = format!("bd{bid}_next_{}", i - 1);
                             match target {
                                 Some(sym) => {
@@ -14211,7 +14527,7 @@ impl<'a> Emitter<'a> {
                         }
                         let hit_lbl = format!("bd{bid}_hit_{i}");
                         let miss_lbl = if is_last {
-                            wrapped_lbl.clone()
+                            desc_lbl.clone()
                         } else {
                             format!("bd{bid}_next_{i}")
                         };
@@ -14246,13 +14562,13 @@ impl<'a> Emitter<'a> {
                     }
                 } else {
                     let plain_lbl = format!("bd{bid}_plain");
-                    if has_wrapped {
+                    if has_desc {
                         let ktag = self.t();
                         self.line_fmt(format_args!("{ktag} = and i32 {k}, 255"));
                         let isp = self.t();
                         self.line_fmt(format_args!("{isp} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"));
                         self.line_fmt(format_args!(
-                            "br i1 {isp}, label %{plain_lbl}, label %{wrapped_lbl}, !prof !{MD_WARM}"
+                            "br i1 {isp}, label %{plain_lbl}, label %{desc_lbl}, !prof !{MD_WARM}"
                         ));
                         let _ = writeln!(self.body, "{plain_lbl}:");
                     }
@@ -14355,17 +14671,18 @@ impl<'a> Emitter<'a> {
                         let _ = writeln!(self.body, "{next_lbl}:");
                     }
                 }
-                if has_wrapped {
-                    self.emit_bound_wrapped_block(
+                if has_desc {
+                    self.emit_bound_desc_block(
                         bid,
-                        &w,
+                        view,
                         slot,
-                        &tail_args,
+                        &plain_args,
+                        &param_lls,
                         ret_ll,
                         &default_val,
-                        wrapped_nullable,
+                        has_desc_entries,
                         &inv,
-                        &wrapped_lbl,
+                        &desc_lbl,
                         &join_lbl,
                         &mut phi_in,
                     );
@@ -14386,16 +14703,17 @@ impl<'a> Emitter<'a> {
                 min_lid,
                 entries,
                 has_null,
-                has_wrapped,
-                wrapped_nullable,
+                has_desc,
+                desc_entries,
             } => {
+                let has_desc_entries = !desc_entries.is_empty();
                 self.bound_disp_tables.insert((view, slot));
                 let n = entries.len();
                 let inv = self.invoke.take();
                 self.tmp += 1;
                 let bid = self.tmp;
                 let join_lbl = format!("bd{bid}_join");
-                let wrapped_lbl = format!("bd{bid}_wrap");
+                let desc_lbl = format!("bd{bid}_desc");
                 let plain_lbl = format!("bd{bid}_plain");
                 let load_lbl = format!("bd{bid}_load");
                 let pcall_lbl = format!("bd{bid}_pcall");
@@ -14406,13 +14724,13 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
                 let k = self.t();
                 self.line_fmt(format_args!("{k} = load i32, ptr {kp}"));
-                if has_wrapped {
+                if has_desc {
                     let ktag = self.t();
                     self.line_fmt(format_args!("{ktag} = and i32 {k}, 255"));
                     let isp = self.t();
                     self.line_fmt(format_args!("{isp} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"));
                     self.line_fmt(format_args!(
-                        "br i1 {isp}, label %{plain_lbl}, label %{wrapped_lbl}, !prof !{MD_WARM}"
+                        "br i1 {isp}, label %{plain_lbl}, label %{desc_lbl}, !prof !{MD_WARM}"
                     ));
                     let _ = writeln!(self.body, "{plain_lbl}:");
                 }
@@ -14476,17 +14794,18 @@ impl<'a> Emitter<'a> {
                     self.line_fmt(format_args!("br label %{join_lbl}"));
                     phi_in.push((default_val.clone(), null_lbl));
                 }
-                if has_wrapped {
-                    self.emit_bound_wrapped_block(
+                if has_desc {
+                    self.emit_bound_desc_block(
                         bid,
-                        &w,
+                        view,
                         slot,
-                        &tail_args,
+                        &plain_args,
+                        &param_lls,
                         ret_ll,
                         &default_val,
-                        wrapped_nullable,
+                        has_desc_entries,
                         &inv,
-                        &wrapped_lbl,
+                        &desc_lbl,
                         &join_lbl,
                         &mut phi_in,
                     );
@@ -14504,16 +14823,17 @@ impl<'a> Emitter<'a> {
                 (res, ret_ll.into())
             }
             BoundDispatchPlan::SparseSwitch {
-                has_wrapped,
-                wrapped_nullable,
+                has_desc,
+                desc_entries,
                 ..
             } => {
+                let has_desc_entries = !desc_entries.is_empty();
                 self.bound_lookup_fns.insert((view, slot));
                 let inv = self.invoke.take();
                 self.tmp += 1;
                 let bid = self.tmp;
                 let join_lbl = format!("bd{bid}_join");
-                let wrapped_lbl = format!("bd{bid}_wrap");
+                let desc_lbl = format!("bd{bid}_desc");
                 let plain_lbl = format!("bd{bid}_plain");
                 let pcall_lbl = format!("bd{bid}_pcall");
                 let null_lbl = format!("bd{bid}_null");
@@ -14523,13 +14843,13 @@ impl<'a> Emitter<'a> {
                 self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {w}, i64 -4"));
                 let k = self.t();
                 self.line_fmt(format_args!("{k} = load i32, ptr {kp}"));
-                if has_wrapped {
+                if has_desc {
                     let ktag = self.t();
                     self.line_fmt(format_args!("{ktag} = and i32 {k}, 255"));
                     let isp = self.t();
                     self.line_fmt(format_args!("{isp} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"));
                     self.line_fmt(format_args!(
-                        "br i1 {isp}, label %{plain_lbl}, label %{wrapped_lbl}, !prof !{MD_WARM}"
+                        "br i1 {isp}, label %{plain_lbl}, label %{desc_lbl}, !prof !{MD_WARM}"
                     ));
                     let _ = writeln!(self.body, "{plain_lbl}:");
                 }
@@ -14563,17 +14883,18 @@ impl<'a> Emitter<'a> {
                     self.line_fmt(format_args!("br label %{join_lbl}"));
                     phi_in.push((default_val.clone(), null_lbl));
                 }
-                if has_wrapped {
-                    self.emit_bound_wrapped_block(
+                if has_desc {
+                    self.emit_bound_desc_block(
                         bid,
-                        &w,
+                        view,
                         slot,
-                        &tail_args,
+                        &plain_args,
+                        &param_lls,
                         ret_ll,
                         &default_val,
-                        wrapped_nullable,
+                        has_desc_entries,
                         &inv,
-                        &wrapped_lbl,
+                        &desc_lbl,
                         &join_lbl,
                         &mut phi_in,
                     );
@@ -14635,6 +14956,80 @@ impl<'a> Emitter<'a> {
                         &format!("double {callee}(ptr {s}, {arg})"),
                     );
                     return (t, "double".into());
+                }
+                if args.len() == 1
+                    && self.invoke.is_none()
+                    && let Some((view, is_opt, has_null)) = operand_iface_ty(b, &args[0])
+                    && self.view_is_plain_only(view)
+                {
+                    if *name == "ts_iface_identity" {
+                        let (w, w_ll) = self.operand(b, &args[0]);
+                        let w = self.coerce(&w, &w_ll, "ptr");
+                        return (w, "ptr".into());
+                    }
+                    if *name == "ts_iface_is_wrapped" {
+                        if want.as_ref().is_some_and(|(t, _)| *t == Ty::Bool) {
+                            return ("false".into(), "i1".into());
+                        }
+                        return ("0".into(), "i32".into());
+                    }
+                    if *name == "ts_iface_value"
+                        && !self.rc_check
+                        && let Some(desc_tag) = self.unknown_slot_tag(crate::ty::SumSlot::Desc)
+                    {
+                        let (w, w_ll) = self.operand(b, &args[0]);
+                        let w = self.coerce(&w, &w_ll, "ptr");
+                        self.rt_used("ts_obj_dup");
+                        if !is_opt {
+                            self.line_fmt(format_args!("call void @ts_obj_dup(ptr {w})"));
+                            let u = self.t();
+                            let t = self.t();
+                            let r = self.t();
+                            self.line_fmt(format_args!("{u} = ptrtoint ptr {w} to i64"));
+                            self.line_fmt(format_args!("{t} = or i64 {u}, {desc_tag}"));
+                            self.line_fmt(format_args!("{r} = inttoptr i64 {t} to ptr"));
+                            return (r, "ptr".into());
+                        }
+                        let id = self.label_id();
+                        let (ent_lbl, tag_lbl, done_lbl) = (
+                            format!("ifv{id}.ent"),
+                            format!("ifv{id}.tag"),
+                            format!("ifv{id}.dn"),
+                        );
+                        self.line_fmt(format_args!("br label %{ent_lbl}"));
+                        let _ = writeln!(self.body, "{ent_lbl}:");
+                        let is_null = self.t();
+                        self.line_fmt(format_args!("{is_null} = icmp eq ptr {w}, null"));
+                        let skip = if has_null {
+                            let is_js_null = self.t();
+                            let comb = self.t();
+                            self.line_fmt(format_args!(
+                                "{is_js_null} = icmp eq ptr {w}, {NULL_VALUE}"
+                            ));
+                            self.line_fmt(format_args!("{comb} = or i1 {is_null}, {is_js_null}"));
+                            comb
+                        } else {
+                            is_null
+                        };
+                        self.line_fmt(format_args!(
+                            "br i1 {skip}, label %{done_lbl}, label %{tag_lbl}, !prof !{MD_COLD}"
+                        ));
+                        let _ = writeln!(self.body, "{tag_lbl}:");
+                        self.line_fmt(format_args!("call void @ts_obj_dup(ptr {w})"));
+                        let u = self.t();
+                        let t = self.t();
+                        let r = self.t();
+                        self.line_fmt(format_args!("{u} = ptrtoint ptr {w} to i64"));
+                        self.line_fmt(format_args!("{t} = or i64 {u}, {desc_tag}"));
+                        self.line_fmt(format_args!("{r} = inttoptr i64 {t} to ptr"));
+                        self.line_fmt(format_args!("br label %{done_lbl}"));
+                        let _ = writeln!(self.body, "{done_lbl}:");
+                        let out = self.t();
+                        self.line_fmt(format_args!(
+                            "{out} = phi ptr [ {w}, %{ent_lbl} ], [ {r}, %{tag_lbl} ]"
+                        ));
+                        return (out, "ptr".into());
+                    }
                 }
                 if *name == "ts_fn_has_properties" && args.len() == 1 && self.invoke.is_none() {
                     let (fn_ptr, fn_ll) = self.operand(b, &args[0]);
@@ -14986,8 +15381,8 @@ impl<'a> Emitter<'a> {
                 (t, ret_ll.into())
             }
             // A method reached through a witness. Zero-wrapper plain receivers
-            // dispatch directly via 4-tier `BoundDispatchPlan`; wrapped
-            // `TS_OBJ_IFACE` receivers read through the witness vtable.
+            // dispatch directly via 4-tier `BoundDispatchPlan`; non-plain
+            // `TS_OBJ_DESC` receivers dispatch via cold `@ts.iface.desc.*`.
             Callee::Bound { witness, view, slot } => {
                 self.emit_bound_call(b, witness, *view, *slot, args, &want)
             }
@@ -16822,10 +17217,7 @@ fn promote_unk_thunk(trace_len: usize) -> String {
          br i1 %vrc_pos, label %promote, label %done\n\
          chk_plain:\n  \
          %is_plain = icmp eq i32 %vtag, {TS_OBJ_PLAIN}\n  \
-         br i1 %is_plain, label %chk_imm, label %chk_iface\n\
-         chk_iface:\n  \
-         %is_iface = icmp eq i32 %vtag, {TS_OBJ_IFACE}\n  \
-         br i1 %is_iface, label %done, label %slow\n\
+         br i1 %is_plain, label %chk_imm, label %slow\n\
          chk_imm:\n  \
          %vid0 = lshr i32 %vk, 8\n  \
          %vid = and i32 %vid0, 524287\n  \
@@ -16878,10 +17270,7 @@ fn promote_obj_thunk(trace_len: usize) -> String {
          br i1 %vrc_pos, label %promote, label %done\n\
          chk_plain:\n  \
          %is_plain = icmp eq i32 %vtag, {TS_OBJ_PLAIN}\n  \
-         br i1 %is_plain, label %chk_imm, label %chk_iface\n\
-         chk_iface:\n  \
-         %is_iface = icmp eq i32 %vtag, {TS_OBJ_IFACE}\n  \
-         br i1 %is_iface, label %done, label %slow\n\
+         br i1 %is_plain, label %chk_imm, label %slow\n\
          chk_imm:\n  \
          %vid0 = lshr i32 %vk, 8\n  \
          %vid = and i32 %vid0, 524287\n  \

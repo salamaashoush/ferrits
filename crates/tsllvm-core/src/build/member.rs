@@ -655,12 +655,10 @@ impl<'a> Builder<'a> {
             self.terminate(Term::Goto(join));
             self.start(join);
             self.terminate(Term::Return(Some(Operand::Copy(Place::Local(out)))));
-            // Allow small live getters (`<= 6` arms and compact block count) to
+            // Allow small live getters (`<= 16` arms and compact block count) to
             // emit normal inlineable IR without `optsize minsize` / `compact_rc`,
             // while keeping high-cardinality dispatchers compact.
-            if arm_count <= 6 && self.body.blocks.len() <= 32 {
-                self.body.small = false;
-            }
+            self.body.small = !(arm_count <= 16 && self.body.blocks.len() <= 64);
             Ok(())
         })();
         let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));

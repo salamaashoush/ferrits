@@ -2699,9 +2699,6 @@ pub fn run_whole_program(
 struct BoundEntrySig {
     params: Vec<&'static str>,
     ret: &'static str,
-    is_vt: bool,
-    is_vt_m: bool,
-    param0_ty: Option<(Ty, Repr)>,
 }
 
 struct BodyDefInfo {
@@ -2892,62 +2889,12 @@ fn build_bound_entry_sigs(bodies: &[Body]) -> HashMap<String, BoundEntrySig> {
             .collect();
         let ret = body.ret.0.ll_ret_repr(body.ret.1);
         let bare = body.name.trim_start_matches('@');
-        let param0_ty = body.params.first().and_then(|&p| {
-            let d = &body.locals[p as usize];
-            (!d.boxed && !d.cell).then(|| (d.ty.clone(), body.repr_of(p)))
-        });
         out.insert(
             bare.to_string(),
-            BoundEntrySig {
-                params,
-                ret,
-                is_vt: bare.starts_with("vt."),
-                is_vt_m: bare.starts_with("vt.m."),
-                param0_ty,
-            },
+            BoundEntrySig { params, ret },
         );
     }
     out
-}
-
-fn build_mono_bound_slots(
-    witnesses: &BTreeMap<String, WitnessTable>,
-) -> HashMap<(u32, u32), (String, Option<Ty>)> {
-    let mut by_view: HashMap<u32, Vec<&WitnessTable>> = HashMap::default();
-    for table in witnesses.values() {
-        if let Some(view) = table.view {
-            by_view.entry(view).or_default().push(table);
-        }
-    }
-    let mut mono = HashMap::default();
-    for (view, tables) in by_view {
-        // Path B emits `LoadIfaceData` (loading field 0 of a `TsIface` wrapper),
-        // which is only valid when every table of `view` is wrapped (`!t.unwrapped`).
-        // Views with unwrapped `TS_OBJ_PLAIN` receivers are devirtualised locally
-        // by Path A and globally by `emit.rs`'s direct Tier 1 static dispatch.
-        if tables.iter().any(|t| t.unwrapped) {
-            continue;
-        }
-        let same_receiver = tables[1..]
-            .iter()
-            .all(|t| t.receiver == tables[0].receiver)
-            .then(|| tables[0].receiver.clone());
-        let max_slots = tables
-            .iter()
-            .map(|t| t.entries.len() + t.properties.len())
-            .max()
-            .unwrap_or(0);
-        for slot in 0..max_slots as u32 {
-            let Some(first) = witness_slot_entry(tables[0], slot) else { continue };
-            if first.is_empty() {
-                continue;
-            }
-            if tables[1..].iter().all(|t| witness_slot_entry(t, slot) == Some(first)) {
-                mono.insert((view, slot), (first.to_string(), same_receiver.clone()));
-            }
-        }
-    }
-    mono
 }
 
 fn simple_operand_ll(body: &Body, op: &Operand) -> Option<&'static str> {
@@ -2991,7 +2938,6 @@ fn dest_ret_ll(body: &Body, dest: Option<&Place>) -> Option<&'static str> {
 
 enum BoundDataSource {
     Direct(Operand),
-    LoadIfaceData(LocalId, Ty, Repr),
 }
 
 enum BoundArg {
@@ -3044,7 +2990,6 @@ fn plan_bound_call(
     body: &Body,
     defs: &BodyDefInfo,
     witnesses: &BTreeMap<String, WitnessTable>,
-    mono_slots: &HashMap<(u32, u32), (String, Option<Ty>)>,
     entry_sigs: &HashMap<String, BoundEntrySig>,
     bb: BlockId,
     si: usize,
@@ -3058,6 +3003,8 @@ fn plan_bound_call(
         return None;
     }
     // Path A: witness resolves via single-def copy chain to `RValue::IfaceNew`.
+    // Path B (`LoadIfaceData`) is retired in Phase 2 since `TS_OBJ_IFACE` no
+    // longer exists at runtime; `emit.rs` Tier 1 handles monomorphic `Callee::Bound`.
     let resolved = defs.resolve_copy(body, witness.clone());
     if let Operand::Copy(Place::Local(wl)) | Operand::Move(Place::Local(wl)) = &resolved
         && defs.def_count[*wl as usize] == 1
@@ -3094,43 +3041,7 @@ fn plan_bound_call(
             });
         }
     }
-
-    // Path B: whole-program monomorphic `(view, slot)` across all witness tables for `view`.
-    let (Operand::Copy(Place::Local(w)) | Operand::Move(Place::Local(w))) = witness else {
-        return None;
-    };
-    let w_decl = body.locals.get(*w as usize)?;
-    if w_decl.boxed || w_decl.cell {
-        return None;
-    }
-    let Ty::Iface(view) = w_decl.ty else {
-        return None;
-    };
-    let (entry_name, same_receiver) = mono_slots.get(&(view, slot))?;
-    let sig = entry_sigs.get(entry_name.trim_start_matches('@'))?;
-    // For `vt.m.*` thunks (which `specialize.rs` and `inline.rs` may clone or
-    // inline), type the loaded `data` temp with the exact monomorphic receiver
-    // type so RC inference and `bind_params` see matching RC ownership. Other
-    // `vt.*` helpers remain non-inlined indirect entries and use `Ty::Undef`.
-    let (data_ty, data_repr) = if sig.is_vt_m {
-        let recv = same_receiver.as_ref()?;
-        let (p0_ty, p0_repr) = sig.param0_ty.as_ref()?;
-        if p0_ty != recv || p0_ty.ll_repr(*p0_repr) != "ptr" {
-            return None;
-        }
-        (p0_ty.clone(), *p0_repr)
-    } else if sig.is_vt {
-        (Ty::Undef, Repr::F64)
-    } else {
-        return None;
-    };
-    let mapped_args = match_bound_args_and_ret(body, args, dest, sig)?;
-    Some(BoundEdit {
-        loc,
-        entry: entry_name.clone(),
-        data: BoundDataSource::LoadIfaceData(*w, data_ty, data_repr),
-        args: mapped_args,
-    })
+    None
 }
 
 fn apply_bound_edits(body: &mut Body, edits: Vec<BoundEdit>) -> usize {
@@ -3148,21 +3059,7 @@ fn apply_bound_edits(body: &mut Body, edits: Vec<BoundEdit>) -> usize {
     let mut hits = 0;
     let build_call = |body: &mut Body, edit: BoundEdit, span: oxc_span::Span| -> (Vec<Stmt>, String, Vec<Operand>) {
         let mut prep = Vec::new();
-        let data_op = match edit.data {
-            BoundDataSource::Direct(op) => op,
-            BoundDataSource::LoadIfaceData(w, data_ty, data_repr) => {
-                let data_l = body.new_temp(data_ty, data_repr);
-                body.locals[data_l as usize].borrows = Some(w);
-                prep.push(Stmt::new(
-                    StmtKind::Assign(
-                        Place::Local(data_l),
-                        RValue::Load(Place::Field { base: w, index: 0, owner: FieldOwner::Closure }),
-                    ),
-                    span,
-                ));
-                Operand::Copy(Place::Local(data_l))
-            }
-        };
+        let BoundDataSource::Direct(data_op) = edit.data;
         let mut call_args = Vec::with_capacity(1 + edit.args.len());
         call_args.push(data_op);
         for arg in edit.args {
@@ -3224,7 +3121,6 @@ pub fn devirt_bound_bodies(
         return vec![0; bodies.len()];
     }
     let entry_sigs = build_bound_entry_sigs(bodies);
-    let mono_slots = build_mono_bound_slots(witnesses);
     let mut hits = vec![0; bodies.len()];
     for (bi, body) in bodies.iter_mut().enumerate() {
         if !has_bound_call(body) {
@@ -3250,7 +3146,6 @@ pub fn devirt_bound_bodies(
                         body,
                         &defs,
                         witnesses,
-                        &mono_slots,
                         &entry_sigs,
                         bb,
                         si,
@@ -3269,7 +3164,6 @@ pub fn devirt_bound_bodies(
                     body,
                     &defs,
                     witnesses,
-                    &mono_slots,
                     &entry_sigs,
                     bb,
                     blk.stmts.len(),

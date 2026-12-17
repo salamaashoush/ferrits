@@ -1698,7 +1698,14 @@ TS_ELEM_OPS(ts_elem_box, void, ts_obj_dup, ts_box_drop);
 // which is the null the caller compares against.
 void *ts_iface_identity(void *p) {
   if (!p || p == tsi_null) return p;
-  if ((ts_header(p)->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) return p;
+  const uint32_t tag = (uint32_t)ts_header(p)->kind & TS_KIND_MASK;
+  if (tag == TS_OBJ_PLAIN) return p;
+  if (tag == TS_OBJ_DESC) {
+    int64_t id;
+    void *bare;
+    desc_parts(p, &id, &bare);
+    return tsi_desc_identity(bare, id);
+  }
   TsIface *w = p;
   void *(*identity)(void *) = (void *(*)(void *))w->vt[1];
   return identity ? identity(w->data) : w->data;
@@ -1721,10 +1728,12 @@ void *ts_unknown_identity(void *p) {
 // Return an owned tagged value through the receiver's normal conversion.
 void *ts_iface_value(void *p) {
   if (!p || p == tsi_null) return p;
-  if ((ts_header(p)->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+  const uint32_t tag = (uint32_t)ts_header(p)->kind & TS_KIND_MASK;
+  if (tag == TS_OBJ_PLAIN) {
     ts_obj_dup(p);
     return tsi_unknown(p, TSI_UNK_DESC);
   }
+  if (tag == TS_OBJ_DESC) return tsi_iface_desc_to_unknown(p);
   TsIface *w = p;
   void *(*value)(void *, int64_t) = (void *(*)(void *, int64_t))w->vt[2];
   return value(w->data, 0);
@@ -1732,7 +1741,9 @@ void *ts_iface_value(void *p) {
 
 int32_t ts_iface_is_wrapped(void *p) {
   if (!p || p == tsi_null) return 0;
-  if ((ts_header(p)->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) return 0;
+  const uint32_t tag = (uint32_t)ts_header(p)->kind & TS_KIND_MASK;
+  if (tag == TS_OBJ_PLAIN) return 0;
+  if (tag == TS_OBJ_DESC) return tsi_iface_desc_is_wrapped(p);
   TsIface *w = p;
   return w->vt[1] == (void *)ts_unknown_identity ? 1 : 0;
 }
@@ -1988,7 +1999,8 @@ void ts_iface_drop(void *p) {
   if (!p || p == tsi_null) return;
   TsCounted *h = tsi_child_of(p, TS_CHILD_OBJECT);
   const uint32_t kind = (uint32_t)h->kind;
-  if ((kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+  const uint32_t tag = kind & TS_KIND_MASK;
+  if (tag == TS_OBJ_PLAIN) {
 #if !defined(TS_STATS) && !defined(TS_RC_CHECK)
     const int32_t rc = tsi_rc_read(&h->rc);
     if (rc == TS_RC_PERSISTENT) return;
@@ -2001,6 +2013,10 @@ void ts_iface_drop(void *p) {
     }
 #endif
     tsi_plain_drop(p);
+    return;
+  }
+  if (tag == TS_OBJ_DESC) {
+    tsi_desc_drop(p);
     return;
   }
   TsIface *w = p;
@@ -3274,6 +3290,8 @@ static int32_t dict_has_iterator(TsMap *m) {
   return ts_map_proto_has(m, &k_sym) == 1;
 }
 
+int32_t ts_val_has_iterator(void *v);
+
 static int32_t ops_val_has_iterator(const TsElemOps *ops, void *held) {
   if (!ops || !held) return 0;
   if (ops == &ts_elem_map || ops == &ts_elem_array || ops == &ts_elem_iter || ops == &ts_elem_str)
@@ -3293,15 +3311,27 @@ static int32_t ops_val_has_iterator(const TsElemOps *ops, void *held) {
     return ts_function_property_has(held, &k_sym);
   }
   if (ops == &ts_elem_iface) {
-    if (held == tsi_null || (ts_header(held)->kind & TS_KIND_MASK) == TS_OBJ_PLAIN)
-      return 0;
+    if (held == tsi_null) return 0;
+    const uint32_t tag = (uint32_t)ts_header(held)->kind & TS_KIND_MASK;
+    if (tag == TS_OBJ_PLAIN) return 0;
+    if (tag == TS_OBJ_DESC) {
+      int64_t id = -1;
+      void *inner = NULL;
+      tsi_desc_unpack(held, &id, &inner);
+      if (!inner) return 0;
+      const TsElemOps *inner_ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+      return ops_val_has_iterator(inner_ops, inner);
+    }
+    if (tag != TS_OBJ_IFACE) return 0;
     TsIface *w = (TsIface *)held;
     const TsElemOps *inner_ops = (const TsElemOps *)w->vt[0];
     return ops_val_has_iterator(inner_ops, w->data);
   }
   if (ops == &ts_elem_box || ops == &ts_elem_f64 || ops == &ts_elem_int || ops == &ts_elem_bool ||
-      ops == &ts_elem_opt_num || ops == &ts_elem_nothing || ops == &ts_elem_region)
+      ops == &ts_elem_opt_num || ops == &ts_elem_nothing || ops == &ts_elem_region ||
+      ops == &ts_elem_bigint)
     return 0;
+  if (ops->any == TSI_ANY_UNKNOWN) return ts_val_has_iterator(held);
   if (ops->dup && (ops->child == TS_CHILD_HEAD || (ops->child == TS_CHILD_NONE && ops->any == TSI_ANY_NONE))) {
     const int32_t k = ((const TsCounted *)held)->kind;
     if (k == TS_OBJ_ITER || k == TS_OBJ_GEN || k == TS_OBJ_HEADERS ||
@@ -3312,7 +3342,6 @@ static int32_t ops_val_has_iterator(const TsElemOps *ops, void *held) {
   return 0;
 }
 
-int32_t ts_val_has_iterator(void *v);
 int32_t ts_val_has_iterator(void *v) {
   if (!v || !tsi_unknown_ready()) return 0;
 #if TSI_NUM_INLINE
@@ -3390,7 +3419,8 @@ int32_t ts_iface_unwrap(void *p, void **out) {
       return 0;
     }
     const TsHeader *h = ts_header(p);
-    if ((h->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+    const uint32_t tag = (uint32_t)h->kind & TS_KIND_MASK;
+    if (tag == TS_OBJ_PLAIN) {
       int32_t lid = TS_KIND_TAG(h->kind);
       if (lid >= 0 && lid < tsi_layout_to_desc_count && tsi_layout_to_desc[lid] == -2) {
         return 0;
@@ -3398,7 +3428,10 @@ int32_t ts_iface_unwrap(void *p, void **out) {
       *out = p;
       return 1;
     }
-    if ((h->kind & TS_KIND_MASK) != TS_OBJ_IFACE) return 0;
+    if (tag == TS_OBJ_DESC) {
+      return tsi_iface_desc_unwrap(p, out);
+    }
+    if (tag != TS_OBJ_IFACE) return 0;
     TsIface *w = (TsIface *)p;
     const TsElemOps *ops = (const TsElemOps *)w->vt[0];
     if (!ops || !w->data || w->data == tsi_null) return 0;

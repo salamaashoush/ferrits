@@ -52,6 +52,19 @@ pub(in crate::build) enum MethodThis {
 
 impl<'a> Builder<'a> {
     pub(in crate::build) fn ensure_witness_table(&mut self, symbol: &str, receiver: &Ty, shape: u32) {
+        self.forgiving_witnesses.remove(symbol);
+        self.ensure_witness_table_inner(symbol, receiver, shape);
+    }
+
+    pub(in crate::build) fn ensure_witness_table_forgiving(&mut self, symbol: &str, receiver: &Ty, shape: u32) {
+        if self.witnesses.contains_key(symbol) {
+            return;
+        }
+        self.forgiving_witnesses.insert(symbol.to_string());
+        self.ensure_witness_table_inner(symbol, receiver, shape);
+    }
+
+    fn ensure_witness_table_inner(&mut self, symbol: &str, receiver: &Ty, shape: u32) {
         if self.witnesses.contains_key(symbol) { return; }
         // Register before adapting recursive signatures. Stable declared slots
         // remain null until a call, read, or write actually requests them.
@@ -74,10 +87,114 @@ impl<'a> Builder<'a> {
         for index in 0..count { self.ensure_view_property(symbol, shape, index); }
     }
 
+    /// Runtime-refusal witness stub (`ts_unknown_cast`) matching `target`'s ABI,
+    /// used only for incompatible slots of forgiving `view_flows`-propagated tables.
+    fn shared_refusal_stub(&mut self, target: &crate::ty::FnTy) -> String {
+        let key = Self::canonical_vt_fn(target, false);
+        if let Some(name) = self.shared_vt_refusals.get(&key).cloned() {
+            return name;
+        }
+        let name = format!("vt.refuse.{}", self.shared_vt_refusals.len());
+        self.shared_vt_refusals.insert(key.clone(), name.clone());
+        let saved = self.swap_out();
+        let _ = self.start_adapter_body(&name, &key, Ty::Undef, None);
+        self.body.small = true;
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+        name
+    }
+
+    fn refusal_stub_for_entry(&mut self, operation: usize, field: &crate::infer::Field) -> Option<String> {
+        match operation {
+            0 => {
+                let Ty::Fn(target) = field.ty.inner() else { return None };
+                Some(self.shared_refusal_stub(target))
+            }
+            1 => {
+                let target_ty = Self::canonical_vt_ty(&field.ty);
+                Some(self.shared_refusal_stub(&crate::ty::FnTy::new(Vec::new(), target_ty)))
+            }
+            2 => {
+                let target_ty = Self::canonical_vt_ty(&field.ty);
+                Some(self.shared_refusal_stub(&crate::ty::FnTy::new(vec![target_ty], Ty::Void)))
+            }
+            _ => None,
+        }
+    }
+
+    fn shared_property_refusal_stub(&mut self, access: PropertyAccess) -> String {
+        let (disc, extra) = match access {
+            PropertyAccess::Read => (0u8, 0u32),
+            PropertyAccess::Write => (1, 0),
+            PropertyAccess::Index => (2, 0),
+            PropertyAccess::Has(_) => (3, 0),
+            PropertyAccess::Json | PropertyAccess::Inspect | PropertyAccess::Delete => (4, 0),
+            PropertyAccess::Keys => (5, 0),
+            PropertyAccess::Present | PropertyAccess::HasNamed(_) => (6, 0),
+            PropertyAccess::Layout(target) => (7, target),
+            PropertyAccess::IndexWrite => (8, 0),
+            PropertyAccess::IndexDelete => (9, 0),
+        };
+        if let Some(name) = self.shared_vt_prop_refusals.get(&(disc, extra)).cloned() {
+            return name;
+        }
+        let name = format!("vt.prop.refuse.{}", self.shared_vt_prop_refusals.len());
+        self.shared_vt_prop_refusals.insert((disc, extra), name.clone());
+        let saved = self.swap_out();
+        match access {
+            PropertyAccess::Has(_) => {
+                self.body = Body::new(name.clone(), (Ty::Num, Repr::Int));
+                let receiver = self.body.new_local(Ty::Undef, Repr::F64, None);
+                let key = self.body.new_local(Ty::Str, Repr::F64, None);
+                let count = self.body.new_local(Ty::Num, Repr::Int, None);
+                self.body.params.extend([receiver, key, count]);
+                let entry = self.fresh();
+                self.reachable.clear();
+                self.start_entry(entry);
+            }
+            PropertyAccess::Index => {
+                let target = crate::ty::FnTy::new(vec![Ty::Str], Ty::Unknown);
+                let _ = self.start_adapter_body(&name, &target, Ty::Undef, None);
+            }
+            PropertyAccess::IndexWrite => {
+                let target = crate::ty::FnTy::new(vec![Ty::Str, Ty::Unknown], Ty::Void);
+                let _ = self.start_adapter_body(&name, &target, Ty::Undef, None);
+            }
+            PropertyAccess::IndexDelete => {
+                let target = crate::ty::FnTy::new(vec![Ty::Str], Ty::Bool);
+                let _ = self.start_adapter_body(&name, &target, Ty::Undef, None);
+            }
+            _ => {
+                let (params, ret) = match access {
+                    PropertyAccess::Keys => (Vec::new(), Ty::Array(Arc::new(Ty::Str))),
+                    PropertyAccess::Present | PropertyAccess::HasNamed(_) => (Vec::new(), Ty::Bool),
+                    PropertyAccess::Layout(target) => (Vec::new(), self.a.shape_ty(target)),
+                    PropertyAccess::Read => (Vec::new(), Ty::Unknown),
+                    PropertyAccess::Write => (vec![Ty::Unknown], Ty::Void),
+                    _ => (Vec::new(), Ty::Void),
+                };
+                let target = crate::ty::FnTy::new(params, ret);
+                let _ = self.start_adapter_body(&name, &target, Ty::Undef, None);
+            }
+        }
+        self.body.small = true;
+        let refuse = self.rt_call("ts_unknown_cast", vec![], Ty::Void, Repr::Int);
+        self.emit(StmtKind::Eval(refuse));
+        self.terminate(Term::Unreachable);
+        let body = std::mem::replace(&mut self.body, Body::new(String::new(), (Ty::Void, Repr::Int)));
+        self.swap_in(saved);
+        self.extra.push(body);
+        name
+    }
+
     /// Requests only visit receivers of this view. Keep the index alongside
     /// table registration so erasure, declared entries, and dynamic properties
     /// share one lookup instead of scanning every table for each operation.
-    fn tables_of_view(&self, view: u32) -> Vec<String> {
+    pub(in crate::build) fn tables_of_view(&self, view: u32) -> Vec<String> {
         self.view_tables.get(&view).into_iter().flatten().cloned().collect()
     }
 
@@ -116,6 +233,26 @@ impl<'a> Builder<'a> {
     }
 
     fn ensure_witness_entry(&mut self, symbol: &str, view: u32, entry: u32) {
+        let forgiving = self.forgiving_witnesses.contains(symbol);
+        let saved_announce = self.announce;
+        let refusals_before = self.refusals.len();
+        if forgiving {
+            self.announce = false;
+        }
+        self.ensure_witness_entry_inner(symbol, view, entry, forgiving, refusals_before);
+        if forgiving {
+            self.announce = saved_announce;
+        }
+    }
+
+    fn ensure_witness_entry_inner(
+        &mut self,
+        symbol: &str,
+        view: u32,
+        entry: u32,
+        forgiving: bool,
+        refusals_before: usize,
+    ) {
         let count = self.a.shapes[view as usize].fields.len();
         let slot = entry as usize % count;
         let operation = entry as usize / count;
@@ -129,10 +266,24 @@ impl<'a> Builder<'a> {
             return self.ensure_absent_entry(symbol, view, entry, operation, slot, &field);
         }
         if let Ty::Module(Dep::Builtin(module)) = receiver {
-            return self.ensure_module_entry(symbol, (view, entry), operation, slot, module, &field);
+            self.ensure_module_entry(symbol, (view, entry), operation, slot, module, &field);
+            if forgiving && self.refusals.len() > refusals_before {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                let stub = self.refusal_stub_for_entry(operation, &field);
+                self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = stub;
+            }
+            return;
         }
         if let Ty::Module(Dep::File(file)) = receiver {
-            return self.ensure_file_module_entry(symbol, (view, entry), operation, slot, file, &field);
+            self.ensure_file_module_entry(symbol, (view, entry), operation, slot, file, &field);
+            if forgiving && self.refusals.len() > refusals_before {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                let stub = self.refusal_stub_for_entry(operation, &field);
+                self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = stub;
+            }
+            return;
         }
         if self.witnesses[symbol].entries[entry as usize].is_some() {
             return;
@@ -203,7 +354,15 @@ impl<'a> Builder<'a> {
                 &target_ty,
             );
             self.swap_in(saved);
-            self.extra.push(body);
+            if forgiving && self.refusals.len() > refusals_before {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                self.shared_vt_undef_getters.remove(&target_ty);
+                let stub = self.shared_refusal_stub(&target);
+                self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = Some(stub);
+            } else {
+                self.extra.push(body);
+            }
             return;
         }
         match operation {
@@ -211,6 +370,10 @@ impl<'a> Builder<'a> {
                 let Ty::Fn(target) = field.ty.inner() else { return };
                 let preserve_this = source.is_none();
                 if preserve_this && !matches!(held.as_ref().map(Ty::inner), Some(Ty::Unknown | Ty::Any)) {
+                    if forgiving && !field.optional {
+                        let stub = self.shared_refusal_stub(target);
+                        self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = Some(stub);
+                    }
                     return;
                 }
                 let canon_target = Self::canonical_vt_fn(target, preserve_this);
@@ -220,14 +383,22 @@ impl<'a> Builder<'a> {
                     return;
                 }
                 let shared = format!("vt.m.{}", self.shared_vt_methods.len());
-                self.shared_vt_methods.insert(key, shared.clone());
+                self.shared_vt_methods.insert(key.clone(), shared.clone());
                 self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = Some(shared.clone());
                 let saved = self.swap_out();
                 let built = self.witness_entry(&shared, &receiver, &field.name, held.as_ref(), source.as_ref(), &canon_target);
                 self.swap_in(saved);
-                match built {
-                    Ok(body) => self.extra.push(body),
-                    Err(error) => self.record(error),
+                if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                    self.refusals.truncate(refusals_before);
+                    self.refused = None;
+                    self.shared_vt_methods.remove(&key);
+                    let stub = self.shared_refusal_stub(&canon_target);
+                    self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = Some(stub);
+                } else {
+                    match built {
+                        Ok(body) => self.extra.push(body),
+                        Err(error) => self.record(error),
+                    }
                 }
             }
             1 => {
@@ -239,7 +410,7 @@ impl<'a> Builder<'a> {
                     return;
                 }
                 let shared = format!("vt.get.{}", self.shared_vt_getters.len());
-                self.shared_vt_getters.insert(key, shared.clone());
+                self.shared_vt_getters.insert(key.clone(), shared.clone());
                 self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = Some(shared.clone());
                 let saved = self.swap_out();
                 let built = if !is_method_val {
@@ -248,9 +419,17 @@ impl<'a> Builder<'a> {
                     self.witness_unbound(&shared, &receiver, &field.name, &target_ty, MethodThis::Detached)
                 };
                 self.swap_in(saved);
-                match built {
-                    Ok(body) => self.extra.push(body),
-                    Err(error) => self.record(error),
+                if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                    self.refusals.truncate(refusals_before);
+                    self.refused = None;
+                    self.shared_vt_getters.remove(&key);
+                    let stub = self.shared_refusal_stub(&crate::ty::FnTy::new(Vec::new(), target_ty));
+                    self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = Some(stub);
+                } else {
+                    match built {
+                        Ok(body) => self.extra.push(body),
+                        Err(error) => self.record(error),
+                    }
                 }
             }
             2 => {
@@ -278,7 +457,7 @@ impl<'a> Builder<'a> {
                     return;
                 }
                 let shared = format!("vt.set.{}", self.shared_vt_setters.len());
-                self.shared_vt_setters.insert(key, shared.clone());
+                self.shared_vt_setters.insert(key.clone(), shared.clone());
                 self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = Some(shared.clone());
                 let saved = self.swap_out();
                 let built = match kind {
@@ -295,9 +474,17 @@ impl<'a> Builder<'a> {
                     _ => unreachable!(),
                 };
                 self.swap_in(saved);
-                match built {
-                    Ok(body) => self.extra.push(body),
-                    Err(error) => self.record(error),
+                if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                    self.refusals.truncate(refusals_before);
+                    self.refused = None;
+                    self.shared_vt_setters.remove(&key);
+                    let stub = self.shared_refusal_stub(&crate::ty::FnTy::new(vec![target_ty], Ty::Void));
+                    self.witnesses.get_mut(symbol).expect("registered witness").entries[entry as usize] = Some(stub);
+                } else {
+                    match built {
+                        Ok(body) => self.extra.push(body),
+                        Err(error) => self.record(error),
+                    }
                 }
             }
             _ => {}
@@ -756,6 +943,26 @@ impl<'a> Builder<'a> {
     }
 
     fn ensure_view_property(&mut self, symbol: &str, view: u32, index: usize) {
+        let forgiving = self.forgiving_witnesses.contains(symbol);
+        let saved_announce = self.announce;
+        let refusals_before = self.refusals.len();
+        if forgiving {
+            self.announce = false;
+        }
+        self.ensure_view_property_inner(symbol, view, index, forgiving, refusals_before);
+        if forgiving {
+            self.announce = saved_announce;
+        }
+    }
+
+    fn ensure_view_property_inner(
+        &mut self,
+        symbol: &str,
+        view: u32,
+        index: usize,
+        forgiving: bool,
+        refusals_before: usize,
+    ) {
         let (member, access) = self.view_properties[&view][index].clone();
         let table = self.witnesses.get_mut(symbol).expect("registered witness");
         if table.properties.get(index).is_some_and(Option::is_some) { return; }
@@ -804,26 +1011,41 @@ impl<'a> Builder<'a> {
                 return;
             }
             let shared = format!("vt.walk.{tag}.{}", self.shared_vt_walks.len());
-            self.shared_vt_walks.insert(key, shared.clone());
+            self.shared_vt_walks.insert(key.clone(), shared.clone());
             self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
             let saved = self.swap_out();
             let built = self.witness_walk(&shared, &receiver, access);
             self.swap_in(saved);
-            match built {
-                Ok(mut body) => {
-                    body.small = true;
-                    self.extra.push(body);
+            if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                self.shared_vt_walks.remove(&key);
+                let stub = self.shared_property_refusal_stub(access);
+                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+            } else {
+                match built {
+                    Ok(mut body) => {
+                        body.small = true;
+                        self.extra.push(body);
+                    }
+                    Err(error) => self.record(error),
                 }
-                Err(error) => self.record(error),
             }
             return;
         }
         if matches!(access, PropertyAccess::Index | PropertyAccess::Has(_)) {
             let getter = if let PropertyAccess::Has(inherited) = access { self.property_has_getter(&receiver, inherited) }
                 else { self.property_getter(&receiver) };
-            match getter {
-                Ok(getter) => self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(getter),
-                Err(error) => self.record(error),
+            if forgiving && (getter.is_err() || self.refusals.len() > refusals_before) {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                let stub = self.shared_property_refusal_stub(access);
+                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+            } else {
+                match getter {
+                    Ok(getter) => self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(getter),
+                    Err(error) => self.record(error),
+                }
             }
             return;
         }
@@ -879,14 +1101,22 @@ impl<'a> Builder<'a> {
                 return;
             }
             let shared = format!("vt.has.{}", self.shared_vt_has_named.len());
-            self.shared_vt_has_named.insert(key, shared.clone());
+            self.shared_vt_has_named.insert(key.clone(), shared.clone());
             self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
             let saved = self.swap_out();
             let built = self.witness_has_named(&shared, &receiver, &member, inherited);
             self.swap_in(saved);
-            match built {
-                Ok(body) => self.extra.push(body),
-                Err(error) => self.record(error),
+            if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                self.shared_vt_has_named.remove(&key);
+                let stub = self.shared_property_refusal_stub(access);
+                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+            } else {
+                match built {
+                    Ok(body) => self.extra.push(body),
+                    Err(error) => self.record(error),
+                }
             }
             return;
         }
@@ -911,14 +1141,22 @@ impl<'a> Builder<'a> {
                 return;
             }
             let shared = format!("vt.present.{}", self.shared_vt_present.len());
-            self.shared_vt_present.insert(key, shared.clone());
+            self.shared_vt_present.insert(key.clone(), shared.clone());
             self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
             let saved = self.swap_out();
             let built = self.witness_present(&shared, &receiver, &member);
             self.swap_in(saved);
-            match built {
-                Ok(body) => self.extra.push(body),
-                Err(error) => self.record(error),
+            if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                self.shared_vt_present.remove(&key);
+                let stub = self.shared_property_refusal_stub(access);
+                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+            } else {
+                match built {
+                    Ok(body) => self.extra.push(body),
+                    Err(error) => self.record(error),
+                }
             }
             return;
         }
@@ -930,12 +1168,20 @@ impl<'a> Builder<'a> {
                     let saved = self.swap_out();
                     let built = self.witness_layout(&shared, &Ty::Shape(target), view, target);
                     self.swap_in(saved);
-                    match built {
-                        Ok(mut body) => {
-                            body.small = true;
-                            self.extra.push(body);
+                    if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                        self.refusals.truncate(refusals_before);
+                        self.refused = None;
+                        self.shared_vt_stubs.remove(&shared);
+                        let stub = self.shared_property_refusal_stub(access);
+                        self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+                    } else {
+                        match built {
+                            Ok(mut body) => {
+                                body.small = true;
+                                self.extra.push(body);
+                            }
+                            Err(error) => self.record(error),
                         }
-                        Err(error) => self.record(error),
                     }
                 }
                 return;
@@ -971,14 +1217,22 @@ impl<'a> Builder<'a> {
                 return;
             }
             let shared = format!("vt.layout.{}", self.shared_vt_layouts.len());
-            self.shared_vt_layouts.insert(key, shared.clone());
+            self.shared_vt_layouts.insert(key.clone(), shared.clone());
             self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
             let saved = self.swap_out();
             let built = self.witness_layout(&shared, &receiver, view, target);
             self.swap_in(saved);
-            match built {
-                Ok(body) => self.extra.push(body),
-                Err(error) => self.record(error),
+            if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                self.shared_vt_layouts.remove(&key);
+                let stub = self.shared_property_refusal_stub(access);
+                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+            } else {
+                match built {
+                    Ok(body) => self.extra.push(body),
+                    Err(error) => self.record(error),
+                }
             }
             return;
         }
@@ -1002,14 +1256,22 @@ impl<'a> Builder<'a> {
                 return;
             }
             let shared = format!("vt.del.{}", self.shared_vt_delete.len());
-            self.shared_vt_delete.insert(key, shared.clone());
+            self.shared_vt_delete.insert(key.clone(), shared.clone());
             self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
             let saved = self.swap_out();
             let built = self.witness_delete(&shared, &receiver, &member);
             self.swap_in(saved);
-            match built {
-                Ok(body) => self.extra.push(body),
-                Err(error) => self.record(error),
+            if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                self.shared_vt_delete.remove(&key);
+                let stub = self.shared_property_refusal_stub(access);
+                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+            } else {
+                match built {
+                    Ok(body) => self.extra.push(body),
+                    Err(error) => self.record(error),
+                }
             }
             return;
         }
@@ -1024,9 +1286,17 @@ impl<'a> Builder<'a> {
             let saved = self.swap_out();
             let built = self.witness_index_write(&shared, &receiver);
             self.swap_in(saved);
-            match built {
-                Ok(body) => self.extra.push(body),
-                Err(error) => self.record(error),
+            if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                self.shared_vt_index_writes.remove(&receiver);
+                let stub = self.shared_property_refusal_stub(access);
+                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+            } else {
+                match built {
+                    Ok(body) => self.extra.push(body),
+                    Err(error) => self.record(error),
+                }
             }
             return;
         }
@@ -1041,9 +1311,17 @@ impl<'a> Builder<'a> {
             let saved = self.swap_out();
             let built = self.witness_index_delete(&shared, &receiver);
             self.swap_in(saved);
-            match built {
-                Ok(body) => self.extra.push(body),
-                Err(error) => self.record(error),
+            if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                self.shared_vt_index_deletes.remove(&receiver);
+                let stub = self.shared_property_refusal_stub(access);
+                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+            } else {
+                match built {
+                    Ok(body) => self.extra.push(body),
+                    Err(error) => self.record(error),
+                }
             }
             return;
         }
@@ -1072,6 +1350,11 @@ impl<'a> Builder<'a> {
                     }
                     return;
                 }
+                if forgiving {
+                    let stub = self.shared_property_refusal_stub(access);
+                    self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+                    return;
+                }
                 self.refuse(format!("method `{member}` has no property-value adapter"));
                 return;
             }
@@ -1081,14 +1364,22 @@ impl<'a> Builder<'a> {
                 return;
             }
             let shared = format!("vt.pread.{}", self.shared_vt_prop_reads.len());
-            self.shared_vt_prop_reads.insert(key, shared.clone());
+            self.shared_vt_prop_reads.insert(key.clone(), shared.clone());
             self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
             let saved = self.swap_out();
             let built = self.witness_unbound(&shared, &receiver, &member, &Ty::Unknown, MethodThis::Object);
             self.swap_in(saved);
-            match built {
-                Ok(body) => self.extra.push(body),
-                Err(error) => self.record(error),
+            if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                self.refusals.truncate(refusals_before);
+                self.refused = None;
+                self.shared_vt_prop_reads.remove(&key);
+                let stub = self.shared_property_refusal_stub(access);
+                self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+            } else {
+                match built {
+                    Ok(body) => self.extra.push(body),
+                    Err(error) => self.record(error),
+                }
             }
             return;
         }
@@ -1129,14 +1420,22 @@ impl<'a> Builder<'a> {
                     return;
                 }
                 let shared = format!("vt.pread.{}", self.shared_vt_prop_reads.len());
-                self.shared_vt_prop_reads.insert(key, shared.clone());
+                self.shared_vt_prop_reads.insert(key.clone(), shared.clone());
                 self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
                 let saved = self.swap_out();
                 let built = self.witness_getter(&shared, &receiver, &member, held.as_ref(), &Ty::Unknown);
                 self.swap_in(saved);
-                match built {
-                    Ok(body) => self.extra.push(body),
-                    Err(error) => self.record(error),
+                if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                    self.refusals.truncate(refusals_before);
+                    self.refused = None;
+                    self.shared_vt_prop_reads.remove(&key);
+                    let stub = self.shared_property_refusal_stub(access);
+                    self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+                } else {
+                    match built {
+                        Ok(body) => self.extra.push(body),
+                        Err(error) => self.record(error),
+                    }
                 }
             }
             PropertyAccess::Write => {
@@ -1157,7 +1456,7 @@ impl<'a> Builder<'a> {
                     return;
                 }
                 let shared = format!("vt.set.{}", self.shared_vt_setters.len());
-                self.shared_vt_setters.insert(key, shared.clone());
+                self.shared_vt_setters.insert(key.clone(), shared.clone());
                 self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(shared.clone());
                 let saved = self.swap_out();
                 let built = match kind {
@@ -1174,9 +1473,17 @@ impl<'a> Builder<'a> {
                     _ => unreachable!(),
                 };
                 self.swap_in(saved);
-                match built {
-                    Ok(body) => self.extra.push(body),
-                    Err(error) => self.record(error),
+                if forgiving && (built.is_err() || self.refusals.len() > refusals_before) {
+                    self.refusals.truncate(refusals_before);
+                    self.refused = None;
+                    self.shared_vt_setters.remove(&key);
+                    let stub = self.shared_property_refusal_stub(access);
+                    self.witnesses.get_mut(symbol).expect("registered witness").properties[index] = Some(stub);
+                } else {
+                    match built {
+                        Ok(body) => self.extra.push(body),
+                        Err(error) => self.record(error),
+                    }
                 }
             }
         }
@@ -1249,12 +1556,18 @@ impl<'a> Builder<'a> {
     }
 
     fn ensure_witness_value(&mut self, symbol: &str) {
+        let forgiving = self.forgiving_witnesses.contains(symbol);
         let table = self.witnesses.get_mut(symbol).expect("registered witness");
         if table.value.is_some() { return; }
         let receiver = table.receiver.clone();
         if let Some(shared) = self.shared_vt_values.get(&receiver).cloned() {
             self.witnesses.get_mut(symbol).expect("registered witness").value = Some(shared);
             return;
+        }
+        let saved_announce = self.announce;
+        let refusals_before = self.refusals.len();
+        if forgiving {
+            self.announce = false;
         }
         let name = format!("vt.value.{}", self.shared_vt_values.len());
         self.shared_vt_values.insert(receiver.clone(), name.clone());
@@ -1267,11 +1580,22 @@ impl<'a> Builder<'a> {
         self.body.small = true;
         let mut body = self.finish_adapter_body(
             RValue::Use(Operand::Copy(Place::Local(data))),
-            receiver, Repr::F64, &Ty::Unknown,
+            receiver.clone(), Repr::F64, &Ty::Unknown,
         );
         body.small = true;
         self.swap_in(saved);
-        self.extra.push(body);
+        if forgiving {
+            self.announce = saved_announce;
+        }
+        if forgiving && self.refusals.len() > refusals_before {
+            self.refusals.truncate(refusals_before);
+            self.refused = None;
+            self.shared_vt_values.remove(&receiver);
+            let stub = self.shared_refusal_stub(&target);
+            self.witnesses.get_mut(symbol).expect("registered witness").value = Some(stub);
+        } else {
+            self.extra.push(body);
+        }
     }
 
     /// The entry that reads one data member off the value a witness
@@ -2920,35 +3244,52 @@ impl<'a> Builder<'a> {
     }
 
     pub(in crate::build) fn settle_recasts(&mut self) {
-        // Only a value that is one of the second view by its own layout: one
-        // that was only asserted to be, a context built at the widest
-        // arguments handed to a handler written for one command's, is read
-        // through the first view as it always was.
+        for &(from, to) in self.recast_pairs.keys() {
+            self.view_flows.insert((from, to));
+        }
         loop {
             let before = self.witnesses.len();
-            for (from, to) in self.recast_pairs.keys().copied().collect::<Vec<_>>() {
+            for (from, to) in self.view_flows.iter().copied().collect::<Vec<_>>() {
                 for symbol in self.tables_of_view(from) {
                     let receiver = self.witnesses[&symbol].receiver.clone();
-                    if !self.recast_receiver_fits(from, &receiver, to) {
+                    if matches!(receiver.inner(), Ty::Iface(_)) {
                         continue;
                     }
-                    let target = format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())));
-                    self.ensure_witness_table(&target, &receiver, to);
+                    let target = if receiver == Ty::Undef {
+                        crate::mir::absent_witness(to)
+                    } else {
+                        format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())))
+                    };
+                    if receiver == Ty::Undef || self.recast_receiver_fits(from, &receiver, to) {
+                        self.ensure_witness_table(&target, &receiver, to);
+                    } else {
+                        self.ensure_witness_table_forgiving(&target, &receiver, to);
+                    }
                 }
             }
             if self.witnesses.len() == before {
                 break;
             }
         }
-        for ((from, to), fallback) in self.recast_pairs.clone() {
+        for (from, to) in self.view_flows.iter().copied().collect::<Vec<_>>() {
             let mut arms = Vec::new();
             for symbol in self.tables_of_view(from) {
                 let receiver = self.witnesses[&symbol].receiver.clone();
-                if self.recast_receiver_fits(from, &receiver, to) {
-                    let target = format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())));
-                    arms.push((symbol, target));
+                if matches!(receiver.inner(), Ty::Iface(_)) {
+                    continue;
                 }
+                let target = if receiver == Ty::Undef {
+                    crate::mir::absent_witness(to)
+                } else {
+                    format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())))
+                };
+                arms.push((symbol, target));
             }
+            let fallback = if self.always_active_flows.contains(&(from, to)) {
+                "*".to_string()
+            } else {
+                String::new()
+            };
             self.recasts.insert((from, to), (arms, fallback));
         }
     }
@@ -2981,14 +3322,16 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let is_view = self.a.viewed.contains(&i) || self.a.is_method_shape(i);
-            let ty = if is_view { Ty::Iface(i) } else { Ty::Shape(i) };
-            if relation.satisfies_view(&ty, view) {
-                candidates.push((is_view, i, ty));
-                // A viewed layout is also carried raw inside its witnesses,
-                // and a table entry over one hands the raw layout on.
-                if is_view && !self.a.is_method_shape(i) && relation.satisfies_view(&Ty::Shape(i), view) {
+            if is_view {
+                if relation.satisfies_view(&Ty::Iface(i), view) {
+                    self.view_flows.insert((i, view));
+                    self.always_active_flows.insert((i, view));
+                }
+                if !self.a.is_method_shape(i) && relation.satisfies_view(&Ty::Shape(i), view) {
                     candidates.push((false, i, Ty::Shape(i)));
                 }
+            } else if relation.satisfies_view(&Ty::Shape(i), view) {
+                candidates.push((false, i, Ty::Shape(i)));
             }
         }
         let unbuilt = self.a.unbuilt_classes.clone();
@@ -3076,6 +3419,7 @@ impl<'a> Builder<'a> {
             .collect();
         shape_ids.sort_unstable();
         shape_ids.dedup();
+        let mut iface_flows: Vec<u32> = Vec::new();
         for i in shape_ids {
             let Some(sh) = self.a.shapes.get(i as usize) else { continue };
             if sh.fields.is_empty() {
@@ -3090,7 +3434,7 @@ impl<'a> Builder<'a> {
             let is_view = self.a.viewed.contains(&i) || self.a.is_method_shape(i);
             if is_view {
                 if live_ifaces.contains(&i) && relation.satisfies_view(&Ty::Iface(i), view) {
-                    candidates.push((true, i, Ty::Iface(i)));
+                    iface_flows.push(i);
                 }
                 if live_shapes.contains(&i)
                     && !self.a.is_method_shape(i)
@@ -3100,6 +3444,14 @@ impl<'a> Builder<'a> {
                 }
             } else if live_shapes.contains(&i) && relation.satisfies_view(&Ty::Shape(i), view) {
                 candidates.push((false, i, Ty::Shape(i)));
+            }
+        }
+        for from in iface_flows {
+            if self.view_flows.insert((from, view)) {
+                changed = true;
+            }
+            if self.always_active_flows.insert((from, view)) {
+                changed = true;
             }
         }
         let mut class_names: Vec<String> = live_classes.iter().cloned().collect();
@@ -3144,21 +3496,18 @@ impl<'a> Builder<'a> {
         changed
     }
 
-    /// Incrementally materialize recast arms for a live `(from, to)` recast pair
-    /// using only live witness tables belonging to `from`.
-    pub(in crate::build) fn materialize_recast_arms(
+    /// Incrementally materialize target witness tables for a live `(from, to)`
+    /// `view_flows` edge across every live concrete receiver in `from`
+    /// (excluding nested `Ty::Iface(_)` receivers, including `Ty::Undef`).
+    pub(in crate::build) fn materialize_view_flow_arms(
         &mut self,
         from: u32,
         to: u32,
-        fallback: &str,
+        always_active: bool,
         live_bodies: &HashSet<String>,
         newly_live_tables: &mut Vec<String>,
     ) -> bool {
         let mut changed = false;
-        let fb_bare = fallback.trim_start_matches('@');
-        if !live_bodies.contains(fb_bare) && self.witnesses.contains_key(fb_bare) {
-            newly_live_tables.push(fb_bare.to_string());
-        }
         let existing: HashSet<(String, String)> = self
             .recasts
             .get(&(from, to))
@@ -3170,13 +3519,21 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let receiver = self.witnesses[&symbol].receiver.clone();
-            if !self.recast_receiver_fits(from, &receiver, to) {
+            if matches!(receiver.inner(), Ty::Iface(_)) {
                 continue;
             }
-            let target = format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())));
+            let target = if receiver == Ty::Undef {
+                crate::mir::absent_witness(to)
+            } else {
+                format!("vt.{}.{}", to, crate::ty::sanitise_ty(&format!("{}", receiver.inner())))
+            };
             let mut added_live = false;
             if !self.witnesses.contains_key(&target) {
-                self.ensure_witness_table(&target, &receiver, to);
+                if receiver == Ty::Undef || self.recast_receiver_fits(from, &receiver, to) {
+                    self.ensure_witness_table(&target, &receiver, to);
+                } else {
+                    self.ensure_witness_table_forgiving(&target, &receiver, to);
+                }
                 added_live = true;
                 changed = true;
             }
@@ -3190,10 +3547,14 @@ impl<'a> Builder<'a> {
                 newly_live_tables.push(target.trim_start_matches('@').to_string());
             }
         }
+        let fallback = if always_active { "*".to_string() } else { String::new() };
         let entry = self
             .recasts
             .entry((from, to))
-            .or_insert_with(|| (Vec::new(), fallback.to_string()));
+            .or_insert_with(|| (Vec::new(), fallback.clone()));
+        if always_active && entry.1.is_empty() {
+            entry.1 = fallback;
+        }
         if !new_arms.is_empty() {
             entry.0.extend(new_arms);
             entry.0.sort();

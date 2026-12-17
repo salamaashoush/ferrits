@@ -1692,7 +1692,8 @@ fn compute_pure_bodies_scoped(
                         RValue::Use(Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)))
                         | RValue::Load(Place::Local(s))
                         | RValue::SumNew { value: Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)), .. }
-                        | RValue::SumRetag { value: Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)), .. } => {
+                        | RValue::SumRetag { value: Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)), .. }
+                        | RValue::Recast { value: Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)), .. } => {
                             Some(*s)
                         }
                         _ => None,
@@ -1802,6 +1803,7 @@ fn compute_pure_bodies_scoped(
                     | RValue::SumGet { .. }
                     | RValue::SumRetag { .. }
                     | RValue::IfaceNew { .. }
+                    | RValue::Recast { .. }
                     | RValue::IfaceIdentity(_)
                     | RValue::ConcatN(_) => true,
                     RValue::Binary(op, _, rhs) => binop_is_pure(*op, rhs, body),
@@ -1942,7 +1944,8 @@ fn compute_pure_bodies_scoped(
                             RValue::Use(Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)))
                             | RValue::Load(Place::Local(s))
                             | RValue::SumNew { value: Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)), .. }
-                            | RValue::SumRetag { value: Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)), .. } => {
+                            | RValue::SumRetag { value: Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)), .. }
+                            | RValue::Recast { value: Operand::Copy(Place::Local(s)) | Operand::Move(Place::Local(s)), .. } => {
                                 Some(*s)
                             }
                             _ => None,
@@ -2013,6 +2016,7 @@ fn compute_pure_bodies_scoped(
                         | RValue::SumGet { .. }
                         | RValue::SumRetag { .. }
                         | RValue::IfaceNew { .. }
+                        | RValue::Recast { .. }
                         | RValue::IfaceIdentity(_)
                         | RValue::ConcatN(_) => true,
                         RValue::Binary(op, _, rhs) => binop_is_pure(*op, rhs, body),
@@ -2512,6 +2516,8 @@ pub fn reachable_bodies_cached(
     let mut waiting_view_shape: HashMap<u32, Vec<String>> = HashMap::default();
     let mut waiting_view_iface: HashMap<u32, Vec<String>> = HashMap::default();
     let mut waiting_recast_src: HashMap<String, Vec<String>> = HashMap::default();
+    let mut waiting_elided_class: HashMap<String, Vec<(String, String)>> = HashMap::default();
+    let mut waiting_elided_shape: HashMap<u32, Vec<(String, String)>> = HashMap::default();
     let mut callback_checked: HashSet<String> = HashSet::default();
     let view_by_sym: HashMap<String, u32> = input
         .views
@@ -2523,6 +2529,12 @@ pub fn reachable_bodies_cached(
         .keys()
         .map(|&(from, to)| (format!("ts.recast.{from}.{to}"), (from, to)))
         .collect();
+    let mut always_flows_from: HashMap<u32, Vec<u32>> = HashMap::default();
+    for (&(from, to), (_, fb)) in input.recasts {
+        if from != to && fb == "*" {
+            always_flows_from.entry(from).or_default().push(to);
+        }
+    }
 
     for r in input.roots {
         if live.insert(r.clone()) {
@@ -2532,6 +2544,55 @@ pub fn reachable_bodies_cached(
     for c in input.class_roots {
         if classes.insert(c.clone()) {
             pending_classes.push(c.clone());
+        }
+    }
+    for (&(from, to), (arms, fb)) in input.recasts {
+        if from != to || fb != "*" {
+            continue;
+        }
+        let recast_sym = format!("ts.recast.{from}.{to}");
+        for (_, dst) in arms {
+            let dst_bare = dst.trim_start_matches('@');
+            match input.witnesses.get(dst_bare).map(|t| t.receiver.inner()) {
+                Some(Ty::Class(base)) => {
+                    if classes.iter().any(|c| (input.derives)(c, base)) {
+                        if live.insert(dst_bare.to_string()) {
+                            queue.push(dst_bare.to_string());
+                        }
+                        if live.insert(recast_sym.clone()) {
+                            queue.push(recast_sym.clone());
+                        }
+                    } else {
+                        waiting_elided_class
+                            .entry(base.clone())
+                            .or_default()
+                            .push((dst_bare.to_string(), recast_sym.clone()));
+                    }
+                }
+                Some(Ty::Shape(s)) => {
+                    if live_shapes.contains(s) {
+                        if live.insert(dst_bare.to_string()) {
+                            queue.push(dst_bare.to_string());
+                        }
+                        if live.insert(recast_sym.clone()) {
+                            queue.push(recast_sym.clone());
+                        }
+                    } else {
+                        waiting_elided_shape
+                            .entry(*s)
+                            .or_default()
+                            .push((dst_bare.to_string(), recast_sym.clone()));
+                    }
+                }
+                _ => {
+                    if live.insert(dst_bare.to_string()) {
+                        queue.push(dst_bare.to_string());
+                    }
+                    if live.insert(recast_sym.clone()) {
+                        queue.push(recast_sym.clone());
+                    }
+                }
+            }
         }
     }
     for &id in input.desc_roots {
@@ -3052,11 +3113,17 @@ pub fn reachable_bodies_cached(
                         scan_operand_meta(o, &classes, &mut boxed_class_bases, &mut live_descs, &mut pending_descs, &mut builtins, &mut callback_checked);
                     }
                     RValue::Object { shape, fields, spread, .. } => {
-                        if live_shapes.insert(*shape)
-                            && let Some(tables) = waiting_view_shape.remove(shape)
-                        {
-                            for t in tables {
-                                push_sym(t, &mut live, &mut queue);
+                        if live_shapes.insert(*shape) {
+                            if let Some(tables) = waiting_view_shape.remove(shape) {
+                                for t in tables {
+                                    push_sym(t, &mut live, &mut queue);
+                                }
+                            }
+                            if let Some(pairs) = waiting_elided_shape.remove(shape) {
+                                for (dst, recast_sym) in pairs {
+                                    push_sym(dst, &mut live, &mut queue);
+                                    push_sym(recast_sym, &mut live, &mut queue);
+                                }
                             }
                         }
                         for o in fields.iter().chain(spread.iter().map(|(o, _)| o)) {
@@ -3377,11 +3444,16 @@ pub fn reachable_bodies_cached(
                 if let Some(v) = table.view {
                     let first = !live_witnesses_by_view.contains_key(&v);
                     live_witnesses_by_view.entry(v).or_default().push(name.clone());
-                    if first
-                        && let Some(tables) = waiting_view_iface.remove(&v)
-                    {
-                        for t in tables {
-                            push_sym(t, &mut live, &mut queue);
+                    if first {
+                        if let Some(tables) = waiting_view_iface.remove(&v) {
+                            for t in tables {
+                                push_sym(t, &mut live, &mut queue);
+                            }
+                        }
+                        if let Some(targets) = always_flows_from.get(&v) {
+                            for &to in targets {
+                                push_sym(format!("ts.recast.{v}.{to}"), &mut live, &mut queue);
+                            }
                         }
                     }
                 }
@@ -3456,10 +3528,15 @@ pub fn reachable_bodies_cached(
             if let Some(&pair) = recast_by_sym.get(name.as_str())
                 && let Some((arms, fallback)) = input.recasts.get(&pair)
             {
-                push_sym(fallback.trim_start_matches('@').to_string(), &mut live, &mut queue);
+                if !fallback.is_empty() && fallback != "*" {
+                    push_sym(fallback.trim_start_matches('@').to_string(), &mut live, &mut queue);
+                }
                 for (src, dst) in arms {
                     let src_bare = src.trim_start_matches('@');
                     let dst_bare = dst.trim_start_matches('@');
+                    if src_bare == dst_bare {
+                        continue;
+                    }
                     if live.contains(src_bare) {
                         push_sym(dst_bare.to_string(), &mut live, &mut queue);
                     } else {
@@ -3516,6 +3593,19 @@ pub fn reachable_bodies_cached(
             if let Some(tables) = waiting_view_class.remove(&class) {
                 for t in tables {
                     push_sym(t, &mut live, &mut queue);
+                }
+            }
+            let woken_elided: Vec<String> = waiting_elided_class
+                .keys()
+                .filter(|base| (input.derives)(&class, base))
+                .cloned()
+                .collect();
+            for base in woken_elided {
+                if let Some(pairs) = waiting_elided_class.remove(&base) {
+                    for (dst, recast_sym) in pairs {
+                        push_sym(dst, &mut live, &mut queue);
+                        push_sym(recast_sym, &mut live, &mut queue);
+                    }
                 }
             }
             if let Some(blks) = waiting_exact_class.remove(&class) {

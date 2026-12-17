@@ -79,3 +79,23 @@ __attribute__((weak, visibility("hidden"))) void *tsi_plain_clone(void *p, void 
   (void)memo;
   return NULL;
 }
+
+__attribute__((weak, visibility("hidden"))) void tsi_desc_drop(void *p) {
+  (void)p;
+}
+
+__attribute__((weak, visibility("hidden"))) void *tsi_iface_desc_to_unknown(void *p) {
+  (void)p;
+  return NULL;
+}
+
+__attribute__((weak, visibility("hidden"))) int32_t tsi_iface_desc_is_wrapped(void *p) {
+  (void)p;
+  return 0;
+}
+
+__attribute__((weak, visibility("hidden"))) int32_t tsi_iface_desc_unwrap(void *p, void **out) {
+  (void)p;
+  *out = NULL;
+  return 0;
+}

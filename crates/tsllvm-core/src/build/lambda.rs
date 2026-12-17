@@ -2278,6 +2278,200 @@ impl<'a> Builder<'a> {
         out
     }
 
+    /// Whether a function-value coercion `src -> dst` needs no `ts.fnadapt.*`
+    /// wrapper under Phase-2 view-independent `Ty::Iface` representation.
+    ///
+    /// Commits any required `view_flows` / `EnsureWitness` registrations only
+    /// when every parameter, `this_param`, and return position succeeds.
+    pub(in crate::build) fn try_elide_fn_adapter(
+        &mut self,
+        src: &crate::ty::FnTy,
+        dst: &crate::ty::FnTy,
+    ) -> bool {
+        enum PendingFlow {
+            ViewFlow(u32, u32),
+            EnsureWitness(u32, Ty),
+        }
+
+        fn can_elide_ty_flow(
+            b: &Builder<'_>,
+            from: &Ty,
+            to: &Ty,
+            pending: &mut Vec<PendingFlow>,
+            depth: u8,
+        ) -> bool {
+            if crate::ty::abi_same(from, to, b.a.target) {
+                return true;
+            }
+            if from.ll_ret() != "ptr" || to.ll_ret() != "ptr" {
+                return false;
+            }
+            match (from, to) {
+                (Ty::Opt(_, nf), Ty::Opt(_, nt)) if nt.covers(*nf) => {}
+                (Ty::Opt(_, _), _) => return false,
+                _ => {}
+            }
+            match (from.inner(), to.inner()) {
+                (Ty::Iface(f), Ty::Iface(t)) => {
+                    if *f != *t {
+                        pending.push(PendingFlow::ViewFlow(*f, *t));
+                    }
+                    true
+                }
+                (Ty::Class(_) | Ty::Shape(_), Ty::Iface(t))
+                    if crate::mir::is_unwrapped_iface_receiver(b.a, from) =>
+                {
+                    if let Ty::Class(c) = from.inner()
+                        && b.a.unbuilt_classes.contains(c)
+                    {
+                        return false;
+                    }
+                    let boxed = std::cell::RefCell::default();
+                    let assuming = std::cell::RefCell::default();
+                    let widened = std::cell::RefCell::default();
+                    let viewed = std::cell::RefCell::default();
+                    let relation = crate::relation::TypeRelation {
+                        a: b.a,
+                        boxed: &boxed,
+                        assuming: &assuming,
+                        widened: &widened,
+                        viewed: &viewed,
+                        no_views: true,
+                        type_level: false,
+                        js_erased: true,
+                    };
+                    let fits = relation.satisfies_view(from.inner(), *t)
+                        || (matches!(from.inner(), Ty::Class(_))
+                            && b.class_directly_fits_js_view(from.inner(), *t));
+                    if !fits {
+                        return false;
+                    }
+                    pending.push(PendingFlow::EnsureWitness(*t, from.inner().clone()));
+                    true
+                }
+                (Ty::Fn(f1), Ty::Fn(f2)) if depth < 8 => {
+                    can_elide_fn_flow(b, f1, f2, pending, depth + 1)
+                }
+                _ => false,
+            }
+        }
+
+        fn can_elide_fn_flow(
+            b: &Builder<'_>,
+            src: &crate::ty::FnTy,
+            dst: &crate::ty::FnTy,
+            pending: &mut Vec<PendingFlow>,
+            depth: u8,
+        ) -> bool {
+            if src.construct || dst.construct || src.abstract_construct || dst.abstract_construct {
+                return false;
+            }
+            if src.this_param.is_some() != dst.this_param.is_some() {
+                return false;
+            }
+            if src.rest != dst.rest {
+                return false;
+            }
+            let widths = if src.rest || dst.rest || b.a.target.wasm {
+                src.params.len() == dst.params.len()
+            } else {
+                src.params.len() == dst.params.len()
+                    || (src.params.len() < dst.params.len() && src.min_args == src.params.len())
+            };
+            if !widths {
+                return false;
+            }
+            if dst.min_args < src.min_args
+                && (dst.min_args..src.min_args.min(src.params.len()))
+                    .any(|i| !src.params[i].nullish().is_some_and(|n| n.undef))
+            {
+                return false;
+            }
+            let rest_layout = !src.rest
+                || !dst.rest
+                || match (src.params.last(), dst.params.last()) {
+                    (Some(x), Some(y)) if x == y => true,
+                    (Some(Ty::Array(xe)), Some(Ty::Array(ye))) => {
+                        matches!(xe.inner(), Ty::Unknown) && matches!(ye.inner(), Ty::Unknown)
+                    }
+                    _ => false,
+                };
+            if !rest_layout {
+                return false;
+            }
+            if let (Some(src_t), Some(dst_t)) = (&src.this_param, &dst.this_param)
+                && !can_elide_ty_flow(b, dst_t, src_t, pending, depth)
+            {
+                return false;
+            }
+            for (src_p, dst_p) in src.params.iter().zip(&dst.params) {
+                if !can_elide_ty_flow(b, dst_p, src_p, pending, depth) {
+                    return false;
+                }
+            }
+            (matches!(dst.ret, Ty::Void | Ty::Never)
+                && !b.a.target.wasm
+                && !crate::mir::rc_managed(&src.ret))
+                || can_elide_ty_flow(b, &src.ret, &dst.ret, pending, depth)
+        }
+
+        let mut pending = Vec::new();
+        if !can_elide_fn_flow(self, src, dst, &mut pending, 0) {
+            return false;
+        }
+        for flow in pending {
+            match flow {
+                PendingFlow::ViewFlow(f, t) => {
+                    self.view_flows.insert((f, t));
+                    self.always_active_flows.insert((f, t));
+                }
+                PendingFlow::EnsureWitness(view, recv) => {
+                    let mut receivers = vec![recv.clone()];
+                    if let Ty::Shape(root) = recv {
+                        let mut stack = vec![root];
+                        let mut seen = HashSet::default();
+                        seen.insert(root);
+                        while let Some(s) = stack.pop() {
+                            if let Some(wider) = self.a.widened.get(&s) {
+                                for &w in wider.iter() {
+                                    if seen.insert(w) {
+                                        stack.push(w);
+                                        receivers.push(Ty::Shape(w));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let entry = self
+                        .recasts
+                        .entry((view, view))
+                        .or_insert_with(|| (Vec::new(), "*".to_string()));
+                    if entry.1.is_empty() {
+                        entry.1 = "*".to_string();
+                    }
+                    for r in receivers {
+                        let vtable = format!(
+                            "vt.{}.{}",
+                            view,
+                            crate::ty::sanitise_ty(&format!("{}", r.inner()))
+                        );
+                        self.ensure_witness_table(&vtable, r.inner(), view);
+                        let pair = (vtable.clone(), vtable);
+                        let arms = &mut self
+                            .recasts
+                            .entry((view, view))
+                            .or_insert_with(|| (Vec::new(), "*".to_string()))
+                            .0;
+                        if !arms.contains(&pair) {
+                            arms.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub(in crate::build) fn fn_adapter(
         &mut self,
         rv: RValue,
@@ -2296,10 +2490,15 @@ impl<'a> Builder<'a> {
         {
             let orig = env[0].clone();
             let orig_sig = (**orig_sig).clone();
-            if crate::ty::fn_abi_same(&orig_sig, &dst, self.a.target) {
+            if crate::ty::fn_abi_same(&orig_sig, &dst, self.a.target)
+                || self.try_elide_fn_adapter(&orig_sig, &dst)
+            {
                 return (RValue::Use(orig), want.clone(), wr);
             }
             return self.fn_adapter(RValue::Use(orig), orig_sig, dst, want, wr);
+        }
+        if self.try_elide_fn_adapter(&src, &dst) {
+            return (rv, want.clone(), wr);
         }
         let inner = self.materialise(rv, Ty::Fn(Arc::new(src.clone())), Repr::F64);
         let (src_key, dst_key) = if src.construct || dst.construct {

@@ -709,11 +709,65 @@ static void *clone_contained(void *p, void *memo, int32_t any) {
 // copy by name.
 void *ts_clone_iface(void *p, void *memo) {
   if (!p || p == tsi_null) return p;
-  if ((ts_header(p)->kind & TS_KIND_MASK) == TS_OBJ_PLAIN) {
+  const uint32_t tag = (uint32_t)ts_header(p)->kind & TS_KIND_MASK;
+  if (tag == TS_OBJ_PLAIN) {
     void *copy = tsi_plain_clone(p, memo);
     if (!copy && !((TsCloneMemo *)memo)->refused) {
       ((TsCloneMemo *)memo)->refused = "a value of this type could not be cloned";
     }
+    return copy;
+  }
+  if (tag == TS_OBJ_DESC) {
+    if (tsi_rc_read(&ts_header(p)->rc) == TS_RC_PERSISTENT) return p;
+    void *hit = ts_clone_find(memo, p);
+    if (hit) {
+      ts_obj_dup(hit);
+      return hit;
+    }
+    int64_t id = -1;
+    void *inner = NULL;
+    tsi_desc_unpack(p, &id, &inner);
+    TsCloneFn f = (id >= 0 && id < tsi_desc_clone_count) ? tsi_desc_clone[id] : NULL;
+    if (!f) {
+      const TsElemOps *ops = (id >= 0 && id < tsi_desc_count) ? tsi_desc_ops[id] : NULL;
+      if (ops == &ts_elem_nothing) {
+        void *copy = ts_alloc_raw(16, TS_OBJ_DESC);
+        memcpy(copy, &id, sizeof id);
+        memcpy((char *)copy + 8, &inner, sizeof inner);
+        ts_clone_add(memo, p, copy);
+        return copy;
+      }
+      if (ops == &ts_elem_iface) {
+        f = ts_clone_iface;
+      } else {
+        switch (ops ? ops->any : TSI_ANY_NONE) {
+          case TSI_ANY_UNKNOWN: f = ts_clone_unknown; break;
+          case TSI_ANY_STR: f = ts_clone_str; break;
+          case TSI_ANY_ARR: f = clone_contained_array; break;
+          case TSI_ANY_REC: f = clone_contained_record; break;
+          case TSI_ANY_F64:
+          case TSI_ANY_INT:
+          case TSI_ANY_BOOL:
+          case TSI_ANY_OPT_NUM: {
+            void *copy = ts_alloc_raw(16, TS_OBJ_DESC);
+            memcpy(copy, &id, sizeof id);
+            memcpy((char *)copy + 8, &inner, sizeof inner);
+            ts_clone_add(memo, p, copy);
+            return copy;
+          }
+          default:
+            ((TsCloneMemo *)memo)->refused = "a value of this type could not be cloned";
+            return NULL;
+        }
+      }
+    }
+    void *copy = ts_alloc_raw(16, TS_OBJ_DESC);
+    void *zero = NULL;
+    memcpy(copy, &id, sizeof id);
+    memcpy((char *)copy + 8, &zero, sizeof zero);
+    ts_clone_add(memo, p, copy);
+    void *data = f(inner, memo);
+    memcpy((char *)copy + 8, &data, sizeof data);
     return copy;
   }
   void *hit = ts_clone_find(memo, p);

@@ -2106,7 +2106,11 @@ fn kept_operands<'r>(
         | RValue::Object { fields: xs, .. }
         | RValue::Tuple { items: xs, .. }
         | RValue::Closure { env: xs, .. } => xs.iter_mut().collect(),
-        RValue::NewCell(o) | RValue::Box(o, _) | RValue::SumNew { value: o, .. } | RValue::IfaceNew { value: o, .. } => {
+        RValue::NewCell(o)
+        | RValue::Box(o, _)
+        | RValue::SumNew { value: o, .. }
+        | RValue::IfaceNew { value: o, .. }
+        | RValue::Recast { value: o, .. } => {
             vec![o]
         }
         RValue::Call { func, args } => {
@@ -2802,6 +2806,10 @@ fn rc_alias_source(locals: &[LocalDecl], to: LocalId, rv: &RValue) -> Option<Loc
         RValue::SumRetag {
             value: Operand::Copy(Place::Local(f)) | Operand::Move(Place::Local(f)),
             ..
+        }
+        | RValue::Recast {
+            value: Operand::Copy(Place::Local(f)) | Operand::Move(Place::Local(f)),
+            ..
         } => (*f, true),
         _ => return None,
     };
@@ -3216,6 +3224,7 @@ fn count_neutral(place: &Place, rv: &RValue, aliases: &[LocalId]) -> bool {
         RValue::Load(Place::Field { .. }) => return true,
         RValue::ToBits(_)
         | RValue::IfaceNew { .. }
+        | RValue::Recast { .. }
         | RValue::SumNew { .. }
         | RValue::SumRetag { .. }
             if matches!(place, Place::Local(_)) =>

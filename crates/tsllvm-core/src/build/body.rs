@@ -449,11 +449,22 @@ impl<'a> Builder<'a> {
     }
 
     fn settle_live_witnesses(&mut self, bodies: &mut Vec<Body>, lazy_state: &mut PendingLazyState) {
-        // Ensure every declared recast pair is present in `self.recasts` (with
-        // empty arms initially) so `mir::reachable_bodies` recognises
-        // `ts.recast.<from>.<to>` symbols as live demands.
-        for (&pair, fallback) in &self.recast_pairs {
-            self.recasts.entry(pair).or_insert_with(|| (Vec::new(), fallback.clone()));
+        // Ensure every declared recast / view_flows edge is present in `self.recasts`
+        // (with empty arms initially) so `mir::reachable_bodies` recognises
+        // `ts.recast.<from>.<to>` symbols and always-active view flows as live demands.
+        for &pair in self.recast_pairs.keys() {
+            self.view_flows.insert(pair);
+        }
+        for &pair in &self.view_flows {
+            let fb = if self.always_active_flows.contains(&pair) {
+                "*".to_string()
+            } else {
+                String::new()
+            };
+            let entry = self.recasts.entry(pair).or_insert_with(|| (Vec::new(), fb.clone()));
+            if fb == "*" && entry.1.is_empty() {
+                entry.1 = fb;
+            }
         }
 
         let mut class_roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -604,8 +615,19 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            for (&pair, fallback) in &self.recast_pairs {
-                self.recasts.entry(pair).or_insert_with(|| (Vec::new(), fallback.clone()));
+            for &pair in self.recast_pairs.keys() {
+                self.view_flows.insert(pair);
+            }
+            for &pair in &self.view_flows {
+                let fb = if self.always_active_flows.contains(&pair) {
+                    "*".to_string()
+                } else {
+                    String::new()
+                };
+                let entry = self.recasts.entry(pair).or_insert_with(|| (Vec::new(), fb.clone()));
+                if fb == "*" && entry.1.is_empty() {
+                    entry.1 = fb;
+                }
             }
             let mut roots: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
             for body in bodies.iter() {
@@ -814,25 +836,43 @@ impl<'a> Builder<'a> {
                 live.bodies.insert(sym);
             }
 
-            // 2. Materialize recast arms only for live recast pairs and live source witnesses,
-            //    immediately marking newly registered target tables live for Step 3 in the same round.
-            let recast_pairs: Vec<((u32, u32), String)> =
-                self.recast_pairs.iter().map(|(&k, v)| (k, v.clone())).collect();
-            for ((from, to), fallback) in recast_pairs {
-                if live.bodies.contains(&format!("ts.recast.{from}.{to}"))
-                    && self.materialize_recast_arms(
-                        from,
-                        to,
-                        &fallback,
-                        &live.bodies,
-                        &mut newly_live_tables,
-                    )
-                {
-                    changed = true;
-                }
+            // 2. Transitive fixpoint over all live `view_flows` (including `recast_pairs`),
+            //    propagating every live concrete receiver (and `Ty::Undef` absent witness)
+            //    from `from` to `to`, immediately marking newly registered target tables
+            //    live for Step 3 in the same round.
+            for &pair in self.recast_pairs.keys() {
+                self.view_flows.insert(pair);
             }
-            for sym in newly_live_tables.drain(..) {
-                live.bodies.insert(sym);
+            let flow_edges: Vec<(u32, u32)> = self.view_flows.iter().copied().collect();
+            loop {
+                let mut flow_changed = false;
+                for &(from, to) in &flow_edges {
+                    let always_active = self.always_active_flows.contains(&(from, to));
+                    let edge_live = live.bodies.contains(&format!("ts.recast.{from}.{to}"))
+                        || (always_active
+                            && self
+                                .tables_of_view(from)
+                                .iter()
+                                .any(|s| live.bodies.contains(s.trim_start_matches('@'))));
+                    if edge_live
+                        && self.materialize_view_flow_arms(
+                            from,
+                            to,
+                            always_active,
+                            &live.bodies,
+                            &mut newly_live_tables,
+                        )
+                    {
+                        flow_changed = true;
+                        changed = true;
+                    }
+                }
+                for sym in newly_live_tables.drain(..) {
+                    live.bodies.insert(sym);
+                }
+                if !flow_changed {
+                    break;
+                }
             }
 
             // 3. Materialize witness value/entry/property adapters only for live tables & slots.

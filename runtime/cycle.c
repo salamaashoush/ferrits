@@ -316,6 +316,8 @@ __attribute__((noinline)) static int traceable_by_kind(const TsCounted *h) {
            && ((uint32_t)h->kind & TS_ARRAY_PUBLISHED) == 0;
   }
   case TS_OBJ_DESC: {
+    const int32_t rc = tsi_rc_read(&h->rc);
+    if (rc < 0 || (rc == TS_RC_PERSISTENT && colour_of(h) == TS_BLACK)) return 0;
     const TsElemOps *ops = wrapped_ops(h);
     return ops && ops->child != TS_CHILD_NONE;
   }
