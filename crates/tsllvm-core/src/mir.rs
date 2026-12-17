@@ -2142,32 +2142,72 @@ pub fn reachable_bodies_cached(
         .map(|(i, b)| (b.name.trim_start_matches('@'), i))
         .collect();
 
-    // Map each `lazy_init` body to the module globals it writes.
+    // Map each `lazy_init` body to the module globals it writes, including any
+    // module/prototype globals written transitively by direct static/lambda
+    // callees (such as IIFE class/prototype initialisers).
     let mut lazy_inits: HashMap<&str, Vec<String>> = HashMap::default();
-    for body in bodies {
+    for (root_idx, body) in bodies.iter().enumerate() {
         if !body.lazy_init {
             continue;
         }
         let mut written: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::default();
-        for g in &body.lazy_writes {
-            if seen.insert(g.clone()) {
-                written.push(g.clone());
+        let mut visited_bodies: HashSet<usize> = HashSet::default();
+        let mut work: Vec<usize> = vec![root_idx];
+        visited_bodies.insert(root_idx);
+        let note_callee = |func: &Callee, visited: &mut HashSet<usize>, work: &mut Vec<usize>| {
+            let target = match func {
+                Callee::Static(name) | Callee::Lambda { func: name, .. } => {
+                    Some(name.trim_start_matches('@'))
+                }
+                _ => None,
+            };
+            if let Some(name) = target
+                && let Some(&ci) = by_name.get(name)
+                && visited.insert(ci)
+            {
+                work.push(ci);
             }
-        }
-        for blk in &body.blocks {
-            for st in &blk.stmts {
-                if let StmtKind::Assign(Place::Global(g), _) = &st.kind
-                    && seen.insert(g.clone())
-                {
+        };
+        while let Some(bi) = work.pop() {
+            let cur = &bodies[bi];
+            for g in &cur.lazy_writes {
+                if seen.insert(g.clone()) {
                     written.push(g.clone());
                 }
             }
-            if let Term::Call { dest: Some(Place::Global(g)), .. }
-                | Term::Await { dest: Some(Place::Global(g)), .. } = &blk.term
-                && seen.insert(g.clone())
-            {
-                written.push(g.clone());
+            for blk in &cur.blocks {
+                for st in &blk.stmts {
+                    match &st.kind {
+                        StmtKind::Assign(Place::Global(g), rv) => {
+                            if seen.insert(g.clone()) {
+                                written.push(g.clone());
+                            }
+                            if let RValue::Call { func, .. } = rv {
+                                note_callee(func, &mut visited_bodies, &mut work);
+                            }
+                        }
+                        StmtKind::Assign(_, RValue::Call { func, .. })
+                        | StmtKind::Eval(RValue::Call { func, .. }) => {
+                            note_callee(func, &mut visited_bodies, &mut work);
+                        }
+                        _ => {}
+                    }
+                }
+                match &blk.term {
+                    Term::Call { func, dest, .. } => {
+                        if let Some(Place::Global(g)) = dest
+                            && seen.insert(g.clone())
+                        {
+                            written.push(g.clone());
+                        }
+                        note_callee(func, &mut visited_bodies, &mut work);
+                    }
+                    Term::Await { dest: Some(Place::Global(g)), .. } if seen.insert(g.clone()) => {
+                        written.push(g.clone());
+                    }
+                    _ => {}
+                }
             }
         }
         lazy_inits.insert(body.name.trim_start_matches('@'), written);

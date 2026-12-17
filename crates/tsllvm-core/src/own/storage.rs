@@ -4138,6 +4138,94 @@ fn slot_body_name(
     format!("{raw_name}.slot.{slot}.{hash:016x}")
 }
 
+/// Compute per-local effective definition counts and positions, treating an
+/// `ENTRY`-block `l = undefined` initializer as a non-definition whenever `l`
+/// has exactly one real definition that strictly dominates every read of `l`.
+fn compute_effective_defs(body: &Body) -> (Vec<u32>, Vec<bool>, Vec<Option<MirPos>>) {
+    let nlocals = body.locals.len();
+    let mut real_defs = vec![0u32; nlocals];
+    let mut entry_undefs = vec![0u32; nlocals];
+    let mut is_param = vec![false; nlocals];
+    let mut def_pos: Vec<Option<MirPos>> = vec![None; nlocals];
+    for &p in &body.params {
+        if let Some(d) = real_defs.get_mut(p as usize) {
+            *d += 1;
+        }
+        if let Some(f) = is_param.get_mut(p as usize) {
+            *f = true;
+        }
+    }
+    for (bb_idx, blk) in body.blocks.iter().enumerate() {
+        let bb = bb_idx as BlockId;
+        for (si, st) in blk.stmts.iter().enumerate() {
+            if let StmtKind::Assign(Place::Local(l), rv) = &st.kind
+                && (*l as usize) < nlocals
+            {
+                if bb == ENTRY && matches!(rv, RValue::Use(Operand::Const(Const::Undef))) {
+                    entry_undefs[*l as usize] += 1;
+                } else {
+                    real_defs[*l as usize] += 1;
+                    def_pos[*l as usize] = Some(MirPos { bb, stmt: si });
+                }
+            }
+        }
+        if let Some(l) = terminator_writes(&blk.term)
+            && (l as usize) < nlocals
+        {
+            real_defs[l as usize] += 1;
+            def_pos[l as usize] = Some(MirPos { bb, stmt: usize::MAX });
+        }
+    }
+    // Collect candidate locals that have an ENTRY undef init + 1 real def.
+    let mut candidates: HashSet<LocalId> = HashSet::default();
+    for l in 0..nlocals {
+        if !is_param[l] && entry_undefs[l] > 0 && real_defs[l] == 1 && def_pos[l].is_some() {
+            candidates.insert(l as LocalId);
+        }
+    }
+    if !candidates.is_empty() {
+        let mut invalidated: HashSet<LocalId> = HashSet::default();
+        for (bb_idx, blk) in body.blocks.iter().enumerate() {
+            let bb = bb_idx as BlockId;
+            for (si, st) in blk.stmts.iter().enumerate() {
+                let use_pos = MirPos { bb, stmt: si };
+                let (reads, _) = statement_effects(&st.kind);
+                for r in reads {
+                    if candidates.contains(&r)
+                        && !invalidated.contains(&r)
+                        && let Some(rpos) = def_pos[r as usize]
+                        && !cfg_dominates(body, rpos, use_pos)
+                    {
+                        invalidated.insert(r);
+                    }
+                }
+            }
+            let term_pos = MirPos { bb, stmt: usize::MAX };
+            for r in terminator_reads(&blk.term) {
+                if candidates.contains(&r)
+                    && !invalidated.contains(&r)
+                    && let Some(rpos) = def_pos[r as usize]
+                    && !cfg_dominates(body, rpos, term_pos)
+                {
+                    invalidated.insert(r);
+                }
+            }
+        }
+        for l in invalidated {
+            candidates.remove(&l);
+        }
+    }
+    let mut def_count = vec![0u32; nlocals];
+    for l in 0..nlocals {
+        if candidates.contains(&(l as LocalId)) {
+            def_count[l] = 1;
+        } else {
+            def_count[l] = real_defs[l] + entry_undefs[l];
+        }
+    }
+    (def_count, is_param, def_pos)
+}
+
 /// Validate a `ts.unbox.view.<K>(input: unknown) -> Ty::Iface(view)` body once
 /// and extract its return-arm skeleton for synthesizing specialized
 /// `ts.unbox.view.<K>.slot.<S>` helpers.
@@ -4169,31 +4257,7 @@ fn plan_unbox_slot_skeleton(src: &Body) -> Option<UnboxSlotSkeleton> {
     let reachable_order = src.rpo();
     let reachable: HashSet<BlockId> = reachable_order.iter().copied().collect();
 
-    let nlocals = src.locals.len();
-    let mut def_count = vec![0u32; nlocals];
-    let mut is_param = vec![false; nlocals];
-    for &p in &src.params {
-        if let Some(d) = def_count.get_mut(p as usize) {
-            *d += 1;
-        }
-        if let Some(f) = is_param.get_mut(p as usize) {
-            *f = true;
-        }
-    }
-    for blk in &src.blocks {
-        for st in &blk.stmts {
-            if let StmtKind::Assign(Place::Local(l), _) = &st.kind
-                && let Some(d) = def_count.get_mut(*l as usize)
-            {
-                *d += 1;
-            }
-        }
-        if let Some(l) = terminator_writes(&blk.term)
-            && let Some(d) = def_count.get_mut(l as usize)
-        {
-            *d += 1;
-        }
-    }
+    let (def_count, is_param, _) = compute_effective_defs(src);
     if def_count[param0 as usize] != 1 {
         return None;
     }
@@ -5790,35 +5854,7 @@ fn elide_iface_value_body(
         return (needed_unwraps, needed_slots);
     }
 
-    let nlocals = body.locals.len();
-    let mut def_count = vec![0u32; nlocals];
-    let mut is_param = vec![false; nlocals];
-    let mut def_pos: Vec<Option<MirPos>> = vec![None; nlocals];
-    for &p in &body.params {
-        if let Some(d) = def_count.get_mut(p as usize) {
-            *d += 1;
-        }
-        if let Some(f) = is_param.get_mut(p as usize) {
-            *f = true;
-        }
-    }
-    for (bb_idx, blk) in body.blocks.iter().enumerate() {
-        let bb = bb_idx as BlockId;
-        for (si, st) in blk.stmts.iter().enumerate() {
-            if let StmtKind::Assign(Place::Local(l), _) = &st.kind
-                && let Some(d) = def_count.get_mut(*l as usize)
-            {
-                *d += 1;
-                def_pos[*l as usize] = Some(MirPos { bb, stmt: si });
-            }
-        }
-        if let Some(l) = terminator_writes(&blk.term)
-            && let Some(d) = def_count.get_mut(l as usize)
-        {
-            *d += 1;
-            def_pos[l as usize] = Some(MirPos { bb, stmt: usize::MAX });
-        }
-    }
+    let (def_count, is_param, mut def_pos) = compute_effective_defs(body);
 
     let mut iface_defs: HashMap<LocalId, (MirPos, Operand, String)> = HashMap::default();
     let mut copy_defs: HashMap<LocalId, (MirPos, LocalId)> = HashMap::default();
@@ -7585,31 +7621,7 @@ fn elide_unbox_fn_calls(bodies: &mut [Body]) {
             continue;
         }
 
-        let nlocals = body.locals.len();
-        let mut def_count = vec![0u32; nlocals];
-        let mut is_param = vec![false; nlocals];
-        for &p in &body.params {
-            if let Some(d) = def_count.get_mut(p as usize) {
-                *d += 1;
-            }
-            if let Some(f) = is_param.get_mut(p as usize) {
-                *f = true;
-            }
-        }
-        for blk in &body.blocks {
-            for st in &blk.stmts {
-                if let StmtKind::Assign(Place::Local(l), _) = &st.kind
-                    && let Some(d) = def_count.get_mut(*l as usize)
-                {
-                    *d += 1;
-                }
-            }
-            if let Some(l) = terminator_writes(&blk.term)
-                && let Some(d) = def_count.get_mut(l as usize)
-            {
-                *d += 1;
-            }
-        }
+        let (def_count, is_param, _) = compute_effective_defs(body);
 
         let mut copy_defs: HashMap<LocalId, (MirPos, LocalId)> = HashMap::default();
         let mut unbox_fn_defs: HashMap<LocalId, (MirPos, String, Operand)> = HashMap::default();
