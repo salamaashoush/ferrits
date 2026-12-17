@@ -6227,7 +6227,6 @@ pub fn analyse(
                 if a.classes.contains_key(c)
                     && crate::infer::Infer::native_of(a, c).is_none()
                     && !facts.error_family.contains(c)
-                    && !facts.written_class_rest.contains(c)
                     && (fcount <= 2
                         || (!facts.mutated_classes_outside_ctor.contains(c) && fcount <= 4)) =>
             {
@@ -6283,7 +6282,15 @@ pub fn analyse(
         deferred_roots.insert(family_root_of(c));
     }
     for c in &lazy_classes {
-        let Some(idxs) = followed_by_owner.get(&FieldOwner::Class(c.clone())) else { continue };
+        let rest_slot = crate::infer::class_rest_slot(a, c);
+        if let Some(rest) = rest_slot {
+            guarded_fields.insert((FieldOwner::Class(c.clone()), rest));
+            if facts.written_class_rest.contains(c) {
+                followed.insert((FieldOwner::Class(c.clone()), rest));
+            }
+        }
+        let idxs: &[u32] =
+            followed_by_owner.get(&FieldOwner::Class(c.clone())).map_or(&[], Vec::as_slice);
         for &idx in idxs {
             guarded_fields.insert((FieldOwner::Class(c.clone()), idx));
         }
@@ -6295,6 +6302,11 @@ pub fn analyse(
                 if idx < n {
                     guarded_fields.insert((FieldOwner::Class(base.to_string()), idx));
                 }
+            }
+            if rest_slot.is_some()
+                && let Some(base_rest) = crate::infer::class_rest_slot(a, base)
+            {
+                guarded_fields.insert((FieldOwner::Class(base.to_string()), base_rest));
             }
             cur = a.classes.get(base).and_then(|ci| ci.base.as_deref());
         }
@@ -6311,6 +6323,11 @@ pub fn analyse(
                     if idx < n {
                         guarded_fields.insert((FieldOwner::Class(member.clone()), idx));
                     }
+                }
+                if rest_slot.is_some()
+                    && let Some(member_rest) = crate::infer::class_rest_slot(a, &member)
+                {
+                    guarded_fields.insert((FieldOwner::Class(member.clone()), member_rest));
                 }
                 if let Some(kids) = facts.direct_children.get(&member) {
                     stack.extend(kids.iter().cloned());
@@ -7055,5 +7072,183 @@ mod tests {
         );
         assert!(written_rest2.contains("ExitOpen"));
         assert!(mutated2.contains("ExitOpen"));
+    }
+
+    #[test]
+    fn open_class_with_vt_set_rest_write_stays_lazy_and_guards_rest_slot() {
+        use super::*;
+        use crate::infer::{ClassInfo, Field};
+        use crate::ty::Repr;
+        use oxc_span::Span;
+
+        let span = Span::default();
+        let mut a = Analysis::default();
+        let exit_ty = Ty::Class("ExitOpen".into());
+        a.classes.insert(
+            "ExitOpen".into(),
+            ClassInfo {
+                presence_words: 0,
+                open: true,
+                index_value: None,
+                name: "ExitOpen".into(),
+                base: None,
+                fields: vec![Field {
+                    optional: false,
+                    name: "value".into(),
+                    ty: Ty::Unknown,
+                    repr: Repr::F64,
+                }],
+                field_origins: HashMap::default(),
+                methods: HashMap::default(),
+                vslots: Vec::new(),
+                abstract_members: Vec::new(),
+                is_abstract: false,
+                polymorphic: false,
+                getters: HashMap::default(),
+                setters: HashMap::default(),
+                statics: Vec::new(),
+                proto: Vec::new(),
+                instance_proto: None,
+                hidden: HashSet::default(),
+                static_methods: HashMap::default(),
+                static_getters: HashMap::default(),
+                static_setters: HashMap::default(),
+                ctor: None,
+                constructor_surface: None,
+                ctor_repr: Vec::new(),
+                ctor_min: 0,
+                ctor_rest: false,
+                ctor_length: 0,
+                has_ctor: false,
+                size: 16,
+                native: None,
+            },
+        );
+        a.class_order.push("ExitOpen".into());
+        a.described.push(exit_ty.clone());
+        let rest_slot = crate::infer::class_rest_slot(&a, "ExitOpen").expect("open class rest slot");
+        assert_eq!(rest_slot, 1);
+
+        // `ts.class.rest.0`: writes rest slot (index 1) of `ExitOpen`.
+        let mut rest = Body::new("ts.class.rest.0".into(), (crate::infer::rest_ty(), Repr::F64));
+        let r_obj = rest.new_local(exit_ty.clone(), Repr::F64, None);
+        let r_val = rest.new_local(crate::infer::rest_ty(), Repr::F64, None);
+        rest.params.push(r_obj);
+        let rbb = rest.new_block();
+        rest.blocks[rbb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Field {
+                    base: r_obj,
+                    index: rest_slot,
+                    owner: FieldOwner::Class("ExitOpen".into()),
+                },
+                RValue::Use(Operand::Copy(Place::Local(r_val))),
+            ),
+            span,
+        ));
+        rest.blocks[rbb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(r_val))));
+
+        // `vt.set.0`: witness class rest setter calling `ts.class.rest.0`.
+        let mut vt_set = Body::new("vt.set.0".into(), (Ty::Void, Repr::Int));
+        let vs_obj = vt_set.new_local(exit_ty.clone(), Repr::F64, None);
+        vt_set.params.push(vs_obj);
+        let vsb = vt_set.new_block();
+        vt_set.blocks[vsb as usize].stmts.push(Stmt::new(
+            StmtKind::Eval(RValue::Call {
+                func: Callee::Static("ts.class.rest.0".into()),
+                args: vec![Operand::Copy(Place::Local(vs_obj))],
+            }),
+            span,
+        ));
+        vt_set.blocks[vsb as usize].term = Term::Return(None);
+
+        let mut unbox = Body::new("ts.unbox.view.0".into(), (Ty::Iface(1), Repr::F64));
+        let ub_in = unbox.new_local(Ty::Unknown, Repr::F64, None);
+        let ub_out = unbox.new_local(Ty::Iface(1), Repr::F64, None);
+        unbox.params.push(ub_in);
+        let ubb = unbox.new_block();
+        unbox.blocks[ubb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(ub_out),
+                RValue::IfaceNew {
+                    value: Operand::Copy(Place::Local(ub_in)),
+                    vtable: "vt.1.ExitOpen".into(),
+                    on_stack: false,
+                },
+            ),
+            span,
+        ));
+        unbox.blocks[ubb as usize].term = Term::Return(Some(Operand::Copy(Place::Local(ub_out))));
+
+        let mut main = Body::new("main".into(), (Ty::Void, Repr::Int));
+        main.is_entry = true;
+        let inst = main.new_local(exit_ty.clone(), Repr::F64, None);
+        let unk = main.new_local(Ty::Unknown, Repr::F64, None);
+        let m0 = main.new_block();
+        main.blocks[m0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(inst),
+                    RValue::New { class: "ExitOpen".into(), ctor: false, args: Vec::new(), on_stack: false },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(unk),
+                    RValue::SumNew {
+                        tag: 1,
+                        slot: crate::ty::SumSlot::Desc,
+                        value: Operand::Copy(Place::Local(inst)),
+                        desc: Some(exit_ty.clone()),
+                        on_stack: false,
+                    },
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Field {
+                        base: inst,
+                        index: 0,
+                        owner: FieldOwner::Class("ExitOpen".into()),
+                    },
+                    RValue::Use(Operand::Copy(Place::Local(unk))),
+                ),
+                span,
+            ),
+            Stmt::new(
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Static("ts.unbox.view.0".into()),
+                    args: vec![Operand::Copy(Place::Local(unk))],
+                }),
+                span,
+            ),
+        ]);
+        main.blocks[m0 as usize].term = Term::Return(None);
+
+        let mut witnesses = std::collections::BTreeMap::new();
+        witnesses.insert(
+            "vt.1.ExitOpen".to_string(),
+            WitnessTable {
+                view: Some(1),
+                receiver: exit_ty.clone(),
+                value: None,
+                entries: vec![Some("vt.set.0".into())],
+                properties: Vec::new(),
+            },
+        );
+        let described = vec![exit_ty];
+        let bodies = vec![rest, vt_set, unbox, main];
+        let cyclic = analyse(&a, &bodies, &[], &described, &witnesses, false);
+        let owner = FieldOwner::Class("ExitOpen".into());
+
+        assert!(cyclic.is_candidate(&owner));
+        assert!(cyclic.is_lazy_class("ExitOpen"));
+        assert!(cyclic.guarded_fields.contains(&(owner.clone(), rest_slot)));
+        assert!(cyclic.store_guard_child(&owner, rest_slot, &crate::infer::rest_ty()).is_some());
+        assert!(cyclic.followed_child(&owner, rest_slot, &crate::infer::rest_ty(), false).is_some());
+        let lid = cyclic.of(&owner).expect("layout id") as usize;
+        assert!(!cyclic.is_immutable_id(lid));
     }
 }

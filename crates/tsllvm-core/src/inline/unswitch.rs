@@ -33,10 +33,16 @@ impl Loops {
 
 /// The blocks of the loop `header` heads: those it reaches that reach it
 /// back, which are its cycle's.
-fn region(body: &Body, loops: &Loops, header: BlockId) -> Option<Vec<BlockId>> {
+fn region_with_limits(
+    body: &Body,
+    loops: &Loops,
+    header: BlockId,
+    max_blocks: usize,
+    max_stmts: usize,
+) -> Option<Vec<BlockId>> {
     let predecessors = &loops.predecessors;
     let members = &loops.cycles[*loops.cycle_of.get(&header)?];
-    if members.len() > 32 { return None; }
+    if members.len() > max_blocks { return None; }
     let forward: HashSet<BlockId> = members.iter().copied().collect();
     if forward.contains(&ENTRY) { return None; }
     let mut external = false;
@@ -47,7 +53,7 @@ fn region(body: &Body, loops: &Loops, header: BlockId) -> Option<Vec<BlockId>> {
             return None;
         }
         statements += block.stmts.len();
-        if statements > 128 { return None; }
+        if statements > max_stmts { return None; }
         if let Some(previous) = predecessors.get(&id) {
             for from in previous {
                 if !forward.contains(from) {
@@ -61,6 +67,10 @@ fn region(body: &Body, loops: &Loops, header: BlockId) -> Option<Vec<BlockId>> {
     let mut blocks: Vec<_> = forward.into_iter().collect();
     blocks.sort_unstable();
     Some(blocks)
+}
+
+fn region(body: &Body, loops: &Loops, header: BlockId) -> Option<Vec<BlockId>> {
+    region_with_limits(body, loops, header, 32, 128)
 }
 
 fn candidate(body: &Body, header: BlockId, blocks: &[BlockId], writes: &[usize], uninitialised: &HashSet<LocalId>) -> Option<Candidate> {
@@ -414,6 +424,641 @@ fn version(body: &mut Body, header: BlockId, blocks: &[BlockId], found: Masked) 
     });
 }
 
+const CLOSURE_GUARD_MAX_BLOCKS: usize = 48;
+const CLOSURE_GUARD_MAX_STMTS: usize = 160;
+const MAX_CLOSURE_GUARDS_PER_LOOP: usize = 2;
+
+#[derive(Clone, PartialEq, Eq)]
+enum GuardSource {
+    /// Loop-invariant closure local (param or defined outside the loop).
+    Direct(LocalId),
+    /// Closure loaded inside the loop from a loop-invariant env pointer.
+    FromInvariantEnv {
+        env_local: LocalId,
+        env_shape: u32,
+        slot: u32,
+        clo_ty: Ty,
+        clo_repr: Repr,
+    },
+    /// Closure loaded inside the loop via `outer_clo -> env -> slot`.
+    FromClosureEnv {
+        outer_clo: LocalId,
+        env_shape: u32,
+        slot: u32,
+        clo_ty: Ty,
+        clo_repr: Repr,
+    },
+}
+
+impl GuardSource {
+    fn priority(&self) -> u8 {
+        match self {
+            GuardSource::Direct(_) => 0,
+            GuardSource::FromInvariantEnv { .. } => 1,
+            GuardSource::FromClosureEnv { .. } => 2,
+        }
+    }
+}
+
+struct ClosureGuard {
+    source: GuardSource,
+    target: String,
+    branches: Vec<(BlockId, BinOp)>,
+}
+
+fn block_has_fnref_cmp(block: &Block) -> bool {
+    block.stmts.iter().any(|st| {
+        matches!(
+            &st.kind,
+            StmtKind::Assign(
+                Place::Local(_),
+                RValue::Binary(BinOp::Eq | BinOp::Ne, Operand::Const(Const::FnRef(_)), _)
+                    | RValue::Binary(BinOp::Eq | BinOp::Ne, _, Operand::Const(Const::FnRef(_))),
+            )
+        )
+    })
+}
+
+fn is_already_guard_fallback(
+    body: &Body,
+    loops: &Loops,
+    header: BlockId,
+    blocks: &[BlockId],
+) -> bool {
+    let inside: HashSet<BlockId> = blocks.iter().copied().collect();
+    let Some(preds) = loops.predecessors.get(&header) else {
+        return false;
+    };
+    preds.iter().any(|&p| {
+        !inside.contains(&p)
+            && matches!(body.blocks[p as usize].term, Term::If { else_, .. } if else_ == header)
+            && block_has_fnref_cmp(&body.blocks[p as usize])
+    })
+}
+
+fn preceding_guard_depth(
+    body: &Body,
+    loops: &Loops,
+    header: BlockId,
+    blocks: &[BlockId],
+) -> usize {
+    let inside: HashSet<BlockId> = blocks.iter().copied().collect();
+    let mut depth = 0usize;
+    let mut cur = header;
+    let mut seen = HashSet::default();
+    seen.insert(cur);
+    for _ in 0..16 {
+        let Some(preds) = loops.predecessors.get(&cur) else {
+            break;
+        };
+        let ext: Vec<BlockId> = preds.iter().copied().filter(|p| !inside.contains(p)).collect();
+        if ext.len() != 1 {
+            break;
+        }
+        let p = ext[0];
+        if !seen.insert(p) {
+            break;
+        }
+        if matches!(body.blocks[p as usize].term, Term::If { then, .. } if then == cur)
+            && block_has_fnref_cmp(&body.blocks[p as usize])
+        {
+            depth += 1;
+        }
+        cur = p;
+    }
+    depth
+}
+
+fn peel_loop_op(mut op: Operand, loop_defs: &Definitions<'_>) -> Operand {
+    for _ in 0..6 {
+        let (Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l))) = &op else {
+            break;
+        };
+        match loop_defs.get(l) {
+            Some(Some(RValue::Use(inner))) => op = inner.clone(),
+            Some(Some(RValue::Load(Place::Local(src)))) => {
+                op = Operand::Copy(Place::Local(*src));
+            }
+            _ => break,
+        }
+    }
+    op
+}
+
+fn peel_loop_local(mut l: LocalId, loop_defs: &Definitions<'_>) -> LocalId {
+    for _ in 0..6 {
+        match loop_defs.get(&l) {
+            Some(Some(RValue::Use(
+                Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
+            )))
+            | Some(Some(RValue::Load(Place::Local(src)))) => l = *src,
+            _ => break,
+        }
+    }
+    l
+}
+
+fn find_closure_guard(
+    body: &Body,
+    blocks: &[BlockId],
+    uninitialised: &HashSet<LocalId>,
+) -> Option<ClosureGuard> {
+    let mut changed = HashSet::default();
+    let mut loop_defs: Definitions<'_> = HashMap::default();
+    let mut written_env_slots: HashSet<(u32, u32)> = HashSet::default();
+    for &id in blocks {
+        let block = &body.blocks[id as usize];
+        for stmt in &block.stmts {
+            if let Some(l) = crate::mir::statement_effects(&stmt.kind).1 {
+                changed.insert(l);
+            }
+            match &stmt.kind {
+                StmtKind::Assign(Place::Local(l), rv) => {
+                    loop_defs.entry(*l).and_modify(|d| *d = None).or_insert(Some(rv));
+                }
+                StmtKind::Assign(Place::Field { owner: FieldOwner::Env(es), index, .. }, _) => {
+                    written_env_slots.insert((*es, *index));
+                }
+                StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
+                    changed.insert(*l);
+                }
+                _ => {}
+            }
+        }
+        if let Some(l) = crate::mir::terminator_writes(&block.term) {
+            changed.insert(l);
+            loop_defs.insert(l, None);
+        }
+        if let Term::Call {
+            dest: Some(Place::Field { owner: FieldOwner::Env(es), index, .. }),
+            ..
+        }
+        | Term::Await {
+            dest: Some(Place::Field { owner: FieldOwner::Env(es), index, .. }),
+            ..
+        } = &block.term
+        {
+            written_env_slots.insert((*es, *index));
+        }
+    }
+
+    let is_invariant_fn = |l: LocalId| -> bool {
+        if changed.contains(&l) || uninitialised.contains(&l) {
+            return false;
+        }
+        let d = &body.locals[l as usize];
+        !d.boxed && !d.cell && matches!(d.ty.inner(), Ty::Fn(_)) && d.ty.ll_repr(d.repr) == "ptr"
+    };
+    let is_invariant_env = |l: LocalId, es: u32| -> bool {
+        if changed.contains(&l) || uninitialised.contains(&l) {
+            return false;
+        }
+        let d = &body.locals[l as usize];
+        if d.boxed || d.cell || d.ty.ll_repr(d.repr) != "ptr" {
+            return false;
+        }
+        (l == 0 && body.env_shape == Some(es)) || d.borrows.is_some()
+    };
+
+    let mut found: Vec<(BlockId, BinOp, GuardSource, String)> = Vec::new();
+    let mut direct_guarded: HashSet<LocalId> = HashSet::default();
+
+    for &bb in blocks {
+        let Term::If { cond, then, else_ } = &body.blocks[bb as usize].term else {
+            continue;
+        };
+        if then == else_ {
+            continue;
+        }
+        let (Operand::Copy(Place::Local(cond_l)) | Operand::Move(Place::Local(cond_l))) =
+            peel_loop_op(cond.clone(), &loop_defs)
+        else {
+            continue;
+        };
+        let Some(Some(RValue::Binary(op @ (BinOp::Eq | BinOp::Ne), lhs, rhs))) =
+            loop_defs.get(&cond_l)
+        else {
+            continue;
+        };
+        let l_op = peel_loop_op(lhs.clone(), &loop_defs);
+        let r_op = peel_loop_op(rhs.clone(), &loop_defs);
+        let (code_l, target) = match (&l_op, &r_op) {
+            (
+                Operand::Copy(Place::Local(c)) | Operand::Move(Place::Local(c)),
+                Operand::Const(Const::FnRef(t)),
+            )
+            | (
+                Operand::Const(Const::FnRef(t)),
+                Operand::Copy(Place::Local(c)) | Operand::Move(Place::Local(c)),
+            ) => (*c, t.clone()),
+            _ => continue,
+        };
+        let Some(Some(RValue::Load(Place::Field {
+            base: clo_l,
+            index: 0,
+            owner: FieldOwner::Closure,
+        }))) = loop_defs.get(&code_l)
+        else {
+            continue;
+        };
+        let base_clo = peel_loop_local(*clo_l, &loop_defs);
+        let source = if is_invariant_fn(base_clo) {
+            direct_guarded.insert(base_clo);
+            GuardSource::Direct(base_clo)
+        } else if let Some(Some(RValue::Load(Place::Field {
+            base: env_l,
+            index: slot,
+            owner: FieldOwner::Env(es),
+        }))) = loop_defs.get(&base_clo)
+        {
+            let cd = &body.locals[base_clo as usize];
+            if cd.boxed
+                || cd.cell
+                || !matches!(cd.ty.inner(), Ty::Fn(_))
+                || cd.ty.ll_repr(cd.repr) != "ptr"
+                || written_env_slots.contains(&(*es, *slot))
+            {
+                continue;
+            }
+            let base_env = peel_loop_local(*env_l, &loop_defs);
+            if is_invariant_env(base_env, *es) {
+                GuardSource::FromInvariantEnv {
+                    env_local: base_env,
+                    env_shape: *es,
+                    slot: *slot,
+                    clo_ty: cd.ty.clone(),
+                    clo_repr: cd.repr,
+                }
+            } else if let Some(Some(RValue::Load(Place::Field {
+                base: outer_l,
+                index: 1,
+                owner: FieldOwner::Closure,
+            }))) = loop_defs.get(&base_env)
+            {
+                let base_outer = peel_loop_local(*outer_l, &loop_defs);
+                if !is_invariant_fn(base_outer) {
+                    continue;
+                }
+                GuardSource::FromClosureEnv {
+                    outer_clo: base_outer,
+                    env_shape: *es,
+                    slot: *slot,
+                    clo_ty: cd.ty.clone(),
+                    clo_repr: cd.repr,
+                }
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        found.push((bb, *op, source, target));
+    }
+
+    // Never hoist an env-slot load off `outer_clo` while `outer_clo` itself
+    // still has an un-folded `FnRef` guard inside this loop (otherwise `outer_clo`
+    // could be a different closure with an incompatible env layout).
+    found.retain(|(_, _, src, _)| {
+        !matches!(src, GuardSource::FromClosureEnv { outer_clo, .. } if direct_guarded.contains(outer_clo))
+    });
+
+    let best_idx = found
+        .iter()
+        .enumerate()
+        .min_by_key(|(idx, (_, _, src, _))| (src.priority(), *idx))
+        .map(|(idx, _)| idx)?;
+    let (_, _, best_source, best_target) = found[best_idx].clone();
+    let branches: Vec<(BlockId, BinOp)> = found
+        .into_iter()
+        .filter(|(_, _, src, tgt)| *src == best_source && *tgt == best_target)
+        .map(|(bb, op, _, _)| (bb, op))
+        .collect();
+    Some(ClosureGuard { source: best_source, target: best_target, branches })
+}
+
+fn nonnull_ptr_stmts(
+    body: &mut Body,
+    ptr_local: LocalId,
+    span: oxc_span::Span,
+) -> (Vec<Stmt>, LocalId) {
+    let nz = body.new_temp(Ty::Bool, Repr::Int);
+    let nn = body.new_temp(Ty::Bool, Repr::Int);
+    let ok = body.new_temp(Ty::Bool, Repr::Int);
+    let stmts = vec![
+        Stmt::new(
+            StmtKind::Assign(
+                Place::Local(nz),
+                RValue::Binary(BinOp::Ne, Operand::Copy(Place::Local(ptr_local)), Operand::Const(Const::Undef)),
+            ),
+            span,
+        ),
+        Stmt::new(
+            StmtKind::Assign(
+                Place::Local(nn),
+                RValue::Binary(BinOp::Ne, Operand::Copy(Place::Local(ptr_local)), Operand::Const(Const::Null)),
+            ),
+            span,
+        ),
+        Stmt::new(
+            StmtKind::Assign(
+                Place::Local(ok),
+                RValue::Binary(BinOp::BitAnd, Operand::Copy(Place::Local(nz)), Operand::Copy(Place::Local(nn))),
+            ),
+            span,
+        ),
+    ];
+    (stmts, ok)
+}
+
+fn unswitch_closure_guard(
+    body: &mut Body,
+    header: BlockId,
+    blocks: &[BlockId],
+    guard: &ClosureGuard,
+) -> BlockId {
+    let base = body.blocks.len() as BlockId;
+    let copies: HashMap<BlockId, BlockId> = blocks
+        .iter()
+        .enumerate()
+        .map(|(index, &id)| (id, base + index as BlockId))
+        .collect();
+    let fast_header = copies[&header];
+    let mut cloned: Vec<_> = blocks.iter().map(|&id| body.blocks[id as usize].clone()).collect();
+    for block in &mut cloned {
+        for (&from, &to) in &copies {
+            crate::mir::redirect(&mut block.term, from, to);
+        }
+    }
+    for &(check_bb, op) in &guard.branches {
+        let block = &mut cloned[(copies[&check_bb] - base) as usize];
+        let Term::If { then, else_, .. } = block.term else {
+            unreachable!("closure guard must terminate in Term::If");
+        };
+        block.term = Term::Goto(if op == BinOp::Eq { then } else { else_ });
+    }
+
+    let preheader = base + cloned.len() as BlockId;
+    for (index, block) in body.blocks.iter_mut().enumerate() {
+        if !copies.contains_key(&(index as BlockId)) {
+            crate::mir::redirect(&mut block.term, header, preheader);
+        }
+    }
+    let span = body.blocks[header as usize].span;
+    body.blocks.extend(cloned);
+    debug_assert_eq!(body.blocks.len() as BlockId, preheader);
+
+    let push_code_check = |body: &mut Body, clo_local: LocalId| {
+        let code = body.new_temp(Ty::Undef, Repr::F64);
+        let matches = body.new_temp(Ty::Bool, Repr::Int);
+        body.blocks.push(Block {
+            stmts: vec![
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(code),
+                        RValue::Load(Place::Field {
+                            base: clo_local,
+                            index: 0,
+                            owner: FieldOwner::Closure,
+                        }),
+                    ),
+                    span,
+                ),
+                Stmt::new(
+                    StmtKind::Assign(
+                        Place::Local(matches),
+                        RValue::Binary(
+                            BinOp::Eq,
+                            Operand::Copy(Place::Local(code)),
+                            Operand::Const(Const::FnRef(guard.target.clone())),
+                        ),
+                    ),
+                    span,
+                ),
+            ],
+            term: Term::If {
+                cond: Operand::Copy(Place::Local(matches)),
+                then: fast_header,
+                else_: header,
+            },
+            span,
+            catches: false,
+            unlikely: false,
+        });
+    };
+
+    match &guard.source {
+        GuardSource::Direct(clo) => {
+            let b_code = preheader + 1;
+            let (stmts, ok) = nonnull_ptr_stmts(body, *clo, span);
+            body.blocks.push(Block {
+                stmts,
+                term: Term::If { cond: Operand::Copy(Place::Local(ok)), then: b_code, else_: header },
+                span,
+                catches: false,
+                unlikely: false,
+            });
+            push_code_check(body, *clo);
+        }
+        GuardSource::FromInvariantEnv { env_local, env_shape, slot, clo_ty, clo_repr } => {
+            let b_load_clo = preheader + 1;
+            let b_code = preheader + 2;
+            let (env_stmts, env_ok) = nonnull_ptr_stmts(body, *env_local, span);
+            body.blocks.push(Block {
+                stmts: env_stmts,
+                term: Term::If {
+                    cond: Operand::Copy(Place::Local(env_ok)),
+                    then: b_load_clo,
+                    else_: header,
+                },
+                span,
+                catches: false,
+                unlikely: false,
+            });
+            let clo_tmp = body.new_temp(clo_ty.clone(), *clo_repr);
+            let mut clo_stmts = vec![Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(clo_tmp),
+                    RValue::Load(Place::Field {
+                        base: *env_local,
+                        index: *slot,
+                        owner: FieldOwner::Env(*env_shape),
+                    }),
+                ),
+                span,
+            )];
+            let (check_stmts, clo_ok) = nonnull_ptr_stmts(body, clo_tmp, span);
+            clo_stmts.extend(check_stmts);
+            body.blocks.push(Block {
+                stmts: clo_stmts,
+                term: Term::If {
+                    cond: Operand::Copy(Place::Local(clo_ok)),
+                    then: b_code,
+                    else_: header,
+                },
+                span,
+                catches: false,
+                unlikely: false,
+            });
+            push_code_check(body, clo_tmp);
+        }
+        GuardSource::FromClosureEnv { outer_clo, env_shape, slot, clo_ty, clo_repr } => {
+            let b_load_env = preheader + 1;
+            let b_load_clo = preheader + 2;
+            let b_code = preheader + 3;
+            let (outer_stmts, outer_ok) = nonnull_ptr_stmts(body, *outer_clo, span);
+            body.blocks.push(Block {
+                stmts: outer_stmts,
+                term: Term::If {
+                    cond: Operand::Copy(Place::Local(outer_ok)),
+                    then: b_load_env,
+                    else_: header,
+                },
+                span,
+                catches: false,
+                unlikely: false,
+            });
+            let env_tmp = body.new_temp(Ty::Undef, Repr::F64);
+            body.locals[env_tmp as usize].borrows = Some(*outer_clo);
+            let mut env_stmts = vec![Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(env_tmp),
+                    RValue::Load(Place::Field {
+                        base: *outer_clo,
+                        index: 1,
+                        owner: FieldOwner::Closure,
+                    }),
+                ),
+                span,
+            )];
+            let (env_check, env_ok) = nonnull_ptr_stmts(body, env_tmp, span);
+            env_stmts.extend(env_check);
+            body.blocks.push(Block {
+                stmts: env_stmts,
+                term: Term::If {
+                    cond: Operand::Copy(Place::Local(env_ok)),
+                    then: b_load_clo,
+                    else_: header,
+                },
+                span,
+                catches: false,
+                unlikely: false,
+            });
+            let clo_tmp = body.new_temp(clo_ty.clone(), *clo_repr);
+            let mut clo_stmts = vec![Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(clo_tmp),
+                    RValue::Load(Place::Field {
+                        base: env_tmp,
+                        index: *slot,
+                        owner: FieldOwner::Env(*env_shape),
+                    }),
+                ),
+                span,
+            )];
+            let (clo_check, clo_ok) = nonnull_ptr_stmts(body, clo_tmp, span);
+            clo_stmts.extend(clo_check);
+            body.blocks.push(Block {
+                stmts: clo_stmts,
+                term: Term::If {
+                    cond: Operand::Copy(Place::Local(clo_ok)),
+                    then: b_code,
+                    else_: header,
+                },
+                span,
+                catches: false,
+                unlikely: false,
+            });
+            push_code_check(body, clo_tmp);
+        }
+    }
+
+    fast_header
+}
+
+/// Hoist loop-invariant closure `code == @target` devirt guards out of hot
+/// loops into a preheader, versioning a fast copy of the loop with the guard
+/// folded directly to the matching arm and keeping the original loop as the
+/// fallback. Caps at 2 hoisted guards per loop (linear chain of at most 3 loop
+/// copies) so nested inlined callbacks (e.g. `Array.map` calling an inlined
+/// `Stream.map` lambda whose env holds the user's callback) both hoist cleanly.
+pub(super) fn closure_guards(body: &mut Body) -> usize {
+    if body.blocks.is_empty() || body.is_async || body.is_generator || body.coroutine.is_some() {
+        return 0;
+    }
+    if !body.blocks.iter().any(block_has_fnref_cmp) {
+        return 0;
+    }
+    let count = body.blocks.len();
+    let reachable: HashSet<_> = body.rpo().into_iter().collect();
+    let mut pads = crate::mir::pad_blocks(body);
+    let mut uninitialised = uninitialised_reads(body);
+    let mut loops = Loops::of(body);
+    let mut processed = HashSet::default();
+    let mut total = 0usize;
+
+    for orig_header in 0..count as BlockId {
+        if !reachable.contains(&orig_header)
+            || processed.contains(&orig_header)
+            || pads.contains(&orig_header)
+            || !loops.cycle_of.contains_key(&orig_header)
+        {
+            continue;
+        }
+        let Some(orig_blocks) = region_with_limits(
+            body,
+            &loops,
+            orig_header,
+            CLOSURE_GUARD_MAX_BLOCKS,
+            CLOSURE_GUARD_MAX_STMTS,
+        ) else {
+            continue;
+        };
+        if orig_blocks.iter().any(|id| *id as usize >= count || processed.contains(id)) {
+            continue;
+        }
+        if is_already_guard_fallback(body, &loops, orig_header, &orig_blocks) {
+            processed.extend(orig_blocks);
+            continue;
+        }
+        let existing_depth = preceding_guard_depth(body, &loops, orig_header, &orig_blocks);
+        if existing_depth >= MAX_CLOSURE_GUARDS_PER_LOOP {
+            processed.extend(orig_blocks);
+            continue;
+        }
+        processed.extend(&orig_blocks);
+
+        let mut cur_header = orig_header;
+        let mut cur_blocks = orig_blocks;
+        for step in existing_depth..MAX_CLOSURE_GUARDS_PER_LOOP {
+            let Some(guard) = find_closure_guard(body, &cur_blocks, &uninitialised) else {
+                break;
+            };
+            let fast_header = unswitch_closure_guard(body, cur_header, &cur_blocks, &guard);
+            crate::mir::clear_unreachable(body);
+            total += 1;
+            loops = Loops::of(body);
+            pads = crate::mir::pad_blocks(body);
+            uninitialised = uninitialised_reads(body);
+            if step + 1 < MAX_CLOSURE_GUARDS_PER_LOOP && !pads.contains(&fast_header) {
+                let Some(next_blocks) = region_with_limits(
+                    body,
+                    &loops,
+                    fast_header,
+                    CLOSURE_GUARD_MAX_BLOCKS,
+                    CLOSURE_GUARD_MAX_STMTS,
+                ) else {
+                    break;
+                };
+                cur_header = fast_header;
+                cur_blocks = next_blocks;
+            } else {
+                break;
+            }
+        }
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,5 +1238,160 @@ mod tests {
         run(&mut body);
         assert!(matches!(body.blocks[2].term, Term::Call { ret: 1, unwind: Some(3), .. }));
         assert!(matches!(body.blocks[5].term, Term::Call { ret: 4, unwind: Some(3), .. }));
+    }
+
+    #[test]
+    fn hoists_nested_closure_guards_preserves_unwind_and_is_idempotent() {
+        let fty = Ty::Fn(Arc::new(crate::ty::FnTy {
+            params: vec![Ty::Num],
+            ret: Ty::Num,
+            min_args: 1,
+            rest: false,
+            overloads: None,
+            any: false,
+            construct: false,
+            callable_constructor: false,
+            abstract_construct: false,
+            properties: None,
+            this_param: None,
+        }));
+        let mut body = Body::new("map_loop".into(), (Ty::Num, Repr::Int));
+        let cb = body.new_local(fty.clone(), Repr::F64, None);
+        let n = body.new_local(Ty::Num, Repr::Int, None);
+        let i = body.new_local(Ty::Num, Repr::Int, None);
+        let more = body.new_temp(Ty::Bool, Repr::Int);
+        let code1 = body.new_temp(Ty::Undef, Repr::F64);
+        let eq1 = body.new_temp(Ty::Bool, Repr::Int);
+        let env1 = body.new_temp(Ty::Undef, Repr::F64);
+        body.locals[env1 as usize].borrows = Some(cb);
+        let inner_f = body.new_temp(fty, Repr::F64);
+        let code2 = body.new_temp(Ty::Undef, Repr::F64);
+        let eq2 = body.new_temp(Ty::Bool, Repr::Int);
+        let res = body.new_temp(Ty::Num, Repr::F64);
+        body.params.extend([cb, n]);
+
+        // bb0: init, bb1: header, bb2: guard1, bb3: direct1 + guard2,
+        // bb4: direct2, bb5: fallback2, bb6: fallback1, bb7: latch,
+        // bb8: exit, bb9: unwind pad.
+        for _ in 0..10 {
+            body.new_block();
+        }
+        assign(&mut body, 0, i, RValue::Use(Operand::Const(Const::Int(0))));
+        body.blocks[0].term = Term::Goto(1);
+
+        assign(&mut body, 1, more, RValue::Binary(BinOp::Lt, local(i), local(n)));
+        body.blocks[1].term = Term::If { cond: local(more), then: 2, else_: 8 };
+
+        assign(&mut body, 2, code1, RValue::Load(Place::Field { base: cb, index: 0, owner: FieldOwner::Closure }));
+        assign(&mut body, 2, eq1, RValue::Binary(BinOp::Eq, local(code1), Operand::Const(Const::FnRef("lam_outer".into()))));
+        body.blocks[2].term = Term::If { cond: local(eq1), then: 3, else_: 6 };
+
+        assign(&mut body, 3, env1, RValue::Load(Place::Field { base: cb, index: 1, owner: FieldOwner::Closure }));
+        assign(&mut body, 3, inner_f, RValue::Load(Place::Field { base: env1, index: 0, owner: FieldOwner::Env(0) }));
+        assign(&mut body, 3, code2, RValue::Load(Place::Field { base: inner_f, index: 0, owner: FieldOwner::Closure }));
+        assign(&mut body, 3, eq2, RValue::Binary(BinOp::Eq, local(code2), Operand::Const(Const::FnRef("lam_inner".into()))));
+        body.blocks[3].term = Term::If { cond: local(eq2), then: 4, else_: 5 };
+
+        body.blocks[4].term = Term::Call {
+            func: Callee::Lambda { func: "lam_inner".into(), closure: local(inner_f) },
+            args: vec![Operand::Const(Const::F64(1.0f64.to_bits())), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(res)),
+            ret: 7,
+            unwind: Some(9),
+        };
+        body.blocks[5].unlikely = true;
+        body.blocks[5].term = Term::Call {
+            func: Callee::Closure(local(inner_f)),
+            args: vec![Operand::Const(Const::F64(1.0f64.to_bits())), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(res)),
+            ret: 7,
+            unwind: Some(9),
+        };
+        body.blocks[6].unlikely = true;
+        body.blocks[6].term = Term::Call {
+            func: Callee::Closure(local(cb)),
+            args: vec![Operand::Const(Const::F64(1.0f64.to_bits())), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(res)),
+            ret: 7,
+            unwind: Some(9),
+        };
+        assign(&mut body, 7, i, RValue::Binary(BinOp::Add, local(i), Operand::Const(Const::Int(1))));
+        body.blocks[7].term = Term::Goto(1);
+        body.blocks[8].term = Term::Return(Some(local(i)));
+        body.blocks[9].term = Term::Resume;
+
+        assert!(crate::verify::verify(&body).is_ok());
+        let hits = closure_guards(&mut body);
+        assert_eq!(hits, 2, "must hoist both outer and inner env-loaded closure guards");
+        assert!(crate::verify::verify(&body).is_ok());
+        // Second invocation must be idempotent.
+        assert_eq!(closure_guards(&mut body), 0);
+        // External unwind edge (bb9) must be preserved on every call in the cloned loops.
+        let calls_with_pad = body
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, Term::Call { unwind: Some(9), .. }))
+            .count();
+        assert!(calls_with_pad >= 3);
+    }
+
+    #[test]
+    fn hoists_ne_closure_guard_folding_to_else_arm() {
+        let fty = Ty::Fn(Arc::new(crate::ty::FnTy {
+            params: vec![Ty::Num],
+            ret: Ty::Num,
+            min_args: 1,
+            rest: false,
+            overloads: None,
+            any: false,
+            construct: false,
+            callable_constructor: false,
+            abstract_construct: false,
+            properties: None,
+            this_param: None,
+        }));
+        let mut body = Body::new("ne_loop".into(), (Ty::Num, Repr::Int));
+        let cb = body.new_local(fty, Repr::F64, None);
+        let n = body.new_local(Ty::Num, Repr::Int, None);
+        let i = body.new_local(Ty::Num, Repr::Int, None);
+        let more = body.new_temp(Ty::Bool, Repr::Int);
+        let code = body.new_temp(Ty::Undef, Repr::F64);
+        let ne = body.new_temp(Ty::Bool, Repr::Int);
+        let res = body.new_temp(Ty::Num, Repr::F64);
+        body.params.extend([cb, n]);
+
+        for _ in 0..7 {
+            body.new_block();
+        }
+        assign(&mut body, 0, i, RValue::Use(Operand::Const(Const::Int(0))));
+        body.blocks[0].term = Term::Goto(1);
+        assign(&mut body, 1, more, RValue::Binary(BinOp::Lt, local(i), local(n)));
+        body.blocks[1].term = Term::If { cond: local(more), then: 2, else_: 6 };
+        assign(&mut body, 2, code, RValue::Load(Place::Field { base: cb, index: 0, owner: FieldOwner::Closure }));
+        assign(&mut body, 2, ne, RValue::Binary(BinOp::Ne, local(code), Operand::Const(Const::FnRef("lam_fast".into()))));
+        body.blocks[2].term = Term::If { cond: local(ne), then: 4, else_: 3 };
+        body.blocks[3].term = Term::Call {
+            func: Callee::Lambda { func: "lam_fast".into(), closure: local(cb) },
+            args: vec![Operand::Const(Const::F64(1.0f64.to_bits())), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(res)),
+            ret: 5,
+            unwind: None,
+        };
+        body.blocks[4].term = Term::Call {
+            func: Callee::Closure(local(cb)),
+            args: vec![Operand::Const(Const::F64(1.0f64.to_bits())), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(res)),
+            ret: 5,
+            unwind: None,
+        };
+        assign(&mut body, 5, i, RValue::Binary(BinOp::Add, local(i), Operand::Const(Const::Int(1))));
+        body.blocks[5].term = Term::Goto(1);
+        body.blocks[6].term = Term::Return(Some(local(i)));
+
+        assert!(crate::verify::verify(&body).is_ok());
+        assert_eq!(closure_guards(&mut body), 1);
+        assert!(crate::verify::verify(&body).is_ok());
+        // In the cloned fast loop, bb2's clone (bb8) must fold to `Goto(bb9)` (the else_ arm).
+        assert!(matches!(body.blocks[8].term, Term::Goto(9)));
     }
 }

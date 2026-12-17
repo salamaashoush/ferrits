@@ -463,7 +463,7 @@ impl Program {
             },
             Place::Cell(l) => {
                 let d = &body.locals[*l as usize];
-                if d.borrows.is_some() || !d.cell {
+                if !d.cell {
                     return None;
                 }
                 plain(&d.ty)
@@ -3474,5 +3474,42 @@ mod tests {
         assert_eq!(report.dups, 0);
         assert_eq!(report.drops, 0);
         assert_eq!(report.cancelled, 1);
+    }
+
+    #[test]
+    fn overwriting_borrowed_cell_drops_previous_payload() {
+        // A real `TsCell` (`cell = true`) whose pointer borrows from a region
+        // (e.g. an inlined closure's captured cell from a region-allocated
+        // closure) still owns its heap payload and must release the previous
+        // value when overwritten.
+        let mut body = Body::new("cell_overwrite".into(), (Ty::Void, Repr::Int));
+        let region = body.new_local(Ty::Region, Repr::F64, None);
+        let cell = body.new_local(Ty::Str, Repr::F64, None);
+        body.locals[cell as usize].cell = true;
+        body.locals[cell as usize].boxed = true;
+        body.locals[cell as usize].borrows = Some(region);
+        let val = body.new_local(Ty::Str, Repr::F64, None);
+        body.params.extend([region, cell, val]);
+        let bb = body.new_block();
+        body.blocks[bb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Cell(cell),
+                RValue::Use(Operand::Copy(Place::Local(val))),
+            ),
+            Span::default(),
+        ));
+        body.blocks[bb as usize].term = Term::Return(None);
+
+        let analysis = Analysis::default();
+        let program = Program::new(&analysis, &[], &[], &[], std::slice::from_ref(&body), HashSet::default());
+        let report = count(&mut body, &program);
+
+        let has_load_old = body.blocks[0].stmts.iter().any(|s| {
+            matches!(&s.kind, StmtKind::Assign(Place::Local(_), RValue::Load(Place::Cell(c))) if *c == cell)
+        });
+        let has_drop_old = body.blocks[0].stmts.iter().any(|s| matches!(s.kind, StmtKind::Drop(_)));
+        assert!(has_load_old, "must load overwritten payload before cell store");
+        assert!(has_drop_old, "must drop overwritten payload after cell store");
+        assert!(report.drops >= 1);
     }
 }

@@ -66,7 +66,7 @@ extern const int32_t tsi_trace_count;
 // five of them and paid five calls, where one structure is one call a function.
 static const size_t roots_floor = 8192;
 static const size_t roots_idle_max = 65536;
-#define TS_ROOT_HINT_SIZE 4096u
+#define TS_ROOT_HINT_SIZE 16384u
 
 struct Collector {
   // The candidate roots, and how many may gather before a collection runs.
@@ -142,8 +142,9 @@ struct Collector {
   TsTrace open;
 
   int finish_registered;
-  // Direct-mapped hint table mapping `tsi_root_hash(h)` -> recent index in
-  // `roots`, verified by `idx < roots_len && roots[idx] == h` for O(1) reclaim.
+  // 2-way probed hint table mapping `tsi_root_hash(h)` (and `b + 1`) -> recent
+  // index in `roots`, verified by `idx < roots_len && roots[idx] == h` for O(1)
+  // reclaim.
   uint32_t root_hint[TS_ROOT_HINT_SIZE];
 };
 
@@ -151,6 +152,17 @@ static inline uint32_t tsi_root_hash(const void *p) {
   uintptr_t x = (uintptr_t)p >> 4;
   x ^= x >> 16;
   return (uint32_t)(x & (TS_ROOT_HINT_SIZE - 1u));
+}
+
+static inline void root_hint_set(struct Collector *k, const TsCounted *h,
+                                 uint32_t idx, size_t valid_len) {
+  const uint32_t b = tsi_root_hash(h);
+  const uint32_t cur = k->root_hint[b];
+  if (cur < valid_len && k->roots[cur] != h && tsi_root_hash(k->roots[cur]) == b) {
+    k->root_hint[(b + 1u) & (TS_ROOT_HINT_SIZE - 1u)] = idx;
+  } else {
+    k->root_hint[b] = idx;
+  }
 }
 
 TSI_PER_THREAD(struct Collector, cc_of, {.roots_limit = 8192, .idle_floor = 8192});
@@ -434,8 +446,10 @@ static void roots_push(struct Collector *k, TsCounted *h) {
   }
   const size_t idx = k->roots_len++;
   k->roots[idx] = h;
-  k->root_hint[tsi_root_hash(h)] = (uint32_t)idx;
+  root_hint_set(k, h, (uint32_t)idx, idx);
 }
+
+static void sweep_dead_roots(struct Collector *k);
 
 // A release that did not reach zero, on a value whose layout can reach itself.
 // This is the whole of what the hot path pays, and only the layouts
@@ -467,7 +481,10 @@ void tsi_cycle_candidate(TsCounted *h) {
   set_buffered(h, 1);
   roots_push(k, h);
   tsi_stat_cycle(TS_CYS_BUFFERED, 1);
-  if (k->roots_len >= k->roots_limit) tsi_collect_cycles();
+  if (k->roots_len >= k->roots_limit) {
+    if (k->dead_roots > 0 && !k->collecting) sweep_dead_roots(k);
+    if (k->roots_len >= k->roots_limit) tsi_collect_cycles();
+  }
 }
 
 // The block of a value whose children have already been released.
@@ -522,12 +539,22 @@ static void sweep_dead_roots(struct Collector *k) {
       free_block(h);
     } else {
       k->roots[kept] = h;
-      k->root_hint[tsi_root_hash(h)] = (uint32_t)kept;
+      root_hint_set(k, h, (uint32_t)kept, kept);
       kept++;
     }
   }
   k->roots_len = kept;
   k->dead_roots = 0;
+}
+
+static inline void reclaim_root_at(struct Collector *k, TsCounted *h, size_t idx) {
+  TsCounted *tail = k->roots[--k->roots_len];
+  if (idx < k->roots_len) {
+    k->roots[idx] = tail;
+    if (tail) root_hint_set(k, tail, (uint32_t)idx, k->roots_len);
+  }
+  set_buffered(h, 0);
+  free_block(h);
 }
 
 // Reached only for a block the collector is holding, which a drop tests for
@@ -540,31 +567,27 @@ void tsi_cycle_free(TsCounted *h) {
   }
   struct Collector *const k = &cc;
   if (k->collecting) return;
-  const uint32_t hint = k->root_hint[tsi_root_hash(h)];
-  if (hint < k->roots_len && k->roots[hint] == h) {
-    TsCounted *tail = k->roots[--k->roots_len];
-    if (hint < k->roots_len) {
-      k->roots[hint] = tail;
-      if (tail) k->root_hint[tsi_root_hash(tail)] = hint;
-    }
-    set_buffered(h, 0);
-    free_block(h);
+  const uint32_t b0 = tsi_root_hash(h);
+  const uint32_t h0 = k->root_hint[b0];
+  if (h0 < k->roots_len && k->roots[h0] == h) {
+    reclaim_root_at(k, h, h0);
+    return;
+  }
+  const uint32_t h1 = k->root_hint[(b0 + 1u) & (TS_ROOT_HINT_SIZE - 1u)];
+  if (h1 < k->roots_len && k->roots[h1] == h) {
+    reclaim_root_at(k, h, h1);
     return;
   }
   const size_t low = k->roots_len > TS_RECLAIM_WINDOW ? k->roots_len - TS_RECLAIM_WINDOW : 0;
   for (size_t i = k->roots_len; i-- > low;) {
     if (k->roots[i] != h) continue;
-    TsCounted *tail = k->roots[--k->roots_len];
-    if (i < k->roots_len) {
-      k->roots[i] = tail;
-      if (tail) k->root_hint[tsi_root_hash(tail)] = (uint32_t)i;
-    }
-    set_buffered(h, 0);
-    free_block(h);
+    reclaim_root_at(k, h, i);
     return;
   }
   k->dead_roots++;
-  if (k->dead_roots >= 1024 && k->dead_roots * 2 >= k->roots_len) {
+  if (k->dead_roots >= 1024
+      && (k->dead_roots * 4 >= k->roots_len
+          || (k->roots_len <= 32768 && k->dead_roots >= 4096))) {
     sweep_dead_roots(k);
   }
 }
@@ -856,7 +879,7 @@ static void collect(int full) {
   if (old_kept) {
     memcpy(k->roots, k->old_roots, old_kept * sizeof *k->roots);
     for (size_t i = 0; i < old_kept; i++) {
-      k->root_hint[tsi_root_hash(k->roots[i])] = (uint32_t)i;
+      root_hint_set(k, k->roots[i], (uint32_t)i, i);
     }
   }
   k->roots_len = old_kept;

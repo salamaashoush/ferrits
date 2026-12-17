@@ -2510,7 +2510,19 @@ fn finish_mir_and_emit(
         *d += h;
         bound_hits += h;
     }
-    if bound_hits > 0 {
+    let spec_hits = tsllvm_core::specialize::run_with_budget(
+        &mut bodies,
+        &mut envs,
+        &mut fn_meta,
+        &mut strings,
+        analysis.target.ptr_bytes,
+        128,
+    );
+    if spec_hits > 0 {
+        direct.resize(bodies.len(), 0);
+        devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
+    }
+    if bound_hits > 0 || spec_hits > 0 {
         crate::inline::run(&mut bodies, analysis);
         devirt::collapse_mir_adapters(&mut bodies, &envs, analysis.target);
     }

@@ -28,7 +28,9 @@ use crate::ty::{FunctionKind, Repr, SumSlot, Ty};
 const MAX_SPEC_CLONES: usize = 512;
 const MAX_PER_BASE: usize = 128;
 const MAX_SPEC_COST: usize = 256;
-const MAX_VT_SPEC_COST: usize = 1024;
+const MAX_BRANCH_SPEC_COST: usize = 1024;
+const MAX_ADAPTER_CLOSURE_COST: usize = 512;
+const MAX_VT_SPEC_COST: usize = 4096;
 
 fn body_cost(body: &Body) -> usize {
     body.locals.len()
@@ -38,6 +40,10 @@ fn body_cost(body: &Body) -> usize {
 
 fn is_vt_method_thunk(name: &str) -> bool {
     name.trim_start_matches('@').starts_with("vt.m.")
+}
+
+fn is_fn_adapter(name: &str) -> bool {
+    name.trim_start_matches('@').starts_with("ts.fnadapt.")
 }
 
 fn is_internal_helper(name: &str) -> bool {
@@ -69,9 +75,10 @@ fn spec_eligible_fn(body: &Body, idx: usize, cyclic: &[bool]) -> bool {
     let max_cost = if is_vt_method_thunk(&body.name) && body.argc.is_some() {
         MAX_VT_SPEC_COST
     } else {
-        MAX_SPEC_COST
+        MAX_BRANCH_SPEC_COST
     };
     !cyclic.get(idx).copied().unwrap_or(true)
+        && !body.name.contains(".spec.")
         && !body.is_entry
         && !body.is_worker
         && !body.is_teardown
@@ -183,7 +190,13 @@ fn closure_env_clean(body: &Body) -> bool {
 }
 
 fn spec_eligible_closure(body: &Body, idx: usize, cyclic: &[bool]) -> bool {
+    let max_cost = if is_fn_adapter(&body.name) {
+        MAX_ADAPTER_CLOSURE_COST
+    } else {
+        MAX_SPEC_COST
+    };
     !cyclic.get(idx).copied().unwrap_or(true)
+        && !body.name.contains(".spec.")
         && !body.is_entry
         && !body.is_worker
         && !body.is_teardown
@@ -199,7 +212,7 @@ fn spec_eligible_closure(body: &Body, idx: usize, cyclic: &[bool]) -> bool {
         && !body.blocks.is_empty()
         && !body.blocks.iter().any(|b| b.catches)
         && !is_internal_helper(&body.name)
-        && body_cost(body) <= MAX_SPEC_COST
+        && body_cost(body) <= max_cost
         && closure_env_clean(body)
 }
 
@@ -1770,7 +1783,21 @@ pub fn run(
     strings: &mut Vec<String>,
     ptr_bytes: u64,
 ) -> usize {
-    if bodies.is_empty() {
+    run_with_budget(bodies, envs, fn_meta, strings, ptr_bytes, MAX_SPEC_CLONES)
+}
+
+/// Runs specialization with an explicit maximum clone budget `max_clones`,
+/// safe to invoke multiple times across pipeline stages without `.spec.N` name
+/// collisions.
+pub fn run_with_budget(
+    bodies: &mut Vec<Body>,
+    envs: &mut Vec<Vec<EnvSlot>>,
+    fn_meta: &mut BTreeMap<String, crate::build::FnMeta>,
+    strings: &mut Vec<String>,
+    ptr_bytes: u64,
+    max_clones: usize,
+) -> usize {
+    if bodies.is_empty() || max_clones == 0 {
         return 0;
     }
 
@@ -1783,14 +1810,20 @@ pub fn run(
     let const_globals = collect_static_closure_globals(bodies);
 
     // Precompute which parameters of each eligible function control a branch.
+    // Callees above `MAX_SPEC_COST` are only eligible when they have at least
+    // one branch-controlling parameter whose constant folding prunes the body.
     let mut branch_params: HashMap<usize, Vec<bool>> = HashMap::default();
     let mut has_eligible_lambda = false;
     for (idx, body) in bodies.iter().enumerate() {
         if spec_eligible_fn(body, idx, &cyclic) {
+            let ctrl = branch_controlling_params(body);
+            if body_cost(body) > MAX_SPEC_COST && !ctrl.iter().any(|&c| c) {
+                continue;
+            }
             if body.env_shape.is_some() {
                 has_eligible_lambda = true;
             }
-            branch_params.insert(idx, branch_controlling_params(body));
+            branch_params.insert(idx, ctrl);
         }
     }
 
@@ -1798,6 +1831,15 @@ pub fn run(
 
     let mut total_clones = 0usize;
     let mut per_base: HashMap<String, usize> = HashMap::default();
+    for body in bodies.iter() {
+        let bare = body.name.trim_start_matches('@');
+        if let Some((base, num_str)) = bare.rsplit_once(".spec.")
+            && let Ok(num) = num_str.parse::<usize>()
+        {
+            let entry = per_base.entry(base.to_string()).or_default();
+            *entry = (*entry).max(num + 1);
+        }
+    }
     let mut per_base_case_b: HashMap<String, usize> = HashMap::default();
     let mut per_base_case_a: HashMap<String, usize> = HashMap::default();
     let mut case_a_cache: HashMap<(String, Vec<(usize, ScalarKey)>), String> = HashMap::default();
@@ -1806,7 +1848,7 @@ pub fn run(
     let mut new_by_name: HashMap<String, usize> = HashMap::default();
 
     for caller_idx in caller_order {
-        if total_clones >= MAX_SPEC_CLONES {
+        if total_clones >= max_clones {
             break;
         }
         let caller = &bodies[caller_idx];
@@ -1894,7 +1936,7 @@ pub fn run(
 
         let mut rewrites: Vec<(CallSiteLoc, SiteKind, String)> = Vec::new();
         for (loc, call_bb, call_si, site_kind, callee_name, args) in sites {
-            if total_clones >= MAX_SPEC_CLONES {
+            if total_clones >= max_clones {
                 break;
             }
             let bare_f = callee_name.trim_start_matches('@');
@@ -1949,6 +1991,26 @@ pub fn run(
                 }
             }
 
+            let f_cost = body_cost(f_body);
+            if f_cost > MAX_SPEC_COST {
+                if scalar_specs.is_empty() {
+                    continue;
+                }
+                if is_vt_method_thunk(bare_f)
+                    && f_cost > MAX_BRANCH_SPEC_COST
+                    && let Some(argc_local) = f_body.argc
+                {
+                    let has_const_argc = f_body
+                        .params
+                        .iter()
+                        .position(|&p| p == argc_local)
+                        .is_some_and(|ai| scalar_specs.iter().any(|(pi, _)| *pi == ai));
+                    if !has_const_argc {
+                        continue;
+                    }
+                }
+            }
+
             // Prepare candidate body (either Case A folded clone or original `f_body`).
             let mut folded_case_a: Option<Body> = None;
             let scalar_key: Vec<(usize, ScalarKey)> =
@@ -1963,6 +2025,13 @@ pub fn run(
                 if folded_case_a.is_none() {
                     let mut clone = f_body.clone();
                     apply_scalar_specs(&mut clone, &scalar_specs, strings, ptr_bytes);
+                    let folded_cost = body_cost(&clone);
+                    if f_cost > MAX_SPEC_COST
+                        && folded_cost > MAX_SPEC_COST
+                        && folded_cost * 2 > f_cost
+                    {
+                        continue;
+                    }
                     folded_case_a = Some(clone);
                 }
             }
@@ -2020,7 +2089,7 @@ pub fn run(
                     let f_b_count = per_base_case_b.get(bare_f).copied().unwrap_or(0);
                     let h_b_count = per_base_case_b.get(bare_h).copied().unwrap_or(0);
                     if !spec_slots.is_empty()
-                        && total_clones + 2 <= MAX_SPEC_CLONES
+                        && total_clones + 2 <= max_clones
                         && f_b_count < MAX_PER_BASE
                         && h_b_count < MAX_PER_BASE
                     {
@@ -2143,7 +2212,7 @@ pub fn run(
                         for outer in &factory.outer_adapters {
                             let bare_a = outer.func.trim_start_matches('@');
                             let a_b_count = per_base_case_b.get(bare_a).copied().unwrap_or(0);
-                            if total_clones < MAX_SPEC_CLONES
+                            if total_clones < max_clones
                                 && a_b_count < MAX_PER_BASE
                                 && let Some(&a_idx) = by_name.get(bare_a)
                                 && spec_eligible_closure(&bodies[a_idx], a_idx, &cyclic)
@@ -2227,7 +2296,7 @@ pub fn run(
                     specialized_sites += 1;
                 } else {
                     let f_a_count = per_base_case_a.get(bare_f).copied().unwrap_or(0);
-                    if total_clones < MAX_SPEC_CLONES && f_a_count < MAX_PER_BASE {
+                    if total_clones < max_clones && f_a_count < MAX_PER_BASE {
                         let f_id = *per_base.get(bare_f).unwrap_or(&0);
                         let f_spec_name = format!("{bare_f}.spec.{f_id}");
                         *per_base.entry(bare_f.to_string()).or_default() += 1;
@@ -2283,10 +2352,10 @@ pub fn run(
 
     // Second-stage Case A specialization over newly created `vt.m.*.spec.*`
     // clones (e.g., `vt.m.27.spec.0` forwarding constant `argc = 2` to `vt.m.30`).
-    if first_new < bodies.len() && total_clones < MAX_SPEC_CLONES {
+    if first_new < bodies.len() && total_clones < max_clones {
         let mut stage2_new: Vec<Body> = Vec::new();
         for caller_idx in first_new..bodies.len() {
-            if total_clones >= MAX_SPEC_CLONES {
+            if total_clones >= max_clones {
                 break;
             }
             if !is_vt_method_thunk(&bodies[caller_idx].name) {
@@ -2315,7 +2384,7 @@ pub fn run(
             }
             let mut rewrites: Vec<(CallSiteLoc, String)> = Vec::new();
             for (loc, callee_name, args) in sites {
-                if total_clones >= MAX_SPEC_CLONES {
+                if total_clones >= max_clones {
                     break;
                 }
                 let bare_f = callee_name.trim_start_matches('@');
@@ -2344,6 +2413,19 @@ pub fn run(
                 if scalar_specs.is_empty() {
                     continue;
                 }
+                let f_cost = body_cost(f_body);
+                if f_cost > MAX_BRANCH_SPEC_COST
+                    && let Some(argc_local) = f_body.argc
+                {
+                    let has_const_argc = f_body
+                        .params
+                        .iter()
+                        .position(|&p| p == argc_local)
+                        .is_some_and(|ai| scalar_specs.iter().any(|(pi, _)| *pi == ai));
+                    if !has_const_argc {
+                        continue;
+                    }
+                }
                 let scalar_key: Vec<(usize, ScalarKey)> =
                     scalar_specs.iter().map(|(i, s)| (*i, s.key())).collect();
                 let cache_key = (bare_f.to_string(), scalar_key);
@@ -2352,7 +2434,16 @@ pub fn run(
                     specialized_sites += 1;
                 } else {
                     let f_a_count = per_base_case_a.get(bare_f).copied().unwrap_or(0);
-                    if total_clones < MAX_SPEC_CLONES && f_a_count < MAX_PER_BASE {
+                    if total_clones < max_clones && f_a_count < MAX_PER_BASE {
+                        let mut f_clone = f_body.clone();
+                        apply_scalar_specs(&mut f_clone, &scalar_specs, strings, ptr_bytes);
+                        let folded_cost = body_cost(&f_clone);
+                        if f_cost > MAX_SPEC_COST
+                            && folded_cost > MAX_SPEC_COST
+                            && folded_cost * 2 > f_cost
+                        {
+                            continue;
+                        }
                         let f_id = *per_base.get(bare_f).unwrap_or(&0);
                         let f_spec_name = format!("{bare_f}.spec.{f_id}");
                         *per_base.entry(bare_f.to_string()).or_default() += 1;
@@ -2361,8 +2452,6 @@ pub fn run(
                         if let Some(meta) = fn_meta.get(bare_f).cloned() {
                             fn_meta.insert(f_spec_name.clone(), meta);
                         }
-                        let mut f_clone = f_body.clone();
-                        apply_scalar_specs(&mut f_clone, &scalar_specs, strings, ptr_bytes);
                         f_clone.name = f_spec_name.clone();
                         stage2_new.push(f_clone);
                         case_a_cache.insert(cache_key, f_spec_name.clone());

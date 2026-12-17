@@ -1514,6 +1514,8 @@ void ts_region_free(void *region) {
 // marked takes either: a release that did not reach zero is the only way a
 // cycle running through a captured environment becomes garbage, and a block
 // the collector may be holding goes back through it rather than here.
+#define TS_FN_PROP_IC_SIZE 4
+
 typedef struct {
   TsMap *own;
   void *value;
@@ -1524,19 +1526,22 @@ typedef struct {
   int32_t has_proto_val;
   TsString *proto_key;
   void *proto_val;
-  uint64_t ic_epoch;
-  TsString *ic_key;
-  void *ic_target;
-  const TsElemOps *ic_ops;
-  TsPropertyGet ic_get;
-  int64_t ic_slot;
+  uint8_t ic_next;
+  uint64_t ic_epoch[TS_FN_PROP_IC_SIZE];
+  TsString *ic_key[TS_FN_PROP_IC_SIZE];
+  void *ic_target[TS_FN_PROP_IC_SIZE];
+  const TsElemOps *ic_ops[TS_FN_PROP_IC_SIZE];
+  TsPropertyGet ic_get[TS_FN_PROP_IC_SIZE];
+  int64_t ic_slot[TS_FN_PROP_IC_SIZE];
 } ObjectProperties;
 
 static void function_properties_drop(TsClosureRef *closure, int cyclic) {
   ObjectProperties *prototype = closure->properties;
   if (!prototype) return;
   closure->properties = NULL;
-  if (prototype->ic_key) ts_str_drop(prototype->ic_key);
+  for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
+    if (prototype->ic_key[i]) ts_str_drop(prototype->ic_key[i]);
+  }
   if (!cyclic || !tsi_doomed((TsCounted *)prototype->own)) ts_map_drop(prototype->own);
   if (prototype->ops && prototype->ops->drop &&
       (!cyclic || !tsi_doomed(tsi_child_of(prototype->value, prototype->ops->child))))
@@ -1733,12 +1738,100 @@ static inline int val_may_cycle_child(void *val, int32_t child) {
   return 1;
 }
 
+// Called only when a thread-local `TsIface` with `rc > 0`, `TS_TRACED`, and
+// `!TS_BUFFERED` has its count decremented. Clears `TS_TRACED` when `w->data`
+// is an immutable scalar/no-child payload so subsequent drops exit immediately,
+// and inlines the common `TS_CHILD_OBJECT` / `TS_CHILD_TAGGED` checks before
+// falling back to `val_may_cycle_child`.
+static inline void iface_maybe_buffer(TsCounted *h, TsIface *w) {
+  const TsElemOps *ops = w->vt[0];
+  if (!ops || ops->child == TS_CHILD_NONE) {
+    h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+    return;
+  }
+  void *data = w->data;
+  if (!data || data == tsi_null) {
+    h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+    return;
+  }
+  const int32_t child = ops->child;
+  if (__builtin_expect(child == TS_CHILD_OBJECT, 1)) {
+    const TsHeader *dh = ts_header(data);
+    if (tsi_rc_read(&dh->rc) <= 0) return;
+    const uint32_t ck = (uint32_t)dh->kind;
+    const uint32_t ctag = ck & TS_KIND_MASK;
+    if (__builtin_expect(ctag == TS_OBJ_PLAIN, 1)) {
+      if ((ck & TS_TRACED) || tsi_plain_may_cycle(ck)) {
+        tsi_cycle_candidate(h);
+      }
+      return;
+    }
+    if (ctag == TS_OBJ_IFACE && !(ck & TS_TRACED)) return;
+    if (val_may_cycle_child(data, child)) {
+      tsi_cycle_candidate(h);
+    }
+    return;
+  }
+  if ((child & 3) == TS_CHILD_TAGGED) {
+    if (!tsi_num_is_cell(data)) {
+      h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+      return;
+    }
+    const uintptr_t word = (uintptr_t)data;
+    const int32_t sub = (child >> (2 + 2 * (word & 7u))) & 3;
+    if (sub == TS_CHILD_NONE) {
+      h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+      return;
+    }
+    void *bare = (void *)(word & ~(uintptr_t)7u);
+    if (!bare) {
+      h->kind = (int32_t)((uint32_t)h->kind & ~TS_TRACED);
+      return;
+    }
+    const TsCounted *c = sub == TS_CHILD_OBJECT
+        ? (const TsCounted *)__builtin_assume_aligned((const char *)bare - TS_HDR, TS_HDR)
+        : (const TsCounted *)bare;
+    if (tsi_rc_read(&c->rc) <= 0) return;
+    const uint32_t ck = (uint32_t)c->kind;
+    const uint32_t ctag = ck & TS_KIND_MASK;
+    if (ctag == TS_OBJ_PLAIN) {
+      if ((ck & TS_TRACED) || tsi_plain_may_cycle(ck)) {
+        tsi_cycle_candidate(h);
+      }
+      return;
+    }
+    if (ctag == TS_OBJ_MAP) {
+      tsi_cycle_candidate(h);
+      return;
+    }
+    if (ctag == TS_OBJ_IFACE && !(ck & TS_TRACED)) return;
+    if (val_may_cycle_child(data, child)) {
+      tsi_cycle_candidate(h);
+    }
+    return;
+  }
+  if (child == TS_CHILD_HEAD) {
+    const TsCounted *c = (const TsCounted *)data;
+    if (tsi_rc_read(&c->rc) <= 0) return;
+    const uint32_t ck = (uint32_t)c->kind;
+    if ((ck & TS_TRACED) || (ck & TS_KIND_MASK) == TS_OBJ_MAP) {
+      tsi_cycle_candidate(h);
+      return;
+    }
+  }
+  if (val_may_cycle_child(data, child)) {
+    tsi_cycle_candidate(h);
+  }
+}
+
 void ts_iface_drop(void *p) {
   if (!p || p == tsi_null) return;
   TsIface *w = p;
   TsCounted *h = tsi_child_of(p, TS_CHILD_OBJECT);
 #if !defined(TS_STATS) && !defined(TS_RC_CHECK)
-  if (__builtin_expect(tsi_rc_read(&h->rc) == 1, 1)) {
+  const int32_t rc = tsi_rc_read(&h->rc);
+  if (rc == TS_RC_PERSISTENT) return;
+  if (__builtin_expect(rc == 1, 1)) {
     h->rc = 0;
     const TsElemOps *ops = w->vt[0];
     if (ops && ops->drop) ops->drop(w->data);
@@ -1746,22 +1839,18 @@ void ts_iface_drop(void *p) {
     else ts_free(p, (int64_t)sizeof(TsIface));
     return;
   }
+  if (__builtin_expect(rc > 1, 1)) {
+    h->rc = rc - 1;
+    if (__builtin_expect(((uint32_t)h->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED, 0)) {
+      iface_maybe_buffer(h, w);
+    }
+    return;
+  }
 #endif
   if (!ts_obj_release(p)) {
     if (((uint32_t)h->kind & (TS_TRACED | TS_BUFFERED)) == TS_TRACED
         && tsi_rc_read(&h->rc) > 0) {
-      const TsElemOps *ops = w->vt[0];
-      if (ops && ops->child != TS_CHILD_NONE) {
-        if (__builtin_expect(ops->child == TS_CHILD_OBJECT && w->data && w->data != tsi_null, 1)) {
-          const uint32_t ck = (uint32_t)ts_header(w->data)->kind;
-          if ((ck & (TS_KIND_MASK | TS_TRACED)) == TS_OBJ_PLAIN && !tsi_plain_may_cycle(ck)) {
-            return;
-          }
-        }
-        if (val_may_cycle_child(w->data, ops->child)) {
-          tsi_cycle_candidate(h);
-        }
-      }
+      iface_maybe_buffer(h, w);
     }
     return;
   }
@@ -2249,12 +2338,49 @@ static inline void fn_proto_bump_epoch(void) {
   __atomic_fetch_add(&tsi_fn_proto_epoch, 1, __ATOMIC_RELAXED);
 }
 
-static inline void fn_prop_ic_set_key(ObjectProperties *props, TsString *name) {
-  if (props->ic_key != name) {
-    if (name) ts_str_dup(name);
-    if (props->ic_key) ts_str_drop(props->ic_key);
-    props->ic_key = name;
+static inline int fn_prop_ic_find(const ObjectProperties *props, TsString *name, uint64_t epoch) {
+  for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
+    if (props->ic_epoch[i] == epoch && props->ic_key[i] == name) return i;
   }
+  for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
+    if (props->ic_epoch[i] == epoch && props->ic_key[i] != NULL
+        && ts_str_eq(props->ic_key[i], name)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static inline void fn_prop_ic_store(ObjectProperties *props, TsString *name, void *target,
+                                    const TsElemOps *ops, TsPropertyGet get, int64_t slot,
+                                    uint64_t epoch) {
+  int idx = -1;
+  int empty_or_stale = -1;
+  for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
+    if (props->ic_key[i] == name) {
+      idx = i;
+      break;
+    }
+    if (empty_or_stale < 0 && (!props->ic_key[i] || props->ic_epoch[i] != epoch)) {
+      empty_or_stale = i;
+    }
+  }
+  if (idx < 0) {
+    if (empty_or_stale >= 0) {
+      idx = empty_or_stale;
+    } else {
+      idx = (int)(props->ic_next & (TS_FN_PROP_IC_SIZE - 1u));
+      props->ic_next = (uint8_t)(((unsigned)(idx + 1)) & (TS_FN_PROP_IC_SIZE - 1u));
+    }
+    if (name) ts_str_dup(name);
+    if (props->ic_key[idx]) ts_str_drop(props->ic_key[idx]);
+    props->ic_key[idx] = name;
+  }
+  props->ic_target[idx] = target;
+  props->ic_ops[idx] = ops;
+  props->ic_get[idx] = get;
+  props->ic_slot[idx] = slot;
+  props->ic_epoch[idx] = epoch;
 }
 
 void ts_function_property_set(void *value, TsString *name, void *property,
@@ -2329,16 +2455,17 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
     }
     if (__builtin_expect(single_thread, 1)) {
       epoch = __atomic_load_n(&tsi_fn_proto_epoch, __ATOMIC_RELAXED);
-      if (__builtin_expect(root_props->ic_epoch == epoch && root_props->ic_key == name, 1)) {
-        const int64_t slot = root_props->ic_slot;
-        if (slot == -1) {
-          void *property = root_props->ic_target;
-          const TsElemOps *ops = root_props->ic_ops;
+      const int hit = fn_prop_ic_find(root_props, name, epoch);
+      if (__builtin_expect(hit >= 0, 1)) {
+        const int64_t slot = root_props->ic_slot[hit];
+        if (slot == -1 || slot == -3) {
+          void *property = root_props->ic_target[hit];
+          const TsElemOps *ops = root_props->ic_ops[hit];
           if (ops && ops->dup) function_property_dup_fast(property, ops);
           return property;
         }
         if (slot >= 0) {
-          TsMap *m = (TsMap *)root_props->ic_target;
+          TsMap *m = (TsMap *)root_props->ic_target[hit];
           if (__builtin_expect(slot < tsi_map_slots(m), 1)) {
             double kn;
             void *ks = NULL;
@@ -2353,8 +2480,9 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
               }
             }
           }
+          root_props->ic_epoch[hit] = 0;
         } else if (slot == -2) {
-          return root_props->ic_get(root_props->ic_target, name, 1);
+          return root_props->ic_get[hit](root_props->ic_target[hit], name, 1);
         }
       }
     }
@@ -2367,12 +2495,7 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
         void *property = props->proto_val;
         const TsElemOps *ops = tsi_map_vops(props->own);
         if (single_thread && root_props && name) {
-          fn_prop_ic_set_key(root_props, name);
-          root_props->ic_target = property;
-          root_props->ic_ops = ops;
-          root_props->ic_get = NULL;
-          root_props->ic_slot = -1;
-          root_props->ic_epoch = epoch;
+          fn_prop_ic_store(root_props, name, property, ops, NULL, closure == root ? -1 : -3, epoch);
         }
         if (ops && ops->dup) function_property_dup_fast(property, ops);
         return property;
@@ -2383,12 +2506,7 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
         memcpy(&property, slot, sizeof(property));
         const TsElemOps *ops = tsi_map_vops(props->own);
         if (single_thread && root_props && name) {
-          fn_prop_ic_set_key(root_props, name);
-          root_props->ic_target = property;
-          root_props->ic_ops = ops;
-          root_props->ic_get = NULL;
-          root_props->ic_slot = -1;
-          root_props->ic_epoch = epoch;
+          fn_prop_ic_store(root_props, name, property, ops, NULL, closure == root ? -1 : -3, epoch);
         }
         if (ops && ops->dup) function_property_dup_fast(property, ops);
         return property;
@@ -2426,12 +2544,8 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
                 if (tsi_map_entry(leaf, i, &kn, &ks, &val)
                     && (ks == (void *)name
                         || (ks != NULL && ts_str_eq((TsString *)ks, name)))) {
-                  fn_prop_ic_set_key(root_props, name);
-                  root_props->ic_target = leaf;
-                  root_props->ic_ops = tsi_unknown_ops;
-                  root_props->ic_get = NULL;
-                  root_props->ic_slot = i;
-                  root_props->ic_epoch = epoch;
+                  fn_prop_ic_store(root_props, name, leaf,
+                                   props->has ? tsi_unknown_ops : NULL, NULL, i, epoch);
                   cached = 1;
                   break;
                 }
@@ -2439,13 +2553,8 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
             }
           }
         }
-        if (!cached && closure != root) {
-          fn_prop_ic_set_key(root_props, name);
-          root_props->ic_target = props->value;
-          root_props->ic_ops = NULL;
-          root_props->ic_get = props->get;
-          root_props->ic_slot = -2;
-          root_props->ic_epoch = epoch;
+        if (!cached) {
+          fn_prop_ic_store(root_props, name, props->value, NULL, props->get, -2, epoch);
         }
       }
     }
@@ -2495,17 +2604,48 @@ TsMap *ts_function_props_record(void *value, TsString *names) {
 
 int32_t ts_function_property_has(void *value, TsString *name) {
   TsClosureRef *closure = function_property_receiver(value);
-  const char *key = ts_str_flatten(name);
-  if ((name->len == 4 && memcmp(key, "name", 4) == 0) ||
-      (name->len == 6 && memcmp(key, "length", 6) == 0) ||
-      (closure->prototype_desc != -1 && name->len == 9 && memcmp(key, "prototype", 9) == 0))
-    return 1;
-  TsMap *properties = ts_function_property_map_child(closure);
-  return properties && ts_map_slot(properties, 0, name) != NULL;
+  if (name->len == 4 || name->len == 6 || (closure->prototype_desc != -1 && name->len == 9)) {
+    const char *key = ts_str_flatten(name);
+    if ((name->len == 4 && memcmp(key, "name", 4) == 0) ||
+        (name->len == 6 && memcmp(key, "length", 6) == 0) ||
+        (closure->prototype_desc != -1 && name->len == 9 && memcmp(key, "prototype", 9) == 0))
+      return 1;
+  }
+  ObjectProperties *props = closure->properties;
+  if (!props) return 0;
+  if (__builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {
+    const uint64_t epoch = __atomic_load_n(&tsi_fn_proto_epoch, __ATOMIC_RELAXED);
+    const int hit = fn_prop_ic_find(props, name, epoch);
+    if (hit >= 0) return props->ic_slot[hit] == -1 ? 1 : 0;
+  }
+  return props->own && ts_map_slot_str(props->own, name) != NULL;
 }
 
 int32_t ts_function_property_query(void *value, TsString *name) {
-  TsClosureRef *closure = function_property_receiver(value);
+  TsClosureRef *root = function_property_receiver(value);
+  ObjectProperties *root_props = root->properties;
+  if (__builtin_expect(root_props != NULL && name != NULL
+                       && !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {
+    const uint64_t epoch = __atomic_load_n(&tsi_fn_proto_epoch, __ATOMIC_RELAXED);
+    const int hit = fn_prop_ic_find(root_props, name, epoch);
+    if (hit >= 0) {
+      const int64_t slot = root_props->ic_slot[hit];
+      if (slot == -1 || slot == -3) return 1;
+      if (slot >= 0 && root_props->ic_ops[hit] != NULL) {
+        TsMap *m = (TsMap *)root_props->ic_target[hit];
+        if (slot < tsi_map_slots(m)) {
+          double kn;
+          void *ks = NULL;
+          void *val = NULL;
+          if (tsi_map_entry(m, slot, &kn, &ks, &val)
+              && (ks == (void *)name || (ks != NULL && ts_str_eq((TsString *)ks, name)))) {
+            return 1;
+          }
+        }
+      }
+    }
+  }
+  TsClosureRef *closure = root;
   for (;;) {
     if (ts_function_property_has(closure, name)) return 1;
     ObjectProperties *prototype = closure->properties;

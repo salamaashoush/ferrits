@@ -1173,6 +1173,154 @@ impl<'a> Builder<'a> {
         Ok(Some((RValue::Use(Operand::Copy(Place::Local(out))), ty, repr)))
     }
 
+    /// Direct property read through `(x as { k?: T }).k` or `(x as { k?: T })[k]`:
+    /// when `x` is `unknown`, `any`, a view (`Ty::Iface`), or an object-only sum
+    /// (such as `object`), and every field of the asserted concrete shape is
+    /// optional, read `prop` directly off `x` and narrow only that field instead
+    /// of materialising a throwaway copy of the whole shape via `ts.unknown.layout.*`.
+    fn member_through_shape_assertion(
+        &mut self,
+        obj_expr: &'a Expression<'a>,
+        prop: &str,
+        index_expr: Option<&'a Expression<'a>>,
+        want: &Ty,
+        wr: Repr,
+    ) -> R<Option<(RValue, Ty, Repr)>> {
+        let Expression::TSAsExpression(cast) = obj_expr.without_parentheses() else {
+            return Ok(None);
+        };
+        if matches!(cast.expression.without_parentheses(), Expression::TSAsExpression(_))
+            || self.a.implied_narrow.contains_key(&(self.scope, cast.node_id()))
+            || self.a.implied_narrow.contains_key(&(self.scope, cast.expression.node_id()))
+            || self.a.implied_narrow.contains_key(&(self.scope, obj_expr.node_id()))
+        {
+            return Ok(None);
+        }
+        let Ty::Shape(shape) = self.node_ty(cast.node_id()) else {
+            return Ok(None);
+        };
+        let Some(sh) = self.a.shapes.get(shape as usize) else {
+            return Ok(None);
+        };
+        if sh.iface
+            || sh.index_value.is_some()
+            || sh.accessor(true, prop).is_some()
+            || !sh.fields.iter().all(|f| f.optional || f.ty.is_opt())
+        {
+            return Ok(None);
+        }
+        let Some((_, field)) = sh.field(prop) else {
+            return Ok(None);
+        };
+        let field_ty = field.ty.clone();
+        let field_optional = field.optional;
+        let got = self.node_ty(cast.expression.node_id());
+        if got.is_opt() {
+            return Ok(None);
+        }
+        let is_iface = matches!(got, Ty::Iface(_));
+        let is_unknown = matches!(got, Ty::Unknown | Ty::Any);
+        let is_object_sum = matches!(got, Ty::Sum(u) if {
+            let members = &self.a.sums[u as usize].members;
+            !members.is_empty()
+                && members.iter().all(|m| {
+                    *m == Ty::Described
+                        || (!m.is_opt()
+                            && m.is_ptr()
+                            && !matches!(
+                                m,
+                                Ty::Str
+                                    | Ty::StrLit(_)
+                                    | Ty::StrSet(_)
+                                    | Ty::BigInt
+                                    | Ty::Symbol
+                                    | Ty::UniqueSym(_)
+                                    | Ty::Null
+                                    | Ty::Undef
+                                    | Ty::Never
+                                    | Ty::Unknown
+                                    | Ty::Any
+                                    | Ty::Module(_)
+                            ))
+                })
+        });
+        if !is_iface && !is_unknown && !is_object_sum {
+            return Ok(None);
+        }
+        let use_view_get = is_iface && !prop.starts_with("@@");
+        if !use_view_get {
+            if !is_unknown && !self.can_widen_to_unknown(&got) {
+                return Ok(None);
+            }
+            let any_hidden_described_holder = self
+                .a
+                .described
+                .iter()
+                .chain(self.fresh_descs.iter())
+                .any(|t| match t {
+                    Ty::Shape(s) => {
+                        let s_sh = &self.a.shapes[*s as usize];
+                        s_sh.accessor(true, prop).is_some()
+                            || self.a.widened.get(s).is_some_and(|wider| {
+                                wider.iter().any(|&w| {
+                                    self.a.shapes.get(w as usize).is_some_and(|wsh| {
+                                        wsh.accessor(true, prop).is_some()
+                                            || (wsh.field(prop).is_some()
+                                                && s_sh.field(prop).is_none())
+                                    })
+                                })
+                            })
+                    }
+                    _ => false,
+                });
+            if any_hidden_described_holder {
+                return Ok(None);
+            }
+        }
+        let (orv, ot, or_) = self.expr(&cast.expression)?;
+        if *ot.inner() == Ty::Never {
+            return Ok(Some((RValue::Use(Operand::Const(Const::Undef)), Ty::Never, Repr::F64)));
+        }
+        let o = self.materialise(orv, ot.clone(), or_);
+        let o = if let Some(idx) = index_expr {
+            let impure = self.rest_impure(std::iter::once(Some(idx)));
+            let o = self.snapshot(o, &ot, or_, impure);
+            let (krv, kt, kr) = self.expr(idx)?;
+            let _ = self.materialise(krv, kt, kr);
+            o
+        } else {
+            o
+        };
+        let (read_rv, read_ty, read_r) = if use_view_get
+            && let Ty::Iface(view) = &ot
+        {
+            self.view_property_get(o, *view, prop)
+        } else {
+            let unk = if matches!(ot, Ty::Unknown | Ty::Any) {
+                o
+            } else {
+                let (urv, ut, ur) =
+                    self.convert(RValue::Use(o), ot.clone(), or_, &Ty::Unknown, Repr::F64);
+                self.materialise(urv, ut, ur)
+            };
+            if matches!(ot.inner(), Ty::Unknown | Ty::Any) || ot.is_opt() {
+                self.require_property_receiver(unk.clone());
+            }
+            self.described_member_read_impl(&unk, &Ty::Unknown, prop, DescribedMiss::Runtime)?
+        };
+        let narrow_target = if field_optional
+            && !field_ty.is_opt()
+            && !matches!(field_ty, Ty::Unknown | Ty::Any | Ty::Undef)
+        {
+            field_ty.opt()
+        } else {
+            field_ty
+        };
+        let (narrow_rv, narrow_ty, narrow_r) =
+            self.checked_narrow(read_rv, read_ty, read_r, &narrow_target)?;
+        Ok(Some(self.convert(narrow_rv, narrow_ty, narrow_r, want, wr)))
+    }
+
     fn static_member_read(&mut self, m: &'a StaticMemberExpression<'a>) -> R<(RValue, Ty, Repr)> {
         let node = m.node_id();
         let _ty = self.node_ty(node);
@@ -1444,6 +1592,11 @@ impl<'a> Builder<'a> {
             return Ok(out);
         }
         let object = self.property_receiver(&m.object, m.node_id());
+        if let Some(read) =
+            self.member_through_shape_assertion(object, prop, None, &_ty, _repr)?
+        {
+            return Ok(read);
+        }
         let (orv, ot, or_) = self.expr(object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         self.member_on((o, ot, or_), prop, node, m.span)
@@ -2778,6 +2931,22 @@ impl<'a> Builder<'a> {
         // is the member `x` has under `k`: the cast is not evaluated, the
         // value being `x`'s the whole time.
         let object = self.property_receiver(&m.object, m.node_id());
+        if let Some(prop) = match self.a.index_plan(self.scope, m.expression.node_id()) {
+            Some(crate::infer::IndexKey::Named(key)) => Some(key.clone()),
+            _ => None,
+        } {
+            let want = self.node_ty(m.node_id());
+            let wr = self.node_repr(m.node_id());
+            if let Some(read) = self.member_through_shape_assertion(
+                object,
+                &prop,
+                Some(&m.expression),
+                &want,
+                wr,
+            )? {
+                return Ok(read);
+            }
+        }
         let (orv, ot, or_) = self.expr(object)?;
         let o = self.materialise(orv, ot.clone(), or_);
         self.index_on((o, ot, or_), &m.expression, m.node_id(), m.span)

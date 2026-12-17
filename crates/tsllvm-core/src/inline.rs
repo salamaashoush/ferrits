@@ -316,7 +316,68 @@ fn is_fn_adapter(name: &str) -> bool {
     name.trim_start_matches('@').starts_with("ts.fnadapt.")
 }
 
-fn eligible(body: &Body) -> bool {
+/// Identifies locals in a lambda body that hold an existing cell pointer loaded
+/// strictly once from the closure's environment (`Place::Field { base: 0, owner:
+/// FieldOwner::Env(_), .. }`) and never allocated via `RValue::NewCell`.
+fn env_borrowed_cells(body: &Body) -> Vec<bool> {
+    let n = body.locals.len();
+    let mut result = vec![false; n];
+    if body.env_shape.is_none() || body.params.first() != Some(&0) {
+        return result;
+    }
+    let mut assign_count = vec![0u32; n];
+    let mut env_load_count = vec![0u32; n];
+    let mut saw_new_cell = vec![false; n];
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            if let StmtKind::Assign(Place::Local(id), rv) = &stmt.kind {
+                let idx = *id as usize;
+                if idx < n {
+                    assign_count[idx] = assign_count[idx].saturating_add(1);
+                    match rv {
+                        RValue::Load(Place::Field {
+                            base: 0,
+                            owner: FieldOwner::Env(_),
+                            ..
+                        }) => {
+                            env_load_count[idx] = env_load_count[idx].saturating_add(1);
+                        }
+                        RValue::NewCell(_) => {
+                            saw_new_cell[idx] = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(w) = crate::mir::terminator_writes(&block.term) {
+            let idx = w as usize;
+            if idx < n {
+                assign_count[idx] = assign_count[idx].saturating_add(2);
+            }
+        }
+    }
+    for (idx, decl) in body.locals.iter().enumerate() {
+        let id = idx as LocalId;
+        if id != 0
+            && !body.params.contains(&id)
+            && decl.cell
+            && decl.boxed
+            && decl.borrows.is_none()
+            && decl.group.is_none()
+            && decl.region.is_none()
+            && !decl.trusted
+            && !saw_new_cell[idx]
+            && assign_count[idx] == 1
+            && env_load_count[idx] == 1
+        {
+            result[idx] = true;
+        }
+    }
+    result
+}
+
+fn eligible(body: &Body, env_cells: &[bool]) -> bool {
     let max_locals = if is_vt_method_thunk(&body.name) && body.argc.is_some() {
         256
     } else if is_fn_adapter(&body.name) {
@@ -332,7 +393,10 @@ fn eligible(body: &Body) -> bool {
         && !is_helper(&body.name)
         && body.locals.len() <= max_locals
         && !body.params.iter().any(|&p| body.locals[p as usize].boxed)
-        && !body.locals.iter().any(|l| {
+        && !body.locals.iter().enumerate().any(|(idx, l)| {
+            if env_cells.get(idx).copied().unwrap_or(false) {
+                return false;
+            }
             l.cell
                 || (l.boxed && l.borrows.is_none())
                 || l.group.is_some()
@@ -348,14 +412,17 @@ fn simple_place(place: &Place) -> bool {
     }
 }
 
-fn simple_dest(body: &Body, place: &Place) -> bool {
+fn simple_dest(body: &Body, env_cells: &[bool], place: &Place) -> bool {
     match place {
         Place::Local(_) | Place::Field { .. } => true,
         Place::Index { index, .. } => simple(index),
-        Place::Cell(l) => body
-            .locals
-            .get(*l as usize)
-            .is_some_and(|d| !d.cell && d.borrows.is_some()),
+        Place::Cell(l) => {
+            env_cells.get(*l as usize).copied().unwrap_or(false)
+                || body
+                    .locals
+                    .get(*l as usize)
+                    .is_some_and(|d| !d.cell && d.borrows.is_some())
+        }
         Place::Global(_) => false,
     }
 }
@@ -528,8 +595,9 @@ fn flow(body: &Body) -> Option<Flow> {
     } else {
         (base_max_blocks, base_max_stmts)
     };
+    let env_cells = env_borrowed_cells(body);
     let total_stmts: usize = body.blocks.iter().map(|b| b.stmts.len()).sum();
-    if !eligible(body) || body.blocks.len() > max_blocks || total_stmts > max_stmts {
+    if !eligible(body, &env_cells) || body.blocks.len() > max_blocks || total_stmts > max_stmts {
         return None;
     }
     let require_const_argc = body.blocks.len() > base_max_blocks || total_stmts > base_max_stmts;
@@ -539,7 +607,7 @@ fn flow(body: &Body) -> Option<Flow> {
         for stmt in &mut block.stmts {
             let splittable_dest = matches!(&stmt.kind, StmtKind::Eval(_) | StmtKind::Assign(Place::Local(_), _));
             let rv = match &mut stmt.kind {
-                StmtKind::Assign(dest, rv) if simple_dest(body, dest) => rv,
+                StmtKind::Assign(dest, rv) if simple_dest(body, &env_cells, dest) => rv,
                 StmtKind::Eval(rv) => rv,
                 StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => continue,
                 _ => return None,
@@ -665,7 +733,8 @@ fn operands(rv: &mut RValue, mut visit: impl FnMut(&mut Operand)) -> bool {
 }
 
 fn template(body: &Body) -> Option<Template> {
-    if !eligible(body) { return None; }
+    let env_cells = env_borrowed_cells(body);
+    if !eligible(body, &env_cells) { return None; }
     let (is_lambda, uses_env) = if body.env_shape.is_some() {
         (true, check_lambda_env(body)?)
     } else {
@@ -679,7 +748,7 @@ fn template(body: &Body) -> Option<Template> {
     let mut stmts = first.stmts.clone();
     for stmt in &mut stmts {
         let rv = match &mut stmt.kind {
-            StmtKind::Assign(dest, rv) if simple_dest(body, dest) => rv,
+            StmtKind::Assign(dest, rv) if simple_dest(body, &env_cells, dest) => rv,
             StmtKind::Eval(rv) => rv,
             StmtKind::StorageLive(_) | StmtKind::StorageDead(_) => continue,
             _ => return None,
@@ -6165,11 +6234,144 @@ pub fn run(bodies: &mut [Body], analysis: &crate::infer::Analysis) {
     for body in bodies.iter_mut() {
         if body.small || is_helper(&body.name) { continue; }
         unswitch::run(body);
+        unswitch::closure_guards(body);
         unswitch::masked(body);
     }
     let union_members = crate::own::scalar::UnionMembers::new(analysis);
     for body in bodies {
         if body.small || is_helper(&body.name) { continue; }
         crate::own::scalar::run_with(body, analysis, &union_members);
+    }
+}
+
+#[cfg(test)]
+mod env_cell_tests {
+    use super::*;
+    use crate::ty::FnTy;
+    use oxc_span::Span;
+    use std::sync::Arc;
+
+    fn make_counter_lambda(name: &str) -> Body {
+        let mut lam = Body::new(name.into(), (Ty::Num, Repr::F64));
+        lam.env_shape = Some(0);
+        let env = lam.new_local(Ty::Undef, Repr::F64, None);
+        let x = lam.new_local(Ty::Num, Repr::F64, None);
+        let cell_i = lam.new_local(Ty::Num, Repr::F64, None);
+        lam.locals[cell_i as usize].boxed = true;
+        lam.locals[cell_i as usize].cell = true;
+        let old_i = lam.new_temp(Ty::Num, Repr::F64);
+        let next_i = lam.new_temp(Ty::Num, Repr::F64);
+        let sum = lam.new_temp(Ty::Num, Repr::F64);
+        lam.params.extend([env, x]);
+        lam.new_block();
+        lam.blocks[0].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cell_i),
+                    RValue::Load(Place::Field { base: env, index: 0, owner: FieldOwner::Env(0) }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Local(old_i), RValue::Load(Place::Cell(cell_i))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(next_i),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(old_i)),
+                        Operand::Const(Const::F64(1.0f64.to_bits())),
+                    ),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(Place::Cell(cell_i), RValue::Use(Operand::Copy(Place::Local(next_i)))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(sum),
+                    RValue::Binary(
+                        BinOp::Add,
+                        Operand::Copy(Place::Local(x)),
+                        Operand::Copy(Place::Local(old_i)),
+                    ),
+                ),
+                Span::default(),
+            ),
+        ]);
+        lam.blocks[0].term = Term::Return(Some(Operand::Copy(Place::Local(sum))));
+        lam
+    }
+
+    #[test]
+    fn inlines_lambda_with_env_captured_cell_and_preserves_cell_flags() {
+        let lam = make_counter_lambda("lam_counter");
+        assert!(template(&lam).is_some());
+        assert!(flow(&lam).is_some());
+
+        let fn_ty = Ty::Fn(Arc::new(FnTy {
+            params: vec![Ty::Num],
+            ret: Ty::Num,
+            min_args: 1,
+            rest: false,
+            overloads: None,
+            any: false,
+            construct: false,
+            callable_constructor: false,
+            abstract_construct: false,
+            properties: None,
+            this_param: None,
+        }));
+        let mut caller = Body::new("caller".into(), (Ty::Num, Repr::F64));
+        let clo = caller.new_local(fn_ty, Repr::F64, None);
+        let arg = caller.new_local(Ty::Num, Repr::F64, None);
+        let out = caller.new_local(Ty::Num, Repr::F64, None);
+        caller.params.extend([clo, arg]);
+        let b0 = caller.new_block();
+        let b1 = caller.new_block();
+        caller.blocks[b0 as usize].term = Term::Call {
+            func: Callee::Lambda {
+                func: "lam_counter".into(),
+                closure: Operand::Copy(Place::Local(clo)),
+            },
+            args: vec![Operand::Copy(Place::Local(arg)), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(out)),
+            ret: b1,
+            unwind: None,
+        };
+        caller.blocks[b1 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(out))));
+
+        let mut bodies = vec![caller, lam];
+        expand_bodies(&mut bodies);
+
+        let caller = &bodies[0];
+        assert_eq!(static_calls(caller).count(), 0);
+        let has_cloned_cell = caller
+            .locals
+            .iter()
+            .any(|d| d.cell && d.boxed && d.borrows.is_none());
+        assert!(has_cloned_cell, "cloned env cell must preserve cell && boxed");
+        let has_cell_store = caller.blocks.iter().any(|b| {
+            b.stmts
+                .iter()
+                .any(|s| matches!(s.kind, StmtKind::Assign(Place::Cell(_), _)))
+        });
+        assert!(has_cell_store, "inlined cell increment store must be preserved");
+        assert!(crate::verify::verify(caller).is_ok());
+    }
+
+    #[test]
+    fn rejects_lambda_that_allocates_new_cell() {
+        let mut lam = make_counter_lambda("lam_newcell");
+        lam.blocks[0].stmts[0].kind = StmtKind::Assign(
+            Place::Local(2),
+            RValue::NewCell(Operand::Const(Const::F64(0.0f64.to_bits()))),
+        );
+        assert!(template(&lam).is_none());
+        assert!(flow(&lam).is_none());
     }
 }

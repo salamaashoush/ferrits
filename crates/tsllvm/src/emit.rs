@@ -324,6 +324,7 @@ pub struct Emitter<'a> {
     used_arr_unk_at: bool,
     used_arr_unk_store: bool,
     used_arr_unk_push: bool,
+    used_arr_unk_push_plain: bool,
     used_arr_unk_next: bool,
     used_arr_view_get: bool,
     used_arr_view_set: bool,
@@ -372,6 +373,9 @@ pub struct Emitter<'a> {
     /// its own, written beside the one read of the binding at entry: the
     /// name of each, which is the slot's.
     frozen_payloads: HashSet<String>,
+    /// Single-assignment locals in the current body guaranteed to hold a
+    /// freshly constructed non-view `Unknown[]` (`RValue::Array { elem: Ty::Unknown, .. }`).
+    plain_unk_arrays: HashSet<LocalId>,
     /// Element types whose `TsElemOps` constant has been asked for.
     eops: std::collections::BTreeMap<String, Ty>,
     value_ops: std::collections::BTreeMap<Ty, String>,
@@ -562,6 +566,7 @@ impl<'a> Emitter<'a> {
             used_arr_unk_at: false,
             used_arr_unk_store: false,
             used_arr_unk_push: false,
+            used_arr_unk_push_plain: false,
             used_arr_unk_next: false,
             used_arr_view_get: false,
             used_arr_view_set: false,
@@ -608,6 +613,7 @@ impl<'a> Emitter<'a> {
             integer_storage: Vec::new(),
             integer_returns: Arc::new(crate::integer::storage::Returns::default()),
             frozen_payloads: HashSet::default(),
+            plain_unk_arrays: HashSet::default(),
             eops: std::collections::BTreeMap::new(),
             value_ops: std::collections::BTreeMap::new(),
             global_ll: Arc::new(HashMap::default()),
@@ -1382,6 +1388,7 @@ impl<'a> Emitter<'a> {
         if self.used_arr_unk_at
             || self.used_arr_unk_store
             || self.used_arr_unk_push
+            || self.used_arr_unk_push_plain
             || self.used_arr_unk_next
             || self.used_arr_view_get
             || self.used_arr_view_set
@@ -1427,6 +1434,15 @@ impl<'a> Emitter<'a> {
                     "ts.arr.unk.push",
                     "ts_array_push_unknown",
                     ptr_bytes,
+                    counted,
+                    num_inline,
+                ));
+            }
+            if self.used_arr_unk_push_plain {
+                self.rt_used("ts_array_push_unknown");
+                m.push_str(&arr_unk_push_plain_thunk(
+                    "ts.arr.unk.push.plain",
+                    "ts_array_push_unknown",
                     counted,
                     num_inline,
                 ));
@@ -2455,6 +2471,7 @@ impl<'a> Emitter<'a> {
             used_arr_unk_at: false,
             used_arr_unk_store: false,
             used_arr_unk_push: false,
+            used_arr_unk_push_plain: false,
             used_arr_unk_next: false,
             used_arr_view_get: false,
             used_arr_view_set: false,
@@ -2475,6 +2492,7 @@ impl<'a> Emitter<'a> {
             integer_storage: Vec::new(),
             integer_returns: Arc::clone(&self.integer_returns),
             frozen_payloads: HashSet::default(),
+            plain_unk_arrays: HashSet::default(),
             eops: std::collections::BTreeMap::new(),
             value_ops: std::collections::BTreeMap::new(),
             global_ll: Arc::clone(&self.global_ll),
@@ -2548,6 +2566,7 @@ impl<'a> Emitter<'a> {
         self.used_arr_unk_at |= w.used_arr_unk_at;
         self.used_arr_unk_store |= w.used_arr_unk_store;
         self.used_arr_unk_push |= w.used_arr_unk_push;
+        self.used_arr_unk_push_plain |= w.used_arr_unk_push_plain;
         self.used_arr_unk_next |= w.used_arr_unk_next;
         self.used_arr_view_get |= w.used_arr_view_get;
         self.used_arr_view_set |= w.used_arr_view_set;
@@ -2571,6 +2590,7 @@ impl<'a> Emitter<'a> {
         self.body.clear();
         self.frame_allocas.clear();
         self.frozen_payloads.clear();
+        self.plain_unk_arrays = compute_plain_unk_arrays(b);
         self.tmp = 0;
 
         let params: Vec<String> = if b.is_entry {
@@ -2951,7 +2971,9 @@ impl<'a> Emitter<'a> {
         // on straight-line branches.
         let bare_name = b.name.trim_start_matches('@');
         let small_view_unbox = bare_name.starts_with("ts.unbox.view.")
-            && (b.blocks.len() <= 12 || bare_name.ends_with(".unwrap"));
+            && (b.blocks.len() <= 12
+                || bare_name.ends_with(".unwrap")
+                || bare_name.contains(".slot."));
         let large_body = b.blocks.len() >= 512;
         for (i, blk) in b.blocks.iter().enumerate() {
             let id = i as BlockId;
@@ -5192,10 +5214,10 @@ impl<'a> Emitter<'a> {
         // back to it before it throws.
         let _ = writeln!(o, "  %mark = call i64 @ts_napi_scope_open()");
         let _ = writeln!(o, "  %clo = call ptr @ts_napi_cb_data(ptr %info)");
-        let _ = writeln!(o, "  %code = load ptr, ptr %clo");
+        let _ = writeln!(o, "  %code = load ptr, ptr %clo, !invariant.load !{MD_EMPTY}");
         let _ =
             writeln!(o, "  %ep = getelementptr inbounds %TsClosure, ptr %clo, i32 0, i32 1");
-        let _ = writeln!(o, "  %cenv = load ptr, ptr %ep");
+        let _ = writeln!(o, "  %cenv = load ptr, ptr %ep, !invariant.load !{MD_EMPTY}");
         let outer = std::mem::replace(&mut self.napi_mark, "%mark".to_string());
         let mut t = 0usize;
         // A closure's ABI holds every number as a double, so the conversions
@@ -5421,12 +5443,12 @@ impl<'a> Emitter<'a> {
             "  %sp = getelementptr inbounds [{slots} x ptr], ptr @ffi.slots.{pool}, i64 0, i64 {k}"
         );
         let _ = writeln!(out, "  %clo = load ptr, ptr %sp");
-        let _ = writeln!(out, "  %code = load ptr, ptr %clo");
+        let _ = writeln!(out, "  %code = load ptr, ptr %clo, !invariant.load !{MD_EMPTY}");
         let _ = writeln!(
             out,
             "  %ep = getelementptr inbounds %TsClosure, ptr %clo, i32 0, i32 1"
         );
-        let _ = writeln!(out, "  %env = load ptr, ptr %ep");
+        let _ = writeln!(out, "  %env = load ptr, ptr %ep, !invariant.load !{MD_EMPTY}");
         let mut args = vec!["ptr %env".to_string()];
         let mut t = 0;
         // What the conversion allocated, so the thunk can give it back. A
@@ -6526,6 +6548,14 @@ impl<'a> Emitter<'a> {
         Some(format!("drop:{}", drop_symbol(&self.representative(&owner))))
     }
 
+    fn is_rest_slot(&self, owner: &FieldOwner, index: u32) -> bool {
+        match owner {
+            FieldOwner::Class(c) => crate::infer::class_rest_slot(self.a, c) == Some(index),
+            FieldOwner::Shape(i) => crate::infer::shape_rest_slot(self.a, *i) == Some(index),
+            _ => false,
+        }
+    }
+
     /// Canonical structural key for a `ts.drop.*` helper when it needs no
     /// vtable, deferred, or widened-shape dispatch.
     fn drop_dedup_key(&self, owner: &FieldOwner) -> Option<DropDedupKey> {
@@ -6555,7 +6585,10 @@ impl<'a> Emitter<'a> {
         let mut sigs = Vec::with_capacity(fields.len());
         for (idx, ty, cell) in fields {
             let off = self.field_byte_offset(owner, idx)?;
-            if let Some(sig) = self.release_sig(&ty, cell) {
+            if let Some(mut sig) = self.release_sig(&ty, cell) {
+                if !cell && self.is_rest_slot(owner, idx) {
+                    sig.push_str(":rest");
+                }
                 sigs.push((off, sig));
             }
         }
@@ -6571,7 +6604,10 @@ impl<'a> Emitter<'a> {
         let mut sigs = Vec::with_capacity(fields.len());
         for (idx, ty, cell) in fields {
             let off = self.field_byte_offset(owner, idx)?;
-            if let Some(sig) = self.release_sig(&ty, cell) {
+            if let Some(mut sig) = self.release_sig(&ty, cell) {
+                if !cell && self.is_rest_slot(owner, idx) {
+                    sig.push_str(":rest");
+                }
                 sigs.push((off, sig));
             }
         }
@@ -6698,6 +6734,18 @@ impl<'a> Emitter<'a> {
             self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
             if cell {
                 self.emit_cell_release(&v, &ty);
+            } else if self.is_rest_slot(owner, i) {
+                let n = self.tmp;
+                let (drop_rest, skip_rest) = (format!("dr{n}"), format!("sr{n}"));
+                let has = self.t();
+                self.line_fmt(format_args!("{has} = icmp ne ptr {v}, null"));
+                self.line_fmt(format_args!(
+                    "br i1 {has}, label %{drop_rest}, label %{skip_rest}, !prof !{MD_COLD}"
+                ));
+                let _ = writeln!(self.body, "{drop_rest}:");
+                self.emit_release(&v, &ty);
+                self.line_fmt(format_args!("br label %{skip_rest}"));
+                let _ = writeln!(self.body, "{skip_rest}:");
             } else {
                 self.emit_release(&v, &ty);
             }
@@ -6939,6 +6987,18 @@ impl<'a> Emitter<'a> {
             self.line_fmt(format_args!("{v} = load ptr, ptr {fp}"));
             if cell {
                 self.emit_cell_release(&v, &ty);
+            } else if self.is_rest_slot(owner, i) {
+                let n = self.tmp;
+                let (drop_rest, skip_rest) = (format!("dr{n}"), format!("sr{n}"));
+                let has = self.t();
+                self.line_fmt(format_args!("{has} = icmp ne ptr {v}, null"));
+                self.line_fmt(format_args!(
+                    "br i1 {has}, label %{drop_rest}, label %{skip_rest}, !prof !{MD_COLD}"
+                ));
+                let _ = writeln!(self.body, "{drop_rest}:");
+                self.emit_release(&v, &ty);
+                self.line_fmt(format_args!("br label %{skip_rest}"));
+                let _ = writeln!(self.body, "{skip_rest}:");
             } else {
                 self.emit_release(&v, &ty);
             }
@@ -10974,12 +11034,14 @@ impl<'a> Emitter<'a> {
                     self.line_fmt(format_args!("store i32 {k}, ptr {kp}"));
                 }
                 let sym = func.trim_start_matches('@');
-                self.line_fmt(format_args!("store ptr @{sym}, ptr {clo}"));
+                let ctag = self.field_tbaa(&FieldOwner::Closure, 0);
+                self.line_fmt(format_args!("store ptr @{sym}, ptr {clo}{ctag}"));
                 let pe = self.t();
                 self.line_fmt(format_args!(
                     "{pe} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 1"
                 ));
-                self.line_fmt(format_args!("store ptr {envp}, ptr {pe}"));
+                let etag = self.field_tbaa(&FieldOwner::Closure, 1);
+                self.line_fmt(format_args!("store ptr {envp}, ptr {pe}{etag}"));
                 // The function type says nothing about what was captured, so
                 // the closure carries its environment's release rather than
                 // the release being chosen from the type.
@@ -11049,7 +11111,10 @@ impl<'a> Emitter<'a> {
                     let at = self.t();
                     self.line_fmt(format_args!("{at} = getelementptr inbounds %TsClosure, ptr {held}, i32 0, i32 1"));
                     let envp = self.t();
-                    self.line_fmt(format_args!("{envp} = load ptr, ptr {at}"));
+                    let etag = self.field_tbaa(&FieldOwner::Closure, 1);
+                    self.line_fmt(format_args!(
+                        "{envp} = load ptr, ptr {at}{etag}, !invariant.load !{MD_EMPTY}"
+                    ));
                     envp
                 } else {
                     held
@@ -11789,12 +11854,17 @@ impl<'a> Emitter<'a> {
                 let ll = self.field_ll(owner, *index);
                 let fp = self.field_ptr(&obj, *index, owner);
                 let tag = self.field_tbaa(owner, *index);
+                let inv = if matches!(owner, FieldOwner::Closure) && matches!(*index, 0 | 1) {
+                    format!(", !invariant.load !{MD_EMPTY}")
+                } else {
+                    String::new()
+                };
                 let t = self.t();
                 if self.narrow_field(owner, *index) {
                     self.line_fmt(format_args!("{t} = load i32, ptr {fp}{tag}"));
                     return (self.integer_resize(t, 32, 64, true), ll);
                 }
-                self.line_fmt(format_args!("{t} = load {ll}, ptr {fp}{tag}"));
+                self.line_fmt(format_args!("{t} = load {ll}, ptr {fp}{tag}{inv}"));
                 (t, ll)
             }
             Place::Index { base, index } => {
@@ -12575,9 +12645,20 @@ impl<'a> Emitter<'a> {
                         let (v, v_ll) = self.operand(b, &args[1]);
                         let v = self.coerce(&v, &v_ll, "ptr");
                         let _ = self.elem_ops_symbol(&Ty::Unknown);
-                        self.used_arr_unk_push = true;
+                        let is_plain = matches!(
+                            &args[0],
+                            Operand::Copy(Place::Local(id)) | Operand::Move(Place::Local(id))
+                                if self.plain_unk_arrays.contains(id)
+                        );
                         self.rt_used("ts_array_push_unknown");
-                        self.call_line("", &format!("void @ts.arr.unk.push(ptr {a}, ptr {v})"));
+                        let callee = if is_plain {
+                            self.used_arr_unk_push_plain = true;
+                            "@ts.arr.unk.push.plain"
+                        } else {
+                            self.used_arr_unk_push = true;
+                            "@ts.arr.unk.push"
+                        };
+                        self.call_line("", &format!("void {callee}(ptr {a}, ptr {v})"));
                         return (String::new(), "void".into());
                     }
                     if *name == "ts_array_unknown_next" && args.len() == 3 {
@@ -12899,7 +12980,10 @@ impl<'a> Emitter<'a> {
                     Some(name) => format!("@{}", name.trim_start_matches('@')),
                     None => {
                         let c = self.t();
-                        self.line_fmt(format_args!("{c} = load ptr, ptr {clo}"));
+                        let ctag = self.field_tbaa(&FieldOwner::Closure, 0);
+                        self.line_fmt(format_args!(
+                            "{c} = load ptr, ptr {clo}{ctag}, !invariant.load !{MD_EMPTY}"
+                        ));
                         c
                     }
                 };
@@ -12908,7 +12992,10 @@ impl<'a> Emitter<'a> {
                     "{pe} = getelementptr inbounds %TsClosure, ptr {clo}, i32 0, i32 1"
                 ));
                 let env = self.t();
-                self.line_fmt(format_args!("{env} = load ptr, ptr {pe}"));
+                let etag = self.field_tbaa(&FieldOwner::Closure, 1);
+                self.line_fmt(format_args!(
+                    "{env} = load ptr, ptr {pe}{etag}, !invariant.load !{MD_EMPTY}"
+                ));
                 let mut parts = vec![format!("ptr {env}")];
                 let last = args.len().saturating_sub(1);
                 for (i, a) in args.iter().enumerate() {
@@ -14823,15 +14910,119 @@ fn arr_unk_set_thunk(
     )
 }
 
-fn arr_unk_push_thunk(
-    fn_name: &str,
-    cold_name: &str,
-    ptr_bytes: u64,
-    counted: u8,
-    num_inline: bool,
-) -> String {
+fn compute_plain_unk_arrays(b: &Body) -> HashSet<LocalId> {
+    let has_unk_push = b.blocks.iter().any(|blk| {
+        blk.stmts.iter().any(|s| {
+            matches!(
+                &s.kind,
+                StmtKind::Assign(
+                    _,
+                    RValue::Call { func: Callee::Runtime("ts_array_push_unknown"), .. }
+                ) | StmtKind::Eval(RValue::Call {
+                    func: Callee::Runtime("ts_array_push_unknown"),
+                    ..
+                })
+            )
+        }) || matches!(
+            &blk.term,
+            Term::Call { func: Callee::Runtime("ts_array_push_unknown"), .. }
+        )
+    });
+    if !has_unk_push {
+        return HashSet::default();
+    }
+    #[derive(Clone, Copy, Default)]
+    struct Info {
+        assigns: u32,
+        direct_arr: bool,
+        alias_of: Option<LocalId>,
+        disqualified: bool,
+    }
+    let mut infos: Vec<Info> = b
+        .locals
+        .iter()
+        .map(|l| Info {
+            disqualified: l.boxed || l.cell || l.pinned || l.ty.is_opt(),
+            ..Info::default()
+        })
+        .collect();
+    for &p in &b.params {
+        if let Some(info) = infos.get_mut(p as usize) {
+            info.disqualified = true;
+        }
+    }
+    for blk in &b.blocks {
+        for stmt in &blk.stmts {
+            match &stmt.kind {
+                StmtKind::Assign(Place::Local(id), rv) => {
+                    if let Some(info) = infos.get_mut(*id as usize) {
+                        info.assigns = info.assigns.saturating_add(1);
+                        match rv {
+                            RValue::Array { elem: Ty::Unknown, on_stack: false, .. } => {
+                                info.direct_arr = true;
+                            }
+                            RValue::Use(
+                                Operand::Copy(Place::Local(src))
+                                | Operand::Move(Place::Local(src)),
+                            ) => {
+                                info.alias_of = Some(*src);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                StmtKind::Assign(Place::Cell(id), _) => {
+                    if let Some(info) = infos.get_mut(*id as usize) {
+                        info.disqualified = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &blk.term {
+            Term::Call { dest: Some(Place::Local(id)), .. }
+            | Term::Await { dest: Some(Place::Local(id)), .. } => {
+                if let Some(info) = infos.get_mut(*id as usize) {
+                    info.assigns = info.assigns.saturating_add(1);
+                }
+            }
+            Term::Call { dest: Some(Place::Cell(id)), .. }
+            | Term::Await { dest: Some(Place::Cell(id)), .. } => {
+                if let Some(info) = infos.get_mut(*id as usize) {
+                    info.disqualified = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut plain = HashSet::default();
+    for (i, info) in infos.iter().enumerate() {
+        if !info.disqualified && info.assigns == 1 && info.direct_arr {
+            plain.insert(i as LocalId);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, info) in infos.iter().enumerate() {
+            let id = i as LocalId;
+            if !info.disqualified
+                && info.assigns == 1
+                && !plain.contains(&id)
+                && let Some(src) = info.alias_of
+                && plain.contains(&src)
+            {
+                plain.insert(id);
+                changed = true;
+            }
+        }
+    }
+    plain
+}
+
+fn arr_unk_push_body(counted: u8, num_inline: bool) -> String {
     let cmp = if num_inline { "icmp sgt" } else { "icmp ne" };
-    let push_body = if counted < 8 {
+    if counted < 8 {
         format!(
             "  %vi = ptrtoint ptr %v to i64\n  \
              %vptr = {cmp} i64 %vi, 0\n  \
@@ -14861,7 +15052,17 @@ fn arr_unk_push_thunk(
          store i64 %nlen, ptr %lenp\n  \
          ret void\n"
             .to_string()
-    };
+    }
+}
+
+fn arr_unk_push_thunk(
+    fn_name: &str,
+    cold_name: &str,
+    ptr_bytes: u64,
+    counted: u8,
+    num_inline: bool,
+) -> String {
+    let push_body = arr_unk_push_body(counted, num_inline);
     format!(
         "\ndefine internal void @{fn_name}(ptr %a, ptr %v) alwaysinline #1 {{\n\
          entry:\n  \
@@ -14887,6 +15088,31 @@ fn arr_unk_push_thunk(
          %g2 = and i1 %is_ptr, %has_cap\n  \
          %fast = and i1 %g1, %g2\n  \
          br i1 %fast, label %push, label %cold, !prof !{MD_WARM}\n\
+         push:\n\
+         {push_body}\
+         cold:\n  \
+         call void @{cold_name}(ptr %a, ptr %v)\n  \
+         ret void\n\
+         }}\n"
+    )
+}
+
+fn arr_unk_push_plain_thunk(
+    fn_name: &str,
+    cold_name: &str,
+    counted: u8,
+    num_inline: bool,
+) -> String {
+    let push_body = arr_unk_push_body(counted, num_inline);
+    format!(
+        "\ndefine internal void @{fn_name}(ptr %a, ptr %v) alwaysinline #1 {{\n\
+         entry:\n  \
+         %lenp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 2\n  \
+         %len = load i64, ptr %lenp\n  \
+         %capp = getelementptr inbounds %TsArray, ptr %a, i32 0, i32 3\n  \
+         %cap = load i64, ptr %capp\n  \
+         %has_cap = icmp slt i64 %len, %cap\n  \
+         br i1 %has_cap, label %push, label %cold, !prof !{MD_WARM}\n\
          push:\n\
          {push_body}\
          cold:\n  \

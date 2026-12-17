@@ -3670,7 +3670,12 @@ impl<'a> Builder<'a> {
                 (!subs.is_empty()).then_some((member, subs))
             }).collect()
         };
-        let (sources, direct_ok_shapes): (Vec<Ty>, HashSet<u32>) = {
+        let (sources, direct_ok_shapes, direct_ok_classes, existing_witness_receivers): (
+            Vec<Ty>,
+            HashSet<u32>,
+            HashSet<String>,
+            HashSet<Ty>,
+        ) = {
             let boxed = std::cell::RefCell::default();
             let assuming = std::cell::RefCell::default();
             let widened = std::cell::RefCell::default();
@@ -3764,6 +3769,7 @@ impl<'a> Builder<'a> {
                 .map(|t| t.receiver.clone())
                 .collect();
             let mut direct_ok_shapes: HashSet<u32> = HashSet::default();
+            let mut direct_ok_classes: HashSet<String> = HashSet::default();
             sources.retain(|source| {
                 if *source == Ty::Described
                     || !source.is_ptr()
@@ -3778,10 +3784,16 @@ impl<'a> Builder<'a> {
                 let existing = existing_witness_receivers.contains(source);
                 let satisfies = (!existing || matches!(source, Ty::Shape(_)))
                     && relation.satisfies_view(source, shape);
-                if satisfies
-                    && let Ty::Shape(s) = source
-                {
-                    direct_ok_shapes.insert(*s);
+                if satisfies {
+                    match source {
+                        Ty::Shape(s) => {
+                            direct_ok_shapes.insert(*s);
+                        }
+                        Ty::Class(c) => {
+                            direct_ok_classes.insert(c.clone());
+                        }
+                        _ => {}
+                    }
                 }
                 existing
                     || satisfies
@@ -3812,7 +3824,7 @@ impl<'a> Builder<'a> {
                 n
             };
             sources.sort_by_key(|t| std::cmp::Reverse(depth(t)));
-            (sources, direct_ok_shapes)
+            (sources, direct_ok_shapes, direct_ok_classes, existing_witness_receivers)
         };
         let out = self.temp(want.clone(), repr);
         let join = self.fresh();
@@ -3843,12 +3855,14 @@ impl<'a> Builder<'a> {
         }
         let handled_non_desc: HashSet<Ty> = non_desc_sources.iter().cloned().collect();
         // Emit direct per-shape witnesses for described `Ty::Shape` candidates
-        // when the view has at least one required field, at most 8 matching
-        // described shapes, the shape satisfied `relation.satisfies_view`, and
-        // an open shape does not omit a required/optional function member that
-        // could only live in its rest dictionary. Everything else (all-optional
-        // manifest views, > 8 matching shapes, `obj_has_required`-only matches,
-        // or plain functions) routes through the shared `Ty::Unknown` witness.
+        // when the view has at least one required field, at most 8 directly
+        // satisfying described shapes, the shape satisfied `relation.satisfies_view`,
+        // and an open shape does not omit a required/optional function member that
+        // could only live in its rest dictionary. Already-existing witnesses are
+        // always reused directly (zero new vtables). Everything else (all-optional
+        // manifest views, > 8 directly satisfying shapes, `obj_has_required`-only
+        // shapes or classes, or plain functions) routes through the shared
+        // `Ty::Unknown` witness.
         let is_plain_fn = |source: &Ty| {
             matches!(
                 source,
@@ -3864,8 +3878,11 @@ impl<'a> Builder<'a> {
             .fields
             .iter()
             .any(|f| !f.optional && !f.ty.is_opt());
-        let desc_shape_count = desc_sources.iter().filter(|s| matches!(s, Ty::Shape(_))).count();
-        let open_lacks_fn_shapes: HashSet<u32> = if by_name && has_required && desc_shape_count <= 8 {
+        let direct_desc_shape_count = desc_sources
+            .iter()
+            .filter(|s| matches!(s, Ty::Shape(id) if direct_ok_shapes.contains(id)))
+            .count();
+        let open_lacks_fn_shapes: HashSet<u32> = if by_name && has_required && direct_desc_shape_count <= 8 {
             let sh = &self.a.shapes[shape as usize];
             desc_sources
                 .iter()
@@ -3889,13 +3906,17 @@ impl<'a> Builder<'a> {
             if !by_name {
                 return false;
             }
+            if existing_witness_receivers.contains(source) {
+                return false;
+            }
             match source {
                 Ty::Shape(s) => {
                     !has_required
-                        || desc_shape_count > 8
+                        || direct_desc_shape_count > 8
                         || !direct_ok_shapes.contains(s)
                         || open_lacks_fn_shapes.contains(s)
                 }
+                Ty::Class(c) => !direct_ok_classes.contains(c),
                 _ => is_plain_fn(source),
             }
         };
