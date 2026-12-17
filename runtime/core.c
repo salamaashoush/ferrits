@@ -2474,22 +2474,19 @@ static inline void function_property_dup_fast(void *v, const TsElemOps *ops) {
 #if defined(TS_STATS) || defined(TS_RC_CHECK)
   ops->dup(v);
 #else
-  if (!v || v == tsi_null) return;
-  if (ops->any == TSI_ANY_UNKNOWN) {
+  if (!v) return;
+  if (__builtin_expect(ops->any == TSI_ANY_UNKNOWN, 1)) {
     if (!tsi_num_is_cell(v)) return;
     const uintptr_t w = (uintptr_t)v;
     const uint32_t tag = (uint32_t)(w & 7u);
-    if (tag) {
-      if (tag == tsi_unknown_tag[TSI_UNK_BOOL]) return;
+    if (__builtin_expect(tag != 0, 1)) {
+      const unsigned char slot = tsi_unknown_slot[tag];
+      if (slot == TSI_UNK_BOOL || slot == TSI_UNK_NULL) return;
       char *bare = (char *)(w & ~(uintptr_t)7u);
-      int32_t *rcp = NULL;
-      if (tag == tsi_unknown_tag[TSI_UNK_DESC] || tag == tsi_unknown_tag[TSI_UNK_NUM]) {
-        rcp = (int32_t *)(void *)(bare - TS_HDR);
-      } else if (tag == tsi_unknown_tag[TSI_UNK_STR] || tag == tsi_unknown_tag[TSI_UNK_REC]
-                 || tag == tsi_unknown_tag[TSI_UNK_ARR]) {
-        rcp = (int32_t *)(void *)bare;
-      }
-      if (rcp) {
+      if (__builtin_expect(bare != NULL, 1)) {
+        int32_t *rcp = (slot == TSI_UNK_DESC || slot == TSI_UNK_NUM)
+            ? (int32_t *)(void *)(bare - TS_HDR)
+            : (int32_t *)(void *)bare;
         int32_t rc = tsi_rc_read(rcp);
         if (rc == TS_RC_PERSISTENT) return;
         if (__builtin_expect(rc > 0, 1)) {
@@ -2497,7 +2494,11 @@ static inline void function_property_dup_fast(void *v, const TsElemOps *ops) {
           return;
         }
       }
+    } else if (v == tsi_null) {
+      return;
     }
+  } else if (v == tsi_null) {
+    return;
   }
   ops->dup(v);
 #endif
@@ -2670,9 +2671,10 @@ __attribute__((noinline)) static void fn_prop_ic_store(ObjectProperties *props, 
     if (empty_or_stale >= 0) {
       idx = empty_or_stale;
     } else {
-      static_assert(TS_FN_PROP_IC_SIZE == 4, "eviction keeps hot ic[0..1] resident");
-      idx = 2 + (int)(props->ic_next & 1u);
-      props->ic_next ^= 1u;
+      static_assert((TS_FN_PROP_IC_SIZE & (TS_FN_PROP_IC_SIZE - 1)) == 0,
+                    "TS_FN_PROP_IC_SIZE must be a power of two");
+      idx = (int)(props->ic_next & (TS_FN_PROP_IC_SIZE - 1));
+      props->ic_next = (uint8_t)((idx + 1) & (TS_FN_PROP_IC_SIZE - 1));
     }
     if (name) ts_str_dup(name);
     if (props->ic[idx].key) ts_str_drop(props->ic[idx].key);
@@ -2815,13 +2817,6 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
     if (single_thread) {
       int hit = fn_prop_ic_find(root_props, name, epoch);
       if (hit >= 0) {
-        if (hit >= 2) {
-          FnPropIcEntry tmp = root_props->ic[hit];
-          root_props->ic[hit] = root_props->ic[1];
-          root_props->ic[1] = root_props->ic[0];
-          root_props->ic[0] = tmp;
-          hit = 0;
-        }
         FnPropIcEntry *e = &root_props->ic[hit];
         const int64_t slot = e->slot;
         if (slot == -4) return NULL;
@@ -2953,6 +2948,29 @@ __attribute__((noinline, cold)) static void *fn_prop_get_slow(
   }
 }
 
+__attribute__((noinline)) static void *fn_prop_ic_map_get(
+    TsClosureRef *root, ObjectProperties *root_props, FnPropIcEntry *e,
+    TsString *name, uint64_t epoch) {
+  const int64_t slot = e->slot;
+  TsMap *m = (TsMap *)e->target;
+  if (__builtin_expect(slot < tsi_map_slots(m), 1)) {
+    double kn;
+    void *ks = NULL;
+    void *val = NULL;
+    if (__builtin_expect(tsi_map_entry(m, slot, &kn, &ks, &val)
+                         && (ks == (void *)name
+                             || (ks != NULL && ts_str_eq((TsString *)ks, name))), 1)) {
+      const TsElemOps *ops = tsi_map_vops(m);
+      if (__builtin_expect(ops == tsi_unknown_ops, 1)) {
+        function_property_dup_fast(val, ops);
+        return val;
+      }
+    }
+  }
+  e->epoch = 0;
+  return fn_prop_get_slow(root, root_props, name, 1, epoch);
+}
+
 void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
   (void)argc;
   if (__builtin_expect(!value || value == tsi_null, 0)) {
@@ -2961,16 +2979,16 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
   TsClosureRef *root = (TsClosureRef *)value;
   if (__builtin_expect(root->identity != NULL, 0)) root = (TsClosureRef *)root->identity;
   ObjectProperties *root_props = root->properties;
-  const int single_thread =
-      __builtin_expect(!__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1);
-  uint64_t epoch = 0;
-  if (__builtin_expect(root_props != NULL && name != NULL && single_thread, 1)) {
-    epoch = __atomic_load_n(&tsi_fn_proto_epoch, __ATOMIC_RELAXED);
+  if (__builtin_expect(root_props != NULL && name != NULL
+                       && !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 1)) {
+    const uint64_t epoch = __atomic_load_n(&tsi_fn_proto_epoch, __ATOMIC_RELAXED);
     FnPropIcEntry *e = NULL;
-    if (root_props->ic[0].key == name && root_props->ic[0].epoch == epoch) {
-      e = &root_props->ic[0];
-    } else if (root_props->ic[1].key == name && root_props->ic[1].epoch == epoch) {
-      e = &root_props->ic[1];
+    for (int i = 0; i < TS_FN_PROP_IC_SIZE; i++) {
+      FnPropIcEntry *cand = &root_props->ic[i];
+      if (cand->key == name && cand->epoch == epoch) {
+        e = cand;
+        break;
+      }
     }
     if (__builtin_expect(e != NULL, 1)) {
       const int64_t slot = e->slot;
@@ -2981,23 +2999,7 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
         return property;
       }
       if (__builtin_expect(slot >= 0, 1)) {
-        TsMap *m = (TsMap *)e->target;
-        if (__builtin_expect(slot < tsi_map_slots(m), 1)) {
-          double kn;
-          void *ks = NULL;
-          void *val = NULL;
-          if (__builtin_expect(tsi_map_entry(m, slot, &kn, &ks, &val)
-                               && (ks == (void *)name
-                                   || (ks != NULL && ts_str_eq((TsString *)ks, name))), 1)) {
-            const TsElemOps *ops = tsi_map_vops(m);
-            if (__builtin_expect(ops == tsi_unknown_ops, 1)) {
-              function_property_dup_fast(val, ops);
-              return val;
-            }
-          }
-        }
-        e->epoch = 0;
-        return fn_prop_get_slow(root, root_props, name, single_thread, epoch);
+        return fn_prop_ic_map_get(root, root_props, e, name, epoch);
       }
       if (slot == -4) return NULL;
       if (slot == -2) return e->get(e->target, name, 1);
@@ -3005,8 +3007,10 @@ void *ts_function_property_get(void *value, TsString *name, int64_t argc) {
     if (__builtin_expect(root_props->leaf_epoch == epoch && root_props->leaf_get != NULL, 0)) {
       return root_props->leaf_get(root_props->leaf_target, name, 1);
     }
+    return fn_prop_get_slow(root, root_props, name, 1, epoch);
   }
-  return fn_prop_get_slow(root, root_props, name, single_thread, epoch);
+  return fn_prop_get_slow(root, root_props, name,
+                          !__atomic_load_n(&tsi_threads_started, __ATOMIC_RELAXED), 0);
 }
 
 int32_t ts_function_property_query(void *value, TsString *name);

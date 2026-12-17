@@ -1741,12 +1741,17 @@ fn adapter_target_compatible(h_body: &Body, env_shape: u32, slot: u32, target: &
     for blk in &h_body.blocks {
         for st in &blk.stmts {
             let call = match &st.kind {
-                StmtKind::Assign(dest, RValue::Call { func: Callee::Closure(op), args }) => {
-                    Some((op, args.as_slice(), Some(dest)))
-                }
-                StmtKind::Eval(RValue::Call { func: Callee::Closure(op), args }) => {
-                    Some((op, args.as_slice(), None))
-                }
+                StmtKind::Assign(
+                    dest,
+                    RValue::Call {
+                        func: Callee::Closure(op) | Callee::Lambda { closure: op, .. },
+                        args,
+                    },
+                ) => Some((op, args.as_slice(), Some(dest))),
+                StmtKind::Eval(RValue::Call {
+                    func: Callee::Closure(op) | Callee::Lambda { closure: op, .. },
+                    args,
+                }) => Some((op, args.as_slice(), None)),
                 _ => None,
             };
             if let Some((op, args, dest)) = call
@@ -1758,7 +1763,12 @@ fn adapter_target_compatible(h_body: &Body, env_shape: u32, slot: u32, target: &
                 saw_call = true;
             }
         }
-        if let Term::Call { func: Callee::Closure(op), args, dest, .. } = &blk.term
+        if let Term::Call {
+            func: Callee::Closure(op) | Callee::Lambda { closure: op, .. },
+            args,
+            dest,
+            ..
+        } = &blk.term
             && op.local().is_some_and(|l| loaded.contains(&l))
         {
             if !lambda_call_abi_matches(h_body, args, dest.as_ref(), target) {
@@ -1770,33 +1780,71 @@ fn adapter_target_compatible(h_body: &Body, env_shape: u32, slot: u32, target: &
     saw_call
 }
 
+/// Returns true if at least one call on `env[slot]` in `h_body` is still an
+/// indirect `Callee::Closure` or a `Callee::Lambda` pointing at a different
+/// symbol than `target_bare` (e.g. an unspecialized base before `.spec.N`).
+fn env_slot_calls_need_retarget(
+    h_body: &Body,
+    env_shape: u32,
+    slot: u32,
+    target_bare: &str,
+) -> bool {
+    let loaded = single_def_env_slot_locals(h_body, env_shape, slot);
+    if loaded.is_empty() {
+        return false;
+    }
+    let callee_needs = |callee: &Callee| -> bool {
+        match callee {
+            Callee::Closure(op) => op.local().is_some_and(|l| loaded.contains(&l)),
+            Callee::Lambda { func, closure: op } => {
+                op.local().is_some_and(|l| loaded.contains(&l))
+                    && func.trim_start_matches('@') != target_bare
+            }
+            _ => false,
+        }
+    };
+    h_body.blocks.iter().any(|blk| {
+        matches!(&blk.term, Term::Call { func, .. } if callee_needs(func))
+            || blk.stmts.iter().any(|st| {
+                matches!(
+                    &st.kind,
+                    StmtKind::Assign(_, RValue::Call { func, .. })
+                        | StmtKind::Eval(RValue::Call { func, .. })
+                        if callee_needs(func)
+                )
+            })
+    })
+}
+
 fn devirt_env_slot_calls(h_body: &mut Body, env_shape: u32, slot: u32, target_func: &str) {
     let loaded = single_def_env_slot_locals(h_body, env_shape, slot);
     if loaded.is_empty() {
         return;
     }
+    let rewrite = |func: &mut Callee| match func {
+        Callee::Closure(op) if op.local().is_some_and(|l| loaded.contains(&l)) => {
+            *func = Callee::Lambda {
+                func: target_func.to_string(),
+                closure: op.clone(),
+            };
+        }
+        Callee::Lambda { func: old, closure: op }
+            if op.local().is_some_and(|l| loaded.contains(&l)) =>
+        {
+            *old = target_func.to_string();
+        }
+        _ => {}
+    };
     for blk in &mut h_body.blocks {
         for st in &mut blk.stmts {
             match &mut st.kind {
                 StmtKind::Assign(_, RValue::Call { func, .. })
-                | StmtKind::Eval(RValue::Call { func, .. }) => {
-                    if let Callee::Closure(op) = func
-                        && op.local().is_some_and(|l| loaded.contains(&l))
-                    {
-                        *func = Callee::Lambda {
-                            func: target_func.to_string(),
-                            closure: op.clone(),
-                        };
-                    }
-                }
+                | StmtKind::Eval(RValue::Call { func, .. }) => rewrite(func),
                 _ => {}
             }
         }
-        if let Term::Call { func, .. } = &mut blk.term
-            && let Callee::Closure(op) = func
-            && op.local().is_some_and(|l| loaded.contains(&l))
-        {
-            *func = Callee::Lambda { func: target_func.to_string(), closure: op.clone() };
+        if let Term::Call { func, .. } = &mut blk.term {
+            rewrite(func);
         }
     }
 }
@@ -1817,7 +1865,8 @@ fn rewrite_env_shape_in_body(body: &mut Body, old_shape: u32, new_shape: u32) {
 }
 
 /// Returns true if `h_body` loads `FieldOwner::Env(env_shape)` slot `slot` into
-/// a non-boxed/cell `Ty::Fn` local that reaches a `Callee::Closure` call.
+/// a non-boxed/cell `Ty::Fn` local that reaches a `Callee::Closure` or
+/// `Callee::Lambda` call.
 fn closure_calls_env_slot(h_body: &Body, env_shape: u32, slot: u32) -> bool {
     let mut loaded: HashSet<LocalId> = HashSet::default();
     for blk in &h_body.blocks {
@@ -1863,15 +1912,25 @@ fn closure_calls_env_slot(h_body: &Body, env_shape: u32, slot: u32) -> bool {
         }
     }
     h_body.blocks.iter().any(|blk| {
-        matches!(&blk.term, Term::Call { func: Callee::Closure(op), .. } if op.local().is_some_and(|l| loaded.contains(&l)))
-            || blk.stmts.iter().any(|st| {
-                matches!(
-                    &st.kind,
-                    StmtKind::Assign(_, RValue::Call { func: Callee::Closure(op), .. })
-                        | StmtKind::Eval(RValue::Call { func: Callee::Closure(op), .. })
-                        if op.local().is_some_and(|l| loaded.contains(&l))
-                )
-            })
+        matches!(
+            &blk.term,
+            Term::Call { func: Callee::Closure(op) | Callee::Lambda { closure: op, .. }, .. }
+                if op.local().is_some_and(|l| loaded.contains(&l))
+        ) || blk.stmts.iter().any(|st| {
+            matches!(
+                &st.kind,
+                StmtKind::Assign(
+                    _,
+                    RValue::Call {
+                        func: Callee::Closure(op) | Callee::Lambda { closure: op, .. },
+                        ..
+                    }
+                ) | StmtKind::Eval(RValue::Call {
+                    func: Callee::Closure(op) | Callee::Lambda { closure: op, .. },
+                    ..
+                }) if op.local().is_some_and(|l| loaded.contains(&l))
+            )
+        })
     })
 }
 
@@ -2300,7 +2359,14 @@ fn specialize_single_adapter(
         TargetBody::Orig(i) => &ctx.bodies[i],
         TargetBody::New(i) => &ctx.new_bodies[i],
     };
-    if !adapter_target_compatible(&ctx.bodies[a_idx], adapter.env_shape, 0, tgt) {
+    if !adapter_target_compatible(&ctx.bodies[a_idx], adapter.env_shape, 0, tgt)
+        || !env_slot_calls_need_retarget(
+            &ctx.bodies[a_idx],
+            adapter.env_shape,
+            0,
+            target_name.trim_start_matches('@'),
+        )
+    {
         return None;
     }
     let a_id = *ctx.per_base.get(bare_a).unwrap_or(&0);
@@ -2632,6 +2698,12 @@ fn run_case_c_for_caller(
                             slot,
                             &ctx.bodies[g_idx],
                         )
+                        && env_slot_calls_need_retarget(
+                            &ctx.bodies[h_idx],
+                            cand.h_env_shape,
+                            slot,
+                            bare_g,
+                        )
                     {
                         slot_plans.push((slot, CaseCSlotPlan::Devirt { func: info.func }));
                     }
@@ -2654,6 +2726,12 @@ fn run_case_c_for_caller(
                         cand.h_env_shape,
                         slot,
                         &ctx.bodies[g_idx],
+                    )
+                    && env_slot_calls_need_retarget(
+                        &ctx.bodies[h_idx],
+                        cand.h_env_shape,
+                        slot,
+                        bare_g,
                     )
                 {
                     slot_plans.push((slot, CaseCSlotPlan::Devirt { func: g_func }));
@@ -2682,6 +2760,12 @@ fn run_case_c_for_caller(
                             slot,
                             &ctx.bodies[g_idx],
                         )
+                        && env_slot_calls_need_retarget(
+                            &ctx.bodies[h_idx],
+                            cand.h_env_shape,
+                            slot,
+                            bare_g,
+                        )
                     {
                         slot_plans.push((slot, CaseCSlotPlan::Devirt { func: func.clone() }));
                     }
@@ -2703,6 +2787,11 @@ fn run_case_c_for_caller(
                             cand.h_env_shape,
                             slot,
                             &ctx.new_bodies[*cached_pos],
+                        ) && env_slot_calls_need_retarget(
+                            &ctx.bodies[h_idx],
+                            cand.h_env_shape,
+                            slot,
+                            cached_name.trim_start_matches('@'),
                         ) {
                             slot_plans.push((
                                 slot,
@@ -2722,7 +2811,14 @@ fn run_case_c_for_caller(
                         continue;
                     }
                     if bare_a.contains(".spec.") {
-                        slot_plans.push((slot, CaseCSlotPlan::Devirt { func: a_func.clone() }));
+                        if env_slot_calls_need_retarget(
+                            &ctx.bodies[h_idx],
+                            cand.h_env_shape,
+                            slot,
+                            bare_a,
+                        ) {
+                            slot_plans.push((slot, CaseCSlotPlan::Devirt { func: a_func.clone() }));
+                        }
                         continue;
                     }
                     let Some(inner_arg) = resolve_closure_arg(
@@ -2758,6 +2854,7 @@ fn run_case_c_for_caller(
                             0,
                             &ctx.bodies[b_idx],
                         )
+                        && env_slot_calls_need_retarget(&ctx.bodies[a_idx], *a_shape, 0, bare_b)
                     {
                         slot_plans.push((
                             slot,
@@ -2836,6 +2933,11 @@ fn run_case_c_for_caller(
         h_clone.name = h_spec_name.clone();
         h_clone.small = false;
         if cand.h_kind == ClosureKind::Fresh {
+            for (slot, res) in &resolved_slots {
+                if let CaseCResolvedSlot::Static(g_info) = res {
+                    devirt_env_slot_calls(&mut h_clone, cand.h_env_shape, *slot, &g_info.func);
+                }
+            }
             for blk in &mut h_clone.blocks {
                 for st in &mut blk.stmts {
                     if let StmtKind::Assign(
@@ -3273,6 +3375,12 @@ pub fn run_with_budget(
                                         slot,
                                         &bodies[g_idx],
                                     )
+                                    && env_slot_calls_need_retarget(
+                                        &bodies[h_idx],
+                                        factory.h_env_shape,
+                                        slot,
+                                        bare_g,
+                                    )
                                 {
                                     spec_slots.push((slot, arg_kind));
                                 }
@@ -3307,6 +3415,16 @@ pub fn run_with_budget(
                         let mut h_clone = bodies[h_idx].clone();
                         h_clone.name = h_spec_name.clone();
                         h_clone.small = false;
+                        for (slot, arg_kind) in &spec_slots {
+                            if let KnownClosureArg::Static(g_info) = arg_kind {
+                                devirt_env_slot_calls(
+                                    &mut h_clone,
+                                    factory.h_env_shape,
+                                    *slot,
+                                    &g_info.func,
+                                );
+                            }
+                        }
                         for blk in &mut h_clone.blocks {
                             for st in &mut blk.stmts {
                                 if let StmtKind::Assign(
@@ -4039,5 +4157,203 @@ mod tests {
         for b in &bodies {
             assert!(crate::verify::verify(b).is_ok(), "verify failed on {}", b.name);
         }
+    }
+
+    #[test]
+    fn case_c_retargets_outer_adapters_already_devirtualized_to_base_lambda() {
+        let fn_ty = Ty::Fn(Arc::new(FnTy::new(vec![Ty::Num], Ty::Num)));
+        let mut envs: Vec<Vec<EnvSlot>> = vec![
+            Vec::new(),
+            vec![EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false }],
+            vec![EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false }],
+            vec![EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false }],
+            vec![EnvSlot { ll: "ptr", ty: fn_ty.clone(), cell: false }],
+        ];
+
+        // Leaf: `lambda.leaf(env, x, argc) -> x`
+        let mut leaf = Body::new("lambda.leaf".into(), (Ty::Num, Repr::F64));
+        leaf.env_shape = Some(0);
+        let l_env = leaf.new_local(Ty::Undef, Repr::F64, None);
+        let l_x = leaf.new_local(Ty::Num, Repr::F64, None);
+        let l_argc = leaf.new_local(Ty::Num, Repr::Int, None);
+        leaf.params.extend([l_env, l_x, l_argc]);
+        leaf.argc = Some(l_argc);
+        let lb0 = leaf.new_block();
+        leaf.blocks[lb0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(l_x))));
+
+        let make_lambda_adapter =
+            |name: &str, env_shape: u32, cur_target: Option<&str>, fty: Ty| -> Body {
+                let mut b = Body::new(name.into(), (Ty::Num, Repr::F64));
+                b.env_shape = Some(env_shape);
+                let env = b.new_local(Ty::Undef, Repr::F64, None);
+                let x = b.new_local(Ty::Num, Repr::F64, None);
+                let argc = b.new_local(Ty::Num, Repr::Int, None);
+                let f = b.new_local(fty, Repr::Int, None);
+                let res = b.new_local(Ty::Num, Repr::F64, None);
+                b.params.extend([env, x, argc]);
+                b.argc = Some(argc);
+                let b0 = b.new_block();
+                let callee = match cur_target {
+                    Some(t) => Callee::Lambda {
+                        func: t.into(),
+                        closure: Operand::Copy(Place::Local(f)),
+                    },
+                    None => Callee::Closure(Operand::Copy(Place::Local(f))),
+                };
+                b.blocks[b0 as usize].stmts.extend([
+                    Stmt::new(
+                        StmtKind::Assign(
+                            Place::Local(f),
+                            RValue::Load(Place::Field {
+                                base: env,
+                                index: 0,
+                                owner: FieldOwner::Env(env_shape),
+                            }),
+                        ),
+                        oxc_span::Span::default(),
+                    ),
+                    Stmt::new(
+                        StmtKind::Assign(
+                            Place::Local(res),
+                            RValue::Call {
+                                func: callee,
+                                args: vec![
+                                    Operand::Copy(Place::Local(x)),
+                                    Operand::Copy(Place::Local(argc)),
+                                ],
+                            },
+                        ),
+                        oxc_span::Span::default(),
+                    ),
+                ]);
+                b.blocks[b0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(res))));
+                b
+            };
+
+        // Inner adapter (`ts.fnadapt.inner`, indirect), dual (`lambda.dual2`, indirect),
+        // outer adapter #1 (`ts.fnadapt.60`, already devirtualized in Pass 1 to `Callee::Lambda("lambda.dual2")`),
+        // outer adapter #2 (`ts.fnadapt.262`, already devirtualized to `Callee::Lambda("ts.fnadapt.60")`).
+        let a_inner = make_lambda_adapter("ts.fnadapt.inner", 1, None, fn_ty.clone());
+        let h_dual = make_lambda_adapter("lambda.dual2", 2, None, fn_ty.clone());
+        let a_outer1 =
+            make_lambda_adapter("ts.fnadapt.60", 3, Some("lambda.dual2"), fn_ty.clone());
+        let a_outer2 =
+            make_lambda_adapter("ts.fnadapt.262", 4, Some("ts.fnadapt.60"), fn_ty.clone());
+
+        let mut init = Body::new("ts.init.g.getUnsafe".into(), (Ty::Void, Repr::Int));
+        init.lazy_init = true;
+        let ib0 = init.new_block();
+        let l_leaf = init.new_temp(fn_ty.clone(), Repr::Int);
+        let l_in = init.new_temp(fn_ty.clone(), Repr::Int);
+        let l_dual = init.new_temp(fn_ty.clone(), Repr::Int);
+        let l_o1 = init.new_temp(fn_ty.clone(), Repr::Int);
+        let l_o2 = init.new_temp(fn_ty, Repr::Int);
+        init.blocks[ib0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(l_leaf),
+                    RValue::Closure {
+                        func: "lambda.leaf".into(),
+                        env: Vec::new(),
+                        env_shape: 0,
+                        kind: ClosureKind::Fresh,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(l_in),
+                    RValue::Closure {
+                        func: "ts.fnadapt.inner".into(),
+                        env: vec![Operand::Copy(Place::Local(l_leaf))],
+                        env_shape: 1,
+                        kind: ClosureKind::Adapter,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(l_dual),
+                    RValue::Closure {
+                        func: "lambda.dual2".into(),
+                        env: vec![Operand::Copy(Place::Local(l_in))],
+                        env_shape: 2,
+                        kind: ClosureKind::Fresh,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(l_o1),
+                    RValue::Closure {
+                        func: "ts.fnadapt.60".into(),
+                        env: vec![Operand::Copy(Place::Local(l_dual))],
+                        env_shape: 3,
+                        kind: ClosureKind::Adapter,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(l_o2),
+                    RValue::Closure {
+                        func: "ts.fnadapt.262".into(),
+                        env: vec![Operand::Copy(Place::Local(l_o1))],
+                        env_shape: 4,
+                        kind: ClosureKind::Adapter,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                oxc_span::Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("@g.getUnsafe".into()),
+                    RValue::Use(Operand::Copy(Place::Local(l_o2))),
+                ),
+                oxc_span::Span::default(),
+            ),
+        ]);
+        init.blocks[ib0 as usize].term = Term::Return(None);
+
+        let mut bodies = vec![leaf, a_inner, h_dual, a_outer1, a_outer2, init];
+        let mut fn_meta = BTreeMap::new();
+        let mut strings = Vec::new();
+        let hits = run_with_budget(&mut bodies, &mut envs, &mut fn_meta, &mut strings, 8, 64);
+        assert_eq!(hits, 1);
+
+        let o1_spec = bodies
+            .iter()
+            .find(|b| b.name == "ts.fnadapt.60.spec.0")
+            .expect("expected outer adapter #1 specialized even when already Callee::Lambda");
+        assert!(o1_spec.blocks[0].stmts.iter().any(|st| matches!(
+            &st.kind,
+            StmtKind::Assign(_, RValue::Call { func: Callee::Lambda { func, .. }, .. })
+                if func == "lambda.dual2.spec.0"
+        )));
+        let o2_spec = bodies
+            .iter()
+            .find(|b| b.name == "ts.fnadapt.262.spec.0")
+            .expect("expected outer adapter #2 specialized across the chain");
+        assert!(o2_spec.blocks[0].stmts.iter().any(|st| matches!(
+            &st.kind,
+            StmtKind::Assign(_, RValue::Call { func: Callee::Lambda { func, .. }, .. })
+                if func == "ts.fnadapt.60.spec.0"
+        )));
+        for b in &bodies {
+            assert!(crate::verify::verify(b).is_ok(), "verify failed on {}", b.name);
+        }
+
+        // Re-running must be a strict fixed point (no redundant no-op clones).
+        let hits_again = run_with_budget(&mut bodies, &mut envs, &mut fn_meta, &mut strings, 8, 64);
+        assert_eq!(hits_again, 0);
     }
 }

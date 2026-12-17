@@ -1214,6 +1214,925 @@ fn collect_const_global_fns<'a>(
     direct.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ConstClosureNode {
+    func: String,
+    env_shape: Option<u32>,
+    env_children: Vec<Option<u32>>,
+}
+
+struct ConstClosureForest {
+    nodes: Vec<ConstClosureNode>,
+    globals: HashMap<String, u32>,
+    global_def_body: HashMap<String, usize>,
+    mutated_env_slots: HashSet<(u32, u32)>,
+}
+
+fn env_slot_layout_matches(envs: &[Vec<EnvSlot>], read_es: u32, node_es: u32, k: usize) -> bool {
+    let Some(rs) = envs.get(read_es as usize) else {
+        return false;
+    };
+    let Some(ns) = envs.get(node_es as usize) else {
+        return false;
+    };
+    rs.len() == ns.len()
+        && k < rs.len()
+        && !rs[k].cell
+        && !ns[k].cell
+        && (0..=k).all(|i| rs[i].ll == ns[i].ll)
+}
+
+/// Builds a tree of statically constant closure allocations and their immutable
+/// non-cell closure environment chains for every single-write module global
+/// initialized in an entry/module/lazy init body (following single-write global
+/// aliases like `export const get = getUnsafe`).
+fn collect_const_global_closure_forest(
+    bodies: &[Body],
+    by_name: &HashMap<&str, u32>,
+    envs: &[Vec<EnvSlot>],
+) -> ConstClosureForest {
+    let mut write_count: HashMap<&str, u32> = HashMap::default();
+    let mut mutated_env_slots: HashSet<(u32, u32)> = HashSet::default();
+    for body in bodies {
+        if body.is_teardown {
+            continue;
+        }
+        for blk in &body.blocks {
+            for st in &blk.stmts {
+                match &st.kind {
+                    StmtKind::Assign(Place::Global(g), _) => {
+                        *write_count.entry(g.as_str()).or_insert(0) += 1;
+                    }
+                    StmtKind::Assign(
+                        Place::Field { owner: FieldOwner::Env(es), index, .. },
+                        _,
+                    ) => {
+                        mutated_env_slots.insert((*es, *index));
+                    }
+                    _ => {}
+                }
+            }
+            match &blk.term {
+                Term::Call { dest: Some(Place::Global(g)), .. }
+                | Term::Await { dest: Some(Place::Global(g)), .. } => {
+                    *write_count.entry(g.as_str()).or_insert(0) += 1;
+                }
+                Term::Call {
+                    dest: Some(Place::Field { owner: FieldOwner::Env(es), index, .. }),
+                    ..
+                }
+                | Term::Await {
+                    dest: Some(Place::Field { owner: FieldOwner::Env(es), index, .. }),
+                    ..
+                } => {
+                    mutated_env_slots.insert((*es, *index));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let passthrough_binds: HashSet<&str> = bodies
+        .iter()
+        .filter(|b| is_passthrough_bind_body(b, envs))
+        .map(|b| b.name.trim_start_matches('@'))
+        .collect();
+    let can_bypass_bind = |bind_bare: &str, target_bare: &str| -> bool {
+        let Some(&b_bid) = by_name.get(bind_bare) else { return false };
+        let Some(&t_bid) = by_name.get(target_bare) else { return false };
+        let t_body = &bodies[t_bid as usize];
+        !body_uses_env_param(t_body)
+            && body_closure_abi(&bodies[b_bid as usize]) == body_closure_abi(t_body)
+    };
+
+    let mut nodes: Vec<ConstClosureNode> = Vec::new();
+    let mut intern_map: HashMap<ConstClosureNode, u32> = HashMap::default();
+    let intern = |nodes: &mut Vec<ConstClosureNode>,
+                  intern_map: &mut HashMap<ConstClosureNode, u32>,
+                  node: ConstClosureNode|
+     -> u32 {
+        if let Some(&id) = intern_map.get(&node) {
+            return id;
+        }
+        let id = nodes.len() as u32;
+        intern_map.insert(node.clone(), id);
+        nodes.push(node);
+        id
+    };
+
+    let init_bodies: Vec<(usize, InitDefs<'_>)> = bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.is_teardown && (b.is_entry || b.is_module_init || b.lazy_init))
+        .map(|(bi, b)| (bi, InitDefs::compute(b)))
+        .collect();
+
+    let mut ret_cache: HashMap<u32, Option<String>> = HashMap::default();
+    let mut visiting: HashSet<u32> = HashSet::default();
+    let mut globals: HashMap<String, u32> = HashMap::default();
+    let mut global_def_body: HashMap<String, usize> = HashMap::default();
+
+    struct ResolveCtx<'a, 'b> {
+        bodies: &'a [Body],
+        by_name: &'a HashMap<&'a str, u32>,
+        envs: &'a [Vec<EnvSlot>],
+        write_count: &'a HashMap<&'a str, u32>,
+        mutated_env_slots: &'a HashSet<(u32, u32)>,
+        passthrough_binds: &'a HashSet<&'a str>,
+        can_bypass_bind: &'b dyn Fn(&str, &str) -> bool,
+        nodes: &'b mut Vec<ConstClosureNode>,
+        intern_map: &'b mut HashMap<ConstClosureNode, u32>,
+        ret_cache: &'b mut HashMap<u32, Option<String>>,
+        visiting: &'b mut HashSet<u32>,
+        globals: &'b HashMap<String, u32>,
+    }
+
+    fn resolve_rv_node(
+        rcx: &mut ResolveCtx<'_, '_>,
+        body: &Body,
+        defs: &InitDefs<'_>,
+        rv: &RValue,
+        depth: u8,
+        seen_locals: &mut HashSet<LocalId>,
+    ) -> Option<u32> {
+        if depth >= 8 {
+            return None;
+        }
+        match rv {
+            RValue::Closure {
+                func,
+                env,
+                env_shape,
+                kind: ClosureKind::Static | ClosureKind::Fresh | ClosureKind::Adapter,
+                ..
+            } => {
+                let bare = func.trim_start_matches('@');
+                let slots = rcx.envs.get(*env_shape as usize);
+                let mut env_children = Vec::with_capacity(env.len());
+                for (k, op) in env.iter().enumerate() {
+                    let slot_ok = slots
+                        .and_then(|s| s.get(k))
+                        .is_some_and(|s| !s.cell)
+                        && !rcx.mutated_env_slots.contains(&(*env_shape, k as u32));
+                    let child = if slot_ok {
+                        resolve_op_node(rcx, body, defs, op, depth + 1, seen_locals)
+                    } else {
+                        None
+                    };
+                    env_children.push(child);
+                }
+                if rcx.passthrough_binds.contains(bare)
+                    && env_children.len() == 1
+                    && let Some(child_id) = env_children[0]
+                {
+                    let child_func = rcx.nodes[child_id as usize].func.clone();
+                    if (rcx.can_bypass_bind)(bare, &child_func) {
+                        return Some(child_id);
+                    }
+                }
+                let node = ConstClosureNode {
+                    func: bare.to_string(),
+                    env_shape: Some(*env_shape),
+                    env_children,
+                };
+                if let Some(&id) = rcx.intern_map.get(&node) {
+                    return Some(id);
+                }
+                let id = rcx.nodes.len() as u32;
+                rcx.intern_map.insert(node.clone(), id);
+                rcx.nodes.push(node);
+                Some(id)
+            }
+            RValue::Member { func, .. } => {
+                let node = ConstClosureNode {
+                    func: func.trim_start_matches('@').to_string(),
+                    env_shape: None,
+                    env_children: Vec::new(),
+                };
+                if let Some(&id) = rcx.intern_map.get(&node) {
+                    return Some(id);
+                }
+                let id = rcx.nodes.len() as u32;
+                rcx.intern_map.insert(node.clone(), id);
+                rcx.nodes.push(node);
+                Some(id)
+            }
+            RValue::Call {
+                func: Callee::Static(c) | Callee::Lambda { func: c, .. },
+                ..
+            } => {
+                let &cid = rcx.by_name.get(c.trim_start_matches('@'))?;
+                let func = unique_returned_closure_rec(
+                    rcx.bodies,
+                    rcx.by_name,
+                    cid,
+                    0,
+                    rcx.ret_cache,
+                    rcx.visiting,
+                )?;
+                let node = ConstClosureNode { func, env_shape: None, env_children: Vec::new() };
+                if let Some(&id) = rcx.intern_map.get(&node) {
+                    return Some(id);
+                }
+                let id = rcx.nodes.len() as u32;
+                rcx.intern_map.insert(node.clone(), id);
+                rcx.nodes.push(node);
+                Some(id)
+            }
+            RValue::Load(Place::Global(src_g)) => {
+                (rcx.write_count.get(src_g.as_str()).copied() == Some(1))
+                    .then(|| rcx.globals.get(src_g).copied())
+                    .flatten()
+            }
+            RValue::Use(op) => resolve_op_node(rcx, body, defs, op, depth + 1, seen_locals),
+            RValue::Load(Place::Local(l)) => resolve_local_node(rcx, body, defs, *l, depth + 1, seen_locals),
+            _ => None,
+        }
+    }
+
+    fn resolve_op_node(
+        rcx: &mut ResolveCtx<'_, '_>,
+        body: &Body,
+        defs: &InitDefs<'_>,
+        op: &Operand,
+        depth: u8,
+        seen_locals: &mut HashSet<LocalId>,
+    ) -> Option<u32> {
+        if depth >= 8 {
+            return None;
+        }
+        let r = defs.resolve_copy(body, op.clone());
+        match r {
+            Operand::Copy(Place::Global(src_g)) | Operand::Move(Place::Global(src_g)) => {
+                (rcx.write_count.get(src_g.as_str()).copied() == Some(1))
+                    .then(|| rcx.globals.get(&src_g).copied())
+                    .flatten()
+            }
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                resolve_local_node(rcx, body, defs, l, depth, seen_locals)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_local_node(
+        rcx: &mut ResolveCtx<'_, '_>,
+        body: &Body,
+        defs: &InitDefs<'_>,
+        l: LocalId,
+        depth: u8,
+        seen_locals: &mut HashSet<LocalId>,
+    ) -> Option<u32> {
+        if depth >= 8 || !seen_locals.insert(l) {
+            return None;
+        }
+        let li = l as usize;
+        let res = if li < defs.stmt_defs.len() && defs.stmt_defs[li] == 1 && defs.term_defs[li] == 0
+        {
+            if let Some((db, di)) = defs.stmt_loc[li]
+                && let StmtKind::Assign(Place::Local(_), rv) =
+                    &body.blocks[db as usize].stmts[di].kind
+            {
+                resolve_rv_node(rcx, body, defs, rv, depth, seen_locals)
+            } else {
+                None
+            }
+        } else if li < defs.stmt_defs.len()
+            && defs.stmt_defs[li] == 0
+            && defs.term_defs[li] == 1
+            && let Some(Callee::Static(c) | Callee::Lambda { func: c, .. }) = defs.term_callee[li]
+        {
+            rcx.by_name.get(c.trim_start_matches('@')).and_then(|&cid| {
+                let func = unique_returned_closure_rec(
+                    rcx.bodies,
+                    rcx.by_name,
+                    cid,
+                    0,
+                    rcx.ret_cache,
+                    rcx.visiting,
+                )?;
+                let node = ConstClosureNode { func, env_shape: None, env_children: Vec::new() };
+                if let Some(&id) = rcx.intern_map.get(&node) {
+                    return Some(id);
+                }
+                let id = rcx.nodes.len() as u32;
+                rcx.intern_map.insert(node.clone(), id);
+                rcx.nodes.push(node);
+                Some(id)
+            })
+        } else {
+            None
+        };
+        seen_locals.remove(&l);
+        res
+    }
+
+    for _ in 0..8 {
+        let mut updates: Vec<(String, u32, usize)> = Vec::new();
+        for (bi, defs) in &init_bodies {
+            let body = &bodies[*bi];
+            for blk in &body.blocks {
+                for st in &blk.stmts {
+                    let StmtKind::Assign(Place::Global(g), rv) = &st.kind else { continue };
+                    if write_count.get(g.as_str()).copied() != Some(1) {
+                        continue;
+                    }
+                    let mut seen_locals = HashSet::default();
+                    let mut rcx = ResolveCtx {
+                        bodies,
+                        by_name,
+                        envs,
+                        write_count: &write_count,
+                        mutated_env_slots: &mutated_env_slots,
+                        passthrough_binds: &passthrough_binds,
+                        can_bypass_bind: &can_bypass_bind,
+                        nodes: &mut nodes,
+                        intern_map: &mut intern_map,
+                        ret_cache: &mut ret_cache,
+                        visiting: &mut visiting,
+                        globals: &globals,
+                    };
+                    if let Some(nid) = resolve_rv_node(&mut rcx, body, defs, rv, 0, &mut seen_locals)
+                        && globals.get(g) != Some(&nid)
+                    {
+                        updates.push((g.clone(), nid, *bi));
+                    }
+                }
+                if let Term::Call {
+                    func: Callee::Static(c) | Callee::Lambda { func: c, .. },
+                    dest: Some(Place::Global(g)),
+                    ..
+                } = &blk.term
+                    && write_count.get(g.as_str()).copied() == Some(1)
+                    && let Some(&cid) = by_name.get(c.trim_start_matches('@'))
+                    && let Some(func) = unique_returned_closure_rec(
+                        bodies,
+                        by_name,
+                        cid,
+                        0,
+                        &mut ret_cache,
+                        &mut visiting,
+                    )
+                {
+                    let nid = intern(
+                        &mut nodes,
+                        &mut intern_map,
+                        ConstClosureNode { func, env_shape: None, env_children: Vec::new() },
+                    );
+                    if globals.get(g) != Some(&nid) {
+                        updates.push((g.clone(), nid, *bi));
+                    }
+                }
+            }
+        }
+        if updates.is_empty() {
+            break;
+        }
+        for (g, nid, bi) in updates {
+            global_def_body.entry(g.clone()).or_insert(bi);
+            globals.insert(g, nid);
+        }
+    }
+
+    ConstClosureForest { nodes, globals, global_def_body, mutated_env_slots }
+}
+
+fn target_abi_ctx(
+    bodies: &[Body],
+    by_name: &HashMap<&str, u32>,
+    ctx: &DevirtCtx<'_>,
+    bare: &str,
+) -> Option<ClosureAbi> {
+    if let Some(&bid) = by_name.get(bare) {
+        return body_closure_abi(&bodies[bid as usize]);
+    }
+    if let Some(key) = bare.strip_prefix("ts.").and_then(|s| s.strip_suffix(".thunk"))
+        && ctx.fn_thunks.contains(key)
+        && let Some(sig) = ctx.analysis.fns.get(key)
+    {
+        let mut params = Vec::with_capacity(sig.params.len() + 3);
+        params.push("ptr");
+        if sig.receiver.is_some() {
+            params.push("ptr");
+        }
+        for ty in &sig.params {
+            params.push(if ty.is_num() { "double" } else { ty.ll() });
+        }
+        params.push("i64");
+        let ret_ty = sig.call_result();
+        let ret = if ret_ty.is_num() { "double" } else { ret_ty.ll_ret() };
+        return Some(ClosureAbi { params, ret });
+    }
+    None
+}
+
+fn call_abi_ctx(
+    body: &Body,
+    ctx: &DevirtCtx<'_>,
+    args: &[Operand],
+    dest: Option<&Place>,
+) -> Option<ClosureAbi> {
+    if args.is_empty() {
+        return None;
+    }
+    let place_ll = |place: &Place| -> Option<&'static str> {
+        match place {
+            Place::Local(l) => {
+                let d = body.locals.get(*l as usize)?;
+                Some(if d.boxed { "ptr" } else { d.ty.ll_repr(d.repr) })
+            }
+            Place::Cell(l) => {
+                let d = body.locals.get(*l as usize)?;
+                Some(d.ty.ll_repr(d.repr))
+            }
+            Place::Field { owner, index, .. } => match owner {
+                FieldOwner::Class(c) => {
+                    let info = ctx.analysis.classes.get(c)?;
+                    match info.fields.get(*index as usize) {
+                        Some(f) => Some(f.ty.ll_held(f.repr)),
+                        None if *index < info.fields.len() as u32 + info.presence_words => Some("i32"),
+                        None => Some("ptr"),
+                    }
+                }
+                FieldOwner::Shape(i) | FieldOwner::Tuple(i) => {
+                    let sh = ctx.analysis.shapes.get(*i as usize)?;
+                    sh.fields.get(*index as usize).map(|f| f.ty.ll_held(f.repr))
+                }
+                FieldOwner::Env(e) => {
+                    ctx.envs.get(*e as usize)?.get(*index as usize).map(|s| s.ll)
+                }
+                _ => None,
+            },
+            Place::Index { base, .. } => match body.locals.get(*base as usize)?.ty.inner() {
+                Ty::Array(e) => Some(e.ll_repr(ctx.analysis.elem_repr(e))),
+                Ty::TypedArray(p) if p.is_big() => Some("ptr"),
+                Ty::TypedArray(p) => Some(p.store_repr().ll()),
+                _ => Some("ptr"),
+            },
+            Place::Global(g) => ctx.global_types.get(g).map(Ty::ll),
+        }
+    };
+    let operand_ll = |op: &Operand| -> Option<&'static str> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => place_ll(p),
+            Operand::Const(c) => Some(match c {
+                Const::Int(_) | Const::FrameSize(_) => "i64",
+                Const::F64(_) => "double",
+                Const::Bool(_) => "i1",
+                Const::Str(_)
+                | Const::Null
+                | Const::Undef
+                | Const::FnRef(_)
+                | Const::Global(_)
+                | Const::ElemOps(_)
+                | Const::ValueOps(_)
+                | Const::CloneOf(_)
+                | Const::ShareOf(_)
+                | Const::PublishOf(_)
+                | Const::AnyOps(_)
+                | Const::BigIntSlot(_)
+                | Const::IntlSlot(_) => "ptr",
+            }),
+        }
+    };
+    let mut params = Vec::with_capacity(args.len() + 1);
+    params.push("ptr");
+    let last = args.len() - 1;
+    for (i, arg) in args.iter().enumerate() {
+        let ll = operand_ll(arg)?;
+        let want = if i == last {
+            "i64"
+        } else if ll == "i64" {
+            "double"
+        } else if ll == "void" {
+            "ptr"
+        } else {
+            ll
+        };
+        params.push(want);
+    }
+    let ret = match dest {
+        Some(p) => {
+            let ty = match p {
+                Place::Local(l) | Place::Cell(l) => body.locals.get(*l as usize)?.ty.clone(),
+                Place::Field { owner, index, .. } => match owner {
+                    FieldOwner::Class(c) => {
+                        ctx.analysis.classes.get(c)?.fields.get(*index as usize)?.ty.clone()
+                    }
+                    FieldOwner::Shape(i) | FieldOwner::Tuple(i) => {
+                        ctx.analysis.shapes.get(*i as usize)?.fields.get(*index as usize)?.ty.clone()
+                    }
+                    FieldOwner::Env(e) => ctx.envs.get(*e as usize)?.get(*index as usize)?.ty.clone(),
+                    _ => return None,
+                },
+                Place::Global(g) => ctx.global_types.get(g)?.clone(),
+                Place::Index { base, .. } => match body.locals.get(*base as usize)?.ty.inner() {
+                    Ty::Array(e) | Ty::Dict(e) => (**e).clone(),
+                    Ty::TypedArray(_) => Ty::Num,
+                    Ty::Str | Ty::StrLit(_) | Ty::StrSet(_) => Ty::Str,
+                    _ => return None,
+                },
+            };
+            if ty.is_num() { "double" } else { ty.ll_ret() }
+        }
+        None => "void",
+    };
+    Some(ClosureAbi { params, ret })
+}
+
+/// Propagates constant global closure trees through inlined closure-env load
+/// chains (`g.get -> env[0] -> env[0] -> ...`), folding stale `branch_on_code`
+/// guards and devirtualising (or upgrading to `.spec.`) nested calls whose
+/// runtime closure identity is statically fixed by the global's init tree.
+fn propagate_const_global_closure_trees(bodies: &mut [Body], ctx: &DevirtCtx<'_>) -> Vec<usize> {
+    let mut hits = vec![0usize; bodies.len()];
+    let (forest, planned_edits) = {
+        let by_name: HashMap<&str, u32> = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.name.trim_start_matches('@'), i as u32))
+            .collect();
+        let forest = collect_const_global_closure_forest(bodies, &by_name, ctx.envs);
+        if forest.globals.is_empty() {
+            return hits;
+        }
+
+        struct TreeBodyEdits {
+            call_rewrites: Vec<(CallLoc, String)>,
+            bool_folds: Vec<(BlockId, usize, bool)>,
+            if_folds: Vec<(BlockId, BlockId)>,
+        }
+
+        let mut all_edits: Vec<Option<TreeBodyEdits>> = Vec::with_capacity(bodies.len());
+        for (bi, body) in bodies.iter().enumerate() {
+            if body.is_teardown || body.blocks.is_empty() {
+                all_edits.push(None);
+                continue;
+            }
+            let reads_const_global = body.blocks.iter().any(|blk| {
+                blk.stmts.iter().any(|st| match &st.kind {
+                    StmtKind::Assign(_, RValue::Load(Place::Global(g)))
+                    | StmtKind::Assign(
+                        _,
+                        RValue::Use(Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g))),
+                    ) => forest.globals.contains_key(g),
+                    _ => false,
+                })
+            });
+            if !reads_const_global {
+                all_edits.push(None);
+                continue;
+            }
+
+            let defs = InitDefs::compute(body);
+            let n = body.locals.len();
+            let mut local_node: Vec<Option<u32>> = vec![None; n];
+            let mut local_env_of: Vec<Option<u32>> = vec![None; n];
+            let mut local_code_of: Vec<Option<u32>> = vec![None; n];
+
+            for _ in 0..16 {
+                let mut grew = false;
+                for l in 0..n {
+                    if defs.stmt_defs[l] != 1 || defs.term_defs[l] != 0 {
+                        continue;
+                    }
+                    let d = &body.locals[l];
+                    if d.boxed || d.cell {
+                        continue;
+                    }
+                    let Some((bb, si)) = defs.stmt_loc[l] else { continue };
+                    let StmtKind::Assign(Place::Local(_), rv) =
+                        &body.blocks[bb as usize].stmts[si].kind
+                    else {
+                        continue;
+                    };
+                    match rv {
+                        RValue::Load(Place::Global(g))
+                        | RValue::Use(
+                            Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)),
+                        ) => {
+                            if forest.global_def_body.get(g) != Some(&bi)
+                                && let Some(&nid) = forest.globals.get(g)
+                                && local_node[l] != Some(nid)
+                            {
+                                local_node[l] = Some(nid);
+                                grew = true;
+                            }
+                        }
+                        RValue::Use(
+                            Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
+                        )
+                        | RValue::Load(Place::Local(src)) => {
+                            let si_l = *src as usize;
+                            if si_l < n {
+                                if let Some(nid) = local_node[si_l]
+                                    && local_node[l] != Some(nid)
+                                {
+                                    local_node[l] = Some(nid);
+                                    grew = true;
+                                }
+                                if let Some(nid) = local_env_of[si_l]
+                                    && local_env_of[l] != Some(nid)
+                                {
+                                    local_env_of[l] = Some(nid);
+                                    grew = true;
+                                }
+                                if let Some(nid) = local_code_of[si_l]
+                                    && local_code_of[l] != Some(nid)
+                                {
+                                    local_code_of[l] = Some(nid);
+                                    grew = true;
+                                }
+                            }
+                        }
+                        RValue::Load(Place::Field {
+                            base,
+                            index: 1,
+                            owner: FieldOwner::Closure,
+                        }) => {
+                            if let Some(nid) = local_node.get(*base as usize).copied().flatten()
+                                && local_env_of[l] != Some(nid)
+                            {
+                                local_env_of[l] = Some(nid);
+                                grew = true;
+                            }
+                        }
+                        RValue::Load(Place::Field {
+                            base,
+                            index: 0,
+                            owner: FieldOwner::Closure,
+                        }) => {
+                            if let Some(nid) = local_node.get(*base as usize).copied().flatten()
+                                && local_code_of[l] != Some(nid)
+                            {
+                                local_code_of[l] = Some(nid);
+                                grew = true;
+                            }
+                        }
+                        RValue::Load(Place::Field {
+                            base,
+                            index: k,
+                            owner: FieldOwner::Env(read_es),
+                        }) => {
+                            if let Some(nid) = local_env_of.get(*base as usize).copied().flatten()
+                                && !forest.mutated_env_slots.contains(&(*read_es, *k))
+                            {
+                                let node = &forest.nodes[nid as usize];
+                                if let Some(node_es) = node.env_shape
+                                    && !forest.mutated_env_slots.contains(&(node_es, *k))
+                                    && env_slot_layout_matches(
+                                        ctx.envs,
+                                        *read_es,
+                                        node_es,
+                                        *k as usize,
+                                    )
+                                    && let Some(Some(child_nid)) = node.env_children.get(*k as usize)
+                                    && local_node[l] != Some(*child_nid)
+                                {
+                                    local_node[l] = Some(*child_nid);
+                                    grew = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+
+            let resolve_op_nid = |op: &Operand| -> Option<u32> {
+                match op {
+                    Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                        local_node.get(*l as usize).copied().flatten()
+                    }
+                    Operand::Copy(Place::Global(g)) | Operand::Move(Place::Global(g)) => {
+                        (forest.global_def_body.get(g) != Some(&bi))
+                            .then(|| forest.globals.get(g).copied())
+                            .flatten()
+                    }
+                    _ => None,
+                }
+            };
+
+            let mut call_rewrites: Vec<(CallLoc, String)> = Vec::new();
+            let mut bool_folds: Vec<(BlockId, usize, bool)> = Vec::new();
+            let mut const_bools: HashMap<LocalId, bool> = HashMap::default();
+
+            let check_callee = |callee: &Callee,
+                                args: &[Operand],
+                                dest: Option<&Place>|
+             -> Option<String> {
+                match callee {
+                    Callee::Closure(op) => {
+                        let nid = resolve_op_nid(op)?;
+                        let bare = &forest.nodes[nid as usize].func;
+                        let call_abi = call_abi_ctx(body, ctx, args, dest)?;
+                        let tgt_abi = target_abi_ctx(bodies, &by_name, ctx, bare)?;
+                        (tgt_abi == call_abi).then(|| bare.clone())
+                    }
+                    Callee::Lambda { func: old_func, closure: op } => {
+                        let nid = resolve_op_nid(op)?;
+                        let bare = &forest.nodes[nid as usize].func;
+                        if old_func.trim_start_matches('@') == bare.as_str() {
+                            return None;
+                        }
+                        let call_abi = call_abi_ctx(body, ctx, args, dest)?;
+                        let tgt_abi = target_abi_ctx(bodies, &by_name, ctx, bare)?;
+                        (tgt_abi == call_abi).then(|| bare.clone())
+                    }
+                    _ => None,
+                }
+            };
+
+            for (blk_i, blk) in body.blocks.iter().enumerate() {
+                let bb = blk_i as BlockId;
+                for (si, st) in blk.stmts.iter().enumerate() {
+                    match &st.kind {
+                        StmtKind::Assign(dest, RValue::Call { func, args }) => {
+                            if let Some(target) = check_callee(func, args, Some(dest)) {
+                                call_rewrites.push((CallLoc::Stmt(bb, si), target));
+                            }
+                        }
+                        StmtKind::Eval(RValue::Call { func, args }) => {
+                            if let Some(target) = check_callee(func, args, None) {
+                                call_rewrites.push((CallLoc::Stmt(bb, si), target));
+                            }
+                        }
+                        StmtKind::Assign(
+                            Place::Local(dst),
+                            RValue::Binary(op @ (BinOp::Eq | BinOp::Ne), lhs, rhs),
+                        ) => {
+                            let check_pair = |a: &Operand, b: &Operand| -> Option<bool> {
+                                let (Operand::Copy(Place::Local(cl)) | Operand::Move(Place::Local(cl))) =
+                                    defs.resolve_copy(body, a.clone())
+                                else {
+                                    return None;
+                                };
+                                let nid = local_code_of.get(cl as usize).copied().flatten()?;
+                                let Operand::Const(Const::FnRef(target)) = b else {
+                                    return None;
+                                };
+                                let eq = forest.nodes[nid as usize].func.trim_start_matches('@')
+                                    == target.trim_start_matches('@');
+                                Some(if *op == BinOp::Eq { eq } else { !eq })
+                            };
+                            if let Some(val) = check_pair(lhs, rhs).or_else(|| check_pair(rhs, lhs))
+                            {
+                                bool_folds.push((bb, si, val));
+                                let di = *dst as usize;
+                                if di < n && defs.stmt_defs[di] == 1 && defs.term_defs[di] == 0 {
+                                    const_bools.insert(*dst, val);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Term::Call { func, args, dest, .. } = &blk.term
+                    && let Some(target) = check_callee(func, args, dest.as_ref())
+                {
+                    call_rewrites.push((CallLoc::Term(bb), target));
+                }
+            }
+
+            let mut if_folds: Vec<(BlockId, BlockId)> = Vec::new();
+            if !const_bools.is_empty() {
+                for (blk_i, blk) in body.blocks.iter().enumerate() {
+                    if let Term::If { cond, then, else_ } = &blk.term {
+                        let resolved = defs.resolve_copy(body, cond.clone());
+                        let bval = match resolved {
+                            Operand::Const(Const::Bool(v)) => Some(v),
+                            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => {
+                                const_bools.get(&l).copied()
+                            }
+                            _ => None,
+                        };
+                        if let Some(v) = bval {
+                            if_folds.push((blk_i as BlockId, if v { *then } else { *else_ }));
+                        }
+                    }
+                }
+            }
+
+            if call_rewrites.is_empty() && bool_folds.is_empty() && if_folds.is_empty() {
+                all_edits.push(None);
+            } else {
+                all_edits.push(Some(TreeBodyEdits { call_rewrites, bool_folds, if_folds }));
+            }
+        }
+        (forest, all_edits)
+    };
+    let _ = forest;
+
+    for (bi, edits_opt) in planned_edits.into_iter().enumerate() {
+        let Some(edits) = edits_opt else { continue };
+        let body = &mut bodies[bi];
+        for (loc, target) in edits.call_rewrites {
+            match loc {
+                CallLoc::Stmt(bb, si) => match &mut body.blocks[bb as usize].stmts[si].kind {
+                    StmtKind::Assign(_, RValue::Call { func, .. })
+                    | StmtKind::Eval(RValue::Call { func, .. }) => match func {
+                        Callee::Closure(op) => {
+                            let clo = op.clone();
+                            *func = Callee::Lambda { func: target, closure: clo };
+                            hits[bi] += 1;
+                        }
+                        Callee::Lambda { func: f, .. } => {
+                            *f = target;
+                            hits[bi] += 1;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                },
+                CallLoc::Term(bb) => {
+                    if let Term::Call { func, .. } = &mut body.blocks[bb as usize].term {
+                        match func {
+                            Callee::Closure(op) => {
+                                let clo = op.clone();
+                                *func = Callee::Lambda { func: target, closure: clo };
+                                hits[bi] += 1;
+                            }
+                            Callee::Lambda { func: f, .. } => {
+                                *f = target;
+                                hits[bi] += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        for (bb, si, val) in edits.bool_folds {
+            if let StmtKind::Assign(_, rv) = &mut body.blocks[bb as usize].stmts[si].kind {
+                *rv = RValue::Use(Operand::Const(Const::Bool(val)));
+            }
+        }
+        if !edits.if_folds.is_empty() {
+            let mut promoted_hot: Vec<BlockId> = Vec::new();
+            for (bb, target) in edits.if_folds {
+                if !body.blocks[bb as usize].unlikely {
+                    promoted_hot.push(target);
+                }
+                body.blocks[bb as usize].term = Term::Goto(target);
+                hits[bi] += 1;
+            }
+            crate::mir::clear_unreachable(body);
+            if !promoted_hot.is_empty() {
+                let preds = body.predecessors();
+                let mut promoted: HashSet<BlockId> = HashSet::default();
+                let mut work: Vec<BlockId> = Vec::new();
+                for start in promoted_hot {
+                    if (start as usize) < body.blocks.len()
+                        && !body.blocks[start as usize].catches
+                        && promoted.insert(start)
+                    {
+                        body.blocks[start as usize].unlikely = false;
+                        work.push(start);
+                    }
+                }
+                while let Some(cur) = work.pop() {
+                    let mut nexts: Vec<(BlockId, bool)> = Vec::new();
+                    match &body.blocks[cur as usize].term {
+                        Term::Goto(t) => nexts.push((*t, true)),
+                        Term::Call { ret, .. } => nexts.push((*ret, true)),
+                        Term::If { then, else_, .. } => {
+                            let tu = body.blocks.get(*then as usize).is_some_and(|b| b.unlikely);
+                            let eu = body.blocks.get(*else_ as usize).is_some_and(|b| b.unlikely);
+                            if tu == eu {
+                                nexts.push((*then, tu));
+                                nexts.push((*else_, eu));
+                            }
+                        }
+                        _ => {}
+                    }
+                    for (nb, clear_unlikely) in nexts {
+                        if (nb as usize) >= body.blocks.len()
+                            || body.blocks[nb as usize].catches
+                            || promoted.contains(&nb)
+                        {
+                            continue;
+                        }
+                        if preds.get(&nb).is_some_and(|ps| {
+                            !ps.is_empty() && ps.iter().all(|p| promoted.contains(p))
+                        }) {
+                            if clear_unlikely {
+                                body.blocks[nb as usize].unlikely = false;
+                            }
+                            promoted.insert(nb);
+                            work.push(nb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    hits
+}
+
 struct PointsTo<'a> {
     ctx: &'a DevirtCtx<'a>,
     bodies: &'a [Body],
@@ -3106,6 +4025,9 @@ pub fn run_whole_program(
         return Vec::new();
     }
     let mut total_hits = devirt_bound_bodies(bodies, ctx.witnesses);
+    for (h, t) in total_hits.iter_mut().zip(propagate_const_global_closure_trees(bodies, ctx)) {
+        *h += t;
+    }
     if !bodies.iter().any(has_closure_call) {
         return total_hits;
     }
@@ -4871,6 +5793,261 @@ mod tests {
         ));
         assert!(matches!(
             &bodies[3].blocks[1].term,
+            Term::Call { func: Callee::Lambda { func, .. }, .. } if func == "ts.fnadapt.261.spec.1"
+        ));
+    }
+
+    #[test]
+    fn const_global_closure_tree_folds_stale_guard_and_devirtualizes_nested_env_call() {
+        use crate::ty::FunctionKind;
+
+        let fty = Ty::Fn(Arc::new(FnTy::new(vec![Ty::Num], Ty::Num)));
+
+        // Leaf target `ts.fnadapt.261.spec.1(env, x, argc) -> number`
+        let mut inner_spec = Body::new("ts.fnadapt.261.spec.1".into(), (Ty::Num, Repr::F64));
+        inner_spec.env_shape = Some(0);
+        let p_env = inner_spec.new_local(Ty::Undef, Repr::F64, None);
+        let p_x = inner_spec.new_local(Ty::Num, Repr::F64, None);
+        let p_argc = inner_spec.new_local(Ty::Num, Repr::Int, None);
+        inner_spec.params.extend([p_env, p_x, p_argc]);
+        inner_spec.argc = Some(p_argc);
+        let b0 = inner_spec.new_block();
+        inner_spec.blocks[b0 as usize].term = Term::Return(Some(Operand::Copy(Place::Local(p_x))));
+
+        // Init body 1: builds `g.getUnsafe = fnadapt.262[fnadapt.60[lambda.18710.spec.1[ts.fnadapt.261.spec.1]]]`
+        // Notice `lambda.18710.spec.1` uses specialized env shape `2`, while the inlined caller reads
+        // through the original env shape `1` (identical slot layout).
+        let mut init1 = Body::new("ts.init.g.2.55".into(), (Ty::Void, Repr::Int));
+        init1.is_module_init = true;
+        let l_inner = init1.new_local(fty.clone(), Repr::F64, None);
+        let l_dual = init1.new_local(fty.clone(), Repr::F64, None);
+        let l_a60 = init1.new_local(fty.clone(), Repr::F64, None);
+        let l_a262 = init1.new_local(fty.clone(), Repr::F64, None);
+        let i1b0 = init1.new_block();
+        init1.blocks[i1b0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(l_inner),
+                    RValue::Closure {
+                        func: "ts.fnadapt.261.spec.1".into(),
+                        env: Vec::new(),
+                        env_shape: 0,
+                        kind: ClosureKind::Adapter,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(l_dual),
+                    RValue::Closure {
+                        func: "lambda.18710.spec.1".into(),
+                        env: vec![Operand::Copy(Place::Local(l_inner))],
+                        env_shape: 2,
+                        kind: ClosureKind::Fresh,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(l_a60),
+                    RValue::Closure {
+                        func: "ts.fnadapt.60".into(),
+                        env: vec![Operand::Copy(Place::Local(l_dual))],
+                        env_shape: 1,
+                        kind: ClosureKind::Adapter,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(l_a262),
+                    RValue::Closure {
+                        func: "ts.fnadapt.262".into(),
+                        env: vec![Operand::Copy(Place::Local(l_a60))],
+                        env_shape: 1,
+                        kind: ClosureKind::Adapter,
+                        function_kind: FunctionKind::NonConstructor,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("@g.getUnsafe".into()),
+                    RValue::Use(Operand::Copy(Place::Local(l_a262))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        init1.blocks[i1b0 as usize].term = Term::Return(None);
+
+        // Init body 2: `g.get = g.getUnsafe`
+        let mut init2 = Body::new("ts.init.g.2.56".into(), (Ty::Void, Repr::Int));
+        init2.is_module_init = true;
+        let l_tmp = init2.new_local(fty.clone(), Repr::F64, None);
+        let i2b0 = init2.new_block();
+        init2.blocks[i2b0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(Place::Local(l_tmp), RValue::Load(Place::Global("@g.getUnsafe".into()))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Global("@g.get".into()),
+                    RValue::Use(Operand::Copy(Place::Local(l_tmp))),
+                ),
+                Span::default(),
+            ),
+        ]);
+        init2.blocks[i2b0 as usize].term = Term::Return(None);
+
+        // Caller (`lambda.18891` after Pass-1 inlined `ts.fnadapt.262 -> ts.fnadapt.60 -> lambda.18710`):
+        // loads `@g.get`, guards `_a60.code == ts.bind.25` (with `unlikely` fallback), and in fallback
+        // loads `_a60.env[0].env[0]` (through old env_shape `1`) and calls it via `Callee::Closure`.
+        let mut caller = Body::new("lambda.18891".into(), (Ty::Num, Repr::F64));
+        let cx = caller.new_local(Ty::Num, Repr::F64, None);
+        let cg = caller.new_local(fty.clone(), Repr::F64, None);
+        let ce262 = caller.new_local(Ty::Undef, Repr::F64, None);
+        let ca60 = caller.new_local(fty.clone(), Repr::F64, None);
+        let ccode = caller.new_local(Ty::Undef, Repr::F64, None);
+        let cmatch = caller.new_local(Ty::Bool, Repr::Int, None);
+        let ce60 = caller.new_local(Ty::Undef, Repr::F64, None);
+        let cdual = caller.new_local(fty.clone(), Repr::F64, None);
+        let cedual = caller.new_local(Ty::Undef, Repr::F64, None);
+        let cbody = caller.new_local(fty.clone(), Repr::F64, None);
+        let cres = caller.new_local(Ty::Num, Repr::F64, None);
+        caller.params.push(cx);
+        let cb_entry = caller.new_block();
+        let cb_bind = caller.new_block();
+        let cb_fallback = caller.new_block();
+        let cb_join = caller.new_block();
+        caller.blocks[cb_fallback as usize].unlikely = true;
+        caller.blocks[cb_entry as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(Place::Local(cg), RValue::Load(Place::Global("@g.get".into()))),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ce262),
+                    RValue::Load(Place::Field { base: cg, index: 1, owner: FieldOwner::Closure }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ca60),
+                    RValue::Load(Place::Field { base: ce262, index: 0, owner: FieldOwner::Env(1) }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ccode),
+                    RValue::Load(Place::Field { base: ca60, index: 0, owner: FieldOwner::Closure }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cmatch),
+                    RValue::Binary(
+                        BinOp::Eq,
+                        Operand::Copy(Place::Local(ccode)),
+                        Operand::Const(Const::FnRef("ts.bind.25.0.156821".into())),
+                    ),
+                ),
+                Span::default(),
+            ),
+        ]);
+        caller.blocks[cb_entry as usize].term = Term::If {
+            cond: Operand::Copy(Place::Local(cmatch)),
+            then: cb_bind,
+            else_: cb_fallback,
+        };
+        caller.blocks[cb_bind as usize].term = Term::Call {
+            func: Callee::Closure(Operand::Copy(Place::Local(ca60))),
+            args: vec![Operand::Copy(Place::Local(cx)), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(cres)),
+            ret: cb_join,
+            unwind: None,
+        };
+        caller.blocks[cb_fallback as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(ce60),
+                    RValue::Load(Place::Field { base: ca60, index: 1, owner: FieldOwner::Closure }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cdual),
+                    RValue::Load(Place::Field { base: ce60, index: 0, owner: FieldOwner::Env(1) }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cedual),
+                    RValue::Load(Place::Field { base: cdual, index: 1, owner: FieldOwner::Closure }),
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cbody),
+                    RValue::Load(Place::Field { base: cedual, index: 0, owner: FieldOwner::Env(1) }),
+                ),
+                Span::default(),
+            ),
+        ]);
+        caller.blocks[cb_fallback as usize].term = Term::Call {
+            func: Callee::Closure(Operand::Copy(Place::Local(cbody))),
+            args: vec![Operand::Copy(Place::Local(cx)), Operand::Const(Const::Int(1))],
+            dest: Some(Place::Local(cres)),
+            ret: cb_join,
+            unwind: None,
+        };
+        caller.blocks[cb_join as usize].term = Term::Return(Some(Operand::Copy(Place::Local(cres))));
+
+        let mut bodies = vec![init1, init2, caller, inner_spec];
+        let analysis = Analysis::default();
+        let witnesses = BTreeMap::new();
+        let envs = vec![
+            Vec::new(),
+            vec![EnvSlot { ll: "ptr", ty: fty.clone(), cell: false }],
+            vec![EnvSlot { ll: "ptr", ty: fty.clone(), cell: false }],
+        ];
+        let fn_thunks = BTreeSet::new();
+        let mut global_types = HashMap::default();
+        global_types.insert("@g.getUnsafe".into(), fty.clone());
+        global_types.insert("@g.get".into(), fty);
+        let ctx = DevirtCtx {
+            analysis: &analysis,
+            witnesses: &witnesses,
+            envs: &envs,
+            fn_thunks: &fn_thunks,
+            global_types: &global_types,
+        };
+
+        let hits = run_whole_program(&mut bodies, &ctx, false);
+        assert!(hits[2] >= 2);
+        let out = &bodies[2];
+        assert!(crate::verify::verify(out).is_ok());
+        // Stale `ts.bind.25` guard folded to unconditional `Goto(cb_fallback)` and `cb_bind` was pruned.
+        assert!(matches!(out.blocks[0].term, Term::Goto(t) if t == cb_fallback));
+        assert!(matches!(out.blocks[cb_bind as usize].term, Term::Unreachable));
+        // `cb_fallback` is now hot (`unlikely == false`) and calls `ts.fnadapt.261.spec.1` directly!
+        assert!(!out.blocks[cb_fallback as usize].unlikely);
+        assert!(matches!(
+            &out.blocks[cb_fallback as usize].term,
             Term::Call { func: Callee::Lambda { func, .. }, .. } if func == "ts.fnadapt.261.spec.1"
         ));
     }

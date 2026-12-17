@@ -3306,6 +3306,14 @@ struct ElideCtx<'a> {
     direct_witness_index: &'a HashMap<(u32, crate::ty::Ty), String>,
     classes: &'a HashMap<String, crate::infer::ClassInfo>,
     widened_or_twin: &'a HashSet<u32>,
+    /// Every shape involved in widening (either narrow or widened target) or
+    /// sharing a physical layout with another shape (`layout_twins`). Shapes
+    /// outside this set are guaranteed `inline_desc_ids` in `emit.rs`, so
+    /// `DescIs(iface, Exact(Ty::Shape(s)), tag=0)` takes the plain-only path.
+    widened_any: &'a HashSet<u32>,
+    /// Non-polymorphic, non-native classes guaranteed `inline_desc_ids` with a
+    /// unique layout id in `emit.rs`.
+    inline_exact_classes: &'a HashSet<String>,
     aliased_views: &'a std::collections::BTreeSet<u32>,
     shapes: &'a [crate::infer::Shape],
     unbox_views: &'a HashMap<String, UnboxViewInfo>,
@@ -6581,7 +6589,12 @@ fn elide_iface_value(
     }
 
     let mut widened_or_twin: HashSet<u32> = HashSet::default();
+    let mut widened_any: HashSet<u32> = HashSet::default();
     for (&narrow, widers) in &a.widened {
+        widened_any.insert(narrow);
+        for &w in widers.iter() {
+            widened_any.insert(w);
+        }
         if widers.iter().any(|&w| w != narrow) {
             widened_or_twin.insert(narrow);
         }
@@ -6590,8 +6603,20 @@ fn elide_iface_value(
         let s = idx as u32;
         if twins.iter().any(|&t| t != s) {
             widened_or_twin.insert(s);
+            widened_any.insert(s);
         }
     }
+    let inline_exact_classes: HashSet<String> = a
+        .classes
+        .iter()
+        .filter(|(c, ci)| {
+            !ci.polymorphic
+                && ci.native.is_none()
+                && !a.unbuilt_classes.contains(c.as_str())
+                && crate::infer::Infer::native_of(a, c.as_str()).is_none()
+        })
+        .map(|(c, _)| c.clone())
+        .collect();
 
     let aliased_views: std::collections::BTreeSet<u32> = a.aliased_views.read().unwrap().clone();
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
@@ -6610,6 +6635,8 @@ fn elide_iface_value(
             direct_witness_index: &direct_witness_index,
             classes: &a.classes,
             widened_or_twin: &widened_or_twin,
+            widened_any: &widened_any,
+            inline_exact_classes: &inline_exact_classes,
             aliased_views: &aliased_views,
             shapes: &a.shapes,
             unbox_views: &unbox_views,
@@ -6712,6 +6739,8 @@ fn elide_iface_value(
             direct_witness_index: &direct_witness_index,
             classes: &a.classes,
             widened_or_twin: &widened_or_twin,
+            widened_any: &widened_any,
+            inline_exact_classes: &inline_exact_classes,
             aliased_views: &aliased_views,
             shapes: &a.shapes,
             unbox_views: &unbox_views,
@@ -8957,13 +8986,19 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
         }
     }
 
+    let any_guarded_recast = if has_unbox_call && has_iface_value && !body.small {
+        guard_cross_view_unbox_calls(body, ctx, &mut prune_candidates)
+    } else {
+        false
+    };
+
     let any_multi_arm = if has_iface_value {
         elide_multi_arm_iface_value(body, ctx, &mut prune_candidates)
     } else {
         false
     };
 
-    if !had_single_changes && !any_multi_arm {
+    if !had_single_changes && !any_guarded_recast && !any_multi_arm {
         return ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs };
     }
 
@@ -9008,6 +9043,475 @@ fn elide_iface_value_body(body: &mut Body, ctx: &ElideCtx<'_>) -> ElideBodyOut {
     }
 
     ElideBodyOut { unwraps: needed_unwraps, slots: needed_slots, missed_directs }
+}
+
+/// Guarded fast-path specialization for remaining cross-view
+/// `u = ts_iface_value(iface: Ty::Iface(src_view)) -> dst = ts.unbox.view.K(u)`
+/// downcasts whose `src_view` is not completely covered by `dst_view` (or is
+/// aliased), e.g. `self as ContextImpl<Services>` where `Context` also admits
+/// `Proto` / `OverlayProto` / `unknown` while `ContextImpl` has 2 unwrapped
+/// plain shapes (`flat` and `overlay`).
+///
+/// Guards `iface` directly with `RValue::DescIs { ask: DescAsk::Exact(T), tag: 0 }`
+/// against up to 4 inline-only unwrapped concrete receivers of `dst_view`,
+/// recasting with 0 instructions on hit and sinking `ts_iface_value` +
+/// `ts.unbox.view.K` into an `unlikely` fallback block on miss.
+fn guard_cross_view_unbox_calls(
+    body: &mut Body,
+    ctx: &ElideCtx<'_>,
+    prune_candidates: &mut HashSet<LocalId>,
+) -> bool {
+    use crate::ty::{Repr, Ty};
+
+    const MAX_GUARDED_RECEIVERS: usize = 4;
+
+    let (def_count, is_param, def_pos) = compute_effective_defs(body);
+    let reads = count_local_reads(body);
+
+    type IfaceValueDef = (MirPos, Operand, Option<(BlockId, Option<BlockId>)>);
+    let mut copy_defs: HashMap<LocalId, (MirPos, LocalId)> = HashMap::default();
+    let mut iface_value_defs: HashMap<LocalId, IfaceValueDef> = HashMap::default();
+
+    for (bb_idx, blk) in body.blocks.iter().enumerate() {
+        let bb = bb_idx as BlockId;
+        for (si, st) in blk.stmts.iter().enumerate() {
+            let StmtKind::Assign(Place::Local(l), rv) = &st.kind else { continue };
+            if is_param[*l as usize]
+                || def_count[*l as usize] != 1
+                || body.locals[*l as usize].cell
+                || body.locals[*l as usize].boxed
+            {
+                continue;
+            }
+            let pos = MirPos { bb, stmt: si };
+            match rv {
+                RValue::Use(
+                    Operand::Copy(Place::Local(src)) | Operand::Move(Place::Local(src)),
+                ) => {
+                    copy_defs.insert(*l, (pos, *src));
+                }
+                RValue::Call { func: Callee::Runtime("ts_iface_value"), args }
+                    if args.len() == 1 =>
+                {
+                    iface_value_defs.insert(*l, (pos, args[0].clone(), None));
+                }
+                _ => {}
+            }
+        }
+        if let Term::Call {
+            func: Callee::Runtime("ts_iface_value"),
+            args,
+            dest: Some(Place::Local(l)),
+            ret,
+            unwind,
+        } = &blk.term
+            && args.len() == 1
+            && !is_param[*l as usize]
+            && def_count[*l as usize] == 1
+            && !body.locals[*l as usize].cell
+            && !body.locals[*l as usize].boxed
+        {
+            iface_value_defs.insert(
+                *l,
+                (MirPos { bb, stmt: usize::MAX }, args[0].clone(), Some((*ret, *unwind))),
+            );
+        }
+    }
+
+    if iface_value_defs.is_empty() {
+        return false;
+    }
+
+    struct PendingGuard {
+        bb_idx: usize,
+        stmt_idx: Option<usize>,
+        dst: LocalId,
+        iface_l: LocalId,
+        src_view: u32,
+        dst_view: u32,
+        unbox_raw_name: String,
+        u_unwind: Option<BlockId>,
+        receivers: Vec<Ty>,
+        involved: Vec<LocalId>,
+    }
+
+    let is_inline_exact_unwrapped = |recv: &Ty, vt_sym: &str, dst_view: u32| -> bool {
+        let Some(t) = ctx.witnesses.get(vt_sym) else {
+            return false;
+        };
+        if t.view != Some(dst_view) || t.receiver != *recv || !t.unwrapped {
+            return false;
+        }
+        match recv {
+            Ty::Shape(s) => !ctx.widened_any.contains(s),
+            Ty::Class(c) => ctx.inline_exact_classes.contains(c),
+            _ => false,
+        }
+    };
+
+    let check_site = |bb_idx: usize,
+                      stmt_idx: Option<usize>,
+                      dst: LocalId,
+                      name: &str,
+                      arg: &Operand,
+                      use_unwind: Option<BlockId>|
+     -> Option<PendingGuard> {
+        if body.blocks[bb_idx].unlikely {
+            return None;
+        }
+        let view_info = ctx.unbox_views.get(name.trim_start_matches('@'))?;
+        if !view_info.param_is_unknown || view_info.direct_arms.is_empty() {
+            return None;
+        }
+        let dst_view = view_info.view;
+        let d_dst = body.locals.get(dst as usize)?;
+        if d_dst.cell || d_dst.boxed || d_dst.borrows.is_some() || d_dst.ty != Ty::Iface(dst_view) {
+            return None;
+        }
+        let arg_l = match arg {
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
+            _ => return None,
+        };
+        let mut chain: Vec<(LocalId, MirPos)> = Vec::new();
+        let mut cur = arg_l;
+        let mut seen: HashSet<LocalId> = HashSet::default();
+        for _ in 0..16 {
+            if !seen.insert(cur) {
+                return None;
+            }
+            if iface_value_defs.contains_key(&cur) {
+                break;
+            }
+            let &(c_pos, src) = copy_defs.get(&cur)?;
+            if reads.get(cur as usize).copied() != Some(1) {
+                return None;
+            }
+            chain.push((cur, c_pos));
+            cur = src;
+        }
+        let (u_pos, iface_op, u_term_info) = iface_value_defs.get(&cur)?;
+        let u_pos = *u_pos;
+        if reads.get(cur as usize).copied() != Some(1) {
+            return None;
+        }
+        let use_bb = bb_idx as BlockId;
+        let use_pos = MirPos { bb: use_bb, stmt: stmt_idx.unwrap_or(usize::MAX) };
+        let mut prev = u_pos;
+        for &(_, c_pos) in chain.iter().rev() {
+            if !cfg_dominates(body, prev, c_pos)
+                || clobbers_between(body, c_pos, use_pos, c_pos, u_pos)
+            {
+                return None;
+            }
+            prev = c_pos;
+        }
+        if !cfg_dominates(body, prev, use_pos) {
+            return None;
+        }
+        let iface_l = match iface_op {
+            Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => *l,
+            _ => return None,
+        };
+        if iface_l == dst
+            || cur == dst
+            || cur == iface_l
+            || chain.iter().any(|&(l, _)| l == dst || l == iface_l)
+        {
+            return None;
+        }
+        let d_iface = body.locals.get(iface_l as usize)?;
+        if d_iface.cell || d_iface.boxed || d_iface.ty.is_opt() {
+            return None;
+        }
+        let Ty::Iface(src_view) = d_iface.ty else {
+            return None;
+        };
+        if src_view == dst_view || def_count.get(iface_l as usize).copied() != Some(1) {
+            return None;
+        }
+        if let Some(iface_pos) = def_pos[iface_l as usize]
+            && (!cfg_dominates(body, iface_pos, u_pos)
+                || clobbers_between(body, u_pos, use_pos, u_pos, iface_pos))
+        {
+            return None;
+        }
+        let u_unwind = if let Some((u_ret, Some(u_pad))) = *u_term_info {
+            if use_bb != u_ret || use_unwind != Some(u_pad) {
+                return None;
+            }
+            let limit = stmt_idx.unwrap_or(body.blocks[bb_idx].stmts.len());
+            let pure_prefix = body.blocks[bb_idx].stmts[..limit].iter().all(|st| {
+                matches!(
+                    st.kind,
+                    StmtKind::StorageLive(_)
+                        | StmtKind::StorageDead(_)
+                        | StmtKind::Assign(Place::Local(_), RValue::Use(_))
+                )
+            });
+            if !pure_prefix {
+                return None;
+            }
+            Some(u_pad)
+        } else {
+            None
+        };
+
+        let mut shared_receivers: Vec<Ty> = Vec::new();
+        let mut all_receivers: Vec<Ty> = Vec::new();
+        for (recv, vt_sym) in &view_info.direct_arms {
+            if !is_inline_exact_unwrapped(recv, vt_sym, dst_view) {
+                continue;
+            }
+            all_receivers.push(recv.clone());
+            if ctx.direct_witness_index.contains_key(&(src_view, recv.clone())) {
+                shared_receivers.push(recv.clone());
+            }
+        }
+        let mut receivers = if !shared_receivers.is_empty() {
+            shared_receivers
+        } else {
+            all_receivers
+        };
+        if receivers.is_empty() || receivers.len() > MAX_GUARDED_RECEIVERS {
+            return None;
+        }
+        receivers.sort_by(|a, b| match (a, b) {
+            (Ty::Shape(x), Ty::Shape(y)) => x.cmp(y),
+            (Ty::Class(x), Ty::Class(y)) => x.cmp(y),
+            (Ty::Shape(_), Ty::Class(_)) => std::cmp::Ordering::Less,
+            (Ty::Class(_), Ty::Shape(_)) => std::cmp::Ordering::Greater,
+            _ => std::cmp::Ordering::Equal,
+        });
+
+        let mut involved = Vec::with_capacity(chain.len() + 1);
+        involved.push(cur);
+        for (cl, _) in chain {
+            involved.push(cl);
+        }
+        Some(PendingGuard {
+            bb_idx,
+            stmt_idx,
+            dst,
+            iface_l,
+            src_view,
+            dst_view,
+            unbox_raw_name: name.to_string(),
+            u_unwind,
+            receivers,
+            involved,
+        })
+    };
+
+    let mut term_guards: Vec<PendingGuard> = Vec::new();
+    let mut stmt_guards: Vec<PendingGuard> = Vec::new();
+    for (bb_idx, blk) in body.blocks.iter().enumerate() {
+        for (si, st) in blk.stmts.iter().enumerate() {
+            if let StmtKind::Assign(
+                Place::Local(dst),
+                RValue::Call { func: Callee::Static(name), args },
+            ) = &st.kind
+                && args.len() == 1
+                && let Some(pg) = check_site(bb_idx, Some(si), *dst, name, &args[0], None)
+            {
+                stmt_guards.push(pg);
+            }
+        }
+        if let Term::Call {
+            func: Callee::Static(name),
+            args,
+            dest: Some(Place::Local(dst)),
+            unwind,
+            ..
+        } = &blk.term
+            && args.len() == 1
+            && let Some(pg) = check_site(bb_idx, None, *dst, name, &args[0], *unwind)
+        {
+            term_guards.push(pg);
+        }
+    }
+
+    if term_guards.is_empty() && stmt_guards.is_empty() {
+        return false;
+    }
+
+    let build_guard_chain = |body: &mut Body,
+                             start_bb: BlockId,
+                             iface_l: LocalId,
+                             receivers: &[Ty],
+                             hit_bb: BlockId,
+                             slow_bb: BlockId,
+                             span: oxc_span::Span| {
+        let mut at = start_bb;
+        for (i, recv) in receivers.iter().enumerate() {
+            let cond = body.new_temp(Ty::Bool, Repr::Int);
+            body.blocks[at as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(cond),
+                    RValue::DescIs {
+                        value: Operand::Copy(Place::Local(iface_l)),
+                        ask: DescAsk::Exact(recv.clone()),
+                        tag: 0,
+                    },
+                ),
+                span,
+            ));
+            let next_miss = if i + 1 < receivers.len() {
+                let nb = body.new_block();
+                body.blocks[nb as usize].span = span;
+                nb
+            } else {
+                slow_bb
+            };
+            body.blocks[at as usize].term = Term::If {
+                cond: Operand::Copy(Place::Local(cond)),
+                then: hit_bb,
+                else_: next_miss,
+            };
+            at = next_miss;
+        }
+    };
+
+    for pg in term_guards {
+        let orig = std::mem::replace(&mut body.blocks[pg.bb_idx].term, Term::Unreachable);
+        let Term::Call { ret, unwind, .. } = orig else {
+            body.blocks[pg.bb_idx].term = orig;
+            continue;
+        };
+        let span = body.blocks[pg.bb_idx].span;
+        let hit_bb = body.new_block();
+        body.blocks[hit_bb as usize].span = span;
+        body.blocks[hit_bb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(pg.dst),
+                RValue::Recast {
+                    value: Operand::Copy(Place::Local(pg.iface_l)),
+                    from: pg.src_view,
+                    to: pg.dst_view,
+                },
+            ),
+            span,
+        ));
+        body.blocks[hit_bb as usize].term = Term::Goto(ret);
+
+        let u_fresh = body.new_temp(Ty::Unknown, Repr::F64);
+        let slow_bb = body.new_block();
+        body.blocks[slow_bb as usize].span = span;
+        body.blocks[slow_bb as usize].unlikely = true;
+        if let Some(u_pad) = pg.u_unwind {
+            let slow_unbox_bb = body.new_block();
+            body.blocks[slow_unbox_bb as usize].span = span;
+            body.blocks[slow_unbox_bb as usize].unlikely = true;
+            body.blocks[slow_bb as usize].term = Term::Call {
+                func: Callee::Runtime("ts_iface_value"),
+                args: vec![Operand::Copy(Place::Local(pg.iface_l))],
+                dest: Some(Place::Local(u_fresh)),
+                ret: slow_unbox_bb,
+                unwind: Some(u_pad),
+            };
+            body.blocks[slow_unbox_bb as usize].term = Term::Call {
+                func: Callee::Static(pg.unbox_raw_name),
+                args: vec![Operand::Copy(Place::Local(u_fresh))],
+                dest: Some(Place::Local(pg.dst)),
+                ret,
+                unwind,
+            };
+        } else {
+            body.blocks[slow_bb as usize].stmts.push(Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u_fresh),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_iface_value"),
+                        args: vec![Operand::Copy(Place::Local(pg.iface_l))],
+                    },
+                ),
+                span,
+            ));
+            body.blocks[slow_bb as usize].term = Term::Call {
+                func: Callee::Static(pg.unbox_raw_name),
+                args: vec![Operand::Copy(Place::Local(u_fresh))],
+                dest: Some(Place::Local(pg.dst)),
+                ret,
+                unwind,
+            };
+        }
+
+        build_guard_chain(
+            body,
+            pg.bb_idx as BlockId,
+            pg.iface_l,
+            &pg.receivers,
+            hit_bb,
+            slow_bb,
+            span,
+        );
+        prune_candidates.extend(pg.involved);
+    }
+
+    stmt_guards.sort_by(|a, b| a.bb_idx.cmp(&b.bb_idx).then_with(|| b.stmt_idx.cmp(&a.stmt_idx)));
+    for pg in stmt_guards {
+        let Some(si) = pg.stmt_idx else { continue };
+        let span = body.blocks[pg.bb_idx].stmts[si].span;
+        let join_bb = body.new_block();
+        body.blocks[join_bb as usize].span = body.blocks[pg.bb_idx].span;
+        body.blocks[join_bb as usize].stmts = body.blocks[pg.bb_idx].stmts.split_off(si + 1);
+        body.blocks[join_bb as usize].term =
+            std::mem::replace(&mut body.blocks[pg.bb_idx].term, Term::Unreachable);
+        body.blocks[pg.bb_idx].stmts.pop();
+
+        let hit_bb = body.new_block();
+        body.blocks[hit_bb as usize].span = span;
+        body.blocks[hit_bb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(pg.dst),
+                RValue::Recast {
+                    value: Operand::Copy(Place::Local(pg.iface_l)),
+                    from: pg.src_view,
+                    to: pg.dst_view,
+                },
+            ),
+            span,
+        ));
+        body.blocks[hit_bb as usize].term = Term::Goto(join_bb);
+
+        let u_fresh = body.new_temp(Ty::Unknown, Repr::F64);
+        let slow_bb = body.new_block();
+        body.blocks[slow_bb as usize].span = span;
+        body.blocks[slow_bb as usize].unlikely = true;
+        body.blocks[slow_bb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(u_fresh),
+                RValue::Call {
+                    func: Callee::Runtime("ts_iface_value"),
+                    args: vec![Operand::Copy(Place::Local(pg.iface_l))],
+                },
+            ),
+            span,
+        ));
+        body.blocks[slow_bb as usize].stmts.push(Stmt::new(
+            StmtKind::Assign(
+                Place::Local(pg.dst),
+                RValue::Call {
+                    func: Callee::Static(pg.unbox_raw_name),
+                    args: vec![Operand::Copy(Place::Local(u_fresh))],
+                },
+            ),
+            span,
+        ));
+        body.blocks[slow_bb as usize].term = Term::Goto(join_bb);
+
+        build_guard_chain(
+            body,
+            pg.bb_idx as BlockId,
+            pg.iface_l,
+            &pg.receivers,
+            hit_bb,
+            slow_bb,
+            span,
+        );
+        prune_candidates.extend(pg.involved);
+    }
+
+    true
 }
 
 fn unknown_view_compatible(shapes: &[crate::infer::Shape], src_view: u32, dst_view: u32) -> bool {
@@ -17504,6 +18008,281 @@ mod tests {
             StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. })
                 if n == "ts.unbox.view.10"
         )));
+    }
+
+    #[test]
+    fn elide_cross_view_reverse_unbox_emits_guarded_recast_for_uncovered_downcast() {
+        use crate::ty::{SumSlot, Ty};
+
+        let flat_shape = Ty::Shape(10);
+        let overlay_shape = Ty::Shape(11);
+        let proto_shape = Ty::Shape(12);
+        let widened_shape = Ty::Shape(13);
+
+        let mut witnesses = std::collections::BTreeMap::new();
+        // View 1 (super-view, e.g. `Context<never>`): includes flat, overlay, AND proto (not in View 2).
+        for (sym, recv) in [
+            ("vt.1.flat", flat_shape.clone()),
+            ("vt.1.overlay", overlay_shape.clone()),
+            ("vt.1.proto", proto_shape),
+            ("vt.1.widened", widened_shape.clone()),
+        ] {
+            witnesses.insert(
+                sym.into(),
+                WitnessTable {
+                    receiver: recv,
+                    value: Some("vt.value.shape".into()),
+                    entries: vec![Some("vt.m.0".into())],
+                    properties: Vec::new(),
+                    view: Some(1),
+                    unwrapped: true,
+                },
+            );
+        }
+        // View 2 (sub-view, e.g. `ContextImpl<never>`): only flat, overlay, and a widened shape.
+        for (sym, recv) in [
+            ("vt.2.flat", flat_shape.clone()),
+            ("vt.2.overlay", overlay_shape.clone()),
+            ("vt.2.widened", widened_shape.clone()),
+        ] {
+            witnesses.insert(
+                sym.into(),
+                WitnessTable {
+                    receiver: recv,
+                    value: Some("vt.value.shape".into()),
+                    entries: vec![Some("vt.m.0".into())],
+                    properties: Vec::new(),
+                    view: Some(2),
+                    unwrapped: true,
+                },
+            );
+        }
+
+        // `ts.unbox.view.10(u: unknown) -> Ty::Iface(2)` with direct arms for flat, overlay, and widened.
+        let mut unbox = Body::new("ts.unbox.view.10".into(), (Ty::Iface(2), Repr::F64));
+        let up0 = unbox.new_local(Ty::Unknown, Repr::F64, None);
+        let u_flat = unbox.new_local(flat_shape.clone(), Repr::F64, None);
+        let u_over = unbox.new_local(overlay_shape.clone(), Repr::F64, None);
+        let u_wide = unbox.new_local(widened_shape.clone(), Repr::F64, None);
+        let u_out = unbox.new_local(Ty::Iface(2), Repr::F64, None);
+        unbox.params.push(up0);
+        let ub0 = unbox.new_block();
+        let ub1 = unbox.new_block();
+        let ub2 = unbox.new_block();
+        let ub_join = unbox.new_block();
+        unbox.blocks[ub0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u_flat),
+                    RValue::SumGet {
+                        value: Operand::Copy(Place::Local(up0)),
+                        ty: flat_shape,
+                        slot: SumSlot::Desc,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u_out),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(u_flat)),
+                        vtable: "vt.2.flat".into(),
+                        on_stack: false,
+                        unwrapped: true,
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        unbox.blocks[ub0 as usize].term = Term::If {
+            cond: Operand::Const(Const::Bool(true)),
+            then: ub_join,
+            else_: ub1,
+        };
+        unbox.blocks[ub1 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u_over),
+                    RValue::SumGet {
+                        value: Operand::Copy(Place::Local(up0)),
+                        ty: overlay_shape,
+                        slot: SumSlot::Desc,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u_out),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(u_over)),
+                        vtable: "vt.2.overlay".into(),
+                        on_stack: false,
+                        unwrapped: true,
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        unbox.blocks[ub1 as usize].term = Term::If {
+            cond: Operand::Const(Const::Bool(true)),
+            then: ub_join,
+            else_: ub2,
+        };
+        unbox.blocks[ub2 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u_wide),
+                    RValue::SumGet {
+                        value: Operand::Copy(Place::Local(up0)),
+                        ty: widened_shape,
+                        slot: SumSlot::Desc,
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(u_out),
+                    RValue::IfaceNew {
+                        value: Operand::Copy(Place::Local(u_wide)),
+                        vtable: "vt.2.widened".into(),
+                        on_stack: false,
+                        unwrapped: true,
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        unbox.blocks[ub2 as usize].term = Term::Goto(ub_join);
+        unbox.blocks[ub_join as usize].term = Term::Return(Some(Operand::Copy(Place::Local(u_out))));
+
+        // Caller with `Stmt` `ts_iface_value` -> `Stmt` `ts.unbox.view.10`.
+        let mut caller_stmt = Body::new("downcast_stmt".into(), (Ty::Iface(2), Repr::F64));
+        let p_self = caller_stmt.new_local(Ty::Iface(1), Repr::F64, None);
+        let erased = caller_stmt.new_local(Ty::Unknown, Repr::F64, None);
+        let out = caller_stmt.new_local(Ty::Iface(2), Repr::F64, None);
+        caller_stmt.params.push(p_self);
+        let cb0 = caller_stmt.new_block();
+        caller_stmt.blocks[cb0 as usize].stmts.extend([
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(erased),
+                    RValue::Call {
+                        func: Callee::Runtime("ts_iface_value"),
+                        args: vec![Operand::Copy(Place::Local(p_self))],
+                    },
+                ),
+                Span::default(),
+            ),
+            Stmt::new(
+                StmtKind::Assign(
+                    Place::Local(out),
+                    RValue::Call {
+                        func: Callee::Static("ts.unbox.view.10".into()),
+                        args: vec![Operand::Copy(Place::Local(erased))],
+                    },
+                ),
+                Span::default(),
+            ),
+        ]);
+        caller_stmt.blocks[cb0 as usize].term =
+            Term::Return(Some(Operand::Copy(Place::Local(out))));
+
+        // Caller with `Term::Call` `ts_iface_value` -> `Term::Call` `ts.unbox.view.10` sharing an unwind pad.
+        let mut caller_term = Body::new("downcast_term".into(), (Ty::Iface(2), Repr::F64));
+        let tp_self = caller_term.new_local(Ty::Iface(1), Repr::F64, None);
+        let t_erased = caller_term.new_local(Ty::Unknown, Repr::F64, None);
+        let t_out = caller_term.new_local(Ty::Iface(2), Repr::F64, None);
+        caller_term.params.push(tp_self);
+        let tb0 = caller_term.new_block();
+        let tb1 = caller_term.new_block();
+        let tb_ret = caller_term.new_block();
+        let tb_pad = caller_term.new_block();
+        caller_term.blocks[tb0 as usize].term = Term::Call {
+            func: Callee::Runtime("ts_iface_value"),
+            args: vec![Operand::Copy(Place::Local(tp_self))],
+            dest: Some(Place::Local(t_erased)),
+            ret: tb1,
+            unwind: Some(tb_pad),
+        };
+        caller_term.blocks[tb1 as usize].term = Term::Call {
+            func: Callee::Static("ts.unbox.view.10".into()),
+            args: vec![Operand::Copy(Place::Local(t_erased))],
+            dest: Some(Place::Local(t_out)),
+            ret: tb_ret,
+            unwind: Some(tb_pad),
+        };
+        caller_term.blocks[tb_ret as usize].term =
+            Term::Return(Some(Operand::Copy(Place::Local(t_out))));
+        caller_term.blocks[tb_pad as usize].term = Term::Resume;
+
+        let mut analysis = Analysis::default();
+        // Mark `widened_shape` (13) as widened so it MUST be excluded from `DescIs(..., tag: 0)` guards.
+        analysis.widened.insert(13, vec![14].into());
+
+        let mut bodies = vec![unbox, caller_stmt, caller_term];
+        elide_iface_value(&mut bodies, &analysis, &mut witnesses);
+
+        for (label, b) in [("stmt", &bodies[1]), ("term", &bodies[2])] {
+            assert!(crate::verify::verify(b).is_ok(), "{label} failed verify");
+            // Entry block must NOT call `ts_iface_value` (sunk into `unlikely` slow block).
+            assert!(
+                !b.blocks[0].stmts.iter().any(|s| matches!(
+                    &s.kind,
+                    StmtKind::Assign(_, RValue::Call { func: Callee::Runtime("ts_iface_value"), .. })
+                )) && !matches!(
+                    &b.blocks[0].term,
+                    Term::Call { func: Callee::Runtime("ts_iface_value"), .. }
+                ),
+                "{label} still called ts_iface_value on fast path"
+            );
+            // Collect all `DescIs(..., tag: 0)` guards: must guard flat (10) and overlay (11), NEVER widened (13).
+            let mut guarded_shapes: Vec<u32> = Vec::new();
+            for blk in &b.blocks {
+                for st in &blk.stmts {
+                    if let StmtKind::Assign(
+                        _,
+                        RValue::DescIs { ask: DescAsk::Exact(Ty::Shape(s)), tag: 0, .. },
+                    ) = &st.kind
+                    {
+                        guarded_shapes.push(*s);
+                    }
+                }
+            }
+            assert_eq!(guarded_shapes, vec![10, 11], "{label} guarded shapes mismatch");
+            // Hit block has zero-instruction `RValue::Recast { from: 1, to: 2 }`.
+            assert!(
+                b.blocks.iter().any(|blk| {
+                    !blk.unlikely
+                        && blk.stmts.iter().any(|s| {
+                            matches!(
+                                &s.kind,
+                                StmtKind::Assign(_, RValue::Recast { from: 1, to: 2, .. })
+                            )
+                        })
+                }),
+                "{label} missing fast-path Recast"
+            );
+            // Slow fallback block is `unlikely` and preserves `ts.unbox.view.10`.
+            assert!(
+                b.blocks.iter().any(|blk| {
+                    blk.unlikely
+                        && (blk.stmts.iter().any(|s| {
+                            matches!(
+                                &s.kind,
+                                StmtKind::Assign(_, RValue::Call { func: Callee::Static(n), .. })
+                                    if n == "ts.unbox.view.10"
+                            )
+                        }) || matches!(
+                            &blk.term,
+                            Term::Call { func: Callee::Static(n), .. } if n == "ts.unbox.view.10"
+                        ))
+                }),
+                "{label} missing unlikely slow-path unbox"
+            );
+        }
     }
 
     #[test]

@@ -3324,6 +3324,16 @@ impl<'a> Emitter<'a> {
         } else {
             attrs
         };
+        let inline_hint = !b.cold
+            && !b.noinline
+            && !b.small
+            && ((bare_name.starts_with("ts.desc.get.") && b.blocks.len() <= 32)
+                || (small_view_unbox && b.blocks.len() <= 24));
+        let attrs = if inline_hint {
+            format!("inlinehint {attrs}")
+        } else {
+            attrs
+        };
         if self.has_pads {
             self.personality_used = true;
         }
@@ -7483,8 +7493,8 @@ impl<'a> Emitter<'a> {
                 self.line("br label %done");
                 self.body.push_str("plain_slow:\n");
             }
-            self.line("call void @tsi_plain_drop(ptr %p)");
-            self.line("br label %done");
+            self.line("tail call void @tsi_plain_drop(ptr %p)");
+            self.line("ret void");
             self.body.push_str("boxed:\n");
         }
         self.line("tail call void @tsi_desc_boxed_drop(ptr %p)");
@@ -10550,8 +10560,102 @@ impl<'a> Emitter<'a> {
                     if retain {
                         self.rt_used("ts_obj_dup");
                         self.line_fmt(format_args!("call void @ts_obj_dup(ptr {bare})"));
+                    } else if *of == Ty::Unknown {
+                        let has_plain = self.has_inline_desc() || self.has_unwrapped_witnesses();
+                        let dnull = self.t();
+                        self.line_fmt(format_args!("{dnull} = icmp eq ptr {bare}, null"));
+                        self.line_fmt(format_args!(
+                            "br i1 {dnull}, label %done, label %dnn{t}, !prof !{MD_COLD}"
+                        ));
+                        let _ = writeln!(self.body, "dnn{t}:");
+                        if has_plain {
+                            let kpp = self.t();
+                            self.line_fmt(format_args!(
+                                "{kpp} = getelementptr inbounds i8, ptr {bare}, i64 -4"
+                            ));
+                            let kind0 = self.t();
+                            self.line_fmt(format_args!("{kind0} = load i32, ptr {kpp}"));
+                            let ktag = self.t();
+                            self.line_fmt(format_args!("{ktag} = and i32 {kind0}, 255"));
+                            let is_plain = self.t();
+                            self.line_fmt(format_args!(
+                                "{is_plain} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"
+                            ));
+                            self.line_fmt(format_args!(
+                                "br i1 {is_plain}, label %dplain{t}, label %dboxed{t}, !prof !{MD_WARM}"
+                            ));
+                            let _ = writeln!(self.body, "dplain{t}:");
+                            if !self.rc_check {
+                                let hp = self.t();
+                                self.line_fmt(format_args!(
+                                    "{hp} = getelementptr inbounds i8, ptr {bare}, i64 -{TS_HDR}"
+                                ));
+                                let rc = self.t();
+                                self.line_fmt(format_args!("{rc} = load i32, ptr {hp}"));
+                                let many = self.t();
+                                self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
+                                self.line_fmt(format_args!(
+                                    "br i1 {many}, label %dpfast{t}, label %dpnotmany{t}, !prof !{MD_WARM}"
+                                ));
+                                let _ = writeln!(self.body, "dpfast{t}:");
+                                let less = self.t();
+                                self.line_fmt(format_args!("{less} = sub i32 {rc}, 1"));
+                                self.line_fmt(format_args!("store i32 {less}, ptr {hp}"));
+                                let watched = self.t();
+                                self.line_fmt(format_args!(
+                                    "{watched} = and i32 {kind0}, {}",
+                                    (TS_TRACED | TS_BUFFERED) as i32
+                                ));
+                                let needs_cycle = self.t();
+                                self.line_fmt(format_args!(
+                                    "{needs_cycle} = icmp eq i32 {watched}, {}",
+                                    TS_TRACED as i32
+                                ));
+                                self.line_fmt(format_args!(
+                                    "br i1 {needs_cycle}, label %dpbuf{t}, label %done, !prof !{MD_COLD}"
+                                ));
+                                let _ = writeln!(self.body, "dpbuf{t}:");
+                                if let Some(clid) = self.closure_inline_lid {
+                                    let sh = self.t();
+                                    self.line_fmt(format_args!("{sh} = lshr i32 {kind0}, 8"));
+                                    let lid = self.t();
+                                    self.line_fmt(format_args!("{lid} = and i32 {sh}, 524287"));
+                                    let is_clo = self.t();
+                                    self.line_fmt(format_args!("{is_clo} = icmp eq i32 {lid}, {clid}"));
+                                    self.line_fmt(format_args!(
+                                        "br i1 {is_clo}, label %dpbufclo{t}, label %dpbufobj{t}"
+                                    ));
+                                    let _ = writeln!(self.body, "dpbufclo{t}:");
+                                    self.line_fmt(format_args!(
+                                        "tail call void @tsi_closure_maybe_buffer(ptr {bare})"
+                                    ));
+                                    self.line("ret void");
+                                    let _ = writeln!(self.body, "dpbufobj{t}:");
+                                }
+                                self.rt_used("tsi_cycle_candidate");
+                                self.line_fmt(format_args!(
+                                    "tail call void @tsi_cycle_candidate(ptr {hp})"
+                                ));
+                                self.line("ret void");
+                                let _ = writeln!(self.body, "dpnotmany{t}:");
+                                let pers = self.t();
+                                self.line_fmt(format_args!("{pers} = icmp eq i32 {rc}, 0"));
+                                self.line_fmt(format_args!(
+                                    "br i1 {pers}, label %done, label %dpslow{t}, !prof !{MD_COLD}"
+                                ));
+                                let _ = writeln!(self.body, "dpslow{t}:");
+                            }
+                            self.line_fmt(format_args!("tail call void @tsi_plain_drop(ptr {bare})"));
+                            self.line("ret void");
+                            let _ = writeln!(self.body, "dboxed{t}:");
+                        }
+                        self.line_fmt(format_args!("tail call void @tsi_desc_boxed_drop(ptr {bare})"));
+                        self.line("ret void");
+                        continue;
                     } else {
-                        self.line_fmt(format_args!("call void @ts.desc.drop(ptr {bare})"));
+                        self.line_fmt(format_args!("tail call void @ts.desc.drop(ptr {bare})"));
+                        self.line("ret void");
+                        continue;
                     }
                 } else if retain {
                     self.emit_retain(&bare, m);
@@ -10795,8 +10899,10 @@ impl<'a> Emitter<'a> {
     /// `boolean` (tag 1), and 64-bit inline numbers (`ptrtoint < 0`).
     /// For `@ts.dup.Unknown` (outside `compact_rc`), inlines the thread-local
     /// `rc > 0` increment and `rc == 0` persistent skip across all counted tags.
-    /// For `@ts.drop.Unknown`, inlines the `rc >= 2` non-traced `TS_OBJ_PLAIN`
-    /// fast decrement under the `Desc` tag.
+    /// For `@ts.drop.Unknown`, inlines the `TS_OBJ_PLAIN` fast path under the
+    /// `Desc` tag: non-traced (or already-buffered) `rc >= 2` decrements inline,
+    /// `rc == 0` skips, and `rc == 1` / shared (`rc < 0`) calls `@tsi_plain_drop`
+    /// directly without bouncing through `@ts.drop.Unknown` or `@ts.desc.drop`.
     fn emit_unknown_rc_call(&mut self, sym: &str, v: &str, prefix: &str) {
         let slots = self.a.tagged_slots(&Ty::Unknown).unwrap_or_default();
         let (counted, before) = crate::ty::sum_thresholds(&slots);
@@ -10910,11 +11016,13 @@ impl<'a> Emitter<'a> {
                 ));
                 let _ = writeln!(self.body, "{chk_tag}:");
                 if let Some(dtag) = desc_tag {
-                    let (chk, rcl, fast, dslow) = (
+                    let (chk, rcl, many_blk, fast, dslow, pdrop) = (
                         format!("{prefix}k{n}"),
                         format!("{prefix}r{n}"),
+                        format!("{prefix}m{n}"),
                         format!("{prefix}f{n}"),
                         format!("{prefix}p{n}"),
+                        format!("{prefix}pd{n}"),
                     );
                     let not_desc = if str_tag.is_some() { &str_chk } else { &slow };
                     let is_desc = self.t();
@@ -10927,12 +11035,13 @@ impl<'a> Emitter<'a> {
                     self.line_fmt(format_args!("{kp} = getelementptr inbounds i8, ptr {bare}, i64 -4"));
                     let kind = self.t();
                     self.line_fmt(format_args!("{kind} = load i32, ptr {kp}"));
-                    let kmask = self.t();
-                    let plain_untraced_mask = (0xFF | TS_TRACED) as i32;
-                    self.line_fmt(format_args!("{kmask} = and i32 {kind}, {plain_untraced_mask}"));
+                    let ktag = self.t();
+                    self.line_fmt(format_args!("{ktag} = and i32 {kind}, 255"));
                     let is_plain = self.t();
-                    self.line_fmt(format_args!("{is_plain} = icmp eq i32 {kmask}, {TS_OBJ_PLAIN}"));
-                    self.line_fmt(format_args!("br i1 {is_plain}, label %{rcl}, label %{slow}"));
+                    self.line_fmt(format_args!("{is_plain} = icmp eq i32 {ktag}, {TS_OBJ_PLAIN}"));
+                    self.line_fmt(format_args!(
+                        "br i1 {is_plain}, label %{rcl}, label %{slow}, !prof !{MD_WARM}"
+                    ));
                     let _ = writeln!(self.body, "{rcl}:");
                     let hp = self.t();
                     self.line_fmt(format_args!("{hp} = getelementptr inbounds i8, ptr {bare}, i64 -{TS_HDR}"));
@@ -10941,7 +11050,21 @@ impl<'a> Emitter<'a> {
                     let many = self.t();
                     self.line_fmt(format_args!("{many} = icmp sgt i32 {rc}, 1"));
                     self.line_fmt(format_args!(
-                        "br i1 {many}, label %{fast}, label %{dslow}, !prof !{MD_WARM}"
+                        "br i1 {many}, label %{many_blk}, label %{dslow}, !prof !{MD_WARM}"
+                    ));
+                    let _ = writeln!(self.body, "{many_blk}:");
+                    let watched = self.t();
+                    self.line_fmt(format_args!(
+                        "{watched} = and i32 {kind}, {}",
+                        (TS_TRACED | TS_BUFFERED) as i32
+                    ));
+                    let needs_cycle = self.t();
+                    self.line_fmt(format_args!(
+                        "{needs_cycle} = icmp eq i32 {watched}, {}",
+                        TS_TRACED as i32
+                    ));
+                    self.line_fmt(format_args!(
+                        "br i1 {needs_cycle}, label %{slow}, label %{fast}, !prof !{MD_COLD}"
                     ));
                     let _ = writeln!(self.body, "{fast}:");
                     let less = self.t();
@@ -10952,8 +11075,11 @@ impl<'a> Emitter<'a> {
                     let pers = self.t();
                     self.line_fmt(format_args!("{pers} = icmp eq i32 {rc}, 0"));
                     self.line_fmt(format_args!(
-                        "br i1 {pers}, label %{done}, label %{slow}, !prof !{MD_COLD}"
+                        "br i1 {pers}, label %{done}, label %{pdrop}, !prof !{MD_COLD}"
                     ));
+                    let _ = writeln!(self.body, "{pdrop}:");
+                    self.line_fmt(format_args!("call void @tsi_plain_drop(ptr {bare})"));
+                    self.line_fmt(format_args!("br label %{done}"));
                 }
                 if let Some(stag) = str_tag {
                     let (srcl, slive, sfast) = (

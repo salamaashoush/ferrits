@@ -86,23 +86,20 @@ static inline __attribute__((always_inline)) void elem_dup_unknown_fast(void *v,
   vdup(v);
 #else
 #if TSI_NUM_INLINE
-  if ((intptr_t)v <= 0 || v == tsi_null) return;
+  if ((intptr_t)v <= 0) return;
 #else
-  if (!v || v == tsi_null) return;
+  if (!v) return;
 #endif
   const uintptr_t w = (uintptr_t)v;
   const uint32_t tag = (uint32_t)(w & 7u);
-  if (tag) {
-    if (tag == tsi_unknown_tag[TSI_UNK_BOOL]) return;
+  if (__builtin_expect(tag != 0, 1)) {
+    const unsigned char slot = tsi_unknown_slot[tag];
+    if (slot == TSI_UNK_BOOL || slot == TSI_UNK_NULL) return;
     char *bare = (char *)(w & ~(uintptr_t)7u);
-    int32_t *rcp = NULL;
-    if (tag == tsi_unknown_tag[TSI_UNK_DESC] || tag == tsi_unknown_tag[TSI_UNK_NUM]) {
-      rcp = (int32_t *)(void *)(bare - TS_HDR);
-    } else if (tag == tsi_unknown_tag[TSI_UNK_STR] || tag == tsi_unknown_tag[TSI_UNK_REC]
-               || tag == tsi_unknown_tag[TSI_UNK_ARR]) {
-      rcp = (int32_t *)(void *)bare;
-    }
-    if (rcp) {
+    if (__builtin_expect(bare != NULL, 1)) {
+      int32_t *rcp = (slot == TSI_UNK_DESC || slot == TSI_UNK_NUM)
+          ? (int32_t *)(void *)(bare - TS_HDR)
+          : (int32_t *)(void *)bare;
       int32_t rc = tsi_rc_read(rcp);
       if (rc == TS_RC_PERSISTENT) return;
       if (__builtin_expect(rc > 0, 1)) {
@@ -110,6 +107,8 @@ static inline __attribute__((always_inline)) void elem_dup_unknown_fast(void *v,
         return;
       }
     }
+  } else if (v == tsi_null) {
+    return;
   }
   vdup(v);
 #endif
@@ -3223,6 +3222,92 @@ static inline __attribute__((always_inline)) void map_value_dup(TsMap *m, uint64
   }
 }
 
+#if !defined(TS_STATS) && !defined(TS_RC_CHECK)
+__attribute__((noinline)) static void map_retain_trace_other(TsMap *m, const TsElemOps *vops, uint64_t bits) {
+  if (vops->dup) {
+    void *value;
+    memcpy(&value, &bits, sizeof value);
+    if (vops->any == TSI_ANY_UNKNOWN) elem_dup_unknown_fast(value, vops->dup);
+    else if (vops->any == TSI_ANY_STR) map_str_dup_fast((TsString *)value);
+    else if (elem_needs_rc(vops, value)) vops->dup(value);
+  }
+  map_mark_traced_word(m, vops, bits);
+}
+#endif
+
+// Fused value retain + cycle-traced check for string-keyed maps/records.
+// On the common `m->vops == tsi_unknown_ops` path, decodes the unknown tag once
+// via `tsi_unknown_slot`, skips RC and cycle checks in a single signed branch
+// for `undefined` / inline numbers, skips `val_may_cycle` for strings/booleans/
+// boxed numbers/non-traced arrays, and handles traced arrays and nested records
+// using the `rc`/`kind` already loaded for the retain.
+static inline __attribute__((always_inline)) void map_retain_and_trace_word(TsMap *m, uint64_t bits) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  map_value_dup(m, bits);
+  map_mark_traced_word(m, m->vops, bits);
+#else
+  const TsElemOps *vops = m->vops;
+  if (!vops) return;
+  if (__builtin_expect(vops == tsi_unknown_ops, 1)) {
+#if TSI_NUM_INLINE
+    if ((int64_t)bits <= 0) return;
+#else
+    if (bits == 0) return;
+#endif
+    void *v = tsi_word_ptr(bits);
+    const uint32_t tag = (uint32_t)((uintptr_t)v & 7u);
+    if (__builtin_expect(tag != 0, 1)) {
+      const unsigned char slot = tsi_unknown_slot[tag];
+      if (slot == TSI_UNK_BOOL || slot == TSI_UNK_NULL) return;
+      char *bare = (char *)((uintptr_t)v & ~(uintptr_t)7u);
+      if (__builtin_expect(bare != NULL, 1)) {
+        int32_t *rcp = (slot == TSI_UNK_DESC || slot == TSI_UNK_NUM)
+            ? (int32_t *)(void *)(bare - TS_HDR)
+            : (int32_t *)(void *)bare;
+        int32_t rc = tsi_rc_read(rcp);
+        if (rc == TS_RC_PERSISTENT) return;
+        if (__builtin_expect(rc > 0, 1)) {
+          *rcp = rc + 1;
+          if (slot > TSI_UNK_NULL && !((uint32_t)m->kind & TS_TRACED) && m->rc > 0) {
+            if (slot == TSI_UNK_ARR) {
+              if (((uint32_t)((TsArray *)(void *)bare)->kind & (TS_TRACED | TS_ARRAY_VIEW)) != 0)
+                m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
+            } else if (slot == TSI_UNK_REC) {
+              m->kind = (int32_t)((uint32_t)m->kind | TS_TRACED);
+            } else {
+              map_mark_traced_slow(m, vops, v);
+            }
+          }
+          return;
+        }
+        vops->dup(v);
+        return;
+      }
+    } else if (v == tsi_null) {
+      return;
+    }
+    map_retain_trace_other(m, vops, bits);
+    return;
+  }
+  if (!vops->dup && vops->child == TS_CHILD_NONE) return;
+  map_retain_trace_other(m, vops, bits);
+#endif
+}
+
+static inline __attribute__((always_inline)) void map_str_dup_nonnull(TsString *s) {
+#if defined(TS_STATS) || defined(TS_RC_CHECK)
+  ts_str_dup(s);
+#else
+  int32_t rc = tsi_rc_read(&s->rc);
+  if (rc == TS_RC_PERSISTENT) return;
+  if (__builtin_expect(rc > 0, 1)) {
+    s->rc = rc + 1;
+    return;
+  }
+  ts_str_dup(s);
+#endif
+}
+
 void ts_map_set_value(TsMap *m, double kn, TsString *ks, uint64_t bits) {
   map_ensure_materialized(m);
   map_value_dup(m, bits);
@@ -3252,9 +3337,34 @@ void ts_map_set_f64(TsMap *m, double key, uint64_t bits) {
   *slot = bits;
 }
 
+__attribute__((noinline)) static MapEntry *map_find_str_linear_cold(TsMap *m, TsString *ks) {
+  return map_find_str_linear(m, ks);
+}
+
+__attribute__((noinline)) static void map_set_str_replace(TsMap *m, MapEntry *found, uint64_t bits) {
+  map_retain_and_trace_word(m, bits);
+  *map_replace(m, found) = bits;
+}
+
 __attribute__((noinline)) static void map_set_str_slow(TsMap *m, TsString *key, uint64_t bits) {
+  if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) map_materialize_view(m);
+  if (m->index == map_no_index) {
+    MapEntry *found = m->used ? map_find_str_linear(m, key) : NULL;
+    if (found) {
+      if (found->val == bits) return;
+      map_retain_and_trace_word(m, bits);
+      *map_replace(m, found) = bits;
+      return;
+    }
+    map_retain_and_trace_word(m, bits);
+    uint32_t h = str_hash(key);
+    *map_add(m, h, 0, key) = bits;
+    return;
+  }
   uint32_t h = str_hash(key);
-  MapEntry *found = m->index == map_no_index ? NULL : map_find_str(m, h, key);
+  MapEntry *found = map_find_str(m, h, key);
+  if (found && found->val == bits) return;
+  map_retain_and_trace_word(m, bits);
   uint64_t *slot = found ? map_replace(m, found) : map_add(m, h, 0, key);
   *slot = bits;
 }
@@ -3270,9 +3380,8 @@ void ts_map_set_str_hint(TsMap *m, TsString *key, uint64_t bits, int32_t fresh) 
   if (__builtin_expect(fresh && m->index == map_no_index && m->poisoned == 0
                        && m->view_flags == 0 && m->used < TS_MAP_INLINE, 1)) {
     map_want_kind(m, TS_MAP_KEY_STR);
-    map_value_dup(m, bits);
-    map_mark_traced_word(m, m->vops, bits);
-    map_str_dup_fast(key);
+    map_retain_and_trace_word(m, bits);
+    map_str_dup_nonnull(key);
     MapEntry *e = &m->entries[m->used++];
     e->kn = 0;
     e->ks = key;
@@ -3289,36 +3398,47 @@ void ts_map_set_str_hint(TsMap *m, TsString *key, uint64_t bits, int32_t fresh) 
 
 void ts_map_set_str(TsMap *m, TsString *key, uint64_t bits) {
   map_want_kind(m, TS_MAP_KEY_STR);
-  if (__builtin_expect(m->view_flags & TS_MAP_VF_VIEW, 0)) map_materialize_view(m);
-  if (__builtin_expect(m->index == map_no_index, 1)) {
-    MapEntry *found = m->used ? map_find_str_linear(m, key) : NULL;
-    if (found) {
-      if (found->val == bits) return;
-      map_value_dup(m, bits);
-      map_mark_traced_word(m, m->vops, bits);
-      *map_replace(m, found) = bits;
-      return;
-    }
-    map_value_dup(m, bits);
-    map_mark_traced_word(m, m->vops, bits);
-    if (__builtin_expect(m->poisoned == 0 && map_has_inline(m) && m->used < TS_MAP_INLINE, 1)) {
-      map_str_dup_fast(key);
-      MapEntry *e = &m->entries[m->used++];
-      e->kn = 0;
-      e->ks = key;
-      e->val = bits;
-      e->hash = (uint32_t)__atomic_load_n(&key->hash, __ATOMIC_RELAXED);
-      e->live = MAP_LIVE;
-      e->enumerable = 1;
-      e->kept = 0;
-      m->len++;
-      return;
-    }
-  } else {
-    map_value_dup(m, bits);
-    map_mark_traced_word(m, m->vops, bits);
+  if (__builtin_expect(m->view_flags != 0 || m->index != map_no_index || m->poisoned != 0, 0)) {
+    map_set_str_slow(m, key, bits);
+    return;
   }
-  map_set_str_slow(m, key, bits);
+  const int32_t used = m->used;
+  const uint32_t khash = (uint32_t)__atomic_load_n(&key->hash, __ATOMIC_RELAXED);
+  if (used != 0) {
+    MapEntry *found = NULL;
+    if (__builtin_expect(m->len != used || khash == 0, 0)) {
+      found = map_find_str_linear_cold(m, key);
+    } else {
+      MapEntry *entries = m->inline_entries;
+      for (int32_t i = 0; i < used; i++) {
+        MapEntry *e = &entries[i];
+        if (e->ks == key) { found = e; break; }
+        if (e->hash != khash && e->hash != 0) continue;
+        if (e->ks->len == key->len && str_key_eq(e->ks, key)) { found = e; break; }
+      }
+    }
+    if (__builtin_expect(found != NULL, 0)) {
+      if (found->val == bits) return;
+      map_set_str_replace(m, found, bits);
+      return;
+    }
+  }
+  if (__builtin_expect(used >= TS_MAP_INLINE, 0)) {
+    map_set_str_slow(m, key, bits);
+    return;
+  }
+  map_retain_and_trace_word(m, bits);
+  map_str_dup_nonnull(key);
+  MapEntry *e = &m->inline_entries[used];
+  e->kn = 0;
+  e->ks = key;
+  e->val = bits;
+  e->hash = khash;
+  e->live = MAP_LIVE;
+  e->enumerable = 1;
+  e->kept = 0;
+  m->used = used + 1;
+  m->len++;
 }
 
 int32_t ts_map_delete(TsMap *m, double kn, TsString *ks) {
